@@ -1884,8 +1884,7 @@ impl CookiesPanel {
             ),
         };
         div()
-            .flex_1()
-            .min_h_0()
+            .flex_none()
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -1896,14 +1895,7 @@ impl CookiesPanel {
             .text_size(px(11.0))
             .line_height(px(13.0))
             .child(head)
-            .child(
-                div()
-                    .id("storage-rows")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(rows),
-            )
+            .child(div().children(rows))
     }
 
     /// The row under the table: what can be added to this section.
@@ -2135,7 +2127,25 @@ impl CookiesPanel {
 impl Render for CookiesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Tokens::resolve(self.theme_mode, window);
-        let mut root = div()
+        // One scroll area under the tabs: in a short panel the settings bars left the
+        // table no height, and nothing above it could scroll.
+        let mut body = div()
+            .id("storage-body")
+            .debug_selector(|| "storage-body".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
+        if self.section == Section::Cookies {
+            body = body
+                .child(self.sticky_bar(&t, cx))
+                .children(self.import_bar(&t, cx))
+                .child(self.download_bar(&t, cx))
+                .child(self.dialog_bar(&t, cx))
+                .children(self.dialog_history(&t));
+        }
+        div()
             .size_full()
             .min_h_0()
             .flex()
@@ -2144,17 +2154,8 @@ impl Render for CookiesPanel {
             .text_size(px(12.0))
             .line_height(px(14.0))
             .text_color(t.theme.text_2)
-            .child(self.header(&t, cx));
-        if self.section == Section::Cookies {
-            root = root
-                .child(self.sticky_bar(&t, cx))
-                .children(self.import_bar(&t, cx))
-                .child(self.download_bar(&t, cx))
-                .child(self.dialog_bar(&t, cx))
-                .children(self.dialog_history(&t));
-        }
-        root.child(self.table(&t, cx))
-            .child(self.add_row(&t, cx))
+            .child(self.header(&t, cx))
+            .child(body.child(self.table(&t, cx)).child(self.add_row(&t, cx)))
             .children(self.editor_modal(&t, window, cx))
     }
 }
@@ -2723,7 +2724,10 @@ mod tests {
 mod view_tests {
     use super::*;
     use crate::memory_host::{MemoryState, MemoryStorageHost};
-    use gpui::{Modifiers, MouseUpEvent, TestAppContext, VisualTestContext};
+    use gpui::{
+        Modifiers, MouseUpEvent, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
+        size,
+    };
 
     fn cookie(name: &str, domain: &str) -> CookieRow {
         CookieRow {
@@ -2842,6 +2846,29 @@ mod view_tests {
 
     fn names(cookies: &[CookieRow]) -> Vec<String> {
         cookies.iter().map(|cookie| cookie.name.clone()).collect()
+    }
+
+    #[gpui::test]
+    fn short_panel_scrolls_to_the_last_cookie_and_the_add_button(cx: &mut TestAppContext) {
+        let mut state = fixture();
+        state.cookies = (0..40)
+            .map(|i| cookie(&format!("c{i}"), "a.test"))
+            .collect();
+        let (_, panel, cx) = open(state, cx);
+        cx.simulate_resize(size(px(900.0), px(280.0)));
+        cx.run_until_parked();
+        let body = cx.debug_bounds("storage-body").unwrap();
+        assert!(cx.debug_bounds("cookie-add").unwrap().bottom() > body.bottom());
+
+        cx.simulate_event(ScrollWheelEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-4000.0))),
+            ..ScrollWheelEvent::default()
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("cookie-delete-39").unwrap().bottom() <= body.bottom());
+        click("cookie-add", cx);
+        panel.read_with(cx, |panel, _| assert!(panel.editor.is_some()));
     }
 
     // ── loading ─────────────────────────────────────────────────────────────
