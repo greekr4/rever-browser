@@ -82,6 +82,11 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # Setting the Dock icon when run without an .app bundle (already in the tree through GPUI).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2"
+# The page's frame goes to the window as an IOSurface (the versions GPUI and Servo use).
+surfman = "0.14"
+core-video = "0.4"
+core-foundation = "0.10"
+objc2-core-foundation = "0.3"
 # Reading the process's memory for the development overlay (already in the tree).
 libc = "0.2"
 

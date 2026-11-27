@@ -192,6 +192,8 @@ impl WebViewDelegate for Delegate {
             context,
             scripts,
             hidden: Cell::new(false),
+            #[cfg(target_os = "macos")]
+            shown: Default::default(),
         });
         self.push(EngineEvent::Opened(id));
     }
@@ -272,6 +274,26 @@ struct Page {
     scripts: Rc<UserContentManager>,
     /// Hidden from painting: Servo stops its animations and throttles its timers.
     hidden: Cell<bool>,
+    /// Frames handed to the window as they are, newest last. Kept until the window can
+    /// no longer be drawing them, then given back to the swap chain to draw in again.
+    #[cfg(target_os = "macos")]
+    shown: std::cell::RefCell<std::collections::VecDeque<surfman::Surface>>,
+}
+
+/// How many frames a page keeps for the window: the one shown, and the ones the GPU
+/// may still be drawing from. Given back sooner, the next frame is drawn into a picture
+/// that is on screen.
+#[cfg(target_os = "macos")]
+const SHOWN_FRAMES: usize = 3;
+
+#[cfg(target_os = "macos")]
+impl Drop for Page {
+    // A surfman surface panics when dropped: the swap chain destroys what it is given back.
+    fn drop(&mut self) {
+        for surface in self.shown.get_mut().drain(..) {
+            self.context.recycle_presented(surface);
+        }
+    }
 }
 
 pub struct Engine {
@@ -423,6 +445,8 @@ impl Engine {
             context,
             scripts,
             hidden: Cell::new(false),
+            #[cfg(target_os = "macos")]
+            shown: Default::default(),
         });
         Ok(())
     }
@@ -574,6 +598,42 @@ impl Engine {
         page.context.present();
         flip_rows(&mut pixels, size.width as usize * 4);
         RgbaImage::from_raw(size.width, size.height, pixels)
+    }
+
+    /// The tab's next frame as the GPU drew it, for the window to draw without a copy:
+    /// reading it back and uploading it again took a third of the main thread on a page
+    /// that animates.
+    #[cfg(target_os = "macos")]
+    pub fn frame_surface(&self, id: TabId) -> Option<core_video::pixel_buffer::CVPixelBuffer> {
+        use core_foundation::base::TCFType as _;
+        let page = self.page(id)?;
+        page.webview.paint();
+        page.context.present();
+        let surface = page.context.take_presented()?;
+        let native = page.context.native_surface(&surface);
+        let mut buffer = std::ptr::null_mut();
+        // SAFETY: the IOSurface is retained by `native` for the call; the pixel buffer
+        // retains it from then on.
+        let status = unsafe {
+            core_video::pixel_buffer_io_surface::CVPixelBufferCreateWithIOSurface(
+                std::ptr::null(),
+                objc2_core_foundation::CFRetained::as_ptr(&native.0).as_ptr() as _,
+                std::ptr::null(),
+                &mut buffer,
+            )
+        };
+        let mut shown = page.shown.borrow_mut();
+        shown.push_back(surface);
+        while shown.len() > SHOWN_FRAMES {
+            if let Some(old) = shown.pop_front() {
+                page.context.recycle_presented(old);
+            }
+        }
+        (status == core_video::r#return::kCVReturnSuccess)
+            // SAFETY: a pixel buffer the call created, owned from here on.
+            .then(|| unsafe {
+                core_video::pixel_buffer::CVPixelBuffer::wrap_under_create_rule(buffer)
+            })
     }
 
     /// The cookies sent to `url`, HTTP-only ones included.

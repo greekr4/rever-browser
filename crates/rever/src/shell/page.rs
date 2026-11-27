@@ -21,7 +21,7 @@ use servo::{
     WheelMode,
 };
 
-use crate::app::{Browser, page_area};
+use crate::app::{Browser, PageFrame, page_area};
 
 impl Browser {
     pub(super) fn page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -43,9 +43,14 @@ impl Browser {
             move |bounds, _, window, cx| {
                 // Composed text (Korean, Japanese, Chinese) reaches the page through this.
                 window.handle_input(&focus, ElementInputHandler::new(bounds, input), cx);
-                if let Some(frame) = frame {
-                    let area = page_area(bounds, mobile);
-                    let _ = window.paint_image(area, Corners::default(), frame, 0, false);
+                let area = page_area(bounds, mobile);
+                match frame {
+                    Some(PageFrame::Image(image)) => {
+                        let _ = window.paint_image(area, Corners::default(), image, 0, false);
+                    }
+                    #[cfg(target_os = "macos")]
+                    Some(PageFrame::Surface(surface)) => window.paint_surface(area, surface),
+                    None => {}
                 }
             },
         )

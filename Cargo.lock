@@ -7489,6 +7489,8 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "cookie 0.18.2",
+ "core-foundation 0.10.0",
+ "core-video",
  "dpi",
  "euclid",
  "futures",
@@ -7498,6 +7500,7 @@ dependencies = [
  "image",
  "libc",
  "objc",
+ "objc2-core-foundation",
  "percent-encoding",
  "regex",
  "reqwest",
@@ -7542,6 +7545,7 @@ dependencies = [
  "servo",
  "servo-base",
  "servo-net",
+ "surfman",
  "tokio",
  "url",
 ]
@@ -9815,8 +9819,6 @@ dependencies = [
 [[package]]
 name = "servo-paint-api"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "facd09d6c26721642286d9323f52aa06f2c70494a4b237e68866f131b06e33c1"
 dependencies = [
  "bitflags 2.13.2",
  "crossbeam-channel",

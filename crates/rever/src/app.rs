@@ -642,14 +642,37 @@ pub(crate) struct Space {
     pub shown: Option<TabId>,
 }
 
+/// What the window shows of a page.
+#[derive(Clone)]
+pub(crate) enum PageFrame {
+    /// Pixels read back from the GPU, in the BGRA layout GPUI paints.
+    Image(Arc<RenderImage>),
+    /// The GPU's own picture, drawn without a copy.
+    #[cfg(target_os = "macos")]
+    Surface(core_video::pixel_buffer::CVPixelBuffer),
+}
+
+impl PageFrame {
+    /// Let go of the frame: an image has to leave GPUI's atlas too.
+    fn release(self, window: &mut Window) {
+        match self {
+            PageFrame::Image(image) => {
+                let _ = window.drop_image(image);
+            }
+            #[cfg(target_os = "macos")]
+            PageFrame::Surface(_) => {}
+        }
+    }
+}
+
 pub(crate) struct Tab {
     pub id: TabId,
     /// The space whose tab strip holds this tab.
     pub space: SpaceId,
     pub title: SharedString,
     pub url: String,
-    /// The latest page frame, in the BGRA layout GPUI paints.
-    pub frame: Option<Arc<RenderImage>>,
+    /// The latest page frame.
+    pub frame: Option<PageFrame>,
     /// The page's icon, in the same layout.
     pub favicon: Option<Arc<RenderImage>>,
     /// When the tab was last shown or driven by a tool.
@@ -1737,7 +1760,7 @@ impl Browser {
             tab.asleep = true;
             // Its last picture goes too: a page's worth of pixels per tab.
             if let Some(frame) = tab.frame.take() {
-                let _ = window.drop_image(frame);
+                frame.release(window);
             }
             cx.notify();
         }
@@ -1748,7 +1771,7 @@ impl Browser {
             self.engine.close(tab.id);
             tab.asleep = true;
             if let Some(frame) = tab.frame.take() {
-                let _ = window.drop_image(frame);
+                frame.release(window);
             }
             cx.notify();
         }
@@ -2006,6 +2029,15 @@ impl Browser {
 
     /// Paint the active tab and keep the result for the next render.
     fn capture(&mut self, window: &mut Window) {
+        // The GPU's picture as it is. A self-check run compares pixels, so it reads them.
+        #[cfg(target_os = "macos")]
+        if self.self_check.is_none() {
+            if let Some(surface) = self.engine.frame_surface(self.active_id()) {
+                self.frames += 1;
+                self.show_frame(PageFrame::Surface(surface), window);
+            }
+            return;
+        }
         let Some(image) = self.engine.frame_bgra(self.active_id()) else {
             return;
         };
@@ -2018,8 +2050,12 @@ impl Browser {
         }
         self.frames += 1;
         let frame = Arc::new(RenderImage::new(vec![Frame::new(image)]));
+        self.show_frame(PageFrame::Image(frame), window);
+    }
+
+    fn show_frame(&mut self, frame: PageFrame, window: &mut Window) {
         if let Some(old) = self.tabs[self.active].frame.replace(frame) {
-            let _ = window.drop_image(old);
+            old.release(window);
         }
     }
 
@@ -2190,8 +2226,11 @@ impl Browser {
         if is_web_url(&tab.url) {
             self.closed_tabs.push(tab.url.clone());
         }
-        for image in [tab.frame, tab.favicon].into_iter().flatten() {
-            let _ = window.drop_image(image);
+        if let Some(frame) = tab.frame {
+            frame.release(window);
+        }
+        if let Some(favicon) = tab.favicon {
+            let _ = window.drop_image(favicon);
         }
     }
 
