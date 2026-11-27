@@ -1,6 +1,6 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/context.rs b/context.rs
---- a/context.rs	2026-11-24 14:49:30
-+++ b/context.rs	2026-11-24 14:31:37
+--- a/context.rs	2026-11-27 15:13:35
++++ b/context.rs	2026-11-27 15:13:35
 @@ -140,8 +140,19 @@
  
      /// The current animation timeline value used to properly initialize animating images.
@@ -94,8 +94,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          }
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/display_list/mod.rs b/display_list/mod.rs
---- a/display_list/mod.rs	2026-11-24 14:49:30
-+++ b/display_list/mod.rs	2026-11-24 14:31:37
+--- a/display_list/mod.rs	2026-11-27 15:13:35
++++ b/display_list/mod.rs	2026-11-27 15:13:35
 @@ -2040,8 +2040,24 @@
                  ResolvedImage::Image { image, size, url } => {
                      // FIXME: https://drafts.csswg.org/css-images-4/#the-image-resolution
@@ -123,8 +123,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                          background::layout_layer(self, painter, builder, state, index, intrinsic);
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/flexbox/layout.rs b/flexbox/layout.rs
---- a/flexbox/layout.rs	2026-11-24 14:49:30
-+++ b/flexbox/layout.rs	2026-11-24 14:31:37
+--- a/flexbox/layout.rs	2026-11-27 15:13:35
++++ b/flexbox/layout.rs	2026-11-27 15:13:35
 @@ -404,6 +404,8 @@
      min_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
      max_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
@@ -292,8 +292,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          }
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/formatting_contexts.rs b/formatting_contexts.rs
---- a/formatting_contexts.rs	2026-11-24 14:49:30
-+++ b/formatting_contexts.rs	2026-11-24 14:31:37
+--- a/formatting_contexts.rs	2026-11-27 15:13:35
++++ b/formatting_contexts.rs	2026-11-27 15:13:35
 @@ -27,7 +27,9 @@
      self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
      SizeConstraint,
@@ -389,9 +389,72 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
  
      pub(crate) fn attached_to_tree(&self, layout_box: WeakLayoutBox) {
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/fragment_tree/base_fragment.rs b/fragment_tree/base_fragment.rs
+--- a/fragment_tree/base_fragment.rs	2026-11-27 15:13:35
++++ b/fragment_tree/base_fragment.rs	2026-11-27 15:13:35
+@@ -15,7 +15,6 @@
+ use script::layout_dom::ServoLayoutNode;
+ use style::dom::OpaqueNode;
+ use style::selector_parser::PseudoElement;
+-use stylo_atoms::atom;
+ use web_atoms::{LocalName, local_name, ns};
+ 
+ use crate::dom::NodeExt;
+@@ -208,17 +207,25 @@
+                 },
+                 &local_name!("input") => {
+                     flags.insert(FragmentFlags::IS_INPUT_ELEMENT);
+-                    if element
++                    let kind = element
+                         .attribute(&ns!(), &local_name!("type"))
+-                        .is_some_and(|attr| {
+-                            matches!(
+-                                attr.as_atom().to_ascii_lowercase(),
+-                                atom!("button") | atom!("color") | atom!("reset") | atom!("submit")
+-                            )
+-                        })
+-                    {
++                        .map(|attr| attr.as_atom().to_ascii_lowercase());
++                    if matches!(
++                        kind.as_deref(),
++                        Some("button" | "color" | "reset" | "submit")
++                    ) {
+                         flags.insert(FragmentFlags::IS_BUTTON);
+                     }
++                    // rever: the types Element's presentational hints give a `size` width.
++                    if !matches!(
++                        kind.as_deref(),
++                        Some(
++                            "hidden" | "range" | "color" | "checkbox" | "radio" | "file" |
++                                "submit" | "image" | "reset" | "button"
++                        )
++                    ) {
++                        flags.insert(FragmentFlags::IS_TEXT_ENTRY_INPUT);
++                    }
+                 },
+                 &local_name!("button") => {
+                     flags.insert(FragmentFlags::IS_BUTTON);
+@@ -250,7 +257,7 @@
+ bitflags! {
+     /// Flags used to track various information about a DOM node during layout.
+     #[derive(Clone, Copy, Debug)]
+-    pub(crate) struct FragmentFlags: u16 {
++    pub(crate) struct FragmentFlags: u32 {
+         /// Whether or not the node that created this fragment is a `<body>` element on an HTML document.
+         const IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT = 1 << 0;
+         /// Whether or not the node that created this Fragment is a `<br>` element, or a `::before`
+@@ -299,6 +306,8 @@
+         /// `containertimingignore` attribute, so that it and its descendants do not
+         /// contribute to any enclosing container root.
+         const IS_CONTAINER_TIMING_IGNORE = 1 << 15;
++        /// rever: an `<input>` of a type that gets the `size` default width.
++        const IS_TEXT_ENTRY_INPUT = 1 << 16;
+     }
+ }
+ 
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/layout_impl.rs b/layout_impl.rs
---- a/layout_impl.rs	2026-11-24 14:49:30
-+++ b/layout_impl.rs	2026-11-24 14:31:37
+--- a/layout_impl.rs	2026-11-27 15:13:35
++++ b/layout_impl.rs	2026-11-27 15:13:35
 @@ -208,6 +208,9 @@
      // image data, or an error if the image cache failed to load/decode the image.
      resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, CachedImageOrError>>>,
@@ -419,8 +482,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              pending_rasterization_images: Mutex::default(),
              pending_svg_elements_for_serialization: Mutex::default(),
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/replaced.rs b/replaced.rs
---- a/replaced.rs	2026-11-24 14:49:30
-+++ b/replaced.rs	2026-11-24 14:31:37
+--- a/replaced.rs	2026-11-27 15:13:35
++++ b/replaced.rs	2026-11-27 15:13:35
 @@ -19,6 +19,8 @@
  use servo_base::id::{BrowsingContextId, PipelineId};
  use servo_url::ServoUrl;
@@ -711,9 +774,76 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +        assert_eq!(svg_start_tags(markup).len(), 2);
 +    }
  }
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/sizing.rs b/sizing.rs
+--- a/sizing.rs	2026-11-27 15:13:35
++++ b/sizing.rs	2026-11-27 15:13:35
+@@ -17,6 +17,7 @@
+ };
+ 
+ use crate::context::LayoutContext;
++use crate::fragment_tree::FragmentFlags;
+ use crate::layout_box_base::LayoutBoxBase;
+ use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle};
+ use crate::{ConstraintSpace, IndefiniteContainingBlock, LogicalVec2};
+@@ -232,7 +233,11 @@
+             Size::QuirkyStretch => unreachable!("Quirky stretch can't be an inline size"),
+         })
+     };
+-    let (mut preferred_min_content, preferred_max_content, preferred_depends_on_block_constraints) =
++    let (
++        mut preferred_min_content,
++        mut preferred_max_content,
++        preferred_depends_on_block_constraints,
++    ) =
+         resolve_non_initial(content_box_sizes.inline.preferred, None)
+             .unwrap_or_else(|| resolve_non_initial(Size::FitContent, None).unwrap());
+     let (mut min_min_content, mut min_max_content, mut min_depends_on_block_constraints) =
+@@ -259,12 +264,12 @@
+     //
+     // This means that e.g. the min-content contribution of `width: calc(100% + 100px)`
+     // should be 100px, but it's just zero on other browsers, so we do the same.
++    let has_percentage = |size: Size<LengthPercentage>| {
++        // We need a comment here to avoid breaking `./mach test-tidy`.
++        matches!(size, Size::Numeric(numeric) if numeric.has_percentage())
++    };
++    let writing_mode = containing_block.style.writing_mode;
+     if is_replaced {
+-        let has_percentage = |size: Size<LengthPercentage>| {
+-            // We need a comment here to avoid breaking `./mach test-tidy`.
+-            matches!(size, Size::Numeric(numeric) if numeric.has_percentage())
+-        };
+-        let writing_mode = containing_block.style.writing_mode;
+         if content_box_sizes.inline.preferred.is_initial() &&
+             has_percentage(style.box_size(writing_mode).inline)
+         {
+@@ -275,6 +280,24 @@
+         {
+             max_min_content = Some(Au::zero());
+         }
++    }
++
++    // rever: a text entry `<input>` sized by a cyclic percentage acts as a compressible
++    // replaced element (css-sizing-3 #min-content-zero): no min-content, but its default
++    // width as max-content. Its contents are empty, so percentage-width form fields
++    // in shrink-to-fit boxes collapsed to their padding.
++    if base
++        .base_fragment_info
++        .flags
++        .contains(FragmentFlags::IS_TEXT_ENTRY_INPUT) &&
++        content_box_sizes.inline.preferred.is_initial() &&
++        has_percentage(style.box_size(writing_mode).inline)
++    {
++        // shortcut: the default `size` of 20 columns; a `size` attribute is not read here.
++        let font_size = style.get_font().font_size.computed_size().px();
++        let default_width = Au::from_f32_px(font_size * 0.5 * 19.0 + font_size);
++        preferred_max_content.max_assign(default_width);
++        preferred_min_content = Au::zero();
+     }
+ 
+     // Regardless of their sizing properties, tables are always forced to be at least
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/style_ext.rs b/style_ext.rs
---- a/style_ext.rs	2026-11-24 14:49:30
-+++ b/style_ext.rs	2026-11-24 14:31:37
+--- a/style_ext.rs	2026-11-27 15:13:35
++++ b/style_ext.rs	2026-11-27 15:13:35
 @@ -759,6 +759,15 @@
              return true;
          }
@@ -731,8 +861,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          false
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/stylesheets/servo.css b/stylesheets/servo.css
---- a/stylesheets/servo.css	2026-11-24 14:49:30
-+++ b/stylesheets/servo.css	2026-11-24 14:31:36
+--- a/stylesheets/servo.css	2026-11-27 15:13:35
++++ b/stylesheets/servo.css	2026-11-27 15:13:35
 @@ -302,12 +302,12 @@
    display: inline-block;
    position: relative;
@@ -761,8 +891,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
    width: 14px;
  }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/table/layout.rs b/table/layout.rs
---- a/table/layout.rs	2026-11-24 14:49:30
-+++ b/table/layout.rs	2026-11-24 14:31:37
+--- a/table/layout.rs	2026-11-27 15:13:35
++++ b/table/layout.rs	2026-11-27 15:13:35
 @@ -1854,6 +1854,7 @@
              row_fragment_layout.fragments.reserve(self.table.size.width);
              for column_index in column_indices {
@@ -840,8 +970,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  }
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/traversal.rs b/traversal.rs
---- a/traversal.rs	2026-11-24 14:49:30
-+++ b/traversal.rs	2026-11-24 14:31:37
+--- a/traversal.rs	2026-11-27 15:13:35
++++ b/traversal.rs	2026-11-27 15:13:35
 @@ -90,6 +90,21 @@
      damage_from_environment: LayoutDamage,
      layout_roots: &mut Vec<LayoutRoot<'dom>>,
