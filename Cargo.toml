@@ -52,3 +52,7 @@ opt-level = 2
 opt-level = 2
 # Line numbers in backtraces without the size of full debug info.
 debug = "line-tables-only"
+# With debug assertions WebRender checks glGetError after every GL call, which waits
+# on the GPU each time: every page frame paid for it.
+debug-assertions = false
+overflow-checks = false
