@@ -1,6 +1,6 @@
 //! The request the traffic list has open. The host shows it as a tab in the chat
 //! column; this view only follows the shared [`TrafficState`] and passes on what the
-//! detail asks for. It closes on Escape.
+//! detail asks for. The host closes it on Escape while it is on screen.
 //!
 //! A new request id builds a new detail view, and the tab the user picked carries over
 //! to it (the Electron drawer went back to the overview every time).
@@ -39,7 +39,7 @@ pub struct DetailDrawer {
     last_tab: Tab,
     lang: Lang,
     theme_mode: ThemeMode,
-    _subscriptions: [Subscription; 2],
+    _subscription: Subscription,
 }
 
 impl EventEmitter<DetailDrawerEvent> for DetailDrawer {}
@@ -52,16 +52,7 @@ impl DetailDrawer {
         theme_mode: ThemeMode,
         cx: &mut Context<Self>,
     ) -> Self {
-        let subscriptions = [
-            cx.observe(&state, |this, _, cx| this.follow_state(true, cx)),
-            // The React component listens on the window, so Escape closes the
-            // drawer wherever the focus is.
-            cx.observe_keystrokes(|this, event, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close(cx);
-                }
-            }),
-        ];
+        let subscription = cx.observe(&state, |this, _, cx| this.follow_state(true, cx));
         let mut drawer = Self {
             store,
             state,
@@ -69,7 +60,7 @@ impl DetailDrawer {
             last_tab: Tab::Overview,
             lang,
             theme_mode,
-            _subscriptions: subscriptions,
+            _subscription: subscription,
         };
         // A drawer rebuilt for a new language or theme does not ask to come forward.
         drawer.follow_state(false, cx);
@@ -81,7 +72,7 @@ impl DetailDrawer {
         self.shown.as_ref().map(|shown| &shown.view)
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
+    pub fn close(&mut self, cx: &mut Context<Self>) {
         if self.state.read(cx).detail_id.is_some() {
             self.state.update(cx, |state, cx| {
                 state.close_detail();
@@ -280,17 +271,6 @@ mod tests {
         t.cx.run_until_parked();
         assert_eq!(t.detail(), None);
         assert_eq!(t.shown(), None);
-    }
-
-    #[gpui::test]
-    fn escape_closes_the_detail(cx: &mut TestAppContext) {
-        let mut t = open(Some("r1"), cx);
-        t.cx.simulate_keystrokes("escape");
-        assert_eq!(t.detail(), None);
-        assert_eq!(t.shown(), None);
-        // With nothing open the key does nothing.
-        t.cx.simulate_keystrokes("escape");
-        assert_eq!(t.detail(), None);
     }
 
     #[gpui::test]

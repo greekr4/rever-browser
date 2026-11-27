@@ -1579,6 +1579,13 @@ impl Browser {
             })
             .detach();
         }
+        // Escape closes the open request, but only while it is on screen.
+        cx.observe_keystrokes(|this: &mut Self, event, _, cx| {
+            if event.keystroke.key == "escape" && this.request_in_front && !this.chat_collapsed {
+                this.views.drawer.update(cx, |drawer, cx| drawer.close(cx));
+            }
+        })
+        .detach();
         // The bot-check floating button is hidden in the browser, so it is not built.
         Self {
             engine,
@@ -1707,6 +1714,10 @@ impl Browser {
             store.load_from_traffic(request_id, stored.as_ref());
             cx.notify();
         });
+        // An expanded chat covers the bottom panel.
+        if self.chat_expanded {
+            self.toggle_chat_expanded(cx);
+        }
         self.set_open_panel(Some("repeater"), cx);
     }
 

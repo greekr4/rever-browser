@@ -230,6 +230,8 @@ impl Views {
                 state.open_detail(id);
                 cx.notify();
             });
+            // The same request picked again still comes forward.
+            this.show_request(cx);
         })
         .detach();
         let repeater_store = cx.new(|_| RepeaterStore::new());
