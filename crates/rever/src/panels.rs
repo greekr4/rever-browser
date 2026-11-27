@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use gpui::{App, Context, Entity, Task, prelude::*};
 use rever_core::traffic::TrafficStore;
 use rever_formats::console_format::EvalReply;
-use rever_ui_apimap::api_map_panel::{ApiMapEvent, ApiMapPanel};
+use rever_ui_apimap::api_map_panel::{ApiMapEvent, ApiMapPanel, MapView};
 use rever_ui_console::console_panel::{ConsolePanel, Evaluate};
 use rever_ui_console::exceptions_panel::ExceptionsPanel;
 use rever_ui_history::OpenUrl;
@@ -48,6 +48,9 @@ use crate::storage_host::StorageBridge;
 /// The interface's own settings file in the shared data folder. The Electron app keeps
 /// these keys in Chromium's Local Storage and has no file of this name.
 const STORAGE_FILE: &str = "rust-ui-storage.json";
+
+/// The API map's Tree or Flow, as the user last picked it.
+const APIMAP_VIEW: &str = "rev:apimap-view";
 
 /// What a widget shows for something the page engine cannot give it yet.
 const NOT_YET: &str = "not available yet";
@@ -223,15 +226,26 @@ impl Views {
                 cx,
             )
         });
-        let apimap = cx.new(|cx| ApiMapPanel::new(stores.traffic.clone(), lang, theme_mode, cx));
-        cx.subscribe(&apimap, |this, _, event: &ApiMapEvent, cx| {
-            let ApiMapEvent::OpenRequest(id) = event;
-            this.stores.traffic_state.update(cx, |state, cx| {
-                state.open_detail(id);
-                cx.notify();
-            });
-            // The same request picked again still comes forward.
-            this.show_request(cx);
+        let view = stores
+            .storage
+            .get(APIMAP_VIEW)
+            .as_deref()
+            .and_then(MapView::parse)
+            .unwrap_or_default();
+        let traffic_store = stores.traffic.clone();
+        let apimap = cx.new(|cx| ApiMapPanel::new(traffic_store, view, lang, theme_mode, cx));
+        cx.subscribe(&apimap, |this, _, event: &ApiMapEvent, cx| match event {
+            ApiMapEvent::OpenRequest(id) => {
+                this.stores.traffic_state.update(cx, |state, cx| {
+                    state.open_detail(id);
+                    cx.notify();
+                });
+                // The same request picked again still comes forward.
+                this.show_request(cx);
+            }
+            ApiMapEvent::ViewChanged(view) => {
+                save(this.stores.storage.as_ref(), APIMAP_VIEW, view.as_str());
+            }
         })
         .detach();
         let repeater_store = cx.new(|_| RepeaterStore::new());

@@ -94,7 +94,7 @@ pub fn summarize_endpoints<'a>(
 }
 
 /// eTLD+1 of an http(s) URL; None otherwise. localhost:3000 and :8080 share "localhost".
-fn site_of(url: &str) -> Option<String> {
+pub fn site_of(url: &str) -> Option<String> {
     let u = Url::parse(url).ok()?;
     matches!(u.scheme(), "http" | "https").then(|| registrable_domain(u.host_str().unwrap_or("")))
 }

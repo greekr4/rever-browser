@@ -1,34 +1,52 @@
-//! Port of `src/renderer/src/components/panels/ApiMapPanel.tsx` — the ring map of captured API endpoints.
+//! The API map: the captured XHR/Fetch endpoints of one site, drawn as a tree or as a flow.
 //!
-//! The logic (domains, hosts, which nodes a ring shows, where each one sits) is in plain
-//! functions; [`ApiMapPanel`] draws their result as the component's SVG does. The
-//! endpoints come from the capture store through `rever_analysis`, where the component
-//! read them from the renderer's traffic store. Clicking an endpoint emits
-//! [`ApiMapEvent::OpenRequest`] where the component called `openDetail`.
+//! The endpoints come from the capture store through `rever_analysis`; where everything
+//! sits is worked out by [`crate::tree_layout`] and [`crate::flow_layout`]. Clicking an
+//! endpoint emits [`ApiMapEvent::OpenRequest`], and switching the view emits
+//! [`ApiMapEvent::ViewChanged`] so the host can remember it.
 
 use std::collections::HashMap;
-use std::f64::consts::PI;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AnyView, App, BorderStyle, Bounds, BoxShadow, ClickEvent, Context, Div, Entity,
-    EventEmitter, Font, FontWeight, MouseButton, MouseDownEvent, PaintQuad, Path, PathBuilder,
-    Pixels, Point, Rgba, ShapedLine, SharedString, Stateful, TextRun, Window, canvas, deferred,
-    div, font, point, prelude::*, px, quad, relative, rgb, rgba, size,
+    AnyElement, AnyView, App, Background, BorderStyle, Bounds, BoxShadow, ClickEvent, Context,
+    Corners, Div, Entity, EventEmitter, FontWeight, MouseButton, MouseDownEvent, PaintQuad, Path,
+    PathBuilder, Pixels, Point, Rgba, ScrollHandle, SharedString, Stateful, Window, canvas,
+    deferred, div, linear_color_stop, linear_gradient, point, prelude::*, px, quad, relative, rgb,
+    rgba, size,
 };
-use rever_analysis::endpoints::{EndpointSummary, summarize_endpoints};
+use rever_analysis::endpoints::{EndpointSummary, site_of, summarize_endpoints};
 use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 
-// Inline English in the component (not dictionary keys), kept as it is there.
-const EMPTY: &str =
-    "No API calls captured yet — browse the target site and XHR/Fetch requests will map here.";
-const HINT: &str = "click a subdomain to open it";
+use crate::flow_layout::{self, FlowLayout, Hover, Stage};
+use crate::tree_layout::{self, NodeKind, RowKind, TreeLayout};
 
-/// `monospace` in the component (`--mono` is not defined by the stylesheet). GPUI resolves
-/// no generic families, and Menlo is the monospace font every macOS has.
+/// GPUI resolves no generic families, and Menlo is the monospace font every macOS has.
 const MONO: &str = "Menlo";
+/// Every label on the map.
+const TEXT: f32 = 12.0;
+/// Menlo's advance at 12px, which both layouts size their boxes by.
+const CHAR_W: f32 = 7.22;
+const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+
+/// Tree: a pulse runs from the site to its row, then the row flashes.
+const PULSE_RUN: Duration = Duration::from_millis(650);
+const PULSE_FLASH: Duration = Duration::from_millis(700);
+const MAX_PULSES: usize = 8;
+/// Flow: a particle rides host to row to status, and the row's count lights up as it passes.
+const PARTICLE_RUN: Duration = Duration::from_millis(1200);
+const COUNT_BUMP: Duration = Duration::from_millis(500);
+const MAX_PARTICLES: usize = 32;
+
+// Tree leaf row slots, left to right; the path takes what is left.
+const METHOD_W: f32 = 56.0;
+const BAR_W: f32 = 48.0;
+const CALLS_W: f32 = 36.0;
+const CODES_W: f32 = 92.0;
+const SLOT_GAP: f32 = 8.0;
 
 // ── Colors ──────────────────────────────────────────────────────────────────
 
@@ -98,40 +116,16 @@ fn fade(color: Rgba, opacity: f32) -> Rgba {
     }
 }
 
-// ── JavaScript string semantics ─────────────────────────────────────────────
-
-/// JavaScript's `string.length`.
-fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
-}
-
-/// `text.slice(0, units)`. A surrogate pair split by the cut is left out whole, since a
-/// Rust string cannot hold the lone half.
-fn utf16_prefix(text: &str, units: usize) -> &str {
-    let mut seen = 0;
-    let end = text
-        .char_indices()
-        .find(|(_, c)| {
-            seen += c.len_utf16();
-            seen > units
-        })
-        .map_or(text.len(), |(at, _)| at);
-    text.get(..end).unwrap_or(text)
-}
-
-/// `text.slice(-units)` for `units > 0` (a split pair is left out).
-fn utf16_suffix(text: &str, units: usize) -> &str {
-    let mut seen = 0;
-    let start = text
-        .char_indices()
-        .rev()
-        .take_while(|(_, c)| {
-            seen += c.len_utf16();
-            seen <= units
-        })
-        .last()
-        .map_or(text.len(), |(at, _)| at);
-    text.get(start..).unwrap_or("")
+/// `from` at 0, `to` at 1.
+fn mix(from: Rgba, to: Rgba, k: f32) -> Rgba {
+    let k = k.clamp(0.0, 1.0);
+    let lerp = |a: f32, b: f32| a + (b - a) * k;
+    Rgba {
+        r: lerp(from.r, to.r),
+        g: lerp(from.g, to.g),
+        b: lerp(from.b, to.b),
+        a: lerp(from.a, to.a),
+    }
 }
 
 // ── Endpoints ───────────────────────────────────────────────────────────────
@@ -139,12 +133,6 @@ fn utf16_suffix(text: &str, units: usize) -> &str {
 // The TypeScript pattern is /(oauth|token|login|signin|auth|session|refresh)/i.
 const AUTH_HINTS: [&str; 7] = [
     "oauth", "token", "login", "signin", "auth", "session", "refresh",
-];
-
-/// Second-level labels that are part of the public suffix, not the site name:
-/// mail.naver.co.kr → naver.co.kr, not co.kr.
-const PUBLIC_SLD: [&str; 12] = [
-    "co", "ne", "or", "go", "re", "pe", "ac", "com", "net", "org", "edu", "gov",
 ];
 
 /// Endpoints the map keeps (`MAX_ENDPOINTS` of the renderer's traffic store).
@@ -165,8 +153,18 @@ pub struct ApiEndpoint {
     /// Epoch milliseconds of the last request.
     pub last_seen: u64,
     pub statuses: Vec<u16>,
+    /// Calls per status code, in first-seen order. A call with no status yet is in none.
+    pub status_counts: Vec<(u16, usize)>,
     /// The path looks like part of a sign-in flow.
     pub auth: bool,
+}
+
+/// A request [`EndpointMap::apply`] counted for the first time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Arrival {
+    /// The endpoint's [`ApiEndpoint::key`].
+    pub key: String,
+    pub status: Option<u16>,
 }
 
 /// A request already counted: its bucket (`endpointKey` on the store's entry) and the
@@ -181,7 +179,7 @@ struct Counted {
 /// from the capture store instead of from network events.
 ///
 /// Endpoints are counted once per request, never by rescanning what the capture holds.
-/// They outlive the entry ring buffer on purpose — the map should not forget an
+/// They outlive the entry ring buffer on purpose: the map should not forget an
 /// endpoint just because its request scrolled out.
 #[derive(Debug, Default)]
 pub struct EndpointMap {
@@ -196,10 +194,11 @@ pub struct EndpointMap {
 
 impl EndpointMap {
     /// Take in what the capture store gained since the last call: new XHR/Fetch
-    /// requests are counted, and new statuses added to their endpoints.
-    pub fn apply(&mut self, store: &TrafficStore) {
+    /// requests are counted, and new statuses added to their endpoints. Returns the
+    /// requests counted this time, oldest first.
+    pub fn apply(&mut self, store: &TrafficStore) -> Vec<Arrival> {
         // A ring that is not full has dropped nothing, so when the newest request of
-        // last time is missing from it the capture was cleared — and clearing it
+        // last time is missing from it the capture was cleared, and clearing it
         // clears the map. shortcut: a clear followed by a full ring of new requests
         // before the next call goes unnoticed; have the store count its clears if
         // the host ever refreshes that rarely.
@@ -213,7 +212,8 @@ impl EndpointMap {
             ..ListFilter::default()
         });
         self.newest = live.first().map(|request| request.request_id.clone());
-        // Oldest first — the order the requests arrived in.
+        let mut arrivals = Vec::new();
+        // Oldest first: the order the requests arrived in.
         for request in live.into_iter().rev() {
             if !self.counted.contains_key(&request.request_id) {
                 // None for anything but an XHR/Fetch request with a readable URL.
@@ -221,6 +221,10 @@ impl EndpointMap {
                     continue;
                 };
                 let key = self.count(request, summary);
+                arrivals.push(Arrival {
+                    key: key.clone(),
+                    status: request.status,
+                });
                 let counted = Counted { key, status: None };
                 self.counted.insert(request.request_id.clone(), counted);
             }
@@ -231,15 +235,30 @@ impl EndpointMap {
             if counted.status == request.status {
                 continue;
             }
-            counted.status = request.status;
+            let before = std::mem::replace(&mut counted.status, request.status);
             // The bucket may have been dropped since the request was counted.
-            let bucket = self.buckets.iter_mut().find(|ep| ep.key == counted.key);
-            if let (Some(status), Some(bucket)) = (request.status, bucket)
-                && !bucket.statuses.contains(&status)
-            {
+            let Some(bucket) = self.buckets.iter_mut().find(|ep| ep.key == counted.key) else {
+                continue;
+            };
+            // a request that reports another status moves its one call there
+            if let Some(old) = before {
+                for entry in bucket.status_counts.iter_mut().filter(|e| e.0 == old) {
+                    entry.1 = entry.1.saturating_sub(1);
+                }
+                bucket.status_counts.retain(|entry| entry.1 > 0);
+            }
+            let Some(status) = request.status else {
+                continue;
+            };
+            if !bucket.statuses.contains(&status) {
                 bucket.statuses.push(status);
             }
+            match bucket.status_counts.iter_mut().find(|e| e.0 == status) {
+                Some(entry) => entry.1 += 1,
+                None => bucket.status_counts.push((status, 1)),
+            }
         }
+        arrivals
     }
 
     /// Count `request` into its bucket and return the bucket's key.
@@ -266,6 +285,7 @@ impl EndpointMap {
                     last_request_id: request.request_id.clone(),
                     last_seen: request.started_at,
                     statuses: Vec::new(),
+                    status_counts: Vec::new(),
                 });
             }
         }
@@ -302,74 +322,53 @@ pub fn endpoints_of(store: &TrafficStore) -> Vec<ApiEndpoint> {
     map.sorted()
 }
 
-/// endpoints captured before `host` existed only carry an origin
+/// `host:port` of the endpoint: two ports on one machine are two services.
 pub fn host_of(endpoint: &ApiEndpoint) -> String {
     if !endpoint.host.is_empty() {
         return endpoint.host.clone();
     }
     let origin = endpoint.origin.as_str();
-    let rest = origin
+    origin
         .strip_prefix("https://")
         .or_else(|| origin.strip_prefix("http://"))
-        .unwrap_or(origin);
-    // /:\d+$/
-    let digits = rest.trim_end_matches(|c: char| c.is_ascii_digit());
-    match digits.strip_suffix(':') {
-        Some(host) if digits.len() < rest.len() => host.to_owned(),
-        _ => rest.to_owned(),
-    }
+        .unwrap_or(origin)
+        .to_owned()
 }
 
-/// mail.naver.com → naver.com · api.shop.co.kr → shop.co.kr · localhost → localhost
-pub fn base_domain(host: &str) -> String {
-    let parts: Vec<&str> = host.split('.').collect();
-    let [_, .., sld, tld] = parts.as_slice() else {
-        return host.to_owned();
-    };
-    let take = if utf16_len(tld) <= 3 && PUBLIC_SLD.contains(sld) {
-        3
-    } else {
-        2
-    };
-    let kept: Vec<&str> = parts
-        .iter()
-        .skip(parts.len().saturating_sub(take))
-        .copied()
-        .collect();
-    kept.join(".")
-}
-
-/// the part of the host that is not the base domain — 'mail', or '@' for the apex
-pub fn sub_label(host: &str, base: &str) -> String {
-    if host == base {
-        return "@".to_owned();
-    }
-    // host.slice(0, host.length - base.length - 1); a negative end counts from the end.
-    let length = utf16_len(host) as i64;
-    let end = length - utf16_len(base) as i64 - 1;
-    let end = if end < 0 { (length + end).max(0) } else { end };
-    utf16_prefix(host, end as usize).to_owned()
+/// The site an endpoint belongs to: its registrable domain, with every loopback
+/// spelling folded onto localhost and IP addresses kept whole.
+fn domain_of(endpoint: &ApiEndpoint) -> String {
+    site_of(&endpoint.origin).unwrap_or_else(|| host_of(endpoint))
 }
 
 /// The last `n - 1` characters behind an ellipsis when `text` is longer than `n`.
 pub fn clip(text: &str, n: usize) -> String {
-    if utf16_len(text) <= n {
+    let len = text.chars().count();
+    if len <= n {
         return text.to_owned();
     }
-    match n {
-        // slice(-(0 - 1)) is slice(1): all but the first unit.
-        0 => format!("…{}", text.chars().skip(1).collect::<String>()),
-        // slice(-0) is slice(0): the whole string.
-        1 => format!("…{text}"),
-        _ => format!("…{}", utf16_suffix(text, n - 1)),
-    }
+    let tail: String = text.chars().skip(len + 1 - n.max(1)).collect();
+    format!("…{tail}")
 }
 
-/// Base domains with how many endpoints each has, most first.
+/// 1234567 as "1,234,567".
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// Sites with how many endpoints each has, most first.
 pub fn domains(endpoints: &[ApiEndpoint]) -> Vec<(String, usize)> {
     let mut counts: Vec<(String, usize)> = Vec::new();
     for endpoint in endpoints {
-        let domain = base_domain(&host_of(endpoint));
+        let domain = domain_of(endpoint);
         match counts.iter_mut().find(|(known, _)| *known == domain) {
             Some((_, count)) => *count += 1,
             None => counts.push((domain, 1)),
@@ -404,10 +403,10 @@ pub fn hosts<'a>(endpoints: &'a [ApiEndpoint], domain: &str) -> Vec<HostGroup<'a
         return groups;
     }
     for endpoint in endpoints {
-        let host = host_of(endpoint);
-        if base_domain(&host) != domain {
+        if domain_of(endpoint) != domain {
             continue;
         }
+        let host = host_of(endpoint);
         match groups.iter_mut().find(|group| group.host == host) {
             Some(group) => group.eps.push(endpoint),
             None => groups.push(HostGroup {
@@ -424,208 +423,13 @@ pub fn hosts<'a>(endpoints: &'a [ApiEndpoint], domain: &str) -> Vec<HostGroup<'a
     groups
 }
 
-/// The host whose endpoints are shown, or `None` for the ring of hosts.
-pub fn pick_host(focus: Option<&str>, hosts: &[HostGroup]) -> Option<String> {
-    let known = focus.filter(|focus| hosts.iter().any(|group| group.host == *focus));
-    let host = match (known, hosts) {
-        (Some(focus), _) => Some(focus.to_owned()),
-        // a single-host domain has nothing to drill into — show its endpoints straight away
-        (None, [only]) => Some(only.host.clone()),
-        _ => None,
-    };
-    // The component tests `host` for truthiness everywhere: an empty name is no host.
-    host.filter(|host| !host.is_empty())
-}
-
-/// What clicking a node does.
-#[derive(Clone, Debug, PartialEq)]
-pub enum NodeAction {
-    /// Drill into this host.
-    Focus(String),
-    /// Open the endpoint's last request, by its id.
-    OpenRequest(String),
-}
-
-/// what a ring node draws — hosts and endpoints share the same shape
-#[derive(Clone, Debug, PartialEq)]
-pub struct MapNode {
-    pub key: String,
-    pub badge: String,
-    pub color: Rgba,
-    pub label: String,
-    pub meta: String,
-    pub auth: bool,
-    pub title: String,
-    pub action: NodeAction,
-}
-
-/// Endpoints drawn around a host.
-pub const MAX_ENDPOINT_NODES: usize = 20;
-/// Hosts drawn around a domain.
-pub const MAX_HOST_NODES: usize = 16;
-
-/// The ring's nodes: the endpoints of `host`, or the hosts of `domain` when none is open.
-pub fn nodes(domain: &str, host: Option<&str>, hosts: &[HostGroup], t: &Tokens) -> Vec<MapNode> {
-    if let Some(host) = host {
-        let eps = hosts
-            .iter()
-            .find(|group| group.host == host)
-            .map_or(&[][..], |group| group.eps.as_slice());
-        return eps
-            .iter()
-            .take(MAX_ENDPOINT_NODES)
-            .map(|ep| {
-                let statuses: Vec<String> = ep.statuses.iter().map(u16::to_string).collect();
-                let mut meta = format!("×{}", ep.count);
-                if !statuses.is_empty() {
-                    meta = format!("{meta} · {}", statuses.join("/"));
-                }
-                MapNode {
-                    key: ep.key.clone(),
-                    badge: utf16_prefix(&ep.method, 4).to_owned(),
-                    color: method_color(&ep.method, t),
-                    label: clip(&ep.path, 26),
-                    meta,
-                    auth: ep.auth,
-                    title: format!("{} {}{}", ep.method, ep.origin, ep.path),
-                    action: NodeAction::OpenRequest(ep.last_request_id.clone()),
-                }
-            })
-            .collect();
-    }
-    hosts
-        .iter()
-        .take(MAX_HOST_NODES)
-        .map(|group| MapNode {
-            key: group.host.clone(),
-            badge: group.eps.len().to_string(),
-            color: t.accent_text,
-            label: clip(&sub_label(&group.host, domain), 24),
-            meta: format!("{} endpoints · {} reqs", group.eps.len(), group.hits),
-            auth: group.eps.iter().any(|ep| ep.auth),
-            title: group.host.clone(),
-            action: NodeAction::Focus(group.host.clone()),
-        })
-        .collect()
-}
-
-/// The toolbar's summary of what the ring shows.
-pub fn status_text(
-    host: Option<&str>,
-    node_count: usize,
-    host_count: usize,
-    endpoints: &[ApiEndpoint],
-    domain: &str,
-) -> String {
-    match host {
-        Some(host) => format!("{host} · {node_count} endpoints"),
-        None => {
-            let in_domain = endpoints
-                .iter()
-                .filter(|endpoint| base_domain(&host_of(endpoint)) == domain)
-                .count();
-            format!("{host_count} subdomains · {in_domain} endpoints")
-        }
-    }
-}
-
-// ── Geometry (the SVG's viewBox units) ──────────────────────────────────────
-
-pub const W: f64 = 800.0;
-pub const H: f64 = 420.0;
-pub const CX: f64 = W / 2.0;
-pub const CY: f64 = H / 2.0;
-/// The outer ring, always drawn.
-pub const OUTER_RING: f64 = 175.0;
-/// The inner ring, drawn once the nodes alternate between two.
-pub const INNER_RING: f64 = 112.0;
-const NODE_RADIUS: f64 = 20.0;
-
-/// More than ten nodes alternate between the two rings.
-pub fn two_rings(node_count: usize) -> bool {
-    node_count > 10
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Anchor {
-    Start,
-    Middle,
-    End,
-}
-
-/// Where a node's circle sits.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Placed {
-    pub x: f64,
-    pub y: f64,
-    pub cos: f64,
-}
-
-/// Node `index` of `total`, clockwise from twelve o'clock.
-pub fn place(index: usize, total: usize) -> Placed {
-    let angle = (index as f64 / total as f64) * PI * 2.0 - PI / 2.0;
-    let radius = if two_rings(total) {
-        if index.is_multiple_of(2) {
-            OUTER_RING
-        } else {
-            INNER_RING
-        }
-    } else if total <= 6 {
-        130.0
-    } else {
-        155.0
-    };
-    Placed {
-        x: CX + angle.cos() * radius,
-        y: CY + angle.sin() * radius,
-        cos: angle.cos(),
-    }
-}
-
-impl Placed {
-    /// Labels beside the map's vertical axis are centered on their node; the rest
-    /// grow away from the centre.
-    pub fn anchor(&self) -> Anchor {
-        if self.cos.abs() < 0.25 {
-            Anchor::Middle
-        } else if self.cos > 0.0 {
-            Anchor::Start
-        } else {
-            Anchor::End
-        }
-    }
-
-    /// The label's anchor point and baseline; the meta line sits 12 below it.
-    pub fn label_origin(&self) -> (f64, f64) {
-        match self.anchor() {
-            // above a node the meta line sits below the label, so the pair has to
-            // clear the circle by its own height — not just the label's
-            Anchor::Middle if self.y < CY => (self.x, self.y - 40.0),
-            Anchor::Middle => (self.x, self.y + 34.0),
-            Anchor::Start => (self.x + 26.0, self.y + 4.0),
-            Anchor::End => (self.x - 26.0, self.y + 4.0),
-        }
-    }
-}
-
-/// `preserveAspectRatio="xMidYMid meet"`: the scale that fits the viewBox into a
-/// `width` × `height` box, and the offset that centers it.
-pub fn fit(width: f32, height: f32) -> (f32, f32, f32) {
-    let scale = (width / W as f32).min(height / H as f32).max(0.0);
-    (
-        scale,
-        (width - W as f32 * scale) / 2.0,
-        (height - H as f32 * scale) / 2.0,
-    )
-}
-
 // ── Drawing ─────────────────────────────────────────────────────────────────
 
 enum Op {
-    Path(Path<Pixels>, Rgba),
+    Path(Path<Pixels>, Background),
     Quad(PaintQuad),
-    // Boxed: a shaped line is some 3KB, twenty times the other variants.
-    Text(Box<ShapedLine>, Point<Pixels>),
+    /// A round blur around the bounds.
+    Glow(Bounds<Pixels>, BoxShadow),
 }
 
 /// An SVG `<circle>` of radius `outer` (stroke included) around `centre`.
@@ -646,58 +450,109 @@ fn disc(
     )
 }
 
-/// A dashed circle: `stroke-dasharray="2 6"` at the map's scale.
-fn ring(centre: Point<Pixels>, radius: f32, scale: f32) -> Option<Path<Pixels>> {
-    let r = px(radius);
-    let right = point(centre.x + r, centre.y);
-    let left = point(centre.x - r, centre.y);
-    let mut builder =
-        PathBuilder::stroke(px(scale)).dash_array(&[px(2.0 * scale), px(6.0 * scale)]);
-    builder.move_to(right);
-    builder.arc_to(point(r, r), px(0.0), false, true, left);
-    builder.arc_to(point(r, r), px(0.0), false, true, right);
-    builder.close();
-    builder.build().ok()
+/// A canvas over its whole parent that paints what `build` makes for the canvas's
+/// origin: the shapes under the overlay's text boxes.
+fn layer(build: impl FnOnce(Point<Pixels>) -> Vec<Op> + 'static) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| build(bounds.origin),
+        |_, ops, window, _| {
+            for op in ops {
+                match op {
+                    Op::Path(path, fill) => window.paint_path(path, fill),
+                    Op::Quad(quad) => window.paint_quad(quad),
+                    Op::Glow(bounds, shadow) => {
+                        let round = Corners::all(bounds.size.width / 2.0);
+                        window.paint_shadows(bounds, round, &[shadow]);
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
-/// An SVG `<text>`: one line whose baseline passes through `at`, placed by `anchor`.
-/// Returns the shaped line with the box it will cover.
-fn text_at(
-    window: &Window,
-    text: &str,
-    font_size: f32,
-    weight: FontWeight,
+type Cubic = [(f32, f32); 4];
+
+fn bezier(c: &Cubic, t: f32) -> (f32, f32) {
+    let u = 1.0 - t;
+    let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+    let x = (0..4).map(|i| w[i] * c[i].0).sum();
+    let y = (0..4).map(|i| w[i] * c[i].1).sum();
+    (x, y)
+}
+
+/// The point a share `k` of the way along the chain, measured by length so a pulse
+/// keeps its speed through short and long links alike.
+fn along(chain: &[Cubic], k: f32) -> Option<(f32, f32)> {
+    const STEPS: usize = 12;
+    let mut points: Vec<(f32, f32)> = chain
+        .iter()
+        .flat_map(|c| (0..STEPS).map(move |i| bezier(c, i as f32 / STEPS as f32)))
+        .collect();
+    points.extend(chain.last().map(|c| c[3]));
+    let steps: Vec<f32> = points
+        .windows(2)
+        .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
+        .collect();
+    let mut left = k.clamp(0.0, 1.0) * steps.iter().sum::<f32>();
+    for (w, step) in points.windows(2).zip(&steps) {
+        if left <= *step && *step > 0.0 {
+            let f = left / step;
+            return Some((
+                w[0].0 + (w[1].0 - w[0].0) * f,
+                w[0].1 + (w[1].1 - w[0].1) * f,
+            ));
+        }
+        left -= step;
+    }
+    points.last().copied()
+}
+
+fn ease_out(k: f32) -> f32 {
+    1.0 - (1.0 - k.clamp(0.0, 1.0)).powi(3)
+}
+
+/// A glowing head at `trail[0]` with the rest of `trail` as its fading tail.
+fn comet(
+    trail: &[(f32, f32)],
+    radius: f32,
     color: Rgba,
-    at: Point<Pixels>,
-    anchor: Anchor,
-) -> (ShapedLine, Bounds<Pixels>) {
-    // SVG text collapses line breaks, and a line shaper takes none.
-    let text = text.replace(['\n', '\r'], " ");
-    let run = TextRun {
-        len: text.len(),
-        font: Font {
-            weight,
-            ..font(MONO)
-        },
-        color: color.into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
+    at: impl Fn((f32, f32)) -> Point<Pixels>,
+    ops: &mut Vec<Op>,
+) {
+    for (index, spot) in trail.iter().enumerate().skip(1).rev() {
+        let opacity = [0.0, 0.5, 0.3, 0.15][index.min(3)];
+        let r = radius * (1.0 - 0.18 * index as f32);
+        ops.push(Op::Quad(disc(
+            at(*spot),
+            r,
+            fade(color, opacity),
+            0.0,
+            color,
+        )));
+    }
+    let Some(head) = trail.first().map(|spot| at(*spot)) else {
+        return;
     };
-    let line =
-        window
-            .text_system()
-            .shape_line(SharedString::from(text), px(font_size), &[run], None);
-    let left = match anchor {
-        Anchor::Start => at.x,
-        Anchor::Middle => at.x - line.width / 2.0,
-        Anchor::End => at.x - line.width,
+    let glow = BoxShadow {
+        color: fade(color, 0.75).into(),
+        offset: point(px(0.0), px(0.0)),
+        blur_radius: px(10.0),
+        spread_radius: px(3.0),
     };
-    let bounds = Bounds::new(
-        point(left, at.y - line.ascent),
-        size(line.width, line.ascent + line.descent),
-    );
-    (line, bounds)
+    let box_ = Bounds::centered_at(head, size(px(radius * 2.0), px(radius * 2.0)));
+    ops.push(Op::Glow(box_, glow));
+    ops.push(Op::Quad(disc(head, radius, color, 0.0, color)));
+    ops.push(Op::Quad(disc(
+        head,
+        radius * 0.35,
+        rgb(0xffffff),
+        0.0,
+        color,
+    )));
 }
 
 struct Tooltip {
@@ -722,7 +577,7 @@ impl Render for Tooltip {
     }
 }
 
-/// The SVG `<title>`: a hint shown while the pointer rests on a node.
+/// The full `METHOD URL` of an endpoint whose path may be clipped in its row.
 fn tooltip(text: &str, t: &Tokens) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let (text, tokens) = (SharedString::from(text.to_owned()), *t);
     move |_, cx| {
@@ -731,216 +586,843 @@ fn tooltip(text: &str, t: &Tokens) -> impl Fn(&mut Window, &mut App) -> AnyView 
     }
 }
 
-/// Everything the `<svg>` shows.
-struct MapScene {
-    nodes: Vec<MapNode>,
-    hover: Option<String>,
-    centre_kind: &'static str,
-    centre_label: String,
-    tokens: Tokens,
+fn method_pill(method: &str, width: f32, t: &Tokens) -> Div {
+    let color = method_color(method, t);
+    div()
+        .flex_none()
+        .w(px(width))
+        .h(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .rounded(px(3.0))
+        .bg(fade(color, 0.17))
+        .text_color(color)
+        .font_weight(FontWeight::BOLD)
+        // OPTIONS and CONNECT do not fit the badge.
+        .child(
+            if method.len() > 6 {
+                method.get(..3).unwrap_or(method)
+            } else {
+                method
+            }
+            .to_owned(),
+        )
 }
 
-/// The `<svg>`: painted to fit its box as the viewBox does, with one transparent box
-/// over each node taking the pointer.
-fn map(scene: MapScene, view: Entity<ApiMapPanel>) -> impl IntoElement {
+/// The method squares of a folded group, in a dashed box where a method pill would be.
+fn method_squares(colors: Vec<Rgba>, width: f32, t: &Tokens) -> Div {
+    div()
+        .flex_none()
+        .w(px(width))
+        .h(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(3.0))
+        .rounded(px(3.0))
+        .border_1()
+        .border_dashed()
+        .border_color(t.theme.text_dim)
+        .children(
+            colors
+                .into_iter()
+                .take(4)
+                .map(|color| div().size(px(7.0)).rounded(px(1.5)).bg(color)),
+        )
+}
+
+/// A path in a slot of `budget` characters: the part a parent pill already shows is
+/// dim, and a path too long loses its front.
+fn path_text(path: &str, prefix: usize, budget: usize, t: &Tokens) -> Div {
+    let len = path.chars().count();
+    let (shown, dim) = if len > budget {
+        let cut = len + 1 - budget.max(1);
+        (clip(path, budget), 1 + prefix.saturating_sub(cut))
+    } else {
+        (path.to_owned(), prefix)
+    };
+    let at = shown
+        .char_indices()
+        .nth(dim)
+        .map_or(shown.len(), |(i, _)| i);
+    div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .child(
+            div()
+                .text_color(t.theme.text_dim)
+                .child(shown[..at].to_owned()),
+        )
+        .child(div().text_color(t.theme.text).child(shown[at..].to_owned()))
+}
+
+/// A bar of `sqrt(calls / max)` of its width, split by the calls of each part.
+fn call_bar(parts: Vec<(usize, Rgba)>, max: usize, t: &Tokens) -> Div {
+    let total: usize = parts.iter().map(|part| part.0).sum();
+    let filled = BAR_W * (total as f32 / max.max(1) as f32).sqrt().min(1.0);
+    div()
+        .flex_none()
+        .flex()
+        .w(px(BAR_W))
+        .h(px(4.0))
+        .rounded(px(2.0))
+        .overflow_hidden()
+        .bg(t.theme.border)
+        .children(parts.into_iter().map(|(calls, color)| {
+            div()
+                .h_full()
+                .w(px(filled * calls as f32 / total.max(1) as f32))
+                .bg(color)
+        }))
+}
+
+/// Up to three codes in their status colors; more than that shows two and a count.
+fn status_codes(codes: &[u16], t: &Tokens) -> Div {
+    let shown = if codes.len() > 3 { 2 } else { codes.len() };
+    div()
+        .flex_none()
+        .flex()
+        .gap(px(6.0))
+        .w(px(CODES_W))
+        .overflow_hidden()
+        .children(codes[..shown].iter().map(|&code| {
+            div()
+                .text_color(t.theme.http_status(Some(code)))
+                .child(code.to_string())
+        }))
+        .when(codes.len() > shown, |codes_box| {
+            codes_box.child(
+                div()
+                    .text_color(t.theme.text_dim)
+                    .child(format!("+{}", codes.len() - shown)),
+            )
+        })
+}
+
+fn calls_text(calls: usize, width: f32, color: Rgba) -> Div {
+    div()
+        .flex_none()
+        .w(px(width))
+        .flex()
+        .justify_end()
+        .text_color(color)
+        .child(grouped(calls))
+}
+
+fn on_open(el: Stateful<Div>, id: &str, panel: &Entity<ApiMapPanel>) -> Stateful<Div> {
+    let (id, panel) = (id.to_owned(), panel.clone());
+    el.cursor_pointer().on_click(move |_, _, cx| {
+        panel.update(cx, |this, cx| this.open_request(&id, cx));
+    })
+}
+
+fn on_toggle(
+    el: Stateful<Div>,
+    key: &str,
+    open: bool,
+    panel: &Entity<ApiMapPanel>,
+) -> Stateful<Div> {
+    let (key, panel) = (key.to_owned(), panel.clone());
+    el.cursor_pointer().on_click(move |_, _, cx| {
+        panel.update(cx, |this, cx| this.toggle_node(&key, open, cx));
+    })
+}
+
+fn on_hover_key(el: Stateful<Div>, key: &str, panel: &Entity<ApiMapPanel>) -> Stateful<Div> {
+    let (key, panel) = (key.to_owned(), panel.clone());
+    el.on_hover(move |hovered, _, cx| {
+        panel.update(cx, |this, cx| this.set_hover(&key, *hovered, cx));
+    })
+}
+
+/// Everything the map body draws: the picked site's endpoints and the calls in flight.
+struct Scene {
+    view: MapView,
+    domain: String,
+    /// The site's endpoints; a layout leaf's id is its index here.
+    eps: Vec<ApiEndpoint>,
+    overrides: HashMap<String, bool>,
+    hover: Option<String>,
+    pulses: Vec<Pulse>,
+    now: Instant,
+    scroll: ScrollHandle,
+    tokens: Tokens,
+    lang: Lang,
+}
+
+impl Scene {
+    fn leaf_of(&self, key: &str) -> Option<usize> {
+        self.eps.iter().position(|ep| ep.key == key)
+    }
+
+    fn elapsed(&self, pulse: &Pulse) -> Duration {
+        self.now.saturating_duration_since(pulse.start)
+    }
+}
+
+/// The map body: lays the view out for the box it gets, then paints the overlay of
+/// shapes and text boxes in it.
+fn map(scene: Scene, panel: Entity<ApiMapPanel>) -> impl IntoElement {
     canvas(
         move |bounds, window, cx| {
-            let (scale, left, top) =
-                fit(f32::from(bounds.size.width), f32::from(bounds.size.height));
-            let mut ops: Vec<Op> = Vec::new();
-            if scale <= 0.0 {
-                return (ops, None);
-            }
-            let at = |x: f64, y: f64| {
-                point(
-                    bounds.origin.x + px(left + x as f32 * scale),
-                    bounds.origin.y + px(top + y as f32 * scale),
-                )
+            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            let body = match scene.view {
+                MapView::Tree => tree_view(&scene, w, h, &panel),
+                MapView::Flow => flow_view(&scene, w, h, &panel),
             };
-            let s = |length: f64| length as f32 * scale;
-            let t = &scene.tokens;
-            let centre = at(CX, CY);
-            let total = scene.nodes.len();
-            let placed: Vec<Placed> = (0..total).map(|index| place(index, total)).collect();
-
-            let inner = two_rings(total).then_some(INNER_RING);
-            for radius in [Some(OUTER_RING), inner].into_iter().flatten() {
-                if let Some(path) = ring(centre, s(radius), scale) {
-                    ops.push(Op::Path(path, t.theme.border));
-                }
-            }
-
-            for (node, spot) in scene.nodes.iter().zip(&placed) {
-                let dimmed = scene.hover.as_ref().is_some_and(|key| *key != node.key);
-                let mut builder = PathBuilder::stroke(px(s(1.5)));
-                builder.move_to(centre);
-                builder.line_to(at(spot.x, spot.y));
-                if let Ok(path) = builder.build() {
-                    let opacity = if dimmed { 0.12 } else { 0.4 };
-                    ops.push(Op::Path(path, fade(node.color, opacity)));
-                }
-            }
-
-            // centre card: a 184 × 40 rect whose 1px stroke straddles its edge
-            ops.push(Op::Quad(quad(
-                Bounds::centered_at(centre, size(px(s(185.0)), px(s(41.0)))),
-                px(s(10.5)),
-                t.surface,
-                px(scale),
-                t.theme.border_2,
-                BorderStyle::Solid,
-            )));
-            let (kind, _) = text_at(
-                window,
-                scene.centre_kind,
-                s(9.0),
-                FontWeight::NORMAL,
-                t.theme.text_dim,
-                at(CX, CY - 3.0),
-                Anchor::Middle,
-            );
-            let (label, _) = text_at(
-                window,
-                &clip(&scene.centre_label, 24),
-                s(11.0),
-                FontWeight::SEMIBOLD,
-                t.theme.text,
-                at(CX, CY + 11.0),
-                Anchor::Middle,
-            );
-            for (line, y) in [(kind, CY - 3.0), (label, CY + 11.0)] {
-                let origin = point(centre.x - line.width / 2.0, at(CX, y).y - line.ascent);
-                ops.push(Op::Text(Box::new(line), origin));
-            }
-
-            let mut hits: Vec<Stateful<Div>> = Vec::new();
-            for (index, (node, spot)) in scene.nodes.iter().zip(&placed).enumerate() {
-                // The `<g>`'s opacity, applied to each shape in it.
-                let dimmed = scene.hover.as_ref().is_some_and(|key| *key != node.key);
-                let opacity = if dimmed { 0.3 } else { 1.0 };
-                let middle = at(spot.x, spot.y);
-
-                // r = 20 with a 1.6 stroke centered on it
-                let circle = disc(
-                    middle,
-                    s(NODE_RADIUS + 0.8),
-                    fade(t.surface, opacity),
-                    s(1.6),
-                    fade(node.color, opacity),
-                );
-                let mut area = circle.bounds;
-                ops.push(Op::Quad(circle));
-
-                let badge_size = if utf16_len(&node.badge) > 3 {
-                    8.5
-                } else {
-                    10.0
-                };
-                let (badge, badge_box) = text_at(
-                    window,
-                    &node.badge,
-                    s(badge_size),
-                    FontWeight::BOLD,
-                    fade(node.color, opacity),
-                    at(spot.x, spot.y + 3.0),
-                    Anchor::Middle,
-                );
-                ops.push(Op::Text(Box::new(badge), badge_box.origin));
-
-                if node.auth {
-                    // r = 6 with a 1.4 stroke
-                    ops.push(Op::Quad(disc(
-                        at(spot.x + 15.0, spot.y - 15.0),
-                        s(6.7),
-                        fade(t.chip_warn_text, opacity),
-                        s(1.4),
-                        fade(t.surface, opacity),
-                    )));
-                }
-
-                let anchor = spot.anchor();
-                let (tx, ty) = spot.label_origin();
-                let lines = [
-                    (&node.label, 10.5, t.theme.text, ty),
-                    (&node.meta, 9.0, t.theme.text_dim, ty + 12.0),
-                ];
-                for (text, font_size, color, baseline) in lines {
-                    let (line, line_box) = text_at(
-                        window,
-                        text,
-                        s(font_size),
-                        FontWeight::NORMAL,
-                        fade(color, opacity),
-                        at(tx, baseline),
-                        anchor,
-                    );
-                    area = area.union(&line_box);
-                    ops.push(Op::Text(Box::new(line), line_box.origin));
-                }
-
-                let (key, action) = (node.key.clone(), node.action.clone());
-                let (hover_view, click_view) = (view.clone(), view.clone());
-                hits.push(
-                    div()
-                        // Keyed by the node, not its place: a ring redrawn with other
-                        // nodes must not inherit the hover of the ones it replaced.
-                        .id(SharedString::from(format!("apimap-node:{}", node.key)))
-                        .debug_selector(|| format!("apimap-node-{index}"))
-                        .absolute()
-                        .left(area.origin.x - bounds.origin.x)
-                        .top(area.origin.y - bounds.origin.y)
-                        .w(area.size.width)
-                        .h(area.size.height)
-                        .cursor_pointer()
-                        // Where two nodes' boxes overlap, only the one drawn on top
-                        // takes the pointer, as with the SVG's shapes.
-                        .occlude()
-                        .tooltip(tooltip(&node.title, t))
-                        .on_hover(move |hovered, _, cx| {
-                            hover_view.update(cx, |this, cx| this.set_hover(&key, *hovered, cx));
-                        })
-                        .on_click(move |_, _, cx| {
-                            click_view.update(cx, |this, cx| this.activate(&action, cx));
-                        }),
-                );
-            }
-
             let mut overlay = div()
                 .relative()
                 .w(bounds.size.width)
                 .h(bounds.size.height)
-                .children(hits)
+                .text_size(px(TEXT))
+                .line_height(px(16.0))
+                .child(body)
                 .into_any_element();
             overlay.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
-            (ops, Some(overlay))
+            overlay
         },
-        |_, (ops, overlay): (Vec<Op>, Option<AnyElement>), window, cx| {
-            for op in ops {
-                match op {
-                    Op::Path(path, color) => window.paint_path(path, color),
-                    Op::Quad(quad) => window.paint_quad(quad),
-                    Op::Text(line, origin) => {
-                        let height = line.ascent + line.descent;
-                        // A glyph that cannot be drawn leaves a gap; nothing to recover.
-                        let _ = line.paint(origin, height, window, cx);
-                    }
-                }
-            }
-            if let Some(mut overlay) = overlay {
-                overlay.paint(window, cx);
-            }
-        },
+        |_, mut overlay, window, cx| overlay.paint(window, cx),
     )
     .size_full()
 }
 
+fn tree_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyElement {
+    let t = &s.tokens;
+    let leaves: Vec<tree_layout::Leaf> = s
+        .eps
+        .iter()
+        .enumerate()
+        .map(|(id, ep)| tree_layout::Leaf {
+            id,
+            host: host_of(ep),
+            method: ep.method.clone(),
+            path: ep.path.clone(),
+            count: ep.count,
+            statuses: ep.statuses.clone(),
+        })
+        .collect();
+    let lay = tree_layout::layout(&leaves, &s.domain, &s.overrides, w, h);
+
+    let links: Vec<(tree_layout::Link, Rgba)> = lay
+        .links
+        .iter()
+        .map(|link| {
+            let leaf = link.to_row.and_then(|row| match lay.rows[row].kind {
+                RowKind::Leaf { leaf, .. } => Some(leaf),
+                RowKind::Summary { .. } => None,
+            });
+            let color = match leaf {
+                Some(leaf) => fade(method_color(&s.eps[leaf].method, t), 0.5),
+                None => fade(t.theme.text_dim, 0.55),
+            };
+            (link.clone(), color)
+        })
+        .collect();
+
+    let mut heads = Vec::new();
+    let mut flashes: HashMap<usize, (Rgba, f32)> = HashMap::new();
+    for pulse in &s.pulses {
+        let Some(leaf) = s.leaf_of(&pulse.key) else {
+            continue;
+        };
+        let Some(row) = tree_layout::row_of_leaf(&lay, leaf) else {
+            continue;
+        };
+        let elapsed = s.elapsed(pulse);
+        if elapsed < PULSE_RUN {
+            let k = ease_out(elapsed.as_secs_f32() / PULSE_RUN.as_secs_f32());
+            let chain = tree_layout::chain(&lay, row);
+            let trail: Vec<(f32, f32)> = [0.0, 0.04, 0.08, 0.12]
+                .iter()
+                .filter_map(|back| along(&chain, k - back))
+                .collect();
+            heads.push((trail, method_color(&s.eps[leaf].method, t)));
+        } else if let Some(left) = (PULSE_RUN + PULSE_FLASH).checked_sub(elapsed) {
+            let k = left.as_secs_f32() / PULSE_FLASH.as_secs_f32();
+            flashes.insert(row, (t.theme.http_status(pulse.status), k));
+        }
+    }
+
+    let shapes = layer(move |origin| {
+        let at = |(x, y): (f32, f32)| point(origin.x + px(x), origin.y + px(y));
+        let mut ops = Vec::new();
+        for (link, color) in &links {
+            let c = tree_layout::curve(link.from, link.to);
+            let mut builder = PathBuilder::stroke(px(link.width));
+            if link.dashed {
+                builder = builder.dash_array(&[px(4.0), px(3.0)]);
+            }
+            builder.move_to(at(c[0]));
+            builder.cubic_bezier_to(at(c[3]), at(c[1]), at(c[2]));
+            if let Ok(path) = builder.build() {
+                ops.push(Op::Path(path, (*color).into()));
+            }
+        }
+        for (trail, color) in &heads {
+            comet(trail, 4.0, *color, at, &mut ops);
+        }
+        ops
+    });
+
+    let max = s.eps.iter().map(|ep| ep.count).max().unwrap_or(1);
+    let pills = lay.nodes.iter().map(|node| tree_pill(node, t, panel));
+    let rows = lay.rows.iter().enumerate().map(|(index, row)| {
+        tree_row(
+            index,
+            row,
+            &lay,
+            s,
+            max,
+            flashes.get(&index).copied(),
+            panel,
+        )
+    });
+    div()
+        .id("apimap-tree")
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(&s.scroll)
+        .child(
+            div()
+                .relative()
+                .w(px(w))
+                .h(px(lay.content_height))
+                .child(shapes)
+                .children(pills)
+                .children(rows),
+        )
+        .into_any_element()
+}
+
+fn tree_pill(node: &tree_layout::Node, t: &Tokens, panel: &Entity<ApiMapPanel>) -> Stateful<Div> {
+    let root = node.kind == NodeKind::Root;
+    let pill = div()
+        .id(SharedString::from(format!("apimap-node:{}", node.key)))
+        .debug_selector(|| format!("apimap-node-{}", node.key))
+        .absolute()
+        .left(px(node.x))
+        .top(px(node.y - 9.0))
+        .w(px(node.w))
+        .h(px(18.0))
+        .flex()
+        .items_center()
+        // the layout sizes pills with 7px each side, and the 1px border is part of that
+        .px(px(6.0))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .rounded(px(9.0))
+        .border_1()
+        .bg(t.surface)
+        .font_family(MONO);
+    if root {
+        return pill
+            .justify_center()
+            .border_color(t.accent_text)
+            .text_color(t.accent_text)
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(node.label.clone());
+    }
+    let marker = if node.folded { "▸" } else { "▾" };
+    let pill = pill
+        .border_color(t.theme.border_2)
+        .child(
+            div()
+                .flex_none()
+                .w(px(8.0))
+                .text_size(px(8.0))
+                .text_color(t.theme.text_dim)
+                .child(marker),
+        )
+        .child(div().min_w_0().overflow_hidden().child(node.label.clone()))
+        .child(
+            div()
+                .flex_none()
+                .ml(px(CHAR_W))
+                .text_color(t.theme.text_dim)
+                .child(node.endpoints.to_string()),
+        );
+    on_toggle(pill, &node.key, node.folded, panel)
+}
+
+fn tree_row(
+    index: usize,
+    row: &tree_layout::Row,
+    lay: &TreeLayout,
+    s: &Scene,
+    max: usize,
+    flash: Option<(Rgba, f32)>,
+    panel: &Entity<ApiMapPanel>,
+) -> Stateful<Div> {
+    let t = &s.tokens;
+    let fixed = METHOD_W + BAR_W + CALLS_W + CODES_W + 4.0 * SLOT_GAP;
+    let budget = ((lay.leaf_w - fixed).max(0.0) / CHAR_W).floor() as usize;
+    let key = match &row.kind {
+        RowKind::Leaf { leaf, .. } => s.eps[*leaf].key.clone(),
+        RowKind::Summary { node, .. } => node.clone(),
+    };
+    let hover_bg = t.theme.chrome_hover;
+    let el = div()
+        .id(SharedString::from(format!("apimap-row:{key}")))
+        .debug_selector(|| format!("apimap-row-{index}"))
+        .absolute()
+        .left(px(lay.leaf_x))
+        .top(px(row.y - lay.row_height / 2.0))
+        .w(px(lay.leaf_w))
+        .h(px(lay.row_height))
+        .flex()
+        .items_center()
+        .gap(px(SLOT_GAP))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .rounded(px(3.0))
+        .font_family(MONO)
+        .hover(move |style| style.bg(hover_bg))
+        .when_some(flash, |el, (color, k)| {
+            el.bg(linear_gradient(
+                90.,
+                linear_color_stop(fade(color, 0.34 * k), 0.),
+                linear_color_stop(fade(color, 0.), 0.75),
+            ))
+        });
+    let el = match &row.kind {
+        RowKind::Leaf { leaf, prefix_chars } => {
+            let ep = &s.eps[*leaf];
+            let color = method_color(&ep.method, t);
+            let title = format!("{} {}{}", ep.method, ep.origin, ep.path);
+            on_open(el, &ep.last_request_id, panel)
+                .tooltip(tooltip(&title, t))
+                .child(method_pill(&ep.method, METHOD_W, t))
+                .child(path_text(&ep.path, *prefix_chars, budget, t))
+                .child(call_bar(vec![(ep.count, color)], max, t))
+        }
+        RowKind::Summary {
+            node,
+            leaves,
+            methods,
+        } => {
+            let host = leaves
+                .first()
+                .map(|&leaf| host_of(&s.eps[leaf]))
+                .unwrap_or_default();
+            // a branch key is "b:" + host + its path; a folded host has no path of its own
+            let path = node
+                .strip_prefix("b:")
+                .and_then(|rest| rest.strip_prefix(host.as_str()));
+            let path = path.unwrap_or("");
+            let prefix = path
+                .chars()
+                .count()
+                .saturating_sub(lay.nodes[row.owner].label.chars().count());
+            let count = s
+                .lang
+                .t("apimap.endpoints")
+                .replace("{n}", &grouped(leaves.len()));
+            let room = budget.saturating_sub(count.chars().count() + 1);
+            let squares = methods.iter().map(|m| method_color(m, t)).collect();
+            let parts = leaves
+                .iter()
+                .map(|&leaf| (s.eps[leaf].count, method_color(&s.eps[leaf].method, t)))
+                .collect();
+            on_toggle(el, node, true, panel)
+                .child(method_squares(squares, METHOD_W, t))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(CHAR_W))
+                        .overflow_hidden()
+                        .when(!path.is_empty(), |line| {
+                            line.child(path_text(path, prefix, room, t))
+                        })
+                        .child(div().flex_none().text_color(t.theme.text_dim).child(count)),
+                )
+                .child(call_bar(parts, max, t))
+        }
+    };
+    el.child(calls_text(row.calls, CALLS_W, t.theme.text_2))
+        .child(status_codes(&row.statuses, t))
+}
+
+/// Which node `key` names in this layout.
+fn hover_of(lay: &FlowLayout, key: &str) -> Option<Hover> {
+    let host = lay.hosts.iter().position(|n| n.key == key).map(Hover::Host);
+    host.or_else(|| lay.rows.iter().position(|n| n.key == key).map(Hover::Row))
+        .or_else(|| {
+            lay.statuses
+                .iter()
+                .position(|n| n.key == key)
+                .map(Hover::Status)
+        })
+}
+
+/// A closed band: top edge across, down the far end, bottom edge back.
+fn ribbon(
+    r: &flow_layout::Ribbon,
+    at: impl Fn((f32, f32)) -> Point<Pixels>,
+) -> Option<Path<Pixels>> {
+    // a band thinner than a pixel would vanish, so it is drawn a pixel thick
+    let band = |(x, top, bottom): (f32, f32, f32)| {
+        let grow = (1.0 - (bottom - top)).max(0.0) / 2.0;
+        (x, top - grow, bottom + grow)
+    };
+    let ((x0, a0, b0), (x1, a1, b1)) = (band(r.from), band(r.to));
+    let mid = (x0 + x1) / 2.0;
+    let mut builder = PathBuilder::fill();
+    builder.move_to(at((x0, a0)));
+    builder.cubic_bezier_to(at((x1, a1)), at((mid, a0)), at((mid, a1)));
+    builder.line_to(at((x1, b1)));
+    builder.cubic_bezier_to(at((x0, b0)), at((mid, b1)), at((mid, b0)));
+    builder.close();
+    builder.build().ok()
+}
+
+fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyElement {
+    let t = &s.tokens;
+    let leaves: Vec<flow_layout::Leaf> = s
+        .eps
+        .iter()
+        .enumerate()
+        .map(|(id, ep)| flow_layout::Leaf {
+            id,
+            host: host_of(ep),
+            method: ep.method.clone(),
+            path: ep.path.clone(),
+            count: ep.count,
+            status_counts: ep.status_counts.clone(),
+        })
+        .collect();
+    let lay = flow_layout::layout(&leaves, w, h);
+    let hover = s.hover.as_deref().and_then(|key| hover_of(&lay, key));
+    let (lit, keys) = hover
+        .map(|h| flow_layout::related(&lay, &h))
+        .unwrap_or_default();
+    let opacity = |key: &str| match hover {
+        Some(_) if !keys.iter().any(|k| k == key) => 0.35,
+        _ => 1.0,
+    };
+    let row_color = |row: &flow_layout::Row| {
+        if row.more {
+            t.theme.text_dim
+        } else {
+            method_color(&s.eps[row.leaves[0]].method, t)
+        }
+    };
+
+    let bands: Vec<(flow_layout::Ribbon, Rgba, Rgba, f32)> = lay
+        .ribbons
+        .iter()
+        .enumerate()
+        .map(|(index, r)| {
+            let row = row_color(&lay.rows[r.row]);
+            let (from, to) = match (r.stage, r.status) {
+                (Stage::RowToStatus, Some(status)) => {
+                    (row, t.theme.http_status(Some(lay.statuses[status].code)))
+                }
+                _ => (t.theme.text_dim, row),
+            };
+            let alpha = match hover {
+                None => 0.35,
+                Some(_) if lit.contains(&index) => 0.8,
+                Some(_) => 0.07,
+            };
+            (r.clone(), from, to, alpha)
+        })
+        .collect();
+
+    let mut dots = Vec::new();
+    let mut bumps: HashMap<usize, f32> = HashMap::new();
+    for pulse in &s.pulses {
+        let Some(leaf) = s.leaf_of(&pulse.key) else {
+            continue;
+        };
+        let path = flow_layout::particle_path(&lay, leaf, pulse.status);
+        let Some(row) = lay.rows.iter().position(|r| r.leaves.contains(&leaf)) else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let elapsed = s.elapsed(pulse).as_secs_f32();
+        // each ribbon takes the same time, so the row is reached when the first one ends
+        let leg = PARTICLE_RUN.as_secs_f32() / path.len() as f32;
+        let since_row = elapsed - leg;
+        if (0.0..COUNT_BUMP.as_secs_f32()).contains(&since_row) {
+            bumps.insert(row, 1.0 - since_row / COUNT_BUMP.as_secs_f32());
+        }
+        if elapsed >= PARTICLE_RUN.as_secs_f32() {
+            continue;
+        }
+        let ride = |time: f32| {
+            let time = time.max(0.0);
+            let i = ((time / leg) as usize).min(path.len() - 1);
+            bezier(&path[i], ((time - i as f32 * leg) / leg).min(1.0))
+        };
+        let trail =
+            [0.0, 0.03, 0.06, 0.09].map(|back| ride(elapsed - back * PARTICLE_RUN.as_secs_f32()));
+        let color = match ((elapsed / leg) as usize, pulse.status) {
+            (1, status @ Some(_)) => t.theme.http_status(status),
+            _ => method_color(&s.eps[leaf].method, t),
+        };
+        dots.push((trail.to_vec(), color));
+    }
+
+    let shapes = layer(move |origin| {
+        let at = |(x, y): (f32, f32)| point(origin.x + px(x), origin.y + px(y));
+        let mut ops = Vec::new();
+        for (r, from, to, alpha) in &bands {
+            if let Some(path) = ribbon(r, at) {
+                let fill = linear_gradient(
+                    90.,
+                    linear_color_stop(fade(*from, *alpha), 0.),
+                    linear_color_stop(fade(*to, *alpha), 1.),
+                );
+                ops.push(Op::Path(path, fill));
+            }
+        }
+        for (trail, color) in &dots {
+            comet(trail, 3.0, *color, at, &mut ops);
+        }
+        ops
+    });
+
+    let mut boxes: Vec<AnyElement> = Vec::new();
+    if let (true, Some(host), Some(row), Some(status)) = (
+        lay.header,
+        lay.hosts.first(),
+        lay.rows.first(),
+        lay.statuses.first(),
+    ) {
+        let head = |x: f32, width: f32, key: &'static str| {
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(2.0))
+                .w(px(width))
+                .text_color(t.theme.text_dim)
+                .child(s.lang.t(key))
+        };
+        boxes.push(head(host.x, host.w, "apimap.col.host").into_any_element());
+        boxes.push(head(row.x + 4.0, 200.0, "apimap.col.endpoint").into_any_element());
+        let calls = head(row.x + row.w - 124.0, 120.0, "apimap.col.calls")
+            .flex()
+            .justify_end();
+        boxes.push(calls.into_any_element());
+        boxes.push(head(status.x, status.w, "apimap.col.status").into_any_element());
+    }
+
+    for (index, host) in lay.hosts.iter().enumerate() {
+        let label = match host.folded {
+            0 => host.label.clone(),
+            n => s.lang.t("apimap.moreHosts").replace("{n}", &n.to_string()),
+        };
+        let endpoints = s
+            .lang
+            .t("apimap.endpoints")
+            .replace("{n}", &grouped(host.endpoints));
+        let slab = div()
+            .id(SharedString::from(format!("apimap-host:{}", host.key)))
+            .debug_selector(|| format!("apimap-host-{index}"))
+            .absolute()
+            .left(px(host.x))
+            .top(px(host.y))
+            .w(px(host.w))
+            .h(px(host.h))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .px(px(8.0))
+            .overflow_hidden()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(t.theme.border_2)
+            .bg(t.surface)
+            .opacity(opacity(&host.key))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(MONO)
+                            .text_color(t.theme.text_2)
+                            .child(grouped(host.calls)),
+                    ),
+            )
+            .when(host.h >= 36.0, |slab| {
+                slab.child(
+                    div()
+                        .truncate()
+                        .text_color(t.theme.text_dim)
+                        .child(endpoints),
+                )
+            });
+        boxes.push(on_hover_key(slab, &host.key, panel).into_any_element());
+    }
+
+    for (index, row) in lay.rows.iter().enumerate() {
+        let count = mix(
+            t.theme.text_2,
+            t.theme.text,
+            bumps.get(&index).copied().unwrap_or(0.0),
+        );
+        let budget = ((row.w - 114.0).max(0.0) / CHAR_W).floor() as usize;
+        let el = div()
+            .id(SharedString::from(format!("apimap-flow-row:{}", row.key)))
+            .debug_selector(|| format!("apimap-flow-row-{index}"))
+            .absolute()
+            .left(px(row.x))
+            .top(px(row.y))
+            .w(px(row.w))
+            .h(px(row.h))
+            .flex()
+            .items_center()
+            .gap(px(SLOT_GAP))
+            .px(px(4.0))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .font_family(MONO)
+            .opacity(opacity(&row.key));
+        let el = on_hover_key(el, &row.key, panel);
+        let el = if row.more {
+            let squares = METHODS
+                .iter()
+                .filter(|m| row.leaves.iter().any(|&leaf| s.eps[leaf].method == **m))
+                .map(|m| method_color(m, t))
+                .collect();
+            let more = s
+                .lang
+                .t("apimap.more")
+                .replace("{n}", &grouped(row.leaves.len()));
+            el.child(method_squares(squares, 50.0, t)).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(t.theme.text_dim)
+                    .child(more),
+            )
+        } else {
+            let ep = &s.eps[row.leaves[0]];
+            let title = format!("{} {}{}", ep.method, ep.origin, ep.path);
+            let hover_bg = t.theme.chrome_hover;
+            on_open(el, &ep.last_request_id, panel)
+                .hover(move |style| style.bg(hover_bg))
+                .tooltip(tooltip(&title, t))
+                .child(method_pill(&ep.method, 50.0, t))
+                .child(path_text(&ep.path, 0, budget, t))
+        };
+        boxes.push(
+            el.child(calls_text(row.calls, 40.0, count))
+                .into_any_element(),
+        );
+    }
+
+    for (index, status) in lay.statuses.iter().enumerate() {
+        let color = t.theme.http_status(Some(status.code));
+        let label = if status.class_only {
+            format!("{}xx", status.code / 100)
+        } else {
+            status.code.to_string()
+        };
+        let slab = div()
+            .id(SharedString::from(format!("apimap-status:{}", status.key)))
+            .debug_selector(|| format!("apimap-status-{index}"))
+            .absolute()
+            .left(px(status.x))
+            .top(px(status.y))
+            .w(px(status.w))
+            .h(px(status.h))
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(6.0))
+            .overflow_hidden()
+            .rounded(px(4.0))
+            .bg(fade(color, 0.14))
+            .border_1()
+            .border_color(fade(color, 0.5))
+            .font_family(MONO)
+            .opacity(opacity(&status.key))
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(color)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .text_color(t.theme.text_2)
+                    .child(grouped(status.calls)),
+            );
+        boxes.push(on_hover_key(slab, &status.key, panel).into_any_element());
+    }
+
+    div()
+        .relative()
+        .size_full()
+        .child(shapes)
+        .children(boxes)
+        .into_any_element()
+}
+
 // ── View ────────────────────────────────────────────────────────────────────
+
+/// How the map draws the site.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MapView {
+    /// Site, host and path branches down to one row per endpoint.
+    Tree,
+    /// Ribbons from host to endpoint to status code, as thick as the calls.
+    #[default]
+    Flow,
+}
+
+impl MapView {
+    /// The value the host stores.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MapView::Tree => "tree",
+            MapView::Flow => "flow",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "tree" => Some(MapView::Tree),
+            "flow" => Some(MapView::Flow),
+            _ => None,
+        }
+    }
+}
 
 /// What the panel asks of the rest of the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiMapEvent {
     /// Open this request's detail (`openDetail` in the component).
     OpenRequest(String),
+    /// The user switched the view; the host keeps it for next time.
+    ViewChanged(MapView),
+}
+
+/// One call on its way across the map.
+#[derive(Clone, Debug)]
+struct Pulse {
+    key: String,
+    status: Option<u16>,
+    start: Instant,
 }
 
 pub struct ApiMapPanel {
@@ -951,10 +1433,16 @@ pub struct ApiMapPanel {
     endpoints: Vec<ApiEndpoint>,
     /// The domain chosen in the select.
     picked: Option<String>,
-    /// The host drilled into.
-    focus: Option<String>,
-    /// Key of the node under the pointer.
+    view: MapView,
+    /// Tree nodes the user opened (true) or folded (false), by node key.
+    overrides: HashMap<String, bool>,
+    /// Key of the Flow node under the pointer.
     hover: Option<String>,
+    /// Calls being animated, oldest first.
+    pulses: Vec<Pulse>,
+    /// The first refresh takes in what was captured before the panel existed, unanimated.
+    primed: bool,
+    tree_scroll: ScrollHandle,
     menu_open: bool,
     lang: Lang,
     theme_mode: ThemeMode,
@@ -965,6 +1453,7 @@ impl EventEmitter<ApiMapEvent> for ApiMapPanel {}
 impl ApiMapPanel {
     pub fn new(
         store: Arc<Mutex<TrafficStore>>,
+        view: MapView,
         lang: Lang,
         theme_mode: ThemeMode,
         cx: &mut Context<Self>,
@@ -974,8 +1463,12 @@ impl ApiMapPanel {
             map: EndpointMap::default(),
             endpoints: Vec::new(),
             picked: None,
-            focus: None,
+            view,
+            overrides: HashMap::new(),
             hover: None,
+            pulses: Vec::new(),
+            primed: false,
+            tree_scroll: ScrollHandle::new(),
             menu_open: false,
             lang,
             theme_mode,
@@ -995,10 +1488,54 @@ impl ApiMapPanel {
         let Ok(store) = self.store.lock() else {
             return;
         };
-        self.map.apply(&store);
+        let arrivals = self.map.apply(&store);
         drop(store);
         self.endpoints = self.map.sorted();
+        if std::mem::replace(&mut self.primed, true) {
+            self.launch(arrivals);
+        }
         cx.notify();
+    }
+
+    /// Start a pulse or particle for each new call on the site shown.
+    fn launch(&mut self, arrivals: Vec<Arrival>) {
+        let (run, cap) = match self.view {
+            MapView::Tree => (PULSE_RUN, MAX_PULSES),
+            MapView::Flow => (PARTICLE_RUN, MAX_PARTICLES),
+        };
+        let domain = self.current_domain();
+        let now = Instant::now();
+        // refreshes come in while the panel is hidden too, and only a render prunes otherwise
+        self.prune(now);
+        for arrival in arrivals {
+            let shown = self.endpoints.iter().any(|ep| {
+                ep.key == arrival.key && domain.as_deref() == Some(domain_of(ep).as_str())
+            });
+            let age = |pulse: &Pulse| now.saturating_duration_since(pulse.start);
+            let flying = self.pulses.iter().filter(|p| age(p) < run).count();
+            // a call made while the last one is still in its first half rides with it
+            let merged = self
+                .pulses
+                .iter()
+                .any(|p| p.key == arrival.key && age(p) < run / 2);
+            if shown && !merged && flying < cap {
+                self.pulses.push(Pulse {
+                    key: arrival.key,
+                    status: arrival.status,
+                    start: now,
+                });
+            }
+        }
+    }
+
+    /// Drop the pulses that are done moving.
+    fn prune(&mut self, now: Instant) {
+        let life = match self.view {
+            MapView::Tree => PULSE_RUN + PULSE_FLASH,
+            MapView::Flow => PARTICLE_RUN + COUNT_BUMP,
+        };
+        self.pulses
+            .retain(|pulse| now.saturating_duration_since(pulse.start) < life);
     }
 
     fn current_domain(&self) -> Option<String> {
@@ -1006,19 +1543,31 @@ impl ApiMapPanel {
     }
 
     /// The select's `onChange`: it fires only when the value changes, so choosing the
-    /// domain already shown keeps the open host.
+    /// domain already shown keeps its folds.
     pub fn select_domain(&mut self, domain: &str, cx: &mut Context<Self>) {
         self.menu_open = false;
         if self.current_domain().as_deref() != Some(domain) {
             self.picked = Some(domain.to_owned());
-            self.focus = None;
+            self.overrides.clear();
+            self.pulses.clear();
+            self.hover = None;
         }
         cx.notify();
     }
 
-    /// Drill into a host, or with `None` go back to the ring of hosts.
-    pub fn set_focus(&mut self, host: Option<String>, cx: &mut Context<Self>) {
-        self.focus = host;
+    pub fn set_view(&mut self, view: MapView, cx: &mut Context<Self>) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        self.hover = None;
+        cx.emit(ApiMapEvent::ViewChanged(view));
+        cx.notify();
+    }
+
+    /// Open (`true`) or fold a tree node, and keep it so until the domain changes.
+    fn toggle_node(&mut self, key: &str, open: bool, cx: &mut Context<Self>) {
+        self.overrides.insert(key.to_owned(), open);
         cx.notify();
     }
 
@@ -1035,16 +1584,11 @@ impl ApiMapPanel {
         cx.notify();
     }
 
-    fn activate(&mut self, action: &NodeAction, cx: &mut Context<Self>) {
-        match action {
-            NodeAction::Focus(host) => self.set_focus(Some(host.clone()), cx),
-            NodeAction::OpenRequest(id) => {
-                // the entry may have scrolled out of the 500-row ring buffer
-                let known = self.store.lock().is_ok_and(|store| store.get(id).is_some());
-                if known {
-                    cx.emit(ApiMapEvent::OpenRequest(id.clone()));
-                }
-            }
+    fn open_request(&mut self, id: &str, cx: &mut Context<Self>) {
+        // the entry may have scrolled out of the 500-row ring buffer
+        let known = self.store.lock().is_ok_and(|store| store.get(id).is_some());
+        if known {
+            cx.emit(ApiMapEvent::OpenRequest(id.to_owned()));
         }
     }
 
@@ -1160,11 +1704,51 @@ impl ApiMapPanel {
             .children(options);
         select.child(deferred(menu).with_priority(1))
     }
+
+    /// The Tree and Flow buttons at the toolbar's right.
+    fn view_toggle(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let button = |view: MapView, label: &'static str| {
+            let on = self.view == view;
+            let (hover, text) = (t.theme.chrome_hover, t.theme.text);
+            div()
+                .id(SharedString::from(format!("apimap-view-{}", view.as_str())))
+                .debug_selector(|| format!("apimap-view-{}", view.as_str()))
+                .px(px(8.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .when(on, |button| button.bg(t.theme.surface_3).text_color(text))
+                .when(!on, |button| {
+                    button
+                        .text_color(t.theme.text_dim)
+                        .hover(move |style| style.bg(hover).text_color(text))
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_view(view, cx)))
+                .child(self.lang.t(label))
+        };
+        div()
+            .flex()
+            .flex_none()
+            .h(px(19.0))
+            .overflow_hidden()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(t.theme.border_2)
+            .child(button(MapView::Flow, "apimap.view.flow"))
+            .child(button(MapView::Tree, "apimap.view.tree"))
+    }
 }
 
 impl Render for ApiMapPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Tokens::resolve(self.theme_mode, window);
+        let now = Instant::now();
+        self.prune(now);
+        // frames only while something moves: an idle map draws none
+        if !self.pulses.is_empty() {
+            window.request_animation_frame();
+        }
         let domains = domains(&self.endpoints);
         let Some(domain) = pick_domain(self.picked.as_deref(), &domains) else {
             // `.panel-empty`
@@ -1177,39 +1761,37 @@ impl Render for ApiMapPanel {
                 // `line-height: normal` of the system font at 11px.
                 .line_height(px(13.0))
                 .text_color(t.theme.text_dim)
-                .child(EMPTY);
+                .child(self.lang.t("apimap.empty"));
         };
-        let hosts = hosts(&self.endpoints, domain);
-        let host = pick_host(self.focus.as_deref(), &hosts);
-        let nodes = nodes(domain, host.as_deref(), &hosts, &t);
-        let status = status_text(
-            host.as_deref(),
-            nodes.len(),
-            hosts.len(),
-            &self.endpoints,
-            domain,
-        );
-
-        let legend = match &host {
-            Some(_) => ["GET", "POST"]
-                .into_iter()
-                .map(|method| {
+        let groups = hosts(&self.endpoints, domain);
+        let calls: usize = groups.iter().map(|group| group.hits).sum();
+        let chip = |text: String| {
+            div()
+                .flex_none()
+                .px(px(6.0))
+                .rounded(px(4.0))
+                .bg(t.theme.surface_2)
+                .text_color(t.theme.text_2)
+                .child(text)
+        };
+        let hosts_text = self
+            .lang
+            .t("apimap.hosts")
+            .replace("{n}", &grouped(groups.len()));
+        let calls_text = self.lang.t("apimap.calls").replace("{n}", &grouped(calls));
+        let legend = METHODS.into_iter().map(|method| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .size(px(8.0))
-                                .rounded(px(2.0))
-                                .bg(method_color(method, &t)),
-                        )
-                        .child(method)
-                })
-                .collect(),
-            None => vec![div().child(HINT)],
-        };
-        let (ghost_hover, text) = (t.theme.chrome_hover, t.theme.text);
+                        .size(px(8.0))
+                        .rounded(px(2.0))
+                        .bg(method_color(method, &t)),
+                )
+                .child(method)
+        });
         // `.panel-toolbar`
         let toolbar = div()
             .flex()
@@ -1223,28 +1805,8 @@ impl Render for ApiMapPanel {
             .text_size(px(11.0))
             .line_height(px(13.0))
             .child(self.domain_select(&domains, domain, &t, cx))
-            .when(host.is_some() && hosts.len() > 1, |bar| {
-                bar.child(
-                    // `.btn-ghost`
-                    div()
-                        .id("apimap-all-hosts")
-                        .debug_selector(|| "apimap-all-hosts".into())
-                        .flex_none()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(t.theme.text_2)
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(ghost_hover).text_color(text))
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.set_focus(None, cx)),
-                        )
-                        .child(self.lang.t("panel.allHosts")),
-                )
-            })
-            .child(div().opacity(0.6).child(status))
+            .child(chip(hosts_text))
+            .child(chip(calls_text))
             // `margin-left: auto` on the legend. Taffy drops the row's gaps once an
             // item has an auto margin, so a spacer pushes the legend right instead.
             .child(div().flex_1())
@@ -1256,17 +1818,23 @@ impl Render for ApiMapPanel {
                     .gap(px(10.0))
                     .opacity(0.6)
                     .children(legend),
-            );
+            )
+            .child(self.view_toggle(&t, cx));
 
-        let scene = MapScene {
-            centre_kind: if host.is_some() { "HOST" } else { "DOMAIN" },
-            centre_label: match &host {
-                Some(host) => sub_label(host, domain),
-                None => domain.to_owned(),
-            },
-            nodes,
+        let scene = Scene {
+            view: self.view,
+            domain: domain.to_owned(),
+            eps: groups
+                .iter()
+                .flat_map(|group| group.eps.iter().map(|ep| (*ep).clone()))
+                .collect(),
+            overrides: self.overrides.clone(),
             hover: self.hover.clone(),
+            pulses: self.pulses.clone(),
+            now,
+            scroll: self.tree_scroll.clone(),
             tokens: t,
+            lang: self.lang,
         };
         div()
             .size_full()
@@ -1322,7 +1890,7 @@ mod tests {
         endpoints.iter().map(|ep| ep.key.as_str()).collect()
     }
 
-    // ── colors ──────────────────────────────────────────────────────────────
+    // ── colors and text ─────────────────────────────────────────────────────
 
     #[test]
     fn each_method_has_fixed_color_and_unknown_method_uses_dim_text() {
@@ -1338,7 +1906,60 @@ mod tests {
         assert_eq!(method_color("", &Tokens::dark()), Theme::dark().text_dim);
     }
 
-    // ── host, domain, labels ────────────────────────────────────────────────
+    #[test]
+    fn long_text_keeps_only_its_tail_after_ellipsis() {
+        assert_eq!(clip("/v1/users", 26), "/v1/users");
+        let exact = "a".repeat(26);
+        assert_eq!(clip(&exact, 26), exact);
+        let clipped = clip("/v1/recommendations/personalized/for-you/today", 26);
+        assert_eq!(clipped, "…ersonalized/for-you/today");
+        assert_eq!(clipped.chars().count(), 26);
+        assert_eq!(clip("abcdef", 3), "…ef");
+        assert_eq!(clip("😀😀😀😀", 3), "…😀😀");
+        assert_eq!(clip("abc", 0), "…");
+        assert_eq!(clip("", 24), "");
+    }
+
+    #[test]
+    fn large_counts_get_thousands_separators() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_000), "1,000");
+        assert_eq!(grouped(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn view_names_round_trip_and_unknown_names_are_none() {
+        for view in [MapView::Tree, MapView::Flow] {
+            assert_eq!(MapView::parse(view.as_str()), Some(view));
+        }
+        assert_eq!(MapView::parse("ring"), None);
+        assert_eq!(MapView::default(), MapView::Flow);
+    }
+
+    #[test]
+    fn along_measures_the_chain_by_length() {
+        let straight = |from: (f32, f32), to: (f32, f32)| -> Cubic {
+            let at = |k: f32| (from.0 + (to.0 - from.0) * k, from.1 + (to.1 - from.1) * k);
+            [from, at(1.0 / 3.0), at(2.0 / 3.0), to]
+        };
+        // ten long, then thirty long: a quarter of the way is still on the first
+        let chain = [
+            straight((0.0, 0.0), (10.0, 0.0)),
+            straight((10.0, 0.0), (40.0, 0.0)),
+        ];
+        let near = |a: Option<(f32, f32)>, b: (f32, f32)| {
+            a.is_some_and(|a| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3)
+        };
+        assert!(near(along(&chain, 0.0), (0.0, 0.0)));
+        assert!(near(along(&chain, 0.25), (10.0, 0.0)));
+        assert!(near(along(&chain, 0.5), (20.0, 0.0)));
+        assert!(near(along(&chain, 1.0), (40.0, 0.0)));
+        assert!(near(along(&chain, 7.0), (40.0, 0.0)));
+        assert_eq!(along(&[], 0.5), None);
+    }
+
+    // ── host and domain ─────────────────────────────────────────────────────
 
     #[test]
     fn uses_host_as_is_when_present() {
@@ -1351,134 +1972,38 @@ mod tests {
     }
 
     #[test]
-    fn without_host_strips_scheme_and_port_from_origin() {
+    fn without_host_strips_scheme_and_keeps_port() {
         let from = |origin: &str| host_of(&endpoint("GET", origin, "/", 1));
         assert_eq!(from("https://api.example.com"), "api.example.com");
-        assert_eq!(from("http://localhost:8777"), "localhost");
-        assert_eq!(from("https://shop.co.kr:8443"), "shop.co.kr");
-        assert_eq!(from("http://[::1]:3000"), "[::1]");
-        // Only http and https are stripped, and only a numeric port.
-        assert_eq!(from("ws://a.test:9"), "ws://a.test");
-        assert_eq!(from("HTTPS://a.test"), "HTTPS://a.test");
-        assert_eq!(from("https://a.test:"), "a.test:");
-        assert_eq!(from("https://a.test:80b"), "a.test:80b");
+        assert_eq!(from("http://127.0.0.1:8777"), "127.0.0.1:8777");
+        assert_eq!(from("https://shop.co.kr:8443"), "shop.co.kr:8443");
+        assert_eq!(from("http://[::1]:3000"), "[::1]:3000");
+        // Only http and https are stripped.
+        assert_eq!(from("ws://a.test:9"), "ws://a.test:9");
         assert_eq!(from("null"), "null");
         assert_eq!(from(""), "");
-        // What the component's function returns under bun: the scheme goes once, the
-        // port must be ASCII digits, and `$` does not match before a line break.
-        assert_eq!(from("https://:80"), "");
-        assert_eq!(from("a:1:2"), "a:1");
-        assert_eq!(from("http://http://x:1"), "http://x");
-        assert_eq!(from("https://a.test:٣"), "a.test:٣");
-        assert_eq!(from("https://a.test:80\n"), "a.test:80\n");
     }
 
     #[test]
-    fn base_domain_is_last_two_labels() {
-        assert_eq!(base_domain("mail.naver.com"), "naver.com");
-        assert_eq!(base_domain("a.b.c.example.org"), "example.org");
-        assert_eq!(base_domain("example.com"), "example.com");
-        assert_eq!(base_domain("localhost"), "localhost");
-        assert_eq!(base_domain(""), "");
-    }
-
-    #[test]
-    fn second_label_of_public_suffix_is_included_in_domain() {
-        assert_eq!(base_domain("api.shop.co.kr"), "shop.co.kr");
-        assert_eq!(base_domain("mail.naver.co.kr"), "naver.co.kr");
-        assert_eq!(base_domain("www.example.com.au"), "example.com.au");
-        // Three labels and nothing in front: the whole host is the domain.
-        assert_eq!(base_domain("shop.co.kr"), "shop.co.kr");
-        // A long TLD is not a country code: `co` is then the site's own name.
-        assert_eq!(base_domain("api.co.info"), "co.info");
-        // The set is matched as written, lowercase.
-        assert_eq!(base_domain("api.shop.CO.kr"), "CO.kr");
-    }
-
-    #[test]
-    fn ip_address_is_cut_by_same_label_rules() {
-        // The component has no special case for addresses.
-        assert_eq!(base_domain("127.0.0.1"), "0.1");
-        assert_eq!(sub_label("127.0.0.1", "0.1"), "127.0");
-    }
-
-    #[test]
-    fn sub_label_is_part_before_base_domain_and_apex_is_at_sign() {
-        assert_eq!(sub_label("mail.naver.com", "naver.com"), "mail");
-        assert_eq!(
-            sub_label("cdn.assets.example.com", "example.com"),
-            "cdn.assets"
-        );
-        assert_eq!(sub_label("example.com", "example.com"), "@");
-        assert_eq!(sub_label("", ""), "@");
-    }
-
-    #[test]
-    fn sub_label_cuts_by_length_only_like_slice() {
-        // An empty base still costs the separator's one character.
-        assert_eq!(sub_label("abcdef", ""), "abcde");
-        // A base longer than the host: the negative end counts from the end.
-        assert_eq!(sub_label("abcdef", "xyz1234"), "abcd");
-        assert_eq!(sub_label("ab", "abcdef"), "");
-        assert_eq!(sub_label("abc", "abcd"), "a");
-        // Lengths are UTF-16 units: "😀" is two.
-        assert_eq!(sub_label("😀a.b", "b"), "😀a");
-        assert_eq!(sub_label("a😀", "xx"), "");
-    }
-
-    #[test]
-    fn long_text_keeps_only_its_tail_after_ellipsis() {
-        assert_eq!(clip("/v1/users", 26), "/v1/users");
-        let exact = "a".repeat(26);
-        assert_eq!(clip(&exact, 26), exact);
-        let long = "/v1/recommendations/personalized/for-you/today";
-        let clipped = clip(long, 26);
-        assert_eq!(clipped, "…ersonalized/for-you/today");
-        assert_eq!(utf16_len(&clipped), 26);
-        assert_eq!(clip("abcdef", 3), "…ef");
-        assert_eq!(clip("", 24), "");
-    }
-
-    #[test]
-    fn clip_length_is_in_utf16_units() {
-        // Four emoji are eight units: not over 8, so untouched.
-        assert_eq!(clip("😀😀😀😀", 8), "😀😀😀😀");
-        // Over 5: the last four units are two emoji.
-        assert_eq!(clip("😀😀😀😀", 5), "…😀😀");
-        // A cut through a pair leaves the pair out.
-        assert_eq!(clip("😀😀😀😀", 4), "…😀");
-        // slice(-0) keeps everything.
-        assert_eq!(clip("abc", 1), "…abc");
-        // n = 0 makes the slice start at 1 (bun: clip('abc', 0) === '…bc').
-        assert_eq!(clip("abc", 0), "…bc");
-        assert_eq!(clip("", 0), "");
-    }
-
-    #[test]
-    fn host_with_empty_labels_is_cut_exactly_like_split_and_slice() {
-        // Expected values are what the component's functions return under bun.
-        let cases = [
-            ("a.test.", "test."),
-            ("[::1]", "[::1]"),
-            ("..", "."),
-            ("a..b", ".b"),
-            ("x.co.kr", "x.co.kr"),
-            ("co.kr", "co.kr"),
-            (".co.kr", ".co.kr"),
-            // An empty TLD is "short", so `com` before it counts as a public suffix.
-            ("a.b.com.", "b.com."),
-            ("x.com.com", "x.com.com"),
-            ("www.gov.uk", "www.gov.uk"),
-            ("x.y.gov.uk", "y.gov.uk"),
-            // "Short" is at most three UTF-16 units: "😀" is two, "😀x" three.
-            ("a.b.co.한국어", "b.co.한국어"),
-            ("a.b.co.😀x", "b.co.😀x"),
-            ("a.b.co.😀xy", "co.😀xy"),
+    fn ports_of_one_machine_are_separate_hosts_of_localhost() {
+        let endpoints = vec![
+            endpoint("GET", "http://127.0.0.1:8777", "/a", 1),
+            endpoint("GET", "http://127.0.0.1:8779", "/b", 1),
+            endpoint("GET", "http://localhost:3000", "/c", 1),
+            endpoint("GET", "http://10.0.0.5:80", "/d", 1),
         ];
-        for (host, base) in cases {
-            assert_eq!(base_domain(host), base, "{host}");
-        }
-        assert_eq!(sub_label("a.test.", "test."), "a");
+        assert_eq!(
+            domains(&endpoints),
+            [("localhost".to_owned(), 3), ("10.0.0.5".to_owned(), 1)]
+        );
+        let hosts: Vec<String> = hosts(&endpoints, "localhost")
+            .into_iter()
+            .map(|group| group.host)
+            .collect();
+        assert_eq!(
+            hosts,
+            ["127.0.0.1:8777", "127.0.0.1:8779", "localhost:3000"]
+        );
     }
 
     // ── endpoints from the store ────────────────────────────────────────────
@@ -1522,6 +2047,7 @@ mod tests {
                     last_request_id: "r2".into(),
                     last_seen: 1_001,
                     statuses: vec![200, 404],
+                    status_counts: vec![(200, 1), (404, 1)],
                     auth: false,
                 },
                 ApiEndpoint {
@@ -1534,6 +2060,7 @@ mod tests {
                     last_request_id: "r3".into(),
                     last_seen: 1_002,
                     statuses: vec![201],
+                    status_counts: vec![(201, 1)],
                     auth: false,
                 },
             ]
@@ -1552,6 +2079,7 @@ mod tests {
         assert_eq!(keys(&endpoints), ["GET https://a.test/api"]);
         // A pending request has no status yet.
         assert!(endpoints.iter().all(|ep| ep.statuses.is_empty()));
+        assert!(endpoints.iter().all(|ep| ep.status_counts.is_empty()));
         assert!(endpoints_of(&TrafficStore::default()).is_empty());
     }
 
@@ -1587,6 +2115,7 @@ mod tests {
         let endpoints = endpoints_of(&store);
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0].statuses, [500, 200]);
+        assert_eq!(endpoints[0].status_counts, [(500, 2), (200, 1)]);
         assert_eq!(endpoints[0].count, 3);
         assert_eq!(endpoints[0].last_request_id, "r3");
     }
@@ -1741,6 +2270,31 @@ mod tests {
     }
 
     #[test]
+    fn apply_returns_only_requests_counted_for_the_first_time() {
+        let mut store = TrafficStore::default();
+        let mut map = EndpointMap::default();
+        store.upsert(fetch("a", "https://a.test/x"), 1);
+        store.upsert(status("a", 200), 1);
+        store.upsert(fetch("b", "https://a.test/y"), 2);
+        let arrived = |key: &str, status: Option<u16>| Arrival {
+            key: key.into(),
+            status,
+        };
+        assert_eq!(
+            map.apply(&store),
+            [
+                arrived("GET https://a.test/x", Some(200)),
+                arrived("GET https://a.test/y", None),
+            ]
+        );
+        // A status arriving later is no new call.
+        store.upsert(status("b", 404), 3);
+        assert!(map.apply(&store).is_empty());
+        store.upsert(fetch("c", "https://a.test/x"), 4);
+        assert_eq!(map.apply(&store), [arrived("GET https://a.test/x", None)]);
+    }
+
+    #[test]
     fn status_codes_are_kept_in_response_arrival_order() {
         let mut store = TrafficStore::default();
         let mut map = EndpointMap::default();
@@ -1753,7 +2307,13 @@ mod tests {
             map.apply(&store);
         }
         assert_eq!(map.sorted()[0].statuses, [404, 200]);
+        assert_eq!(map.sorted()[0].status_counts, [(404, 1), (200, 1)]);
         assert_eq!(map.sorted()[0].count, 2);
+        // A request that reports a second status moves its call there.
+        store.upsert(status("b", 500), 4);
+        map.apply(&store);
+        assert_eq!(map.sorted()[0].statuses, [404, 200, 500]);
+        assert_eq!(map.sorted()[0].status_counts, [(200, 1), (500, 1)]);
     }
 
     #[test]
@@ -1865,10 +2425,7 @@ mod tests {
         // An origin with nothing after the scheme has the empty host and domain.
         let endpoints = vec![endpoint("GET", "https://", "/x", 1)];
         assert_eq!(domains(&endpoints), [(String::new(), 1)]);
-        let groups = hosts(&endpoints, "");
-        assert!(groups.is_empty());
-        assert_eq!(pick_host(None, &groups), None);
-        assert!(nodes("", None, &groups, &Tokens::light()).is_empty());
+        assert!(hosts(&endpoints, "").is_empty());
     }
 
     #[test]
@@ -1886,336 +2443,53 @@ mod tests {
         // `busy` and `late` tie on one endpoint and keep their first-seen order.
         assert_eq!(order, ["wide.a.test", "busy.a.test", "late.a.test"]);
     }
-
-    #[test]
-    fn opens_focused_host_when_present() {
-        let endpoints = sample();
-        let groups = hosts(&endpoints, "example.com");
-        assert_eq!(
-            pick_host(Some("www.example.com"), &groups).as_deref(),
-            Some("www.example.com")
-        );
-        assert_eq!(pick_host(None, &groups), None);
-        // A host of another domain is not in this ring.
-        assert_eq!(pick_host(Some("mail.naver.co.kr"), &groups), None);
-        assert_eq!(pick_host(Some(""), &groups), None);
-        assert_eq!(pick_host(Some("x"), &[]), None);
-    }
-
-    #[test]
-    fn single_host_domain_shows_endpoints_directly() {
-        let endpoints = sample();
-        let groups = hosts(&endpoints, "localhost");
-        assert_eq!(pick_host(None, &groups).as_deref(), Some("localhost"));
-        assert_eq!(
-            pick_host(Some("gone"), &groups).as_deref(),
-            Some("localhost")
-        );
-    }
-
-    // ── nodes ───────────────────────────────────────────────────────────────
-
-    #[test]
-    fn host_node_shows_endpoint_count_and_sub_label() {
-        let t = Tokens::light();
-        let mut endpoints = sample();
-        endpoints[1].auth = true;
-        let groups = hosts(&endpoints, "example.com");
-        let ring = nodes("example.com", None, &groups, &t);
-        assert_eq!(
-            ring,
-            vec![
-                MapNode {
-                    key: "api.example.com".into(),
-                    badge: "3".into(),
-                    color: t.accent_text,
-                    label: "api".into(),
-                    meta: "3 endpoints · 14 reqs".into(),
-                    auth: true,
-                    title: "api.example.com".into(),
-                    action: NodeAction::Focus("api.example.com".into()),
-                },
-                MapNode {
-                    key: "www.example.com".into(),
-                    badge: "1".into(),
-                    color: t.accent_text,
-                    label: "www".into(),
-                    // The component does not inflect the nouns.
-                    meta: "1 endpoints · 2 reqs".into(),
-                    auth: false,
-                    title: "www.example.com".into(),
-                    action: NodeAction::Focus("www.example.com".into()),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn endpoint_node_shows_method_path_and_count() {
-        let t = Tokens::dark();
-        let mut endpoints = vec![
-            endpoint("DELETE", "https://api.a.test", "/v1/cart/items/:id", 2),
-            endpoint(
-                "GET",
-                "https://api.a.test",
-                "/v1/recommendations/personalized/for-you",
-                1,
-            ),
-        ];
-        endpoints[0].statuses = vec![204, 404];
-        endpoints[0].auth = true;
-        let groups = hosts(&endpoints, "a.test");
-        let ring = nodes("a.test", Some("api.a.test"), &groups, &t);
-        assert_eq!(
-            ring,
-            vec![
-                MapNode {
-                    key: "DELETE https://api.a.test/v1/cart/items/:id".into(),
-                    badge: "DELE".into(),
-                    color: rgb(0xe5484d),
-                    label: "/v1/cart/items/:id".into(),
-                    meta: "×2 · 204/404".into(),
-                    auth: true,
-                    title: "DELETE https://api.a.test/v1/cart/items/:id".into(),
-                    action: NodeAction::OpenRequest("last:DELETE /v1/cart/items/:id".into()),
-                },
-                MapNode {
-                    key: "GET https://api.a.test/v1/recommendations/personalized/for-you".into(),
-                    badge: "GET".into(),
-                    color: rgb(0x1f9d55),
-                    label: "…ions/personalized/for-you".into(),
-                    // No response yet: the count stands alone.
-                    meta: "×1".into(),
-                    auth: false,
-                    title: "GET https://api.a.test/v1/recommendations/personalized/for-you".into(),
-                    action: NodeAction::OpenRequest(
-                        "last:GET /v1/recommendations/personalized/for-you".into()
-                    ),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn draws_at_most_20_endpoints_and_16_hosts() {
-        let t = Tokens::light();
-        let endpoints: Vec<ApiEndpoint> = (0..25)
-            .map(|n| endpoint("GET", "https://api.a.test", &format!("/p{n}"), 30 - n))
-            .collect();
-        let groups = hosts(&endpoints, "a.test");
-        let ring = nodes("a.test", Some("api.a.test"), &groups, &t);
-        assert_eq!(ring.len(), MAX_ENDPOINT_NODES);
-        assert_eq!(ring.last().map(|node| node.label.as_str()), Some("/p19"));
-
-        let endpoints: Vec<ApiEndpoint> = (0..18)
-            .map(|n| endpoint("GET", &format!("https://h{n}.a.test"), "/", 1))
-            .collect();
-        let groups = hosts(&endpoints, "a.test");
-        assert_eq!(groups.len(), 18);
-        let ring = nodes("a.test", None, &groups, &t);
-        assert_eq!(ring.len(), MAX_HOST_NODES);
-        assert_eq!(ring.last().map(|node| node.label.as_str()), Some("h15"));
-    }
-
-    #[test]
-    fn no_nodes_when_open_host_is_not_in_list() {
-        let endpoints = sample();
-        let groups = hosts(&endpoints, "example.com");
-        assert!(
-            nodes(
-                "example.com",
-                Some("gone.example.com"),
-                &groups,
-                &Tokens::light()
-            )
-            .is_empty()
-        );
-        assert!(nodes("example.com", None, &[], &Tokens::light()).is_empty());
-    }
-
-    #[test]
-    fn long_method_shows_only_four_chars_in_badge() {
-        let endpoints = vec![endpoint("PROPFIND", "https://dav.a.test", "/", 1)];
-        let groups = hosts(&endpoints, "a.test");
-        let ring = nodes("a.test", Some("dav.a.test"), &groups, &Tokens::light());
-        assert_eq!(ring[0].badge, "PROP");
-        assert_eq!(ring[0].color, Theme::light().text_dim);
-    }
-
-    #[test]
-    fn summary_text_differs_with_and_without_open_host() {
-        let endpoints = sample();
-        assert_eq!(
-            status_text(Some("api.example.com"), 3, 2, &endpoints, "example.com"),
-            "api.example.com · 3 endpoints"
-        );
-        assert_eq!(
-            status_text(None, 2, 2, &endpoints, "example.com"),
-            "2 subdomains · 4 endpoints"
-        );
-        assert_eq!(
-            status_text(None, 1, 1, &endpoints, "naver.co.kr"),
-            "1 subdomains · 1 endpoints"
-        );
-    }
-
-    // ── geometry ────────────────────────────────────────────────────────────
-
-    fn radius_of(spot: &Placed) -> f64 {
-        ((spot.x - CX).powi(2) + (spot.y - CY).powi(2))
-            .sqrt()
-            .round()
-    }
-
-    #[test]
-    fn radius_is_130_up_to_six_nodes_and_155_up_to_ten() {
-        for total in 1..=6 {
-            assert!((0..total).all(|index| radius_of(&place(index, total)) == 130.0));
-        }
-        for total in 7..=10 {
-            assert!((0..total).all(|index| radius_of(&place(index, total)) == 155.0));
-        }
-    }
-
-    #[test]
-    fn over_ten_nodes_alternate_between_two_rings() {
-        assert!(!two_rings(10));
-        assert!(two_rings(11));
-        let radii: Vec<f64> = (0..11).map(|index| radius_of(&place(index, 11))).collect();
-        assert_eq!(
-            radii,
-            [
-                175.0, 112.0, 175.0, 112.0, 175.0, 112.0, 175.0, 112.0, 175.0, 112.0, 175.0
-            ]
-        );
-    }
-
-    #[test]
-    fn first_node_is_at_twelve_oclock_and_goes_clockwise() {
-        let top = place(0, 4);
-        assert!((top.x - CX).abs() < 1e-9);
-        assert!((top.y - (CY - 130.0)).abs() < 1e-9);
-        let right = place(1, 4);
-        assert!((right.x - (CX + 130.0)).abs() < 1e-9);
-        assert!((right.y - CY).abs() < 1e-9);
-        let bottom = place(2, 4);
-        assert!((bottom.y - (CY + 130.0)).abs() < 1e-9);
-        let left = place(3, 4);
-        assert!((left.x - (CX - 130.0)).abs() < 1e-9);
-    }
-
-    #[test]
-    fn labels_center_on_top_bottom_nodes_and_align_outward_on_sides() {
-        let anchors: Vec<Anchor> = (0..4).map(|index| place(index, 4).anchor()).collect();
-        assert_eq!(
-            anchors,
-            [Anchor::Middle, Anchor::Start, Anchor::Middle, Anchor::End]
-        );
-        // |cos| below 0.25 is still "beside the axis".
-        let near_top = Placed {
-            x: 0.0,
-            y: 0.0,
-            cos: 0.2499,
-        };
-        assert_eq!(near_top.anchor(), Anchor::Middle);
-        let edge = Placed {
-            x: 0.0,
-            y: 0.0,
-            cos: 0.25,
-        };
-        assert_eq!(edge.anchor(), Anchor::Start);
-        let other_edge = Placed {
-            x: 0.0,
-            y: 0.0,
-            cos: -0.25,
-        };
-        assert_eq!(other_edge.anchor(), Anchor::End);
-    }
-
-    #[test]
-    fn label_position_avoids_circle() {
-        let above = Placed {
-            x: 400.0,
-            y: 80.0,
-            cos: 0.0,
-        };
-        // The label and its meta line both go above the circle.
-        assert_eq!(above.label_origin(), (400.0, 40.0));
-        let below = Placed {
-            x: 400.0,
-            y: 340.0,
-            cos: 0.0,
-        };
-        assert_eq!(below.label_origin(), (400.0, 374.0));
-        // Level with the centre counts as below.
-        let level = Placed {
-            x: 400.0,
-            y: CY,
-            cos: 0.1,
-        };
-        assert_eq!(level.label_origin(), (400.0, CY + 34.0));
-        let right = Placed {
-            x: 530.0,
-            y: 210.0,
-            cos: 1.0,
-        };
-        assert_eq!(right.label_origin(), (556.0, 214.0));
-        let left = Placed {
-            x: 270.0,
-            y: 210.0,
-            cos: -1.0,
-        };
-        assert_eq!(left.label_origin(), (244.0, 214.0));
-    }
-
-    #[test]
-    fn viewbox_keeps_aspect_ratio_and_centers() {
-        // Exactly the viewBox.
-        assert_eq!(fit(800.0, 420.0), (1.0, 0.0, 0.0));
-        // Wider than the viewBox: the height limits, and the map is centered across.
-        assert_eq!(fit(1200.0, 420.0), (1.0, 200.0, 0.0));
-        // Taller: the width limits.
-        assert_eq!(fit(400.0, 420.0), (0.5, 0.0, 105.0));
-        assert_eq!(fit(1600.0, 840.0), (2.0, 0.0, 0.0));
-        // A collapsed panel draws nothing.
-        assert_eq!(fit(800.0, 0.0).0, 0.0);
-        assert_eq!(fit(0.0, 0.0), (0.0, 0.0, 0.0));
-    }
 }
 
-/// The view in a window: clicks, hover and the domain list.
+/// The view in a window: clicks, hover, the domain list and the motion.
 #[cfg(test)]
 mod view_tests {
     use super::*;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use rever_core::traffic::RequestPatch;
 
+    fn request(id: &str, url: &str) -> RequestPatch {
+        RequestPatch {
+            request_id: id.into(),
+            url: Some(url.into()),
+            method: Some("GET".into()),
+            resource_type: Some("Fetch".into()),
+            status: Some(200),
+            ..RequestPatch::default()
+        }
+    }
+
     /// A store with one Fetch request per URL, in order; ids are `r0`, `r1`, …
     fn store_of(urls: &[&str]) -> Arc<Mutex<TrafficStore>> {
         let mut store = TrafficStore::default();
         for (index, url) in urls.iter().enumerate() {
-            let patch = RequestPatch {
-                request_id: format!("r{index}"),
-                url: Some((*url).into()),
-                method: Some("GET".into()),
-                resource_type: Some("Fetch".into()),
-                status: Some(200),
-                ..RequestPatch::default()
-            };
-            store.upsert(patch, 1_000 + index as u64);
+            store.upsert(request(&format!("r{index}"), url), 1_000 + index as u64);
         }
         Arc::new(Mutex::new(store))
+    }
+
+    fn open_in<'a>(
+        view: MapView,
+        store: &Arc<Mutex<TrafficStore>>,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<ApiMapPanel>, &'a mut VisualTestContext) {
+        let store = store.clone();
+        let (panel, cx) = cx.add_window_view(move |_, cx| {
+            ApiMapPanel::new(store, view, Lang::En, ThemeMode::Light, cx)
+        });
+        cx.run_until_parked();
+        (panel, cx)
     }
 
     fn open<'a>(
         store: &Arc<Mutex<TrafficStore>>,
         cx: &'a mut TestAppContext,
     ) -> (Entity<ApiMapPanel>, &'a mut VisualTestContext) {
-        let store = store.clone();
-        let (panel, cx) = cx
-            .add_window_view(move |_, cx| ApiMapPanel::new(store, Lang::En, ThemeMode::Light, cx));
-        cx.run_until_parked();
-        (panel, cx)
+        open_in(MapView::Tree, store, cx)
     }
 
     fn click(selector: &'static str, cx: &mut VisualTestContext) {
@@ -2241,43 +2515,98 @@ mod view_tests {
         let (_, cx) = open(&store, cx);
         assert!(cx.debug_bounds("apimap-empty").is_some());
         assert!(cx.debug_bounds("apimap-domain").is_none());
-        assert!(cx.debug_bounds("apimap-node-0").is_none());
+        assert!(cx.debug_bounds("apimap-row-0").is_none());
     }
 
     #[gpui::test]
-    fn clicking_host_node_opens_host_and_button_goes_back(cx: &mut TestAppContext) {
+    fn toggle_switches_view_and_emits_view_changed(cx: &mut TestAppContext) {
         let store = store_of(&TWO_DOMAINS);
         let (panel, cx) = open(&store, cx);
-        let mut opened = cx.events::<ApiMapEvent, _>(&panel);
-        // Outside a host there is nothing to go back to.
-        assert!(cx.debug_bounds("apimap-all-hosts").is_none());
+        let mut events = cx.events::<ApiMapEvent, _>(&panel);
+        assert!(cx.debug_bounds("apimap-row-0").is_some());
+        assert!(cx.debug_bounds("apimap-flow-row-0").is_none());
 
-        // Node 0 is the host with the most endpoints.
-        click("apimap-node-0", cx);
-        panel.read_with(cx, |panel, _| {
-            assert_eq!(panel.focus.as_deref(), Some("api.example.com"));
-        });
-        // Opening a host is the panel's own business.
-        assert!(opened.try_recv().is_err());
+        click("apimap-view-flow", cx);
+        panel.read_with(cx, |panel, _| assert_eq!(panel.view, MapView::Flow));
+        assert_eq!(
+            events.try_recv().ok(),
+            Some(ApiMapEvent::ViewChanged(MapView::Flow))
+        );
+        // GPUI keeps the bounds of boxes no longer drawn, so only new ones can be told apart.
+        assert!(cx.debug_bounds("apimap-flow-row-0").is_some());
 
-        click("apimap-all-hosts", cx);
-        panel.read_with(cx, |panel, _| assert_eq!(panel.focus, None));
+        // The view already shown changes nothing.
+        click("apimap-view-flow", cx);
+        assert!(events.try_recv().is_err());
+        click("apimap-view-tree", cx);
+        assert_eq!(
+            events.try_recv().ok(),
+            Some(ApiMapEvent::ViewChanged(MapView::Tree))
+        );
+        assert!(cx.debug_bounds("apimap-row-0").is_some());
     }
 
     #[gpui::test]
-    fn clicking_endpoint_node_asks_to_open_last_request(cx: &mut TestAppContext) {
-        // One host: its endpoints are shown straight away.
+    fn tree_leaf_click_opens_request(cx: &mut TestAppContext) {
         let store = store_of(&["https://solo.test/items/1", "https://solo.test/items/2"]);
         let (panel, cx) = open(&store, cx);
         let mut opened = cx.events::<ApiMapEvent, _>(&panel);
-        assert!(cx.debug_bounds("apimap-node-1").is_none());
-        click("apimap-node-0", cx);
+        assert!(cx.debug_bounds("apimap-row-1").is_none());
+        click("apimap-row-0", cx);
         // Both requests are /items/:id; the later one is the endpoint's last.
         assert_eq!(
             opened.try_recv().ok(),
             Some(ApiMapEvent::OpenRequest("r1".into()))
         );
-        panel.read_with(cx, |panel, _| assert_eq!(panel.focus, None));
+    }
+
+    #[gpui::test]
+    fn flow_row_click_opens_request(cx: &mut TestAppContext) {
+        let store = store_of(&["https://solo.test/items/1", "https://solo.test/items/2"]);
+        let (panel, cx) = open_in(MapView::Flow, &store, cx);
+        let mut opened = cx.events::<ApiMapEvent, _>(&panel);
+        assert!(cx.debug_bounds("apimap-host-0").is_some());
+        assert!(cx.debug_bounds("apimap-status-0").is_some());
+        click("apimap-flow-row-0", cx);
+        assert_eq!(
+            opened.try_recv().ok(),
+            Some(ApiMapEvent::OpenRequest("r1".into()))
+        );
+    }
+
+    #[gpui::test]
+    fn tree_branch_click_folds_and_unfolds(cx: &mut TestAppContext) {
+        let store = store_of(&[
+            "https://solo.test/v1/a",
+            "https://solo.test/v1/b",
+            "https://solo.test/other",
+        ]);
+        let (panel, cx) = open(&store, cx);
+        let mut events = cx.events::<ApiMapEvent, _>(&panel);
+        // /other hangs on the host, /v1/a and /v1/b on their branch.
+        assert!(cx.debug_bounds("apimap-row-2").is_some());
+
+        click("apimap-node-b:solo.test/v1", cx);
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.overrides.get("b:solo.test/v1"), Some(&false));
+        });
+        // The branch is one summary row now, and clicking it opens the branch again.
+        click("apimap-row-1", cx);
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.overrides.get("b:solo.test/v1"), Some(&true));
+        });
+        assert!(events.try_recv().is_err());
+
+        // Row 1 is /v1/a again: an endpoint, which opens its request.
+        click("apimap-row-1", cx);
+        assert_eq!(
+            events.try_recv().ok(),
+            Some(ApiMapEvent::OpenRequest("r0".into()))
+        );
+        click("apimap-node-b:solo.test/v1", cx);
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.overrides.get("b:solo.test/v1"), Some(&false));
+        });
     }
 
     #[gpui::test]
@@ -2287,22 +2616,19 @@ mod view_tests {
         let mut opened = cx.events::<ApiMapEvent, _>(&panel);
         // The request leaves the store while the map still shows its endpoint.
         store.lock().unwrap().clear();
-        click("apimap-node-0", cx);
+        click("apimap-row-0", cx);
         assert!(opened.try_recv().is_err());
     }
 
     #[gpui::test]
-    fn node_stays_after_request_eviction_but_click_does_not_open(cx: &mut TestAppContext) {
+    fn row_stays_after_request_eviction_but_click_does_not_open(cx: &mut TestAppContext) {
         let store = store_of(&["https://solo.test/items"]);
         let (panel, cx) = open(&store, cx);
         let mut opened = cx.events::<ApiMapEvent, _>(&panel);
         for n in 0..MAX_ENTRIES {
             let patch = RequestPatch {
-                request_id: format!("d{n}"),
-                url: Some("https://solo.test/".into()),
-                method: Some("GET".into()),
                 resource_type: Some("Document".into()),
-                ..RequestPatch::default()
+                ..request(&format!("d{n}"), "https://solo.test/")
             };
             store.lock().unwrap().upsert(patch, 2_000);
         }
@@ -2310,15 +2636,15 @@ mod view_tests {
         panel.update(cx, |panel, cx| panel.refresh(cx));
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| assert_eq!(panel.endpoints.len(), 1));
-        click("apimap-node-0", cx);
+        click("apimap-row-0", cx);
         assert!(opened.try_recv().is_err());
     }
 
     #[gpui::test]
-    fn picking_domain_from_list_switches_to_it_and_closes_open_host(cx: &mut TestAppContext) {
+    fn picking_domain_from_list_switches_to_it_and_drops_folds(cx: &mut TestAppContext) {
         let store = store_of(&TWO_DOMAINS);
         let (panel, cx) = open(&store, cx);
-        click("apimap-node-0", cx);
+        click("apimap-node-h:api.example.com", cx);
         // The list is not there until the select is clicked.
         click("apimap-domain", cx);
         panel.read_with(cx, |panel, _| assert!(panel.menu_open));
@@ -2328,7 +2654,7 @@ mod view_tests {
         panel.read_with(cx, |panel, _| {
             assert!(!panel.menu_open);
             assert_eq!(panel.picked, None);
-            assert_eq!(panel.focus.as_deref(), Some("api.example.com"));
+            assert_eq!(panel.overrides.len(), 1);
         });
 
         click("apimap-domain", cx);
@@ -2336,7 +2662,7 @@ mod view_tests {
         panel.read_with(cx, |panel, _| {
             assert!(!panel.menu_open);
             assert_eq!(panel.picked.as_deref(), Some("other.test"));
-            assert_eq!(panel.focus, None);
+            assert!(panel.overrides.is_empty());
             assert_eq!(panel.current_domain().as_deref(), Some("other.test"));
         });
     }
@@ -2345,24 +2671,30 @@ mod view_tests {
     fn clicking_outside_list_closes_only_list(cx: &mut TestAppContext) {
         let store = store_of(&TWO_DOMAINS);
         let (panel, cx) = open(&store, cx);
+        let mut opened = cx.events::<ApiMapEvent, _>(&panel);
         click("apimap-domain", cx);
-        // The click lands on a host node, but the open list swallows it.
-        click("apimap-node-0", cx);
-        panel.read_with(cx, |panel, _| {
-            assert!(!panel.menu_open);
-            assert_eq!(panel.focus, None);
-        });
+        // The click lands on a row, but the open list swallows it.
+        click("apimap-row-0", cx);
+        panel.read_with(cx, |panel, _| assert!(!panel.menu_open));
+        assert!(opened.try_recv().is_err());
     }
 
     #[gpui::test]
-    fn hovering_node_dims_everything_except_that_node(cx: &mut TestAppContext) {
+    fn hovering_flow_row_marks_it_and_leaving_clears_hover(cx: &mut TestAppContext) {
         let store = store_of(&TWO_DOMAINS);
-        let (panel, cx) = open(&store, cx);
-        let node = cx.debug_bounds("apimap-node-1").expect("the second host");
-        cx.simulate_mouse_move(node.center(), None, Modifiers::none());
+        let (panel, cx) = open_in(MapView::Flow, &store, cx);
+        let row = cx
+            .debug_bounds("apimap-flow-row-1")
+            .expect("the second row");
+        cx.simulate_mouse_move(row.center(), None, Modifiers::none());
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| {
-            assert_eq!(panel.hover.as_deref(), Some("www.example.com"));
+            assert!(
+                panel
+                    .hover
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("r:GET "))
+            );
         });
 
         let toolbar = cx.debug_bounds("apimap-legend").expect("the toolbar");
@@ -2389,17 +2721,49 @@ mod view_tests {
         let store = store_of(&["https://solo.test/items"]);
         let (panel, cx) = open(&store, cx);
         let patch = RequestPatch {
-            request_id: "late".into(),
-            url: Some("https://solo.test/orders".into()),
             method: Some("POST".into()),
             resource_type: Some("XHR".into()),
-            ..RequestPatch::default()
+            ..request("late", "https://solo.test/orders")
         };
         store.lock().unwrap().upsert(patch, 9_000);
         panel.read_with(cx, |panel, _| assert_eq!(panel.endpoints.len(), 1));
         panel.update(cx, |panel, cx| panel.refresh(cx));
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| assert_eq!(panel.endpoints.len(), 2));
-        assert!(cx.debug_bounds("apimap-node-1").is_some());
+        assert!(cx.debug_bounds("apimap-row-1").is_some());
+    }
+
+    #[gpui::test]
+    fn first_refresh_launches_no_pulse(cx: &mut TestAppContext) {
+        let store = store_of(&TWO_DOMAINS);
+        let (panel, cx) = open(&store, cx);
+        panel.read_with(cx, |panel, _| assert!(panel.pulses.is_empty()));
+        // Reading the same capture again brings nothing new either.
+        panel.update(cx, |panel, cx| panel.refresh(cx));
+        panel.read_with(cx, |panel, _| assert!(panel.pulses.is_empty()));
+    }
+
+    #[gpui::test]
+    fn arrival_launches_one_pulse(cx: &mut TestAppContext) {
+        let store = store_of(&["https://solo.test/items"]);
+        let (panel, cx) = open(&store, cx);
+        store
+            .lock()
+            .unwrap()
+            .upsert(request("next", "https://solo.test/items"), 9_000);
+        // Read before a frame is drawn: the pulse lives well under a second.
+        panel.update(cx, |panel, cx| panel.refresh(cx));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.pulses.len(), 1);
+            assert_eq!(panel.pulses[0].key, "GET https://solo.test/items");
+            assert_eq!(panel.pulses[0].status, Some(200));
+        });
+        // A second call while the first pulse is young rides along with it.
+        store
+            .lock()
+            .unwrap()
+            .upsert(request("again", "https://solo.test/items"), 9_001);
+        panel.update(cx, |panel, cx| panel.refresh(cx));
+        panel.read_with(cx, |panel, _| assert_eq!(panel.pulses.len(), 1));
     }
 }
