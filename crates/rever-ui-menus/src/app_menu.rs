@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, MouseButton, MouseDownEvent, SharedString, Subscription, Window, deferred, div,
-    prelude::*, px,
+    App, Context, Corner, MouseButton, MouseDownEvent, SharedString, Subscription, Window,
+    anchored, deferred, div, prelude::*, px,
 };
 
 use crate::ui::{LookFn, Tokens, Z_MENU, on_escape, shadow, text, tooltip};
@@ -245,9 +245,6 @@ impl Render for AppMenu {
         let menu = div()
             .id("app-menu")
             .debug_selector(|| "app-menu".into())
-            .absolute()
-            .top(px(36.0))
-            .right_0()
             // 260 of content plus the border: the CSS box is content-box.
             .min_w(px(262.0))
             .py(px(6.0))
@@ -270,7 +267,19 @@ impl Render for AppMenu {
             }))
             .children(rows);
 
-        wrap.child(deferred(menu).with_priority(Z_MENU))
+        // Snapped into the window: with the toolbar in a narrow sidebar the button sits
+        // near the left edge, and a right-aligned menu ran off the window.
+        wrap.child(
+            div().absolute().top(px(36.0)).right_0().child(
+                deferred(
+                    anchored()
+                        .anchor(Corner::TopRight)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(menu),
+                )
+                .with_priority(Z_MENU),
+            ),
+        )
     }
 }
 
@@ -405,6 +414,38 @@ mod view_tests {
         assert!(cx.debug_bounds("app-menu").is_none());
         let button = cx.debug_bounds("app-menu-button").unwrap();
         assert_eq!(button.size, gpui::size(px(32.0), px(32.0)));
+    }
+
+    #[gpui::test]
+    fn menu_near_the_left_edge_stays_inside_the_window(cx: &mut TestAppContext) {
+        // A toolbar in a narrow sidebar puts the button near the window's left edge.
+        struct Left(Entity<AppMenu>);
+        impl Render for Left {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .absolute()
+                        .left(px(8.0))
+                        .top(px(8.0))
+                        .child(self.0.clone()),
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            Left(cx.new(|_| {
+                AppMenu::new(
+                    |_| AppMenuProps {
+                        title: "Customize".into(),
+                        footer: None,
+                        items: vec![AppMenuItem::new("Theme", |_: &mut Window, _: &mut App| {})],
+                    },
+                    look(),
+                )
+            }))
+        });
+        click("app-menu-button", cx);
+        let popup = cx.debug_bounds("app-menu").unwrap();
+        assert!(popup.left() >= px(8.0), "menu starts at {:?}", popup.left());
     }
 
     #[gpui::test]
