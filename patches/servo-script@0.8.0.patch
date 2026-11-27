@@ -1,6 +1,6 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/document/document.rs b/dom/document/document.rs
---- a/dom/document/document.rs	2026-11-27 10:42:41
-+++ b/dom/document/document.rs	2026-11-27 10:42:41
+--- a/dom/document/document.rs	2026-11-27 13:26:02
++++ b/dom/document/document.rs	2026-11-27 13:26:03
 @@ -590,6 +590,8 @@
      fired_unload: Cell<bool>,
      /// List of responsive images
@@ -80,9 +80,54 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              navigation_timing: Default::default(),
              resource_fetch_timing: RefCell::new(None),
              completely_loaded: Cell::new(false),
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/html/document_metadata/htmlstyleelement.rs b/dom/html/document_metadata/htmlstyleelement.rs
+--- a/dom/html/document_metadata/htmlstyleelement.rs	2026-11-27 13:26:02
++++ b/dom/html/document_metadata/htmlstyleelement.rs	2026-11-27 13:26:03
+@@ -27,6 +27,7 @@
+ use crate::dom::csp::{CspReporting, InlineCheckType};
+ use crate::dom::css::cssstylesheet::CSSStyleSheet;
+ use crate::dom::css::stylesheet::StyleSheet as DOMStyleSheet;
++use crate::dom::css::stylesheetlist::StyleSheetListOwner;
+ use crate::dom::css::stylesheetcontentscache::{
+     StylesheetContentsCache, StylesheetContentsCacheKey,
+ };
+@@ -225,10 +226,19 @@
+     ) {
+         *self.stylesheet.safe_borrow_mut(no_gc) = Some(stylesheet.clone());
+         *self.stylesheetcontents_cache_key.safe_borrow_mut(no_gc) = cache_key;
+-        self.stylesheet_list_owner()
+-            .add_owned_stylesheet(no_gc, self.upcast(), stylesheet);
++        let owner = self.stylesheet_list_owner();
++        owner.add_owned_stylesheet(no_gc, self.upcast(), stylesheet);
++        Self::invalidate_shadow_owner(no_gc, &owner);
+     }
+ 
++    // rever: a shadow root only re-flushes its sheets when told to; without this a <style>
++    // whose text changes after the first layout keeps applying its old rules.
++    fn invalidate_shadow_owner(no_gc: &NoGC, owner: &StyleSheetListOwner) {
++        if let StyleSheetListOwner::ShadowRoot(shadow_root) = owner {
++            shadow_root.invalidate_stylesheets(no_gc);
++        }
++    }
++
+     pub(crate) fn will_modify_stylesheet(&self, no_gc: &NoGC) {
+         if let Some(stylesheet_with_owned_contents) = self.create_owned_contents_stylesheet(no_gc) {
+             self.remove_stylesheet(no_gc);
+@@ -313,8 +323,9 @@
+     fn remove_stylesheet(&self, no_gc: &NoGC) {
+         self.clean_stylesheet_ownership(no_gc);
+         if let Some(s) = self.stylesheet.safe_borrow_mut(no_gc).take() {
+-            self.stylesheet_list_owner()
+-                .remove_stylesheet(StylesheetSource::Element(Dom::from_ref(self.upcast())), &s);
++            let owner = self.stylesheet_list_owner();
++            owner.remove_stylesheet(StylesheetSource::Element(Dom::from_ref(self.upcast())), &s);
++            Self::invalidate_shadow_owner(no_gc, &owner);
+             let _ = self
+                 .stylesheetcontents_cache_key
+                 .safe_borrow_mut(no_gc)
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/html/embedded_content/htmlimageelement.rs b/dom/html/embedded_content/htmlimageelement.rs
---- a/dom/html/embedded_content/htmlimageelement.rs	2026-11-27 10:42:41
-+++ b/dom/html/embedded_content/htmlimageelement.rs	2026-11-27 10:42:41
+--- a/dom/html/embedded_content/htmlimageelement.rs	2026-11-27 13:26:02
++++ b/dom/html/embedded_content/htmlimageelement.rs	2026-11-27 13:26:03
 @@ -132,9 +132,30 @@
      line_number: u64,
      image_request: Cell<ImageRequestPhase>,
@@ -150,8 +195,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              // > The element's src, srcset, width, or sizes attributes are set, changed, or
              // > removed.
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/serviceworker/notification.rs b/dom/serviceworker/notification.rs
---- a/dom/serviceworker/notification.rs	2026-11-27 10:42:41
-+++ b/dom/serviceworker/notification.rs	2026-11-27 10:42:41
+--- a/dom/serviceworker/notification.rs	2026-11-27 13:26:02
++++ b/dom/serviceworker/notification.rs	2026-11-27 13:26:03
 @@ -881,6 +881,12 @@
              }
          }
@@ -166,8 +211,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              self.fetch_and_show_when_ready(request, resource_type);
          }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/window/location.rs b/dom/window/location.rs
---- a/dom/window/location.rs	2026-11-27 10:42:41
-+++ b/dom/window/location.rs	2026-11-27 10:42:41
+--- a/dom/window/location.rs	2026-11-27 13:26:02
++++ b/dom/window/location.rs	2026-11-27 13:26:03
 @@ -625,8 +625,11 @@
          }
          // Step 3. Assert: this's relevant Document's ancestor origins list is not null.
@@ -184,8 +229,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
  }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/event_loop/script_thread.rs b/event_loop/script_thread.rs
---- a/event_loop/script_thread.rs	2026-11-27 10:42:40
-+++ b/event_loop/script_thread.rs	2026-11-27 10:42:41
+--- a/event_loop/script_thread.rs	2026-11-27 13:26:02
++++ b/event_loop/script_thread.rs	2026-11-27 13:26:02
 @@ -1251,6 +1251,9 @@
              // TODO(stevennovaryo): The time attribute should be relative to the time origin of the global object
              document.update_intersection_observer_steps(cx, CrossProcessInstant::now());
