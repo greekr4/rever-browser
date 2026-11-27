@@ -222,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn 올바른_인자는_통과하고_모르는_키는_무시한다() {
+    fn valid_args_pass_and_unknown_keys_are_ignored() {
         assert!(validate(&def(), &valid()).is_ok());
         assert!(validate(&def(), &with("extra", json!(1))).is_ok());
         let all = json!({
@@ -233,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn 필수_인자가_없으면_zod와_같은_목록을_돌려준다() {
+    fn missing_required_args_return_zod_style_issue_list() {
         // The text is what the MCP SDK returned for `{}` with this schema.
         let Err(result) = validate(&def(), &json!({})) else {
             panic!("an empty object must be rejected");
@@ -271,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn 타입이_다르면_받은_타입_이름을_알려준다() {
+    fn wrong_type_reports_received_type_name() {
         let found = issues(json!({
             "input": null, "algorithm": 5, "iterations": "5",
             "headers": [], "transforms": {}, "flag": "x"
@@ -296,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn 선택_인자에_null을_주면_거부한다() {
+    fn rejects_null_for_optional_arg() {
         let found = issues(with("flag", Value::Null));
         assert_eq!(
             found[0]["message"],
@@ -305,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn 정수가_아니면_범위_검사_없이_int_오류만_낸다() {
+    fn non_integer_gives_only_int_error_without_range_check() {
         let found = issues(with("iterations", json!(-1.5)));
         assert_eq!(
             found,
@@ -318,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn 정수의_하한과_상한을_검사한다() {
+    fn checks_integer_lower_and_upper_bounds() {
         assert_eq!(
             issues(with("iterations", json!(0))),
             json!([{
@@ -339,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn 안전한_정수_범위를_넘으면_두_가지_오류를_함께_낸다() {
+    fn beyond_safe_integer_range_gives_two_errors_together() {
         let found = issues(with("iterations", json!(1_152_921_504_606_846_976_u64)));
         let messages: Vec<&str> = found
             .as_array()
@@ -357,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn 레코드와_배열은_원소마다_경로를_붙여_검사한다() {
+    fn records_and_arrays_check_each_element_with_its_path() {
         let found = issues(json!({
             "input": "a", "algorithm": "md5", "iterations": 1,
             "headers": { "a": 1 }, "transforms": ["a", "c", 3]
@@ -387,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn 인자가_객체가_아니면_거부한다() {
+    fn rejects_non_object_args() {
         assert_eq!(
             issues(Value::Null)[0]["message"],
             "Invalid input: expected object, received undefined"

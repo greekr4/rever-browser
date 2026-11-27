@@ -197,7 +197,7 @@ mod tests {
     // nodeLabel
 
     #[test]
-    fn 태그_id_class로_짧은_라벨을_만든다() {
+    fn builds_short_label_from_tag_id_and_class() {
         assert_eq!(
             node_label(
                 "BUTTON",
@@ -209,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn class는_3개까지만_쓰고_나머지는_말줄임표로_줄인다() {
+    fn writes_up_to_3_classes_and_ellipsizes_the_rest() {
         assert_eq!(
             node_label(
                 "BUTTON",
@@ -220,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn document와_window는_이름_그대로_쓴다() {
+    fn writes_document_and_window_by_name() {
         assert_eq!(node_label("#document", &NONE), "document");
         assert_eq!(node_label("window", &NONE), "window");
     }
@@ -228,7 +228,7 @@ mod tests {
     // snippetAt
 
     #[test]
-    fn 여러_줄_소스는_해당_줄부터_max_lines줄을_자른다() {
+    fn multiline_source_cuts_max_lines_from_the_given_line() {
         let src = ["a", "b", "function onClick() {", "  send()", "}", "z"].join("\n");
         let opts = SnippetOptions {
             max_lines: Some(3),
@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn 한_줄짜리_minified_번들은_컬럼_주변만_잘라_앞뒤에_말줄임표를_붙인다() {
+    fn single_line_minified_bundle_cuts_around_column_with_ellipses() {
         let src = format!(
             "{}function h(e){{sign(e)}}{}",
             "x".repeat(5_000),
@@ -258,14 +258,14 @@ mod tests {
     }
 
     #[test]
-    fn 범위를_벗어난_위치는_빈_문자열이다() {
+    fn out_of_range_position_is_empty_string() {
         assert_eq!(snippet_at("a\nb", 9, 0, SnippetOptions::default()), "");
     }
 
     // normalizeListener
 
     #[test]
-    fn 영_기반_위치를_1_기반_url_line_col로_바꾸고_붙은_요소를_표시한다() {
+    fn maps_zero_based_position_to_1_based_url_line_col_and_shows_owner() {
         let owner = ListenerOwner {
             depth: 0,
             label: "button#login".into(),
@@ -285,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn 조상_리스너는_몇_단계_위인지_url이_없으면_script_id로_표시한다() {
+    fn ancestor_listener_shows_depth_and_script_id_when_url_missing() {
         let owner = ListenerOwner {
             depth: 3,
             label: "div#root".into(),
@@ -298,7 +298,7 @@ mod tests {
     // Not in the TypeScript suite: lengths are UTF-16, and the cut ends are marked.
 
     #[test]
-    fn 길이는_utf16_단위로_세고_잘린_쪽에만_말줄임표를_붙인다() {
+    fn counts_length_in_utf16_and_ellipsizes_only_the_cut_side() {
         let opts = |max_chars| SnippetOptions {
             max_chars: Some(max_chars),
             ..Default::default()

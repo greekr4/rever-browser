@@ -111,7 +111,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn os_system_cmd_pickle_를_결정적_opcode_로_만든다() {
+    fn builds_os_system_cmd_pickle_as_deterministic_opcodes() {
         let buf = build_pickle_payload("id", "os\nsystem");
         // PROTO2 \x80\x02, GLOBAL 'cos\nsystem\n', MARK '(', SHORT_BINSTRING 'U\x02id', 'tR.'
         assert_eq!(&buf[0..2], &[0x80, 0x02]);
@@ -123,7 +123,7 @@ mod tests {
     }
 
     #[test]
-    fn _255바이트_초과_명령은_binstring_t_4바이트_le_으로_전환() {
+    fn command_over_255_bytes_switches_to_binstring_t_4_byte_le() {
         let long = "a".repeat(300);
         let buf = build_pickle_payload(&long, "os\nsystem");
         let i = buf
@@ -136,14 +136,14 @@ mod tests {
     }
 
     #[test]
-    fn callable_교체_가능_builtins_exec_로_파이썬_소스_실행() {
+    fn callable_can_swap_to_builtins_exec_to_run_python_source() {
         let buf = build_pickle_payload("print(1)", "builtins\nexec");
         let tail: String = buf[2..].iter().map(|&b| char::from(b)).collect();
         assert!(tail.starts_with("cbuiltins\nexec\n"));
     }
 
     #[test]
-    fn base64_hex_url_latin1_인코딩() {
+    fn base64_hex_url_latin1_encoding() {
         let buf = build_pickle_payload("id", "os\nsystem");
         let latin1: String = buf.iter().map(|&b| char::from(b)).collect();
         assert_eq!(

@@ -355,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자와_단어_클래스는_ascii만_잡는다() {
+    fn digit_and_word_classes_match_ascii_only() {
         assert!(matches(r"^\d+$", "", "0123"));
         // Arabic-Indic digits and Hangul are \d / \w for the regex crate, not for JavaScript.
         assert!(!matches(r"\d", "", "٣"));
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn 공백_클래스는_자바스크립트의_공백_집합이다() {
+    fn space_class_is_javascript_whitespace_set() {
         assert!(matches(r"a\sb", "", "a\u{feff}b"));
         assert!(!matches(r"a\sb", "", "a\u{85}b"));
         assert!(matches(r"a\Sb", "", "a\u{85}b"));
@@ -376,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn 단어_경계는_ascii_단어_문자로만_판단한다() {
+    fn word_boundary_uses_only_ascii_word_chars() {
         assert_eq!(found(r"\bsign\b", "a.sign(x)"), Some("sign"));
         assert!(!matches(r"\bsign\b", "", "design"));
         // "한" is not a word character in JavaScript, so a boundary sits before "sign".
@@ -385,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn 점은_자바스크립트의_줄_끝_문자에서_멈춘다() {
+    fn dot_stops_at_javascript_line_terminators() {
         assert_eq!(found("a.*", "abc\r\ndef"), Some("abc"));
         assert_eq!(found("a.*", "abc\u{2028}def"), Some("abc"));
         assert_eq!(
@@ -399,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn 플래그_i와_m을_옮긴다() {
+    fn translates_flags_i_and_m() {
         assert!(matches("hmac", "gi", "HMAC-SHA256"));
         assert!(!matches("hmac", "g", "HMAC-SHA256"));
         assert!(matches("^b$", "m", "a\nb\nc"));
@@ -407,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn 지원하지_않는_플래그와_잘못된_플래그는_에러다() {
+    fn unsupported_and_invalid_flags_are_errors() {
         assert_eq!(
             js_regex("a", "gy").unwrap_err(),
             "Invalid regular expression: /a/gy: the y flag is not supported by this regex engine"
@@ -423,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn 룩어라운드는_분명한_에러로_거절한다() {
+    fn rejects_lookaround_with_clear_error() {
         for (source, kind) in [
             ("a(?=b)", "lookahead"),
             ("a(?!b)", "lookahead"),
@@ -440,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn 역참조는_분명한_에러로_거절한다() {
+    fn rejects_backreferences_with_clear_error() {
         let expected = "backreferences are not supported by this regex engine";
         assert!(js_regex(r"(a)\1", "g").unwrap_err().ends_with(expected));
         assert!(
@@ -451,14 +451,14 @@ mod tests {
     }
 
     #[test]
-    fn 이름_있는_그룹과_비캡처_그룹은_그대로_쓴다() {
+    fn named_and_non_capturing_groups_are_used_as_is() {
         let re = js_regex(r"(?<key>\w+)=(?:\d+)", "g").unwrap();
         let caps = re.captures("token=42").unwrap();
         assert_eq!(caps.name("key").unwrap().as_str(), "token");
     }
 
     #[test]
-    fn 문법_오류는_v8과_같은_모양의_메시지로_알린다() {
+    fn reports_syntax_errors_in_v8_style_messages() {
         let error = js_regex("(", "g").unwrap_err();
         assert!(
             error.starts_with("Invalid regular expression: /(/g: "),
@@ -476,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn 수량자가_아닌_중괄호는_글자_그대로다() {
+    fn braces_that_are_not_quantifiers_are_literal() {
         assert!(matches(r"function\(\){", "", "function(){}"));
         assert!(matches("a{,5}", "", "a{,5}"));
         assert!(matches("^a{2,3}$", "", "aaa"));
@@ -487,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn 자기_자신을_뜻하는_이스케이프는_글자_그대로다() {
+    fn identity_escapes_are_literal() {
         // `\<` and `\A` are assertions for the regex crate, `\p` a Unicode class.
         assert!(matches(r"\<div\>", "", "<div>"));
         assert!(matches(r"^\A\p\z$", "", "Apz"));
@@ -497,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn 제어_문자와_코드_이스케이프를_옮긴다() {
+    fn translates_control_char_and_code_escapes() {
         assert!(matches(r"a\tb\nc", "", "a\tb\nc"));
         assert!(matches(r"\x41\u0042\cJ", "", "AB\n"));
         assert!(matches(r"\uD83D\uDE00", "", "😀"));
@@ -508,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자_클래스_안의_대괄호와_집합_연산자는_글자_그대로다() {
+    fn brackets_and_set_operators_in_char_class_are_literal() {
         assert!(matches(r"^[[a]+$", "", "[a[["));
         assert!(matches(r"^[a&&b]+$", "", "a&b"));
         assert!(matches(r"^[a~~b]+$", "", "a~b"));
@@ -518,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자_클래스의_범위와_하이픈을_자바스크립트처럼_읽는다() {
+    fn reads_char_class_ranges_and_hyphens_like_javascript() {
         assert!(matches("^[a-c]+$", "", "abc"));
         assert!(!matches("^[a-c]+$", "", "abd"));
         // A leading, trailing or escaped hyphen is a literal.
@@ -539,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn 서로게이트_구간을_덮는_범위는_bmp_밖_글자도_잡는다() {
+    fn range_covering_surrogates_also_matches_non_bmp_chars() {
         // Expected values are what the same patterns match under JavaScript.
         assert_eq!(found(r"[\u0080-\uffff]+", "a😀한b"), Some("😀한"));
         assert_eq!(found(r"[^\u0080-\uffff]+", "😀한b"), Some("b"));
@@ -549,13 +549,13 @@ mod tests {
     }
 
     #[test]
-    fn 빈_클래스는_아무것도_또는_무엇이든_잡는다() {
+    fn empty_class_matches_nothing_or_anything() {
         assert!(!matches("[]", "", "abc"));
         assert!(matches("a[^]b", "", "a\nb"));
     }
 
     #[test]
-    fn 대소문자_무시와_클래스를_함께_쓴다() {
+    fn combines_case_insensitivity_with_classes() {
         assert!(matches("^[a-c]+$", "i", "AbC"));
         assert!(matches(r"x-amz-[\w-]+", "gi", "X-Amz-Signature"));
     }

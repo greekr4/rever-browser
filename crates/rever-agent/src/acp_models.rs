@@ -90,7 +90,7 @@ mod tests {
     }
 
     #[test]
-    fn 구버전_에이전트의_models_필드를_그대로_쓴다() {
+    fn uses_models_field_of_old_agents_as_is() {
         let state = model_state_from_session(&json!({
             "models": {
                 "availableModels": [{ "modelId": "opus", "name": "Opus" }],
@@ -108,7 +108,7 @@ mod tests {
     }
 
     #[test]
-    fn 신버전_에이전트는_category가_model인_config_option에서_모델_목록을_만든다() {
+    fn new_agents_build_model_list_from_config_option_with_model_category() {
         let state = model_state_from_session(&json!({
             "configOptions": [
                 { "id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default", "options": [] },
@@ -139,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn 그룹으로_묶인_옵션은_펼친다() {
+    fn flattens_grouped_options() {
         let state = model_state_from_session(&json!({
             "configOptions": [
                 {
@@ -165,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn 모델_정보가_없으면_빈_상태를_돌려준다() {
+    fn returns_empty_state_without_model_info() {
         assert_eq!(
             serde_json::to_value(model_state_from_session(&json!({}))).unwrap(),
             json!({ "availableModels": [], "currentModelId": null, "modelConfigId": null })

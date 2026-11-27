@@ -283,31 +283,31 @@ mod tests {
     }
 
     #[test]
-    fn 항목은_순서대로_한_줄씩_나온다() {
+    fn items_appear_one_row_each_in_order() {
         let rows = menu_rows(&[item("Theme"), item("Language")], &None);
         assert_eq!(rows, vec![MenuRow::Item(0), MenuRow::Item(1)]);
     }
 
     #[test]
-    fn sep이_켜진_항목_위에_구분선을_그린다() {
+    fn draws_separator_above_item_with_sep_on() {
         let rows = menu_rows(&[item("Theme"), item("Viewport").sep()], &None);
         assert_eq!(rows, vec![MenuRow::Item(0), MenuRow::Sep, MenuRow::Item(1)]);
     }
 
     #[test]
-    fn 첫_항목의_sep도_구분선을_그린다() {
+    fn sep_on_first_item_also_draws_separator() {
         let rows = menu_rows(&[item("Theme").sep()], &None);
         assert_eq!(rows, vec![MenuRow::Sep, MenuRow::Item(0)]);
     }
 
     #[test]
-    fn 푸터가_있으면_구분선과_푸터_줄을_끝에_붙인다() {
+    fn footer_appends_separator_and_footer_row_at_end() {
         let rows = menu_rows(&[item("Theme")], &Some("Rever Browser v1.2.3".into()));
         assert_eq!(rows, vec![MenuRow::Item(0), MenuRow::Sep, MenuRow::Foot]);
     }
 
     #[test]
-    fn 빈_푸터는_그리지_않는다() {
+    fn does_not_draw_empty_footer() {
         assert_eq!(
             menu_rows(&[item("Theme")], &Some("".into())),
             vec![MenuRow::Item(0)]
@@ -316,14 +316,14 @@ mod tests {
     }
 
     #[test]
-    fn 빈_힌트와_없는_힌트는_보이지_않는다() {
+    fn empty_and_missing_hints_are_not_shown() {
         assert_eq!(shown(&None), None);
         assert_eq!(shown(&Some("".into())), None);
         assert_eq!(shown(&Some("Dark".into())), Some("Dark".into()));
     }
 
     #[test]
-    fn 항목_빌더는_기본값에서_필요한_것만_바꾼다() {
+    fn item_builder_changes_only_what_is_needed_from_defaults() {
         let plain = item("Theme");
         assert!(!plain.disabled && !plain.sep);
         assert!(plain.hint.is_none() && plain.title.is_none());
@@ -399,7 +399,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 처음에는_닫혀_있고_버튼만_보인다(cx: &mut TestAppContext) {
+    fn starts_closed_showing_only_button(cx: &mut TestAppContext) {
         let (menu, _, _, cx) = menu(cx);
         assert!(!is_open(&menu, cx));
         assert!(cx.debug_bounds("app-menu").is_none());
@@ -408,9 +408,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 버튼을_누르면_버튼_아래에_오른쪽_끝을_맞춰_열린다(
-        cx: &mut TestAppContext,
-    ) {
+    fn button_click_opens_below_button_aligned_to_right_edge(cx: &mut TestAppContext) {
         let (menu, _, _, cx) = menu(cx);
         click("app-menu-button", cx);
         assert!(is_open(&menu, cx));
@@ -426,7 +424,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 항목을_눌러도_메뉴는_열린_채로_남는다(cx: &mut TestAppContext) {
+    fn menu_stays_open_after_item_click(cx: &mut TestAppContext) {
         let (menu, chosen, _, cx) = menu(cx);
         click("app-menu-button", cx);
         click("app-menu-item-0", cx);
@@ -438,7 +436,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 비활성_항목은_눌러도_아무_일도_없다(cx: &mut TestAppContext) {
+    fn clicking_disabled_item_does_nothing(cx: &mut TestAppContext) {
         let (menu, chosen, _, cx) = menu(cx);
         click("app-menu-button", cx);
         click("app-menu-item-1", cx);
@@ -447,9 +445,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 바깥을_누르면_닫히고_그_클릭은_아래로_가지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn outside_click_closes_and_does_not_pass_through(cx: &mut TestAppContext) {
         let (menu, _, presses, cx) = menu(cx);
         click("app-menu-button", cx);
         let before = presses.get();
@@ -463,7 +459,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 열린_채로_버튼을_다시_누르면_닫힌다(cx: &mut TestAppContext) {
+    fn clicking_button_again_while_open_closes(cx: &mut TestAppContext) {
         let (menu, _, _, cx) = menu(cx);
         click("app-menu-button", cx);
         click("app-menu-button", cx);
@@ -473,9 +469,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 바깥의_오른쪽_버튼은_닫지_않지만_아래로_가지도_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn outside_right_click_neither_closes_nor_passes_through(cx: &mut TestAppContext) {
         let (menu, _, presses, cx) = menu(cx);
         click("app-menu-button", cx);
         let before = presses.get();
@@ -486,7 +480,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 메뉴_안의_클릭은_아래로_가지_않는다(cx: &mut TestAppContext) {
+    fn click_inside_menu_does_not_pass_through(cx: &mut TestAppContext) {
         let (_, _, presses, cx) = menu(cx);
         click("app-menu-button", cx);
         let before = presses.get();
@@ -495,9 +489,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn esc를_누르면_닫히고_닫힌_뒤에는_esc를_듣지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn esc_closes_and_is_not_listened_to_after_close(cx: &mut TestAppContext) {
         let (menu, _, _, cx) = menu(cx);
         click("app-menu-button", cx);
         cx.simulate_keystrokes("a");

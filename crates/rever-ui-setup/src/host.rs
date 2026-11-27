@@ -206,7 +206,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 에이전트_상태는_프리로드와_같은_필드_이름으로_읽고_쓴다() {
+    fn agent_health_reads_and_writes_preload_field_names() {
         let health: AgentHealth = serde_json::from_value(json!({
             "id": "claude-code",
             "status": "needs-login",
@@ -237,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn 가져오기_옵션은_없는_필드를_빼고_보낸다() {
+    fn import_options_omit_absent_fields() {
         let opts = BrowserImportOptions {
             browser: BrowserId::Chrome,
             profile: Some("Default".to_owned()),
@@ -251,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn 프로필은_source가_없어도_읽힌다() {
+    fn profile_parses_without_source() {
         let profile: BrowserProfile = serde_json::from_value(json!({
             "id": "default", "name": "Default", "kind": "persistent",
             "partition": "persist:rever-shared"
@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn 가져오기_결과는_error가_없어도_읽힌다() {
+    fn import_result_parses_without_error() {
         let result: BrowserImportResult = serde_json::from_value(json!({
             "ok": true, "imported": 12, "skipped": 1, "undecryptable": 0, "total": 13
         }))

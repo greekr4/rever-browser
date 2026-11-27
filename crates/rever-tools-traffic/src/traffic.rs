@@ -407,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn 본문의_최상위_json_키를_자바스크립트_순서로_돌려준다() {
+    fn returns_top_level_json_keys_of_body_in_javascript_order() {
         let keys = |body: &str| top_level_json_keys(&entry_with_body(body, false));
         assert_eq!(
             keys(r#"{"b":1,"a":{"x":1},"2":0,"1":0}"#),
@@ -423,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn 본문이_없거나_base64이거나_json_객체가_아니면_키가_없다() {
+    fn no_keys_when_body_missing_base64_or_not_json_object() {
         assert_eq!(top_level_json_keys(&StoredRequest::default()), None);
         assert_eq!(top_level_json_keys(&entry_with_body("", false)), None);
         assert_eq!(
@@ -436,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn serde_json이_담지_못하는_json도_json_parse처럼_최상위_키를_읽는다() {
+    fn reads_top_level_keys_like_json_parse_even_beyond_serde_json() {
         let keys = |body: &str| top_level_json_keys(&entry_with_body(body, false));
         let ab = Some(vec!["a".to_owned(), "b".to_owned()]);
         // What Object.keys(JSON.parse(body)) gives in bun for each of these.
@@ -462,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn 건너뛰는_값도_json_문법은_지켜야_한다() {
+    fn skipped_values_must_still_be_valid_json() {
         let keys = |body: &str| top_level_json_keys(&entry_with_body(body, false));
         // JSON.parse throws on each of these.
         for body in [
@@ -486,7 +486,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 요청_목록은_최신순_요약이고_없는_필드는_키도_없다() {
+    async fn request_list_is_newest_first_summary_omitting_missing_fields() {
         let ctx = ToolContext::for_tests();
         put(
             &ctx,
@@ -528,7 +528,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 요청_목록을_호스트_메서드_since_limit로_거른다() {
+    async fn filters_request_list_by_host_method_since_and_limit() {
         let ctx = ToolContext::for_tests();
         put(
             &ctx,
@@ -562,7 +562,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn source로_가져온_har과_실시간_캡처를_고른다() {
+    async fn source_selects_imported_har_or_live_capture() {
         let ctx = ToolContext::for_tests();
         put(&ctx, request("live", "https://a.test/", "GET", "XHR"), 100);
         lock(&ctx.traffic).import_requests(vec![StoredRequest {
@@ -587,7 +587,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 잘못된_인자와_탭_필터는_에러_결과다() {
+    async fn invalid_args_and_tab_filter_are_error_results() {
         let ctx = ToolContext::for_tests();
         assert!(
             call(&ListRequests, &ctx, json!({ "limit": 201 }))
@@ -618,7 +618,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 탭_인덱스를_해석해_그_탭의_요청만_필터한다() {
+    async fn resolves_tab_index_and_filters_to_that_tabs_requests() {
         use rever_tools_api::tool::TabInfo;
         use std::sync::Arc;
 
@@ -693,7 +693,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 엔드포인트는_현재_페이지의_사이트로_좁히고_나머지는_센다() {
+    async fn endpoints_narrow_to_current_page_site_and_count_the_rest() {
         let ctx = endpoints_ctx(Some("https://www.shop.test/cart"));
         assert_eq!(
             call(&ListEndpoints, &ctx, json!({})).await.unwrap(),
@@ -704,7 +704,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all이나_host를_주면_사이트로_좁히지_않는다() {
+    async fn all_or_host_skips_narrowing_to_site() {
         let ctx = endpoints_ctx(Some("https://www.shop.test/cart"));
         assert_eq!(
             call(&ListEndpoints, &ctx, json!({ "all": true }))
@@ -733,7 +733,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 페이지_주소를_모르면_모든_사이트를_보여준다() {
+    async fn shows_all_sites_when_page_url_unknown() {
         let ctx = endpoints_ctx(None);
         let text = call(&ListEndpoints, &ctx, json!({})).await.unwrap();
         assert!(
@@ -749,7 +749,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 작은_요청은_전체를_그대로_돌려준다() {
+    async fn returns_small_request_whole_as_is() {
         let ctx = ToolContext::for_tests();
         let mut patch = with_body(request("1", "https://a.test/x", "GET", "XHR"), "{\"a\":1}");
         patch.status = Some(200);
@@ -776,7 +776,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 큰_요청은_요약을_돌려주고_full이면_나눠_읽게_한다() {
+    async fn large_request_returns_summary_and_full_reads_it_in_chunks() {
         let ctx = ToolContext::for_tests();
         // 한 is one UTF-16 unit and three bytes: bodyChars counts units.
         let body = format!("{{\"items\":\"{}\",\"total\":1}}", "한".repeat(13_000));
@@ -826,7 +826,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full이_false면_작은_요청도_요약이고_json이_아닌_본문은_키가_null이다() {
+    async fn full_false_summarizes_small_request_and_non_json_body_keys_are_null() {
         let ctx = ToolContext::for_tests();
         put(
             &ctx,
@@ -845,7 +845,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 호출_스택을_1부터_세는_줄과_열로_보여준다() {
+    async fn shows_call_stack_with_one_based_lines_and_columns() {
         let ctx = ToolContext::for_tests();
         let mut patch = request("1", "https://a.test/api", "POST", "Fetch");
         patch.initiator_type = Some("script".to_owned());
@@ -899,7 +899,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 스택이_없으면_이유를_알리는_note를_붙인다() {
+    async fn adds_note_with_reason_when_stack_missing() {
         let ctx = ToolContext::for_tests();
         put(
             &ctx,

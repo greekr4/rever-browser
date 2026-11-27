@@ -189,14 +189,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 숫자_단축키는_있는_탭만_고르고_9는_마지막_탭이다() {
+    fn number_shortcuts_pick_only_existing_tabs_and_9_is_last_tab() {
         assert_eq!(tab_index(1, 3), Some(0));
         assert_eq!(tab_index(3, 3), Some(2));
         assert_eq!(tab_index(4, 3), None);
     }
 
     #[test]
-    fn 다음_이전_탭은_양끝에서_돌아간다() {
+    fn next_and_previous_tab_wrap_around_at_both_ends() {
         assert_eq!(cycle(2, 3, true), 0);
         assert_eq!(cycle(0, 3, false), 2);
         assert_eq!(cycle(1, 3, true), 2);

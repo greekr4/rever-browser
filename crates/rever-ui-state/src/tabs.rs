@@ -398,7 +398,7 @@ mod tests {
     // --- tabs.test.ts: serializeTabs ---
 
     #[test]
-    fn url_title_profileid_partition을_저장하고_활성_인덱스를_담는다() {
+    fn saves_url_title_profileid_partition_and_active_index() {
         let tabs = [
             tab("t1", "https://a.test"),
             Tab {
@@ -414,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn 프록시_탭과_빈_url_탭은_저장에서_제외한다() {
+    fn excludes_proxy_tabs_and_empty_url_tabs_from_save() {
         let tabs = [
             tab("t1", "https://a.test"),
             Tab {
@@ -434,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn 활성_탭이_저장_제외_대상이면_인덱스_0으로_떨어진다() {
+    fn active_index_falls_back_to_0_when_active_tab_is_excluded() {
         let tabs = [
             tab("t1", "https://a.test"),
             Tab {
@@ -448,7 +448,7 @@ mod tests {
     // --- tabs.test.ts: parseSavedTabs ---
 
     #[test]
-    fn 유효한_저장본을_복원한다() {
+    fn restores_valid_saved_tabs() {
         let raw = serialize_tabs(&[tab("t1", "https://a.test")], "t1");
         assert_eq!(
             parse_saved_tabs(Some(&raw)),
@@ -465,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn null_깨진_json_빈_탭_url_없는_항목이면_none을_돌려준다() {
+    fn returns_none_for_null_broken_json_empty_tabs_or_entry_without_url() {
         assert_eq!(parse_saved_tabs(None), None);
         assert_eq!(parse_saved_tabs(Some("not json")), None);
         assert_eq!(
@@ -483,7 +483,7 @@ mod tests {
     // --- not covered by tabs.test.ts ---
 
     #[test]
-    fn 저장_문자열은_자바스크립트와_같은_키_순서이고_없는_필드는_빠진다() {
+    fn saved_string_uses_javascript_key_order_and_omits_missing_fields() {
         let tabs = [
             tab("t1", "https://a.test"),
             Tab {
@@ -499,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장본_파싱은_빈_문자열과_객체가_아닌_값과_null_항목을_거부한다() {
+    fn parse_rejects_empty_string_non_object_values_and_null_entries() {
         for raw in [
             "",
             "null",
@@ -514,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장본의_activeindex가_숫자가_아니면_0이다() {
+    fn saved_activeindex_that_is_not_a_number_is_0() {
         let saved = parse_saved_tabs(Some(
             r#"{"tabs":[{"url":"https://a.test"}],"activeIndex":"1"}"#,
         ))
@@ -526,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장본이_없으면_홈_페이지_탭_하나로_시작한다() {
+    fn starts_with_one_home_page_tab_without_saved_tabs() {
         let store = TabsStore::load(&MemoryStorage::new());
         assert_eq!(store, TabsStore::new());
         assert_eq!(store.active_id(), "t1");
@@ -540,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장한_탭을_다시_불러오면_url과_프로필과_활성_탭을_복원한다() {
+    fn reloading_saved_tabs_restores_url_profile_and_active_tab() {
         let storage = MemoryStorage::new();
         let mut store = TabsStore::new();
         store.update_tab(
@@ -592,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn 불러올_때_빈_제목은_new_tab이_되고_활성_인덱스는_범위_안으로_맞춘다() {
+    fn load_turns_empty_title_into_new_tab_and_clamps_active_index() {
         let storage = MemoryStorage::new();
         let load = |active_index: &str| {
             storage
@@ -622,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn add_tab은_새_탭을_끝에_붙이고_기본으로_활성화한다() {
+    fn add_tab_appends_new_tab_and_activates_it_by_default() {
         let mut store = TabsStore::new();
         let id = store.add_tab("https://a.test", AddTabOptions::default());
         assert_eq!(id, "t2");
@@ -648,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn 마지막_탭은_닫지_않는다() {
+    fn does_not_close_last_tab() {
         let mut store = TabsStore::new();
         store.close_tab("t1");
         assert_eq!(ids(&store), ["t1"]);
@@ -659,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn 활성_탭을_닫으면_그_자리로_온_탭을_없으면_앞_탭을_활성화한다() {
+    fn closing_active_tab_activates_tab_taking_its_place_or_else_previous() {
         let mut store = TabsStore::new();
         store.add_tab("https://b.test", AddTabOptions::default());
         store.add_tab("https://c.test", AddTabOptions::default());
@@ -675,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn 활성이_아닌_탭이나_없는_탭을_닫아도_활성_탭은_그대로다() {
+    fn closing_inactive_or_missing_tab_keeps_active_tab() {
         let mut store = TabsStore::new();
         store.add_tab("https://b.test", AddTabOptions::default());
         store.add_tab("https://c.test", AddTabOptions::default());
@@ -687,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn reopen_tab은_가장_최근에_닫은_url부터_새_탭으로_연다() {
+    fn reopen_tab_opens_most_recently_closed_url_first_in_new_tab() {
         let mut store = TabsStore::new();
         store.add_tab("https://b.test", AddTabOptions::default());
         store.add_tab("https://c.test", AddTabOptions::default());
@@ -704,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_url로_닫힌_탭은_다시_열지_않고_목록에서만_빠진다() {
+    fn tab_closed_with_empty_url_is_dropped_from_list_without_reopening() {
         let mut store = TabsStore::new();
         store.add_tab("https://b.test", AddTabOptions::default());
         store.add_tab("", AddTabOptions::default());
@@ -717,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn select_tab은_없는_id를_무시한다() {
+    fn select_tab_ignores_unknown_id() {
         let mut store = TabsStore::new();
         store.add_tab("https://b.test", AddTabOptions::default());
         store.select_tab("t1");
@@ -727,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn update_tab은_준_필드만_바꾸고_id와_initial_url은_그대로_둔다() {
+    fn update_tab_changes_only_given_fields_keeping_id_and_initial_url() {
         let mut store = TabsStore::new();
         store.set_tab_proxy("t1", Some(proxy()));
         store.update_tab(
@@ -770,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn 탭과_프록시는_camelcase_json으로_직렬화된다() {
+    fn tab_and_proxy_serialize_to_camelcase_json() {
         let t = Tab {
             web_contents_id: Some(4),
             proxy: Some(ProxyConfig {

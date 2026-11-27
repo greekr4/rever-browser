@@ -263,7 +263,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 테마에_없는_토큰은_밝은_테마와_어두운_테마를_따라간다() {
+    fn tokens_missing_from_theme_follow_light_and_dark_themes() {
         let dark = Tokens::of(Theme::dark());
         assert_eq!(dark.row_active, rgb(0x1d2a3a));
         assert_eq!(dark.status_ok, rgb(0x6ee7b7));
@@ -277,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn 밝게_한_색은_채널이_1을_넘지_않는다() {
+    fn brightened_color_channels_never_exceed_1() {
         let color = brighten(rgb(0xffffff));
         assert_eq!((color.r, color.g, color.b), (1.0, 1.0, 1.0));
         let accent = brighten(rgb(0x4a8fff));

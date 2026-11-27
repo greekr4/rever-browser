@@ -705,7 +705,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 새_워크플로는_이름을_적어야_저장된다(cx: &mut TestAppContext) {
+    fn new_workflow_saves_only_once_name_is_entered(cx: &mut TestAppContext) {
         let host = Rc::new(FakeHost::default());
         let mut at = open(&host, vec![], cx);
         assert!(shown(at.cx, "workflow-new-template") && shown(at.cx, "workflow-new-cli"));
@@ -740,7 +740,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 취소하면_고친_것을_버린다(cx: &mut TestAppContext) {
+    fn cancel_discards_edits(cx: &mut TestAppContext) {
         let host = Rc::new(FakeHost::default());
         let mut at = open(&host, vec![template("a", "A", "body")], cx);
         click(at.cx, "workflow-edit-0");
@@ -759,7 +759,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 고쳐서_저장하면_바꿔_넣고_맨_앞으로_올린다(cx: &mut TestAppContext) {
+    fn saving_edit_replaces_and_moves_to_front(cx: &mut TestAppContext) {
         let host = Rc::new(FakeHost::default());
         let mut at = open(
             &host,
@@ -779,7 +779,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 지우기는_먼저_묻고_취소하는_길이_셋이다(cx: &mut TestAppContext) {
+    fn delete_asks_first_and_has_three_ways_to_cancel(cx: &mut TestAppContext) {
         let host = Rc::new(FakeHost::default());
         let mut at = open(
             &host,
@@ -811,7 +811,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 지우기를_확인하면_저장소에서도_사라진다(cx: &mut TestAppContext) {
+    fn confirmed_delete_also_removes_from_storage(cx: &mut TestAppContext) {
         let host = Rc::new(FakeHost::default());
         let mut at = open(
             &host,
@@ -838,7 +838,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn use는_템플릿_본문을_채팅으로_보내라고_알린다(cx: &mut TestAppContext) {
+    fn use_asks_to_send_template_body_to_chat(cx: &mut TestAppContext) {
         let host = Rc::new(FakeHost::default());
         let mut at = open(
             &host,
@@ -863,9 +863,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 목록에서_매크로를_실행하고_실패는_그_줄에_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn runs_macro_from_list_and_shows_failure_on_its_row(cx: &mut TestAppContext) {
         let host = Rc::new(FakeHost {
             tools: vec![tool("t", "")],
             ..Default::default()
@@ -910,7 +908,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 실행_중인_줄의_단추는_다시_눌리지_않는다(cx: &mut TestAppContext) {
+    fn running_row_button_cannot_be_pressed_again(cx: &mut TestAppContext) {
         let host = Rc::new(FakeHost::default());
         host.hold.set(true);
         let steps = json!([{ "id": "s1", "tool": "t", "input": "" }]);
@@ -926,7 +924,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 등록되지_않은_종류는_동작_단추도_편집기도_없다(cx: &mut TestAppContext) {
+    fn unregistered_kind_has_no_action_button_or_editor(cx: &mut TestAppContext) {
         let host = Rc::new(FakeHost::default());
         let mut at = open(
             &host,
@@ -950,7 +948,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 파이프라인과_cli_줄에는_동작_단추가_없다(cx: &mut TestAppContext) {
+    fn pipeline_and_cli_rows_have_no_action_button(cx: &mut TestAppContext) {
         let host = Rc::new(FakeHost::default());
         let at = open(
             &host,

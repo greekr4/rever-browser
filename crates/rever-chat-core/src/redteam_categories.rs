@@ -318,17 +318,17 @@ mod tests {
     }
 
     #[test]
-    fn 파라미터_없는_get은_인증_재생만_적용된다() {
+    fn get_without_params_applies_only_auth_replay() {
         assert_eq!(ids("GET", "https://ex.com/health"), [VulnId::BrokenAuth]);
     }
 
     #[test]
-    fn 경로에_숫자_id가_있으면_idor를_적용한다() {
+    fn numeric_id_in_path_applies_idor() {
         assert!(ids("GET", "https://ex.com/users/42").contains(&VulnId::Idor));
     }
 
     #[test]
-    fn uuid_경로_리소스는_idor_probe_체크라인을_받는다() {
+    fn uuid_path_resource_gets_idor_probe_checkline() {
         let s = checklist_for(
             "GET",
             "https://ex.com/v1/ats/jobs/cdb11ac2-9993-4ac6-bb9d-6959df5228a9",
@@ -338,14 +338,14 @@ mod tests {
     }
 
     #[test]
-    fn broken_auth_체크는_noauth_probe를_쓴다() {
+    fn broken_auth_check_uses_noauth_probe() {
         let s = checklist_for("GET", "https://ex.com/health");
         assert!(s.contains("noauth_probe"));
         assert!(s.contains("API2:Broken Authentication"));
     }
 
     #[test]
-    fn uuid_경로도_idor로_본다() {
+    fn uuid_path_also_counts_as_idor() {
         assert!(
             ids(
                 "GET",
@@ -356,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn get_쿼리_파라미터가_있으면_반사_체크와_crlf를_적용하고_id류가_아니면_idor는_아니다() {
+    fn get_query_params_apply_reflection_and_crlf_but_not_idor_unless_id_like() {
         let c = ids("GET", "https://ex.com/search?q=hi");
         assert!(c.contains(&VulnId::Xss));
         assert!(c.contains(&VulnId::Ssti));
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn date_format류_쿼리_파라미터는_cmdi_체크라인을_받는다_timekorp_회귀() {
+    fn date_format_query_param_gets_cmdi_checkline_timekorp_regression() {
         let s = checklist_for("GET", "http://localhost:1337/?format=%Y");
         assert!(s.contains("cmd_probe"));
         assert!(s.contains("WSTG-INPV:OS Command Injection"));
@@ -375,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn 로그인_폼_post는_sqli_체크라인을_받는다_korp_terminal_회귀() {
+    fn login_form_post_gets_sqli_checkline_korp_terminal_regression() {
         let s = checklist_for("POST", "http://localhost:1337/");
         assert!(s.contains("sqli_probe"));
         assert!(s.contains("WSTG-INPV:SQL Injection"));
@@ -383,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn 로그인_폼_post는_nosql_체크라인도_받는다_mongo_neo4j_스택() {
+    fn login_form_post_also_gets_nosql_checkline_mongo_neo4j_stack() {
         let s = checklist_for("POST", "http://localhost:1337/");
         assert!(s.contains("nosqli_probe"));
         assert!(s.contains("WSTG-INPV:NoSQL / Cypher Injection"));
@@ -391,56 +391,56 @@ mod tests {
     }
 
     #[test]
-    fn 반사_가능_엔드포인트는_sqli와_nosqli를_함께_적용한다() {
+    fn reflective_endpoint_applies_sqli_and_nosqli_together() {
         let c = ids("GET", "https://ex.com/search?q=hi");
         assert!(c.contains(&VulnId::Sqli));
         assert!(c.contains(&VulnId::Nosqli));
     }
 
     #[test]
-    fn 다중_필드_저장_폼은_path_write_probe_라인을_받는다_testimonial_회귀() {
+    fn multi_field_save_form_gets_path_write_probe_testimonial_regression() {
         let s = checklist_for("GET", "http://localhost:1337/?customer=a&testimonial=b");
         assert!(s.contains("path_write_probe"));
         assert!(s.contains("WSTG-ATHZ:Path Traversal / Arbitrary File Write"));
     }
 
     #[test]
-    fn 단일_쿼리_파라미터는_path_write_probe를_받지_않는다_과발사_방지() {
+    fn single_query_param_gets_no_path_write_probe_to_avoid_overfiring() {
         assert!(!ids("GET", "https://ex.com/search?q=hi").contains(&VulnId::Pathwrite));
     }
 
     #[test]
-    fn post는_바디가_반사_싱크이므로_xss_ssti를_적용한다_쿼리_없어도() {
+    fn post_applies_xss_ssti_as_body_is_reflection_sink_even_without_query() {
         let c = ids("POST", "https://ex.com/");
         assert!(c.contains(&VulnId::Xss));
         assert!(c.contains(&VulnId::Ssti));
     }
 
     #[test]
-    fn 파라미터_없는_get은_반사_체크를_적용하지_않는다() {
+    fn get_without_params_applies_no_reflection_checks() {
         let c = ids("GET", "https://ex.com/health");
         assert!(!c.contains(&VulnId::Xss));
         assert!(!c.contains(&VulnId::Ssti));
     }
 
     #[test]
-    fn url류_파라미터가_있으면_ssrf를_적용한다() {
+    fn url_like_param_applies_ssrf() {
         assert!(ids("GET", "https://ex.com/fetch?redirect=https://x").contains(&VulnId::Ssrf));
         assert!(ids("GET", "https://ex.com/img?image=a.png").contains(&VulnId::Ssrf));
     }
 
     #[test]
-    fn 파일_경로_파라미터가_있으면_lfi를_적용한다() {
+    fn file_path_param_applies_lfi() {
         assert!(ids("GET", "https://ex.com/view?file=report.pdf").contains(&VulnId::Lfi));
     }
 
     #[test]
-    fn 파싱_불가_url은_빈_배열() {
+    fn unparsable_url_gives_empty_array() {
         assert_eq!(classify("GET", "not a url"), []);
     }
 
     #[test]
-    fn 적용_카테고리를_owasp_라벨_태그와_함께_나열한다() {
+    fn lists_applicable_categories_with_owasp_labels_and_tags() {
         let s = checklist_for("GET", "https://ex.com/users/42?redirect=x");
         assert!(s.contains("API1:BOLA/IDOR"));
         assert!(s.contains("API7:SSRF"));
@@ -448,14 +448,14 @@ mod tests {
     }
 
     #[test]
-    fn 해당_없으면_빈_문자열() {
+    fn empty_string_when_nothing_applies() {
         assert_eq!(checklist_for("GET", "not a url"), "");
     }
 
     // The cases below are not in the TypeScript test file.
 
     #[test]
-    fn 카테고리_순서와_체크리스트_줄_형식이_고정이다() {
+    fn category_order_and_checklist_line_format_are_fixed() {
         assert_eq!(
             ids("post", "https://ex.com/users/42?file=a&next=b"),
             [
@@ -482,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn id_판정은_키_접미사와_값_모양을_본다() {
+    fn id_detection_looks_at_key_suffix_and_value_shape() {
         assert!(ids("GET", "https://ex.com/a?USER_ID=x").contains(&VulnId::Idor));
         assert!(ids("GET", "https://ex.com/a?uid=x").contains(&VulnId::Idor));
         assert!(ids("GET", "https://ex.com/a?q=123").contains(&VulnId::Idor));
@@ -500,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn 경로_세그먼트의_파일_힌트도_lfi로_보고_직렬화는_ts_필드명을_쓴다() {
+    fn path_segment_file_hint_is_lfi_and_serializes_with_ts_field_names() {
         assert!(ids("GET", "https://ex.com/api/Download").contains(&VulnId::Lfi));
         assert!(!ids("GET", "https://ex.com/api/downloads").contains(&VulnId::Lfi));
         let first = classify("GET", "https://ex.com/health").remove(0);
@@ -514,7 +514,7 @@ mod tests {
     // Checked against the TypeScript with bun: URLSearchParams decoding decides
     // what counts as a key, a value and a second field.
     #[test]
-    fn 쿼리_디코딩과_메서드_대문자화를_타입스크립트와_같게_본다() {
+    fn query_decoding_and_method_uppercasing_match_typescript() {
         let reflect = [
             VulnId::Xss,
             VulnId::Ssti,

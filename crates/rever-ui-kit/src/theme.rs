@@ -148,14 +148,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 시스템_모드는_창이_어두울_때만_어둡다() {
+    fn system_mode_is_dark_only_when_window_is_dark() {
         assert!(ThemeMode::System.is_dark(WindowAppearance::Dark));
         assert!(ThemeMode::System.is_dark(WindowAppearance::VibrantDark));
         assert!(!ThemeMode::System.is_dark(WindowAppearance::Light));
     }
 
     #[test]
-    fn 고른_모드는_창과_상관없이_그대로다() {
+    fn chosen_mode_holds_regardless_of_window() {
         assert!(ThemeMode::Dark.is_dark(WindowAppearance::Light));
         assert!(!ThemeMode::Light.is_dark(WindowAppearance::Dark));
     }

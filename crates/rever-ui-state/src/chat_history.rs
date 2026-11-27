@@ -159,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn 대화_id는_c와_36진수_시각과_난수_여섯_자리다() {
+    fn conversation_id_is_c_base36_time_and_six_random_digits() {
         // `c${(1700000000000).toString(36)}${(0.123456789).toString(36).slice(2, 8)}`
         assert_eq!(
             new_conversation_id(1_700_000_000_000, 0.123456789),
@@ -170,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_대화를_맨_앞에_넣고_persist_형식으로_저장한다() {
+    fn puts_new_conversation_first_and_saves_in_persist_format() {
         let storage = MemoryStorage::new();
         let mut history = ChatHistory::load(&storage);
         history
@@ -216,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_id로_다시_저장하면_맨_앞으로_옮기고_생성_시각은_유지한다() {
+    fn resaving_same_id_moves_it_first_and_keeps_creation_time() {
         let storage = MemoryStorage::new();
         let mut history = ChatHistory::load(&storage);
         history
@@ -254,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn 메시지가_없으면_대화를_저장하지_않는다() {
+    fn does_not_save_conversation_without_messages() {
         let storage = MemoryStorage::new();
         let mut history = ChatHistory::load(&storage);
         history
@@ -287,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn 대화는_30개까지만_남기고_가장_오래된_것을_버린다() {
+    fn keeps_only_30_conversations_dropping_oldest() {
         let storage = MemoryStorage::new();
         let mut history = ChatHistory::load(&storage);
         for i in 0..32u64 {
@@ -313,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn remove와_clear는_저장본에도_반영된다() {
+    fn remove_and_clear_also_apply_to_saved_copy() {
         let storage = MemoryStorage::new();
         let mut history = ChatHistory::load(&storage);
         for id in ["c1", "c2", "c3"] {
@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn 제목은_첫_사용자_메시지의_텍스트_파트를_공백으로_이어_만든다() {
+    fn title_joins_text_parts_of_first_user_message_with_spaces() {
         let messages = vec![
             json!({ "role": "assistant", "parts": [{ "type": "text", "text": "ignored" }] }),
             json!({ "role": "user", "parts": [
@@ -347,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn 텍스트가_빠진_텍스트_파트는_빈_문자열로_이어진다() {
+    fn text_part_without_text_joins_as_empty_string() {
         // Array.prototype.join writes undefined and null as "", so the
         // separator stays: ["a", undefined, "b"].join(" ") === "a  b".
         let messages = vec![json!({ "role": "user", "parts": [
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn 사용자_텍스트가_없으면_제목은_new_conversation이다() {
+    fn title_is_new_conversation_without_user_text() {
         for messages in [
             vec![json!({ "role": "assistant", "parts": [{ "type": "text", "text": "hi" }] })],
             vec![json!({ "role": "user", "parts": [] })],
@@ -383,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn 제목은_utf16_60단위를_넘으면_잘라_말줄임표를_붙인다() {
+    fn title_over_60_utf16_units_is_cut_with_ellipsis() {
         let sixty = "a".repeat(60);
         assert_eq!(titled(vec![user(&sixty)]), sixty);
         assert_eq!(titled(vec![user(&"a".repeat(61))]), format!("{sixty}…"));
@@ -399,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn 형식이_맞지_않는_저장_대화는_버리고_나머지는_불러온다() {
+    fn drops_malformed_saved_conversations_and_loads_the_rest() {
         let storage = MemoryStorage::new();
         storage
             .set(

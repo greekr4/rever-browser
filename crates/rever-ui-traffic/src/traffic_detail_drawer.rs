@@ -487,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장소에_있는_요청을_불러온다() {
+    fn loads_request_from_store() {
         let store = Mutex::new(TrafficStore::default());
         store.lock().unwrap().upsert(
             RequestPatch {
@@ -507,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장소를_읽을_수_없으면_오류_상태다() {
+    fn unreadable_store_gives_error_state() {
         let store = std::sync::Arc::new(Mutex::new(TrafficStore::default()));
         let poisoner = store.clone();
         let _ = std::thread::spawn(move || {
@@ -519,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn 새로_만든_서랍은_개요_탭에서_시작한다() {
+    fn new_drawer_starts_on_overview_tab() {
         let store = Mutex::new(TrafficStore::default());
         let drawer = TrafficDetailDrawer::new(&store, "none", Lang::En, ThemeMode::Light);
         assert_eq!(drawer.tab(), Tab::Overview);
@@ -528,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn 채팅_초안에는_메서드_주소_id와_상태가_들어간다() {
+    fn chat_draft_includes_method_url_id_and_status() {
         let mut data = request();
         data.url = "https://api.test/x".into();
         assert_eq!(
@@ -546,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn 쿼리_파라미터는_풀어서_순서대로_돌려준다() {
+    fn decodes_query_params_and_returns_them_in_order() {
         let pair = |key: &str, value: &str| (key.to_owned(), value.to_owned());
         assert_eq!(
             parse_query_params(&request().url),
@@ -560,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn 쿼리가_없거나_주소가_깨졌으면_파라미터가_없다() {
+    fn no_params_when_query_missing_or_url_broken() {
         assert_eq!(parse_query_params("https://a.test/path"), None);
         assert_eq!(parse_query_params("https://a.test/path?"), None);
         assert_eq!(parse_query_params("https://a.test/path?&&"), None);
@@ -569,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn 걸린_시간은_양쪽_시각이_있을_때만_적는다() {
+    fn elapsed_time_written_only_when_both_times_present() {
         let mut data = request();
         assert_eq!(elapsed_label(&data), "—");
         data.completed_at = Some(1_250);
@@ -585,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn 개요는_없는_값을_줄표로_채운다() {
+    fn overview_fills_missing_values_with_dash() {
         let fields = overview_fields(&request());
         let labels: Vec<_> = fields.iter().map(|(label, _)| *label).collect();
         assert_eq!(
@@ -611,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn 개요는_있는_값을_단위와_함께_적는다() {
+    fn overview_writes_present_values_with_units() {
         let mut data = request();
         data.status = Some(0);
         data.mime_type = Some(String::new());
@@ -631,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn 헤더는_대소문자와_상관없이_찾는다() {
+    fn looks_up_headers_case_insensitively() {
         let map = headers(&[("Content-Type", "application/json"), ("x-id", "7")]);
         assert_eq!(
             header_value(Some(&map), "content-type"),
@@ -645,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn 응답_본문은_오류_바이너리_텍스트_순으로_가린다() {
+    fn response_body_is_resolved_as_error_then_binary_then_text() {
         let mut data = request();
         assert_eq!(response_body(&data), ResponseBody::Text(None));
         data.response_body = Some("{\"ok\":true}".into());
@@ -725,9 +725,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 탭을_누르면_바뀌고_본문_뷰어는_본문_탭에서만_있다(
-        cx: &mut TestAppContext,
-    ) {
+    fn clicking_tab_switches_it_and_body_viewers_exist_only_on_body_tab(cx: &mut TestAppContext) {
         let (drawer, _, cx) = open(Some(json_exchange()), cx);
         let viewers = |drawer: &Entity<TrafficDetailDrawer>, cx: &mut VisualTestContext| {
             drawer.read_with(cx, |drawer, _| {
@@ -758,7 +756,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 본문이_없거나_오류면_뷰어를_만들지_않는다(cx: &mut TestAppContext) {
+    fn builds_no_viewer_when_body_missing_or_errored(cx: &mut TestAppContext) {
         let patch = RequestPatch {
             request_post_data: Some(String::new()),
             response_body: None,
@@ -776,7 +774,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 채팅_보내기와_닫기는_이벤트로_나간다(cx: &mut TestAppContext) {
+    fn send_to_chat_and_close_go_out_as_events(cx: &mut TestAppContext) {
         let (_drawer, events, cx) = open(Some(json_exchange()), cx);
         click("detail-send", cx);
         click("detail-close", cx);
@@ -793,7 +791,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 버퍼에_없는_요청은_탭을_눌러도_보낼_것이_없다(cx: &mut TestAppContext) {
+    fn request_not_in_buffer_has_nothing_to_send_even_after_tab_click(cx: &mut TestAppContext) {
         let (drawer, events, cx) = open(None, cx);
         assert_eq!(
             drawer.read_with(cx, |drawer, _| drawer.state.clone()),

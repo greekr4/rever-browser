@@ -54,7 +54,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 기본_모델은_grok_4_7이고_채팅_모델만_담는다() {
+    fn default_model_is_grok_4_7_and_lists_only_chat_models() {
         assert_eq!(GROK_DEFAULT_MODEL, "grok-4.7");
         let ids: Vec<&str> = GROK_MODELS.iter().map(|m| m.model_id).collect();
         assert_eq!(ids, ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4.3"]);
@@ -68,7 +68,7 @@ mod tests {
     }
 
     #[test]
-    fn grok_세션_id는_openai_세션_id와_겹치지_않는다() {
+    fn grok_session_id_does_not_overlap_openai_session_id() {
         assert!(is_grok_session_id("grok:abc"));
         assert!(!is_grok_session_id("openai:abc"));
         assert!(!is_grok_session_id("anthropic:abc"));

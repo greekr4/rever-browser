@@ -392,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn 처음에는_닫혀_있고_검색어도_결과도_없다() {
+    fn starts_closed_with_no_query_and_no_result() {
         let state = FindState::default();
         assert!(!state.open);
         assert_eq!(state.query, "");
@@ -401,14 +401,14 @@ mod tests {
     }
 
     #[test]
-    fn 열면_그때의_활성_탭을_기억한다() {
+    fn opening_remembers_the_active_tab_at_that_time() {
         let state = open_on("t1");
         assert!(state.open);
         assert_eq!(state.find_tab.as_deref(), Some("t1"));
     }
 
     #[test]
-    fn 검색어가_있으면_활성_탭에서_찾는다() {
+    fn finds_in_active_tab_when_there_is_a_query() {
         let mut state = open_on("t1");
         assert_eq!(
             state.do_find(Some("t1"), "rust", None),
@@ -429,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_검색어는_찾기를_멈추고_결과를_지운다() {
+    fn empty_query_stops_find_and_clears_result() {
         let mut state = open_on("t1");
         state.result = Some(FindResult {
             active: 1,
@@ -445,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn 페이지가_없는_탭에서는_결과도_건드리지_않는다() {
+    fn leaves_result_untouched_on_tab_without_page() {
         let mut state = open_on("t1");
         let result = Some(FindResult {
             active: 1,
@@ -458,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn 닫으면_열었던_탭의_강조를_지우고_검색어는_남긴다() {
+    fn closing_clears_highlights_on_opened_tab_and_keeps_query() {
         let mut state = open_on("t1");
         state.query = "rust".into();
         state.result = Some(FindResult {
@@ -474,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn 기억한_탭이_없으면_활성_탭의_강조를_지운다() {
+    fn clears_active_tab_highlights_when_no_tab_is_remembered() {
         let mut state = FindState {
             open: true,
             ..Default::default()
@@ -484,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn 활성_탭의_결과만_열려_있는_동안_받는다() {
+    fn accepts_only_active_tab_results_while_open() {
         let result = FindResult {
             active: 2,
             total: 7,
@@ -503,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn 다른_탭으로_바꾸면_닫아야_한다() {
+    fn must_close_when_switching_to_another_tab() {
         let state = open_on("t1");
         assert!(!state.closes_on_tab(Some("t1")));
         assert!(state.closes_on_tab(Some("t2")));
@@ -511,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn 닫혀_있거나_기억한_탭이_없으면_탭을_바꿔도_그대로다() {
+    fn stays_put_on_tab_switch_when_closed_or_no_tab_remembered() {
         assert!(!FindState::default().closes_on_tab(Some("t2")));
         let mut no_tab = FindState::default();
         no_tab.open_on(None);
@@ -522,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn 개수_표시는_검색어가_있을_때만_나온다() {
+    fn count_label_shows_only_with_a_query() {
         let mut state = open_on("t1");
         assert_eq!(state.count_label(), "");
         state.result = Some(FindResult {
@@ -641,16 +641,14 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 닫혀_있으면_아무것도_그리지_않는다(cx: &mut TestAppContext) {
+    fn draws_nothing_when_closed(cx: &mut TestAppContext) {
         let (bar, _, cx) = closed_bar(cx);
         assert!(!is_open(&bar, cx));
         assert!(cx.debug_bounds("find-bar").is_none());
     }
 
     #[gpui::test]
-    fn 열면_오른쪽_위에_놓이고_입력창이_포커스를_받는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn opens_at_top_right_and_focuses_the_input(cx: &mut TestAppContext) {
         let (bar, host, cx) = bar(cx);
         let viewport = cx.update(|window, _| window.viewport_size());
         let bounds = cx.debug_bounds("find-bar").unwrap();
@@ -672,7 +670,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 엔터는_다음_시프트_엔터는_이전_일치로_간다(cx: &mut TestAppContext) {
+    fn enter_goes_to_next_match_and_shift_enter_to_previous(cx: &mut TestAppContext) {
         let (_, host, cx) = bar(cx);
         cx.simulate_input("rust");
         calls(&host);
@@ -683,9 +681,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 다른_보조키와_함께_누른_엔터도_시프트만_보고_방향을_정한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn enter_with_other_modifiers_picks_direction_by_shift_only(cx: &mut TestAppContext) {
         // `e.key === 'Enter'` whatever else is held; only `shiftKey` picks the direction.
         let (_, host, cx) = bar(cx);
         cx.simulate_input("rust");
@@ -697,7 +693,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 자리_표시_글은_그릴_때의_언어를_따른다(cx: &mut TestAppContext) {
+    fn placeholder_follows_the_language_at_draw_time(cx: &mut TestAppContext) {
         cx.update(rever_ui_kit::text_input::bind_keys);
         let lang = Rc::new(std::cell::Cell::new(rever_ui_kit::i18n::Lang::En));
         let look: LookFn = Rc::new({
@@ -720,7 +716,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 화살표_버튼도_이전과_다음으로_간다(cx: &mut TestAppContext) {
+    fn arrow_buttons_also_go_previous_and_next(cx: &mut TestAppContext) {
         let (_, host, cx) = bar(cx);
         cx.simulate_input("rust");
         calls(&host);
@@ -736,7 +732,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 검색어를_다_지우면_찾기를_멈춘다(cx: &mut TestAppContext) {
+    fn clearing_the_whole_query_stops_find(cx: &mut TestAppContext) {
         let (bar, host, cx) = bar(cx);
         cx.simulate_input("a");
         bar.update(cx, |bar, cx| {
@@ -759,7 +755,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 결과가_오면_개수를_보여_준다(cx: &mut TestAppContext) {
+    fn shows_count_when_result_arrives(cx: &mut TestAppContext) {
         let (bar, _, cx) = bar(cx);
         cx.simulate_input("rust");
         let count = |bar: &Entity<FindBar>, cx: &mut VisualTestContext| {
@@ -789,7 +785,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn esc와_닫기_버튼은_강조를_지우고_닫는다(cx: &mut TestAppContext) {
+    fn esc_and_close_button_clear_highlights_and_close(cx: &mut TestAppContext) {
         let (bar, host, cx) = bar(cx);
         cx.simulate_input("rust");
         calls(&host);
@@ -805,9 +801,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 다시_열면_검색어가_남아_있고_전체가_선택돼_있다(
-        cx: &mut TestAppContext,
-    ) {
+    fn reopening_keeps_query_with_all_of_it_selected(cx: &mut TestAppContext) {
         let (bar, host, cx) = bar(cx);
         cx.simulate_input("rust");
         cx.simulate_keystrokes("escape");
@@ -830,7 +824,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn set_query는_입력창을_채우기만_하고_찾지는_않는다(cx: &mut TestAppContext) {
+    fn set_query_only_fills_input_without_finding(cx: &mut TestAppContext) {
         let (bar, host, cx) = bar(cx);
         bar.update(cx, |bar, cx| bar.set_query("rust", cx));
         cx.run_until_parked();
@@ -844,7 +838,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 탭을_바꾸면_닫히고_열었던_탭의_강조를_지운다(cx: &mut TestAppContext) {
+    fn switching_tab_closes_and_clears_opened_tab_highlights(cx: &mut TestAppContext) {
         let (bar, host, cx) = bar(cx);
         cx.simulate_input("rust");
         calls(&host);
@@ -856,7 +850,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 페이지가_없는_탭에서는_호스트를_부르지_않는다(cx: &mut TestAppContext) {
+    fn does_not_call_host_on_tab_without_page(cx: &mut TestAppContext) {
         let (bar, host, cx) = bar(cx);
         cx.simulate_keystrokes("escape");
         calls(&host);

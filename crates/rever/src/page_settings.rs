@@ -125,14 +125,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 페이지_테마는_자동_라이트_다크_순으로_돈다() {
+    fn page_theme_cycles_auto_light_dark() {
         assert_eq!(PageTheme::Auto.next(), PageTheme::Light);
         assert_eq!(PageTheme::Light.next(), PageTheme::Dark);
         assert_eq!(PageTheme::Dark.next(), PageTheme::Auto);
     }
 
     #[test]
-    fn 자동은_앱_테마를_따르고_나머지는_고정이다() {
+    fn auto_follows_app_theme_and_others_are_fixed() {
         assert!(PageTheme::Auto.dark(true));
         assert!(!PageTheme::Auto.dark(false));
         assert!(!PageTheme::Light.dark(true));
@@ -140,7 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_페이지_테마를_읽고_모르는_값은_자동이다() {
+    fn reads_saved_page_theme_and_unknown_value_is_auto() {
         for theme in [PageTheme::Auto, PageTheme::Light, PageTheme::Dark] {
             assert_eq!(PageTheme::from_name(Some(theme.name())), theme);
         }
@@ -149,14 +149,14 @@ mod tests {
     }
 
     #[test]
-    fn 알림은_켜기로_저장했을_때만_켜진다() {
+    fn notifications_on_only_when_saved_as_on() {
         assert!(notifications_on(Some("on")));
         assert!(!notifications_on(Some("off")));
         assert!(!notifications_on(None));
     }
 
     #[test]
-    fn 알림_명령은_제목과_본문을_스크립트가_아닌_인자로_넘긴다() {
+    fn notification_command_passes_title_and_body_as_args_not_script() {
         let args = notification_args("Hi \" & do shell script", "body");
         // 스크립트 자체에는 페이지가 준 글자가 들어가지 않는다.
         assert!(
@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn 소스_보기_페이지는_원문을_이스케이프해_보여준다() {
+    fn view_source_page_shows_escaped_source() {
         let page = view_source_page("https://a.test/", "<b>x</b> & \"y\"");
         assert!(page.contains("&lt;b&gt;x&lt;/b&gt; &amp; \"y\""));
         assert!(!page.contains("<b>x</b>"));

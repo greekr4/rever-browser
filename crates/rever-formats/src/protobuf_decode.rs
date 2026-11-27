@@ -405,7 +405,7 @@ mod tests {
     // wire types
 
     #[test]
-    fn varint_필드_번호와_값을_복원한다() {
+    fn recovers_varint_field_number_and_value() {
         let res = decode(&[tag(1, 0), varint(150)].concat());
         assert!(!res.grpc_web);
         assert_eq!(res.frames.len(), 1);
@@ -416,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn varint의_zigzag_부호_해석을_함께_보여준다() {
+    fn also_shows_zigzag_signed_reading_of_varint() {
         assert_eq!(
             fields(&[tag(1, 0), varint(3)].concat())["#1"],
             json!({ "kind": "varint", "value": 3, "signed": -2 })
@@ -424,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn max_safe_integer를_넘는_varint는_문자열로_표시한다() {
+    fn shows_varint_over_max_safe_integer_as_string() {
         // 2^63 - 1
         let buf = [
             tag(1, 0),
@@ -437,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn 출력_가능한_텍스트인_길이_구분_필드는_문자열로_읽는다() {
+    fn reads_printable_length_delimited_field_as_string() {
         assert_eq!(
             fields(&len_delim(2, b"testing")),
             json!({ "#2": { "kind": "string", "value": "testing" } })
@@ -445,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn 중첩_메시지로_재귀한다() {
+    fn recurses_into_nested_messages() {
         let nested = [tag(1, 0), varint(42)].concat();
         assert_eq!(
             fields(&len_delim(3, &nested)),
@@ -459,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn 메시지도_텍스트도_아닌_조각은_base64와_hex_바이트로_돌려준다() {
+    fn returns_non_message_non_text_chunks_as_base64_and_hex_bytes() {
         assert_eq!(
             fields(&len_delim(7, &[0x00, 0xff]))["#7"],
             json!({ "kind": "bytes", "base64": "AP8=", "hex": "00ff", "length": 2 })
@@ -467,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed32는_uint32와_float으로_fixed64는_uint64와_double로_보여준다() {
+    fn shows_fixed32_as_uint32_and_float_and_fixed64_as_uint64_and_double() {
         let f32_bytes = 1.5f32.to_le_bytes();
         let f64_bytes = 2.5f64.to_le_bytes();
         let buf = [tag(5, 5), f32_bytes.to_vec(), tag(6, 1), f64_bytes.to_vec()].concat();
@@ -480,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn 반복된_필드_번호는_목록으로_모은다() {
+    fn collects_repeated_field_numbers_into_a_list() {
         let buf = [tag(4, 0), varint(1), tag(4, 0), varint(2)].concat();
         assert_eq!(
             fields(&buf)["#4"],
@@ -492,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn varint_문자열_중첩_반복_필드가_섞인_메시지를_해석한다() {
+    fn decodes_message_mixing_varint_string_nested_and_repeated_fields() {
         let buf = [
             tag(1, 0),
             varint(150),
@@ -523,7 +523,7 @@ mod tests {
     // gRPC-web framing
 
     #[test]
-    fn 프레임_헤더를_떼고_모든_프레임을_해석한다() {
+    fn strips_frame_headers_and_decodes_every_frame() {
         let res = decode(&[data_frame(), trailer_frame()].concat());
         assert!(res.grpc_web);
         assert_eq!(res.frames.len(), 2);
@@ -539,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn base64_grpc_web_text_페이로드도_똑같이_해석한다() {
+    fn decodes_base64_grpc_web_text_payload_the_same_way() {
         let engine = base64::engine::general_purpose::STANDARD;
         let b64 = engine.encode([data_frame(), trailer_frame()].concat());
         let res = decode(&engine.decode(b64).unwrap());
@@ -548,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn grpc_web이_명시적으로_false면_프레이밍을_그대로_둔다() {
+    fn leaves_framing_as_is_when_grpc_web_is_explicitly_false() {
         let options = ProtobufDecodeOptions {
             grpc_web: Some(false),
             ..Default::default()
@@ -566,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn grpc_web을_강제했는데_프레임이_아니면_에러를_보고한다() {
+    fn reports_error_when_grpc_web_is_forced_but_input_is_not_framed() {
         let options = ProtobufDecodeOptions {
             grpc_web: Some(true),
             ..Default::default()
@@ -583,14 +583,14 @@ mod tests {
     }
 
     #[test]
-    fn 프레임_없는_protobuf_메시지에_split_grpc_frames는_none을_돌려준다() {
+    fn split_grpc_frames_returns_none_for_unframed_protobuf_message() {
         assert_eq!(split_grpc_frames(&[tag(1, 0), varint(150)].concat()), None);
     }
 
     // malformed input
 
     #[test]
-    fn 잘린_varint는_던지지_않고_에러로_보고한다() {
+    fn reports_truncated_varint_as_error_without_throwing() {
         let res = decode(&[tag(1, 0), vec![0x96]].concat());
         assert!(
             res.frames[0]
@@ -602,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn 지원하지_않는_group_wire_type을_보고한다() {
+    fn reports_unsupported_group_wire_type() {
         let res = decode(&tag(1, 3));
         assert!(
             res.frames[0]
@@ -614,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_입력은_필드_없는_메시지로_취급한다() {
+    fn treats_empty_input_as_message_without_fields() {
         assert_eq!(
             json(&decode(&[])),
             json!({ "grpcWeb": false, "byteLength": 0, "frames": [{ "byteLength": 0, "fields": {} }] })
@@ -624,7 +624,7 @@ mod tests {
     // Not in the TypeScript suite: pins the BigInt-width behaviour this port has to imitate.
 
     #[test]
-    fn 열_바이트_varint는_64비트를_넘는_값과_반올림된_필드_키를_그대로_보여준다() {
+    fn ten_byte_varint_shows_value_over_64_bits_and_rounded_field_key() {
         // Tag 2^69 (field 2^66, wire 0), then the largest ten-byte varint, 2^70 - 1.
         let tag = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40];
         let value = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
@@ -647,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn 아주_깊게_중첩된_입력은_max_depth가_커도_스택을_넘기지_않고_바이트로_끊는다() {
+    fn deep_nesting_cuts_to_bytes_without_stack_overflow_despite_large_max_depth() {
         // 5,000 levels of field 1 wrapping `08 01`; the TypeScript survived this
         // with maxDepth = MAX_SAFE_INTEGER by catching the stack overflow.
         let mut buf = vec![0x08, 0x01];
@@ -683,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn 직렬화한_json이_타입스크립트_출력과_같다() {
+    fn serialized_json_matches_typescript_output() {
         // fixed32 0.1f, fixed64 NaN, then an empty length-delimited field.
         let buf = [
             tag(5, 5),

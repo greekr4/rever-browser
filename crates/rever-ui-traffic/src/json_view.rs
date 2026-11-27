@@ -914,7 +914,7 @@ mod tests {
     }
 
     #[test]
-    fn 중괄호나_대괄호로_감싼_본문만_json으로_본다() {
+    fn treats_only_brace_or_bracket_wrapped_body_as_json() {
         assert_eq!(
             parse_json(r#"{"a":1}"#, None),
             Some(Json::Object(vec![("a".into(), Json::Number(1.0))]))
@@ -932,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn content_type에_json이_있으면_스칼라도_해석한다() {
+    fn parses_scalars_too_when_content_type_has_json() {
         assert_eq!(
             parse_json("42", Some("application/json")),
             Some(Json::Number(42.0))
@@ -947,7 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_json은_트리로_보여주지_않는다() {
+    fn broken_json_is_not_shown_as_tree() {
         assert_eq!(parse_json("{not json}", None), None);
         assert_eq!(parse_json("{\"a\":1,}", None), None);
         assert_eq!(parse_json("[1] trailing]", None), None);
@@ -956,7 +956,7 @@ mod tests {
     }
 
     #[test]
-    fn 앞뒤_공백은_자바스크립트_trim처럼_떼어낸다() {
+    fn trims_surrounding_whitespace_like_javascript_trim() {
         assert!(parse_json(" \n\t{\"a\":1}\r\n ", None).is_some());
         // A byte order mark and a no-break space count as whitespace in JavaScript.
         assert!(parse_json("\u{feff}[1]\u{a0}", None).is_some());
@@ -967,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn 객체의_키는_자바스크립트_순서를_따른다() {
+    fn object_keys_follow_javascript_order() {
         let value = parse(r#"{"b":1,"10":2,"a":3,"2":4,"01":5}"#);
         let Json::Object(entries) = value else {
             panic!("expected an object");
@@ -978,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn 겹치는_키는_첫_자리에_마지막_값을_둔다() {
+    fn duplicate_key_keeps_first_position_with_last_value() {
         assert_eq!(
             parse(r#"{"a":1,"b":2,"a":3}"#),
             Json::Object(vec![
@@ -989,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자는_자바스크립트처럼_문자열로_바꾼다() {
+    fn numbers_stringify_like_javascript() {
         assert_eq!(js_number(1.0), "1");
         assert_eq!(js_number(-0.0), "0");
         assert_eq!(js_number(1.5), "1.5");
@@ -1008,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn 두_후보의_정확히_가운데인_수는_끝자리가_짝수인_쪽으로_적는다() {
+    fn writes_exact_tie_between_two_candidates_with_even_last_digit() {
         // Each value is exactly …5 one digit past its shortest form. Rust's own
         // formatting rounds all of them up.
         assert_eq!(js_number(14_278_465_619.976_563), "14278465619.976562");
@@ -1027,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn 큰_정수는_배정밀도로_읽는다() {
+    fn reads_large_integers_as_double_precision() {
         // JSON.parse('12345678901234567890') prints as 12345678901234567000.
         assert_eq!(
             lines(
@@ -1045,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn 두_단계까지는_펼치고_그_아래는_접는다() {
+    fn expands_two_levels_and_collapses_below() {
         let value = parse(r#"{"user":{"name":"kim","tags":["a","b"],"meta":{}},"ok":true}"#);
         assert_eq!(
             lines(&value, &OpenFlags::new()),
@@ -1063,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn 줄마다_깊이에_맞는_들여쓰기를_준다() {
+    fn gives_each_line_indent_matching_its_depth() {
         let value = parse(r#"{"a":{"b":{"c":1}},"n":null}"#);
         let rows = flatten(&value, &OpenFlags::new());
         let pads: Vec<f32> = rows.iter().map(|row| row.pad).collect();
@@ -1090,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn 스칼라는_종류와_표시_문자열을_가진다() {
+    fn scalars_carry_kind_and_display_string() {
         let rows = flatten(&parse(r#"["a\"\n", 1.50, false, null]"#), &OpenFlags::new());
         let kinds: Vec<_> = rows
             .iter()
@@ -1112,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn 루트가_스칼라면_한_줄이다() {
+    fn scalar_root_is_one_line() {
         let value = parse_json("\"hi\"", Some("application/json")).unwrap();
         let rows = flatten(&value, &OpenFlags::new());
         assert_eq!(rows.len(), 1);
@@ -1121,13 +1121,13 @@ mod tests {
     }
 
     #[test]
-    fn 빈_컨테이너도_펼치면_여는_줄과_닫는_줄이_있다() {
+    fn expanded_empty_container_still_has_open_and_close_lines() {
         assert_eq!(lines(&parse("[]"), &OpenFlags::new()), ["▾ [", "]"]);
         assert_eq!(lines(&parse("{}"), &OpenFlags::new()), ["▾ {", "}"]);
     }
 
     #[test]
-    fn 접힌_줄을_펼치고_다시_접을_수_있다() {
+    fn collapsed_line_can_be_expanded_and_collapsed_again() {
         let value = parse(r#"{"a":{"list":[1,2]}}"#);
         let mut flags = OpenFlags::new();
         assert!(!is_open(&flags, &[0, 0]));
@@ -1150,7 +1150,7 @@ mod tests {
     }
 
     #[test]
-    fn 접으면_그_아래_노드의_상태는_기본값으로_돌아간다() {
+    fn collapsing_resets_descendant_node_state_to_default() {
         let value = parse(r#"{"a":{"list":[1,2]},"b":[3]}"#);
         let mut flags = OpenFlags::new();
         set_open(&mut flags, &[0, 0], true);
@@ -1172,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn 컨테이너마다_500줄까지만_그리고_나머지는_요약한다() {
+    fn draws_up_to_500_lines_per_container_and_summarizes_rest() {
         let items: Vec<String> = (0..MAX_ROWS + 3).map(|i| i.to_string()).collect();
         let value = parse(&format!("[{}]", items.join(",")));
         let rows = flatten(&value, &OpenFlags::new());
@@ -1193,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn 요약_문구는_언어를_따른다() {
+    fn summary_text_follows_language() {
         let value = parse(r#"{"a":{"b":[1,2,3]}}"#);
         let rows = flatten(&value, &OpenFlags::new());
         assert_eq!(row_text(&rows[2], Lang::En), "▸ \"b\": [ … 3 items ]");
@@ -1205,7 +1205,7 @@ mod tests {
     }
 
     #[test]
-    fn 복사용_문자열은_두_칸_들여쓰기로_찍는다() {
+    fn copy_string_prints_with_two_space_indent() {
         let value = parse(r#"{"b":[1,{"c":null}],"e":[],"o":{},"s":"a\"b","n":1.0}"#);
         assert_eq!(
             stringify_pretty(&value),
@@ -1219,7 +1219,7 @@ mod tests {
     }
 
     #[test]
-    fn 백만_글자를_넘는_본문은_원본_모드로_연다() {
+    fn opens_body_over_one_million_chars_in_raw_mode() {
         let big = format!("[\"{}\"]", "a".repeat(TREE_MAX_CHARS));
         let view = JsonView::new(big, None, Lang::En, ThemeMode::Light);
         assert!(view.parsed.is_some());
@@ -1241,7 +1241,7 @@ mod tests {
     }
 
     #[test]
-    fn json이_아니면_트리_없이_원문만_가진다() {
+    fn non_json_keeps_only_raw_text_without_tree() {
         let view = JsonView::new(
             "<html></html>",
             Some("text/html"),
@@ -1255,7 +1255,7 @@ mod tests {
     }
 
     #[test]
-    fn 원본의_마지막_줄바꿈_하나는_그리지_않는다() {
+    fn does_not_draw_one_trailing_newline_of_raw_text() {
         assert_eq!(without_final_newline("short"), "short");
         // One final newline is not drawn; any other is.
         assert_eq!(without_final_newline("a\nb\n"), "a\nb");
@@ -1272,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn 긴_원본은_줄바꿈에서_조각으로_나눈다() {
+    fn splits_long_raw_text_into_pieces_at_newlines() {
         assert_eq!(pieces("ab\ncd\nefgh\ni", 6), ["ab\ncd\n", "efgh\ni"]);
         assert_eq!(
             pieces("ab\ncd\nefgh\ni", 5),
@@ -1286,7 +1286,7 @@ mod tests {
     }
 
     #[test]
-    fn 조각은_글자_중간을_자르지_않고_본문을_빠짐없이_덮는다() {
+    fn pieces_never_cut_a_character_and_cover_whole_body() {
         // Three bytes each: a limit of four holds one syllable.
         assert_eq!(pieces("가나다", 4), ["가", "나", "다"]);
         assert_eq!(pieces("a가나", 4), ["a가", "나"]);
@@ -1307,7 +1307,7 @@ mod tests {
     }
 
     #[test]
-    fn 십만_바이트를_넘는_원본만_조각으로_그린다() {
+    fn draws_raw_text_as_pieces_only_over_100000_bytes() {
         let short = JsonView::new(
             "x".repeat(RAW_BLOCK_MAX_BYTES),
             None,
@@ -1329,7 +1329,7 @@ mod tests {
     }
 
     #[test]
-    fn 가장_긴_줄을_가로_폭의_기준으로_고른다() {
+    fn picks_longest_line_as_width_basis() {
         let value = parse(r#"{"a":1,"long":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","b":2}"#);
         let rows = flatten(&value, &OpenFlags::new());
         assert_eq!(widest_row(&rows, Lang::En), 2);
@@ -1369,7 +1369,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 캐럿을_누르면_접히고_요약을_누르면_펼쳐진다(cx: &mut TestAppContext) {
+    fn clicking_caret_collapses_and_clicking_summary_expands(cx: &mut TestAppContext) {
         let (view, cx) = open(r#"{"a":{"b":[1,2]},"c":1}"#, cx);
         assert_eq!(
             shown(&view, cx),
@@ -1420,7 +1420,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 원본과_보기_좋게_사이를_오간다(cx: &mut TestAppContext) {
+    fn switches_between_raw_and_pretty(cx: &mut TestAppContext) {
         let (view, cx) = open(r#"{"a":1}"#, cx);
         assert!(cx.debug_bounds("json-raw").is_none());
         click("json-raw-toggle", cx);
@@ -1434,7 +1434,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 복사는_보이는_모드의_글을_클립보드에_넣는다(cx: &mut TestAppContext) {
+    fn copy_puts_visible_mode_text_on_clipboard(cx: &mut TestAppContext) {
         let (view, cx) = open(" {\"a\":[1,2]}\n", cx);
         click("json-copy", cx);
         assert_eq!(
@@ -1459,7 +1459,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn json이_아니면_버튼_없이_원문만_보인다(cx: &mut TestAppContext) {
+    fn non_json_shows_only_raw_text_without_buttons(cx: &mut TestAppContext) {
         let (view, cx) = open("plain text, not JSON", cx);
         assert!(view.read_with(cx, |view, _| view.parsed.is_none()));
         assert!(cx.debug_bounds("json-raw").is_some());
@@ -1468,9 +1468,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 긴_원본은_보이는_조각만_만들고_끝까지_넘길_수_있다(
-        cx: &mut TestAppContext,
-    ) {
+    fn long_raw_text_builds_only_visible_pieces_and_scrolls_to_end(cx: &mut TestAppContext) {
         let lines: Vec<String> = (0..40_000).map(|i| format!("line {i}")).collect();
         let (view, cx) = open(&lines.join("\n"), cx);
         let count = view.read_with(cx, |view, _| view.raw_pieces.len());
@@ -1512,7 +1510,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 줄이_많아도_화면에_보이는_줄만_만든다(cx: &mut TestAppContext) {
+    fn builds_only_visible_lines_even_with_many_lines(cx: &mut TestAppContext) {
         let items: Vec<String> = (0..400).map(|i| i.to_string()).collect();
         let (view, cx) = open(&format!("[{}]", items.join(",")), cx);
         assert_eq!(view.read_with(cx, |view, _| view.rows.len()), 402);

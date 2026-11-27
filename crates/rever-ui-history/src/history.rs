@@ -162,12 +162,12 @@ mod tests {
     }
 
     #[test]
-    fn 처음에는_기록이_없다() {
+    fn starts_with_no_history() {
         assert!(empty_store().entries().is_empty());
     }
 
     #[test]
-    fn 방문을_넣으면_id와_방문_시각을_붙여_끝에_추가한다() {
+    fn push_appends_visit_with_id_and_visit_time() {
         let mut store = empty_store();
         store.push_at(visit("t1", "https://a.test/", "A"), 1_700_000_000_000);
         store.push_at(visit("t1", "https://b.test/", "B"), 1_700_000_000_500);
@@ -182,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn push는_지금_시각을_방문_시각으로_쓴다() {
+    fn push_uses_current_time_as_visit_time() {
         let before = now_ms();
         let mut store = empty_store();
         store.push(visit("t1", "https://a.test/", "A"));
@@ -191,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn 마지막_항목과_탭과_url이_같으면_넣지_않는다() {
+    fn skips_visit_with_same_tab_and_url_as_last_entry() {
         let mut store = empty_store();
         store.push_at(visit("t1", "https://a.test/", "A"), 1);
         // 제목이 달라도 탭과 URL이 같으면 같은 방문이다.
@@ -202,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn 탭이나_url이_다르면_넣는다() {
+    fn adds_visit_when_tab_or_url_differs() {
         let mut store = empty_store();
         store.push_at(visit("t1", "https://a.test/", "A"), 1);
         store.push_at(visit("t2", "https://a.test/", "A"), 2);
@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_방문이라도_마지막_항목이_아니면_다시_넣는다() {
+    fn adds_same_visit_again_when_not_last_entry() {
         let mut store = empty_store();
         store.push_at(visit("t1", "https://a.test/", "A"), 1);
         store.push_at(visit("t1", "https://b.test/", "B"), 2);
@@ -220,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn 천_개를_넘으면_가장_오래된_것부터_버린다() {
+    fn drops_oldest_first_past_1000_entries() {
         let mut store = empty_store();
         for index in 0..(MAX_ENTRIES as u64 + 5) {
             store.push_at(visit("t1", &format!("https://a.test/{index}"), ""), index);
@@ -234,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn 제목_갱신은_탭과_url이_맞는_가장_최근_항목만_바꾼다() {
+    fn title_update_changes_only_latest_entry_matching_tab_and_url() {
         let mut store = empty_store();
         store.push_at(visit("t1", "https://a.test/", "old 1"), 1);
         store.push_at(visit("t1", "https://b.test/", "B"), 2);
@@ -246,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn 제목_갱신은_맞는_항목이_없으면_아무것도_바꾸지_않는다() {
+    fn title_update_changes_nothing_without_matching_entry() {
         let mut store = empty_store();
         store.push_at(visit("t1", "https://a.test/", "A"), 1);
         let before = store.entries().to_vec();
@@ -257,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn 비우면_기록이_모두_사라진다() {
+    fn clear_removes_all_history() {
         let mut store = empty_store();
         store.push_at(visit("t1", "https://a.test/", "A"), 1);
         store.clear();
@@ -265,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn 바뀔_때마다_zustand와_같은_키와_모양으로_저장한다() {
+    fn saves_with_zustand_key_and_shape_on_every_change() {
         let shared = SharedStorage::default();
         let mut store = HistoryStore::new(Box::new(shared.clone()));
         store.push_at(visit("t1", "https://a.test/", "A"), 1_700_000_000_000);
@@ -302,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn 아무것도_바꾸지_않는_동작도_저장은_한다() {
+    fn saves_even_on_actions_that_change_nothing() {
         // zustand persist는 set이 불릴 때마다 쓴다.
         let shared = SharedStorage::default();
         let mut store = HistoryStore::new(Box::new(shared.clone()));
@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_기록에서_다시_시작한다() {
+    fn restarts_from_saved_history() {
         let shared = SharedStorage::default();
         let mut first = HistoryStore::new(Box::new(shared.clone()));
         first.push_at(visit("t1", "https://a.test/", "A"), 10);
@@ -325,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn electron_앱이_쓴_json을_읽는다() {
+    fn reads_json_written_by_electron_app() {
         let store = store_from(
             r#"{"state":{"entries":[{"tabId":"tab-1","url":"https://a.test/","title":"A","id":"hlx1abc123","visitedAt":1700000000000}]},"version":0}"#,
         );
@@ -342,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_저장값은_빈_기록으로_시작한다() {
+    fn broken_saved_value_starts_with_empty_history() {
         assert!(store_from("{oops").entries().is_empty());
         assert!(store_from("null").entries().is_empty());
         assert!(store_from(r#"{"state":{}}"#).entries().is_empty());
@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn 버전이_다른_저장값은_읽지_않는다() {
+    fn ignores_saved_value_with_other_version() {
         let store = store_from(
             r#"{"state":{"entries":[{"id":"h1","tabId":"t","url":"u","title":"","visitedAt":1}]},"version":2}"#,
         );
@@ -362,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_항목은_건너뛰고_빠진_필드는_비워_둔다() {
+    fn skips_broken_entries_and_leaves_missing_fields_empty() {
         let store = store_from(
             r#"{"state":{"entries":[42,{"id":"h1","url":"https://a.test/"},{"id":"h2","title":null},"x"]},"version":0}"#,
         );
@@ -377,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn 천_개가_넘는_저장값은_다음_push에서_잘린다() {
+    fn saved_value_over_1000_entries_is_cut_on_next_push() {
         let entries: Vec<_> = (0..MAX_ENTRIES + 3)
             .map(|index| json!({ "id": format!("h{index}"), "tabId": "t", "url": format!("u{index}"), "title": "", "visitedAt": index }))
             .collect();
@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자를_36진수로_쓴다() {
+    fn writes_numbers_in_base36() {
         assert_eq!(base36(0), "0");
         assert_eq!(base36(35), "z");
         assert_eq!(base36(36), "10");
@@ -400,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn id는_접두사_시각_무작위_여섯_자리다() {
+    fn id_is_prefix_time_and_six_random_chars() {
         let id = new_id('h', 1_700_000_000_000);
         assert!(id.starts_with("hloyw3v28"));
         let suffix = &id["hloyw3v28".len()..];
@@ -413,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_시각에_만든_id도_서로_다르다() {
+    fn ids_made_at_same_time_still_differ() {
         let ids: HashSet<String> = (0..200).map(|_| new_id('h', 1)).collect();
         assert_eq!(ids.len(), 200);
     }

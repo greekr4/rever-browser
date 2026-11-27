@@ -206,7 +206,7 @@ mod tests {
     // ── filterTriggered ─────────────────────────────────────────────────────
 
     #[test]
-    fn xhr_fetch만_남기고_이미지_스크립트는_뺀다() {
+    fn keeps_only_xhr_and_fetch_and_drops_images_and_scripts() {
         let candidates = [
             StoredRequest {
                 resource_type: "Image".into(),
@@ -227,7 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn 다른_탭_요청은_뺀다() {
+    fn drops_requests_from_other_tabs() {
         let tab = |id: &str, tab_id: u64| StoredRequest {
             tab_id: Some(tab_id),
             ..req(id)
@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn 액션_직전에_두_번_이상_반복되던_엔드포인트는_숨기고_개수를_센다() {
+    fn hides_and_counts_endpoints_repeated_twice_or_more_before_action() {
         let candidates = [log("a"), post("b", "https://api.example.com/cart")];
         let background = [log("p1"), log("p2")];
         let t = filter_triggered(&candidates, &background, Some(1));
@@ -247,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn 직전에_한_번만_나온_엔드포인트는_숨기지_않는다() {
+    fn does_not_hide_endpoint_seen_only_once_before() {
         // Pressing the same button twice.
         let candidates = [cart("2", 0)];
         let background = [cart("1", 0)];
@@ -257,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn 경로의_숫자_id가_달라도_같은_엔드포인트로_본다() {
+    fn treats_paths_differing_only_in_numeric_id_as_same_endpoint() {
         let poll = |id: &str, n: u32| StoredRequest {
             url: format!("https://api.example.com/poll/{n}"),
             ..req(id)
@@ -270,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn 시작_시각_오름차순으로_돌려준다() {
+    fn returns_in_ascending_start_time_order() {
         let at = |id: &str, started_at: u64| StoredRequest {
             started_at,
             ..req(id)
@@ -283,7 +283,7 @@ mod tests {
     // ── outsideActions ──────────────────────────────────────────────────────
 
     #[test]
-    fn 이전_액션_구간에서_나간_요청은_배경_판정에서_뺀다() {
+    fn excludes_requests_from_earlier_action_windows_from_background() {
         // Hammering the same button.
         let earlier = [cart("1", 100), cart("2", 300)];
         let background = outside_actions(&earlier, &[(90, 150), (290, 350)]);
@@ -294,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn 액션_구간_밖의_반복_요청은_그대로_배경으로_남긴다() {
+    fn keeps_repeated_requests_outside_action_windows_as_background() {
         // Polling.
         let poll = |id: &str, started_at: u64| StoredRequest {
             url: "https://api.example.com/poll".into(),
@@ -308,14 +308,14 @@ mod tests {
     // ── formatTriggeredRequests ─────────────────────────────────────────────
 
     #[test]
-    fn 요청이_없어도_그_사실과_기준_시각을_한_줄로_알린다() {
+    fn reports_no_requests_and_reference_time_on_one_line() {
         let out = format_triggered_requests(&Triggered::default(), 1000, MAX_TRIGGERED);
         assert!(out.contains("no XHR/Fetch requests triggered by this action"));
         assert!(out.contains("since=1000"));
     }
 
     #[test]
-    fn 요청을_메서드_상태_url_한_줄로_포맷하고_개수와_기준_시각을_머리말에_넣는다() {
+    fn formats_request_as_method_status_url_line_with_count_and_time_header() {
         let login = StoredRequest {
             status: Some(200),
             ..post("1", "https://api.example.com/login")
@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn 상태_코드가_없으면_줄표로_표시한다() {
+    fn shows_dash_when_status_code_missing() {
         let pending = StoredRequest {
             status: None,
             ..req("2")
@@ -350,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn 숨긴_배경_요청이_있으면_개수와_전체_보기_방법을_알린다() {
+    fn reports_hidden_background_count_and_how_to_show_all() {
         let out = format_triggered_requests(
             &Triggered {
                 shown: vec![],
@@ -364,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn 최대_개수를_넘으면_나머지를_요약한다() {
+    fn summarizes_the_rest_beyond_max_count() {
         let reqs: Vec<StoredRequest> = (0..23).map(|i| req(&i.to_string())).collect();
         let out = format_triggered_requests(
             &Triggered {
@@ -395,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장소에서_액션_이후_요청을_모으고_폴링은_숨긴다() {
+    fn collects_requests_after_action_from_store_and_hides_polling() {
         let mut store = TrafficStore::default();
         fetch(&mut store, "p1", "https://api.example.com/poll", 20_000);
         fetch(&mut store, "p2", "https://api.example.com/poll", 25_000);
@@ -408,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn 되돌아보는_구간보다_오래된_요청은_배경으로_세지_않는다() {
+    fn does_not_count_requests_older_than_lookback_as_background() {
         let mut store = TrafficStore::default();
         // 10,001 ms before the action: outside the lookback.
         fetch(&mut store, "p1", "https://api.example.com/poll", 19_999);
@@ -421,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_버튼을_연달아_눌러도_앞선_액션의_요청은_배경이_되지_않는다() {
+    fn repeated_presses_do_not_make_earlier_action_requests_background() {
         let mut store = TrafficStore::default();
         let mut windows = ActionWindows::default();
         for (i, since) in [1_000u64, 2_000, 3_000].into_iter().enumerate() {
@@ -438,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn 액션_구간은_최근_50개만_기억한다() {
+    fn remembers_only_the_latest_50_action_windows() {
         let store = TrafficStore::default();
         let mut windows = ActionWindows::default();
         for since in 0..60 {

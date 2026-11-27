@@ -96,7 +96,7 @@ mod tests {
     use crate::test_support::{call, call_json, put, request};
 
     #[tokio::test]
-    async fn 두_요청의_차이를_추가_삭제_변경으로_나눠_보여준다() {
+    async fn shows_diff_of_two_requests_as_added_removed_changed() {
         let ctx = ToolContext::for_tests();
         let mut first = request("1", "https://a.test/api?page=1&q=x", "POST", "XHR");
         first.request_post_data = Some(r#"{"name":"kim","age":1}"#.to_owned());
@@ -156,7 +156,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 같은_요청끼리는_차이가_없다() {
+    async fn same_request_has_no_diff() {
         let ctx = ToolContext::for_tests();
         put(&ctx, request("1", "https://a.test/api", "GET", "XHR"), 100);
         let out = call_json(&RequestDiff, &ctx, json!({ "a": "1", "b": "1" })).await;
@@ -167,7 +167,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모르는_요청은_a부터_확인해_알린다() {
+    async fn reports_unknown_request_checking_a_first() {
         let ctx = ToolContext::for_tests();
         put(&ctx, request("1", "https://a.test/api", "GET", "XHR"), 100);
         assert_eq!(
@@ -182,7 +182,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn xhr과_fetch_요청에서_가장_흔한_api_기준_주소를_찾는다() {
+    async fn finds_most_common_api_base_url_from_xhr_and_fetch_requests() {
         let ctx = ToolContext::for_tests();
         put(
             &ctx,

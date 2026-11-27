@@ -1230,7 +1230,7 @@ mod tests {
     // ── small helpers ───────────────────────────────────────────────────────
 
     #[test]
-    fn 보낸_프레임_미리보기는_utf16_160단위에서_자른다() {
+    fn sent_frame_preview_cuts_at_160_utf16_units() {
         let text = "a".repeat(200);
         assert_eq!(utf16_prefix(&text, 160), "a".repeat(160));
         assert_eq!(utf16_prefix("short", 160), "short");
@@ -1243,7 +1243,7 @@ mod tests {
     }
 
     #[test]
-    fn nowrap은_공백과_줄바꿈_묶음을_공백_하나로_만든다() {
+    fn nowrap_collapses_runs_of_spaces_and_newlines_to_one_space() {
         assert_eq!(nowrap_text("SEND\nid:1\n\nbody"), "SEND id:1 body");
         assert_eq!(nowrap_text("  a \t b\r\n"), "a b");
         assert_eq!(nowrap_text(""), "");
@@ -1252,7 +1252,7 @@ mod tests {
     }
 
     #[test]
-    fn 대기_시간은_유효한_숫자만_받고_나머지는_0이다() {
+    fn delay_accepts_only_valid_numbers_and_anything_else_is_0() {
         assert_eq!(parse_delay("100"), 100.0);
         assert_eq!(parse_delay("0"), 0.0);
         assert_eq!(parse_delay("1.5"), 1.5);
@@ -1272,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn 대기_시간은_음수가_될_수_없고_무한대는_0이다() {
+    fn delay_cannot_be_negative_and_infinity_is_0() {
         assert_eq!(parse_delay("-5"), 0.0);
         assert_eq!(parse_delay("-0.5"), 0.0);
         // Math.max(0, -0) 은 +0 이다.
@@ -1281,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn 타이머_지연은_settimeout처럼_32비트를_넘으면_곧바로_끝난다() {
+    fn timer_delay_over_32_bits_fires_at_once_like_settimeout() {
         assert_eq!(delay_duration(100.0), Duration::from_millis(100));
         // 소수부는 버린다.
         assert_eq!(delay_duration(250.9), Duration::from_millis(250));
@@ -1296,7 +1296,7 @@ mod tests {
     }
 
     #[test]
-    fn 프레임은_연결마다_최근_500개까지만_since_이후로_읽는다() {
+    fn reads_up_to_latest_500_frames_per_connection_after_since() {
         let mut store = TrafficStore::default();
         socket(&mut store, "a1", A, 1);
         for index in 0..600 {
@@ -1313,7 +1313,7 @@ mod tests {
     // ── sockets ─────────────────────────────────────────────────────────────
 
     #[test]
-    fn 소켓_목록은_url로_묶고_첫_소켓을_자동으로_고른다() {
+    fn socket_list_groups_by_url_and_auto_picks_first_socket() {
         let mut state = WsRepeaterState::default();
         assert!(state.urls().is_empty());
         assert_eq!(state.url(), None);
@@ -1324,7 +1324,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_id_순서의_목록은_아무것도_바꾸지_않는다() {
+    fn list_with_same_id_order_changes_nothing() {
         let mut state = WsRepeaterState::default();
         state.set_connections(vec![conn("a1", A), conn("b1", B)]);
         state.pick(B);
@@ -1336,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn 고른_소켓이_사라지면_첫_소켓으로_옮기되_불러온_프레임과_상태는_남는다() {
+    fn picked_socket_vanishing_selects_first_keeping_loaded_frame_and_status() {
         let (mut state, mut store) = on_a();
         sent(&mut store, "a1", "hello", 10);
         state.poll_frames(&store);
@@ -1361,7 +1361,7 @@ mod tests {
     }
 
     #[test]
-    fn 소켓이_모두_사라지면_선택은_비고_프레임은_남는다() {
+    fn when_all_sockets_vanish_selection_clears_and_frames_stay() {
         let (mut state, mut store) = on_a();
         sent(&mut store, "a1", "hello", 10);
         state.poll_frames(&store);
@@ -1374,7 +1374,7 @@ mod tests {
     }
 
     #[test]
-    fn 소켓을_고르면_불러온_원본과_전송_시각과_상태가_지워진다() {
+    fn picking_socket_clears_loaded_original_send_time_and_status() {
         let mut store = TrafficStore::default();
         socket(&mut store, "a1", A, 1);
         socket(&mut store, "b1", B, 2);
@@ -1402,7 +1402,7 @@ mod tests {
     // ── frames ──────────────────────────────────────────────────────────────
 
     #[test]
-    fn 같은_url의_모든_연결의_프레임을_시각순으로_합친다() {
+    fn merges_frames_of_all_connections_to_same_url_by_time() {
         let mut store = TrafficStore::default();
         socket(&mut store, "a1", A, 1);
         socket(&mut store, "a2", A, 2);
@@ -1420,7 +1420,7 @@ mod tests {
     }
 
     #[test]
-    fn 프레임_폴링은_새로_온_것만_이어_붙인다() {
+    fn frame_polling_appends_only_new_frames() {
         let (mut state, mut store) = on_a();
         sent(&mut store, "a1", "one", 10);
         assert_eq!(state.poll_frames(&store), 1);
@@ -1436,7 +1436,7 @@ mod tests {
     }
 
     #[test]
-    fn 시각이_u64_끝인_프레임도_커서를_넘치게_하지_않는다() {
+    fn frame_at_u64_max_time_does_not_overflow_cursor() {
         let (mut state, mut store) = on_a();
         sent(&mut store, "a1", "edge", u64::MAX);
         assert_eq!(state.poll_frames(&store), 1);
@@ -1444,7 +1444,7 @@ mod tests {
     }
 
     #[test]
-    fn 프레임은_최근_1000개까지만_들고_있다() {
+    fn keeps_only_latest_1000_frames() {
         let (mut state, mut store) = on_a();
         for round in 0..3u64 {
             for index in 0..400u64 {
@@ -1459,7 +1459,7 @@ mod tests {
     }
 
     #[test]
-    fn 보낸_프레임_목록은_최신순으로_200개까지다() {
+    fn sent_frame_list_is_newest_first_up_to_200() {
         let (mut state, mut store) = on_a();
         for index in 0..250u64 {
             sent(&mut store, "a1", &format!("s{index}"), 100 + index * 2);
@@ -1474,7 +1474,7 @@ mod tests {
     }
 
     #[test]
-    fn 응답은_전송_시각_이후에_받은_프레임만_경과_시간과_함께_준다() {
+    fn replies_are_frames_received_after_send_time_with_elapsed_time() {
         let (mut state, mut store) = on_a();
         received(&mut store, "a1", "before", 90);
         state.poll_frames(&store);
@@ -1498,7 +1498,7 @@ mod tests {
     // ── load and send ───────────────────────────────────────────────────────
 
     #[test]
-    fn 프레임을_불러오면_원본이_되고_바이너리_여부를_따른다() {
+    fn loaded_frame_becomes_original_and_sets_binary_flag() {
         let (mut state, mut store) = on_a();
         sent(&mut store, "a1", "{\"op\":1}", 10);
         frame_with(&mut store, "a1", WsDirection::Sent, 2, "AAEC", 11);
@@ -1517,7 +1517,7 @@ mod tests {
     }
 
     #[test]
-    fn 내용이_같은_프레임도_누른_것만_원본이다() {
+    fn only_clicked_frame_is_original_even_with_same_content() {
         let (mut state, mut store) = on_a();
         sent(&mut store, "a1", "ping", 10);
         sent(&mut store, "a1", "ping", 10);
@@ -1529,7 +1529,7 @@ mod tests {
     }
 
     #[test]
-    fn 소켓과_내용이_있고_바쁘지_않을_때만_보낼_수_있다() {
+    fn can_send_only_with_socket_and_content_when_not_busy() {
         let mut state = WsRepeaterState::default();
         assert!(!state.can_send("ping"));
         assert_eq!(state.begin_send("ping", 1), None);
@@ -1546,7 +1546,7 @@ mod tests {
     }
 
     #[test]
-    fn 열린_소켓이_있으면_재연결_없이_없으면_재연결해서_보낸다() {
+    fn sends_without_reconnect_when_socket_open_else_reconnects() {
         let (mut state, _) = on_a();
         assert_eq!(state.live_label_key(), "panel.wsSender.noLive");
         assert_eq!(state.send_label_key(), "panel.wsSender.reconnectSend");
@@ -1578,7 +1578,7 @@ mod tests {
     }
 
     #[test]
-    fn 바이너리_원본을_불러온_채로_보내면_바이너리로_나간다() {
+    fn sending_with_loaded_binary_original_goes_out_as_binary() {
         let (mut state, mut store) = on_a();
         frame_with(&mut store, "a1", WsDirection::Sent, 2, "AAEC", 10);
         state.poll_frames(&store);
@@ -1588,7 +1588,7 @@ mod tests {
     }
 
     #[test]
-    fn 전송_결과는_성공_재연결_실패에_따라_상태_문구가_된다() {
+    fn send_outcome_becomes_status_text_for_success_reconnect_or_failure() {
         let (mut state, _) = on_a();
         let finish = |state: &mut WsRepeaterState, outcome: SendOutcome, lang| {
             state.begin_send("x", 1);
@@ -1638,7 +1638,7 @@ mod tests {
     // ── sequence ────────────────────────────────────────────────────────────
 
     #[test]
-    fn 시퀀스에_넣은_단계는_초안과_기본_대기_100ms를_갖는다() {
+    fn added_sequence_step_has_draft_and_default_100ms_delay() {
         let (mut state, mut store) = on_a();
         state.add_step("");
         assert!(state.steps().is_empty());
@@ -1666,7 +1666,7 @@ mod tests {
     }
 
     #[test]
-    fn 단계의_대기_시간을_고치고_단계를_지울_수_있다() {
+    fn can_edit_step_delay_and_remove_steps() {
         let (mut state, _) = on_a();
         state.add_step("one");
         state.add_step("two");
@@ -1683,7 +1683,7 @@ mod tests {
     }
 
     #[test]
-    fn 시퀀스는_소켓과_단계가_있고_바쁘지_않을_때만_시작한다() {
+    fn sequence_starts_only_with_socket_and_steps_when_not_busy() {
         let mut state = WsRepeaterState::default();
         state.add_step("orphan");
         // 소켓이 없다.
@@ -1703,7 +1703,7 @@ mod tests {
     }
 
     #[test]
-    fn 시퀀스_결과는_보낸_개수나_실패한_단계_번호를_상태에_적는다() {
+    fn sequence_result_writes_sent_count_or_failed_step_number_to_status() {
         let (mut state, _) = on_a();
         state.add_step("one");
         let finish = |state: &mut WsRepeaterState, sent, error: Option<&str>, lang| {
@@ -1842,7 +1842,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 소켓이_없으면_안내만_보인다(cx: &mut TestAppContext) {
+    fn shows_only_hint_without_sockets(cx: &mut TestAppContext) {
         let store = Arc::new(Mutex::new(TrafficStore::default()));
         let page = FakePage::with_open(&[]);
         let (_panel, cx) = open_panel(cx, &store, &page);
@@ -1852,9 +1852,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 열자마자_첫_소켓과_보낸_프레임과_열린_소켓을_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn on_open_shows_first_socket_sent_frames_and_live_sockets(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         panel.read_with(cx, |panel, _| {
@@ -1889,7 +1887,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 보낸_프레임을_누르면_원본과_초안이_된다(cx: &mut TestAppContext) {
+    fn clicking_sent_frame_makes_it_original_and_draft(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         click(cx, "wsr-sent-frame-1");
@@ -1915,7 +1913,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 빈_초안으로는_보내지도_단계를_넣지도_못한다(cx: &mut TestAppContext) {
+    fn empty_draft_can_neither_send_nor_add_step(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         click(cx, "wsr-send");
@@ -1931,7 +1929,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn cmd_enter와_ctrl_enter는_보내고_enter는_줄을_바꾼다(cx: &mut TestAppContext) {
+    fn cmd_enter_and_ctrl_enter_send_and_enter_inserts_newline(cx: &mut TestAppContext) {
         // 페이지에는 A 만 열려 있고, 고른 소켓은 B 다: 재연결을 청한다.
         let (store, page) = (two_sockets(), FakePage::with_open(&[A]));
         let (panel, cx) = open_panel(cx, &store, &page);
@@ -1953,7 +1951,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 보내는_동안에는_다시_보낼_수_없다(cx: &mut TestAppContext) {
+    fn cannot_send_again_while_sending(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         set_draft(&panel, cx, "ping");
@@ -1971,7 +1969,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 전송이_실패하면_도구줄에_오류를_보인다(cx: &mut TestAppContext) {
+    fn failed_send_shows_error_in_toolbar(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         *page.outcomes.lock().unwrap() = vec![SendOutcome {
             ok: false,
@@ -1985,9 +1983,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 전송_뒤에_받은_프레임이_반_초마다_응답_칸에_쌓인다(
-        cx: &mut TestAppContext,
-    ) {
+    fn frames_received_after_send_pile_into_replies_every_half_second(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         // 보내기 전에는 받은 프레임이 있어도 응답 칸은 비어 있다.
@@ -2014,9 +2010,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 재연결로_생긴_새_연결의_프레임도_같은_소켓으로_읽는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn reads_frames_of_reconnected_connection_as_same_socket(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[]));
         let (panel, cx) = open_panel(cx, &store, &page);
         {
@@ -2039,9 +2033,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 소켓_목록에서_고르면_그_소켓의_프레임으로_바뀌고_상태가_지워진다(
-        cx: &mut TestAppContext,
-    ) {
+    fn picking_from_socket_list_switches_frames_and_clears_status(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         click(cx, "wsr-sent-frame-0");
@@ -2083,9 +2075,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 이미_고른_소켓을_다시_고르면_목록만_닫히고_아무것도_지워지지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn repicking_current_socket_only_closes_list_and_clears_nothing(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         click(cx, "wsr-sent-frame-0");
@@ -2104,7 +2094,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn json_정렬_버튼은_초안을_들여쓴다(cx: &mut TestAppContext) {
+    fn json_format_button_indents_draft(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         set_draft(&panel, cx, "{\"op\":\"sub\",\"ids\":[1,2]}");
@@ -2120,9 +2110,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 시퀀스는_단계를_순서대로_보내고_첫_단계만_재연결을_청한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn sequence_sends_steps_in_order_and_only_first_asks_reconnect(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         set_draft(&panel, cx, "auth");
@@ -2164,9 +2152,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 시퀀스는_실패한_단계에서_멈추고_몇_번째인지_알린다(
-        cx: &mut TestAppContext,
-    ) {
+    fn sequence_stops_at_failed_step_and_reports_its_number(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         *page.outcomes.lock().unwrap() = vec![
             SendOutcome {
@@ -2196,9 +2182,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 대기_칸을_고치면_그_단계의_대기_시간이_바뀌고_0이면_기다리지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn editing_delay_field_changes_step_delay_and_0_does_not_wait(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         set_draft(&panel, cx, "now");
@@ -2226,7 +2210,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 단계를_지우면_남은_단계가_제_대기_칸을_지킨다(cx: &mut TestAppContext) {
+    fn removing_step_keeps_remaining_steps_delay_fields(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         for payload in ["one", "two"] {
@@ -2251,9 +2235,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 열린_소켓은_2초마다_다시_확인하고_오류면_이전_목록을_유지한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn rechecks_live_sockets_every_2s_and_keeps_list_on_error(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[]));
         let (panel, cx) = open_panel(cx, &store, &page);
         let label = |cx: &mut VisualTestContext| {

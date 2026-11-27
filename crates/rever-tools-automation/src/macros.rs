@@ -372,7 +372,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_steps는_단계를_순서대로_돌리고_각_결과를_돌려준다() {
+    async fn run_steps_runs_steps_in_order_and_returns_each_result() {
         let ctx = with_tools();
         let steps = json!([
             { "tool": "echo", "input": { "n": 1 }, "saveAs": "first" },
@@ -389,7 +389,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_steps는_첫_실패에서_멈추고_오류로_답한다() {
+    async fn run_steps_stops_at_first_failure_and_answers_with_error() {
         let ctx = with_tools();
         let steps = json!([
             { "tool": "echo", "input": {} },
@@ -405,7 +405,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_steps는_동의가_필요한_단계를_돌리지_않는다() {
+    async fn run_steps_does_not_run_steps_that_need_consent() {
         let ctx = with_tools();
         let steps = json!([{ "tool": "echo" }, { "tool": "intruder_run" }]);
         let refused = call(&RunSteps, &ctx, json!({ "steps": steps }))
@@ -418,7 +418,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_steps는_묶음_안에_묶음을_넣지_못한다() {
+    async fn run_steps_cannot_nest_a_batch_inside_a_batch() {
         let ctx = with_tools();
         for inner in ["run_steps", "run_macro"] {
             let steps = json!([{ "tool": inner, "input": {} }]);
@@ -430,7 +430,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_steps는_긴_출력을_단계_수로_나눈_만큼만_싣는다() {
+    async fn run_steps_limits_long_output_to_budget_divided_by_step_count() {
         let ctx = with_tools();
         let long = "x".repeat(20_000);
         let steps = json!([
@@ -451,7 +451,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 매크로를_만들고_읽고_고치고_지운다() {
+    async fn creates_reads_updates_and_deletes_macro() {
         let ctx = with_tools();
         assert_eq!(
             call(&ListMacros, &ctx, Value::Null).await,
@@ -509,7 +509,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모르는_도구가_든_스텝은_저장하기_전에_거절한다() {
+    async fn rejects_steps_with_unknown_tools_before_saving() {
         let ctx = with_tools();
         let steps =
             json!([{ "tool": "nope" }, { "tool": "echo" }, { "tool": "typo" }, { "tool": "nope" }]);
@@ -551,7 +551,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 레지스트리가_없으면_스텝을_확인할_수_없어_저장하지_않는다() {
+    async fn does_not_save_without_registry_to_check_steps() {
         let ctx = context();
         assert_eq!(
             call(
@@ -570,7 +570,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 잘못된_인자는_실행_전에_거절한다() {
+    async fn rejects_invalid_arguments_before_running() {
         let ctx = with_tools();
         let refusal = call(&GetMacro, &ctx, json!({ "id": 5 })).await.unwrap_err();
         assert!(refusal.starts_with(
@@ -580,7 +580,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 매크로를_실행하면_스텝별_결과를_돌려준다() {
+    async fn running_macro_returns_per_step_results() {
         let ctx = with_tools();
         let id = create(
             &ctx,
@@ -623,7 +623,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 실패한_스텝이_있으면_같은_본문을_에러로_돌려준다() {
+    async fn returns_same_body_as_error_when_a_step_fails() {
         let ctx = with_tools();
         let id = create(
             &ctx,
@@ -644,7 +644,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 실행할_수_없는_매크로는_이유를_에러로_돌려준다() {
+    async fn returns_reason_as_error_for_macro_that_cannot_run() {
         let ctx = with_tools();
         assert_eq!(
             call(&RunMacro, &ctx, json!({ "id": "nope" })).await,
@@ -663,7 +663,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 에이전트가_부른_매크로는_위험한_스텝을_실행하지_않는다() {
+    async fn macro_called_by_agent_does_not_run_risky_steps() {
         let ctx = with_tools();
         let risky = create(
             &ctx,
@@ -713,7 +713,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 중첩된_매크로도_안쪽_스텝까지_검사한다() {
+    async fn nested_macro_is_checked_down_to_inner_steps() {
         let ctx = with_tools();
         let inner = create(&ctx, "Inner", json!([{ "tool": "intruder_run" }])).await;
         let outer = create(
@@ -752,7 +752,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 저장된_cli_명령은_읽기일_때만_매크로에서_실행한다() {
+    async fn macro_runs_saved_cli_command_only_when_it_is_a_read() {
         let ctx = with_tools();
         capture_shop(&ctx);
         let names = json!({ "r1": "search", "r2": "create" });
@@ -798,7 +798,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 중첩_실행은_바깥_실행을_밀어내_그_뒤_스텝이_돌지_않는다() {
+    async fn nested_run_supersedes_outer_run_so_later_steps_do_not_run() {
         // As in the TypeScript: there is one active run, and the inner run_macro
         // supersedes the outer one, which then stops after the step that nested.
         let ctx = with_tools();

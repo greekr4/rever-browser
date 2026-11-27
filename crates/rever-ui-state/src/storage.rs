@@ -206,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn 메모리_저장소는_키별로_값을_넣고_읽고_지운다() {
+    fn memory_storage_sets_gets_and_removes_values_per_key() {
         let storage = MemoryStorage::new();
         assert_eq!(storage.get("a"), None);
         storage.set("a", "1").unwrap();
@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn 파일_저장소는_모든_키를_한_json_파일에_담고_다시_열면_복원한다() {
+    fn file_storage_keeps_all_keys_in_one_json_file_and_restores_on_reopen() {
         let dir = temp_dir("roundtrip");
         let path = dir.join("nested").join("storage.json");
         let storage = FileStorage::open(&path).unwrap();
@@ -240,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn 파일_저장소는_깨진_파일을_빈_저장소로_덮어쓰지_않고_오류를_낸다() {
+    fn file_storage_errors_instead_of_overwriting_broken_file_with_empty() {
         let dir = temp_dir("corrupt");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("storage.json");
@@ -253,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn 파일_저장소는_쓰기에_실패하면_이전_값을_유지한다() {
+    fn file_storage_keeps_previous_values_when_write_fails() {
         let dir = temp_dir("write-fail");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("storage.json");
@@ -270,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn persist_봉투는_state와_version_0으로_저장된다() {
+    fn persist_envelope_is_saved_as_state_and_version_0() {
         let storage = MemoryStorage::new();
         save_persisted(&storage, "k", &serde_json::json!({ "collapsed": true })).unwrap();
         assert_eq!(
@@ -284,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn persist_읽기는_깨진_값과_다른_버전을_버린다() {
+    fn persist_read_discards_broken_values_and_other_versions() {
         let storage = MemoryStorage::new();
         for raw in [
             "not json",
@@ -311,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn 타입이_맞지_않는_필드는_none이고_목록은_맞는_항목만_남긴다() {
+    fn mistyped_field_is_none_and_list_keeps_only_matching_items() {
         let storage = MemoryStorage::new();
         storage
             .set(

@@ -804,7 +804,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 변환을_순서대로_적용하고_단계마다_결과를_적는다() {
+    async fn applies_transforms_in_order_and_records_each_step() {
         let transforms = [
             "base64-encode",
             "hex-encode",
@@ -829,7 +829,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 변환이_없으면_입력이_그대로_결과다() {
+    async fn without_transforms_input_is_the_result() {
         assert_eq!(
             chain("hello", &[]).await,
             (
@@ -841,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn base64와_hex로_인코딩한다() {
+    fn encodes_to_base64_and_hex() {
         assert_eq!(
             one("hello world", "base64-encode").as_deref(),
             Ok("aGVsbG8gd29ybGQ=")
@@ -866,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn base64_디코딩은_노드처럼_너그럽고_깨진_utf8은_대체_문자가_된다() {
+    fn base64_decode_is_lenient_like_node_and_bad_utf8_becomes_replacement() {
         assert_eq!(
             one("aGVsbG8gd29ybGQ=", "base64-decode").as_deref(),
             Ok("hello world")
@@ -896,7 +896,7 @@ mod tests {
     }
 
     #[test]
-    fn hex_디코딩은_처음으로_잘못된_쌍에서_멈춘다() {
+    fn hex_decode_stops_at_first_invalid_pair() {
         assert_eq!(one("68656c6c6f", "hex-decode").as_deref(), Ok("hello"));
         assert_eq!(one("68656C6C6Fzz", "hex-decode").as_deref(), Ok("hello"));
         assert_eq!(one("hello world", "hex-decode").as_deref(), Ok(""));
@@ -908,7 +908,7 @@ mod tests {
     }
 
     #[test]
-    fn url_인코딩은_encode_uri_component와_같다() {
+    fn url_encode_matches_encode_uri_component() {
         assert_eq!(
             one("a b&c/d?e=f'()*!~-_.é😀", "url-encode").as_deref(),
             Ok("a%20b%26c%2Fd%3Fe%3Df'()*!~-_.%C3%A9%F0%9F%98%80")
@@ -920,7 +920,7 @@ mod tests {
     }
 
     #[test]
-    fn url_디코딩은_decode_uri_component와_같다() {
+    fn url_decode_matches_decode_uri_component() {
         assert_eq!(
             one("%E4%B8%96%E7%95%8C%20x", "url-decode").as_deref(),
             Ok("世界 x")
@@ -954,7 +954,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 변환이_실패하면_단계_없이_오류만_돌려준다() {
+    async fn failed_transform_returns_only_error_without_steps() {
         assert_eq!(
             chain("%C3%28", &["rot13", "url-decode"]).await,
             (true, "URI malformed".to_owned())
@@ -969,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn rot13은_ascii_글자만_돌린다() {
+    fn rot13_rotates_only_ascii_letters() {
         assert_eq!(one("hello world", "rot13").as_deref(), Ok("uryyb jbeyq"));
         assert_eq!(
             one("Uryyb, Jbeyq! 123 é", "rot13").as_deref(),
@@ -979,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn json_stringify는_따옴표와_제어_문자를_이스케이프한다() {
+    fn json_stringify_escapes_quotes_and_control_chars() {
         assert_eq!(
             one("hello world", "json-stringify").as_deref(),
             Ok("\"hello world\"")
@@ -995,7 +995,7 @@ mod tests {
     }
 
     #[test]
-    fn json_parse는_파싱한_값을_자바스크립트의_문자열로_바꾼다() {
+    fn json_parse_converts_parsed_value_to_javascript_string() {
         assert_eq!(
             one(r#"[1,[2,null,[3]],{"a":1},"x",true]"#, "json-parse").as_deref(),
             Ok("1,2,,3,[object Object],x,true")
@@ -1021,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn json_parse는_자바스크립트가_받는_값을_모두_받는다() {
+    fn json_parse_accepts_every_value_javascript_accepts() {
         // Past the range of a double JSON.parse gives an infinity.
         assert_eq!(
             one("[1e400,-1e400,1e-400,-1e-400]", "json-parse").as_deref(),
@@ -1050,7 +1050,7 @@ mod tests {
     }
 
     #[test]
-    fn json_parse는_own_tostring이_있는_객체를_문자열로_못_바꾼다() {
+    fn json_parse_cannot_convert_object_with_own_tostring_to_string() {
         let cannot = Some("Cannot convert object to primitive value");
         assert_eq!(
             one(r#"{"toString":1}"#, "json-parse").err().as_deref(),
@@ -1093,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn json_parse의_문법_오류는_v8의_문구다() {
+    fn json_parse_syntax_errors_use_v8_messages() {
         // Every message is what node's JSON.parse threw for the same input.
         let cases = [
             ("", "Unexpected end of JSON input"),
@@ -1194,7 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn json_parse의_오류는_긴_입력을_앞뒤_열_글자만_인용한다() {
+    fn json_parse_error_quotes_ten_chars_each_side_of_long_input() {
         let unexpected = |input: &str| one(input, "json-parse").unwrap_or_else(|message| message);
         let pad = |n: usize| " ".repeat(n);
         // Under 21 code units the whole input is quoted.
@@ -1236,7 +1236,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reverse는_utf16_코드_단위를_뒤집어_서로게이트_쌍을_쪼갠다() {
+    async fn reverse_flips_utf16_code_units_and_splits_surrogate_pairs() {
         let reversed = r#""dc\ude00\ud83dba""#;
         let input = "\"ab😀cd\"";
         assert_eq!(
@@ -1263,7 +1263,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 쪼개진_서로게이트는_변환마다_자바스크립트처럼_다룬다() {
+    async fn split_surrogates_are_handled_like_javascript_per_transform() {
         /// The `final` of reversing "ab😀cd" and then applying `transform`.
         async fn after(transform: &str) -> (bool, String) {
             let (failed, text) = chain("ab😀cd", &["reverse", transform]).await;
@@ -1324,7 +1324,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 단계_결과는_utf16으로_200자까지만_보여준다() {
+    async fn step_result_shows_only_up_to_200_utf16_units() {
         let exact = "x".repeat(200);
         let (_, text) = chain(&exact, &["rot13"]).await;
         assert!(text.contains(&format!("\"result\": \"{}\"\n", "k".repeat(200))));
@@ -1346,14 +1346,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 입력의_따옴표와_제어_문자는_json으로_이스케이프한다() {
+    async fn escapes_input_quotes_and_control_chars_as_json() {
         let (failed, text) = chain("a\"b\\c\n\t\u{1}", &["utf8-encode"]).await;
         assert!(!failed);
         assert!(text.starts_with("{\n  \"input\": \"a\\\"b\\\\c\\n\\t\\u0001\",\n"));
     }
 
     #[tokio::test]
-    async fn 모르는_변환과_틀린_타입은_검증_오류다() {
+    async fn unknown_transform_and_wrong_types_are_validation_errors() {
         let ctx = ToolContext::for_tests();
         let (failed, text) = chain("a", &["nope"]).await;
         assert!(failed);
@@ -1384,7 +1384,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 해시를_n번_반복한다() {
+    async fn repeats_hash_n_times() {
         let cases = [
             ("md5", "hex", "5b9641fbf51b369cbd3c8fcb1c344e08"),
             ("md5", "base64", "9JpCL8g1hzpq5GFtEkiBZg=="),
@@ -1424,7 +1424,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 해시_인코딩의_기본값은_hex다() {
+    async fn hash_encoding_defaults_to_hex() {
         let args = json!({ "input": "hello 世界", "algorithm": "md5", "iterations": 3 });
         assert_eq!(
             hash(args).await,
@@ -1447,7 +1447,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 해시는_십만_번까지_반복한다() {
+    async fn hash_repeats_up_to_one_hundred_thousand_times() {
         let args = json!({ "input": "a", "algorithm": "sha1", "iterations": 500 });
         assert_eq!(
             hash(args).await.1,
@@ -1478,7 +1478,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 반복_횟수는_양의_정수여야_한다() {
+    async fn iterations_must_be_positive_integer() {
         for iterations in [json!(0), json!(-3)] {
             let args = json!({ "input": "a", "algorithm": "md5", "iterations": iterations });
             assert_eq!(
@@ -1529,7 +1529,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hmac을_계산한다() {
+    async fn computes_hmac() {
         let cases = [
             ("md5", "hex", "98efd20050add16b1200e4207d9cdc0d"),
             ("md5", "base64", "mO/SAFCt0WsSAOQgfZzcDQ=="),
@@ -1569,7 +1569,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hmac은_빈_키와_블록보다_긴_키도_받는다() {
+    async fn hmac_accepts_empty_key_and_key_longer_than_block() {
         let cases = [
             (
                 "md5",
@@ -1605,7 +1605,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hmac_인자가_빠지면_검증_오류다() {
+    async fn missing_hmac_args_are_validation_error() {
         let (failed, text) = mac(json!({})).await;
         assert!(failed);
         assert!(text.starts_with(
@@ -1627,7 +1627,7 @@ mod tests {
     const SHA1_SAMPLES: &str = "  \"sha1\": [\n    {\n      \"value\": \"10932435112\",\n      \"hash\": \"0e07766915004133176347055865026311692244\"\n    }\n  ]";
 
     #[tokio::test]
-    async fn 매직_해시_표본을_전부_또는_알고리즘별로_돌려준다() {
+    async fn returns_magic_hash_samples_all_or_per_algorithm() {
         assert_eq!(
             magic(json!({})).await,
             (
@@ -1648,7 +1648,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 표본이_없는_알고리즘은_검증_오류다() {
+    async fn algorithm_without_samples_is_validation_error() {
         for algorithm in [json!("sha256"), json!(""), json!(5)] {
             let (failed, text) = magic(json!({ "algorithm": algorithm })).await;
             assert!(failed);
@@ -1659,7 +1659,7 @@ mod tests {
     }
 
     #[test]
-    fn 표본의_md5와_sha1_값은_실제로_그_해시다() {
+    fn sample_md5_and_sha1_values_are_really_those_hashes() {
         let samples = magic_hash_samples();
         for (algorithm, list) in [("md5", &samples["md5"]), ("sha1", &samples["sha1"])] {
             for sample in list.as_array().into_iter().flatten() {

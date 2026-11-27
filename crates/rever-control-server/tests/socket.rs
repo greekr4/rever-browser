@@ -77,7 +77,7 @@ impl Fixture {
 }
 
 #[test]
-fn 소켓으로_도구를_부르면_결과가_온다() {
+fn calling_tool_over_socket_returns_result() {
     let fixture = Fixture::new("call");
     let reply = fixture.call("echo", json!({ "n": 1 }));
     assert_eq!(reply["ok"], true);
@@ -92,7 +92,7 @@ fn 소켓으로_도구를_부르면_결과가_온다() {
 }
 
 #[test]
-fn 도구_목록은_서버가_스스로_더한_둘까지_준다() {
+fn tool_list_includes_the_two_server_added_tools() {
     let fixture = Fixture::new("catalog");
     let reply = fixture.call("__catalog", Value::Null);
     let names: Vec<&str> = reply["result"]["tools"]
@@ -108,7 +108,7 @@ fn 도구_목록은_서버가_스스로_더한_둘까지_준다() {
 }
 
 #[test]
-fn 모르는_도구는_오류로_답한다() {
+fn unknown_tool_answers_with_error() {
     let fixture = Fixture::new("unknown");
     let reply = fixture.call("no_such_tool", json!({}));
     assert_eq!(reply["ok"], false);
@@ -117,7 +117,7 @@ fn 모르는_도구는_오류로_답한다() {
 }
 
 #[test]
-fn 토큰이_없으면_거절한다() {
+fn rejects_missing_token() {
     let fixture = Fixture::new("token");
     let reply = fixture.send(&json!({ "tool": "echo" }).to_string());
     assert_eq!(reply["ok"], false);
@@ -126,7 +126,7 @@ fn 토큰이_없으면_거절한다() {
 }
 
 #[test]
-fn 엔드포인트_파일에_소켓과_토큰을_적는다() {
+fn writes_socket_and_token_to_endpoint_file() {
     let fixture = Fixture::new("endpoint");
     let file = fixture.dir.join("control-endpoint.json");
     let endpoint: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -139,7 +139,7 @@ fn 엔드포인트_파일에_소켓과_토큰을_적는다() {
 }
 
 #[test]
-fn 버전은_서버_옵션에서_온다() {
+fn version_comes_from_server_options() {
     let dir = data_dir("version");
     let mut registry = ToolRegistry::default();
     registry.register(Echo);

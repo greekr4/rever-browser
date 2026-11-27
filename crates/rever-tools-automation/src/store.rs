@@ -589,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn 파일이_없으면_빈_목록이고_저장하면_zustand_봉투_모양으로_쓴다() {
+    fn empty_list_without_file_and_save_writes_zustand_envelope() {
         let ctx = context();
         assert_eq!(ask(&ctx, "macro:list", json!({})), Ok(json!([])));
         assert_eq!(ask(&ctx, "cli:list", json!({})), Ok(json!([])));
@@ -610,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn 읽을_수_없는_파일은_덮어쓰지_않고_에러를_낸다() {
+    fn errors_on_unreadable_file_without_overwriting_it() {
         let ctx = context();
         fs::create_dir_all(&ctx.data_dir).unwrap();
         let path = ctx.data_dir.join(WORKFLOWS_FILE);
@@ -627,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn 매크로를_만들면_입력을_json_글로_저장하고_상세를_돌려준다() {
+    fn creating_macro_saves_input_as_json_text_and_returns_detail() {
         let ctx = context();
         let made = create(
             &ctx,
@@ -686,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn 목록은_최신순이고_매크로만_요약한다() {
+    fn list_is_newest_first_and_summarizes_only_macros() {
         let ctx = context();
         seed(
             &ctx,
@@ -718,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_워크플로는_200개까지만_남긴다() {
+    fn keeps_only_200_saved_workflows() {
         let ctx = context();
         let many: Vec<Value> = (0..MAX_WORKFLOWS)
             .map(|n| panel_macro(&format!("m{n}"), json!([]), ""))
@@ -734,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn 상세는_깨진_입력을_그대로_보여_준다() {
+    fn detail_shows_broken_input_as_is() {
         let ctx = context();
         seed(
             &ctx,
@@ -762,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn 수정은_준_필드만_바꾸고_스텝은_통째로_바꾼다() {
+    fn update_changes_only_given_fields_and_replaces_steps_whole() {
         let ctx = context();
         let made = create(
             &ctx,
@@ -803,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn 위치로_스텝을_지우고_매크로를_삭제한다() {
+    fn removes_steps_by_index_and_deletes_macro() {
         let ctx = context();
         let made = create(
             &ctx,
@@ -843,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn 실행용_스텝은_변수를_채우고_입력을_파싱한다() {
+    fn steps_for_running_fill_variables_and_parse_input() {
         let ctx = context();
         seed(
             &ctx,
@@ -891,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn 변수가_배열이면_인덱스와_length로_읽는다() {
+    fn array_vars_are_read_by_index_and_length() {
         // Expected values are what resolveSteps returns under bun.
         let ctx = context();
         let input = r#"{"a":"{{0}}","b":"{{00}}","c":"{{length}}","d":"{{1}}","e":"{{2}}"}"#;
@@ -924,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn 입력_전체가_플레이스홀더면_객체가_아닌_입력도_그대로_넘긴다() {
+    fn whole_input_placeholder_passes_non_object_input_as_is() {
         // resolveSteps under bun: {"input":5} and {"input":null}.
         let ctx = context();
         seed(
@@ -944,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn 실행할_수_없는_매크로는_이유를_알린다() {
+    fn reports_why_a_macro_cannot_run() {
         let ctx = context();
         seed(
             &ctx,
@@ -1008,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn cli를_저장하면_쓰기가_꺼진_요약을_돌려준다() {
+    fn saving_cli_returns_summary_with_writes_off() {
         let ctx = context();
         let summary = shop_cli(&ctx);
         let id = summary["id"].clone();
@@ -1050,7 +1050,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_id로_다시_저장하면_만든_시각과_이름을_잇는다() {
+    fn resaving_same_id_keeps_creation_time_and_name() {
         let ctx = context();
         let first = shop_cli(&ctx);
         let id = first["id"].clone();
@@ -1073,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn 쓰기_스위치와_추출을_저장된_cli에_반영한다() {
+    fn applies_writes_switch_and_extract_to_saved_cli() {
         let ctx = context();
         let id = shop_cli(&ctx)["id"].clone();
         let on = ask(&ctx, "cli:set-writes", json!({ "id": id, "writes": true })).unwrap();
@@ -1116,7 +1116,7 @@ mod tests {
     }
 
     #[test]
-    fn 명령의_효과를_알려_주고_모르는_명령은_unknown이다() {
+    fn reports_command_effect_and_unknown_for_unknown_command() {
         let ctx = context();
         let id = shop_cli(&ctx)["id"].clone();
         let effect =
@@ -1135,7 +1135,7 @@ mod tests {
     }
 
     #[test]
-    fn 모양이_다른_저장_명령은_버리지_않고_에러로_알린다() {
+    fn reports_misshapen_saved_command_as_error_without_dropping_it() {
         let ctx = context();
         seed(
             &ctx,

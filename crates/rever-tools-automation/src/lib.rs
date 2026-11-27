@@ -340,7 +340,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 도구_정의는_타입스크립트가_등록하는_정의와_같다() {
+    fn tool_defs_match_those_typescript_registers() {
         // The fixture is what macros.ts and cli.ts register, dumped with bun
         // through the MCP SDK's own zod → JSON Schema conversion (tools/list).
         let expected: Vec<Value> =
@@ -370,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn pretty는_json_stringify의_두_칸_들여쓰기와_같은_모양이다() {
+    fn pretty_matches_json_stringify_two_space_indent() {
         assert_eq!(
             pretty(&json!({ "deleted": true })),
             "{\n  \"deleted\": true\n}"

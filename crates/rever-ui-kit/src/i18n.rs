@@ -79,7 +79,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 앱이_더한_문자열_표는_키_순서로_놓여_있다() {
+    fn app_added_string_table_is_in_key_order() {
         // 이진 탐색으로 찾으므로 순서가 어긋난 키는 번역 없이 키 그대로 나온다.
         let keys: Vec<&str> = PORT_STRINGS.iter().map(|(key, _, _)| *key).collect();
         let mut sorted = keys.clone();
@@ -88,12 +88,12 @@ mod tests {
     }
 
     #[test]
-    fn 스페이스의_탭_수_문구는_한국어로_나온다() {
+    fn spaces_tab_count_text_is_in_korean() {
         assert_eq!(Lang::Ko.t("spaces.tabs"), "탭 {n}개");
     }
 
     #[test]
-    fn 언어에_맞는_문구를_주고_없는_키는_키를_돌려준다() {
+    fn gives_text_for_language_and_key_for_missing_key() {
         assert_eq!(Lang::En.t("panel.traffic"), "Traffic");
         assert_eq!(Lang::Ko.t("panel.traffic"), "트래픽");
         assert_eq!(
@@ -104,14 +104,14 @@ mod tests {
     }
 
     #[test]
-    fn 사전은_키_순으로_정렬돼_있다() {
+    fn dictionaries_are_sorted_by_key() {
         // 이진 탐색의 전제.
         assert!(STRINGS.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert!(PORT_STRINGS.windows(2).all(|pair| pair[0].0 < pair[1].0));
     }
 
     #[test]
-    fn 로캘_문자열에서_언어를_고른다() {
+    fn picks_language_from_locale_string() {
         assert_eq!(Lang::from_locale("ko_kr.utf-8"), Some(Lang::Ko));
         assert_eq!(Lang::from_locale("ko-kr"), Some(Lang::Ko));
         assert_eq!(Lang::from_locale("en_us.utf-8"), Some(Lang::En));

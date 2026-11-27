@@ -98,12 +98,12 @@ mod tests {
     }
 
     #[test]
-    fn 처음에는_북마크가_없다() {
+    fn starts_with_no_bookmarks() {
         assert!(empty_store().bookmarks().is_empty());
     }
 
     #[test]
-    fn 추가하면_id와_추가_시각을_붙여_끝에_넣는다() {
+    fn add_appends_bookmark_with_id_and_added_time() {
         let mut store = empty_store();
         store.add_at("https://a.test/", "A", 1_700_000_000_000);
         store.add_at("https://b.test/", "B", 1_700_000_000_001);
@@ -117,7 +117,7 @@ mod tests {
     }
 
     #[test]
-    fn add는_지금_시각을_추가_시각으로_쓴다() {
+    fn add_uses_current_time_as_added_time() {
         let before = now_ms();
         let mut store = empty_store();
         store.add("https://a.test/", "A");
@@ -126,7 +126,7 @@ mod tests {
     }
 
     #[test]
-    fn 이미_있는_url은_다시_추가하지_않는다() {
+    fn does_not_add_existing_url_again() {
         let mut store = empty_store();
         store.add_at("https://a.test/", "A", 1);
         store.add_at("https://b.test/", "B", 2);
@@ -137,14 +137,14 @@ mod tests {
     }
 
     #[test]
-    fn 제목이_비어_있으면_url을_제목으로_쓴다() {
+    fn uses_url_as_title_when_title_is_empty() {
         let mut store = empty_store();
         store.add_at("https://a.test/", "", 1);
         assert_eq!(store.bookmarks()[0].title, "https://a.test/");
     }
 
     #[test]
-    fn id로_지운다() {
+    fn removes_by_id() {
         let mut store = empty_store();
         store.add_at("https://a.test/", "A", 1);
         store.add_at("https://b.test/", "B", 2);
@@ -156,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn url로_지운다() {
+    fn removes_by_url() {
         let mut store = empty_store();
         store.add_at("https://a.test/", "A", 1);
         store.add_at("https://b.test/", "B", 2);
@@ -167,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn 바뀔_때마다_zustand와_같은_키와_모양으로_저장한다() {
+    fn saves_with_zustand_key_and_shape_on_every_change() {
         let shared = SharedStorage::default();
         let mut store = BookmarksStore::new(Box::new(shared.clone()));
         store.add_at("https://a.test/", "A", 1_700_000_000_000);
@@ -195,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn 아무것도_바꾸지_않는_동작도_저장은_한다() {
+    fn saves_even_on_actions_that_change_nothing() {
         // zustand persist는 set이 불릴 때마다 쓴다.
         let shared = SharedStorage::default();
         let mut store = BookmarksStore::new(Box::new(shared.clone()));
@@ -208,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_북마크에서_다시_시작한다() {
+    fn restarts_from_saved_bookmarks() {
         let shared = SharedStorage::default();
         let mut first = BookmarksStore::new(Box::new(shared.clone()));
         first.add_at("https://a.test/", "A", 10);
@@ -218,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn electron_앱이_쓴_json을_읽는다() {
+    fn reads_json_written_by_electron_app() {
         let store = store_from(
             r#"{"state":{"bookmarks":[{"id":"blx1abc123","url":"https://a.test/","title":"A","addedAt":1700000000000}]},"version":0}"#,
         );
@@ -234,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_저장값은_빈_목록으로_시작한다() {
+    fn broken_saved_value_starts_with_empty_list() {
         assert!(store_from("{oops").bookmarks().is_empty());
         assert!(store_from(r#"{"state":{}}"#).bookmarks().is_empty());
         assert!(
@@ -245,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_항목만_건너뛴다() {
+    fn skips_only_broken_entries() {
         let store = store_from(
             r#"{"state":{"bookmarks":[null,{"id":"b1","url":"https://a.test/","title":"A","addedAt":1},{"id":7}]},"version":0}"#,
         );

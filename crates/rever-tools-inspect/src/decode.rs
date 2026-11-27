@@ -72,7 +72,7 @@ mod tests {
     const JWT_HEADER: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
 
     #[tokio::test]
-    async fn 만료된_jwt는_헤더와_페이로드와_만료_표시를_돌려준다() {
+    async fn expired_jwt_returns_header_payload_and_expired_mark() {
         // Payload {"sub": "1", "exp": 1700000000}; the text is what the TypeScript returned.
         let token = format!("{JWT_HEADER}.eyJzdWIiOiAiMSIsICJleHAiOiAxNzAwMDAwMDAwfQ.sig");
         let expected = format!(
@@ -94,7 +94,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 아직_유효한_jwt에는_만료_표시가_없고_숫자는_자바스크립트처럼_찍힌다() {
+    async fn valid_jwt_has_no_expired_mark_and_prints_numbers_like_javascript() {
         // Payload {"sub": "1", "exp": 4102444800, "n": 1.5, "big": 12345678901234567890, "f": 1e+21}.
         let token = format!(
             "{JWT_HEADER}.eyJzdWIiOiAiMSIsICJleHAiOiA0MTAyNDQ0ODAwLCAibiI6IDEuNSwgImJpZyI6IDEyMzQ1Njc4OTAxMjM0NTY3ODkwLCAiZiI6IDFlKzIxfQ.sig"
@@ -107,7 +107,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn base64와_url_인코딩과_hex를_알아본다() {
+    async fn detects_base64_and_url_encoding_and_hex() {
         assert_eq!(
             decode("aGVsbG8gd29ybGQ=").await.1,
             "{\n  \"type\": \"base64\",\n  \"decoded\": \"hello world\",\n  \"raw\": \"aGVsbG8gd29ybGQ=\"\n}"
@@ -131,7 +131,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 알아볼_수_없는_값은_unknown으로_돌려준다() {
+    async fn unrecognized_value_returns_unknown() {
         let unknown = |raw: &str| {
             format!(
                 "{{\n  \"type\": \"unknown\",\n  \"note\": \"Could not detect encoding\",\n  \"raw\": \"{raw}\"\n}}"
@@ -144,7 +144,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn value가_없거나_문자열이_아니면_검증_오류다() {
+    async fn missing_or_non_string_value_is_validation_error() {
         let ctx = ToolContext::for_tests();
         let expected = |received: &str| {
             format!(

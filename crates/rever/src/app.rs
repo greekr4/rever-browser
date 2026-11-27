@@ -3997,7 +3997,7 @@ mod tests {
     const LONG: Duration = Duration::from_secs(3600);
 
     #[test]
-    fn 도구_설명문에_일렉트론이라는_말이_없다() {
+    fn tool_descriptions_do_not_mention_electron() {
         // The Electron app is gone, so a description that explains itself by
         // Electron's behaviour can only mislead the agent reading it.
         let defs = tool_registry().defs();
@@ -4009,41 +4009,41 @@ mod tests {
     }
 
     #[test]
-    fn 오래_쓰지_않은_뒤_탭은_잠든다() {
+    fn background_tab_sleeps_after_long_idle() {
         assert!(sleeps(false, false, LONG, false, TAB_SLEEP_AFTER));
     }
 
     #[test]
-    fn 보고_있는_탭은_오래_두어도_잠들지_않는다() {
+    fn viewed_tab_does_not_sleep_even_after_long_idle() {
         assert!(!sleeps(true, false, LONG, false, TAB_SLEEP_AFTER));
     }
 
     #[test]
-    fn 방금_쓴_탭은_잠들지_않는다() {
+    fn recently_used_tab_does_not_sleep() {
         let idle = TAB_SLEEP_AFTER - Duration::from_secs(1);
         assert!(!sleeps(false, false, idle, false, TAB_SLEEP_AFTER));
     }
 
     #[test]
-    fn 에이전트나_스캔이_일하는_동안에는_아무_탭도_잠들지_않는다() {
+    fn no_tab_sleeps_while_agent_or_scan_is_working() {
         assert!(!sleeps(false, false, LONG, true, TAB_SLEEP_AFTER));
     }
 
     #[test]
-    fn 방금_도구가_건드린_탭은_에이전트_작업_중이다() {
+    fn tab_just_touched_by_tool_is_under_agent_work() {
         let now = Instant::now();
         assert!(agent_on_tab(Some(now), None, false, now));
     }
 
     #[test]
-    fn 건드린_지_오래됐거나_건드린_적_없는_탭은_작업_중이_아니다() {
+    fn tab_touched_long_ago_or_never_is_not_under_work() {
         let now = Instant::now();
         assert!(!agent_on_tab(None, None, false, now));
         assert!(!agent_on_tab(Some(now), None, false, now + AGENT_RECENT));
     }
 
     #[test]
-    fn 대화_턴이_도는_동안은_이번_턴에_건드린_탭이_계속_작업_중이다() {
+    fn tab_touched_this_turn_stays_under_work_while_chat_turn_runs() {
         let turn = Instant::now();
         let touched = turn + Duration::from_secs(1);
         let later = touched + Duration::from_secs(600);
@@ -4053,7 +4053,7 @@ mod tests {
     }
 
     #[test]
-    fn 스캔_워커가_맡은_탭은_건드리지_않아도_작업_중이다() {
+    fn tab_owned_by_scan_worker_is_under_work_even_untouched() {
         assert!(agent_on_tab(None, None, true, Instant::now()));
     }
 
@@ -4069,19 +4069,19 @@ mod tests {
     const MB: u64 = 1024 * 1024;
 
     #[test]
-    fn 예산_안이면_아무_탭도_재우지_않는다() {
+    fn puts_no_tab_to_sleep_within_budget() {
         let tabs = [idle(600), idle(30)];
         assert_eq!(over_budget_victim(&tabs, 1_000 * MB, 1_536 * MB), None);
     }
 
     #[test]
-    fn 예산을_넘으면_가장_오래_안_쓴_뒤쪽_탭을_재운다() {
+    fn over_budget_puts_longest_idle_background_tab_to_sleep() {
         let tabs = [idle(30), idle(600), idle(120)];
         assert_eq!(over_budget_victim(&tabs, 2_000 * MB, 1_536 * MB), Some(1));
     }
 
     #[test]
-    fn 보이는_탭과_에이전트가_쓰는_탭과_잠든_탭은_예산을_넘어도_재우지_않는다() {
+    fn shown_agent_and_asleep_tabs_not_put_to_sleep_even_over_budget() {
         let tabs = [
             TabState {
                 shown: true,
@@ -4102,7 +4102,7 @@ mod tests {
     }
 
     #[test]
-    fn 보이는_탭과_에이전트가_쓰는_탭만_그린다() {
+    fn paints_only_shown_tabs_and_agent_tabs() {
         assert!(paints(&TabState {
             shown: true,
             ..idle(0)
@@ -4115,7 +4115,7 @@ mod tests {
     }
 
     #[test]
-    fn 예산은_환경_변수로_바꿀_수_있고_잘못된_값은_기본값이다() {
+    fn budget_can_be_set_by_env_var_and_invalid_value_is_default() {
         assert_eq!(memory_budget(None), DEFAULT_MEMORY_BUDGET);
         assert_eq!(memory_budget(Some("2048")), 2_048 * MB);
         assert_eq!(memory_budget(Some("lots")), DEFAULT_MEMORY_BUDGET);
@@ -4123,19 +4123,19 @@ mod tests {
     }
 
     #[test]
-    fn 그리지_않던_탭의_스크린샷은_새_프레임이_나오거나_시간이_다_되면_답한다() {
+    fn unpainted_tab_screenshot_answers_on_new_frame_or_timeout() {
         assert!(!shot_ready(false, Duration::from_millis(100)));
         assert!(shot_ready(true, Duration::from_millis(100)));
         assert!(shot_ready(false, SHOT_WAIT));
     }
 
     #[test]
-    fn 이미_잠든_탭은_다시_재우지_않는다() {
+    fn does_not_put_already_asleep_tab_to_sleep_again() {
         assert!(!sleeps(false, true, LONG, false, TAB_SLEEP_AFTER));
     }
 
     #[test]
-    fn 시작할_때는_주소_인자가_먼저고_없으면_지난번_탭을_다시_연다() {
+    fn startup_prefers_url_arg_and_otherwise_reopens_last_tabs() {
         let saved = r#"{"tabs":[{"url":"https://a.test/","title":"A"},{"url":"not a url"},{"url":"https://c.test/x","title":"C"}],"activeIndex":2}"#;
         let urls = |pages: &[(Url, String)]| -> Vec<String> {
             pages.iter().map(|(url, _)| url.to_string()).collect()
@@ -4163,7 +4163,7 @@ mod tests {
     }
 
     #[test]
-    fn 웹소켓_이벤트는_연결을_항목으로_프레임을_붙여_기록한다() {
+    fn records_websocket_events_as_connection_entry_with_frames() {
         let store = Mutex::new(TrafficStore::default());
         record_ws(
             &store,
@@ -4221,7 +4221,7 @@ mod tests {
     }
 
     #[test]
-    fn 레이아웃은_위_옆_사이드바_순서로_돌고_저장값과_오간다() {
+    fn layout_cycles_top_side_sidebar_and_round_trips_stored_value() {
         assert_eq!(Layout::TabsOnTop.next(), Layout::TabsOnSide);
         assert_eq!(Layout::TabsOnSide.next(), Layout::Sidebar);
         assert_eq!(Layout::Sidebar.next(), Layout::TabsOnTop);
@@ -4231,20 +4231,20 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_레이아웃이_없거나_모르는_값이면_탭이_위에_있다() {
+    fn missing_or_unknown_stored_layout_puts_tabs_on_top() {
         assert_eq!(Layout::from_name(None), Layout::TabsOnTop);
         assert_eq!(Layout::from_name(Some("floating")), Layout::TabsOnTop);
     }
 
     #[test]
-    fn 탭이_위에_있을_때만_사이드바가_없다() {
+    fn only_tabs_on_top_has_no_sidebar() {
         assert!(!Layout::TabsOnTop.has_sidebar());
         assert!(Layout::TabsOnSide.has_sidebar());
         assert!(Layout::Sidebar.has_sidebar());
     }
 
     #[test]
-    fn 테마는_시스템_라이트_다크_순서로_돌고_저장값과_오간다() {
+    fn theme_cycles_system_light_dark_and_round_trips_stored_value() {
         assert_eq!(next_theme(ThemeMode::System), ThemeMode::Light);
         assert_eq!(next_theme(ThemeMode::Light), ThemeMode::Dark);
         assert_eq!(next_theme(ThemeMode::Dark), ThemeMode::System);
@@ -4255,7 +4255,7 @@ mod tests {
     }
 
     #[test]
-    fn http와_https_주소만_북마크할_수_있다() {
+    fn only_http_and_https_urls_can_be_bookmarked() {
         assert!(is_web_url("https://example.com/"));
         assert!(is_web_url("HTTP://EXAMPLE.COM"));
         assert!(!is_web_url("about:blank"));
@@ -4264,7 +4264,7 @@ mod tests {
     }
 
     #[test]
-    fn 채팅_링크는_http와_https_주소만_탭으로_연다() {
+    fn chat_links_open_in_tab_only_for_http_and_https() {
         assert_eq!(
             link_target("https://example.com/a?b=1").map(String::from),
             Some("https://example.com/a?b=1".to_owned())
@@ -4277,7 +4277,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_입력란에는_초안이_줄바꿈까지_그대로_들어간다() {
+    fn empty_input_gets_draft_as_is_including_newlines() {
         assert_eq!(
             draft_text("", "Analyze this:\n\nQuestion: "),
             "Analyze this:\n\nQuestion: "
@@ -4285,19 +4285,19 @@ mod tests {
     }
 
     #[test]
-    fn 쓰던_글이_있으면_초안은_다음_줄에_붙는다() {
+    fn draft_goes_on_next_line_after_existing_text() {
         assert_eq!(draft_text("already typed", "more"), "already typed\nmore");
     }
 
     #[test]
-    fn 서보의_warn은_cdp의_warning으로_기록한다() {
+    fn records_servo_warn_as_cdp_warning() {
         assert_eq!(console_kind("warn"), "warning");
         assert_eq!(console_kind("error"), "error");
         assert_eq!(console_kind("log"), "log");
     }
 
     #[test]
-    fn 도구_호출은_대화에_한_줄씩_남고_뒤의_글은_새_답으로_시작한다() {
+    fn tool_calls_leave_one_line_each_and_later_text_starts_new_reply() {
         let mut chat = vec![ChatLine {
             from_user: false,
             text: String::new(),
@@ -4335,7 +4335,7 @@ mod tests {
     }
 
     #[test]
-    fn 대화는_저장했다가_그대로_다시_읽힌다() {
+    fn chat_is_saved_and_read_back_unchanged() {
         let line = |from_user, text: &str, failed, tool| ChatLine {
             from_user,
             text: text.into(),
@@ -4373,7 +4373,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_세션에는_앞_대화를_붙여서_보낸다() {
+    fn new_session_gets_earlier_chat_attached() {
         let line = |from_user, text: &str, tool| ChatLine {
             from_user,
             text: text.into(),
@@ -4404,7 +4404,7 @@ mod tests {
     }
 
     #[test]
-    fn 끝에서_몇_줄_안이면_끝을_보고_있는_것이다() {
+    fn within_a_few_lines_of_end_counts_as_viewing_end() {
         // 내용 높이가 화면보다 600 크다: 맨 아래의 offset은 -600.
         assert!(shows_end(-600.0, 600.0));
         assert!(shows_end(-570.0, 600.0));
@@ -4417,7 +4417,7 @@ mod tests {
     }
 
     #[test]
-    fn 히스토리의_탭_아이디는_t와_번호다() {
+    fn history_tab_id_is_t_plus_number() {
         assert_eq!(history_tab_id(TabId(3)), "t3");
     }
 }

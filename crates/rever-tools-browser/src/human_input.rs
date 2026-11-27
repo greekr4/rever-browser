@@ -556,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn 이징은_양_끝에서_0과_1이고_가운데에서_절반이다() {
+    fn easing_is_0_and_1_at_ends_and_half_in_middle() {
         assert_eq!(ease_in_out_cubic(0.0), 0.0);
         assert_eq!(ease_in_out_cubic(0.25), 0.0625);
         assert_eq!(ease_in_out_cubic(0.5), 0.5);
@@ -565,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn 처음_커서는_60에서_260_사이에_놓이고_난수는_0과_1_사이다() {
+    fn initial_cursor_is_between_60_and_260_and_random_between_0_and_1() {
         for _ in 0..50 {
             let human = HumanInput::default();
             let Point { x, y } = human.cursor();
@@ -579,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn 글자를_키_이벤트로_바꾼다() {
+    fn turns_characters_into_key_events() {
         let params = |key: &str, code: Option<&str>, key_code: Option<u32>, text: &str| KeyParams {
             key: key.to_owned(),
             code: code.map(str::to_owned),
@@ -613,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn 이름_있는_키를_타입스크립트와_같은_순서로_나열한다() {
+    fn lists_named_keys_in_typescript_order() {
         assert_eq!(
             named_keys().join(", "),
             "Enter, Escape, Tab, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Space"
@@ -624,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn 키와_조합키를_확인하고_누름을_계산한다() {
+    fn validates_key_and_modifiers_and_computes_press() {
         let escape = key_press("Escape", &[]).unwrap();
         assert_eq!((escape.key.as_str(), escape.key_code), ("Escape", Some(27)));
         assert_eq!(
@@ -661,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn 편집_단축키는_플랫폼의_가속키에만_명령을_붙인다() {
+    fn edit_shortcuts_attach_command_only_to_platform_accelerator() {
         assert_eq!(key_press("a", &[ACCEL]).unwrap().command, Some("selectAll"));
         assert_eq!(key_press("V", &[ACCEL]).unwrap().command, Some("paste"));
         assert_eq!(key_press("z", &[ACCEL, "Shift"]).unwrap().command, None);
@@ -670,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_키와_조합키는_고칠_수_있는_글로_거절한다() {
+    fn rejects_unknown_keys_and_modifiers_with_actionable_text() {
         assert_eq!(
             key_press("Esc", &[]),
             Err("unknown key \"Esc\" — use a single character or one of: Enter, Escape, Tab, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Space".to_owned())
@@ -683,7 +683,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 마우스는_떨림이_있는_경로로_움직이고_목적지를_기억한다() {
+    async fn mouse_moves_along_jittered_path_and_remembers_destination() {
         let (browser, ctx) = context(FakeBrowser::new());
         let human = human_at(100.0, 100.0);
 
@@ -713,7 +713,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 걸음_수는_12에서_60_사이로_제한한다() {
+    async fn clamps_step_count_between_12_and_60() {
         let (browser, ctx) = context(FakeBrowser::new());
         let human = human_at(100.0, 100.0);
         human.mouse_move(&ctx.browser, 101.0, 100.0).await.unwrap();
@@ -724,7 +724,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 누르고_떼기는_그_자리에서_한_번씩_보낸다() {
+    async fn sends_press_and_release_once_each_in_place() {
         let (browser, ctx) = context(FakeBrowser::new());
         let human = human_at(10.0, 10.0);
         let started = tokio::time::Instant::now();
@@ -753,7 +753,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 다른_버튼은_그_버튼으로_여러_번_클릭은_두_쌍으로_보낸다() {
+    async fn sends_other_buttons_as_that_button_and_multi_click_as_two_pairs() {
         let (browser, ctx) = context(FakeBrowser::new());
         let human = human_at(10.0, 10.0);
         let pair = |button| {
@@ -816,7 +816,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 드래그는_누른_채_14걸음_움직이고_목적지에서_뗀다() {
+    async fn drag_moves_14_steps_held_and_releases_at_target() {
         let (browser, ctx) = context(FakeBrowser::new());
         let human = human_at(50.0, 50.0);
         let (from, to) = (Point { x: 50.0, y: 60.0 }, Point { x: 250.0, y: 160.0 });
@@ -840,7 +840,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 브라우저_자체_드래그는_가로챌_수_없어_아무것도_보내지_않는다() {
+    async fn native_browser_drag_cannot_be_intercepted_so_sends_nothing() {
         let (browser, ctx) = context(FakeBrowser::new());
         let human = human_at(5.0, 5.0);
         let (from, to) = (Point { x: 1.0, y: 2.0 }, Point { x: 3.0, y: 4.0 });
@@ -850,7 +850,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 생각하는_멈춤은_380에서_950밀리초다() {
+    async fn thinking_pause_is_380_to_950_ms() {
         let human = HumanInput::default();
         let started = tokio::time::Instant::now();
         human.thinking_pause().await;
@@ -859,7 +859,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 키는_페이지에_포커스가_있을_때만_보낸다() {
+    async fn sends_keys_only_when_page_has_focus() {
         let (browser, ctx) = context(FakeBrowser::answering([Ok(json!(false))]));
         let human = HumanInput::default();
         assert_eq!(
@@ -878,7 +878,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 키를_w3c_값으로_반복_횟수만큼_누른다() {
+    async fn presses_key_as_w3c_value_repeat_times() {
         let focused = || Ok(json!(true));
         let (browser, ctx) = context(FakeBrowser::answering([focused(), focused(), focused()]));
         let human = HumanInput::default();
@@ -905,7 +905,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 모르는_키와_조합키가_붙은_키는_보내지_않는다() {
+    async fn does_not_send_unknown_keys_or_keys_with_unknown_modifiers() {
         let focused = || Ok(json!(true));
         let (browser, ctx) = context(FakeBrowser::answering([focused(), focused(), focused()]));
         let human = HumanInput::default();
@@ -932,7 +932,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 글자는_하나씩_입력하고_줄바꿈과_제출은_엔터_키다() {
+    async fn types_chars_one_by_one_and_newline_and_submit_are_enter() {
         let (browser, ctx) = context(FakeBrowser::new());
         let human = HumanInput::default();
         let text = |text: &str| Input::Text {
@@ -980,7 +980,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 스크롤은_휠_크기_조각으로_나눠_보내고_위치를_돌려준다() {
+    async fn scroll_sends_wheel_sized_chunks_and_returns_position() {
         let (browser, ctx) = context(FakeBrowser::answering([Ok(json!({ "scrollY": 950 }))]));
         let human = human_at(40.0, 70.0);
         assert_eq!(human.scroll(&ctx.browser, 950.0, None).await, Ok(950.0));
@@ -993,7 +993,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 절대_위치는_현재_위치와의_차이만큼_스크롤한다() {
+    async fn absolute_position_scrolls_by_difference_from_current() {
         let (browser, ctx) = context(FakeBrowser::answering([
             Ok(json!(500)),
             Ok(json!({ "scrollY": 200.5 })),
@@ -1016,7 +1016,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 움직일_거리가_없거나_알_수_없으면_휠을_보내지_않는다() {
+    async fn sends_no_wheel_when_distance_is_zero_or_unknown() {
         // The page did not say where it is: the difference is NaN.
         let (browser, ctx) = context(FakeBrowser::answering([
             Ok(json!(null)),
@@ -1035,7 +1035,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 입력이_실패하면_그_오류를_돌려준다() {
+    async fn returns_input_error_when_input_fails() {
         let (_, ctx) = context(FakeBrowser {
             fail_input: true,
             ..FakeBrowser::new()

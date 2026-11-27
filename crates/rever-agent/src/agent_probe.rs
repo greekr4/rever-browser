@@ -84,7 +84,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 원인이_없으면_기본_메시지만_반환한다() {
+    fn returns_only_base_message_without_cause() {
         assert_eq!(
             failure_detail("ACP connection closed", None, ""),
             "ACP connection closed"
@@ -92,7 +92,7 @@ mod tests {
     }
 
     #[test]
-    fn 종료_코드와_stderr_꼬리를_붙여_실제_원인을_드러낸다() {
+    fn appends_exit_code_and_stderr_tail_to_reveal_real_cause() {
         let stderr = "'node' is not recognized as an internal or external command,\n\
              operable program or batch file.\n";
         assert_eq!(
@@ -103,7 +103,7 @@ mod tests {
     }
 
     #[test]
-    fn stderr는_마지막_두_줄만_200자로_제한한다() {
+    fn stderr_keeps_last_two_lines_capped_at_200_chars() {
         let stderr = ["line one", "line two", "line three", "line four"].join("\n");
         assert_eq!(
             failure_detail("boom", None, &stderr),
@@ -115,7 +115,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_값은_구분자_없이_걸러낸다() {
+    fn filters_out_empty_values_without_separator() {
         assert_eq!(failure_detail("boom", None, "   \n  \n"), "boom");
         assert_eq!(failure_detail("boom", Some("exit 2"), ""), "boom — exit 2");
     }

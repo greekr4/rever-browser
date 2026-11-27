@@ -540,7 +540,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 채팅_패널은_창이_허락하는_만큼만_넓어진다() {
+    fn chat_panel_widens_only_as_far_as_window_allows() {
         // 넓은 창: 사용자가 정한 너비 그대로.
         assert_eq!(chat_panel_width(1440.0, 420.0, false, false), 420.0);
         assert_eq!(chat_panel_width(1440.0, 700.0, false, false), 700.0);
@@ -552,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn 미끄러지는_너비는_처음에_빠르고_끝에서_멈춘다() {
+    fn sliding_width_starts_fast_and_stops_at_end() {
         assert_eq!(slide_width(420.0, 0.0, 0.0), 420.0);
         assert_eq!(slide_width(420.0, 0.0, 1.0), 0.0);
         // 절반 시간에 이미 절반을 넘게 갔다.
@@ -563,13 +563,13 @@ mod tests {
     }
 
     #[test]
-    fn 접으면_너비가_없고_펼치면_창_전체다() {
+    fn collapsed_has_no_width_and_expanded_fills_window() {
         assert_eq!(chat_panel_width(1440.0, 420.0, true, false), 0.0);
         assert_eq!(chat_panel_width(1440.0, 420.0, false, true), 1440.0);
     }
 
     #[test]
-    fn 작업_시간은_초로_쓰다가_1분부터_분과_초로_쓴다() {
+    fn elapsed_time_shows_seconds_then_minutes_and_seconds_from_1_minute() {
         assert_eq!(elapsed_label(0), "0s");
         assert_eq!(elapsed_label(59), "59s");
         assert_eq!(elapsed_label(60), "1m 0s");

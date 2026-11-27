@@ -39,12 +39,12 @@ mod tests {
     };
 
     #[test]
-    fn 직전_턴이_실패했고_업데이트_없이_즉시_end_turn이면_stale로_판정한다() {
+    fn stale_when_previous_turn_failed_and_instant_end_turn_without_updates() {
         assert!(is_stale_empty_turn(STALE));
     }
 
     #[test]
-    fn 직전_턴이_성공했으면_stale이_아니다() {
+    fn not_stale_when_previous_turn_succeeded() {
         assert!(!is_stale_empty_turn(TurnResult {
             previous_prompt_failed: false,
             ..STALE
@@ -52,7 +52,7 @@ mod tests {
     }
 
     #[test]
-    fn 업데이트가_하나라도_있으면_stale이_아니다() {
+    fn not_stale_with_any_update() {
         assert!(!is_stale_empty_turn(TurnResult {
             update_count: 1,
             ..STALE
@@ -60,7 +60,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_등_다른_stop_reason이면_stale이_아니다() {
+    fn not_stale_with_other_stop_reason_like_cancelled() {
         assert!(!is_stale_empty_turn(TurnResult {
             stop_reason: "cancelled",
             ..STALE
@@ -68,7 +68,7 @@ mod tests {
     }
 
     #[test]
-    fn 일초_이상_걸린_빈_턴은_stale로_보지_않는다() {
+    fn empty_turn_taking_one_second_or_more_is_not_stale() {
         assert!(!is_stale_empty_turn(TurnResult {
             elapsed_ms: 2500,
             ..STALE

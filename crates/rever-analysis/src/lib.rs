@@ -226,20 +226,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 객체_키는_자바스크립트처럼_숫자_키가_먼저_온다() {
+    fn object_keys_put_numeric_keys_first_like_javascript() {
         let parsed = json_parse(r#"{"b":1,"10":2,"2":3,"01":4}"#).unwrap();
         assert_eq!(parsed.to_string(), r#"{"2":3,"10":2,"b":1,"01":4}"#);
     }
 
     #[test]
-    fn 숫자는_자바스크립트_double처럼_다시_쓴다() {
+    fn rewrites_numbers_like_javascript_doubles() {
         let parsed = json_parse(r#"[1.0,1e3,-0,0.5,"1.0"]"#).unwrap();
         assert_eq!(parsed.to_string(), r#"[1,1000,0,0.5,"1.0"]"#);
         assert_eq!(json_parse("{oops"), None);
     }
 
     #[test]
-    fn 숫자를_자바스크립트와_같은_글자로_쓴다() {
+    fn writes_numbers_with_same_text_as_javascript() {
         // Reference values from String(JSON.parse(text)) under bun.
         let cases = [
             ("12345678901234567890", "12345678901234567000"),
@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn 큰_정수는_자바스크립트처럼_double로_반올림해_담는다() {
+    fn large_integers_are_rounded_to_double_like_javascript() {
         // The value itself is rounded, so whoever serializes it prints what
         // JavaScript prints and two ids that differ past 2^53 compare equal.
         assert_eq!(
@@ -303,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn uri_컴포넌트_인코딩은_자바스크립트와_같은_문자를_남긴다() {
+    fn uri_component_encoding_leaves_same_chars_as_javascript() {
         assert_eq!(
             encode_uri_component("a b&c=d/é-_.!~*'()"),
             "a%20b%26c%3Dd%2F%C3%A9-_.!~*'()"
@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn 잘못된_퍼센트_인코딩은_디코딩하지_않는다() {
+    fn does_not_decode_invalid_percent_encoding() {
         assert_eq!(decode_uri_component("100%"), None);
         assert_eq!(decode_uri_component("%zz"), None);
         // A lone continuation byte is not UTF-8: JavaScript throws URIError.
@@ -324,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn utf16_단위로_앞뒤를_자른다() {
+    fn cuts_prefix_and_suffix_in_utf16_units() {
         // "😀" is two UTF-16 units and four bytes.
         let text = "a😀b";
         assert_eq!(utf16_len(text), 4);
@@ -343,14 +343,14 @@ mod tests {
     // masking here relies on what they pin down.
 
     #[test]
-    fn 긴_값은_앞뒤_네_글자와_길이만_남기고_가린다() {
+    fn masks_long_value_keeping_first_and_last_four_chars_and_length() {
         use rever_core::secret_scan::mask;
         assert_eq!(mask("short"), "****");
         assert_eq!(mask("AKIA1234567890ABCDEF"), "AKIA…CDEF (20 chars)");
     }
 
     #[test]
-    fn aws_키와_jwt를_찾고_출처를_표시한다() {
+    fn finds_aws_key_and_jwt_and_marks_location() {
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij";
         let hits = rever_core::secret_scan::scan_text(
             &format!("token=AKIAIOSFODNN7EXAMPLE and {jwt}"),
@@ -363,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn 민감한_요청_헤더를_이름으로_보고한다() {
+    fn reports_sensitive_request_headers_by_name() {
         let req = rever_core::traffic::StoredRequest {
             request_id: "r1".into(),
             url: "https://a.com".into(),
@@ -382,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn 공백_판정은_자바스크립트_기준이다() {
+    fn whitespace_check_follows_javascript() {
         assert_eq!(js_trim("\u{feff} x \u{a0}"), "x");
         assert_eq!(js_trim("\u{85}x"), "\u{85}x");
         assert!(is_truthy(&Value::from("0")));

@@ -665,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn 스크립트_결과는_콘솔에_크롬처럼_찍힌다() {
+    fn script_results_print_to_console_like_chrome() {
         assert_eq!(printed(JSValue::Undefined), "undefined");
         assert_eq!(printed(JSValue::Null), "null");
         assert_eq!(printed(JSValue::Boolean(true)), "true");
@@ -675,14 +675,14 @@ mod tests {
     }
 
     #[test]
-    fn 유한하지_않은_수는_이름으로_찍힌다() {
+    fn non_finite_numbers_print_by_name() {
         assert_eq!(printed(JSValue::Number(f64::NAN)), "NaN");
         assert_eq!(printed(JSValue::Number(f64::INFINITY)), "Infinity");
         assert_eq!(printed(JSValue::Number(f64::NEG_INFINITY)), "-Infinity");
     }
 
     #[test]
-    fn 객체와_배열은_json_문자열로_찍힌다() {
+    fn objects_and_arrays_print_as_json_strings() {
         let list = JSValue::Array(vec![JSValue::Number(1.0), JSValue::String("a".into())]);
         assert_eq!(printed(list), "[1,\"a\"]");
         let object = JSValue::Object([("k".to_owned(), JSValue::Boolean(false))].into());
@@ -703,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn 페이지_소켓_호스트는_래퍼_목록을_파싱하고_전송_답을_매핑한다() {
+    fn page_socket_host_parses_wrapper_list_and_maps_send_reply() {
         let host = PageSockets {
             browser: Arc::new(SocketsBrowser(serde_json::Value::String(
                 r#"[{"id":0,"url":"ws://a.test/ws","readyState":1,"openedAt":1,"protocols":null}]"#
@@ -760,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn 히스토리_저장소는_앱의_저장소에_쓰고_읽는다() {
+    fn history_storage_writes_to_and_reads_from_app_storage() {
         let shared: Rc<dyn Storage> = Rc::new(MemoryStorage::new());
         let mut adapter = HistoryStorage(shared.clone());
         assert_eq!(adapter.get("rev:history"), None);
@@ -770,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장하지_않는_실행은_파일을_열지_않는다() {
+    fn run_without_saving_opens_no_file() {
         // 메모리 저장소는 쓴 값을 돌려주고, 데이터 폴더에는 아무것도 남기지 않는다.
         let storage = open_storage(false);
         save(storage.as_ref(), "k", "v");

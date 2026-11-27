@@ -321,7 +321,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 저장된_폭이_없으면_기본_폭으로_연다() {
+    fn opens_at_default_width_without_saved_width() {
         assert_eq!(restore_width(None), 480.0);
         assert_eq!(restore_width(Some("")), 480.0);
         assert_eq!(restore_width(Some("abc")), 480.0);
@@ -330,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_폭은_parse_int처럼_읽는다() {
+    fn reads_saved_width_like_parse_int() {
         assert_eq!(restore_width(Some("512")), 512.0);
         assert_eq!(restore_width(Some("  600px")), 600.0);
         assert_eq!(restore_width(Some("512.9")), 512.0);
@@ -339,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_폭은_허용_범위로_자른다() {
+    fn clamps_saved_width_to_allowed_range() {
         assert_eq!(restore_width(Some("100")), 320.0);
         assert_eq!(restore_width(Some("-500")), 320.0);
         assert_eq!(restore_width(Some("0")), 320.0);
@@ -352,20 +352,20 @@ mod tests {
     }
 
     #[test]
-    fn 왼쪽으로_끌면_넓어지고_오른쪽으로_끌면_좁아진다() {
+    fn dragging_left_widens_and_dragging_right_narrows() {
         assert_eq!(dragged_width(480.0, 900.0, 850.0), 530.0);
         assert_eq!(dragged_width(480.0, 900.0, 960.0), 420.0);
         assert_eq!(dragged_width(480.0, 900.0, 900.0), 480.0);
     }
 
     #[test]
-    fn 끌어도_폭은_범위를_벗어나지_않는다() {
+    fn dragging_keeps_width_within_range() {
         assert_eq!(dragged_width(480.0, 900.0, 0.0), 720.0);
         assert_eq!(dragged_width(480.0, 900.0, 2000.0), 320.0);
     }
 
     #[test]
-    fn 스프링은_0에서_시작해_1에_멈춘다() {
+    fn spring_starts_at_0_and_settles_at_1() {
         assert_eq!(spring(0.0), 0.0);
         assert_eq!(spring(-1.0), 0.0);
         assert!((spring(SLIDE.as_secs_f32()) - 1.0).abs() < 0.001);
@@ -474,7 +474,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 상세가_없으면_아무것도_그리지_않는다(cx: &mut TestAppContext) {
+    fn draws_nothing_without_detail(cx: &mut TestAppContext) {
         let mut t = open(None, cx);
         assert_eq!(t.shown(), None);
         assert!(t.cx.debug_bounds("detail-close").is_none());
@@ -484,7 +484,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 닫기_버튼은_상세를_닫고_밀려난_뒤에_사라진다(cx: &mut TestAppContext) {
+    fn close_button_closes_detail_and_disappears_after_sliding_out(cx: &mut TestAppContext) {
         let mut t = open(Some("r1"), cx);
         t.click("detail-close");
         assert_eq!(t.detail(), None);
@@ -496,7 +496,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 밀려나는_중에_다시_열면_남아_있는다(cx: &mut TestAppContext) {
+    fn reopening_while_sliding_out_keeps_it_shown(cx: &mut TestAppContext) {
         let mut t = open(Some("r1"), cx);
         t.click("detail-close");
         t.show("r2");
@@ -508,7 +508,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn esc는_상세를_닫는다(cx: &mut TestAppContext) {
+    fn esc_closes_detail(cx: &mut TestAppContext) {
         let mut t = open(Some("r1"), cx);
         t.cx.simulate_keystrokes("escape");
         assert_eq!(t.detail(), None);
@@ -519,7 +519,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 다른_요청을_열면_개요_탭으로_돌아간다(cx: &mut TestAppContext) {
+    fn opening_other_request_returns_to_overview_tab(cx: &mut TestAppContext) {
         let mut t = open(Some("r1"), cx);
         t.click("headers");
         assert_eq!(t.tab(), Some(Tab::Headers));
@@ -533,7 +533,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 채팅으로_보내기는_초안을_위로_전한다(cx: &mut TestAppContext) {
+    fn send_to_chat_passes_draft_upward(cx: &mut TestAppContext) {
         let mut t = open(Some("r1"), cx);
         t.click("detail-send");
         assert_eq!(
@@ -546,7 +546,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 왼쪽_가장자리를_끌면_폭이_바뀌고_알린다(cx: &mut TestAppContext) {
+    fn dragging_left_edge_changes_width_and_notifies(cx: &mut TestAppContext) {
         let mut t = open(Some("r1"), cx);
         assert_eq!(t.drawer.read_with(t.cx, |drawer, _| drawer.width()), 480.0);
         let drag = |t: &mut Opened, dx: f32| {

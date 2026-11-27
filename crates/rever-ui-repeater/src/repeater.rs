@@ -328,7 +328,7 @@ mod tests {
     // ── Headers ─────────────────────────────────────────────────────────────
 
     #[test]
-    fn 헤더는_처음_넣은_순서를_지키고_같은_키는_자리를_지킨_채_값만_바뀐다() {
+    fn headers_keep_insertion_order_and_same_key_updates_value_in_place() {
         let mut headers = Headers::new();
         headers.set("b", "1");
         headers.set("a", "2");
@@ -345,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자로만_된_키는_자바스크립트처럼_오름차순으로_맨_앞에_온다() {
+    fn numeric_keys_come_first_in_ascending_order_like_javascript() {
         let headers: Headers = [("x", ""), ("10", ""), ("2", ""), ("y", ""), ("01", "")]
             .into_iter()
             .collect();
@@ -361,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn 헤더는_json_객체로_오가며_순서를_지킨다() {
+    fn headers_round_trip_as_json_object_keeping_order() {
         let headers: Headers = serde_json::from_str(r#"{"b":"1","a":"2","b":"3"}"#).unwrap();
         assert_eq!(
             serde_json::to_string(&headers).unwrap(),
@@ -375,7 +375,7 @@ mod tests {
     // ── IPC shapes ──────────────────────────────────────────────────────────
 
     #[test]
-    fn 요청은_camel_case로_나가고_본문이_없으면_body를_내지_않는다() {
+    fn request_serializes_as_camel_case_and_omits_body_when_absent() {
         let spec = RepeaterRequestSpec {
             url: "https://a.test/".into(),
             method: "GET".into(),
@@ -398,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn 응답은_camel_case_필드로_읽고_빠진_필드와_모르는_필드를_견딘다() {
+    fn response_reads_camel_case_fields_tolerating_missing_and_unknown() {
         let full: RepeaterResponse = serde_json::from_value(json!({
             "status": 201,
             "statusText": "Created",
@@ -431,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn 기록_항목은_request_response_ts로_직렬화된다() {
+    fn history_entry_serializes_as_request_response_ts() {
         let entry = HistoryEntry {
             request: RepeaterRequestSpec::default(),
             response: response(200),
@@ -446,7 +446,7 @@ mod tests {
     // ── the store ───────────────────────────────────────────────────────────
 
     #[test]
-    fn 처음에는_불러온_요청도_기록도_없다() {
+    fn starts_with_no_loaded_request_or_history() {
         let store = RepeaterStore::new();
         assert_eq!(store.active(), None);
         assert_eq!(store.source_request_id(), None);
@@ -458,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn 트래픽에서_불러오면_요청과_출처가_채워진다() {
+    fn loading_from_traffic_fills_request_and_source() {
         let store = loaded();
         let active = store.active().expect("a request is loaded");
         assert_eq!(active.url, "https://api.test/items");
@@ -471,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn 메서드가_비어_있으면_get으로_채우되_출처_라벨은_받은_그대로다() {
+    fn empty_method_becomes_get_but_source_label_stays_as_received() {
         let mut store = RepeaterStore::new();
         let mut request = stored("", "https://a.test/");
         request.request_headers = None;
@@ -485,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn 없는_요청이면_오류만_남기고_나머지는_그대로_둔다() {
+    fn missing_request_only_sets_error_and_leaves_the_rest() {
         let mut store = loaded();
         store.load_from_traffic("gone", None);
         assert_eq!(store.error(), Some("request not found"));
@@ -495,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_요청을_다시_불러와도_nonce가_오르고_기록과_오류가_비워진다() {
+    fn reloading_same_request_bumps_nonce_and_clears_history_and_error() {
         let mut store = loaded();
         let request = store.begin_send().unwrap();
         store.finish_send(request, Err("boom".into()), 1);
@@ -512,14 +512,14 @@ mod tests {
     }
 
     #[test]
-    fn 불러온_요청이_없으면_보내기는_아무것도_하지_않는다() {
+    fn send_does_nothing_without_loaded_request() {
         let mut store = RepeaterStore::new();
         assert_eq!(store.begin_send(), None);
         assert!(!store.loading());
     }
 
     #[test]
-    fn 보내기를_시작하면_loading이_켜지고_이전_오류가_지워진다() {
+    fn starting_send_sets_loading_and_clears_previous_error() {
         let mut store = loaded();
         let request = store.begin_send().unwrap();
         store.finish_send(request, Err("boom".into()), 1);
@@ -533,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn 응답이_오면_기록_맨_앞에_쌓인다() {
+    fn response_is_pushed_to_front_of_history() {
         let mut store = loaded();
         let request = store.begin_send().unwrap();
         store.finish_send(request, Ok(response(200)), 100);
@@ -547,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn 기록은_최근_20개까지만_남는다() {
+    fn history_keeps_only_latest_20() {
         let mut store = loaded();
         for n in 0..25u64 {
             let request = store.begin_send().unwrap();
@@ -559,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn 기록에는_보낼_때의_요청이_남고_그_뒤의_편집은_섞이지_않는다() {
+    fn history_keeps_request_as_sent_without_later_edits() {
         let mut store = loaded();
         let request = store.begin_send().unwrap();
         // 응답을 기다리는 동안 편집기가 바뀐다.
@@ -575,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn 응답에_error가_있으면_기록에_남기면서_오류로도_올린다() {
+    fn response_with_error_is_recorded_and_also_raised_as_error() {
         let mut store = loaded();
         let request = store.begin_send().unwrap();
         let failed = RepeaterResponse {
@@ -589,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn 전송_호출이_실패하면_기록_없이_오류만_남긴다() {
+    fn failed_send_call_leaves_only_error_without_history() {
         let mut store = loaded();
         let request = store.begin_send().unwrap();
         store.finish_send(request, Err("ipc closed".into()), 1);
@@ -599,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn 기록에서_복원하면_그때_보낸_요청이_편집_대상이_된다() {
+    fn restoring_from_history_makes_sent_request_editable() {
         let mut store = loaded();
         let request = store.begin_send().unwrap();
         store.finish_send(request, Ok(response(200)), 1);
@@ -619,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn clear는_요청과_기록을_비우되_loading과_nonce는_남긴다() {
+    fn clear_empties_request_and_history_but_keeps_loading_and_nonce() {
         let mut store = loaded();
         let request = store.begin_send().unwrap();
         store.finish_send(request, Ok(response(500)), 1);

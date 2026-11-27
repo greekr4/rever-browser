@@ -128,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn 루트는_위치가_아니라_root_web_area_역할로_고른다() {
+    fn picks_root_by_root_web_area_role_not_position() {
         let list = nodes(json!([
             { "nodeId": "7", "role": { "value": "generic" }, "childIds": ["8"] },
             { "nodeId": "8", "role": { "value": "button" } },
@@ -139,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn 루트_역할이_없으면_자식을_가진_미소유_노드를_고른다() {
+    fn without_root_role_picks_unowned_node_with_children() {
         let list = nodes(json!([
             { "nodeId": "5" },
             { "nodeId": "6", "childIds": ["9"] },
@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn 고를_기준이_없으면_첫_노드를_쓰고_비어_있으면_없다() {
+    fn without_criteria_uses_first_node_and_none_when_empty() {
         let list = nodes(json!([{ "nodeId": "3" }, { "nodeId": "4" }]));
 
         assert_eq!(pick_root(&list).unwrap().node_id, "3");
@@ -158,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn 프레임마다_노드_맵과_루트를_만든다() {
+    fn builds_node_map_and_root_per_frame() {
         let collected = collect_frames(frames(json!([{
             "frameId": "f12",
             "ownerBackendNodeId": 12,
@@ -182,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn 노드가_없거나_소유_요소를_모르는_프레임은_도달_불가로_센다() {
+    fn counts_frames_without_nodes_or_known_owner_as_unreachable() {
         let collected = collect_frames(frames(json!([
             { "frameId": "a", "ownerBackendNodeId": 1, "nodes": [] },
             { "frameId": "b", "nodes": [{ "nodeId": "1" }] },
@@ -194,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn 문서_뼈대만_있는_프레임은_들어가되_빈_프레임으로_센다() {
+    fn skeleton_only_frame_is_included_but_counted_as_empty() {
         let collected = collect_frames(frames(json!([{
             "frameId": "f1",
             "ownerBackendNodeId": 1,
@@ -212,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn 프레임_수는_상한에서_잘린다() {
+    fn frame_count_is_capped_at_the_limit() {
         let many: Vec<Value> = (0..MAX_FRAMES + 6)
             .map(|i| {
                 json!({

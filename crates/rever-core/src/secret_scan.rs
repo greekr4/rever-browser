@@ -218,20 +218,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bearer_토큰을_마스킹한다() {
+    fn masks_bearer_token() {
         let out = redact("curl -H \"Authorization: Bearer 6c70a033abcd1234efgh5678\" x");
         assert!(!out.contains("6c70a033abcd1234efgh5678"));
         assert!(out.contains("‹bearer-token:"));
     }
 
     #[test]
-    fn jwt를_마스킹한다() {
+    fn masks_jwt() {
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij";
         assert!(!redact(&format!("token={jwt}")).contains(jwt));
     }
 
     #[test]
-    fn 이메일과_휴대폰_번호를_마스킹한다() {
+    fn masks_email_and_mobile_number() {
         let out = redact("연락처: hong@example.com / 010-1234-5678");
         assert!(!out.contains("hong@example.com"));
         assert!(!out.contains("010-1234-5678"));
@@ -240,19 +240,19 @@ mod tests {
     }
 
     #[test]
-    fn oauth_refresh_token_필드_값을_마스킹한다() {
+    fn masks_oauth_refresh_token_field_value() {
         let out = redact("\"naverRefreshToken\":\"AAAABBBBCCCCDDDDEEEE1234\"");
         assert!(!out.contains("AAAABBBBCCCCDDDDEEEE1234"));
     }
 
     #[test]
-    fn 비밀값이_없으면_원문을_보존한다() {
+    fn keeps_original_text_when_no_secrets() {
         let plain = "GET /v1/jobs 는 공개 목록입니다";
         assert_eq!(redact(plain), plain);
     }
 
     #[test]
-    fn 중첩된_문자열만_마스킹하고_구조는_유지한다() {
+    fn masks_only_nested_strings_and_keeps_structure() {
         let input = json!({
             "update": {
                 "sessionUpdate": "agent_message_chunk",
@@ -271,7 +271,7 @@ mod tests {
     // were taken from running the TypeScript on the same inputs.
 
     #[test]
-    fn 공백은_자바스크립트의_정의를_따른다() {
+    fn whitespace_follows_javascript_definition() {
         // U+FEFF is whitespace to JavaScript, U+0085 is not; Unicode says the reverse.
         assert_eq!(
             redact("Bearer\u{feff}6c70a033abcd1234efgh5678"),
@@ -292,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn 마스크의_앞뒤_네_글자는_utf16_단위로_센다() {
+    fn mask_counts_first_and_last_four_chars_in_utf16_units() {
         assert_eq!(mask("😀😀😀😀😀😀"), "😀😀…😀😀 (12 chars)");
         assert_eq!(mask("a😀bcdefghij😀k"), "a😀b…j😀k (15 chars)");
         assert_eq!(
@@ -304,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn 패턴은_자바스크립트와_같은_곳에서_걸린다() {
+    fn patterns_match_at_same_places_as_javascript() {
         for (text, expected) in [
             (
                 "한글AKIAABCDEFGHIJKLMNOP한글",
@@ -346,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn 한_출처에서_51건까지만_보고한다() {
+    fn reports_at_most_51_hits_per_location() {
         let keys: Vec<String> = (0..60).map(|i| format!("AKIA{i:016}")).collect();
         assert_eq!(scan_text(&keys.join(" "), "w").len(), 51);
     }
@@ -354,7 +354,7 @@ mod tests {
     // The TypeScript suite leaves the scan untested: one check
     // that the translated patterns, the header rule and the dedupe hold together.
     #[test]
-    fn 요청을_훑어_본문과_헤더의_비밀값을_중복_없이_보고한다() {
+    fn scans_request_and_reports_body_and_header_secrets_without_duplicates() {
         let entry = StoredRequest {
             response_body: Some("한글AKIAABCDEFGHIJKLMNOP 그리고 AKIAABCDEFGHIJKLMNOP".into()),
             request_post_data: Some("{\"password\":\"hunter2hunter2\"}".into()),

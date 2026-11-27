@@ -226,7 +226,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 에이전트_id는_타입스크립트와_같은_문자열로_직렬화된다() {
+    fn agent_ids_serialize_to_same_strings_as_typescript() {
         let ids: Vec<&str> = ACP_AGENTS.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn 에이전트_정의는_camelcase로_직렬화되고_없는_필드는_빠진다() {
+    fn agent_defs_serialize_as_camelcase_and_omit_missing_fields() {
         let claude = ACP_AGENTS
             .iter()
             .find(|a| a.id == AcpAgentId::ClaudeCode)
@@ -275,12 +275,12 @@ mod tests {
     }
 
     #[test]
-    fn 권한_요청_타임아웃은_60초다() {
+    fn permission_request_timeout_is_60_seconds() {
         assert_eq!(ACP_PERMISSION_TIMEOUT_MS, 60_000);
     }
 
     #[test]
-    fn 모델_카탈로그는_에이전트별_모델_수와_순서를_유지한다() {
+    fn model_catalog_keeps_per_agent_model_count_and_order() {
         let count = |id| MODEL_CATALOG.iter().filter(|m| m.agent_id == id).count();
         assert_eq!(MODEL_CATALOG.len(), 24);
         assert_eq!(count(AcpAgentId::ClaudeCode), 5);
@@ -297,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn 두_표_전체가_타입스크립트의_json과_글자까지_같다() {
+    fn both_tables_match_typescript_json_character_for_character() {
         // JSON.stringify(ACP_AGENTS) and JSON.stringify(MODEL_CATALOG) from
         // constants.ts: one wrong id, name or field order anywhere fails this.
         assert_eq!(
@@ -331,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn 카탈로그의_모든_모델은_정의된_에이전트를_가리키고_중복이_없다() {
+    fn every_catalog_model_points_to_defined_agent_without_duplicates() {
         let mut seen = HashSet::new();
         for m in MODEL_CATALOG {
             assert!(ACP_AGENTS.iter().any(|a| a.id == m.agent_id));

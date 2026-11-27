@@ -496,7 +496,7 @@ mod tests {
     const POINT_R1: &str = "script:(\"act\", {\"ref\":\"r1\",\"action\":\"point\",\"value\":null})";
 
     #[tokio::test(start_paused = true)]
-    async fn 클릭은_요소로_커서를_옮긴_뒤_그_가운데를_누른다() {
+    async fn click_moves_cursor_to_element_then_presses_its_center() {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
 
@@ -519,7 +519,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 모르는_ref는_페이지를_건드리지_않고_거절한다() {
+    async fn rejects_unknown_ref_without_touching_page() {
         let (browser, ctx) = context(FakeBrowser::new());
         let unknown = Err("unknown ref \"r9\" — call browser_snapshot first".to_owned());
         assert_eq!(click_ref(&ctx, "r9").await, unknown);
@@ -530,7 +530,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 페이지에서_사라진_ref는_페이지가_알려준_오류를_돌려준다() {
+    async fn ref_gone_from_page_returns_page_reported_error() {
         let gone = "ref \"r1\" is no longer on the page — call browser_snapshot again";
         let (browser, ctx) = context(FakeBrowser::new().with_actions([json!({ "error": gone })]));
         snapshot(&browser, &ctx).await;
@@ -539,7 +539,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 호버는_누르지_않고_커서만_옮긴다() {
+    async fn hover_moves_cursor_without_pressing() {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
         hover_ref(&ctx, "r1").await.unwrap();
@@ -555,7 +555,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 입력은_클릭하고_포커스를_준_뒤_글자를_친다() {
+    async fn typing_clicks_and_focuses_then_types_chars() {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
         type_ref(&ctx, "r1", "hi", true).await.unwrap();
@@ -592,7 +592,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 다른_버튼의_클릭은_그_버튼으로_누르고_뗀다() {
+    async fn other_button_click_presses_and_releases_that_button() {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
         let right = Mouse {
@@ -638,7 +638,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 선택자로도_같은_순서로_클릭하고_긴_선택자는_라벨에서_줄인다() {
+    async fn clicks_by_selector_in_same_order_and_shortens_long_selector_label() {
         let (browser, ctx) = context(FakeBrowser::new());
         let selector = "div.results > ul.list > li.item:nth-child(3) > a";
         click_selector(&ctx, selector).await.unwrap();
@@ -667,7 +667,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 맞는_요소가_없는_선택자는_페이지의_오류를_돌려준다() {
+    async fn selector_without_match_returns_page_error() {
         let (browser, ctx) = context(
             FakeBrowser::new()
                 .with_actions([json!({ "error": "no element matches selector: #x" })]),
@@ -680,7 +680,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 선택자_입력은_요소에_포커스를_주고_친다() {
+    async fn selector_typing_focuses_element_then_types() {
         let (browser, ctx) = context(FakeBrowser::new());
         type_selector(&ctx, "#q", "a", false).await.unwrap();
         assert_eq!(
@@ -696,7 +696,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 그리기는_요소_상자의_비율을_좌표로_바꾸고_범위_밖은_가장자리로_당긴다() {
+    async fn draw_maps_box_ratios_to_coords_and_clamps_outside_to_edges() {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
         // The box the fake reports: left 80, top 40, 40 wide, 20 high.
@@ -725,7 +725,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 드래그는_대상이_바뀌면_포인터_드래그로_끝난다() {
+    async fn drag_ends_as_pointer_drag_when_target_changes() {
         let (browser, ctx) = context(two_buttons());
         snapshot(&browser, &ctx).await;
         *browser.evaluations.lock().unwrap() =
@@ -746,7 +746,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 대상이_그대로면_드래그_이벤트를_만들어_보내고_그렇게_알린다() {
+    async fn dispatches_synthetic_drag_events_when_target_unchanged_and_says_so() {
         let (browser, ctx) = context(two_buttons());
         snapshot(&browser, &ctx).await;
         *browser.evaluations.lock().unwrap() =
@@ -770,7 +770,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 파일_첨부는_ref와_파일을_확인한_뒤_지원하지_않는다고_알린다() {
+    async fn file_upload_checks_ref_and_files_then_reports_unsupported() {
         let (browser, ctx) = context(FakeBrowser::new());
         assert_eq!(
             upload_to_ref(&ctx, "r1", &[]).await,
@@ -795,7 +795,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 히스토리_이동은_항목이_하나뿐이면_거절하고_아니면_방향대로_움직인다() {
+    async fn history_nav_refuses_with_single_entry_else_moves_in_direction() {
         let (browser, ctx) = context(FakeBrowser::answering([Ok(json!(1))]));
         assert_eq!(
             navigate_history(&ctx, "back").await,
@@ -822,7 +822,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 주소는_페이지에_물어_읽고_못_읽으면_빈_문자열이다() {
+    async fn reads_url_from_page_and_returns_empty_string_when_unreadable() {
         let (_, ctx) = context(FakeBrowser::answering([
             Ok(json!("https://a.test/x")),
             Ok(json!(null)),
@@ -845,7 +845,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 네트워크가_조용하면_최소_대기와_유휴_시간만_기다린다() {
+    async fn waits_only_min_wait_and_idle_time_when_network_quiet() {
         let (_, ctx) = context(FakeBrowser::new());
         // Finished, and one left open long ago: neither counts as in flight.
         request(&ctx, "done", now_ms(), Some(now_ms()));
@@ -867,7 +867,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 끝나지_않은_요청이_있으면_제한_시간까지만_기다린다() {
+    async fn waits_only_until_timeout_with_unfinished_requests() {
         let (_, ctx) = context(FakeBrowser::new());
         request(&ctx, "pending", now_ms(), None);
         let started = Instant::now();

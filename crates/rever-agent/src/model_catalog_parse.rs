@@ -138,7 +138,7 @@ mod tests {
     // ── claudeModelsFromInit ──
 
     #[test]
-    fn initialize_응답의_모델을_이름_설명_추론_수준_빠른_모드와_함께_옮긴다() {
+    fn copies_initialize_models_with_name_description_effort_and_fast_mode() {
         let init = json!({
             "models": [
                 { "value": "default", "displayName": "Default (recommended)", "description": "Fable 5.1", "supportedEffortLevels": ["low", "high"] },
@@ -156,14 +156,14 @@ mod tests {
     }
 
     #[test]
-    fn 모델_목록이_없으면_빈_배열() {
+    fn empty_array_without_model_list() {
         assert_eq!(claude_models_from_init(&json!({})), []);
     }
 
     // ── codexModelsFromList ──
 
     #[test]
-    fn 숨김_모델을_빼고_기본_모델을_맨_앞에_둔다() {
+    fn drops_hidden_models_and_puts_default_first() {
         let res = json!({
             "data": [
                 { "id": "gpt-6-sol", "displayName": "GPT-6-Sol", "description": "b", "hidden": false, "isDefault": false },
@@ -184,7 +184,7 @@ mod tests {
     // ── parseCatalogFile ──
 
     #[test]
-    fn 알아보는_형식만_받아들이고_나머지는_빈_캐시로_둔다() {
+    fn accepts_only_known_format_and_leaves_rest_as_empty_cache() {
         let ok = json!({
             "version": 1,
             "agents": {
@@ -200,7 +200,7 @@ mod tests {
 
     // Not in the TypeScript tests: `Object.entries` walks an array by index.
     #[test]
-    fn agents가_배열이어도_인덱스를_키로_받아들인다() {
+    fn accepts_agents_array_with_indexes_as_keys() {
         let parsed = parse_catalog_file(
             r#"{"version":1.0,"agents":[{"models":[{"modelId":"x","name":"X"}],"fetchedAt":"t"},{"models":[]},null]}"#,
         );

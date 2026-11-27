@@ -246,7 +246,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 칩의_숫자는_세_자리마다_쉼표를_넣는다() {
+    fn chip_numbers_get_comma_every_three_digits() {
         assert_eq!(fmt_count(0), "0");
         assert_eq!(fmt_count(999), "999");
         assert_eq!(fmt_count(1000), "1,000");

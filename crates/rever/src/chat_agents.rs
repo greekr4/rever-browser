@@ -182,7 +182,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 저장된_아이디로_에이전트를_찾는다() {
+    fn finds_agent_by_stored_id() {
         assert_eq!(agent_by_id("codex"), Some(AcpAgentId::Codex));
         assert_eq!(agent_by_id("claude-code"), Some(AcpAgentId::ClaudeCode));
         assert_eq!(agent_by_id("gemini"), None);
@@ -190,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn 점검_결과는_모든_에이전트를_한_번씩_담는다() {
+    fn probe_result_holds_every_agent_once() {
         let health = probe();
         let ids: Vec<&str> = health.iter().map(|agent| agent.id.as_str()).collect();
         let expected: Vec<&str> = ACP_AGENTS.iter().map(|agent| agent.id.as_str()).collect();

@@ -215,7 +215,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 스킴이_없는_url은_인터페이스에_묻기_전에_거부한다() {
+    async fn rejects_url_without_scheme_before_asking_interface() {
         let (ctx, seen) = listening(Ok(json!({})));
         for url in [
             "example.com",
@@ -234,7 +234,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 듣는_인터페이스가_없으면_창이_없다는_에러다() {
+    async fn no_listening_interface_errors_with_no_window() {
         let ctx = ToolContext::for_tests();
         assert_eq!(
             run(
@@ -247,7 +247,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 기본값으로_무장하고_사용자_확인을_기다린다() {
+    async fn arms_with_defaults_and_waits_for_user_confirmation() {
         let (ctx, seen) = listening(Ok(json!({ "phase": "confirm" })));
         let (is_error, text) = run(&ctx, json!({ "url": "HTTPS://Example.com/app" })).await;
         assert!(!is_error);
@@ -265,7 +265,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 루프백이_아니면_start_true를_무시하고_이유를_알린다() {
+    async fn non_loopback_ignores_start_true_and_explains_why() {
         let (ctx, seen) = listening(Ok(Value::Null));
         let args = json!({
             "url": "https://example.com/", "pages": 50, "intensity": "redteam", "start": true
@@ -283,7 +283,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 루프백_대상은_start_true로_클릭_없이_시작한다() {
+    async fn loopback_target_starts_without_click_on_start_true() {
         for url in [
             "http://localhost:1337/",
             "http://127.0.0.1:8080",
@@ -302,7 +302,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 루프백이어도_start가_없으면_자동으로_시작하지_않는다() {
+    async fn loopback_without_start_does_not_autostart() {
         let (ctx, seen) = listening(Ok(json!({})));
         let (_, text) = run(
             &ctx,
@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 루프백처럼_보이는_공개_호스트는_자동으로_시작하지_않는다() {
+    async fn public_host_that_looks_like_loopback_does_not_autostart() {
         // The loopback check is the fence's: only the URL's own host counts.
         for url in [
             "http://localhost.example.com/",
@@ -331,7 +331,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 응답에_phase가_없으면_기본_상태를_쓴다() {
+    async fn uses_default_state_when_reply_has_no_phase() {
         let (ctx, _) = listening(Ok(json!({ "ok": true })));
         let (_, text) = run(&ctx, json!({ "url": "http://localhost/", "start": true })).await;
         assert!(text.ends_with("Reply state: running"));
@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 소수점으로_온_정수_pages는_정수로_전달한다() {
+    async fn passes_integral_float_pages_as_integer() {
         let (ctx, seen) = listening(Ok(json!({})));
         for pages in [json!(5.0), json!(1e3), json!(-0.0), json!(-3)] {
             run(&ctx, json!({ "url": "http://a.test/", "pages": pages })).await;
@@ -356,7 +356,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 문자열이_아닌_phase는_자바스크립트처럼_출력한다() {
+    async fn prints_non_string_phase_like_javascript() {
         // Each expectation is what the TypeScript template literal printed.
         for (phase, printed) in [
             (json!(5), "5"),
@@ -383,7 +383,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 인터페이스가_에러로_답하면_그_메시지를_전한다() {
+    async fn relays_message_when_interface_replies_with_error() {
         let (ctx, _) = listening(Err("scan already running".into()));
         assert_eq!(
             run(&ctx, json!({ "url": "https://example.com/" })).await,
@@ -392,7 +392,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 답이_없으면_8초_자동_시작은_15초_뒤에_포기한다() {
+    async fn gives_up_after_8s_or_15s_for_autostart_without_reply() {
         let ctx = ToolContext::for_tests();
         ctx.state::<RendererBridge>()
             .subscribe(|_, _| Box::pin(std::future::pending()));
@@ -423,7 +423,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 잘못된_인자는_인터페이스에_묻기_전에_거부한다() {
+    async fn rejects_bad_arguments_before_asking_interface() {
         let (ctx, seen) = listening(Ok(json!({})));
         let args = json!({ "url": "https://example.com/", "pages": 1.5, "intensity": "loud" });
         let (is_error, text) = run(&ctx, args).await;
@@ -441,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn 스키마는_zod가_만든_것과_같다() {
+    fn schema_matches_what_zod_produced() {
         let schema = RedteamStart.def().input_schema;
         assert_eq!(schema["required"], json!(["url"]));
         assert_eq!(

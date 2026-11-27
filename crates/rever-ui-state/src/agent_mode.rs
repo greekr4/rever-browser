@@ -78,7 +78,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장값이_없거나_비어_있으면_acp다() {
+    fn missing_or_empty_stored_value_is_acp() {
         let storage = MemoryStorage::new();
         assert_eq!(AgentModeStore::load(&storage).mode(), AgentMode::Acp);
         storage.set("rev:agent-mode", "").unwrap();
@@ -86,7 +86,7 @@ mod tests {
     }
 
     #[test]
-    fn set_mode는_따옴표_없는_문자열로_저장하고_다시_불러온다() {
+    fn set_mode_saves_unquoted_string_and_loads_it_back() {
         let storage = MemoryStorage::new();
         let mut store = AgentModeStore::load(&storage);
         store.set_mode(&storage, AgentMode::Cli).unwrap();
@@ -98,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn 알_수_없는_저장값은_acp로_읽는다() {
+    fn unknown_stored_value_reads_as_acp() {
         let storage = MemoryStorage::new();
         for raw in ["terminal", "CLI", "\"cli\""] {
             storage.set("rev:agent-mode", raw).unwrap();
@@ -111,7 +111,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장에_실패하면_모드를_바꾸지_않는다() {
+    fn keeps_mode_when_save_fails() {
         let mut store = AgentModeStore::load(&FailingStorage);
         assert!(store.set_mode(&FailingStorage, AgentMode::Cli).is_err());
         assert_eq!(store.mode(), AgentMode::Acp);

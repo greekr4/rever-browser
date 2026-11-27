@@ -39,12 +39,12 @@ mod tests {
     use crate::storage::MemoryStorage;
 
     #[test]
-    fn 기본은_펼친_상태다() {
+    fn defaults_to_expanded() {
         assert!(!ChatCollapsedStore::load(&MemoryStorage::new()).collapsed());
     }
 
     #[test]
-    fn 접힘_상태를_persist_형식으로_저장하고_다시_불러온다() {
+    fn saves_collapsed_state_in_persist_format_and_loads_back() {
         let storage = MemoryStorage::new();
         let mut store = ChatCollapsedStore::load(&storage);
         store.set_collapsed(&storage, true).unwrap();
@@ -58,7 +58,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_저장값이면_기본값으로_시작한다() {
+    fn starts_with_default_on_broken_stored_value() {
         let storage = MemoryStorage::new();
         for raw in ["{", r#"{"state":{"collapsed":"yes"},"version":0}"#] {
             storage.set("rev:chat-collapsed", raw).unwrap();

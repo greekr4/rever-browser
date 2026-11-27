@@ -330,7 +330,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 별_아이콘은_앱이_주고_나머지는_키트가_준다() {
+    fn app_provides_star_icons_and_kit_provides_the_rest() {
         let outline = Assets.load("icons/star.svg").unwrap().unwrap();
         assert!(String::from_utf8_lossy(&outline).contains("fill=\"none\""));
         let filled = Assets.load("icons/star-filled.svg").unwrap().unwrap();

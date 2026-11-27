@@ -111,21 +111,21 @@ mod tests {
     }
 
     #[test]
-    fn 앱의_일반_도구는_묻지_않고_허용한다() {
+    fn allows_regular_app_tools_without_asking() {
         let (waits, answer) = ask(cli_request("mcp__rever-traffic__list_requests", json!({})));
         assert!(!waits);
         assert!(answer.is_some(), "the call was not answered");
     }
 
     #[test]
-    fn 자동_승인이면_앱의_위험_도구도_묻지_않는다() {
+    fn auto_approve_does_not_ask_for_risky_app_tools() {
         let (waits, answer) = ask(cli_request("mcp__rever-traffic__intruder_run", json!({})));
         assert!(!waits);
         assert!(answer.is_some(), "the call was not answered");
     }
 
     #[test]
-    fn 자동_승인이_꺼지면_앱의_위험_도구는_사용자에게_묻는다() {
+    fn without_auto_approve_asks_user_for_risky_app_tools() {
         let (waits, answer) = ask_as(
             false,
             cli_request("mcp__rever-traffic__intruder_run", json!({})),
@@ -135,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn 자동_승인이면_앱_밖의_도구도_묻지_않는다() {
+    fn auto_approve_does_not_ask_for_outside_tools() {
         // The agent's shell acts on this computer. Auto-approve covers it too.
         let (waits, answer) = ask(cli_request("Bash", json!({ "command": "ls" })));
         assert!(!waits);
@@ -143,19 +143,19 @@ mod tests {
     }
 
     #[test]
-    fn 자동_승인이_꺼지면_앱_밖의_도구는_묻는다() {
+    fn without_auto_approve_asks_for_outside_tools() {
         let (waits, _) = ask_as(false, cli_request("Bash", json!({ "command": "ls" })));
         assert!(waits);
     }
 
     #[test]
-    fn 도구_설명을_읽는_toolsearch는_묻지_않는다() {
+    fn does_not_ask_for_toolsearch_reading_tool_descriptions() {
         let (waits, _) = ask(cli_request("ToolSearch", json!({ "query": "macro" })));
         assert!(!waits);
     }
 
     #[test]
-    fn 이름만_비슷한_다른_서버의_도구는_밖의_도구다() {
+    fn similarly_named_tool_of_other_server_is_outside_tool() {
         let request = cli_request("mcp__rever-traffic-evil__list_requests", json!({}));
         assert_eq!(
             outside_tool(&request).as_deref(),
@@ -164,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn 다른_에이전트의_요청은_밖의_도구로_보지_않는다() {
+    fn other_agent_request_is_not_treated_as_outside_tool() {
         let request = json!({ "sessionId": "codex-1", "toolCall": { "title": "Run ls" } });
         assert_eq!(outside_tool(&request), None);
     }

@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 평범한_코드는_ordinary로_판정하고_플레이북을_적지_않는다() {
+    async fn plain_code_is_ordinary_and_writes_no_playbook() {
         let expected = r#"{
   "requestId": "ab_plain",
   "url": "https://cdn.test/ab_plain.js",
@@ -347,7 +347,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 신호가_모두_켜지면_likely_vm이고_런타임_접근을_권한다() {
+    async fn all_signals_on_is_likely_vm_and_recommends_runtime_approach() {
         let cases: String = (0..16).map(|i| format!("case 0x{i:x}:break;")).collect();
         let evals = "eval(a);Function ('x');eval\n(b); new Function(c);";
         let vars: String = (0..41u8)
@@ -373,7 +373,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 점수_3과_4는_possibly_obfuscated다() {
+    async fn scores_3_and_4_are_possibly_obfuscated() {
         let ctx = ToolContext::for_tests();
         // Hex identifiers (2) + one long line (1).
         script(
@@ -405,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn 가장_긴_줄은_utf16_단위로_5000을_넘어야_신호다() {
+    fn longest_line_signals_only_above_5000_utf16_units() {
         assert_eq!(hits(&"x".repeat(5001)), "+------");
         let body = format!("{}\n{}", "x".repeat(5000), "y".repeat(10));
         assert_eq!(hits(&body), "-------");
@@ -418,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn hex_식별자는_스물을_넘어야_신호다() {
+    fn hex_identifiers_signal_only_above_twenty() {
         assert_eq!(detail(&hex_ids(21), 1), "21 occurrences");
         assert_eq!(hits(&hex_ids(21)), "-+-----");
         // Upper case counts; three hex digits or non-hex letters do not.
@@ -429,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자_case_라벨은_열다섯을_넘어야_신호다() {
+    fn numeric_case_labels_signal_only_above_fifteen() {
         let cases: String = (0..16).map(|i| format!("case 0x{i:x}:break;")).collect();
         assert_eq!(detail(&cases, 2), "16 numeric case labels");
         assert_eq!(hits(&cases), "--+----");
@@ -440,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn case_라벨의_공백과_대소문자는_자바스크립트_정규식과_같다() {
+    fn case_label_whitespace_and_case_match_javascript_regex() {
         // U+00A0 and U+FEFF are `\s` in JavaScript, U+0085 is not.
         let body = "case\u{a0}1: case\u{85}2: case\u{feff}3: case 0x: case x1: case 0xFF : casex: case 00x1:";
         assert_eq!(detail(body, 2), "4 numeric case labels");
@@ -449,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열_테이블은_열여섯_개부터_잡는다() {
+    fn string_table_is_detected_from_sixteen_entries() {
         let short = |count| {
             let entries: Vec<String> = (0..count).map(|i| format!("'s{i}'")).collect();
             format!("let _0x1f=[{}];", entries.join(","))
@@ -468,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열_테이블의_따옴표는_여는_것과_닫는_것이_같아야_한다() {
+    fn string_table_quotes_must_close_with_the_opening_char() {
         // Each entry may use its own quote character...
         let mixed = table(20, |i| {
             if i % 2 == 1 {
@@ -483,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열_테이블의_항목은_utf16으로_40자까지이고_줄을_넘지_않는다() {
+    fn string_table_entries_are_up_to_40_utf16_units_on_one_line() {
         assert!(has_string_table(&table(20, |_| format!(
             "'{}'",
             "x".repeat(40)
@@ -507,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn 로테이터는_while까지_utf16으로_400자_안에_있어야_한다() {
+    fn rotator_must_reach_while_within_400_utf16_units() {
         assert!(has_rotator(ROTATOR));
         assert_eq!(hits(ROTATOR), "----+--");
         let gap =
@@ -525,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn eval과_function_호출은_단어_경계에서만_센다() {
+    fn eval_and_function_calls_count_only_at_word_boundaries() {
         let body = "eval(a);Function ('x');eval\n(b); new Function(c); myeval(d); evaluate(e); Eval(f); $eval(g); \u{e9}eval(h); _eval(i); function(j)";
         assert_eq!(detail(body, 5), "6 dynamic-eval sites");
         assert_eq!(hits(body), "-----+-");
@@ -533,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn 한_글자_변수_선언은_자바스크립트의_단어_경계로_센다() {
+    fn single_char_var_declarations_count_by_javascript_word_boundaries() {
         let body = "var a;let b=1;const c;var A;var ab;var a1;var a$;var a-b;var\u{a0}z;var\u{85}y;var\u{feff}x;xvar q;var \u{e9};var e\u{e9};_let k;$let m";
         assert_eq!(detail(body, 6), "9 single-char declarations");
         let many = |count: u8| -> String {
@@ -546,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn 큰_번들도_정규식_한도_안에서_분석한다() {
+    fn analyzes_large_bundle_within_regex_limits() {
         // A megabyte of ordinary-looking code with near-misses of every pattern.
         let line =
             "var _0x12ab=['a','b'];(function(_0x1,_0x2){return 1})();case 1:eval (x);let q;\n";
@@ -558,7 +558,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 글자_본문이_없는_요청과_모르는_요청은_오류다() {
+    async fn requests_without_text_body_and_unknown_requests_are_errors() {
         let ctx = ToolContext::for_tests();
         store(
             &ctx,

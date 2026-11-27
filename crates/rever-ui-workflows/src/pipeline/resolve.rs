@@ -177,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn 도구_입력을_json으로_읽는다() {
+    fn parses_tool_input_as_json() {
         let nodes = [tool(
             "n1",
             "browser_navigate",
@@ -194,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_입력은_빈_객체다() {
+    fn empty_input_is_empty_object() {
         for input in ["", "   ", "\n\t", "\u{feff}"] {
             assert_eq!(
                 resolve_pipeline(&[tool("n1", "t", input)], ""),
@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn 변수를_입력에_끼워_넣는다() {
+    fn interpolates_variables_into_input() {
         let nodes = [tool(
             "n1",
             "t",
@@ -223,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn 없는_변수와_null_변수는_빈_문자열이_된다() {
+    fn missing_and_null_variables_become_empty_string() {
         let nodes = [tool(
             "n1",
             "t",
@@ -236,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn 값은_이스케이프_없이_그대로_들어간다() {
+    fn values_are_inserted_as_is_without_escaping() {
         // 매크로와 달리 따옴표가 든 값은 JSON을 깨뜨린다.
         let nodes = [tool("n1", "t", r#"{ "q": "{{q}}" }"#)];
         assert_eq!(
@@ -256,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn 자리표시자_이름은_ascii_글자와_점과_줄표만_된다() {
+    fn placeholder_names_allow_only_ascii_chars_dots_and_dashes() {
         let nodes = [tool(
             "n1",
             "t",
@@ -273,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn 자리표시자_안의_공백은_자바스크립트_공백이다() {
+    fn whitespace_inside_placeholder_is_javascript_whitespace() {
         let nodes = [tool("n1", "t", "{ \"a\": \"{{\u{feff}\u{a0} x \t}}\" }")];
         assert_eq!(
             resolve_pipeline(&nodes, r#"{ "x": "ok" }"#),
@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn 변수가_json이_아니면_오류다() {
+    fn errors_when_variables_are_not_json() {
         assert_eq!(
             resolve_pipeline(&[tool("n1", "t", "{}")], "{ host: 1 }"),
             Err("Variables are not valid JSON".to_owned())
@@ -298,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn 도구를_고르지_않은_단계는_오류다() {
+    fn step_without_selected_tool_is_error() {
         assert_eq!(
             resolve_pipeline(&[tool("n1", "", "{}")], ""),
             Err("A step has no tool selected".to_owned())
@@ -306,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn 입력이_json이_아니면_도구_이름과_함께_오류다() {
+    fn non_json_input_errors_with_tool_name() {
         assert_eq!(
             resolve_pipeline(&[tool("n1", "browser_click", "{ ref: 1 }")], ""),
             Err("Step \"browser_click\" input is not valid JSON".to_owned())
@@ -314,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn 조건_노드는_두_가지를_모두_풀고_조건은_그대로_둔다() {
+    fn if_node_resolves_both_branches_and_keeps_condition_as_is() {
         let cond = PipeCond {
             on: CondOn::Output,
             op: CondOp::Contains,
@@ -348,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn 가지_안의_오류도_전체_오류다() {
+    fn error_inside_branch_is_whole_pipeline_error() {
         let nodes = [PipeNode::If {
             id: "n1".into(),
             cond: PipeCond::default(),
@@ -362,12 +362,12 @@ mod tests {
     }
 
     #[test]
-    fn 빈_파이프라인은_빈_목록이다() {
+    fn empty_pipeline_gives_empty_list() {
         assert_eq!(resolve_pipeline(&[], ""), Ok(vec![]));
     }
 
     #[test]
-    fn 객체가_아닌_변수도_자바스크립트처럼_읽는다() {
+    fn non_object_variables_are_read_like_javascript() {
         let nodes = [tool(
             "n1",
             "t",
@@ -400,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn 변수가_null이면_자리표시자를_읽을_때_오류다() {
+    fn null_variables_error_when_reading_placeholder() {
         assert_eq!(
             resolve_pipeline(&[tool("n1", "t", r#"{ "a": "{{x}}" }"#)], "null"),
             Err("Cannot read properties of null (reading 'x')".to_owned())
@@ -411,7 +411,7 @@ mod tests {
 
     // Expected values below were read from the TypeScript run under bun.
     #[test]
-    fn 숫자와_배열_변수는_자바스크립트_문자열로_들어간다() {
+    fn number_and_array_variables_insert_as_javascript_strings() {
         let nodes = [tool("n1", "t", r#"{"a":"{{x}}"}"#)];
         assert_eq!(
             resolve_pipeline(&nodes, r#"{"x":[1,[2,null],{"a":1},true]}"#),
@@ -444,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn 값에_든_달러_기호는_치환_패턴이_아니다() {
+    fn dollar_signs_in_values_are_not_replacement_patterns() {
         let nodes = [tool("n1", "t", r#"{"a":"{{x}}"}"#)];
         assert_eq!(
             resolve_pipeline(&nodes, r#"{"x":"$& $1 $$"}"#),
@@ -453,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn 이름에는_점과_줄표만_있어도_되고_겹친_중괄호는_안쪽만_바뀐다() {
+    fn names_may_be_only_dots_and_dashes_and_nested_braces_replace_inner_only() {
         let nodes = [tool(
             "n1",
             "t",
@@ -477,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn 배열_변수는_정식_색인만_읽는다() {
+    fn array_variables_read_only_canonical_indexes() {
         let nodes = [tool("n1", "t", r#"{"a":"{{1}}|{{01}}|{{length}}|{{-1}}"}"#)];
         assert_eq!(
             resolve_pipeline(&nodes, r#"["p","q"]"#),
@@ -490,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_키가_두_번_나오면_뒤의_값이_처음_자리에_남는다() {
+    fn duplicate_key_keeps_later_value_at_first_position() {
         let resolved_nodes =
             resolve_pipeline(&[tool("n1", "t", r#"{"a":1,"b":2,"a":3}"#)], "").unwrap();
         assert_eq!(
@@ -500,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn 풀린_노드는_type과_else_이름으로_직렬화한다() {
+    fn resolved_nodes_serialize_with_type_and_else_names() {
         let nodes = vec![ResolvedPipeNode::If {
             id: "n1".into(),
             cond: PipeCond::default(),

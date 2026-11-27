@@ -202,7 +202,7 @@ mod tests {
     // ── summarizeEndpoints ──────────────────────────────────────────────────
 
     #[test]
-    fn 숫자_id_경로를_id로_묶어_한_엔드포인트로_센다() {
+    fn groups_numeric_id_paths_under_id_as_one_endpoint() {
         let eps = summarize_endpoints(&[
             at("1", "https://api.example.com/users/12/orders"),
             at("2", "https://api.example.com/users/34/orders"),
@@ -215,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn xhr_fetch만_집계한다() {
+    fn counts_only_xhr_and_fetch() {
         let eps = summarize_endpoints(&[
             StoredRequest {
                 resource_type: "Image".into(),
@@ -235,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn 메서드가_다르면_다른_엔드포인트다() {
+    fn different_methods_are_different_endpoints() {
         let eps = summarize_endpoints(&[
             StoredRequest {
                 method: "GET".into(),
@@ -250,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn 호출_수가_많은_순으로_정렬하고_상태_코드와_마지막_요청_id를_모은다() {
+    fn sorts_by_call_count_and_collects_statuses_and_last_request_id() {
         let timed = |id: &str, url: &str, status: u16, started_at: u64| StoredRequest {
             status: Some(status),
             started_at,
@@ -271,12 +271,12 @@ mod tests {
     // ── formatEndpoints ─────────────────────────────────────────────────────
 
     #[test]
-    fn 엔드포인트가_없으면_안내_문구를_반환한다() {
+    fn returns_notice_when_no_endpoints() {
         assert!(format_endpoints(&[], 50, None).contains("No XHR/Fetch"));
     }
 
     #[test]
-    fn 한_줄에_메서드_url_호출_수_상태_마지막_요청_id를_쓴다() {
+    fn writes_method_url_count_status_and_last_request_id_on_one_line() {
         let out = format_endpoints(
             &summarize_endpoints(&[StoredRequest {
                 method: "POST".into(),
@@ -290,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn limit을_넘으면_나머지_개수를_요약한다() {
+    fn summarizes_remaining_count_beyond_limit() {
         let reqs: Vec<StoredRequest> = (0..5)
             .map(|i| at(&i.to_string(), &format!("https://api.example.com/e{i}")))
             .collect();
@@ -302,7 +302,7 @@ mod tests {
     // ── splitBySite ─────────────────────────────────────────────────────────
 
     #[test]
-    fn 현재_페이지와_같은_사이트의_요청만_남기고_나머지를_따로_돌려준다() {
+    fn keeps_same_site_requests_and_returns_the_rest_separately() {
         let reqs = [
             at("1", "https://api.example.com/feed"),
             at("2", "https://rake.11st.co.kr/log"),
@@ -314,14 +314,14 @@ mod tests {
     }
 
     #[test]
-    fn localhost는_포트가_달라도_같은_사이트다() {
+    fn localhost_is_same_site_across_ports() {
         let reqs = [at("1", "http://localhost:3000/v1/jobs")];
         let split = split_by_site(&reqs, Some("http://localhost:8080/my"));
         assert_eq!(split.same.len(), 1);
     }
 
     #[test]
-    fn 페이지_url이_http가_아니면_거르지_않는다() {
+    fn does_not_filter_when_page_url_is_not_http() {
         let reqs = [req("1")];
         let split = split_by_site(&reqs, Some("about:blank"));
         assert_eq!(split.same.len(), 1);
@@ -331,7 +331,7 @@ mod tests {
     // ── formatEndpoints 다른 사이트 안내 ────────────────────────────────────
 
     #[test]
-    fn 숨긴_다른_사이트_엔드포인트_수와_전체_보기_방법을_알린다() {
+    fn reports_hidden_other_site_count_and_how_to_show_all() {
         let out = format_endpoints(
             &summarize_endpoints(&[req("1")]),
             50,
@@ -347,7 +347,7 @@ mod tests {
     // ── not in the TypeScript suite ─────────────────────────────────────────
 
     #[test]
-    fn 해석할_수_없는_url은_키가_없고_집계에서_빠진다() {
+    fn unparsable_url_has_no_key_and_is_left_out_of_summary() {
         let bad = at("1", "not a url");
         assert_eq!(endpoint_key(&bad), None);
         assert!(summarize_endpoints(&[bad]).is_empty());
@@ -358,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn 엔드포인트_키는_자바스크립트_url의_origin과_pathname을_쓴다() {
+    fn endpoint_key_uses_javascript_url_origin_and_pathname() {
         // Reference values from the TypeScript's endpointKey.
         let cases = [
             ("https://A.com:443/x/1?q", Some("GET https://a.com/x/:id")),
@@ -398,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn 페이지_사이트를_알_수_없으면_모두_남기고_ip와_루프백도_사이트로_가른다() {
+    fn keeps_all_when_page_site_unknown_and_splits_ip_and_loopback_by_site() {
         let reqs = [
             at("1", "https://api.example.co.kr/1"),
             at("2", "http://localhost:1/"),
@@ -425,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn 호출_수가_같으면_최근에_본_엔드포인트가_먼저다() {
+    fn most_recently_seen_endpoint_first_on_equal_counts() {
         let timed = |id: &str, url: &str, started_at: u64| StoredRequest {
             started_at,
             ..at(id, url)
@@ -439,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn 상태_코드는_오름차순으로_쓰고_빈_목록에도_사이트를_알린다() {
+    fn writes_statuses_ascending_and_names_site_even_for_empty_list() {
         let status = |id: &str, status: u16| StoredRequest {
             status: Some(status),
             ..req(id)
@@ -461,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn 요약은_camel_case_필드로_직렬화한다() {
+    fn summary_serializes_with_camel_case_fields() {
         let eps = summarize_endpoints(&[req("1")]);
         assert_eq!(
             serde_json::to_string(&eps[0]).unwrap(),

@@ -1802,7 +1802,7 @@ mod tests {
     // ── cli-spec.test.ts ────────────────────────────────────────────────────
 
     #[test]
-    fn 같은_uuid_경로의_두_호출은_명령_하나로_합쳐지고_경로는_id0이_된다() {
+    fn two_calls_on_same_uuid_path_merge_into_one_command_with_id0_path() {
         let data = compile(&[
             CapturedCall {
                 status: Some(200),
@@ -1820,7 +1820,7 @@ mod tests {
     }
 
     #[test]
-    fn js와_woff2는_명령이_되지_않는다() {
+    fn js_and_woff2_do_not_become_commands() {
         let typed = |id: &str, url: &str, resource_type: &str| CapturedCall {
             resource_type: Some(resource_type.to_owned()),
             ..call(id, url)
@@ -1837,7 +1837,7 @@ mod tests {
     }
 
     #[test]
-    fn q와_json_title은_플래그가_되고_csrf_token과_authorization은_빠진다() {
+    fn q_and_json_title_become_flags_and_csrf_token_and_authorization_drop() {
         let data = compile(&[CapturedCall {
             resource_type: Some("Fetch".to_owned()),
             status: Some(201),
@@ -1874,7 +1874,7 @@ mod tests {
     }
 
     #[test]
-    fn get_users_delete는_write다() {
+    fn get_users_delete_is_write() {
         let data = compile(&[CapturedCall {
             status: Some(200),
             ..call("del", "https://shop.example/users/delete")
@@ -1883,7 +1883,7 @@ mod tests {
     }
 
     #[test]
-    fn names로_request_id별_명령_이름을_지정한다() {
+    fn names_sets_command_name_per_request_id() {
         let opts = CompileOptions {
             names: Some(strings([("s1", "Search Titles!")])),
             ..CompileOptions::default()
@@ -1897,7 +1897,7 @@ mod tests {
     }
 
     #[test]
-    fn 지정한_이름은_effect_판정을_바꾸지_않는다() {
+    fn given_name_does_not_change_effect_judgment() {
         let opts = CompileOptions {
             names: Some(strings([("del", "search")])),
             ..CompileOptions::default()
@@ -1912,7 +1912,7 @@ mod tests {
     }
 
     #[test]
-    fn 지정한_이름이_겹치거나_비면_자동_이름_규칙을_따른다() {
+    fn duplicate_or_empty_given_names_follow_auto_naming_rule() {
         let opts = CompileOptions {
             names: Some(strings([("a", "list"), ("b", "list"), ("c", "!!!")])),
             ..CompileOptions::default()
@@ -1927,7 +1927,7 @@ mod tests {
     }
 
     #[test]
-    fn curl_내보내기는_클라이언트를_밝히는_user_agent_자리를_둔다() {
+    fn curl_export_leaves_user_agent_slot_identifying_the_client() {
         let data = compile(&[call(
             "s1",
             "https://en.wikipedia.org/w/rest.php/v1/search/title?q=x",
@@ -1949,14 +1949,14 @@ mod tests {
     }
 
     #[test]
-    fn 실행_결과가_온전한_json_본문이면_뷰어에_넘길_본문을_돌려준다() {
+    fn returns_body_for_viewer_when_run_result_is_whole_json() {
         let body = r#"{"pages":[{"title":"Web browser"}]}"#;
         assert_eq!(run_json_body(&run_body(body)), Some(body));
         assert_eq!(run_json_body(&run_body(" [1,2] ")), Some(" [1,2] "));
     }
 
     #[test]
-    fn 잘린_본문_html_추출_결과는_json_뷰어로_보내지_않는다() {
+    fn cut_body_html_and_extract_results_are_not_sent_to_json_viewer() {
         let cut = CliRunBody {
             body_cut: Some(true),
             ..run_body(r#"{"pages":["#)
@@ -1980,7 +1980,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_request_id는_증거가_되지_않는다() {
+    fn empty_request_id_is_not_evidence() {
         let data = compile(&[
             call("", "https://shop.example/api/health"),
             call("   ", "https://shop.example/api/health"),
@@ -1989,7 +1989,7 @@ mod tests {
     }
 
     #[test]
-    fn writes가_꺼져_있으면_write_실행은_요청을_만들지_않고_막는다() {
+    fn writes_off_blocks_write_runs_without_building_a_request() {
         assert_eq!(run_gate(CliEffect::Write, false), Some(WRITES_DISABLED));
         assert_eq!(run_gate(CliEffect::Unknown, false), Some(WRITES_DISABLED));
         assert_eq!(run_gate(CliEffect::Read, false), None);
@@ -1997,7 +1997,7 @@ mod tests {
     }
 
     #[test]
-    fn extract는_셀렉터와_필드로_저장되고_한계는_1에서_20이다() {
+    fn extract_is_stored_as_selector_and_fields_with_limit_1_to_20() {
         let parsed = parse_extract(&json!({
             "selector": "a[data-heatmap-target=\".nblg\"]",
             "fields": [
@@ -2021,7 +2021,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_extract는_명령에서_빠지고_설명과_curl에는_셀렉터만_남는다() {
+    fn broken_extract_drops_from_command_but_describe_and_curl_keep_only_selector() {
         let command = CliCommand {
             desc: "search".to_owned(),
             query: record([("query", optional(CliParamKind::String))]),
@@ -2067,7 +2067,7 @@ mod tests {
     }
 
     #[test]
-    fn 호출_예시는_id_명령_플래그만_담고_캡처_값에서_시크릿은_빼낸다() {
+    fn run_example_holds_only_id_command_flags_and_drops_captured_secrets() {
         let command = CliCommand {
             desc: "search".to_owned(),
             query: record(
@@ -2110,7 +2110,7 @@ mod tests {
     }
 
     #[test]
-    fn html_본문은_앞부분만_남기고_json_본문은_그대로_둔다() {
+    fn keeps_only_head_of_html_body_and_leaves_json_body_as_is() {
         let html = format!(
             "<!doctype html><html><body>{}</body></html>",
             "x".repeat(RAW_PREVIEW_CHARS)
@@ -2131,7 +2131,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_값의_시크릿은_지우고_셀렉터는_스크립트에_문자열로만_들어간다() {
+    fn scrubs_extract_value_secrets_and_selector_enters_script_only_as_string() {
         let items = scrub_extract_items(
             &[
                 strings([
@@ -2181,7 +2181,7 @@ mod tests {
     // ── Not in the TypeScript tests. Expected values were read off the TypeScript. ──
 
     #[test]
-    fn 위험한_단어는_camel_case와_퍼센트_인코딩_뒤에서도_찾는다() {
+    fn finds_risky_words_behind_camel_case_and_percent_encoding() {
         for risky in [
             "deleteUser",
             "%64elete",
@@ -2200,7 +2200,7 @@ mod tests {
     }
 
     #[test]
-    fn 시크릿_필드는_구분자를_빼고_끝말로_판정한다() {
+    fn secret_fields_are_judged_by_suffix_ignoring_separators() {
         for secret in [
             "X-CSRF-Token",
             "oauth",
@@ -2216,7 +2216,7 @@ mod tests {
     }
 
     #[test]
-    fn 정적_자산은_확장자_대소문자를_가리지_않는다() {
+    fn static_assets_ignore_extension_case() {
         assert!(static_asset("/a.JS"));
         assert!(static_asset("/x.map"));
         assert!(!static_asset("/a.json"));
@@ -2224,7 +2224,7 @@ mod tests {
     }
 
     #[test]
-    fn bearer와_jwt는_자바스크립트의_단어_경계와_공백_규칙으로_가린다() {
+    fn masks_bearer_and_jwt_with_javascript_word_boundary_and_space_rules() {
         assert_eq!(scrub_secrets("Bearer abcdefgh12== x"), "Bearer **** x");
         // "é" is not a word character in JavaScript, so a boundary follows it.
         assert_eq!(scrub_secrets("éBearer abcdefgh"), "éBearer ****");
@@ -2242,7 +2242,7 @@ mod tests {
     }
 
     #[test]
-    fn 명령_수가_limit을_넘으면_json_응답을_먼저_남기고_범위_밖_limit은_20이다() {
+    fn over_limit_keeps_json_responses_first_and_out_of_range_limit_is_20() {
         let limited = |calls: &[CapturedCall], limit: i64| {
             let opts = CompileOptions {
                 limit: Some(limit),
@@ -2274,7 +2274,7 @@ mod tests {
     }
 
     #[test]
-    fn base_url은_다른_출처를_거르고_site와_title의_기본값이_된다() {
+    fn base_url_filters_other_origins_and_defaults_site_and_title() {
         let calls = [
             call("1", "https://a.example/x"),
             CapturedCall {
@@ -2314,7 +2314,7 @@ mod tests {
     }
 
     #[test]
-    fn 잘못된_base_url이나_출처_없는_url은_에러다() {
+    fn invalid_base_url_or_originless_url_is_an_error() {
         let calls = [call("1", "https://a.example/x")];
         let bad = CompileOptions {
             base_url: Some("nope".to_owned()),
@@ -2341,7 +2341,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자_uuid_긴_hex_세그먼트만_id_자리가_된다() {
+    fn only_numeric_uuid_and_long_hex_segments_become_id_slots() {
         let calls: Vec<CapturedCall> = [
             "/u/123",
             "/u/123abc",
@@ -2384,7 +2384,7 @@ mod tests {
     }
 
     #[test]
-    fn 쿼리와_본문_값으로_플래그_종류를_정하고_숫자_키는_앞에_둔다() {
+    fn flag_kinds_come_from_query_and_body_values_with_numeric_keys_first() {
         let data = compile(&[post(
             "k",
             "https://t.example/k?n=-5&b=true&s=x&d=&n=dup&q=1&10=x&2=y&01=z",
@@ -2418,7 +2418,7 @@ mod tests {
     }
 
     #[test]
-    fn 폼_본문은_content_type이나_등호로_알아본다() {
+    fn recognizes_form_body_by_content_type_or_equals_sign() {
         let body_of = |call: CapturedCall| compile(&[call]).commands.remove(0).body;
         let form = |pairs| {
             Some(CliBody {
@@ -2460,7 +2460,7 @@ mod tests {
     }
 
     #[test]
-    fn 세션_헤더는_csrf_xsrf_이름만_소문자로_정렬해_남긴다() {
+    fn session_headers_keep_only_csrf_xsrf_names_lowercased_and_sorted() {
         let longest = format!("csrf-{}", "a".repeat(75));
         let too_long = format!("csrf-{}", "a".repeat(76));
         let data = compile(&[CapturedCall {
@@ -2482,7 +2482,7 @@ mod tests {
     }
 
     #[test]
-    fn 응답_포인터는_시크릿을_빼고_12개까지_가장_많은_응답에서_가져온다() {
+    fn response_pointers_skip_secrets_and_take_up_to_12_from_widest_response() {
         let wide: String = (0..15).map(|i| format!(r#","k{i}":{i}"#)).collect();
         let bodies = [
             r#"{"only":1}"#.to_owned(),
@@ -2507,7 +2507,7 @@ mod tests {
     }
 
     #[test]
-    fn effect는_메서드와_mutation_단어로_판정한다() {
+    fn effect_is_judged_by_method_and_mutation_words() {
         let judged = |method: &str, path: &str| {
             let mut data = compile(&[CapturedCall {
                 method: method.to_owned(),
@@ -2534,7 +2534,7 @@ mod tests {
     }
 
     #[test]
-    fn 상태가_없는_호출은_마지막_상태를_바꾸지_않는다() {
+    fn call_without_status_does_not_change_last_status() {
         let with = |id: &str, status| CapturedCall {
             status,
             ..call(id, "https://t.example/s")
@@ -2552,7 +2552,7 @@ mod tests {
     }
 
     #[test]
-    fn 이름은_값이_있는_첫_request_id에서_오고_40자에서_잘린다() {
+    fn name_comes_from_first_request_id_with_a_value_and_is_cut_at_40_chars() {
         let opts = CompileOptions {
             names: Some(strings([
                 ("n1", ""),
@@ -2583,7 +2583,7 @@ mod tests {
     }
 
     #[test]
-    fn 직렬화_필드_이름은_타입스크립트와_같다() {
+    fn serialized_field_names_match_typescript() {
         let captured: CapturedCall = serde_json::from_value(json!({
             "requestId": "post",
             "method": "POST",
@@ -2609,7 +2609,7 @@ mod tests {
     }
 
     #[test]
-    fn 경로의_캐럿은_url_표준처럼_퍼센트_인코딩한다() {
+    fn percent_encodes_caret_in_path_like_url_standard() {
         let data = compile(&[call("u", "https://h.example/a^b/c")]);
         assert_eq!(data.commands[0].path, "/a%5Eb/c");
         assert_eq!(data.commands[0].name, "get-a5eb-c");
@@ -2645,7 +2645,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_명령의_플래그는_읽을_때_자바스크립트_키_순서가_된다() {
+    fn saved_command_flags_load_in_javascript_key_order() {
         let saved: CliCommand = serde_json::from_str(
             r#"{"name":"c","desc":"d","method":"POST","path":"/x","effect":"write","evidenceRequestIds":["r"],"params":{},"query":{"b":{"kind":"string","required":false},"10":{"kind":"int","required":false},"2":{"kind":"int","required":true}},"body":{"json":{"z":{"kind":"string","required":false},"1":{"kind":"int","required":false}}},"sessionHeaders":[],"responsePointers":[]}"#,
         )
@@ -2673,7 +2673,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_명령의_깨진_extract는_읽을_때_빠진다() {
+    fn broken_extract_of_saved_command_drops_on_load() {
         let saved = |extract: Value| {
             let mut raw =
                 serde_json::to_value(command("get-search", "GET", "/search")).expect("value");
@@ -2699,7 +2699,7 @@ mod tests {
     }
 
     #[test]
-    fn describe는_플래그와_extract를_적고_없는_명령이면_이름을_알려준다() {
+    fn describe_writes_flags_and_extract_and_lists_names_for_unknown_command() {
         let data = shop();
         let all = "shop  https://shop.example\nwrites: on\n\n\
 get-orders-id0\n  GET /orders/{id0}\n  effect: read\n  --id0 string required path\n  --page int required query\n  --a b string query\n  session headers: x-csrf-token, x-xsrf\n  evidence: a, b\n\n\
@@ -2716,7 +2716,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn curl_내보내기는_경로_쿼리_본문_자리를_만든다() {
+    fn curl_export_builds_path_query_and_body_placeholders() {
         let expected = [
             "# shop https://shop.example",
             "# writes: on",
@@ -2750,7 +2750,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn 요청은_경로_쿼리_본문을_채워_만든다() {
+    fn builds_request_by_filling_path_query_and_body() {
         let data = shop();
         let (orders, items, login) = (&data.commands[0], &data.commands[1], &data.commands[2]);
         assert_eq!(
@@ -2811,7 +2811,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn 필수_플래그가_없거나_base_url이_잘못되면_요청을_만들지_않는다() {
+    fn no_request_when_required_flag_missing_or_base_url_invalid() {
         let data = shop();
         let (orders, items) = (&data.commands[0], &data.commands[1]);
         let run = |base: &str, command: &CliCommand, inputs| {
@@ -2845,7 +2845,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn 이미_있는_쿼리_이름은_첫_값을_바꾸고_나머지는_지운다() {
+    fn existing_query_name_replaces_first_value_and_removes_the_rest() {
         let orders = shop().commands.remove(0);
         let command = CliCommand {
             params: Record::new(),
@@ -2863,7 +2863,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn parse_extract는_잘못된_입력마다_사유를_돌려준다() {
+    fn parse_extract_returns_a_reason_for_each_invalid_input() {
         let one = json!([{ "name": "t" }]);
         let seven: Vec<Value> = (0..7).map(|i| json!({ "name": format!("f{i}") })).collect();
         let with_field = |field: Value| json!({ "selector": "a", "fields": [field] });
@@ -2940,7 +2940,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn 셀렉터는_다듬어_저장하지만_필드_셀렉터의_길이와_제어_문자는_다듬기_전에_본다() {
+    fn trims_selector_but_checks_field_selector_length_and_controls_before_trim() {
         let parsed = parse_extract(&json!({
             "selector": "\n a b \t",
             "limit": 20.0,
@@ -2971,7 +2971,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn 캡처_값은_경로와_본문에서도_읽고_안전하지_않은_값은_버린다() {
+    fn reads_captured_values_from_path_and_body_and_drops_unsafe_ones() {
         let string = || optional(CliParamKind::String);
         let command = CliCommand {
             params: record([("id0", param(CliParamKind::String, true))]),
@@ -3026,7 +3026,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn 숫자는_자바스크립트_string처럼_적는다() {
+    fn writes_numbers_like_javascript_string() {
         let cases = [
             (5.0, "5"),
             (-0.0, "0"),
@@ -3053,7 +3053,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn uri_디코딩은_깨진_이스케이프를_거부하고_인코딩은_예약_문자를_바꾼다() {
+    fn uri_decode_rejects_broken_escapes_and_encode_replaces_reserved_chars() {
         assert_eq!(decode_uri_component("a%20b%C3%A9"), Some("a bé".to_owned()));
         assert_eq!(decode_uri_component("100%"), None);
         assert_eq!(decode_uri_component("%zz"), None);
@@ -3068,7 +3068,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn html_판정은_앞_300자와_자바스크립트_공백을_따른다() {
+    fn html_detection_uses_first_300_chars_and_javascript_whitespace() {
         let tail = "z".repeat(2_000);
         let cut = |body: String| present_raw_body(&body, false).body_cut;
         assert!(cut(format!("{}<HTML>{tail}", " ".repeat(290))));
@@ -3084,7 +3084,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn 자르는_자리에_걸친_서로게이트_쌍은_통째로_뺀다() {
+    fn drops_whole_surrogate_pair_straddling_the_cut() {
         // JavaScript would keep the lone high surrogate; a Rust string can't.
         let body = format!("<head>{}😀tail", "x".repeat(1_493));
         let shown = present_raw_body(&body, false);
@@ -3098,7 +3098,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn json_뷰어_판정은_자바스크립트_공백을_다듬고_빈_items도_추출로_본다() {
+    fn json_viewer_check_trims_js_whitespace_and_counts_empty_items_as_extract() {
         let shown = |body: &str| run_json_body(&run_body(body)).is_some();
         assert!(shown("\u{feff}{}"));
         assert!(shown("\u{a0}[]\u{3000}"));
@@ -3137,7 +3137,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn 추출_값은_500자에서_자르고_이름_붙은_필드와_숫자_키를_앞에_둔다() {
+    fn cuts_extract_values_at_500_chars_with_named_fields_and_numeric_keys_first() {
         let long = "y".repeat(600);
         let items = scrub_extract_items(
             &[strings([
@@ -3157,7 +3157,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn 추출_스크립트의_job은_json이고_get과_head에는_본문을_싣지_않는다() {
+    fn extract_script_job_is_json_with_no_body_for_get_and_head() {
         let spec = ExtractSpec {
             url: "https://s.example/q".to_owned(),
             method: "POST".to_owned(),

@@ -239,7 +239,7 @@ mod tests {
 }"#;
 
     #[tokio::test]
-    async fn scope가_없으면_모든_호스트를_허용한다고_알린다() {
+    async fn reports_all_hosts_allowed_when_no_scope() {
         let _serial = isolated();
         let dir = TempDir::new();
         let ctx = dir.ctx(None);
@@ -251,7 +251,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scope_set은_호스트를_등록_도메인으로_접어_기존_scope를_교체한다() {
+    async fn scope_set_folds_hosts_to_registrable_domains_and_replaces_scope() {
         let _serial = isolated();
         let dir = TempDir::new();
         let ctx = dir.ctx(None);
@@ -276,7 +276,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scope_set에_호스트가_없으면_현재_탭의_호스트를_쓴다() {
+    async fn scope_set_without_hosts_uses_current_tab_host() {
         let _serial = isolated();
         let dir = TempDir::new();
         let ctx = dir.ctx(Some("https://shop.example.co.kr/cart?x=1"));
@@ -297,7 +297,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scope_set에_호스트도_탭도_없으면_에러다() {
+    async fn scope_set_without_hosts_or_tab_is_error() {
         let _serial = isolated();
         let dir = TempDir::new();
         let no_tab = dir.ctx(None);
@@ -310,7 +310,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 탭_url에_호스트가_없으면_탭이_없는_것과_같은_에러다() {
+    async fn tab_url_without_host_errors_like_no_tab() {
         let _serial = isolated();
         let dir = TempDir::new();
         // What the TypeScript answered for a tab at these URLs.
@@ -343,7 +343,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scope_set은_해석할_호스트가_없으면_에러를_내고_scope는_비워진다() {
+    async fn scope_set_errors_without_parsable_hosts_and_scope_is_cleared() {
         let _serial = isolated();
         let dir = TempDir::new();
         let ctx = dir.ctx(None);
@@ -358,7 +358,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scope_set은_타입이_틀린_인자를_거부하고_scope를_건드리지_않는다() {
+    async fn scope_set_rejects_mistyped_arguments_and_leaves_scope_untouched() {
         let _serial = isolated();
         let dir = TempDir::new();
         let ctx = dir.ctx(None);
@@ -373,7 +373,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scope_add는_기존_scope에_중복_없이_더한다() {
+    async fn scope_add_extends_scope_without_duplicates() {
         let _serial = isolated();
         let dir = TempDir::new();
         let ctx = dir.ctx(None);
@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scope_add는_빈_목록과_누락을_거부한다() {
+    async fn scope_add_rejects_empty_or_missing_list() {
         let _serial = isolated();
         let dir = TempDir::new();
         let ctx = dir.ctx(Some("https://example.com/"));
@@ -404,7 +404,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scope_clear는_scope를_끄고_lab_호스트는_그대로_둔다() {
+    async fn scope_clear_disables_scope_and_keeps_lab_hosts() {
         let _serial = isolated();
         let dir = TempDir::new();
         let ctx = dir.ctx(None);
@@ -425,7 +425,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lab_target은_호스트를_lab으로_표시하고_상태에_보여준다() {
+    async fn lab_target_marks_hosts_as_lab_and_shows_them_in_status() {
         let _serial = isolated();
         let dir = TempDir::new();
         let ctx = dir.ctx(None);
@@ -448,7 +448,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lab_target에_호스트가_없으면_현재_탭을_쓰고_탭도_없으면_에러다() {
+    async fn lab_target_without_hosts_uses_current_tab_and_errors_without_tab() {
         let _serial = isolated();
         let dir = TempDir::new();
         let ctx = dir.ctx(Some("https://staging.example.com/app"));
@@ -469,7 +469,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lab_target은_해석할_호스트가_없으면_에러를_내고_목록은_비워진다() {
+    async fn lab_target_errors_without_parsable_hosts_and_list_is_cleared() {
         let _serial = isolated();
         let dir = TempDir::new();
         let ctx = dir.ctx(None);
@@ -482,7 +482,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lab_target의_clear는_hosts보다_먼저이고_모든_lab_호스트를_지운다() {
+    async fn lab_target_clear_wins_over_hosts_and_removes_all_lab_hosts() {
         let _serial = isolated();
         let dir = TempDir::new();
         let ctx = dir.ctx(None);

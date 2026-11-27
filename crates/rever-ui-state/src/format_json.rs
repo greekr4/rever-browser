@@ -226,7 +226,7 @@ mod tests {
 
     // it('pretty-prints a valid JSON object')
     #[test]
-    fn 유효한_json_객체를_보기_좋게_출력한다() {
+    fn pretty_prints_valid_json_object() {
         assert_eq!(
             try_pretty(r#"{"a":1,"b":2}"#),
             "{\n  \"a\": 1,\n  \"b\": 2\n}"
@@ -235,25 +235,25 @@ mod tests {
 
     // it('pretty-prints a valid JSON array')
     #[test]
-    fn 유효한_json_배열을_보기_좋게_출력한다() {
+    fn pretty_prints_valid_json_array() {
         assert_eq!(try_pretty("[1,2]"), "[\n  1,\n  2\n]");
     }
 
     // it('tolerates surrounding whitespace')
     #[test]
-    fn 앞뒤_공백은_무시한다() {
+    fn ignores_leading_and_trailing_whitespace() {
         assert_eq!(try_pretty("  {\"a\":1}  "), "{\n  \"a\": 1\n}");
     }
 
     // it('returns the original text when it is not JSON-shaped')
     #[test]
-    fn json_모양이_아니면_원문을_그대로_돌려준다() {
+    fn returns_original_text_when_not_json_shaped() {
         assert_eq!(try_pretty("hello world"), "hello world");
     }
 
     // it('returns the original text when JSON parse fails')
     #[test]
-    fn json_파싱에_실패하면_원문을_그대로_돌려준다() {
+    fn returns_original_text_when_json_parse_fails() {
         // Looks like an object but is malformed — must fall through untouched.
         assert_eq!(try_pretty("{not valid}"), "{not valid}");
     }
@@ -262,20 +262,20 @@ mod tests {
 
     // it('returns an empty string for null/undefined')
     #[test]
-    fn null과_undefined는_빈_문자열이다() {
+    fn null_and_undefined_are_empty_string() {
         assert_eq!(format_output(Some(&Value::Null)), "");
         assert_eq!(format_output(None), "");
     }
 
     // it('pretty-prints a JSON string')
     #[test]
-    fn json_문자열을_보기_좋게_출력한다() {
+    fn pretty_prints_json_string() {
         assert_eq!(format_output(Some(&json!("{\"a\":1}"))), "{\n  \"a\": 1\n}");
     }
 
     // it('joins an array of text content blocks')
     #[test]
-    fn 텍스트_콘텐츠_블록_배열을_이어_붙인다() {
+    fn joins_text_content_block_array() {
         let out = json!([
             { "type": "text", "text": "first" },
             { "type": "text", "text": "{\"a\":1}" }
@@ -285,21 +285,21 @@ mod tests {
 
     // it('reads a content array off an object')
     #[test]
-    fn 객체의_content_배열을_읽는다() {
+    fn reads_content_array_of_object() {
         let out = json!({ "content": [{ "type": "text", "text": "hello" }] });
         assert_eq!(format_output(Some(&out)), "hello");
     }
 
     // it('falls back to JSON.stringify for non-text shapes')
     #[test]
-    fn 텍스트_모양이_아니면_json_stringify로_돌아간다() {
+    fn falls_back_to_json_stringify_when_not_text_shaped() {
         let out = json!({ "foo": "bar" });
         assert_eq!(format_output(Some(&out)), "{\n  \"foo\": \"bar\"\n}");
     }
 
     // it('falls back to JSON.stringify when a content block is not text')
     #[test]
-    fn 콘텐츠_블록이_텍스트가_아니면_json_stringify로_돌아간다() {
+    fn falls_back_to_json_stringify_when_content_block_is_not_text() {
         let out = json!({ "content": [{ "type": "image", "data": "x" }] });
         // JSON.stringify(out, null, 2)
         assert_eq!(
@@ -311,7 +311,7 @@ mod tests {
     // --- not covered by format-json.test.ts ---
 
     #[test]
-    fn 실패한_경우_공백을_포함한_원문을_그대로_돌려준다() {
+    fn on_failure_returns_original_text_including_whitespace() {
         assert_eq!(try_pretty("  {not valid}  "), "  {not valid}  ");
         assert_eq!(try_pretty(""), "");
         assert_eq!(try_pretty("{"), "{");
@@ -324,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn json_parse만_받아들이는_입력은_패닉_없이_원문으로_남는다() {
+    fn input_only_json_parse_accepts_stays_original_without_panic() {
         // Known gaps against JSON.parse, which formats all of these: serde_json
         // rejects a number past the double range (JavaScript reads Infinity and
         // prints null), a lone surrogate escape (a Rust string cannot hold
@@ -341,14 +341,14 @@ mod tests {
     }
 
     #[test]
-    fn 자바스크립트_trim이_지우는_bom과_nbsp도_공백으로_본다() {
+    fn treats_bom_and_nbsp_removed_by_javascript_trim_as_whitespace() {
         assert_eq!(try_pretty("\u{FEFF}{\"a\":1}\u{A0}"), "{\n  \"a\": 1\n}");
         // NEL is not whitespace for JavaScript, so the text does not start with "{".
         assert_eq!(try_pretty("\u{85}{\"a\":1}"), "\u{85}{\"a\":1}");
     }
 
     #[test]
-    fn 빈_객체와_빈_배열은_한_줄로_출력하고_중첩은_두_칸씩_들여쓴다() {
+    fn prints_empty_object_and_array_on_one_line_and_indents_nesting_by_two() {
         assert_eq!(try_pretty("{}"), "{}");
         assert_eq!(try_pretty("[ ]"), "[]");
         assert_eq!(
@@ -358,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn 키는_들어온_순서를_유지하되_정수_키는_오름차순으로_앞에_온다() {
+    fn keeps_key_order_but_puts_integer_keys_first_ascending() {
         assert_eq!(
             try_pretty(r#"{"b":1,"a":2}"#),
             "{\n  \"b\": 1,\n  \"a\": 2\n}"
@@ -376,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn 중복_키는_마지막_값이_처음_자리에_남는다() {
+    fn duplicate_key_keeps_last_value_in_first_position() {
         assert_eq!(
             try_pretty(r#"{"a":1,"b":2,"a":3}"#),
             "{\n  \"a\": 3,\n  \"b\": 2\n}"
@@ -384,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자는_자바스크립트_표기로_출력한다() {
+    fn prints_numbers_in_javascript_notation() {
         // Each expected value is JSON.stringify(JSON.parse(input)).
         for (input, expected) in [
             ("1.0", "1"),
@@ -427,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열은_json_stringify와_같게_이스케이프한다() {
+    fn escapes_strings_like_json_stringify() {
         // JSON.stringify(JSON.parse(input), null, 2) keeps non-ASCII text and
         // re-escapes only quotes, backslashes and control characters.
         assert_eq!(
@@ -441,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열이_아닌_원시값은_json_그대로_출력한다() {
+    fn prints_non_string_primitives_as_json() {
         assert_eq!(format_output(Some(&json!(5))), "5");
         assert_eq!(format_output(Some(&json!(1.0))), "1");
         assert_eq!(format_output(Some(&json!(true))), "true");
@@ -449,13 +449,13 @@ mod tests {
     }
 
     #[test]
-    fn json_모양이_아닌_문자열은_그대로_돌려준다() {
+    fn returns_non_json_shaped_string_unchanged() {
         assert_eq!(format_output(Some(&json!("plain text"))), "plain text");
         assert_eq!(format_output(Some(&json!(""))), "");
     }
 
     #[test]
-    fn 빈_content_배열은_텍스트로_보지_않는다() {
+    fn empty_content_array_is_not_treated_as_text() {
         assert_eq!(format_output(Some(&json!([]))), "[]");
         assert_eq!(
             format_output(Some(&json!({ "content": [] }))),
@@ -464,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn 텍스트가_아닌_블록이_하나라도_있으면_전체를_json으로_출력한다() {
+    fn prints_whole_value_as_json_when_any_block_is_not_text() {
         for out in [
             json!([{ "type": "text", "text": "a" }, { "type": "image", "data": "x" }]),
             json!([{ "type": "text", "text": 5 }]),
@@ -481,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn content가_배열이_아니면_객체_전체를_json으로_출력한다() {
+    fn prints_whole_object_as_json_when_content_is_not_array() {
         assert_eq!(
             format_output(Some(&json!({ "content": "text" }))),
             "{\n  \"content\": \"text\"\n}"
@@ -493,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn 텍스트_블록의_다른_필드는_무시하고_객체의_다른_키도_버린다() {
+    fn ignores_other_text_block_fields_and_drops_other_object_keys() {
         let out = json!({
             "isError": false,
             "content": [

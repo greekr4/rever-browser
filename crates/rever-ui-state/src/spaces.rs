@@ -113,48 +113,48 @@ mod tests {
     }
 
     #[test]
-    fn 스페이스의_탭은_탭_순서대로_고른다() {
+    fn picks_space_tabs_in_tab_order() {
         assert_eq!(tabs_of(&[1, 2, 1, 1, 2], 1), [0, 2, 3]);
     }
 
     #[test]
-    fn 탭이_없는_스페이스는_빈_목록이다() {
+    fn space_without_tabs_is_empty_list() {
         assert!(tabs_of(&[1, 1], 7).is_empty());
     }
 
     #[test]
-    fn 닫은_탭의_오른쪽_이웃이_같은_스페이스에_있으면_그_탭을_보여_준다() {
+    fn shows_right_neighbour_of_closed_tab_when_in_same_space() {
         // 1번 탭(스페이스 a)을 닫으면 사이의 b 탭을 건너 3번이 보인다.
         assert_eq!(neighbour_after_close(&['a', 'a', 'b', 'a'], 1), Some(3));
     }
 
     #[test]
-    fn 오른쪽에_같은_스페이스의_탭이_없으면_왼쪽_이웃을_보여_준다() {
+    fn shows_left_neighbour_when_no_same_space_tab_on_right() {
         assert_eq!(neighbour_after_close(&['a', 'b', 'a', 'b'], 2), Some(0));
     }
 
     #[test]
-    fn 스페이스의_하나뿐인_탭을_닫으면_보여_줄_이웃이_없다() {
+    fn closing_only_tab_of_space_leaves_no_neighbour_to_show() {
         assert_eq!(neighbour_after_close(&['a', 'b', 'a'], 1), None);
     }
 
     #[test]
-    fn 타일이_적으면_두_칸씩_크게_놓는다() {
+    fn few_tiles_are_laid_out_large_two_per_row() {
         assert_eq!(grid_columns(3), 2);
     }
 
     #[test]
-    fn 타일이_다섯부터는_세_칸씩_놓는다() {
+    fn five_or_more_tiles_are_laid_out_three_per_row() {
         assert_eq!(grid_columns(5), 3);
     }
 
     #[test]
-    fn 새_스페이스는_쓰지_않는_가장_작은_번호를_받는다() {
+    fn new_space_gets_smallest_unused_number() {
         assert_eq!(new_space_name(&names(&["Space 1", "Space 3"])), "Space 2");
     }
 
     #[test]
-    fn 저장한_스페이스는_그대로_돌아온다() {
+    fn saved_spaces_come_back_unchanged() {
         let saved = SavedSpaces {
             names: names(&["업무", "조사"]),
             of: vec![0, 1, 1],
@@ -167,30 +167,30 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_것이_없으면_모든_탭이_한_스페이스에_들어간다() {
+    fn without_saved_spaces_all_tabs_go_into_one_space() {
         assert_eq!(parse_saved_spaces(None, 2), SavedSpaces::single(2));
     }
 
     #[test]
-    fn 탭_수가_맞지_않는_저장은_쓰지_않는다() {
+    fn ignores_save_with_mismatched_tab_count() {
         let raw = r#"{"names":["a","b"],"of":[0,1],"current":0}"#;
         assert_eq!(parse_saved_spaces(Some(raw), 3), SavedSpaces::single(3));
     }
 
     #[test]
-    fn 탭이_하나도_없는_스페이스가_있는_저장은_쓰지_않는다() {
+    fn ignores_save_with_a_space_that_has_no_tabs() {
         let raw = r#"{"names":["a","b"],"of":[0,0],"current":0}"#;
         assert_eq!(parse_saved_spaces(Some(raw), 2), SavedSpaces::single(2));
     }
 
     #[test]
-    fn 없는_스페이스를_가리키는_저장은_쓰지_않는다() {
+    fn ignores_save_pointing_to_missing_space() {
         let raw = r#"{"names":["a"],"of":[0,4],"current":0}"#;
         assert_eq!(parse_saved_spaces(Some(raw), 2), SavedSpaces::single(2));
     }
 
     #[test]
-    fn 보던_스페이스_번호가_범위를_넘으면_마지막_스페이스다() {
+    fn out_of_range_current_space_becomes_last_space() {
         let raw = r#"{"names":["a","b"],"of":[0,1],"current":9}"#;
         assert_eq!(parse_saved_spaces(Some(raw), 2).current, 1);
     }

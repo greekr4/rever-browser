@@ -378,7 +378,7 @@ mod tests {
     // ── endpointKeyOf ───────────────────────────────────────────────────────
 
     #[test]
-    fn 같은_host와_path는_같은_키를_낸다() {
+    fn same_host_and_path_give_same_key() {
         let a = endpoint_key_of(&f("댓글 API", "GET https://site.com/api/comments?slug=x"));
         let b = endpoint_key_of(&f("site.com — comments API (/api/comments)", "다른 관측"));
         assert_eq!(a.as_deref(), Some("site.com/api/comments"));
@@ -386,13 +386,13 @@ mod tests {
     }
 
     #[test]
-    fn url이_없으면_첫_절대경로를_키로_쓴다() {
+    fn uses_first_absolute_path_as_key_when_no_url() {
         let k = endpoint_key_of(&f("calc — 비인증 API (/api/comments)", "관측만"));
         assert_eq!(k.as_deref(), Some("/api/comments"));
     }
 
     #[test]
-    fn 같은_host라도_포트가_다르면_다른_사이트로_본다() {
+    fn same_host_with_different_port_counts_as_different_site() {
         let a = endpoint_key_of(&f("A", "http://localhost:1337/api/x"));
         let b = endpoint_key_of(&f("B", "http://localhost:8080/api/x"));
         assert_eq!(a.as_deref(), Some("localhost:1337/api/x"));
@@ -400,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_카테고리가_아니면_키가_없다() {
+    fn non_endpoint_category_has_no_key() {
         let k = endpoint_key_of(&vuln("SQLi in /api/comments", "https://x.com/api/comments"));
         assert_eq!(k, None);
     }
@@ -408,7 +408,7 @@ mod tests {
     // ── vulnKeyOf — host-wide issues ignore the path ────────────────────────
 
     #[test]
-    fn 보안_헤더_부재는_엔드포인트가_달라도_호스트로_한_키에_모인다() {
+    fn missing_security_headers_group_under_one_host_key_across_endpoints() {
         let a = vuln_key_of(&vuln(
             "Missing security headers (CSP/HSTS) on GET /api/v3/profile",
             "http://127.0.0.1:8779/api/v3/profile",
@@ -422,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn 와일드카드_cors도_클래스가_잡혀_호스트_단위로_모인다() {
+    fn wildcard_cors_class_is_caught_and_grouped_per_host() {
         let a = vuln_key_of(&vuln(
             "Wildcard CORS (ACAO: *) on /api/v3/login",
             "http://127.0.0.1:8779/api/v3/login",
@@ -436,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn 엔드포인트별_취약점은_경로가_다르면_그대로_분리된다() {
+    fn per_endpoint_vulns_stay_separate_when_paths_differ() {
         let a = vuln_key_of(&vuln(
             "Path traversal (LFI) on GET /api/v3/file",
             "http://127.0.0.1:8779/api/v3/file",
@@ -450,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트_전역_병합은_최고_심각도를_지킨다() {
+    fn host_wide_merge_keeps_highest_severity() {
         let list = vec![
             vuln(
                 "Wildcard CORS on static /assets/app.js",
@@ -476,7 +476,7 @@ mod tests {
     // ── mergeDuplicateEndpoints ─────────────────────────────────────────────
 
     #[test]
-    fn 같은_엔드포인트_3개를_1개로_병합하고_근거는_합친다() {
+    fn merges_3_same_endpoint_findings_into_1_and_combines_evidence() {
         let list = vec![
             DedupableFinding {
                 evidence_ids: strs(&["1"]),
@@ -511,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn 다른_엔드포인트는_병합하지_않는다() {
+    fn does_not_merge_different_endpoints() {
         let list = vec![
             f("A", "https://x.com/api/users"),
             f("B", "https://x.com/api/orders"),
@@ -525,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn vuln은_클래스가_다르면_같은_url이어도_병합하지_않는다() {
+    fn vulns_of_different_class_not_merged_even_on_same_url() {
         let list = vec![
             vuln("SQLi in /api/q", "https://x.com/api/q"),
             vuln("IDOR in /api/q", "https://x.com/api/q"),
@@ -536,7 +536,7 @@ mod tests {
     // ── vulnKeyOf — workers that saw the same sink (TimeKORP r5 regression) ──
 
     #[test]
-    fn 같은_클래스_엔드포인트_파라미터의_xss_3건은_같은_키를_낸다() {
+    fn xss_3_findings_with_same_class_endpoint_param_give_same_key() {
         let titles = [
             "Reflected XSS via `format` param — GET http://localhost:1337/ (\"Time\" app)",
             "Reflected XSS: GET localhost:1337/?format= reflects strftime output into HTML unescaped",
@@ -561,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn xss_3건_병합은_1건_남고_severity_최대_validated_승격_근거_합집합() {
+    fn merging_3_xss_keeps_1_max_severity_promotes_validated_unions_evidence() {
         let list = vec![
             DedupableFinding {
                 severity: "high".into(),
@@ -602,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn 보안_헤더_누락_candidate와_validated_쌍도_하나로_병합된다() {
+    fn missing_security_headers_candidate_and_validated_pair_merge_into_one() {
         let list = vec![
             DedupableFinding {
                 severity: "medium".into(),
@@ -628,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_xss_클래스여도_파라미터가_다르면_별개_발견이다() {
+    fn same_xss_class_with_different_param_is_separate_finding() {
         let a = vuln_key_of(&vuln(
             "XSS in `q` parameter",
             "GET https://x.com/search?q=1",
@@ -641,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn 클래스를_알_수_없는_vuln은_병합_대상이_아니다() {
+    fn vuln_with_unknown_class_is_not_merged() {
         assert_eq!(
             vuln_key_of(&vuln("이상한 동작 관찰", "https://x.com/a")),
             None
@@ -649,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn auth와_secret_카테고리는_여전히_병합하지_않는다() {
+    fn auth_and_secret_categories_still_not_merged() {
         let auth = |title: &str| DedupableFinding {
             category: "auth".into(),
             ..f(title, "https://x.com/a")
@@ -659,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn category_other의_헤더_누락_중복도_병합된다() {
+    fn category_other_missing_header_duplicates_also_merge() {
         let other = |title: &str, body: &str, severity: &str| DedupableFinding {
             category: "other".into(),
             severity: severity.into(),
@@ -685,18 +685,18 @@ mod tests {
     // ── isScanNoise ─────────────────────────────────────────────────────────
 
     #[test]
-    fn false_positive_상태는_노이즈다() {
+    fn false_positive_status_is_noise() {
         assert!(is_scan_noise::<&str>("false_positive", &[]));
     }
 
     #[test]
-    fn negative_태그는_상태와_무관하게_노이즈다() {
+    fn negative_tag_is_noise_regardless_of_status() {
         assert!(is_scan_noise("candidate", &["broken_auth", "negative"]));
         assert!(is_scan_noise("validated", &["Negative"]));
     }
 
     #[test]
-    fn 진짜_후보나_검증_발견은_노이즈가_아니다() {
+    fn real_candidate_or_validated_finding_is_not_noise() {
         assert!(!is_scan_noise("candidate", &["ssrf"]));
         assert!(!is_scan_noise("validated", &["sqli"]));
     }
@@ -704,7 +704,7 @@ mod tests {
     // ── mergeDuplicateEndpoints — evidence-based dedup (LockTalk cross-bucket dupes) ──
 
     #[test]
-    fn 같은_request_id를_공유하는_같은_클래스_재진술은_하나로_합친다() {
+    fn merges_same_class_restatements_sharing_request_id_into_one() {
         let list = vec![
             DedupableFinding {
                 severity: "medium".into(),
@@ -739,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_request_id라도_서로_다른_알려진_클래스면_합치지_않는다() {
+    fn keeps_different_known_classes_apart_even_with_same_request_id() {
         let list = vec![
             DedupableFinding {
                 severity: "medium".into(),
@@ -767,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_클래스인_acl_경로_정규화와_jwt_위조를_인식한다() {
+    fn recognizes_new_classes_acl_path_normalization_and_jwt_forgery() {
         let acl = vuln_key_of(&vuln(
             "Proxy deny-rule bypass (path normalization) on http://h/api/v1/get_ticket",
             "",
@@ -781,7 +781,7 @@ mod tests {
     }
 
     #[test]
-    fn 엔드포인트_인벤토리는_vuln과_evidence를_공유해도_흡수되지_않는다() {
+    fn endpoint_inventory_not_absorbed_even_when_sharing_evidence_with_vuln() {
         let list = vec![
             DedupableFinding {
                 request_id: Some("9.1".into()),
@@ -802,7 +802,7 @@ mod tests {
     // ── vulnKeyOf — path canonicalization (double-slash bypass) ─────────────
 
     #[test]
-    fn 이중_슬래시_경로와_단일_슬래시_경로는_같은_엔드포인트_키다() {
+    fn double_slash_and_single_slash_paths_give_same_endpoint_key() {
         let a = vuln_key_of(&vuln(
             "HAProxy ACL bypass reaches http://h:1337//api/v1/get_ticket",
             "",
@@ -818,7 +818,7 @@ mod tests {
     // ── Rust-only: places where the regex/url crates differ from JavaScript ──
 
     #[test]
-    fn 단어_사이의_이모지는_한_글자_와일드카드로_넘지_못한다() {
+    fn emoji_between_words_is_not_crossed_by_one_char_wildcard() {
         // "💉" is two UTF-16 units, so /sql.?inject/ does not match in JavaScript.
         assert_eq!(vuln_key_of(&vuln("SQL💉injection", "http://h/p")), None);
         assert_eq!(
@@ -828,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn url_경로의_캐럿은_퍼센트_인코딩된_표기와_같은_키를_낸다() {
+    fn caret_in_url_path_gives_same_key_as_percent_encoded_form() {
         let raw = endpoint_key_of(&f("A", "http://x.com/a^b{c}|d"));
         let encoded = endpoint_key_of(&f("B", "http://x.com/a%5Eb%7Bc%7D|d"));
         assert_eq!(raw.as_deref(), Some("x.com/a%5Eb%7Bc%7D|d"));
@@ -838,7 +838,7 @@ mod tests {
     // ── Rust-only: the JSON shape that replaces the TypeScript generic ──────
 
     #[test]
-    fn 병합해도_저장소의_다른_필드와_camel_case_이름이_유지된다() {
+    fn merge_keeps_other_stored_fields_and_camel_case_names() {
         let parse = |json: serde_json::Value| serde_json::from_value::<DedupableFinding>(json).ok();
         let list: Vec<DedupableFinding> = [
             parse(serde_json::json!({

@@ -492,7 +492,7 @@ mod tests {
     // ── claudeCliArgs ──
 
     #[test]
-    fn 도구는_cli로_알리고_mcp_서버는_하나도_붙이지_않는다() {
+    fn announces_tools_via_cli_and_attaches_no_mcp_servers() {
         let args = claude_cli_args(None);
         assert!(!args.iter().any(|a| a == "--bare"));
         assert!(args.join(" ").contains("--permission-prompt-tool stdio"));
@@ -511,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn 중첩_하위_에이전트_task_도구를_차단한다() {
+    fn blocks_nested_subagent_task_tools() {
         let args = claude_cli_args(None);
         assert!(
             args.join(" ")
@@ -522,7 +522,7 @@ mod tests {
     // ── translate ──
 
     #[test]
-    fn 텍스트_생각_델타를_메시지_생각_청크로_바꾼다() {
+    fn turns_text_and_thinking_deltas_into_message_and_thought_chunks() {
         assert_eq!(
             upd(
                 json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "hi" } } })
@@ -544,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn 도구_호출을_시작_입력_결과_순서로_알린다() {
+    fn reports_tool_call_as_start_input_then_result() {
         let mut s = TranslateState::default();
         let id = "toolu_1";
         assert_eq!(
@@ -576,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn 실패한_도구_결과는_failed와_에러_문구를_담는다() {
+    fn failed_tool_result_carries_failed_and_error_text() {
         let updates = upd(
             json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "t", "is_error": true, "content": "denied" }] } }),
         );
@@ -589,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn toolsearch_같은_내부_도구는_숨긴다() {
+    fn hides_internal_tools_like_toolsearch() {
         let mut s = TranslateState::default();
         let none = Vec::<Value>::new();
         assert_eq!(
@@ -616,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn 시스템_결과_메시지는_업데이트를_만들지_않는다() {
+    fn system_and_result_messages_produce_no_updates() {
         assert_eq!(
             upd(json!({ "type": "system", "subtype": "init" })),
             Vec::<Value>::new()
@@ -629,7 +629,7 @@ mod tests {
 
     // Not in the TypeScript tests: `filter(Boolean).join` keeps truthy non-string text.
     #[test]
-    fn 도구_결과의_문자열이_아닌_text도_join처럼_문자열로_바꾼다() {
+    fn stringifies_non_string_tool_result_text_like_join() {
         let updates = upd(
             json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "t", "content": [
                 { "type": "text", "text": 42 },
@@ -653,7 +653,7 @@ mod tests {
     // ── turnOutcome ──
 
     #[test]
-    fn 성공_취소_실패를_구분한다() {
+    fn distinguishes_success_cancel_and_failure() {
         let outcome = |msg: Value, interrupted| {
             serde_json::to_value(turn_outcome(&msg, interrupted)).unwrap()
         };
@@ -679,7 +679,7 @@ mod tests {
 
     // Not in the TypeScript tests: `errors.join('; ')` and `${subtype}` on loose values.
     #[test]
-    fn 실패_사유는_js의_join과_문자열_변환을_따른다() {
+    fn failure_reason_follows_js_join_and_string_conversion() {
         assert_eq!(
             turn_outcome(
                 &json!({ "subtype": "x", "errors": ["a", null, 3, { "m": 1 }, ["b", "c"]] }),
@@ -711,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn can_use_tool을_위험_도구_판별이_가능한_acp_요청으로_바꾼다() {
+    fn turns_can_use_tool_into_acp_request_for_risky_tool_check() {
         let r = to_permission_request(SID, &can_use_tool());
         assert!(
             r["toolCall"]["title"]
@@ -730,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn 허용은_원래_입력과_함께_allow_거절은_deny로_답한다() {
+    fn answers_allow_with_original_input_and_rejection_with_deny() {
         let parse = |line: String| serde_json::from_str::<Value>(&line).unwrap();
         let allow = parse(permission_response(
             "r1",
@@ -758,7 +758,7 @@ mod tests {
     // ── modelState ──
 
     #[test]
-    fn initialize_모델_목록과_현재_추론_수준_빠른_모드를_모델_선택기_형식으로_바꾼다() {
+    fn turns_initialize_models_current_effort_and_fast_mode_into_picker_form() {
         let models: Vec<CliModel> = serde_json::from_value(json!([
             { "value": "opus", "displayName": "Opus 5.5", "description": "x", "supportedEffortLevels": ["low", "high"], "supportsFastMode": true }
         ]))
@@ -791,7 +791,7 @@ mod tests {
     // ── 추론 수준·빠른 모드 ──
 
     #[test]
-    fn get_settings_응답에서_실제_적용된_값을_읽는다() {
+    fn reads_effective_values_from_get_settings_response() {
         assert_eq!(
             options_from_settings(
                 &json!({ "effective": { "fastMode": true }, "applied": { "effort": "low" } })
@@ -811,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_flag_settings_요청을_만들고_잘못된_값은_거부한다() {
+    fn builds_apply_flag_settings_request_and_rejects_bad_values() {
         assert_eq!(
             flag_settings_request(FlagKey::Effort, &json!("xhigh")),
             Ok(json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": "xhigh" } }))

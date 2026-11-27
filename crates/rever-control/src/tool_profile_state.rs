@@ -218,7 +218,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn 파일이_없으면_browse로_시작하고_파일을_만든다() {
+    fn starts_with_browse_and_creates_file_when_missing() {
         let dir = TempDir::new("profile");
         let state = ToolProfileState::new(&dir.0);
         assert_eq!(state.get(), ToolProfile::Browse);
@@ -231,7 +231,7 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn 프로파일_파일은_소유자만_읽고_쓸_수_있다() {
+    fn profile_file_is_readable_and_writable_by_owner_only() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = TempDir::new("profile");
@@ -245,7 +245,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn 저장된_프로파일을_읽어_온다() {
+    fn loads_saved_profile() {
         let dir = TempDir::new("profile");
         std::fs::write(
             dir.0.join("tool-profile.json"),
@@ -259,7 +259,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn 깨진_파일은_browse로_되돌리고_다시_쓴다() {
+    fn broken_file_resets_to_browse_and_is_rewritten() {
         for broken in [
             "not json",
             r#"{"version":2,"profile":"reverse"}"#,
@@ -278,7 +278,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn 파일은_처음_한_번만_읽는다() {
+    fn reads_file_only_once_at_first() {
         let dir = TempDir::new("profile");
         let state = ToolProfileState::new(&dir.0);
         assert_eq!(state.get(), ToolProfile::Browse);
@@ -291,7 +291,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn 프로파일을_바꾸면_파일에_쓰고_광고하는_도구_수를_돌려준다() {
+    fn changing_profile_writes_file_and_returns_advertised_tool_count() {
         let dir = TempDir::new("profile");
         let state = ToolProfileState::new(&dir.0);
         let change = state.set(ToolProfile::Reverse, ProfileSource::Agent);
@@ -312,7 +312,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn 에이전트는_probe를_고를_수_없고_사용자는_고를_수_있다() {
+    fn agent_cannot_pick_probe_but_user_can() {
         let dir = TempDir::new("profile");
         let state = ToolProfileState::new(&dir.0);
         assert_eq!(
@@ -329,7 +329,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn 폴더에_쓸_수_없어도_프로파일은_메모리에서_바뀐다() {
+    fn profile_changes_in_memory_even_when_folder_is_unwritable() {
         let dir = TempDir::new("profile");
         let state = ToolProfileState::new(&dir.0.join("missing"));
         assert_eq!(state.get(), ToolProfile::Browse);
@@ -339,7 +339,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn 바꿀_때마다_follow_세션과_리스너에_알린다() {
+    fn notifies_follow_sessions_and_listeners_on_every_change() {
         let dir = TempDir::new("profile");
         let state = Arc::new(ToolProfileState::new(&dir.0));
         let recorder = Arc::new(Recorder::default());
@@ -379,7 +379,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn 거절된_변경은_아무에게도_알리지_않는다() {
+    fn rejected_change_notifies_no_one() {
         let dir = TempDir::new("profile");
         let state = ToolProfileState::new(&dir.0);
         let recorder = Arc::new(Recorder::default());
@@ -389,7 +389,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn 같은_컨텍스트는_상태_하나를_나눠_쓴다() {
+    fn same_context_shares_one_state() {
         let dir = TempDir::new("profile");
         let context = ToolContext::new(
             Arc::default(),
@@ -406,7 +406,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn 변경_결과는_camel_case로_직렬화한다() {
+    fn change_result_serializes_as_camel_case() {
         let change = ProfileChange {
             profile: ToolProfile::Reverse,
             advertised: 3,

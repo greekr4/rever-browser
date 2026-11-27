@@ -243,7 +243,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 칩_툴팁은_제목과_url을_두_줄로_보여준다() {
+    fn chip_tooltip_shows_title_and_url_on_two_lines() {
         let bookmark = Bookmark {
             id: "b1".into(),
             url: "https://example.com/docs".into(),
@@ -254,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn 제목이_130px를_넘을_때만_너비를_고정한다() {
+    fn fixes_width_only_when_title_exceeds_130px() {
         assert_eq!(title_width(40.0), None);
         assert_eq!(title_width(130.0), None);
         assert_eq!(title_width(130.5), Some(130.0));
@@ -262,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn 칩에_들어가면_그_칩이_호버_대상이_된다() {
+    fn entering_chip_makes_it_the_hover_target() {
         assert_eq!(hovered_after(None, "b1", true), Some("b1".to_string()));
         assert_eq!(
             hovered_after(Some("b1"), "b2", true),
@@ -271,13 +271,13 @@ mod tests {
     }
 
     #[test]
-    fn 호버_중인_칩에서_나가면_호버_대상이_없어진다() {
+    fn leaving_hovered_chip_clears_hover_target() {
         assert_eq!(hovered_after(Some("b1"), "b1", false), None);
         assert_eq!(hovered_after(None, "b1", false), None);
     }
 
     #[test]
-    fn 다른_칩의_나감_알림은_지금_호버를_지우지_않는다() {
+    fn leave_event_from_other_chip_keeps_current_hover() {
         // b1 → b2로 옮길 때 b2의 들어옴이 b1의 나감보다 먼저 올 수 있다.
         assert_eq!(
             hovered_after(Some("b2"), "b1", false),
@@ -326,7 +326,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 북마크가_없으면_아무것도_그리지_않는다(cx: &mut TestAppContext) {
+    fn draws_nothing_without_bookmarks(cx: &mut TestAppContext) {
         let (store, _, cx) = open(&[], cx);
         assert!(cx.debug_bounds("bookmark-bar").is_none());
         // 북마크가 생기면 막대가 나타난다.
@@ -339,7 +339,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 칩을_누르면_그_url을_열어_달라고_알린다(cx: &mut TestAppContext) {
+    fn clicking_chip_requests_opening_its_url(cx: &mut TestAppContext) {
         let (_, bar, cx) = open(&["https://a.test/", "https://b.test/"], cx);
         let mut opened = cx.events::<OpenUrl, _>(&bar);
         let second = center("bookmark-chip-1", cx);
@@ -352,7 +352,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 칩은_높이_24에_간격_2로_놓인다(cx: &mut TestAppContext) {
+    fn chips_are_24_high_with_gap_of_2(cx: &mut TestAppContext) {
         let (_, _, cx) = open(&["https://a.test/", "https://b.test/"], cx);
         let first = cx.debug_bounds("bookmark-chip-0").unwrap();
         let second = cx.debug_bounds("bookmark-chip-1").unwrap();
@@ -362,7 +362,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn x는_포인터가_칩_위에_있을_때만_보인다(cx: &mut TestAppContext) {
+    fn x_shows_only_while_pointer_is_over_chip(cx: &mut TestAppContext) {
         let (store, bar, cx) = open(&["https://a.test/", "https://b.test/"], cx);
         let ids: Vec<String> = store.read_with(cx, |store, _| {
             store.bookmarks().iter().map(|b| b.id.clone()).collect()
@@ -395,7 +395,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn x를_누르면_북마크만_지우고_열지는_않는다(cx: &mut TestAppContext) {
+    fn clicking_x_only_removes_bookmark_without_opening_it(cx: &mut TestAppContext) {
         let (store, bar, cx) = open(&["https://a.test/", "https://b.test/"], cx);
         let mut opened = cx.events::<OpenUrl, _>(&bar);
         let first = center("bookmark-chip-0", cx);
@@ -411,9 +411,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn x로_지운_칩의_자리에_온_칩도_포인터를_올리면_x를_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn chip_taking_x_removed_chips_place_also_shows_x_on_hover(cx: &mut TestAppContext) {
         let (store, bar, cx) = open(&["https://a.test/", "https://b.test/"], cx);
         let second_id = store.read_with(cx, |store, _| store.bookmarks()[1].id.clone());
         let first = center("bookmark-chip-0", cx);
@@ -435,7 +433,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 긴_제목은_130px에서_잘린다(cx: &mut TestAppContext) {
+    fn long_title_is_cut_at_130px(cx: &mut TestAppContext) {
         let mut store = BookmarksStore::new(Box::new(MemoryStorage::default()));
         store.add("https://a.test/", &"long title ".repeat(20));
         store.add("https://b.test/", "B");

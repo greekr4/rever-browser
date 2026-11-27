@@ -265,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn url_bare_host_와일드카드_포트를_모두_호스트명으로_정규화한다() {
+    fn normalizes_url_bare_host_wildcard_and_port_to_hostname() {
         assert_eq!(
             hostname_of("https://api.example.com/v3/order").as_deref(),
             Some("api.example.com")
@@ -277,13 +277,13 @@ mod tests {
     }
 
     #[test]
-    fn 일반_ip_리터럴은_접지_않고_그대로_둔다() {
+    fn leaves_plain_ip_literals_unfolded() {
         assert_eq!(registrable_domain("10.0.0.1"), "10.0.0.1");
         assert_eq!(registrable_domain("192.168.0.1"), "192.168.0.1");
     }
 
     #[test]
-    fn 루프백_표기는_localhost_하나로_접는다() {
+    fn folds_loopback_forms_into_one_localhost() {
         assert_eq!(registrable_domain("127.0.0.1"), "localhost");
         assert_ne!(registrable_domain("127.0.0.1"), "10.0.0.1");
         assert_eq!(registrable_domain("[::1]"), "localhost");
@@ -298,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn localhost_스코프는_127_0_0_1_표기도_같은_앱으로_묶는다() {
+    fn localhost_scope_groups_127_0_0_1_form_as_same_app() {
         let _clean = isolated(clear_scope);
         set_scope(&["localhost:8080"]);
         assert_eq!(scope_block_for_url(Some("http://127.0.0.1:8080/my")), None);
@@ -307,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn 다른_ip는_scope_밖이다() {
+    fn different_ip_is_out_of_scope() {
         let _clean = isolated(clear_scope);
         set_scope(&["10.0.0.1"]);
         assert_eq!(get_scope().domains, ["10.0.0.1"]);
@@ -317,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn 포트가_지정되면_그_포트만_범위_안이다() {
+    fn given_port_only_that_port_is_in_scope() {
         let _clean = isolated(clear_scope);
         set_scope(&["localhost:8080"]);
         assert_eq!(get_scope().domains, ["localhost:8080"]);
@@ -326,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn 포트_없이_localhost만_주면_모든_포트를_허용한다() {
+    fn bare_localhost_without_port_allows_every_port() {
         let _clean = isolated(clear_scope);
         set_scope(&["localhost"]);
         assert_eq!(scope_block_for_url(Some("http://localhost:8080/a")), None);
@@ -334,37 +334,37 @@ mod tests {
     }
 
     #[test]
-    fn 서브도메인을_등록가능도메인으로_접는다() {
+    fn folds_subdomain_to_registrable_domain() {
         assert_eq!(registrable_domain("api.example.com"), "example.com");
         assert_eq!(registrable_domain("a.b.c.example.com"), "example.com");
         assert_eq!(registrable_domain("example.com"), "example.com");
     }
 
     #[test]
-    fn 두_단계_cctld를_처리한다() {
+    fn handles_two_level_cctld() {
         assert_eq!(registrable_domain("shop.example.co.kr"), "example.co.kr");
         assert_eq!(registrable_domain("www.example.co.uk"), "example.co.uk");
     }
 
     #[test]
-    fn 빈_허용목록은_모든_호스트를_통과시킨다() {
+    fn empty_allowlist_passes_every_host() {
         assert!(host_in_scope::<&str>("anything.com", &[]));
     }
 
     #[test]
-    fn 같은_등록가능도메인의_서브도메인은_허용된다() {
+    fn subdomains_of_same_registrable_domain_are_allowed() {
         assert!(host_in_scope("api.example.com", &["example.com"]));
         assert!(host_in_scope("cdn.example.com", &["example.com"]));
     }
 
     #[test]
-    fn 다른_도메인은_거부된다() {
+    fn different_domain_is_rejected() {
         assert!(!host_in_scope("evil.com", &["example.com"]));
         assert!(!host_in_scope("ads.doubleclick.net", &["example.com"]));
     }
 
     #[test]
-    fn 입력을_등록가능도메인으로_저장하고_중복을_제거한다() {
+    fn stores_input_as_registrable_domain_and_removes_duplicates() {
         let _clean = isolated(clear_scope);
         set_scope(&["https://www.example.com/x", "api.example.com", "other.io"]);
         assert_eq!(
@@ -377,13 +377,13 @@ mod tests {
     }
 
     #[test]
-    fn 스코프_미설정이면_차단하지_않는다() {
+    fn does_not_block_when_scope_unset() {
         let _clean = isolated(clear_scope);
         assert_eq!(scope_block_for_url(Some("https://anything.com/a")), None);
     }
 
     #[test]
-    fn 스코프_내_호스트는_통과_밖은_메시지를_반환한다() {
+    fn passes_in_scope_host_and_returns_message_for_out_of_scope() {
         let _clean = isolated(clear_scope);
         set_scope(&["example.com"]);
         assert_eq!(
@@ -396,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn add_scope_hosts로_추가하면_통과한다() {
+    fn host_added_with_add_scope_hosts_passes() {
         let _clean = isolated(clear_scope);
         set_scope(&["example.com"]);
         add_scope_hosts(&["https://partner.io"]);
@@ -404,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn 파싱_불가_url은_차단하지_않는다() {
+    fn does_not_block_unparseable_url() {
         let _clean = isolated(clear_scope);
         set_scope(&["example.com"]);
         assert_eq!(scope_block_for_url(Some("not a url")), None);
@@ -412,20 +412,20 @@ mod tests {
     }
 
     #[test]
-    fn scope가_꺼져_있으면_공격성_툴_결과에_경고를_단다() {
+    fn warns_on_offensive_tool_result_when_scope_off() {
         let _clean = isolated(clear_scope);
         assert!(scope_off_warning("intruder_run").is_some_and(|w| w.contains("scope_set")));
     }
 
     #[test]
-    fn scope가_켜져_있으면_경고하지_않는다() {
+    fn no_warning_when_scope_on() {
         let _clean = isolated(clear_scope);
         set_scope(&["example.com"]);
         assert_eq!(scope_off_warning("intruder_run"), None);
     }
 
     #[test]
-    fn 공격성_툴이_아니면_scope가_꺼져_있어도_경고하지_않는다() {
+    fn no_warning_for_non_offensive_tool_even_when_scope_off() {
         let _clean = isolated(clear_scope);
         assert_eq!(scope_off_warning("list_requests"), None);
     }

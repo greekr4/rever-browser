@@ -439,7 +439,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 스크립트를_본문이_큰_순서로_번들러와_함께_나열한다() {
+    async fn lists_scripts_by_body_size_descending_with_bundler() {
         let ctx = context(vec![
             script("small", "http://a.test/s.js", "var a = 1;"),
             script(
@@ -479,7 +479,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 스크립트_목록은_host와_limit과_min_size로_거른다() {
+    async fn script_list_filters_by_host_limit_and_min_size() {
         let ctx = context(vec![
             script("s1", "http://a.test/1.js", "var a = 1;"),
             script("s2", "http://a.test/2.js", "var bb = 22;"),
@@ -513,7 +513,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 범위를_벗어난_숫자_인자는_거절한다() {
+    async fn rejects_out_of_range_numeric_args() {
         let ctx = context(vec![script("s1", "http://a.test/1.js", "var a = 1;")]);
         for args in [
             json!({ "limit": 0 }),
@@ -574,7 +574,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 한_스크립트를_사용자_정규식으로_검색한다() {
+    async fn greps_one_script_with_user_regex() {
         let ctx = context(vec![script(
             "s1",
             "http://a.test/1.js",
@@ -605,7 +605,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 한_스크립트를_프리셋_카테고리로_검색하고_개수를_제한한다() {
+    async fn greps_one_script_by_preset_category_and_caps_count() {
         let body = (0..30)
             .map(|i| format!("fetch('/api/v{i}/items-{i}');{}", " ".repeat(300)))
             .collect::<String>();
@@ -628,7 +628,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 사용자_패턴이_카테고리보다_우선하고_빈_패턴은_없는_것으로_본다() {
+    async fn user_pattern_beats_category_and_empty_pattern_counts_as_none() {
         let ctx = context(vec![script(
             "s1",
             "http://a.test/1.js",
@@ -651,7 +651,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn urls_프리셋은_잡음_url을_걸러낸다() {
+    async fn urls_preset_filters_out_noise_urls() {
         let ctx = context(vec![script(
             "s1",
             "http://a.test/1.js",
@@ -671,7 +671,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 본문을_읽을_수_없는_요청은_이유를_알린다() {
+    async fn reports_reason_for_requests_with_unreadable_body() {
         let ctx = context(vec![
             RequestPatch {
                 response_body: None,
@@ -715,7 +715,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 패턴도_카테고리도_없거나_정규식이_잘못되면_에러다() {
+    async fn errors_without_pattern_or_category_or_on_bad_regex() {
         let ctx = context(vec![script("s1", "http://a.test/1.js", "var a = 1;")]);
         assert_eq!(
             call(GrepScript, &ctx, json!({ "requestId": "s1" })).await,
@@ -765,7 +765,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모든_스크립트를_검색해_맞은_스크립트만_돌려준다() {
+    async fn greps_all_scripts_and_returns_only_matching_ones() {
         let ctx = context(vec![
             script("s1", "http://a.test/1.js", "const a = hmacSign(x);"),
             script("s2", "http://a.test/2.js", "nothing to see here at all"),
@@ -819,7 +819,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 오프셋_주변의_본문을_utf16_단위로_잘라_돌려준다() {
+    async fn returns_body_around_offset_sliced_in_utf16_units() {
         let ctx = context(vec![script(
             "s1",
             "http://a.test/1.js",
@@ -846,7 +846,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 번들러를_이름과_근거로_알린다() {
+    async fn reports_bundler_with_name_and_signature() {
         let ctx = context(vec![
             script("v", "http://a.test/v.js", "import.meta.env.MODE"),
             script("u", "http://a.test/u.js", "var a = 1;"),
@@ -866,7 +866,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn webcrack이_없으면_설치_안내를_있으면_결과를_돌려준다() {
+    async fn returns_install_hint_without_webcrack_or_result_with_it() {
         let ctx = context(vec![script("s1", "http://a.test/1.js", "var a = 1;")]);
         let (is_error, text) = call(DeobfuscateScript, &ctx, json!({ "requestId": "s1" })).await;
         // Whether the CLI is installed is the machine's business; either way

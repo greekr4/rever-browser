@@ -147,7 +147,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 아이콘은_경로_원_폴리라인을_svg로_만든다() {
+    fn icons_build_svg_from_paths_circles_and_polylines() {
         let history = svg_source("history").unwrap();
         assert!(history.contains("<circle cx=\"12\" cy=\"12\" r=\"9\"/>"));
         assert!(history.contains("<path d=\"M12 7v5l3 2\"/>"));
@@ -160,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn 자산_경로는_아이콘_이름으로_풀린다() {
+    fn asset_path_resolves_by_icon_name() {
         assert!(Assets.load("icons/traffic.svg").unwrap().is_some());
         assert!(Assets.load("icons/missing.svg").unwrap().is_none());
         assert!(Assets.load("other/traffic.svg").unwrap().is_none());

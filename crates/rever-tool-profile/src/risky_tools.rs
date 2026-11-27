@@ -377,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn 항상_위험한_툴은_메서드와_무관하게_매칭된다() {
+    fn always_risky_tools_match_regardless_of_method() {
         assert_eq!(
             matched_risky_tool(&req("mcp__rever-traffic__intruder_run", "Intruder")),
             Some("intruder_run")
@@ -389,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn 메서드_게이트_툴은_get_head면_안전으로_통과한다() {
+    fn method_gated_tools_pass_as_safe_for_get_and_head() {
         assert_eq!(
             matched_risky_tool(&req_with(
                 "mcp__rever-traffic__replay_request",
@@ -405,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn 메서드_게이트_툴은_비멱등_메서드면_위험으로_매칭된다() {
+    fn method_gated_tools_match_as_risky_for_non_idempotent_methods() {
         assert_eq!(
             matched_risky_tool(&req_with(
                 "x",
@@ -425,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn 실제_툴_스키마의_overrides_modifications_method를_읽는다() {
+    fn reads_overrides_and_modifications_method_of_real_tool_schemas() {
         assert_eq!(
             matched_risky_tool(&req_with(
                 "x",
@@ -461,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn 메서드를_알_수_없으면_안전하게_위험으로_취급한다() {
+    fn unknown_method_is_safely_treated_as_risky() {
         assert_eq!(
             matched_risky_tool(&req_with("x", "replay_request", json!({}))),
             Some("replay_request")
@@ -473,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn 위험_목록에_없는_툴은_매칭되지_않는다() {
+    fn tools_not_in_risky_list_do_not_match() {
         assert_eq!(
             matched_risky_tool(&req("mcp__rever-traffic__list_requests", "List")),
             None
@@ -482,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn 평면_중첩_method를_모두_읽는다() {
+    fn reads_both_flat_and_nested_method() {
         assert_eq!(extract_method(&json!({ "method": "POST" })), Some("POST"));
         assert_eq!(
             extract_method(&json!({ "request": { "method": "PUT" } })),
@@ -493,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn 메서드와_무관하게_게이트_대상_툴이면_true다() {
+    fn true_for_gated_tools_regardless_of_method() {
         assert!(is_gated_tool_request(&req_with(
             "x",
             "mcp__rever-traffic__repeater_send",
@@ -510,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn curl_wget_실행은_메서드와_무관하게_위험이다() {
+    fn running_curl_or_wget_is_risky_regardless_of_method() {
         assert_eq!(
             matched_risky_tool(&bash("curl -s -X POST http://localhost:8779/")),
             Some("shell_http")
@@ -526,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn 루프_서브셸_파이프_안의_curl도_잡는다() {
+    fn catches_curl_inside_loops_subshells_and_pipes() {
         assert_eq!(
             matched_risky_tool(&bash(
                 "for i in $(seq 1 3); do c=$(curl -s http://x.io/); done"
@@ -540,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn 인라인_python_node_http_스크립트도_잡는다() {
+    fn catches_inline_python_and_node_http_scripts() {
         assert_eq!(
             matched_risky_tool(&bash(
                 "python3 -c \"import requests; requests.post('http://x.io')\""
@@ -554,14 +554,14 @@ mod tests {
     }
 
     #[test]
-    fn curl이_인자로만_등장하는_명령은_위험이_아니다() {
+    fn command_with_curl_only_as_argument_is_not_risky() {
         assert_eq!(matched_risky_tool(&bash("grep -rn curl src/")), None);
         assert_eq!(matched_risky_tool(&bash("git status")), None);
         assert_eq!(matched_risky_tool(&bash("cat curl-notes.md")), None);
     }
 
     #[test]
-    fn 게이트_대상이라_allow_once_세션_허용_키를_쓰고_대상_host를_보여준다() {
+    fn gated_so_uses_allow_once_session_key_and_shows_target_host() {
         let r = bash("curl -X POST http://localhost:8779/api");
         assert_eq!(gated_tool_name(&r), Some("shell_http"));
         assert_eq!(choose_allow_option(&r), "allow");
@@ -572,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn 메서드와_무관하게_게이트_툴_이름을_돌려준다() {
+    fn returns_gated_tool_name_regardless_of_method() {
         assert_eq!(
             gated_tool_name(&req_with(
                 "x",
@@ -592,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn 게이트_대상_툴은_세션_규칙이_남지_않도록_allow_once를_고른다() {
+    fn gated_tools_pick_allow_once_so_no_session_rule_remains() {
         assert_eq!(choose_allow_option(&req("x", "intruder_run")), "allow");
         // GET 자동승인이 allow_always면 이후 POST까지 세션 전체가 허용돼 버린다
         assert_eq!(
@@ -606,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn 일반_툴은_기존처럼_allow_always를_고른다() {
+    fn regular_tools_pick_allow_always_as_before() {
         assert_eq!(
             choose_allow_option(&req("x", "list_requests")),
             "allow_always"
@@ -614,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn 게이트_대상_툴에서_고른_allow_always를_allow_once로_낮춘다() {
+    fn downgrades_allow_always_to_allow_once_for_gated_tools() {
         assert_eq!(
             sanitize_selection(&req("x", "burst_send"), "allow_always"),
             "allow"
@@ -622,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn 그_외_선택은_그대로_둔다() {
+    fn leaves_other_selections_unchanged() {
         assert_eq!(
             sanitize_selection(&req("x", "burst_send"), "reject"),
             "reject"
@@ -634,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_왕복이_실패하면_위험_툴은_거부한다() {
+    fn rejects_risky_tools_when_ui_round_trip_fails() {
         assert_eq!(fallback_option(&req("x", "lfi_probe")), "reject");
         assert_eq!(
             fallback_option(&req_with(
@@ -647,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn 위험하지_않은_요청은_허용하되_게이트_툴은_allow_once로_남긴다() {
+    fn allows_safe_requests_but_keeps_gated_tools_at_allow_once() {
         assert_eq!(fallback_option(&req("x", "list_requests")), "allow_always");
         assert_eq!(
             fallback_option(&req_with(
@@ -660,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn url에서_host를_뽑는다() {
+    fn extracts_host_from_url() {
         assert_eq!(
             extract_target_host(&json!({ "url": "https://api.example.com/v3/order" })),
             Some("api.example.com".to_owned())
@@ -672,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn overrides_modifications_url에서도_host를_뽑는다() {
+    fn extracts_host_from_overrides_and_modifications_url_too() {
         assert_eq!(
             extract_target_host(&json!({ "overrides": { "url": "https://evil.test/x" } })),
             Some("evil.test".to_owned())
@@ -684,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn host_필드나_잘못된_url도_처리한다() {
+    fn handles_host_field_and_invalid_url() {
         assert_eq!(
             extract_target_host(&json!({ "host": "cdn.example.com" })),
             Some("cdn.example.com".to_owned())
@@ -696,7 +696,7 @@ mod tests {
     // --- Not in the TypeScript tests: JavaScript behavior the port has to keep. ---
 
     #[test]
-    fn base_url과_기본_포트와_null_url을_자바스크립트처럼_다룬다() {
+    fn handles_base_url_default_port_and_null_url_like_javascript() {
         assert_eq!(
             extract_target_host(&json!({ "baseUrl": "http://files.test:8080/static" })),
             Some("files.test:8080".to_owned())
@@ -734,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn 명령어_속_url은_따옴표와_괄호에서_끊긴다() {
+    fn url_in_command_ends_at_quotes_and_parens() {
         assert_eq!(
             extract_target_host(&json!({ "command": "c=$(curl -s 'https://q.test:8443/a b')" })),
             Some("q.test:8443".to_owned())
@@ -748,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn 최상위_null_method는_래퍼를_가리고_배열_입력은_무시한다() {
+    fn top_level_null_method_shadows_wrapper_and_array_input_is_ignored() {
         assert_eq!(
             extract_method(&json!({ "method": null, "request": { "method": "GET" } })),
             None
@@ -760,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn 셸_http_판정은_명령_위치와_줄_경계를_본다() {
+    fn shell_http_check_looks_at_command_position_and_line_boundaries() {
         for command in [
             "curl",
             "sudo curl -I https://a.test",
@@ -805,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn 건초더미는_소문자이고_빠진_필드는_빈_문자열이다() {
+    fn haystack_is_lowercase_and_missing_fields_are_empty_strings() {
         assert_eq!(
             tool_haystack(&req("MCP__X__Intruder_Run", "Title")),
             "mcp__x__intruder_run title"
@@ -823,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열이_아닌_title도_위험_툴_이름을_숨기지_못한다() {
+    fn non_string_title_cannot_hide_risky_tool_name() {
         let r = json!({
             "options": acp_options(),
             "toolCall": { "toolCallId": 7, "title": ["intruder_run"] }
@@ -834,7 +834,7 @@ mod tests {
 
     // Expected values are what the TypeScript prints for the same JSON (run with bun).
     #[test]
-    fn 문자열이_아닌_필드는_자바스크립트의_문자열_변환대로_건초더미에_들어간다() {
+    fn non_string_fields_enter_haystack_via_javascript_string_conversion() {
         let hay = |tool_call: Value| tool_haystack(&json!({ "toolCall": tool_call }));
         assert_eq!(
             hay(json!({ "toolCallId": 7, "title": ["intruder_run"] })),
@@ -870,7 +870,7 @@ mod tests {
     }
 
     #[test]
-    fn 옵션이_없거나_깨져_있어도_패닉_없이_빈_문자열이나_첫_옵션을_돌려준다() {
+    fn missing_or_broken_options_return_empty_or_first_option_without_panic() {
         for broken in [
             json!(null),
             json!("x"),
@@ -891,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn 선호_옵션_id가_비어_있으면_allow로_시작하는_다른_옵션을_고른다() {
+    fn picks_other_allow_prefixed_option_when_preferred_option_id_empty() {
         let r = json!({
             "toolCall": { "toolCallId": "x", "title": "list_requests" },
             "options": [
@@ -916,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn revb_한_번짜리_명령만_앱_자신의_일로_본다() {
+    fn only_single_revb_command_counts_as_app_own_work() {
         assert!(is_own_cli("revb list"));
         assert!(is_own_cli("  revb call list_requests '{\"limit\":5}'  "));
         assert!(is_own_cli(

@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn 스택이_없거나_거짓_값이면_펼칠_수_없다() {
+    fn cannot_expand_without_stack_or_with_falsy_stack() {
         assert!(!has_stack(None));
         for falsy in [json!(null), json!(false), json!(0), json!(0.0), json!("")] {
             assert!(!has_stack(Some(&falsy)), "{falsy}");
@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn 객체와_배열은_비어_있어도_스택으로_본다() {
+    fn treats_objects_and_arrays_as_stack_even_when_empty() {
         for truthy in [
             json!({}),
             json!([]),
@@ -337,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn 스택은_두_칸_들여쓰기와_받은_키_순서로_출력한다() {
+    fn prints_stack_with_two_space_indent_in_received_key_order() {
         let stack = json!({
             "callFrames": [{ "functionName": "boom", "url": "https://a.test/app.js", "lineNumber": 12 }],
             "async": false
@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn 스택의_숫자는_자바스크립트가_쓰는_모양으로_출력한다() {
+    fn prints_stack_numbers_the_way_javascript_writes_them() {
         // bun 의 JSON.stringify 결과와 맞춘 값들.
         for (number, expected) in [
             (json!(1.0), "1"),
@@ -377,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn 스택의_정수_키는_자바스크립트처럼_앞에_오름차순으로_온다() {
+    fn stack_integer_keys_come_first_ascending_like_javascript() {
         let stack: Value = serde_json::from_str(
             r#"{"b":1,"2":0,"1":0,"01":3,"4294967295":1,"4294967294":2,"-1":5}"#,
         )
@@ -389,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn 스택의_빈_객체와_중첩과_제어문자를_자바스크립트처럼_출력한다() {
+    fn prints_stack_empty_objects_nesting_and_control_chars_like_javascript() {
         let stack = json!({ "a": {}, "b": [], "c": [[]], "d": { "e": [1, { "f": null }] } });
         assert_eq!(
             stack_text(&stack),
@@ -406,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn 길이와_마지막_시각이_같으면_바뀌지_않은_것으로_본다() {
+    fn treats_same_length_and_last_time_as_unchanged() {
         let prev = [item(1, "a", true), item(2, "b", false)];
         assert_eq!(
             merge(&prev, vec![exception(1, "a"), exception(2, "b")]),
@@ -421,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_예외가_오면_목록을_바꾸고_펼침_상태는_자리로_이어받는다() {
+    fn new_exception_replaces_list_and_expansion_carries_over_by_position() {
         let prev = [item(1, "a", true), item(2, "b", false)];
         assert_eq!(
             merge(
@@ -437,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn 길이가_같아도_마지막_시각이_다르면_바꾼다() {
+    fn replaces_when_last_time_differs_even_with_same_length() {
         // 저장소가 가득 차 앞에서 하나 빠지고 뒤에 하나 붙은 경우. 펼침은 자리에 남는다.
         let prev = [item(1, "a", true), item(2, "b", false)];
         assert_eq!(
@@ -447,13 +447,13 @@ mod tests {
     }
 
     #[test]
-    fn 목록이_비워지면_패널도_비운다() {
+    fn empties_panel_when_list_is_emptied() {
         let prev = [item(1, "a", true)];
         assert_eq!(merge(&prev, vec![]), Some(vec![]));
     }
 
     #[test]
-    fn 예외는_원본과_같은_필드_이름으로_직렬화된다() {
+    fn exception_serializes_with_original_field_names() {
         let with_stack = RuntimeException {
             stack_trace: Some(json!({ "callFrames": [] })),
             ..exception(5, "boom")
@@ -473,7 +473,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 스택이_있는_줄만_눌러서_펼치고_접는다(cx: &mut TestAppContext) {
+    fn click_expands_and_collapses_only_rows_with_stack(cx: &mut TestAppContext) {
         let mut store = TrafficStore::default();
         store.append_exception(RuntimeException {
             stack_trace: Some(json!({ "callFrames": [{ "functionName": "boom" }] })),
@@ -497,7 +497,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 새_예외는_refresh_때_나타나고_펼친_줄은_그대로다(cx: &mut TestAppContext) {
+    fn new_exception_appears_on_refresh_and_expanded_row_stays(cx: &mut TestAppContext) {
         let store = Arc::new(Mutex::new(TrafficStore::default()));
         let (panel, cx) = cx.add_window_view(|_, cx| {
             ExceptionsPanel::new(store.clone(), Lang::En, ThemeMode::Light, cx)
@@ -521,7 +521,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 스택이_없는_줄과_없는_자리는_펼쳐지지_않는다(cx: &mut TestAppContext) {
+    fn rows_without_stack_and_missing_positions_do_not_expand(cx: &mut TestAppContext) {
         let mut store = TrafficStore::default();
         store.append_exception(exception(1, "no stack"));
         store.append_exception(RuntimeException {
@@ -541,7 +541,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 최근_100개까지만_보여준다(cx: &mut TestAppContext) {
+    fn shows_only_latest_100(cx: &mut TestAppContext) {
         let mut store = TrafficStore::default();
         for ts in 0..150 {
             store.append_exception(exception(ts, "boom"));

@@ -98,19 +98,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 영어는_12시간제_뒤에_오전_오후를_붙인다() {
+    fn english_appends_am_pm_after_12_hour_time() {
         assert_eq!(clock(15, 4, 5, Lang::En), "3:04:05\u{202f}PM");
         assert_eq!(clock(9, 30, 0, Lang::En), "9:30:00\u{202f}AM");
     }
 
     #[test]
-    fn 한국어는_오전_오후를_앞에_붙인다() {
+    fn korean_puts_am_pm_in_front() {
         assert_eq!(clock(15, 4, 5, Lang::Ko), "오후 3:04:05");
         assert_eq!(clock(9, 30, 0, Lang::Ko), "오전 9:30:00");
     }
 
     #[test]
-    fn 자정과_정오는_12시로_쓴다() {
+    fn midnight_and_noon_are_written_as_12() {
         assert_eq!(clock(0, 0, 0, Lang::En), "12:00:00\u{202f}AM");
         assert_eq!(clock(12, 0, 0, Lang::En), "12:00:00\u{202f}PM");
         assert_eq!(clock(0, 0, 0, Lang::Ko), "오전 12:00:00");
@@ -118,12 +118,12 @@ mod tests {
     }
 
     #[test]
-    fn 표현할_수_없는_시각은_자바스크립트처럼_invalid_date다() {
+    fn unrepresentable_time_is_invalid_date_like_javascript() {
         assert_eq!(format_time(u64::MAX, Lang::En), "Invalid Date");
     }
 
     #[test]
-    fn 밝은_테마와_어두운_테마의_상태색이_다르다() {
+    fn light_and_dark_themes_have_different_status_colors() {
         let light = StatusTokens::resolve(ThemeMode::Light, WindowAppearance::Dark);
         let dark = StatusTokens::resolve(ThemeMode::System, WindowAppearance::Dark);
         assert_eq!(light, StatusTokens::light());

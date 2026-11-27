@@ -152,7 +152,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 표현식을_페이지에서_평가해_값을_json으로_돌려준다() {
+    async fn evaluates_expression_in_page_and_returns_value_as_json() {
         let (browser, ctx) = eval_ctx(Ok(json!({ "title": "한글", "n": [1, 2] })));
         assert_eq!(
             call(&ConsoleEval, &ctx, json!({ "expression": "info()" })).await,
@@ -189,7 +189,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 예외와_지원하지_않는_엔진은_에러_결과다() {
+    async fn exception_and_unsupported_engine_are_error_results() {
         let (_, ctx) = eval_ctx(Err("ReferenceError: nope is not defined".to_owned()));
         assert_eq!(
             call(&ConsoleEval, &ctx, json!({ "expression": "nope" })).await,
@@ -203,7 +203,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn console_eval은_인자를_검증하고_context_id는_지원하지_않는다() {
+    async fn console_eval_validates_args_and_does_not_support_context_id() {
         let (browser, ctx) = eval_ctx(Ok(json!(1)));
         assert!(call(&ConsoleEval, &ctx, json!({})).await.is_err());
         assert!(
@@ -243,7 +243,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 콘솔_로그를_오래된_순으로_돌려준다() {
+    async fn returns_console_logs_oldest_first() {
         let ctx = ToolContext::for_tests();
         assert_eq!(
             call(&ConsoleLogs, &ctx, json!({})).await,
@@ -284,7 +284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 콘솔_로그를_since와_limit로_고른다() {
+    async fn selects_console_logs_by_since_and_limit() {
         let ctx = ToolContext::for_tests();
         {
             let mut store = lock(&ctx.traffic);
@@ -320,7 +320,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 예외는_최근_것부터_limit개를_오래된_순으로_돌려준다() {
+    async fn returns_latest_limit_exceptions_oldest_first() {
         let ctx = ToolContext::for_tests();
         {
             let mut store = lock(&ctx.traffic);
@@ -345,7 +345,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear는_콘솔_로그만_비운다() {
+    async fn clear_empties_only_console_logs() {
         let ctx = ToolContext::for_tests();
         {
             let mut store = lock(&ctx.traffic);
@@ -363,7 +363,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 핸들_조회는_인자를_검증한_뒤_지원하지_않는다고_알린다() {
+    async fn handle_lookup_validates_args_then_reports_unsupported() {
         let ctx = ToolContext::for_tests();
         assert_eq!(
             call(&ConsoleGetProps, &ctx, json!({ "handle": "@h1" })).await,

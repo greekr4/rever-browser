@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn 등록한_순서대로_나열한다() {
+    fn lists_in_registration_order() {
         let mut registry = OopifRegistry::new();
         registry.register(1, session("b", "https://b.test/"));
         registry.register(1, session("a", "https://a.test/"));
@@ -130,12 +130,12 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_대상은_빈_목록이다() {
+    fn unknown_target_has_empty_list() {
         assert!(OopifRegistry::new().list(7).is_empty());
     }
 
     #[test]
-    fn 같은_세션_id로_다시_등록하면_자리를_지킨_채_값을_바꾼다() {
+    fn reregistering_same_session_id_updates_value_in_place() {
         let mut registry = OopifRegistry::new();
         registry.register(1, session("a", "https://a.test/"));
         registry.register(1, session("b", "https://b.test/"));
@@ -148,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn 해제하면_그_세션만_빠진다() {
+    fn unregister_removes_only_that_session() {
         let mut registry = OopifRegistry::new();
         registry.register(1, session("a", "https://a.test/"));
         registry.register(1, session("b", "https://b.test/"));
@@ -157,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn 해제한_뒤_다시_등록하면_맨_뒤로_간다() {
+    fn reregistering_after_unregister_goes_last() {
         let mut registry = OopifRegistry::new();
         registry.register(1, session("a", "https://a.test/"));
         registry.register(1, session("b", "https://b.test/"));
@@ -167,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_대상이나_세션을_해제해도_아무_일_없다() {
+    fn unregistering_unknown_target_or_session_does_nothing() {
         let mut registry = OopifRegistry::new();
         registry.unregister(9, "nope");
         registry.register(1, session("a", "https://a.test/"));
@@ -177,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn 대상끼리_세션이_섞이지_않는다() {
+    fn sessions_do_not_mix_across_targets() {
         let mut registry = OopifRegistry::new();
         registry.register(1, session("a", "https://a.test/"));
         registry.register(2, session("a", "https://other.test/"));
@@ -190,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn 비우면_그_대상의_세션만_사라진다() {
+    fn clear_removes_only_that_targets_sessions() {
         let mut registry = OopifRegistry::new();
         registry.register(1, session("a", "https://a.test/"));
         registry.register(2, session("b", "https://b.test/"));
@@ -201,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn 나열한_목록은_사본이라_이후_변경이_반영되지_않는다() {
+    fn listed_sessions_are_a_copy_unaffected_by_later_changes() {
         let mut registry = OopifRegistry::new();
         registry.register(1, session("a", "https://a.test/"));
         let before = registry.list(1);
@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn 프레임_id로_url을_바꾸면_자리는_그대로고_다음_목록에_보인다() {
+    fn updating_url_by_frame_id_keeps_position_and_shows_in_next_list() {
         let mut registry = OopifRegistry::new();
         registry.register(1, session("a", ""));
         registry.register(1, session("b", "https://b.test/"));
@@ -223,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_프레임이나_대상의_url은_바꾸지_않는다() {
+    fn does_not_update_url_for_unknown_frame_or_target() {
         let mut registry = OopifRegistry::new();
         registry.register(1, session("a", "https://a.test/"));
         // The frame id is the key here, not the session id.
@@ -234,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn 프레임_id가_겹치면_먼저_등록된_세션의_url만_바꾼다() {
+    fn shared_frame_id_updates_only_first_registered_session_url() {
         let mut registry = OopifRegistry::new();
         for session_id in ["a", "b"] {
             registry.register(
@@ -252,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn json은_camel_case이고_부모_세션이_없으면_필드를_뺀다() {
+    fn json_is_camel_case_and_omits_absent_parent_session() {
         let page_child = session("s1", "https://a.test/");
         assert_eq!(
             serde_json::to_value(&page_child).unwrap(),
@@ -274,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn 부모_세션_필드가_없는_json도_읽는다() {
+    fn reads_json_without_parent_session_field() {
         let parsed: OopifSession =
             serde_json::from_str(r#"{"sessionId":"s1","frameId":"f1","url":"https://a.test/"}"#)
                 .unwrap();

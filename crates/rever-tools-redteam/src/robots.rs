@@ -136,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn 캡처된_robots_응답에서_정책을_뽑는다() {
+    fn extracts_policy_from_captured_robots_response() {
         let ctx = ToolContext::for_tests();
         capture(
             &ctx,
@@ -153,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_오리진은_가장_최근_응답이_이긴다() {
+    fn latest_response_wins_for_same_origin() {
         let ctx = ToolContext::for_tests();
         capture(
             &ctx,
@@ -177,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn 오리진이_다르면_정책도_각자_적용된다() {
+    fn each_origin_applies_its_own_policy() {
         let ctx = ToolContext::for_tests();
         capture(
             &ctx,
@@ -202,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn 실패_응답과_base64_본문은_무시한다() {
+    fn ignores_failed_responses_and_base64_bodies() {
         let ctx = ToolContext::for_tests();
         capture(
             &ctx,
@@ -231,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn robots_이외의_경로는_정책이_되지_않는다() {
+    fn paths_other_than_robots_do_not_become_policy() {
         let ctx = ToolContext::for_tests();
         capture(
             &ctx,
@@ -245,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn 정책_없는_오리진은_차단하지_않는다() {
+    fn origin_without_policy_is_not_blocked() {
         let ctx = ToolContext::for_tests();
         let notes = RobotsNotes::from_traffic(&ctx);
         assert!(!notes.disallows("http://unknown.test/anything"));

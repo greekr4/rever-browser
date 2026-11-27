@@ -662,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn 정적_리소스_숨기기는_이미지_스타일_폰트_미디어를_뺀다() {
+    fn hide_static_drops_images_styles_fonts_and_media() {
         let all = sample();
         let full: Vec<&TrafficEntry> = all.iter().collect();
         assert_eq!(
@@ -673,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn 유형_버튼은_고른_유형만_남긴다() {
+    fn type_buttons_keep_only_picked_types() {
         let all = sample();
         let full: Vec<&TrafficEntry> = all.iter().collect();
         assert_eq!(ids(&filter_entries(&full, "", &["XHR"], true)), ["api"]);
@@ -687,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn 검색은_주소와_메서드를_대소문자_없이_찾는다() {
+    fn search_matches_url_and_method_case_insensitively() {
         let all = sample();
         let full: Vec<&TrafficEntry> = all.iter().collect();
         assert_eq!(ids(&filter_entries(&full, "cart", &[], true)), ["api"]);
@@ -708,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn 세_가지_필터는_함께_적용된다() {
+    fn three_filters_apply_together() {
         let all = sample();
         let full: Vec<&TrafficEntry> = all.iter().collect();
         assert_eq!(
@@ -718,14 +718,14 @@ mod tests {
     }
 
     #[test]
-    fn 제목은_걸러진_수와_전체_수를_보여준다() {
+    fn title_shows_filtered_and_total_counts() {
         assert_eq!(count_label(0, 0), "Traffic (0)");
         assert_eq!(count_label(12, 12), "Traffic (12)");
         assert_eq!(count_label(3, 40), "Traffic (3 / 40)");
     }
 
     #[test]
-    fn 바이트는_단위를_붙여_적는다() {
+    fn bytes_are_written_with_units() {
         assert_eq!(format_bytes(0), "0B");
         assert_eq!(format_bytes(1023), "1023B");
         assert_eq!(format_bytes(1024), "1.0KB");
@@ -739,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn 상태_색은_300_미만을_성공으로_본다() {
+    fn status_color_treats_below_300_as_success() {
         let theme = Theme::dark();
         assert_eq!(status_color(None, &theme), theme.http_none);
         assert_eq!(status_color(Some(0), &theme), theme.http_none);
@@ -754,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn 질문_초안은_고른_요청을_한_줄씩_적는다() {
+    fn question_draft_lists_picked_requests_one_per_line() {
         let mut first = entry("1.1", "GET", "https://a.test/x", "XHR");
         first.status = Some(200);
         let second = entry("1.2", "POST", "https://a.test/y", "Fetch");
@@ -782,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn 처음_보는_요청은_요청_이벤트가_된다() {
+    fn unseen_request_becomes_request_event() {
         assert_eq!(
             pending_events(&stored("1"), None),
             [NetworkEvent::Request {
@@ -796,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn 이미_끝난_요청은_요청_응답_완료가_차례로_나온다() {
+    fn finished_request_emits_request_response_and_finished_in_order() {
         let mut done = stored("1");
         done.status = Some(201);
         done.mime_type = Some("application/json".into());
@@ -824,7 +824,7 @@ mod tests {
     }
 
     #[test]
-    fn 이미_반영한_내용은_다시_보내지_않는다() {
+    fn does_not_resend_already_applied_content() {
         let mut done = stored("1");
         done.status = Some(200);
         done.completed_at = Some(1250);
@@ -845,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn 캡처_저장소를_읽어_목록_상태를_맞춘다() {
+    fn syncs_list_state_from_capture_store() {
         let mut store = TrafficStore::default();
         let patch = |id: &str, url: &str, kind: &str| RequestPatch {
             request_id: id.into(),
@@ -894,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn 오백_개를_넘는_캡처도_최근_오백_개로_맞춘다() {
+    fn syncs_capture_over_500_entries_to_latest_500() {
         let mut store = TrafficStore::default();
         for i in 0..MAX_ENTRIES + 20 {
             store.upsert(
@@ -1010,9 +1010,7 @@ mod tests {
     ];
 
     #[gpui::test]
-    fn 행을_누르면_상세가_열리고_같은_행을_다시_누르면_닫힌다(
-        cx: &mut TestAppContext,
-    ) {
+    fn clicking_row_opens_detail_and_clicking_it_again_closes_it(cx: &mut TestAppContext) {
         let mut t = open(&FOUR, cx);
         assert_eq!(t.visible(), ["doc", "api", "js"]);
         t.click("traffic-row-0");
@@ -1025,7 +1023,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 체크박스는_선택만_바꾸고_상세를_열지_않는다(cx: &mut TestAppContext) {
+    fn checkbox_changes_only_selection_without_opening_detail(cx: &mut TestAppContext) {
         let mut t = open(&FOUR, cx);
         t.click("traffic-check-0");
         assert_eq!(t.selected(), ["doc"]);
@@ -1038,7 +1036,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 시프트를_누른_체크는_사이의_행을_모두_고른다(cx: &mut TestAppContext) {
+    fn shift_check_selects_every_row_in_between(cx: &mut TestAppContext) {
         let mut t = open(&FOUR, cx);
         t.click("traffic-check-0");
         let last = t.center("traffic-check-2");
@@ -1049,7 +1047,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 체크박스_칸과_리피터_버튼은_상세를_열지_않는다(cx: &mut TestAppContext) {
+    fn checkbox_cell_and_repeater_button_do_not_open_detail(cx: &mut TestAppContext) {
         let mut t = open(&FOUR, cx);
         // Beside the checkbox, still inside its cell.
         let row = t.cx.debug_bounds("traffic-row-1").unwrap();
@@ -1069,7 +1067,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 유형_버튼과_정적_숨김은_보이는_행을_바꾼다(cx: &mut TestAppContext) {
+    fn type_buttons_and_hide_static_change_visible_rows(cx: &mut TestAppContext) {
         let mut t = open(&FOUR, cx);
         t.click("XHR");
         assert_eq!(t.visible(), ["api"]);
@@ -1086,7 +1084,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 검색창에_입력하면_목록이_걸러진다(cx: &mut TestAppContext) {
+    fn typing_in_search_box_filters_list(cx: &mut TestAppContext) {
         let mut t = open(&FOUR, cx);
         t.click("traffic-search");
         t.cx.simulate_input("SHOP");
@@ -1098,9 +1096,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 질문하기는_고른_요청으로_초안을_내보내고_선택을_비운다(
-        cx: &mut TestAppContext,
-    ) {
+    fn ask_sends_draft_of_picked_requests_and_clears_selection(cx: &mut TestAppContext) {
         let mut t = open(&FOUR, cx);
         assert!(t.cx.debug_bounds("traffic-ask").is_none());
         t.click("traffic-check-2");
@@ -1122,7 +1118,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 선택_막대의_지우기는_선택만_비운다(cx: &mut TestAppContext) {
+    fn selection_bar_clear_empties_only_selection(cx: &mut TestAppContext) {
         let mut t = open(&FOUR, cx);
         t.click("traffic-check-0");
         t.click("traffic-clear-selection");
@@ -1132,7 +1128,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 지우기는_목록과_캡처_저장소를_함께_비운다(cx: &mut TestAppContext) {
+    fn clear_empties_list_and_capture_store_together(cx: &mut TestAppContext) {
         let mut t = open(&FOUR, cx);
         t.click("traffic-check-0");
         t.click("traffic-row-1");
@@ -1147,7 +1143,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 새_트래픽은_refresh_때_나타난다(cx: &mut TestAppContext) {
+    fn new_traffic_appears_on_refresh(cx: &mut TestAppContext) {
         let mut t = open(&FOUR, cx);
         {
             let mut store = t.store.lock().unwrap();
@@ -1175,7 +1171,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 오백_행이어도_화면에_보이는_행만_만든다(cx: &mut TestAppContext) {
+    fn builds_only_visible_rows_even_with_500_rows(cx: &mut TestAppContext) {
         let requests: Vec<(String, String)> = (0..MAX_ENTRIES)
             .map(|i| (format!("r{i}"), format!("https://a.test/{i}")))
             .collect();

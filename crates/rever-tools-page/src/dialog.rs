@@ -131,7 +131,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn 페이지가_기록한_다이얼로그_내역을_돌려준다() {
+    async fn returns_dialog_history_recorded_by_page() {
         let history = r#"[{"type":"alert","message":"hi","ts":1}]"#;
         let (browser, ctx) = context(FakeBrowser::answering([Ok(json!(history))]));
         assert_eq!(
@@ -158,7 +158,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 페이지_내역을_읽지_못하면_빈_목록으로_답한다() {
+    async fn answers_with_empty_list_when_page_history_unreadable() {
         let empty = "{\n  \"autoDismiss\": true,\n  \"cdpHistory\": [],\n  \"pageHistory\": []\n}";
         for answer in [
             Err("no page".to_owned()),
@@ -174,7 +174,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn limit은_1에서_200_사이의_정수만_받는다() {
+    async fn limit_accepts_only_integers_from_1_to_200() {
         let (browser, ctx) = context(FakeBrowser::default());
         for (limit, issue) in [
             (json!(0), too_small("limit")),
@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 안전한_정수_범위를_벗어난_limit은_두_가지_문제를_함께_알린다() {
+    async fn limit_outside_safe_integer_range_reports_both_issues() {
         let (_, ctx) = context(FakeBrowser::default());
         let note = "Integers must be within the safe integer range.";
         assert_eq!(
@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 자동_닫기_전환은_인자를_검사한_뒤_지원하지_않는다고_알린다() {
+    async fn auto_dismiss_toggle_validates_args_then_reports_unsupported() {
         let (_, ctx) = context(FakeBrowser::default());
         for (args, received) in [
             (json!({}), "undefined"),
@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 네이티브_내역_지우기는_지원하지_않는다고_알린다() {
+    async fn clearing_native_history_reports_unsupported() {
         let (_, ctx) = context(FakeBrowser::default());
         assert_eq!(
             call(&DialogClearHistory, &ctx, json!({})).await,
@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 오버라이드를_현재_페이지에_다시_주입한다() {
+    async fn reinjects_override_into_current_page() {
         let (browser, ctx) = context(FakeBrowser::answering([Ok(json!("ok"))]));
         assert_eq!(
             call(&DialogInjectOverride, &ctx, json!({})).await,
@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 주입이_실패하면_엔진의_오류를_그대로_돌려준다() {
+    async fn returns_engine_error_as_is_when_injection_fails() {
         let (_, ctx) = context(FakeBrowser::answering([
             Err("the tab is closed".to_owned()),
         ]));

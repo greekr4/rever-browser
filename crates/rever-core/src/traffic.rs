@@ -677,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_요청은_기본값으로_저장되고_최신순으로_나온다() {
+    fn new_requests_are_stored_with_defaults_and_listed_newest_first() {
         let mut store = TrafficStore::default();
         store.upsert(request("a", "https://a.test:8443/x", "GET"), 100);
         store.upsert(request("b", "https://b.test/y", "POST"), 200);
@@ -696,7 +696,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_id로_다시_넣으면_필드를_병합한다() {
+    fn reinserting_same_id_merges_fields() {
         let mut store = TrafficStore::default();
         store.upsert(request("a", "https://a.test/login", "POST"), 100);
         store.upsert(
@@ -719,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn 항목이_상한을_넘으면_가장_오래된_것부터_버린다() {
+    fn drops_oldest_first_when_entries_exceed_cap() {
         let mut store = TrafficStore::default();
         for i in 0..MAX_ENTRIES + 3 {
             store.upsert(
@@ -743,7 +743,7 @@ mod tests {
     // The TypeScript cap is `responseBody.length`, so Hangul (3 bytes, 1 unit)
     // reaches it three times later than a byte count would.
     #[test]
-    fn 본문_상한은_utf16_단위로_센다() {
+    fn body_cap_counts_utf16_units() {
         let mut store = TrafficStore::default();
         store.upsert(body("under", "가".repeat(MAX_BODY_CHARS / 3 + 10)), 1);
         let under = store.get("under").unwrap();
@@ -763,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn 상한이_서로게이트_쌍_중간에_걸리면_글자_경계에서_자른다() {
+    fn cuts_at_char_boundary_when_cap_falls_inside_surrogate_pair() {
         let mut store = TrafficStore::default();
         // 1 + 2n units: the cap lands inside a pair. JavaScript keeps the lone
         // half (length = cap); here the whole pair goes.
@@ -778,7 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn 전체_본문_예산도_utf16_단위로_센다() {
+    fn total_body_budget_also_counts_utf16_units() {
         let mut store = TrafficStore::default();
         store.upsert(body("a", "가나다".into()), 1);
         assert_eq!(store.total_body_bytes, 3);
@@ -789,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트_메서드_since_필터가_적용된다() {
+    fn applies_host_method_and_since_filters() {
         let mut store = TrafficStore::default();
         store.upsert(request("a", "https://api.a.test/1", "GET"), 100);
         store.upsert(request("b", "https://api.a.test/2", "POST"), 200);
@@ -833,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn before_커서는_경계_항목을_다시_포함하지_않는다() {
+    fn before_cursor_does_not_include_boundary_entry_again() {
         let mut store = TrafficStore::default();
         // 같은 밀리초에 세 건: 경계(b)보다 먼저 들어온 a만 다음 페이지에 나와야 한다.
         for id in ["a", "b", "c"] {
@@ -853,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn 텍스트_본문은_그대로_나머지는_base64로_저장한다() {
+    fn stores_text_bodies_as_is_and_others_as_base64() {
         assert_eq!(
             encode_body(b"{\"n\":1}", "application/json"),
             ("{\"n\":1}".into(), false)
@@ -872,7 +872,7 @@ mod tests {
     }
 
     #[test]
-    fn 헤더는_캡처_순서로_직렬화되고_필드는_타입스크립트_순서를_따른다() {
+    fn headers_serialize_in_capture_order_and_fields_follow_typescript_order() {
         let mut store = TrafficStore::default();
         store.upsert(
             RequestPatch {
@@ -889,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn 서보의_요청_종류를_cdp_리소스_타입으로_바꾼다() {
+    fn maps_servo_request_kinds_to_cdp_resource_types() {
         assert_eq!(resource_type_of("None"), "XHR");
         assert_eq!(resource_type_of("Style"), "Stylesheet");
         assert_eq!(resource_type_of("Document"), "Document");
@@ -897,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn url에서_호스트를_뽑는다() {
+    fn extracts_host_from_url() {
         assert_eq!(host_of("https://user:pw@a.test:8443/p?q#f"), "a.test:8443");
         assert_eq!(host_of("data:text/plain,hi"), "");
     }
@@ -1027,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_항목을_기본값으로_만든다() {
+    fn creates_new_entry_with_defaults() {
         let mut store = TrafficStore::default();
         store.upsert(patch("r1", "https://a.com/x", "a.com"), NOW);
         let r = store.get("r1").unwrap();
@@ -1037,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn 기존_항목을_바꾸지_않고_필드를_병합한다() {
+    fn merges_fields_without_replacing_existing_entry() {
         let mut store = TrafficStore::default();
         store.upsert(
             RequestPatch {
@@ -1062,12 +1062,12 @@ mod tests {
     }
 
     #[test]
-    fn 최신순으로_돌려준다() {
+    fn returns_newest_first() {
         assert_eq!(ids(&seeded(), ListFilter::default()), ["r3", "r2", "r1"]);
     }
 
     #[test]
-    fn limit을_지킨다() {
+    fn respects_limit() {
         let filter = ListFilter {
             limit: Some(2),
             ..Default::default()
@@ -1076,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트_부분_문자열로_거른다() {
+    fn filters_by_host_substring() {
         let filter = ListFilter {
             host: Some("a.com".into()),
             ..Default::default()
@@ -1085,7 +1085,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_id로_거른다() {
+    fn filters_by_tab_id() {
         let mut store = seeded();
         store.upsert(
             RequestPatch {
@@ -1104,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn 메서드로_대소문자_구분_없이_거른다() {
+    fn filters_by_method_case_insensitively() {
         let filter = ListFilter {
             method_or_type: Some("post".into()),
             ..Default::default()
@@ -1113,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn 리소스_타입으로_거른다() {
+    fn filters_by_resource_type() {
         let filter = ListFilter {
             method_or_type: Some("script".into()),
             ..Default::default()
@@ -1122,7 +1122,7 @@ mod tests {
     }
 
     #[test]
-    fn since_시각으로_거른다() {
+    fn filters_by_since_time() {
         let filter = ListFilter {
             since: Some(250),
             ..Default::default()
@@ -1135,7 +1135,7 @@ mod tests {
     // boundary ms — HAR entries carry no requestId, so a caller paging by
     // timestamp alone can't name the boundary and would lose same-ms siblings.
     #[test]
-    fn before만_주면_경계_밀리초의_항목을_포함한다() {
+    fn before_alone_includes_entries_at_boundary_ms() {
         let filter = ListFilter {
             before: Some(300),
             ..Default::default()
@@ -1152,12 +1152,12 @@ mod tests {
     }
 
     #[test]
-    fn before와_before_id는_경계_항목을_빼서_페이지가_전진한다() {
+    fn before_and_before_id_exclude_boundary_so_page_advances() {
         assert_eq!(ids(&seeded(), cursor(300, "r3")), ["r2", "r1"]);
     }
 
     #[test]
-    fn before와_before_id는_경계보다_오래된_같은_밀리초_항목을_남긴다() {
+    fn before_and_before_id_keep_same_ms_entries_older_than_boundary() {
         let mut store = seeded();
         store.upsert(
             typed("r4", "https://c.com/4", "c.com", "GET", "XHR", 300),
@@ -1173,12 +1173,12 @@ mod tests {
     }
 
     #[test]
-    fn 가장_오래된_항목이_경계면_빈_목록이라_페이징이_끝난다() {
+    fn oldest_entry_as_boundary_gives_empty_list_ending_paging() {
         assert!(ids(&seeded(), cursor(100, "r1")).is_empty());
     }
 
     #[test]
-    fn before와_since를_함께_주면_구간을_고른다() {
+    fn before_with_since_selects_a_range() {
         let filter = ListFilter {
             since: Some(150),
             before: Some(299),
@@ -1188,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    fn 모든_항목보다_이른_before는_빈_목록이다() {
+    fn before_earlier_than_all_entries_is_empty_list() {
         let filter = ListFilter {
             before: Some(50),
             ..Default::default()
@@ -1197,14 +1197,14 @@ mod tests {
     }
 
     #[test]
-    fn 밀려난_before_id는_그_id만_제외한다() {
+    fn evicted_before_id_excludes_only_that_id() {
         // The boundary entry is gone from the store — same-ms siblings can't be
         // ordered against it, so they're kept and the caller dedupes.
         assert_eq!(ids(&seeded(), cursor(300, "gone")), ["r3", "r2", "r1"]);
     }
 
     #[test]
-    fn 상한을_넘는_본문은_잘라내고_표시한다() {
+    fn truncates_and_marks_body_over_cap() {
         let mut store = TrafficStore::default();
         store.upsert(
             RequestPatch {
@@ -1222,7 +1222,7 @@ mod tests {
     }
 
     #[test]
-    fn 보통_본문은_그대로_둔다() {
+    fn leaves_normal_body_as_is() {
         let mut store = TrafficStore::default();
         store.upsert(
             RequestPatch {
@@ -1237,7 +1237,7 @@ mod tests {
     }
 
     #[test]
-    fn 항목이_500건을_넘으면_가장_오래된_것을_버린다() {
+    fn drops_oldest_when_entries_exceed_500() {
         let mut store = TrafficStore::default();
         for i in 0..510 {
             store.upsert(
@@ -1260,7 +1260,7 @@ mod tests {
     }
 
     #[test]
-    fn 프레임을_요청별로_쌓고_since로_거른다() {
+    fn stores_frames_per_request_and_filters_by_since() {
         let mut store = TrafficStore::default();
         store.append_ws_frame("ws1", frame(WsDirection::Sent, "a", 10));
         store.append_ws_frame("ws1", frame(WsDirection::Received, "b", 20));
@@ -1275,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn 요청별_프레임_수를_제한해_오래_열린_소켓이_무한히_커지지_않는다() {
+    fn caps_frames_per_request_so_long_lived_sockets_do_not_grow_unbounded() {
         let mut store = TrafficStore::default();
         for i in 0..2100 {
             store.append_ws_frame("wsCap", frame(WsDirection::Received, &format!("f{i}"), i));
@@ -1287,7 +1287,7 @@ mod tests {
     }
 
     #[test]
-    fn 요청이_링_버퍼에서_밀려나면_프레임도_버린다() {
+    fn drops_frames_when_request_is_evicted_from_ring_buffer() {
         let mut store = TrafficStore::default();
         store.upsert(
             RequestPatch {
@@ -1314,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn 트래픽을_지우면_프레임도_모두_지운다() {
+    fn clearing_traffic_also_clears_all_frames() {
         let mut store = TrafficStore::default();
         store.upsert(
             RequestPatch {
@@ -1329,7 +1329,7 @@ mod tests {
     }
 
     #[test]
-    fn 콘솔_로그를_쌓고_since로_거른다() {
+    fn stores_console_logs_and_filters_by_since() {
         let mut store = TrafficStore::default();
         store.append_console(console(10, "log", "one"));
         store.append_console(console(20, "warn", "two"));
@@ -1345,7 +1345,7 @@ mod tests {
     }
 
     #[test]
-    fn 콘솔_링_버퍼는_1000건으로_제한된다() {
+    fn console_ring_buffer_is_capped_at_1000() {
         let mut store = TrafficStore::default();
         for i in 0..1050 {
             store.append_console(console(i, "log", &format!("m{i}")));
@@ -1356,7 +1356,7 @@ mod tests {
     }
 
     #[test]
-    fn 예외를_쌓고_200건으로_제한한다() {
+    fn stores_exceptions_capped_at_200() {
         let mut store = TrafficStore::default();
         for i in 0..250 {
             store.append_exception(RuntimeException {
@@ -1374,7 +1374,7 @@ mod tests {
     // header block arrives in responseReceivedExtraInfo in either order.
 
     #[test]
-    fn extra_info가_response_received보다_먼저_와도_병합한다() {
+    fn merges_extra_info_arriving_before_response_received() {
         let mut store = TrafficStore::default();
         store.upsert(patch("r1", "https://a.com/", "a.com"), NOW);
         store.merge_extra_response_headers("r1", extra(), 200);
@@ -1391,7 +1391,7 @@ mod tests {
     }
 
     #[test]
-    fn extra_info가_response_received보다_나중에_와도_병합한다() {
+    fn merges_extra_info_arriving_after_response_received() {
         let mut store = TrafficStore::default();
         store.upsert(
             RequestPatch {
@@ -1414,13 +1414,13 @@ mod tests {
     }
 
     #[test]
-    fn 버퍼에_extra_info가_없는_요청은_none을_돌려준다() {
+    fn returns_none_for_request_without_buffered_extra_info() {
         let mut store = TrafficStore::default();
         assert_eq!(store.take_pending_extra_response_headers("nope", 200), None);
     }
 
     #[test]
-    fn 원본_extra_info_블록이_이벤트_헤더_맵을_이긴다() {
+    fn raw_extra_info_block_wins_over_event_header_map() {
         let mut store = TrafficStore::default();
         store.upsert(
             RequestPatch {
@@ -1438,7 +1438,7 @@ mod tests {
     }
 
     #[test]
-    fn 리다이렉트_홉의_extra_info를_최종_응답에_흘리지_않고_버린다() {
+    fn discards_redirect_hop_extra_info_instead_of_leaking_into_final_response() {
         // Redirect hops share the requestId: /login 302 (Set-Cookie: hop=REDIRECT)
         // followed by /home 200 (Set-Cookie: hop=FINAL). The 302's raw block must
         // never land on the 200's stored headers.
@@ -1459,7 +1459,7 @@ mod tests {
     }
 
     #[test]
-    fn 상태_코드가_맞지_않는_버퍼된_리다이렉트_블록을_버린다() {
+    fn discards_buffered_redirect_block_with_mismatched_status() {
         // A 302's ExtraInfo buffered after the redirect requestWillBeSent (or
         // without one being observed) is still rejected by the status check.
         let mut store = TrafficStore::default();
@@ -1471,7 +1471,7 @@ mod tests {
     }
 
     #[test]
-    fn 최종_응답_뒤에_늦게_온_리다이렉트_홉_extra_info를_버린다() {
+    fn discards_redirect_hop_extra_info_arriving_after_final_response() {
         let mut store = TrafficStore::default();
         store.upsert(
             RequestPatch {
@@ -1489,7 +1489,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_request_id의_인증_재시도에서_최종_응답_헤더를_지킨다() {
+    fn keeps_final_response_headers_on_auth_retry_with_same_request_id() {
         // HTTP auth challenges reuse the requestId without redirectResponse:
         // 401 → 200. The 200's ExtraInfo can land while the stored status is
         // still 401 — it must not be dropped as a stale redirect hop.
@@ -1510,7 +1510,7 @@ mod tests {
     }
 
     #[test]
-    fn 가져온_항목은_get으로_찾을_수_있다() {
+    fn imported_entries_can_be_found_with_get() {
         let mut store = TrafficStore::default();
         store.import_requests(vec![imp("har:a:0")]);
         assert_eq!(
@@ -1520,7 +1520,7 @@ mod tests {
     }
 
     #[test]
-    fn list는_기본으로_실시간_캡처만_source로_가져온_것과_전체를_고른다() {
+    fn list_defaults_to_live_capture_and_source_selects_imported_or_all() {
         let mut store = TrafficStore::default();
         store.upsert(
             typed("live-1", "https://x.io/live", "x.io", "GET", "Fetch", 5),
@@ -1539,7 +1539,7 @@ mod tests {
     }
 
     #[test]
-    fn 가져온_항목은_5000건을_넘으면_오래된_것부터_지운다() {
+    fn imported_entries_over_5000_drop_oldest_first() {
         let mut store = TrafficStore::default();
         store.import_requests((0..5_001).map(|i| imp(&format!("har:b:{i}"))).collect());
         assert!(store.get("har:b:0").is_none());
@@ -1547,7 +1547,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_imports는_가져온_항목만_지운다() {
+    fn clear_imports_removes_only_imported_entries() {
         let mut store = TrafficStore::default();
         store.upsert(typed("live-2", "u", "x.io", "GET", "Fetch", 1), NOW);
         store.import_requests(vec![imp("har:c:0")]);

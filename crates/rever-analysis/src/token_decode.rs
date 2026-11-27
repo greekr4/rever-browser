@@ -165,7 +165,7 @@ mod tests {
     // ── cases of src/main/mcp/pure-helpers.test.ts ──────────────────────────
 
     #[test]
-    fn jwt를_디코딩하고_만료를_표시한다() {
+    fn decodes_jwt_and_marks_expiry() {
         // {"alg":"HS256"} . {"sub":"1","exp":1} . sig  → exp far in the past
         let header = decode_base64_url("eyJhbGciOiJIUzI1NiJ9");
         assert_eq!(try_parse_json(&header).unwrap()["alg"], "HS256");
@@ -176,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn base64_json과_url_인코딩된_json을_디코딩한다() {
+    fn decodes_base64_json_and_url_encoded_json() {
         assert_eq!(decode_token("eyJhIjoxfQ==", EXP_MS)["type"], "base64-json");
         assert_eq!(
             decode_token("%7B%22a%22%3A1%7D", EXP_MS)["type"],
@@ -185,12 +185,12 @@ mod tests {
     }
 
     #[test]
-    fn 알_수_없는_값은_unknown으로_돌려준다() {
+    fn returns_unknown_for_unrecognized_value() {
         assert_eq!(decode_token("???", EXP_MS)["type"], "unknown");
     }
 
     #[test]
-    fn 숫자_exp가_없는_페이로드는_만료_표기가_없다() {
+    fn payload_without_numeric_exp_has_no_expiry_note() {
         assert_eq!(
             format_expiry(&json!({"sub": "1"}), EXP_MS).as_deref(),
             Some("")
@@ -200,7 +200,7 @@ mod tests {
     // ── not in the TypeScript suite ─────────────────────────────────────────
 
     #[test]
-    fn base64와_base64url을_패딩_유무와_상관없이_디코딩한다() {
+    fn decodes_base64_and_base64url_with_or_without_padding() {
         assert_eq!(decode_base64_url("aGVsbG8gd29ybGQ"), "hello world");
         assert_eq!(decode_base64_url("aGVsbG8gd29ybGQ="), "hello world");
         assert_eq!(decode_base64_url("aMOpbGxvfn4_"), "héllo~~?");
@@ -209,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn base64_디코딩은_node처럼_관대하다() {
+    fn base64_decoding_is_lenient_like_node() {
         // Reference values from Node's Buffer.from(…, 'base64').
         assert_eq!(decode_base64_url("ab=cd"), "i");
         assert_eq!(decode_base64_url("aGVs bG8"), "hello");
@@ -221,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn json이_아니면_파싱_결과가_없다() {
+    fn non_json_has_no_parse_result() {
         assert_eq!(try_parse_json(r#"{"a":1}"#), Some(json!({"a": 1})));
         assert_eq!(try_parse_json("null"), Some(Value::Null));
         assert_eq!(try_parse_json("{oops"), None);
@@ -229,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn 날짜를_자바스크립트_iso_형식으로_쓴다() {
+    fn writes_dates_in_javascript_iso_format() {
         // Reference values from new Date(ms).toISOString().
         assert_eq!(
             to_iso_string(1.7e12).as_deref(),
@@ -264,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn 만료_시각을_적고_지났으면_expired를_붙인다() {
+    fn writes_expiry_time_and_appends_expired_once_past() {
         let payload = json!({"exp": 1_700_000_000});
         assert_eq!(
             format_expiry(&payload, EXP_MS - 1).as_deref(),
@@ -282,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn exp가_숫자가_아니면_만료_표기가_없다() {
+    fn no_expiry_note_when_exp_is_not_a_number() {
         for payload in [
             json!({"exp": "soon"}),
             json!({}),
@@ -296,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn jwt의_헤더와_페이로드를_디코딩한다() {
+    fn decodes_jwt_header_and_payload() {
         let token = format!("  {HEADER}.{EXP_PAYLOAD}.c2ln\n");
         let out = decode_token(&token, EXP_MS + 1);
         assert_eq!(
@@ -319,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn 점_세_조각이어도_json이_아니면_jwt가_아니다() {
+    fn three_dot_parts_without_json_are_not_jwt() {
         assert_eq!(decode_token("a.b.c", 0)["type"], "unknown");
         // Header decodes to the falsy JSON value 0 ("MA").
         assert_eq!(
@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn 날짜로_만들_수_없는_exp의_jwt는_다음_판별로_넘어간다() {
+    fn jwt_with_exp_not_convertible_to_date_falls_through_to_next_check() {
         // {"exp":1e20}: toISOString throws in the TypeScript and the catch falls through.
         let out = decode_token(&format!("{HEADER}.eyJleHAiOjFlMjB9.sig"), 0);
         assert_eq!(out["type"], "unknown");
@@ -341,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn url_인코딩된_json과_문자열을_구분한다() {
+    fn distinguishes_url_encoded_json_from_strings() {
         let out = decode_token("%7B%22a%22%3A1%7D", 0);
         assert_eq!(
             out.to_string(),
@@ -357,13 +357,13 @@ mod tests {
     }
 
     #[test]
-    fn 잘못된_퍼센트_인코딩은_다음_판별로_넘어간다() {
+    fn invalid_percent_encoding_falls_through_to_next_check() {
         assert_eq!(decode_token("100%", 0)["type"], "unknown");
         assert_eq!(decode_token("%E0%A4%A", 0)["type"], "unknown");
     }
 
     #[test]
-    fn base64_json과_base64_문자열을_구분한다() {
+    fn distinguishes_base64_json_from_base64_strings() {
         let out = decode_token("eyJhIjoxfQ==", 0);
         assert_eq!(
             out.to_string(),
@@ -379,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn 출력할_수_없는_base64는_hex나_unknown으로_넘어간다() {
+    fn unprintable_base64_falls_through_to_hex_or_unknown() {
         // Decodes to bytes that are not printable ASCII, and is not hex.
         assert_eq!(decode_token("-_-_", 0)["type"], "unknown");
         // Shorter than four characters never counts as base64.
@@ -387,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn 짝수_길이의_hex를_디코딩한다() {
+    fn decodes_even_length_hex() {
         // Reference values from the TypeScript under Node; bytes that are not
         // UTF-8 become U+FFFD.
         let cases = [
@@ -412,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn 참_거짓_판정이_갈리는_json_값을_타입스크립트처럼_분류한다() {
+    fn classifies_json_values_with_differing_truthiness_like_typescript() {
         // Reference values from the TypeScript's decodeToken.
         let cases = [
             // {} and [] are truthy: a JWT of empty objects is still a JWT.
@@ -457,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn 앞뒤_공백은_자바스크립트_기준으로_걷어낸다() {
+    fn trims_surrounding_whitespace_by_javascript_rules() {
         assert_eq!(decode_token("\u{feff} abc \u{a0}", 0)["raw"], "abc");
     }
 }

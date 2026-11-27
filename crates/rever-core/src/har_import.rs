@@ -407,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn chrome_har_항목을_stored_request로_바꾼다() {
+    fn converts_chrome_har_entry_to_stored_request() {
         let result = har_to_entries(&har(vec![chrome_entry()]), "imp1").unwrap();
         assert!(result.skipped.is_empty());
         assert_eq!(result.creator.as_deref(), Some("WebInspector 537"));
@@ -443,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn resource_type이_없으면_mime_type으로_종류를_추정한다() {
+    fn guesses_kind_from_mime_type_without_resource_type() {
         let kinds: Vec<String> = [
             "application/javascript",
             "text/html",
@@ -480,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn url이_잘못된_항목은_건너뛰고_이유와_순번을_보고한다() {
+    fn skips_entries_with_bad_url_and_reports_reason_and_index() {
         let request = with(chrome_entry()["request"].clone(), "url", json!("not a url"));
         let bad = with(chrome_entry(), "request", request);
         let result = har_to_entries(&har(vec![bad, chrome_entry()]), "i").unwrap();
@@ -500,14 +500,14 @@ mod tests {
     }
 
     #[test]
-    fn time이_음수면_completed_at을_두지_않는다() {
+    fn negative_time_leaves_completed_at_unset() {
         let entry = with(chrome_entry(), "time", json!(-1));
         let result = har_to_entries(&har(vec![entry]), "i").unwrap();
         assert_eq!(result.entries[0].completed_at, None);
     }
 
     #[test]
-    fn har가_아니면_에러를_돌려준다() {
+    fn returns_error_when_not_har() {
         for not_har in [json!({ "foo": 1 }), Value::Null] {
             let error = har_to_entries(&not_har, "i").unwrap_err();
             assert!(error.to_string().contains("not a HAR"));
@@ -515,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn har_export의_헤더_형식과_왕복해도_같다() {
+    fn round_trips_with_har_export_header_format() {
         let record = headers([("set-cookie", "a=1\nb=2"), ("accept", "*/*")]);
         // har-build.ts's toHeaders(): one HAR header per '\n'-separated line.
         let exported: Vec<Value> = record
@@ -537,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn e2e용_실제_픽스처_shop_api_har를_그대로_가져온다() {
+    fn imports_real_e2e_fixture_shop_api_har_as_is() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../test-fixtures/har/shop-api.har"
@@ -577,7 +577,7 @@ mod tests {
     // were taken from running the TypeScript on the same inputs.
 
     #[test]
-    fn creator는_이름이_있을_때만_버전과_함께_적는다() {
+    fn writes_creator_with_version_only_when_it_has_a_name() {
         let creator = |creator: Value| {
             let har = json!({ "log": { "creator": creator, "entries": [] } });
             har_to_entries(&har, "i").unwrap().creator
@@ -596,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn 형식이_어긋난_항목도_타입스크립트와_같은_값을_낸다() {
+    fn malformed_entries_give_same_values_as_typescript() {
         let entry = json!({
             "startedDateTime": "garbage",
             "time": 0,
@@ -664,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트는_url_객체의_host와_같다() {
+    fn host_matches_url_object_host() {
         let host = |url: &str| {
             let entry = json!({ "request": { "url": url } });
             let result = har_to_entries(&json!({ "log": { "entries": [entry] } }), "i").unwrap();
@@ -681,7 +681,7 @@ mod tests {
     // The date parser is hand-written here, so its
     // expectations are pinned against values taken from Node's Date.parse.
     #[test]
-    fn 날짜_파서는_date_parse와_같은_값을_낸다() {
+    fn date_parser_gives_same_values_as_date_parse() {
         assert_eq!(
             parse_iso_ms("2026-10-08T01:02:03.000Z"),
             Some(1_791_421_323_000)

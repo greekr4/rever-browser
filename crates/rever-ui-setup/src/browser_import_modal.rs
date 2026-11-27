@@ -497,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn 맥에서_한_번도_닫지_않았을_때만_처음부터_열려_있다() {
+    fn starts_open_only_on_mac_when_never_dismissed() {
         let storage = MemoryStorage::new();
         assert!(initially_open(&storage, true));
         assert!(!initially_open(&storage, false));
@@ -509,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn 기본_프로필은_default이고_없으면_첫_프로필이다() {
+    fn default_profile_is_default_or_else_first_profile() {
         assert_eq!(
             default_profile(Some(&browser(&["Profile 1", "Default"]))),
             "Default"
@@ -523,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn 성공하면_가져온_쿠키_수를_천_단위로_끊어_보여준다() {
+    fn success_shows_imported_cookie_count_with_thousands_separators() {
         assert_eq!(
             import_outcome(imported(12_345, 0), Lang::En),
             ImportOutcome {
@@ -538,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn 복호화하지_못한_쿠키가_있으면_그_수를_뒤에_붙인다() {
+    fn appends_count_of_undecryptable_cookies() {
         assert_eq!(
             import_outcome(imported(980, 1_204), Lang::En).text,
             "Imported 980 cookies · 1,204 could not be decrypted and were skipped"
@@ -546,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn 실패는_오류_문구를_그대로_보여주고_없으면_기본_문구를_쓴다() {
+    fn failure_shows_error_text_as_is_or_default_text() {
         let failed = |error: Option<&str>| {
             import_outcome(
                 Ok(BrowserImportResult {
@@ -571,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn 호출_자체가_실패하면_그_메시지를_보여준다() {
+    fn shows_message_when_call_itself_fails() {
         assert_eq!(
             import_outcome(Err("IPC channel closed".to_owned()), Lang::Ko),
             ImportOutcome {
@@ -649,7 +649,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 이미_제안을_닫았으면_처음에는_열리지_않는다(cx: &mut TestAppContext) {
+    fn does_not_start_open_when_offer_already_dismissed(cx: &mut TestAppContext) {
         let fixture = fixture(two_browsers());
         let (host, storage) = (fixture.host.clone(), fixture.storage.clone());
         let (modal, _, cx) = stage(cx, move |_| BrowserImportModal::new(host, storage, look()));
@@ -659,9 +659,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 온보딩이_끝날_때까지는_열려_있어도_보이지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn stays_hidden_while_open_until_onboarding_ends(cx: &mut TestAppContext) {
         let fixture = fixture(two_browsers());
         fixture.host.onboarded.set(false);
         let (modal, presses, cx) = modal(&fixture, cx);
@@ -679,9 +677,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 열리면_첫_브라우저와_그_default_프로필이_골라져_있다(
-        cx: &mut TestAppContext,
-    ) {
+    fn opens_with_first_browser_and_its_default_profile_selected(cx: &mut TestAppContext) {
         let fixture = fixture(two_browsers());
         let (modal, presses, cx) = modal(&fixture, cx);
         modal.read_with(cx, |modal, _| {
@@ -698,9 +694,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 브라우저를_바꾸면_프로필도_그_브라우저의_기본으로_바뀐다(
-        cx: &mut TestAppContext,
-    ) {
+    fn changing_browser_resets_profile_to_its_default(cx: &mut TestAppContext) {
         let fixture = fixture(two_browsers());
         let (modal, _, cx) = modal(&fixture, cx);
         modal.update(cx, |modal, cx| {
@@ -729,9 +723,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 프로필이_하나뿐인_브라우저에는_프로필_선택이_없다(
-        cx: &mut TestAppContext,
-    ) {
+    fn browser_with_single_profile_has_no_profile_select(cx: &mut TestAppContext) {
         let fixture = fixture(two_browsers().split_off(1));
         let (_, _, cx) = modal(&fixture, cx);
         assert!(cx.debug_bounds("import-browser").is_some());
@@ -739,7 +731,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 목록_밖을_누르면_목록만_닫힌다(cx: &mut TestAppContext) {
+    fn clicking_outside_list_closes_only_the_list(cx: &mut TestAppContext) {
         let fixture = fixture(two_browsers());
         let (modal, _, cx) = modal(&fixture, cx);
         click("import-profile", cx);
@@ -757,9 +749,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 가져오기는_고른_브라우저와_프로필을_공유_세션으로_가져온다(
-        cx: &mut TestAppContext,
-    ) {
+    fn import_brings_chosen_browser_and_profile_into_shared_session(cx: &mut TestAppContext) {
         let fixture = fixture(two_browsers());
         *fixture.host.import.borrow_mut() = Some(Ok(BrowserImportResult {
             ok: true,
@@ -789,9 +779,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 성공한_뒤에는_가져오기_버튼이_사라지고_닫기만_남는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn after_success_import_button_goes_and_only_close_remains(cx: &mut TestAppContext) {
         let fixture = fixture(two_browsers());
         let (modal, _, cx) = modal(&fixture, cx);
         click("import-run", cx);
@@ -809,7 +797,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 실패하면_오류를_보여주고_다시_시도할_수_있다(cx: &mut TestAppContext) {
+    fn failure_shows_error_and_allows_retry(cx: &mut TestAppContext) {
         let fixture = fixture(two_browsers());
         *fixture.host.import.borrow_mut() = Some(Err("Keychain access denied".to_owned()));
         let (modal, _, cx) = modal(&fixture, cx);
@@ -827,9 +815,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 닫으면_제안했음을_저장하고_다음에는_처음부터_열리지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn closing_saves_offer_and_next_time_does_not_start_open(cx: &mut TestAppContext) {
         let fixture = fixture(two_browsers());
         fixture.storage.remove(OFFERED_KEY).unwrap();
         let (modal, presses, cx) = modal(&fixture, cx);
@@ -842,9 +828,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 다시_열면_지난_결과를_지우고_브라우저를_새로_읽는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn reopening_clears_last_result_and_reloads_browsers(cx: &mut TestAppContext) {
         let fixture = fixture(two_browsers());
         let (modal, _, cx) = modal(&fixture, cx);
         click("import-run", cx);
@@ -865,9 +849,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 브라우저가_없으면_없다는_문구만_있고_가져오기_버튼이_없다(
-        cx: &mut TestAppContext,
-    ) {
+    fn no_browsers_shows_only_empty_text_and_no_import_button(cx: &mut TestAppContext) {
         let fixture = fixture(Vec::new());
         let (modal, _, cx) = modal(&fixture, cx);
         assert!(cx.debug_bounds("import-browser").is_none());

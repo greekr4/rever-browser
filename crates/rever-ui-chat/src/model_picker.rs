@@ -972,7 +972,7 @@ mod tests {
     }
 
     #[test]
-    fn 고른_모델이_없으면_기본_항목이_가리키는_모델_이름을_보여준다() {
+    fn shows_model_name_of_default_entry_when_none_chosen() {
         assert_eq!(
             chip_model_name(None, &claude_models()).as_deref(),
             Some("Opus 5.5")
@@ -980,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn 기본_항목을_골라도_그_항목이_가리키는_모델_이름을_보여준다() {
+    fn choosing_default_entry_shows_model_name_it_points_to() {
         assert_eq!(
             chip_model_name(Some("Default (recommended)"), &claude_models()).as_deref(),
             Some("Opus 5.5")
@@ -988,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn 이름이_있는_모델을_고르면_그_이름을_그대로_보여준다() {
+    fn choosing_named_model_shows_that_name_as_is() {
         assert_eq!(
             chip_model_name(Some("Sonnet 5.5"), &claude_models()).as_deref(),
             Some("Sonnet 5.5")
@@ -1001,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn 목록을_아직_모르거나_기본_항목이_없으면_모델_이름이_없다() {
+    fn no_model_name_when_list_unknown_or_no_default_entry() {
         assert_eq!(chip_model_name(None, &[]), None);
         assert_eq!(chip_model_name(None, &[live("gpt-x", "GPT X", None)]), None);
         // 설명에 모델 이름이 없는 기본 항목은 제 이름을 쓴다.
@@ -1031,7 +1031,7 @@ mod tests {
     }
 
     #[test]
-    fn 상태는_케밥_표기로_직렬화된다() {
+    fn status_serializes_in_kebab_case() {
         let parsed: AgentHealth = serde_json::from_value(json!({
             "id": "claude-code", "status": "needs-login", "resolvedPath": "/usr/bin/claude",
             "detail": null, "auto": false, "plan": "max"
@@ -1053,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn api_키로_도는_에이전트만_키_제공자다() {
+    fn only_api_key_agents_are_key_providers() {
         assert_eq!(
             key_provider(def(AcpAgentId::Anthropic)),
             Some(KeyProvider::Anthropic)
@@ -1069,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn 실행_경로는_키_제공자면_api고_아니면_찾은_경로나_명령_이름이다() {
+    fn resolved_path_is_api_for_key_provider_else_found_path_or_command() {
         let found = AgentHealth {
             resolved_path: Some("/opt/bin/claude".into()),
             ..health("claude-code", AgentHealthStatus::Ready)
@@ -1093,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn 검사_결과가_없는_에이전트는_실패로_친다() {
+    fn agent_without_probe_result_counts_as_failed() {
         let by_id = health_by_id(vec![health("codex", AgentHealthStatus::Ready)]);
         assert_eq!(
             status_of(&by_id, AcpAgentId::Codex),
@@ -1106,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_id의_결과가_둘이면_뒤의_것을_쓰고_준비된_수는_모든_결과에서_센다() {
+    fn duplicate_id_uses_later_result_and_ready_count_spans_all_results() {
         let by_id = health_by_id(vec![
             health("codex", AgentHealthStatus::Failed),
             health("codex", AgentHealthStatus::Ready),
@@ -1123,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn 검색어가_없으면_에이전트_표의_순서로_묶고_준비된_것을_위로_올린다() {
+    fn no_query_groups_in_agent_table_order_with_ready_ones_first() {
         let none_ready = group_models(&catalog(), "", &Health::new());
         assert_eq!(
             ids(&none_ready),
@@ -1152,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn 검색어는_모델_이름과_에이전트_이름에서_대소문자_없이_찾는다() {
+    fn query_matches_model_and_agent_names_case_insensitively() {
         let health = Health::new();
         // Model names.
         let opus = group_models(&catalog(), " OPUS ", &health);
@@ -1172,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn 섞여_온_목록도_에이전트별로_묶고_그_안의_순서는_목록의_순서다() {
+    fn mixed_list_groups_by_agent_keeping_list_order_within_each() {
         let row = |agent_id, name: &str| LiveModel {
             agent_id,
             model_id: name.to_lowercase(),
@@ -1200,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn 상태_문구는_자동_연결과_요금제를_덧붙인다() {
+    fn status_text_appends_auto_connect_and_plan() {
         let en = Lang::En;
         assert_eq!(status_text(None, false, en), "Failed to start");
         let ready = health("claude-code", AgentHealthStatus::Ready);
@@ -1236,7 +1236,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_탭_목록에서_준비된_에이전트는_연결됨이라고만_한다() {
+    fn new_tab_list_shows_ready_agent_as_just_connected() {
         let auto = AgentHealth {
             auto: true,
             plan: Some("max".into()),
@@ -1255,7 +1255,7 @@ mod tests {
     }
 
     #[test]
-    fn 모든_상태에_제_문구가_있다() {
+    fn every_status_has_its_own_text() {
         for (status, text) in [
             (AgentHealthStatus::Ready, "Ready"),
             (AgentHealthStatus::NotInstalled, "Not installed"),
@@ -1269,7 +1269,7 @@ mod tests {
     }
 
     #[test]
-    fn 설치가_안_됐으면_설치_명령을_로그인이_필요하면_로그인_명령을_알려준다() {
+    fn hints_install_command_when_missing_and_login_command_when_needed() {
         let claude = def(AcpAgentId::ClaudeCode);
         assert_eq!(
             setup_hint(AgentHealthStatus::NotInstalled, claude),
@@ -1304,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn 팝오버는_버튼_아래_6픽셀에_왼쪽_끝을_맞추고_창_아래까지만_자란다() {
+    fn popover_sits_6px_below_button_left_aligned_growing_to_window_bottom() {
         assert_eq!(
             popover_placement(trigger(100.0, 128.0), None, (1000.0, 640.0)),
             Placement {
@@ -1318,7 +1318,7 @@ mod tests {
     }
 
     #[test]
-    fn 버튼이_창_아래쪽에_있으면_팝오버는_위로_열린다() {
+    fn popover_opens_upward_when_button_is_near_window_bottom() {
         // 컴포저의 칩: 아래로는 60픽셀뿐이고 위로는 800픽셀이 있다.
         let chip = Rect {
             left: 700.0,
@@ -1334,7 +1334,7 @@ mod tests {
     }
 
     #[test]
-    fn 팝오버는_칼럼_안에_8픽셀_여백을_두고_머문다() {
+    fn popover_stays_inside_column_with_8px_margin() {
         let column = Some(Span {
             left: 600.0,
             right: 1000.0,
@@ -1356,7 +1356,7 @@ mod tests {
     }
 
     #[test]
-    fn 좁은_칼럼에서는_팝오버가_칼럼_너비에서_16을_뺀_만큼이다() {
+    fn narrow_column_popover_is_column_width_minus_16() {
         let column = Some(Span {
             left: 700.0,
             right: 1000.0,
@@ -1496,7 +1496,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 처음에_한_번_검사하고_그_결과를_갖는다(cx: &mut TestAppContext) {
+    fn probes_once_at_start_and_keeps_result(cx: &mut TestAppContext) {
         let (fixture, cx) = picker(false, false, cx);
         assert_eq!(*fixture.host.probes.borrow(), 1);
         fixture.picker.read_with(cx, |picker, _| {
@@ -1506,7 +1506,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 버튼을_누르면_목록이_버튼_아래에_열린다(cx: &mut TestAppContext) {
+    fn button_click_opens_list_below_button(cx: &mut TestAppContext) {
         let (fixture, cx) = picker(false, false, cx);
         click("model-picker-trigger", cx);
         assert!(is_open(&fixture, cx));
@@ -1520,9 +1520,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 준비된_에이전트의_모델을_누르면_그_모델을_알리고_닫힌다(
-        cx: &mut TestAppContext,
-    ) {
+    fn clicking_ready_agent_model_reports_it_and_closes(cx: &mut TestAppContext) {
         let (fixture, cx) = picker(false, false, cx);
         click("model-picker-trigger", cx);
         click("model-row-claude-code-2", cx);
@@ -1539,7 +1537,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 준비되지_않은_에이전트의_모델은_목록에_없다(cx: &mut TestAppContext) {
+    fn models_of_unready_agents_are_not_listed(cx: &mut TestAppContext) {
         let (_, cx) = picker(false, false, cx);
         click("model-picker-trigger", cx);
         assert!(cx.debug_bounds("model-row-claude-code-0").is_some());
@@ -1551,7 +1549,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 검색어를_치면_목록이_줄어든다(cx: &mut TestAppContext) {
+    fn typing_query_narrows_list(cx: &mut TestAppContext) {
         let (fixture, cx) = picker(false, false, cx);
         click("model-picker-trigger", cx);
         // The search field has the focus as soon as the list opens.
@@ -1565,9 +1563,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 복사를_누르면_명령이_클립보드에_가고_1초_반_동안_복사됨이라고_한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn copy_puts_command_on_clipboard_and_shows_copied_for_1_5_seconds(cx: &mut TestAppContext) {
         let (fixture, cx) = picker(false, false, cx);
         click("model-picker-trigger", cx);
         click("model-hint-copy-codex", cx);
@@ -1593,9 +1589,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 키를_저장하면_다듬어_보내고_칸을_비우고_다시_검사한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn saving_key_sends_trimmed_key_clears_field_and_probes_again(cx: &mut TestAppContext) {
         let (fixture, cx) = picker(false, false, cx);
         click("model-picker-trigger", cx);
         // Nothing typed: the button does nothing.
@@ -1620,7 +1614,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 키_칸에서_엔터를_눌러도_저장한다(cx: &mut TestAppContext) {
+    fn enter_in_key_field_also_saves(cx: &mut TestAppContext) {
         let (fixture, cx) = picker(false, false, cx);
         cx.update(|_, cx| rever_ui_kit::text_input::bind_keys(cx));
         click("model-picker-trigger", cx);
@@ -1636,9 +1630,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 저장이_실패하면_친_키를_그대로_두고_다시_검사하지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn failed_save_keeps_typed_key_and_does_not_probe_again(cx: &mut TestAppContext) {
         let (fixture, cx) = picker(false, true, cx);
         click("model-picker-trigger", cx);
         type_key(&fixture, "sk-bad", cx);
@@ -1653,9 +1645,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 새_탭_목록에서는_준비된_에이전트를_누르면_그_에이전트를_알린다(
-        cx: &mut TestAppContext,
-    ) {
+    fn new_tab_list_reports_clicked_ready_agent(cx: &mut TestAppContext) {
         let (fixture, cx) = picker(true, false, cx);
         click("chat-tab-new", cx);
         // No model rows in this mode.
@@ -1669,7 +1659,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 바깥을_누르면_닫힌다(cx: &mut TestAppContext) {
+    fn clicking_outside_closes(cx: &mut TestAppContext) {
         let (fixture, cx) = picker(false, false, cx);
         click("model-picker-trigger", cx);
         cx.simulate_click(point(px(900.0), px(700.0)), Modifiers::none());

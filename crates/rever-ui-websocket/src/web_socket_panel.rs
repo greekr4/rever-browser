@@ -1021,7 +1021,7 @@ mod tests {
     // ── connLabel ───────────────────────────────────────────────────────────
 
     #[test]
-    fn 연결_라벨은_호스트와_경로와_쿼리다() {
+    fn connection_label_is_host_path_and_query() {
         assert_eq!(
             conn_label("wss://chat.example.com/socket?room=7&v=2"),
             "chat.example.com/socket?room=7&v=2"
@@ -1031,7 +1031,7 @@ mod tests {
     }
 
     #[test]
-    fn 연결_라벨은_기본이_아닌_포트를_남긴다() {
+    fn connection_label_keeps_non_default_port() {
         assert_eq!(conn_label("ws://127.0.0.1:8777/ws"), "127.0.0.1:8777/ws");
         // 스킴의 기본 포트는 URL 이 지운다.
         assert_eq!(conn_label("wss://example.com:443/ws"), "example.com/ws");
@@ -1039,21 +1039,21 @@ mod tests {
     }
 
     #[test]
-    fn 같은_호스트의_두_소켓은_경로와_쿼리로_구분된다() {
+    fn two_sockets_on_same_host_differ_by_path_and_query() {
         let page = conn_label("wss://example.com/live?channel=page");
         let widget = conn_label("wss://example.com/live?channel=widget");
         assert_ne!(page, widget);
     }
 
     #[test]
-    fn url이_아닌_문자열은_그대로_라벨이_된다() {
+    fn non_url_string_becomes_label_as_is() {
         assert_eq!(conn_label("not a url"), "not a url");
         assert_eq!(conn_label(""), "");
         assert_eq!(conn_label("/relative/path"), "/relative/path");
     }
 
     #[test]
-    fn 빈_쿼리와_프래그먼트는_라벨에_들어가지_않는다() {
+    fn label_omits_empty_query_and_fragment() {
         assert_eq!(conn_label("wss://example.com/ws?"), "example.com/ws");
         assert_eq!(
             conn_label("wss://example.com/ws?a=1#top"),
@@ -1063,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn 연결_라벨은_new_url이_정규화한_모습을_따른다() {
+    fn connection_label_follows_new_url_normalized_form() {
         // 기대값은 원본 connLabel 을 bun 과 node 로 돌려 얻었다.
         let cases = [
             ("WSS://EXAMPLE.com/A b?c d", "example.com/A%20b?c%20d"),
@@ -1105,7 +1105,7 @@ mod tests {
     // ── frame payload preview ───────────────────────────────────────────────
 
     #[test]
-    fn 페이로드가_1024자_이하면_그대로_보인다() {
+    fn payload_up_to_1024_chars_is_shown_as_is() {
         let text = "a".repeat(1024);
         assert_eq!(display_payload(&text), text);
         assert_eq!(display_payload(""), "");
@@ -1113,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn 페이로드가_1024자를_넘으면_잘라내고_말줄임표를_붙인다() {
+    fn payload_over_1024_chars_is_cut_with_ellipsis() {
         let text = "a".repeat(1025);
         assert_eq!(display_payload(&text), format!("{}…", "a".repeat(1024)));
         let long = "b".repeat(5000);
@@ -1121,7 +1121,7 @@ mod tests {
     }
 
     #[test]
-    fn 페이로드_길이는_바이트가_아니라_utf16_단위로_센다() {
+    fn payload_length_counts_utf16_units_not_bytes() {
         // 한글 1024자는 3072바이트지만 UTF-16 으로는 1024 단위다.
         let hangul = "가".repeat(1024);
         assert_eq!(display_payload(&hangul), hangul);
@@ -1138,7 +1138,7 @@ mod tests {
     }
 
     #[test]
-    fn 자르는_자리에_걸친_서로게이트_쌍은_통째로_빠진다() {
+    fn surrogate_pair_across_cut_point_is_dropped_whole() {
         // 1023 단위 + 이모지(2 단위) = 1025: JS 는 반쪽을 남기지만 여기서는 깨진 글자를 만들지 않는다.
         let text = format!("{}😀", "a".repeat(1023));
         assert_eq!(display_payload(&text), format!("{}…", "a".repeat(1023)));
@@ -1147,7 +1147,7 @@ mod tests {
     // ── ws:list / ws:frames ─────────────────────────────────────────────────
 
     #[test]
-    fn 연결_목록은_웹소켓만_최신순으로_담는다() {
+    fn connection_list_holds_only_websockets_newest_first() {
         let mut store = TrafficStore::default();
         socket(&mut store, "1", "wss://a.example/ws", 10);
         request(&mut store, "2", "https://a.example/api", "Fetch", 20);
@@ -1171,7 +1171,7 @@ mod tests {
     }
 
     #[test]
-    fn 연결_목록은_최근_요청_200개_안에서만_찾는다() {
+    fn connection_list_searches_only_latest_200_requests() {
         let mut store = TrafficStore::default();
         socket(&mut store, "old", "wss://old.example/ws", 1);
         for index in 0..200 {
@@ -1194,7 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn 프레임은_since_이후만_오래된_순으로_준다() {
+    fn frames_are_given_from_since_onward_oldest_first() {
         let mut store = TrafficStore::default();
         for ts in [100, 200, 300] {
             frame(&mut store, "1", WsDirection::Received, &ts.to_string(), ts);
@@ -1213,7 +1213,7 @@ mod tests {
     }
 
     #[test]
-    fn 프레임은_한_번에_최근_100개까지만_준다() {
+    fn frames_are_given_up_to_latest_100_at_a_time() {
         let mut store = TrafficStore::default();
         for ts in 1..=250 {
             frame(&mut store, "1", WsDirection::Sent, &ts.to_string(), ts);
@@ -1227,7 +1227,7 @@ mod tests {
     // ── connection poll + auto-select ───────────────────────────────────────
 
     #[test]
-    fn 연결이_생기면_첫_연결을_자동으로_고른다() {
+    fn selects_first_connection_automatically_when_one_appears() {
         let mut state = PanelState::default();
         assert_eq!(state.selected_id(), None);
         assert!(state.set_connections(vec![
@@ -1239,7 +1239,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_id_순서의_목록은_아무것도_바꾸지_않는다() {
+    fn list_with_same_id_order_changes_nothing() {
         let mut state = PanelState::default();
         state.set_connections(vec![connection("a", "wss://a.example/")]);
         // id 만 비교한다: URL 이 달라도 같은 목록으로 본다.
@@ -1251,7 +1251,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_연결이_앞에_와도_고른_연결은_유지된다() {
+    fn selected_connection_stays_when_new_one_comes_first() {
         let mut state = PanelState::default();
         state.set_connections(vec![connection("a", "wss://a.example/")]);
         state.set_connections(vec![
@@ -1262,7 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn 고른_연결이_사라지면_첫_연결로_옮긴다() {
+    fn moves_to_first_connection_when_selected_one_disappears() {
         let mut state = PanelState::default();
         state.set_connections(vec![connection("a", "x"), connection("b", "y")]);
         state.select("b");
@@ -1271,7 +1271,7 @@ mod tests {
     }
 
     #[test]
-    fn 연결이_모두_사라지면_선택은_비고_프레임은_화면에_남는다() {
+    fn all_connections_gone_clears_selection_but_frames_stay_on_screen() {
         let mut store = TrafficStore::default();
         socket(&mut store, "a", "wss://a.example/", 1);
         frame(&mut store, "a", WsDirection::Received, "hello", 5);
@@ -1294,7 +1294,7 @@ mod tests {
     // ── selection + frame poll ──────────────────────────────────────────────
 
     #[test]
-    fn 프레임_폴링은_새로_온_것만_이어_붙인다() {
+    fn frame_polling_appends_only_new_frames() {
         let mut store = TrafficStore::default();
         socket(&mut store, "a", "wss://a.example/", 1);
         frame(&mut store, "a", WsDirection::Sent, "one", 10);
@@ -1313,7 +1313,7 @@ mod tests {
     }
 
     #[test]
-    fn 마지막_프레임과_같은_밀리초에_늦게_온_프레임은_건너뛴다() {
+    fn skips_late_frame_in_same_millisecond_as_last_frame() {
         // 원본의 커서는 "마지막 시각 + 1" 이다.
         let mut store = TrafficStore::default();
         socket(&mut store, "a", "wss://a.example/", 1);
@@ -1327,7 +1327,7 @@ mod tests {
     }
 
     #[test]
-    fn 시각이_u64_끝인_프레임도_커서를_넘치게_하지_않는다() {
+    fn frame_at_u64_max_time_does_not_overflow_cursor() {
         let mut store = TrafficStore::default();
         socket(&mut store, "a", "wss://a.example/", 1);
         frame(&mut store, "a", WsDirection::Received, "last", u64::MAX);
@@ -1338,7 +1338,7 @@ mod tests {
     }
 
     #[test]
-    fn 처음_폴링은_최근_100개만_가져온다() {
+    fn first_poll_fetches_only_latest_100() {
         let mut store = TrafficStore::default();
         socket(&mut store, "a", "wss://a.example/", 1);
         for ts in 1..=130 {
@@ -1351,7 +1351,7 @@ mod tests {
     }
 
     #[test]
-    fn 다른_연결을_고르면_프레임을_비우고_그_연결의_것을_읽는다() {
+    fn selecting_other_connection_clears_frames_and_reads_its_own() {
         let mut store = TrafficStore::default();
         socket(&mut store, "a", "wss://a.example/", 1);
         socket(&mut store, "b", "wss://b.example/", 2);
@@ -1373,7 +1373,7 @@ mod tests {
     }
 
     #[test]
-    fn 이미_고른_연결을_다시_눌러도_프레임은_그대로다() {
+    fn clicking_selected_connection_again_keeps_frames() {
         let mut store = TrafficStore::default();
         socket(&mut store, "a", "wss://a.example/", 1);
         frame(&mut store, "a", WsDirection::Sent, "kept", 10);
@@ -1387,7 +1387,7 @@ mod tests {
     }
 
     #[test]
-    fn 선택이_없으면_프레임을_읽지_않는다() {
+    fn reads_no_frames_without_selection() {
         let mut store = TrafficStore::default();
         frame(&mut store, "a", WsDirection::Sent, "orphan", 10);
         let mut state = PanelState::default();
@@ -1398,7 +1398,7 @@ mod tests {
     // ── live indicator + send button ────────────────────────────────────────
 
     #[test]
-    fn 열린_소켓은_url이_같고_ready_state가_1인_것이다() {
+    fn live_socket_has_same_url_and_ready_state_1() {
         let mut state = PanelState::default();
         state.set_connections(vec![connection("a", "wss://a.example/ws")]);
         assert_eq!(state.live(), None);
@@ -1418,7 +1418,7 @@ mod tests {
     }
 
     #[test]
-    fn iframe의_소켓은_다른_문구로_표시한다() {
+    fn iframe_socket_is_shown_with_different_text() {
         let mut state = PanelState::default();
         state.set_connections(vec![connection("a", "wss://a.example/ws")]);
         state.set_live_sockets(vec![live(
@@ -1430,7 +1430,7 @@ mod tests {
     }
 
     #[test]
-    fn 고른_연결이_없으면_열린_소켓_표시도_없다() {
+    fn no_live_socket_indicator_without_selected_connection() {
         let mut state = PanelState::default();
         state.set_live_sockets(vec![live("wss://a.example/ws", 1, "page")]);
         assert_eq!(state.live_label_key(), None);
@@ -1439,7 +1439,7 @@ mod tests {
     }
 
     #[test]
-    fn 열린_소켓_목록이_같으면_바뀐_것이_없다고_알린다() {
+    fn reports_no_change_when_live_socket_list_is_same() {
         let mut state = PanelState::default();
         assert!(state.set_live_sockets(vec![live("wss://a.example/ws", 1, "page")]));
         assert!(!state.set_live_sockets(vec![live("wss://a.example/ws", 1, "page")]));
@@ -1447,7 +1447,7 @@ mod tests {
     }
 
     #[test]
-    fn 연결과_내용이_있고_보내는_중이_아닐_때만_보낼_수_있다() {
+    fn can_send_only_with_connection_and_content_while_not_sending() {
         let mut state = PanelState::default();
         assert!(!state.can_send("hi"));
         state.set_connections(vec![connection("a", "wss://a.example/ws")]);
@@ -1463,7 +1463,7 @@ mod tests {
     // ── sendOn ──────────────────────────────────────────────────────────────
 
     #[test]
-    fn 열린_소켓이_있으면_재연결_없이_보낸다() {
+    fn sends_without_reconnect_when_live_socket_exists() {
         let mut state = PanelState::default();
         state.set_live_sockets(vec![live("wss://a.example/ws", 1, "page")]);
         let request = state.begin_send("wss://a.example/ws", "{\"op\":1}".into(), false);
@@ -1480,7 +1480,7 @@ mod tests {
     }
 
     #[test]
-    fn 열린_소켓이_없으면_재연결을_요청한다() {
+    fn requests_reconnect_when_no_live_socket() {
         let mut state = PanelState::default();
         state.set_live_sockets(vec![live("wss://a.example/ws", 3, "page")]);
         let request = state.begin_send("wss://a.example/ws", "AQID".into(), true);
@@ -1489,7 +1489,7 @@ mod tests {
     }
 
     #[test]
-    fn 전송에_성공하면_전송됨을_표시하고_보내는_중을_끝낸다() {
+    fn successful_send_shows_sent_and_ends_sending() {
         let store = TrafficStore::default();
         let mut state = PanelState::default();
         state.begin_send("wss://a.example/ws", "x".into(), false);
@@ -1505,7 +1505,7 @@ mod tests {
     }
 
     #[test]
-    fn 전송에_실패하면_오류_문구를_그대로_보이고_없으면_error라고_한다() {
+    fn failed_send_shows_error_text_as_is_or_error_when_none() {
         let store = TrafficStore::default();
         let mut state = PanelState::default();
         let failed = SendOutcome {
@@ -1537,7 +1537,7 @@ mod tests {
     }
 
     #[test]
-    fn 재연결해서_보냈으면_새_연결로_옮겨_간다() {
+    fn moves_to_new_connection_after_reconnect_send() {
         let mut store = TrafficStore::default();
         socket(&mut store, "old", "wss://a.example/ws", 1);
         socket(&mut store, "other", "wss://b.example/ws", 2);
@@ -1569,7 +1569,7 @@ mod tests {
     }
 
     #[test]
-    fn 재연결했지만_목록에_그_url이_없으면_선택을_유지한다() {
+    fn keeps_selection_when_reconnected_url_is_not_in_list() {
         let mut store = TrafficStore::default();
         socket(&mut store, "a", "wss://a.example/ws", 1);
         let mut state = PanelState::default();
@@ -1683,9 +1683,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 열자마자_첫_연결과_그_프레임과_열린_소켓을_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn shows_first_connection_its_frames_and_live_socket_on_open(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         assert_eq!(shown(&panel, cx), ["from-b"]);
@@ -1705,7 +1703,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 연결이_없으면_열린_소켓_표시가_없다(cx: &mut TestAppContext) {
+    fn no_live_socket_indicator_without_connections(cx: &mut TestAppContext) {
         let store = Arc::new(Mutex::new(TrafficStore::default()));
         let page = FakePage::with_open(&[A]);
         let (panel, cx) = open_panel(cx, &store, &page);
@@ -1721,7 +1719,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 연결_행을_누르면_그_연결의_프레임으로_바뀐다(cx: &mut TestAppContext) {
+    fn clicking_connection_row_switches_to_its_frames(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         click(cx, "ws-connection-1");
@@ -1736,9 +1734,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn enter는_고른_연결의_소켓으로_작성란의_내용을_보낸다(
-        cx: &mut TestAppContext,
-    ) {
+    fn enter_sends_composer_content_to_selected_connection_socket(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         focus_composer(&panel, cx);
@@ -1762,7 +1758,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn shift_enter는_보내지_않고_줄을_바꾼다(cx: &mut TestAppContext) {
+    fn shift_enter_inserts_newline_without_sending(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         focus_composer(&panel, cx);
@@ -1777,7 +1773,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 빈_작성란에서는_enter도_버튼도_보내지_않는다(cx: &mut TestAppContext) {
+    fn neither_enter_nor_button_sends_from_empty_composer(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         focus_composer(&panel, cx);
@@ -1788,9 +1784,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 전송_버튼을_누르면_보내고_열린_소켓이_없으면_재연결을_청한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn send_button_sends_and_asks_reconnect_without_live_socket(cx: &mut TestAppContext) {
         // 페이지에는 a 만 열려 있고, 고른 연결은 b 다.
         let (store, page) = (two_sockets(), FakePage::with_open(&[A]));
         let (panel, cx) = open_panel(cx, &store, &page);
@@ -1809,9 +1803,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 보내는_동안에는_버튼이_전송_중이고_다시_보낼_수_없다(
-        cx: &mut TestAppContext,
-    ) {
+    fn button_shows_sending_and_cannot_resend_while_sending(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         panel.update(cx, |panel, cx| {
@@ -1831,7 +1823,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 전송이_실패하면_도구줄에_오류를_보인다(cx: &mut TestAppContext) {
+    fn failed_send_shows_error_in_toolbar(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         *page.outcome.lock().unwrap() = SendOutcome {
             ok: false,
@@ -1851,9 +1843,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 재전송_버튼은_그_프레임을_바이너리_여부와_함께_다시_보낸다(
-        cx: &mut TestAppContext,
-    ) {
+    fn resend_button_resends_frame_with_its_binary_flag(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         store.lock().unwrap().append_ws_frame(
             "b",
@@ -1888,9 +1878,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 편집_버튼은_잘리지_않은_페이로드를_작성란에_올리고_포커스를_준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn edit_button_loads_untruncated_payload_into_composer_and_focuses(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let long = format!("SEND\ndestination:/app\n\n{}", "x".repeat(2000));
         frame(
@@ -1913,9 +1901,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn crlf_프레임은_편집에_올린_채로_보내면_그대로_고치면_lf로_나간다(
-        cx: &mut TestAppContext,
-    ) {
+    fn crlf_frame_sent_unedited_stays_crlf_and_edited_goes_as_lf(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let stomp = "SEND\r\ndestination:/app\r\n\r\nbody";
         frame(
@@ -1938,9 +1924,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn cmd_enter와_ctrl_enter도_보내고_조합_중의_enter는_보내지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn cmd_enter_and_ctrl_enter_send_but_composing_enter_does_not(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         focus_composer(&panel, cx);
@@ -1962,9 +1946,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 일_초마다_새_프레임을_읽고_목록을_맨_아래로_내린다(
-        cx: &mut TestAppContext,
-    ) {
+    fn reads_new_frames_every_second_and_scrolls_list_to_bottom(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
         let (panel, cx) = open_panel(cx, &store, &page);
         for index in 0..150 {
@@ -1994,9 +1976,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 열린_소켓은_2초마다_다시_확인하고_오류면_이전_목록을_유지한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn rechecks_live_sockets_every_2_seconds_keeping_old_list_on_error(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[]));
         let (panel, cx) = open_panel(cx, &store, &page);
         let label = |cx: &mut VisualTestContext| {
@@ -2020,9 +2000,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 재연결해서_보내면_새_연결을_고르고_그_프레임을_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn reconnect_send_selects_new_connection_and_shows_its_frames(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[]));
         *page.outcome.lock().unwrap() = SendOutcome {
             ok: true,
@@ -2052,7 +2030,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 수집이_비워지면_연결_목록이_비고_새로고침은_즉시_반영된다(
+    fn cleared_capture_empties_connection_list_and_refresh_applies_at_once(
         cx: &mut TestAppContext,
     ) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
@@ -2073,7 +2051,7 @@ mod tests {
     // ── IPC shapes ──────────────────────────────────────────────────────────
 
     #[test]
-    fn ipc_값은_camel_case_필드로_오간다() {
+    fn ipc_values_travel_as_camel_case_fields() {
         let socket: LiveSocket =
             serde_json::from_str(r#"{"url":"wss://a.example/ws","readyState":1,"frame":"page"}"#)
                 .unwrap();
@@ -2098,7 +2076,7 @@ mod tests {
     }
 
     #[test]
-    fn 전송_결과는_빠진_필드와_모르는_필드를_견딘다() {
+    fn send_outcome_tolerates_missing_and_unknown_fields() {
         // main 은 message 도 보내고, reconnected 와 error 는 있을 때만 보낸다.
         let outcome: SendOutcome =
             serde_json::from_str(r#"{"ok":true,"message":"sent 5 bytes"}"#).unwrap();
@@ -2118,7 +2096,7 @@ mod tests {
     // ── local tokens ────────────────────────────────────────────────────────
 
     #[test]
-    fn 테마에_없는_토큰은_밝은_테마와_어두운_테마를_따라간다() {
+    fn tokens_missing_from_theme_follow_light_and_dark_themes() {
         let dark = ExtraColors::of(&Theme::dark());
         assert!(dark.row_active == rgb(0x1d2a3a));
         assert!(dark.status_info == rgb(0x74b9ff));
@@ -2130,7 +2108,7 @@ mod tests {
     }
 
     #[test]
-    fn 밝게_한_색은_채널이_1을_넘지_않는다() {
+    fn brightened_color_channels_do_not_exceed_1() {
         let color = brighter(rgb(0xff8000));
         assert_eq!(color.r, 1.0);
         assert!((color.g - (128.0 / 255.0) * 1.1).abs() < 1e-6);

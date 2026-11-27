@@ -966,7 +966,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 위아래가_뒤집힌_프레임을_줄_단위로_바로_세운다() {
+    fn flips_upside_down_frame_row_by_row() {
         // 한 줄에 2바이트씩 세 줄: GL은 아래 줄부터 준다.
         let mut pixels = vec![5, 6, 3, 4, 1, 2];
         flip_rows(&mut pixels, 2);
@@ -977,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn 디버깅_서버는_요청할_때만_켠다() {
+    fn debugging_server_starts_only_on_request() {
         assert!(!debugging_server_wanted(None));
         assert!(!debugging_server_wanted(Some("")));
         assert!(!debugging_server_wanted(Some("0")));
@@ -985,7 +985,7 @@ mod tests {
     }
 
     #[test]
-    fn 프로필의_ua와_플랫폼_토큰은_서로_맞는다() {
+    fn profile_ua_and_platform_token_match() {
         // 테이블이 존재하는 이유가 이 정합성이다: UA 문자열 안의 플랫폼 토큰이
         // platform 필드(실제 크롬이 같은 UA에서 내는 navigator.platform)와 어긋나면
         // 지문 불일치가 탐지의 단서가 된다.
@@ -1005,7 +1005,7 @@ mod tests {
     }
 
     #[test]
-    fn 프로필의_크롬_버전과_스킨은_정합한다() {
+    fn profile_chrome_version_and_skin_are_consistent() {
         // Chrome 버전 토큰은 하나뿐이어야 하고 Safari 토큰은 항상 마지막에 온다:
         // 실제 크롬 UA의 고정 형태다.
         for profile in USER_AGENT_PROFILES {

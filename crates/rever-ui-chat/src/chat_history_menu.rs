@@ -472,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn 삼십_초_안쪽은_지금이다() {
+    fn under_thirty_seconds_is_now() {
         assert_eq!(ago(0, Lang::En), "now");
         assert_eq!(ago(29_999, Lang::En), "now");
         assert_eq!(ago(20_000, Lang::Ko), "지금");
@@ -482,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn 한_시간_안쪽은_분으로_말한다() {
+    fn under_an_hour_is_told_in_minutes() {
         assert_eq!(ago(MIN, Lang::En), "1 min. ago");
         assert_eq!(ago(5 * MIN, Lang::En), "5 min. ago");
         assert_eq!(ago(59 * MIN, Lang::En), "59 min. ago");
@@ -490,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn 하루_안쪽은_시간으로_말한다() {
+    fn under_a_day_is_told_in_hours() {
         assert_eq!(ago(60 * MIN, Lang::En), "1 hr. ago");
         // 89.5 minutes rounds to -89, and -89 / 60 to -1.
         assert_eq!(ago(89 * MIN + 30_000, Lang::En), "1 hr. ago");
@@ -502,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn 일주일_안쪽은_날로_말하고_하루_전은_어제다() {
+    fn under_a_week_is_told_in_days_and_one_day_ago_is_yesterday() {
         assert_eq!(ago(24 * HOUR, Lang::En), "yesterday");
         assert_eq!(ago(24 * HOUR, Lang::Ko), "어제");
         assert_eq!(ago(2 * DAY, Lang::En), "2 days ago");
@@ -515,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn 일주일부터는_주로_말한다() {
+    fn from_a_week_on_is_told_in_weeks() {
         assert_eq!(ago(7 * DAY, Lang::En), "last wk.");
         assert_eq!(ago(7 * DAY, Lang::Ko), "지난주");
         assert_eq!(ago(14 * DAY, Lang::En), "2 wk. ago");
@@ -524,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn 큰_수는_쉼표로_끊는다() {
+    fn large_numbers_are_grouped_with_commas() {
         assert_eq!(ago(1234 * 7 * DAY, Lang::En), "1,234 wk. ago");
         assert_eq!(ago(1234 * 7 * DAY, Lang::Ko), "1,234주 전");
         assert_eq!(grouped(0), "0");
@@ -534,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn 앞선_시각은_몇_분_후라고_말한다() {
+    fn future_time_is_told_as_minutes_from_now() {
         // A clock that moved back: the component has no branch for it, minutes it is.
         assert_eq!(relative_time(NOW + 5 * MIN, NOW, Lang::En), "in 5 min.");
         assert_eq!(relative_time(NOW + 5 * MIN, NOW, Lang::Ko), "5분 후");
@@ -546,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn 단위가_바뀌는_경계는_자바스크립트의_반올림을_따른다() {
+    fn unit_boundaries_follow_javascript_rounding() {
         // relativeTime() of the component, run with bun on the same offsets.
         for (ms, en, ko) in [
             (59 * MIN + 30_000, "59 min. ago", "59분 전"),
@@ -569,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn 아주_오래된_시각도_주로_말한다() {
+    fn very_old_time_is_still_told_in_weeks() {
         // Date.now() - 0: the epoch.
         assert_eq!(relative_time(0, NOW, Lang::En), "2,976 wk. ago");
     }
@@ -584,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn 팝오버는_버튼_아래_6픽셀에_오른쪽_끝을_맞춘다() {
+    fn popover_sits_6px_below_button_aligned_to_right_edge() {
         let place = popover_placement(trigger(800.0, 880.0), None, 1000.0);
         assert_eq!(
             place,
@@ -597,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn 팝오버는_칼럼_안에_8픽셀_여백을_두고_머문다() {
+    fn popover_stays_inside_column_with_8px_margin() {
         let column = Some(Span {
             left: 600.0,
             right: 1000.0,
@@ -615,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn 좁은_칼럼에서는_팝오버가_칼럼_너비에서_16을_뺀_만큼이다() {
+    fn narrow_column_popover_is_column_width_minus_16() {
         let column = Some(Span {
             left: 700.0,
             right: 1000.0,
@@ -626,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_대화에서_메뉴의_줄을_만든다() {
+    fn builds_menu_row_from_saved_conversation() {
         let conversation = ChatConversation {
             id: "c1".into(),
             agent_id: AcpAgentId::Codex,
@@ -703,7 +703,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 버튼을_누르면_열리고_다시_누르면_닫힌다(cx: &mut TestAppContext) {
+    fn button_click_opens_and_second_click_closes(cx: &mut TestAppContext) {
         let (menu, _, cx) = menu(false, cx);
         click("chat-history-trigger", cx);
         assert!(is_open(&menu, cx));
@@ -716,14 +716,14 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 비활성이면_열리지_않는다(cx: &mut TestAppContext) {
+    fn does_not_open_when_disabled(cx: &mut TestAppContext) {
         let (menu, _, cx) = menu(true, cx);
         click("chat-history-trigger", cx);
         assert!(!is_open(&menu, cx));
     }
 
     #[gpui::test]
-    fn 줄을_누르면_그_대화를_열라고_알리고_닫힌다(cx: &mut TestAppContext) {
+    fn clicking_row_requests_opening_conversation_and_closes(cx: &mut TestAppContext) {
         let (menu, events, cx) = menu(false, cx);
         click("chat-history-trigger", cx);
         click("chat-history-open-1", cx);
@@ -732,7 +732,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn x를_누르면_지우라고_알리고_열린_채로_있다(cx: &mut TestAppContext) {
+    fn clicking_x_requests_removal_and_stays_open(cx: &mut TestAppContext) {
         let (menu, events, cx) = menu(false, cx);
         click("chat-history-trigger", cx);
         click("chat-history-delete-0", cx);
@@ -741,7 +741,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 바깥을_누르면_닫힌다(cx: &mut TestAppContext) {
+    fn clicking_outside_closes(cx: &mut TestAppContext) {
         let (menu, events, cx) = menu(false, cx);
         click("chat-history-trigger", cx);
         cx.simulate_click(point(px(900.0), px(700.0)), Modifiers::none());

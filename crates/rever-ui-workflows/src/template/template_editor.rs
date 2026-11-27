@@ -115,7 +115,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 본문을_data에서_읽고_쓴다() {
+    fn reads_and_writes_body_in_data() {
         let data = TemplateData {
             body: "Explain {{request}}".into(),
         };
@@ -124,7 +124,7 @@ mod tests {
     }
 
     #[test]
-    fn 본문이_글자가_아니면_빈_본문이다() {
+    fn non_text_body_becomes_empty_body() {
         for data in [json!(null), json!({}), json!({ "body": 5 }), json!("text")] {
             assert_eq!(TemplateData::from_value(&data), TemplateData::default());
         }
@@ -142,7 +142,7 @@ mod view_tests {
     use crate::testing::{FakeHost, bind_keys};
 
     #[gpui::test]
-    fn 이름과_본문을_고치면_바뀐_워크플로를_알린다(cx: &mut TestAppContext) {
+    fn editing_name_and_body_reports_changed_workflow(cx: &mut TestAppContext) {
         cx.update(bind_keys);
         let changes: Rc<RefCell<Vec<Workflow>>> = Rc::default();
         let props = EditorProps {

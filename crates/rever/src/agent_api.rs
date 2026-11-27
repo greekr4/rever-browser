@@ -676,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn 허용된_도구만_각_api의_형식으로_요청에_넣는다() {
+    fn puts_only_allowed_tools_in_request_in_each_api_format() {
         let chat = chat_tools(&mcp_tools(), &allowed(&["list_requests"]));
         assert_eq!(chat.len(), 1);
         assert_eq!(chat[0]["type"], "function");
@@ -690,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn 도구가_없으면_요청에_tools를_넣지_않는다() {
+    fn omits_tools_from_request_when_there_are_none() {
         let body = chat_request("gpt-4o", &[], Vec::new());
         assert!(body.get("tools").is_none());
         assert_eq!(body["stream"], true);
@@ -707,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn 채팅_컴플리션_조각을_모아_글과_도구_호출을_만든다() {
+    fn assembles_chat_completion_chunks_into_text_and_tool_calls() {
         let mut reply = ChatReply::default();
         let chunk = |delta: Value, finish: Value| json!({ "choices": [{ "delta": delta, "finish_reason": finish }] });
         assert_eq!(
@@ -742,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn 도구를_부르지_않은_답은_턴의_끝이다() {
+    fn reply_without_tool_call_ends_turn() {
         let mut reply = ChatReply::default();
         reply.feed(
             &json!({ "choices": [{ "delta": { "content": "끝" }, "finish_reason": "stop" }] }),
@@ -753,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn 메시지_api_이벤트를_모아_블록을_그대로_되돌려줄_수_있게_만든다() {
+    fn collects_messages_api_events_so_blocks_can_be_sent_back_as_is() {
         let mut reply = AnthropicReply::default();
         let events = [
             json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "", "signature": "" } }),
@@ -786,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn 거절되거나_잘린_답은_도구를_돌리지_않고_오류다() {
+    fn refused_or_truncated_reply_is_error_without_running_tools() {
         let mut refused = AnthropicReply::default();
         refused
             .feed(&json!({ "type": "message_delta", "delta": { "stop_reason": "refusal", "stop_details": { "category": "cyber" } } }))
@@ -807,7 +807,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_도구_입력은_빈_객체로_되돌리고_오류로_표시한다() {
+    fn broken_tool_input_becomes_empty_object_and_is_marked_error() {
         assert_eq!(parse_input(""), Ok(json!({})));
         assert!(
             parse_input("{\"a\":")

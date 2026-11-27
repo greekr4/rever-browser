@@ -117,7 +117,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 메가바이트는_천_단위로_끊어_쓴다() {
+    fn megabytes_are_grouped_by_thousands() {
         assert_eq!(megabytes(0), "0MB");
         assert_eq!(megabytes(999 * 1024 * 1024), "999MB");
         assert_eq!(megabytes(1234 * 1024 * 1024), "1,234MB");
@@ -125,7 +125,7 @@ mod tests {
     }
 
     #[test]
-    fn 최고값은_남고_그래프는_최근_것만_가장_큰_값에_맞춰_그린다() {
+    fn peak_stays_and_graph_scales_only_recent_samples_to_largest() {
         let mut watch = MemoryWatch::default();
         assert_eq!(watch.latest(), None);
         watch.record(400);
@@ -153,23 +153,23 @@ mod tests {
     }
 
     #[test]
-    fn 페이지가_들어_있는_라벨의_크기를_모두_더한다() {
+    fn sums_sizes_of_labels_containing_page() {
         assert_eq!(page_bytes(&report(), "https://a.test/"), Some(123));
     }
 
     #[test]
-    fn 주소가_앞부분만_같은_다른_페이지는_세지_않는다() {
+    fn does_not_count_other_page_sharing_only_url_prefix() {
         assert_eq!(page_bytes(&report(), "https://a.test/frame"), Some(3));
     }
 
     #[test]
-    fn 리포트에_없는_페이지는_값이_없다() {
+    fn page_missing_from_report_has_no_value() {
         assert_eq!(page_bytes(&report(), "https://c.test/"), None);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn 이_프로세스의_메모리를_읽는다() {
+    fn reads_this_process_memory() {
         assert!(footprint().is_some_and(|bytes| bytes > 1024 * 1024));
     }
 }

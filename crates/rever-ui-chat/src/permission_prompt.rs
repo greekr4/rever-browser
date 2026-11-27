@@ -542,13 +542,13 @@ mod tests {
     }
 
     #[test]
-    fn 입력이_없으면_미리보기도_없다() {
+    fn no_input_means_no_preview() {
         assert_eq!(input_preview(None), None);
         assert_eq!(input_preview(Some(&Value::Null)), None);
     }
 
     #[test]
-    fn 입력은_두_칸_들여쓴_json으로_보여준다() {
+    fn input_is_shown_as_json_indented_two_spaces() {
         // JSON.stringify({a:1.0,b:[1,2,{c:null}],d:"x\ny",e:[],f:{}}, null, 2) in node.
         let input = json!({ "a": 1.0, "b": [1, 2, { "c": null }], "d": "x\ny", "e": [], "f": {} });
         assert_eq!(
@@ -558,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn 객체가_아닌_입력도_json으로_보여준다() {
+    fn non_object_input_is_also_shown_as_json() {
         assert_eq!(input_preview(Some(&json!("ls -la"))).unwrap(), "\"ls -la\"");
         assert_eq!(input_preview(Some(&json!(42))).unwrap(), "42");
         assert_eq!(input_preview(Some(&json!(false))).unwrap(), "false");
@@ -576,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn 키는_입력에_적힌_순서대로_나온다() {
+    fn keys_appear_in_input_order() {
         let input: Value =
             serde_json::from_str(r#"{"url":"https://a.test","method":"POST"}"#).unwrap();
         assert_eq!(
@@ -586,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자와_키_순서와_이스케이프는_json_stringify와_같다() {
+    fn numbers_key_order_and_escapes_match_json_stringify() {
         // JSON.stringify(JSON.parse(text), null, 2) in bun: index-like keys first, in
         // numeric order; U+2028 and U+007F stay raw.
         let input: Value = serde_json::from_str(
@@ -603,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn 미리보기는_600자에서_자르고_줄임표를_붙인다() {
+    fn preview_cuts_at_600_chars_and_appends_ellipsis() {
         // `"` + 598 letters + `"` is exactly 600 units: not cut.
         let fits = json!("a".repeat(598));
         assert_eq!(input_preview(Some(&fits)).unwrap().len(), 600);
@@ -613,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn 자르는_길이는_utf16_단위로_센다() {
+    fn cut_length_counts_utf16_units() {
         // Each of these is one UTF-16 unit but three bytes.
         let korean = json!("가".repeat(700));
         let preview = input_preview(Some(&korean)).unwrap();
@@ -625,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn 선택지는_요청에_적힌_순서대로_버튼이_된다() {
+    fn options_become_buttons_in_request_order() {
         let options = prompt_options(&request(standard()), false);
         assert_eq!(
             options
@@ -643,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn 막힌_도구에는_항상_허용을_내놓지_않는다() {
+    fn gated_tool_offers_no_always_allow() {
         let options = prompt_options(&request(standard()), true);
         assert_eq!(
             options.iter().map(|o| o.kind.as_str()).collect::<Vec<_>>(),
@@ -652,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn 선택지가_없거나_깨진_요청에서도_죽지_않는다() {
+    fn survives_requests_with_missing_or_broken_options() {
         assert!(prompt_options(&json!({}), false).is_empty());
         assert!(prompt_options(&json!({ "options": "allow" }), true).is_empty());
         let odd = prompt_options(&json!({ "options": [{ "optionId": 1 }, "x", null] }), false);
@@ -663,7 +663,7 @@ mod tests {
     }
 
     #[test]
-    fn 처음_초점은_첫_허용_버튼에_있고_없으면_첫_버튼에_있다() {
+    fn initial_focus_is_first_allow_button_else_first_button() {
         let reject_first = json!([
             { "optionId": "no", "name": "Reject", "kind": "reject_once" },
             { "optionId": "once", "name": "Allow", "kind": "allow_once" }
@@ -687,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn 제목이_없거나_비었으면_기본_문구를_쓴다() {
+    fn uses_default_text_when_title_missing_or_empty() {
         assert_eq!(
             prompt_title(&request(standard()), Lang::En),
             "mcp__rever__browser_click"
@@ -707,13 +707,13 @@ mod tests {
     }
 
     #[test]
-    fn 카드는_460픽셀이고_좁은_창에서는_창의_90퍼센트다() {
+    fn card_is_460px_or_90_percent_of_narrow_window() {
         assert_eq!(card_width(1000.0), 460.0);
         assert_eq!(card_width(400.0), 360.0);
     }
 
     #[test]
-    fn 도구_규칙은_공유_규칙을_그대로_전한다() {
+    fn tool_rules_pass_through_shared_rules() {
         let rules = ToolRules;
         let fuzz = json!({
             "toolCall": {
@@ -883,14 +883,14 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 기다리는_요청이_없으면_아무것도_그리지_않는다(cx: &mut TestAppContext) {
+    fn draws_nothing_without_pending_request(cx: &mut TestAppContext) {
         let (_, cx) = prompt(cx);
         cx.run_until_parked();
         assert!(cx.debug_bounds("permission-prompt").is_none());
     }
 
     #[gpui::test]
-    fn 요청이_오면_창을_덮고_카드를_가운데에_띄운다(cx: &mut TestAppContext) {
+    fn request_covers_window_and_centers_card(cx: &mut TestAppContext) {
         let (fixture, cx) = prompt(cx);
         ask(&fixture, plain("mcp__rever__browser_click"), cx);
         let viewport = cx.update(|window, _| window.viewport_size());
@@ -908,7 +908,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 버튼을_누르면_그_선택지로_답한다(cx: &mut TestAppContext) {
+    fn clicking_button_answers_with_that_option(cx: &mut TestAppContext) {
         let (fixture, cx) = prompt(cx);
         ask(&fixture, plain("mcp__rever__browser_click"), cx);
         click("perm-reject_once", cx);
@@ -923,7 +923,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 엔터는_허용하고_esc는_거절한다(cx: &mut TestAppContext) {
+    fn enter_allows_and_esc_rejects(cx: &mut TestAppContext) {
         let (fixture, cx) = prompt(cx);
         ask(&fixture, plain("first"), cx);
         ask(&fixture, plain("second"), cx);
@@ -943,16 +943,14 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 요청이_없을_때는_엔터와_esc를_가로채지_않는다(cx: &mut TestAppContext) {
+    fn does_not_intercept_enter_and_esc_without_request(cx: &mut TestAppContext) {
         let (fixture, cx) = prompt(cx);
         cx.simulate_keystrokes("enter escape");
         assert!(fixture.events.borrow().is_empty());
     }
 
     #[gpui::test]
-    fn 막힌_도구는_항상_허용이_없고_세션_허용을_고를_수_있다(
-        cx: &mut TestAppContext,
-    ) {
+    fn gated_tool_lacks_always_allow_and_offers_session_grant(cx: &mut TestAppContext) {
         let (fixture, cx) = prompt(cx);
         ask(&fixture, fuzz(), cx);
         // A second call of the same tool waits behind it.
@@ -975,7 +973,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 세션_허용_체크는_다음_요청에서_다시_꺼져_있다(cx: &mut TestAppContext) {
+    fn session_grant_check_is_off_again_on_next_request(cx: &mut TestAppContext) {
         let (fixture, cx) = prompt(cx);
         ask(&fixture, fuzz(), cx);
         ask(&fixture, plain("mcp__rever__replay_request"), cx);
@@ -997,9 +995,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 처음_초점은_첫_허용_버튼에_있고_스페이스로_누른다(
-        cx: &mut TestAppContext,
-    ) {
+    fn initial_focus_is_first_allow_button_and_space_presses_it(cx: &mut TestAppContext) {
         let (fixture, cx) = prompt(cx);
         ask(&fixture, fuzz(), cx);
         cx.simulate_keystrokes("space");
@@ -1013,7 +1009,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 프롬프트_밖을_눌러도_닫히지_않는다(cx: &mut TestAppContext) {
+    fn clicking_outside_prompt_does_not_close_it(cx: &mut TestAppContext) {
         let (fixture, cx) = prompt(cx);
         ask(&fixture, plain("mcp__rever__browser_click"), cx);
         cx.simulate_click(point(px(5.0), px(5.0)), Modifiers::none());

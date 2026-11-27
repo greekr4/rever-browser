@@ -1320,7 +1320,7 @@ mod tests {
     // ── colors ──────────────────────────────────────────────────────────────
 
     #[test]
-    fn 메서드마다_정해진_색을_쓰고_모르는_메서드는_흐린_글자색이다() {
+    fn each_method_has_fixed_color_and_unknown_method_uses_dim_text() {
         let t = Tokens::light();
         assert_eq!(method_color("GET", &t), rgb(0x1f9d55));
         assert_eq!(method_color("POST", &t), rgb(0xc2691a));
@@ -1336,7 +1336,7 @@ mod tests {
     // ── host, domain, labels ────────────────────────────────────────────────
 
     #[test]
-    fn 호스트가_있으면_그대로_쓴다() {
+    fn uses_host_as_is_when_present() {
         let ep = ApiEndpoint {
             host: "api.example.com".into(),
             origin: "https://other.test:8443".into(),
@@ -1346,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트가_없으면_오리진에서_스킴과_포트를_뗀다() {
+    fn without_host_strips_scheme_and_port_from_origin() {
         let from = |origin: &str| host_of(&endpoint("GET", origin, "/", 1));
         assert_eq!(from("https://api.example.com"), "api.example.com");
         assert_eq!(from("http://localhost:8777"), "localhost");
@@ -1369,7 +1369,7 @@ mod tests {
     }
 
     #[test]
-    fn 기준_도메인은_끝의_두_라벨이다() {
+    fn base_domain_is_last_two_labels() {
         assert_eq!(base_domain("mail.naver.com"), "naver.com");
         assert_eq!(base_domain("a.b.c.example.org"), "example.org");
         assert_eq!(base_domain("example.com"), "example.com");
@@ -1378,7 +1378,7 @@ mod tests {
     }
 
     #[test]
-    fn 공용_접미사의_둘째_라벨은_도메인에_포함한다() {
+    fn second_label_of_public_suffix_is_included_in_domain() {
         assert_eq!(base_domain("api.shop.co.kr"), "shop.co.kr");
         assert_eq!(base_domain("mail.naver.co.kr"), "naver.co.kr");
         assert_eq!(base_domain("www.example.com.au"), "example.com.au");
@@ -1391,14 +1391,14 @@ mod tests {
     }
 
     #[test]
-    fn ip_주소도_라벨_규칙_그대로_자른다() {
+    fn ip_address_is_cut_by_same_label_rules() {
         // The component has no special case for addresses.
         assert_eq!(base_domain("127.0.0.1"), "0.1");
         assert_eq!(sub_label("127.0.0.1", "0.1"), "127.0");
     }
 
     #[test]
-    fn 서브_라벨은_기준_도메인_앞부분이고_정점은_골뱅이다() {
+    fn sub_label_is_part_before_base_domain_and_apex_is_at_sign() {
         assert_eq!(sub_label("mail.naver.com", "naver.com"), "mail");
         assert_eq!(
             sub_label("cdn.assets.example.com", "example.com"),
@@ -1409,7 +1409,7 @@ mod tests {
     }
 
     #[test]
-    fn 서브_라벨은_slice처럼_길이만으로_자른다() {
+    fn sub_label_cuts_by_length_only_like_slice() {
         // An empty base still costs the separator's one character.
         assert_eq!(sub_label("abcdef", ""), "abcde");
         // A base longer than the host: the negative end counts from the end.
@@ -1422,7 +1422,7 @@ mod tests {
     }
 
     #[test]
-    fn 긴_글자는_말줄임표_뒤에_끝부분만_남긴다() {
+    fn long_text_keeps_only_its_tail_after_ellipsis() {
         assert_eq!(clip("/v1/users", 26), "/v1/users");
         let exact = "a".repeat(26);
         assert_eq!(clip(&exact, 26), exact);
@@ -1435,7 +1435,7 @@ mod tests {
     }
 
     #[test]
-    fn 자르는_길이는_utf16_단위다() {
+    fn clip_length_is_in_utf16_units() {
         // Four emoji are eight units: not over 8, so untouched.
         assert_eq!(clip("😀😀😀😀", 8), "😀😀😀😀");
         // Over 5: the last four units are two emoji.
@@ -1450,7 +1450,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_라벨이_낀_호스트도_split과_slice_그대로_자른다() {
+    fn host_with_empty_labels_is_cut_exactly_like_split_and_slice() {
         // Expected values are what the component's functions return under bun.
         let cases = [
             ("a.test.", "test."),
@@ -1479,7 +1479,7 @@ mod tests {
     // ── endpoints from the store ────────────────────────────────────────────
 
     #[test]
-    fn 요청을_메서드와_오리진과_경로_틀로_묶는다() {
+    fn groups_requests_by_method_origin_and_path_template() {
         let store = store_of(&[
             (
                 "r1",
@@ -1536,7 +1536,7 @@ mod tests {
     }
 
     #[test]
-    fn xhr와_fetch가_아닌_요청과_읽을_수_없는_url은_뺀다() {
+    fn excludes_non_xhr_fetch_requests_and_unparsable_urls() {
         let store = store_of(&[
             ("r1", "GET", "https://a.test/", "Document", Some(200)),
             ("r2", "GET", "https://a.test/app.js", "Script", Some(200)),
@@ -1551,7 +1551,7 @@ mod tests {
     }
 
     #[test]
-    fn 많이_불린_순서이고_같으면_먼저_본_것이_앞이다() {
+    fn ordered_by_call_count_with_first_seen_first_on_tie() {
         let store = store_of(&[
             ("r1", "GET", "https://a.test/first", "Fetch", Some(200)),
             ("r2", "GET", "https://a.test/second", "Fetch", Some(200)),
@@ -1573,7 +1573,7 @@ mod tests {
     }
 
     #[test]
-    fn 상태_코드는_처음_본_순서로_한_번씩만_담는다() {
+    fn status_codes_are_kept_once_each_in_first_seen_order() {
         let store = store_of(&[
             ("r1", "GET", "https://a.test/x", "Fetch", Some(500)),
             ("r2", "GET", "https://a.test/x", "Fetch", Some(200)),
@@ -1587,7 +1587,7 @@ mod tests {
     }
 
     #[test]
-    fn 엔드포인트는_삼백_개까지만_두고_가장_오래_안_보인_것부터_버린다() {
+    fn keeps_at_most_300_endpoints_dropping_least_recently_seen_first() {
         let urls: Vec<String> = (0..=MAX_ENDPOINTS)
             .map(|n| format!("https://a.test/e{n}"))
             .collect();
@@ -1627,7 +1627,7 @@ mod tests {
     }
 
     #[test]
-    fn 로그인_흐름처럼_보이는_경로에_인증_표시를_한다() {
+    fn marks_auth_on_paths_that_look_like_login_flow() {
         let store = store_of(&[
             ("r1", "POST", "https://a.test/oauth/token", "Fetch", None),
             ("r2", "POST", "https://a.test/api/Login", "Fetch", None),
@@ -1668,7 +1668,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_밀리초에_본_엔드포인트는_먼저_들어온_것부터_버린다() {
+    fn endpoints_seen_in_same_millisecond_drop_earliest_inserted_first() {
         let mut store = TrafficStore::default();
         for n in 0..MAX_ENDPOINTS + 2 {
             store.upsert(fetch(&format!("r{n}"), &format!("https://a.test/e{n}")), 5);
@@ -1700,7 +1700,7 @@ mod tests {
     }
 
     #[test]
-    fn 요청이_버퍼에서_밀려나도_엔드포인트는_남는다() {
+    fn endpoint_remains_after_request_leaves_buffer() {
         let mut store = TrafficStore::default();
         let mut map = EndpointMap::default();
         store.upsert(fetch("api", "https://a.test/api"), 1);
@@ -1719,7 +1719,7 @@ mod tests {
     }
 
     #[test]
-    fn 다시_읽어도_같은_요청을_두_번_세지_않는다() {
+    fn rereading_does_not_count_same_request_twice() {
         let mut store = TrafficStore::default();
         let mut map = EndpointMap::default();
         store.upsert(fetch("a", "https://a.test/x"), 1);
@@ -1736,7 +1736,7 @@ mod tests {
     }
 
     #[test]
-    fn 상태_코드는_응답이_온_순서로_담는다() {
+    fn status_codes_are_kept_in_response_arrival_order() {
         let mut store = TrafficStore::default();
         let mut map = EndpointMap::default();
         store.upsert(fetch("a", "https://a.test/x"), 1);
@@ -1752,7 +1752,7 @@ mod tests {
     }
 
     #[test]
-    fn 캡처를_비우면_엔드포인트도_비운다() {
+    fn clearing_capture_clears_endpoints() {
         let mut store = TrafficStore::default();
         let mut map = EndpointMap::default();
         store.upsert(fetch("a", "https://a.test/x"), 1);
@@ -1781,7 +1781,7 @@ mod tests {
     }
 
     #[test]
-    fn 나중에_xhr로_밝혀진_요청도_한_번_센다() {
+    fn request_later_found_to_be_xhr_is_counted_once() {
         // The capture store names a request `Other` until its type is known.
         let mut store = TrafficStore::default();
         let mut map = EndpointMap::default();
@@ -1813,7 +1813,7 @@ mod tests {
     }
 
     #[test]
-    fn 도메인은_엔드포인트가_많은_순서이고_같으면_먼저_나온_순서다() {
+    fn domains_ordered_by_endpoint_count_then_first_appearance() {
         assert_eq!(
             domains(&sample()),
             [
@@ -1826,7 +1826,7 @@ mod tests {
     }
 
     #[test]
-    fn 고른_도메인이_남아_있으면_그것을_아니면_첫_도메인을_쓴다() {
+    fn uses_picked_domain_if_still_present_else_first_domain() {
         let all = domains(&sample());
         assert_eq!(pick_domain(Some("localhost"), &all), Some("localhost"));
         assert_eq!(pick_domain(None, &all), Some("example.com"));
@@ -1838,7 +1838,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트는_도메인_안에서_엔드포인트가_많은_순서로_묶는다() {
+    fn groups_hosts_in_domain_by_most_endpoints_first() {
         let endpoints = sample();
         let groups = hosts(&endpoints, "example.com");
         let summary: Vec<(&str, usize, usize)> = groups
@@ -1856,7 +1856,7 @@ mod tests {
     }
 
     #[test]
-    fn 이름이_빈_도메인에는_호스트가_없다() {
+    fn domain_with_empty_name_has_no_hosts() {
         // An origin with nothing after the scheme has the empty host and domain.
         let endpoints = vec![endpoint("GET", "https://", "/x", 1)];
         assert_eq!(domains(&endpoints), [(String::new(), 1)]);
@@ -1867,7 +1867,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트_순서는_요청_수가_아니라_엔드포인트_수를_따른다() {
+    fn host_order_follows_endpoint_count_not_request_count() {
         let endpoints = vec![
             endpoint("GET", "https://busy.a.test", "/one", 100),
             endpoint("GET", "https://wide.a.test", "/x", 1),
@@ -1883,7 +1883,7 @@ mod tests {
     }
 
     #[test]
-    fn 포커스한_호스트가_있으면_그_호스트를_연다() {
+    fn opens_focused_host_when_present() {
         let endpoints = sample();
         let groups = hosts(&endpoints, "example.com");
         assert_eq!(
@@ -1898,7 +1898,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트가_하나뿐인_도메인은_바로_엔드포인트를_보여준다() {
+    fn single_host_domain_shows_endpoints_directly() {
         let endpoints = sample();
         let groups = hosts(&endpoints, "localhost");
         assert_eq!(pick_host(None, &groups).as_deref(), Some("localhost"));
@@ -1911,7 +1911,7 @@ mod tests {
     // ── nodes ───────────────────────────────────────────────────────────────
 
     #[test]
-    fn 호스트_노드는_엔드포인트_수와_서브_라벨을_보여준다() {
+    fn host_node_shows_endpoint_count_and_sub_label() {
         let t = Tokens::light();
         let mut endpoints = sample();
         endpoints[1].auth = true;
@@ -1946,7 +1946,7 @@ mod tests {
     }
 
     #[test]
-    fn 엔드포인트_노드는_메서드와_경로와_횟수를_보여준다() {
+    fn endpoint_node_shows_method_path_and_count() {
         let t = Tokens::dark();
         let mut endpoints = vec![
             endpoint("DELETE", "https://api.a.test", "/v1/cart/items/:id", 2),
@@ -1992,7 +1992,7 @@ mod tests {
     }
 
     #[test]
-    fn 엔드포인트는_스무_개_호스트는_열여섯_개까지만_그린다() {
+    fn draws_at_most_20_endpoints_and_16_hosts() {
         let t = Tokens::light();
         let endpoints: Vec<ApiEndpoint> = (0..25)
             .map(|n| endpoint("GET", "https://api.a.test", &format!("/p{n}"), 30 - n))
@@ -2013,7 +2013,7 @@ mod tests {
     }
 
     #[test]
-    fn 열린_호스트가_목록에_없으면_노드가_없다() {
+    fn no_nodes_when_open_host_is_not_in_list() {
         let endpoints = sample();
         let groups = hosts(&endpoints, "example.com");
         assert!(
@@ -2029,7 +2029,7 @@ mod tests {
     }
 
     #[test]
-    fn 긴_메서드는_네_글자만_배지에_쓴다() {
+    fn long_method_shows_only_four_chars_in_badge() {
         let endpoints = vec![endpoint("PROPFIND", "https://dav.a.test", "/", 1)];
         let groups = hosts(&endpoints, "a.test");
         let ring = nodes("a.test", Some("dav.a.test"), &groups, &Tokens::light());
@@ -2038,7 +2038,7 @@ mod tests {
     }
 
     #[test]
-    fn 요약_문구는_호스트를_열었을_때와_아닐_때가_다르다() {
+    fn summary_text_differs_with_and_without_open_host() {
         let endpoints = sample();
         assert_eq!(
             status_text(Some("api.example.com"), 3, 2, &endpoints, "example.com"),
@@ -2063,7 +2063,7 @@ mod tests {
     }
 
     #[test]
-    fn 노드가_여섯_개까지는_반지름_130_열_개까지는_155다() {
+    fn radius_is_130_up_to_six_nodes_and_155_up_to_ten() {
         for total in 1..=6 {
             assert!((0..total).all(|index| radius_of(&place(index, total)) == 130.0));
         }
@@ -2073,7 +2073,7 @@ mod tests {
     }
 
     #[test]
-    fn 열_개가_넘으면_두_고리에_번갈아_놓는다() {
+    fn over_ten_nodes_alternate_between_two_rings() {
         assert!(!two_rings(10));
         assert!(two_rings(11));
         let radii: Vec<f64> = (0..11).map(|index| radius_of(&place(index, 11))).collect();
@@ -2086,7 +2086,7 @@ mod tests {
     }
 
     #[test]
-    fn 첫_노드는_열두_시에_있고_시계_방향으로_돈다() {
+    fn first_node_is_at_twelve_oclock_and_goes_clockwise() {
         let top = place(0, 4);
         assert!((top.x - CX).abs() < 1e-9);
         assert!((top.y - (CY - 130.0)).abs() < 1e-9);
@@ -2100,7 +2100,7 @@ mod tests {
     }
 
     #[test]
-    fn 라벨은_위아래_노드에서는_가운데_양옆에서는_바깥쪽으로_맞춘다() {
+    fn labels_center_on_top_bottom_nodes_and_align_outward_on_sides() {
         let anchors: Vec<Anchor> = (0..4).map(|index| place(index, 4).anchor()).collect();
         assert_eq!(
             anchors,
@@ -2128,7 +2128,7 @@ mod tests {
     }
 
     #[test]
-    fn 라벨_자리는_원을_피해_잡는다() {
+    fn label_position_avoids_circle() {
         let above = Placed {
             x: 400.0,
             y: 80.0,
@@ -2164,7 +2164,7 @@ mod tests {
     }
 
     #[test]
-    fn 뷰박스는_비율을_지키며_가운데에_맞춘다() {
+    fn viewbox_keeps_aspect_ratio_and_centers() {
         // Exactly the viewBox.
         assert_eq!(fit(800.0, 420.0), (1.0, 0.0, 0.0));
         // Wider than the viewBox: the height limits, and the map is centered across.
@@ -2231,7 +2231,7 @@ mod view_tests {
     ];
 
     #[gpui::test]
-    fn 트래픽이_없으면_안내_문구만_보여준다(cx: &mut TestAppContext) {
+    fn shows_only_hint_text_without_traffic(cx: &mut TestAppContext) {
         let store = store_of(&[]);
         let (_, cx) = open(&store, cx);
         assert!(cx.debug_bounds("apimap-empty").is_some());
@@ -2240,9 +2240,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 호스트_노드를_누르면_그_호스트를_열고_버튼으로_돌아온다(
-        cx: &mut TestAppContext,
-    ) {
+    fn clicking_host_node_opens_host_and_button_goes_back(cx: &mut TestAppContext) {
         let store = store_of(&TWO_DOMAINS);
         let (panel, cx) = open(&store, cx);
         let mut opened = cx.events::<ApiMapEvent, _>(&panel);
@@ -2262,9 +2260,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 엔드포인트_노드를_누르면_마지막_요청을_열어_달라고_알린다(
-        cx: &mut TestAppContext,
-    ) {
+    fn clicking_endpoint_node_asks_to_open_last_request(cx: &mut TestAppContext) {
         // One host: its endpoints are shown straight away.
         let store = store_of(&["https://solo.test/items/1", "https://solo.test/items/2"]);
         let (panel, cx) = open(&store, cx);
@@ -2280,7 +2276,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 버퍼에서_밀려난_요청은_열어_달라고_하지_않는다(cx: &mut TestAppContext) {
+    fn does_not_ask_to_open_request_evicted_from_buffer(cx: &mut TestAppContext) {
         let store = store_of(&["https://solo.test/items"]);
         let (panel, cx) = open(&store, cx);
         let mut opened = cx.events::<ApiMapEvent, _>(&panel);
@@ -2291,9 +2287,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 요청이_버퍼에서_밀려나도_노드는_남고_눌러도_열지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn node_stays_after_request_eviction_but_click_does_not_open(cx: &mut TestAppContext) {
         let store = store_of(&["https://solo.test/items"]);
         let (panel, cx) = open(&store, cx);
         let mut opened = cx.events::<ApiMapEvent, _>(&panel);
@@ -2316,9 +2310,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 목록에서_도메인을_고르면_그_도메인으로_바꾸고_열린_호스트를_닫는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn picking_domain_from_list_switches_to_it_and_closes_open_host(cx: &mut TestAppContext) {
         let store = store_of(&TWO_DOMAINS);
         let (panel, cx) = open(&store, cx);
         click("apimap-node-0", cx);
@@ -2345,7 +2337,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 목록_밖을_누르면_목록만_닫는다(cx: &mut TestAppContext) {
+    fn clicking_outside_list_closes_only_list(cx: &mut TestAppContext) {
         let store = store_of(&TWO_DOMAINS);
         let (panel, cx) = open(&store, cx);
         click("apimap-domain", cx);
@@ -2358,9 +2350,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 노드에_포인터를_올리면_그_노드만_남기고_흐리게_한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn hovering_node_dims_everything_except_that_node(cx: &mut TestAppContext) {
         let store = store_of(&TWO_DOMAINS);
         let (panel, cx) = open(&store, cx);
         let node = cx.debug_bounds("apimap-node-1").expect("the second host");
@@ -2377,9 +2367,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 다른_노드의_떠남_알림은_지금_노드의_강조를_지우지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn leave_event_from_other_node_keeps_current_highlight(cx: &mut TestAppContext) {
         let store = store_of(&TWO_DOMAINS);
         let (panel, cx) = open(&store, cx);
         panel.update(cx, |panel, cx| {
@@ -2392,7 +2380,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 새_트래픽은_refresh를_불러야_지도에_나타난다(cx: &mut TestAppContext) {
+    fn new_traffic_appears_on_map_only_after_refresh(cx: &mut TestAppContext) {
         let store = store_of(&["https://solo.test/items"]);
         let (panel, cx) = open(&store, cx);
         let patch = RequestPatch {

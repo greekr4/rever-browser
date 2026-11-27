@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn 경로는_파일_시스템을_보지_않고_정리한다() {
+    fn normalizes_path_without_touching_file_system() {
         assert_eq!(resolve(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
         assert_eq!(resolve(Path::new("/../..")), PathBuf::from("/"));
         assert_eq!(resolve(Path::new("/a/b/")), PathBuf::from("/a/b"));
@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 본문도_파일도_없으면_거절한다() {
+    async fn rejects_when_neither_body_nor_file_given() {
         let (_, ctx) = context(FakeBrowser::default());
         for args in [
             json!({ "urlPattern": "*/main.js" }),
@@ -242,7 +242,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 잘못된_인자를_거절한다() {
+    async fn rejects_invalid_arguments() {
         let (_, ctx) = context(FakeBrowser::default());
         for (args, key, received) in [
             (json!({ "body": "x" }), "urlPattern", "undefined"),
@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 허용_폴더_밖의_파일은_읽지_않는다() {
+    async fn does_not_read_files_outside_allowed_folder() {
         let (_, ctx) = context(FakeBrowser::default());
         let dir = ctx.data_dir.join("overrides");
         for file in [
@@ -297,7 +297,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 없는_파일과_너무_큰_파일을_거절한다() {
+    async fn rejects_missing_and_oversized_files() {
         let (_, ctx) = context(FakeBrowser::default());
         let dir = ctx.data_dir.join("overrides");
         fs::create_dir_all(&dir).unwrap();
@@ -361,7 +361,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 검사를_통과한_오버라이드도_등록은_지원하지_않는다고_알린다() {
+    async fn reports_registration_unsupported_even_for_valid_override() {
         let (browser, ctx) = context(FakeBrowser::default());
         let dir = ctx.data_dir.join("overrides");
         fs::create_dir_all(dir.join("sub")).unwrap();
@@ -381,7 +381,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 등록된_오버라이드가_없으므로_목록은_비고_제거는_모르는_id다() {
+    async fn list_empty_and_remove_unknown_id_since_no_override_registered() {
         let (_, ctx) = context(FakeBrowser::default());
         assert_eq!(
             call(&OverrideList, &ctx, json!({})).await,
@@ -406,7 +406,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 오버라이드를_등록하고_나열하고_지운다() {
+    async fn adds_lists_and_removes_override() {
         let (_, ctx) = context(FakeBrowser::default());
         let state = ctx.state::<InterceptState>();
         state.set_engine(std::sync::Arc::new(Accepting));

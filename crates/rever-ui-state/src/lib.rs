@@ -111,14 +111,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn js_trim은_자바스크립트_공백만_잘라낸다() {
+    fn js_trim_trims_only_javascript_whitespace() {
         assert_eq!(js_trim("\u{FEFF} a \u{A0}\n"), "a");
         // NEL is whitespace for Rust's trim but not for JavaScript's.
         assert_eq!(js_trim("\u{85}a\u{85}"), "\u{85}a\u{85}");
     }
 
     #[test]
-    fn utf16_cut은_utf16_단위로_자르고_짧으면_none이다() {
+    fn utf16_cut_cuts_by_utf16_units_and_is_none_when_short() {
         assert_eq!(utf16_cut("abc", 3), None);
         assert_eq!(utf16_cut("abcd", 3), Some("abc"));
         assert_eq!(utf16_cut("가나다", 2), Some("가나"));
@@ -128,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn to_base36은_자바스크립트_tostring_36과_같다() {
+    fn to_base36_matches_javascript_tostring_36() {
         assert_eq!(to_base36(0), "0");
         assert_eq!(to_base36(35), "z");
         assert_eq!(to_base36(36), "10");
@@ -137,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn random_suffix는_소수부_앞_여섯_자리를_돌려준다() {
+    fn random_suffix_returns_first_six_fraction_digits() {
         // (0.5).toString(36) === "0.i"
         assert_eq!(random_suffix(0.5), "i");
         // (0.123456789).toString(36) === "0.4fzzzxjylrx"
@@ -154,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn random_suffix는_범위_밖_값에_빈_문자열을_돌려준다() {
+    fn random_suffix_returns_empty_string_for_out_of_range_values() {
         assert_eq!(random_suffix(f64::NAN), "");
         assert_eq!(random_suffix(1.0), "");
         assert_eq!(random_suffix(-0.25), "");

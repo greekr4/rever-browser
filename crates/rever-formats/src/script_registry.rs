@@ -83,7 +83,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 탭_세션_script_id_조합으로_url을_기록하고_찾는다() {
+    fn records_and_finds_url_by_tab_session_and_script_id() {
         let mut registry = ScriptRegistry::new();
         registry.record_script(1, None, "42", "https://a.io/app.js");
         registry.record_script(1, Some("oopif-1"), "42", "https://b.io/frame.js");
@@ -104,14 +104,14 @@ mod tests {
     }
 
     #[test]
-    fn url이_빈_인라인_eval_스크립트는_none으로_돌려준다() {
+    fn returns_none_for_inline_eval_script_with_empty_url() {
         let mut registry = ScriptRegistry::new();
         registry.record_script(1, None, "7", "");
         assert_eq!(registry.script_url(1, None, "7"), None);
     }
 
     #[test]
-    fn 상한을_넘으면_가장_오래된_기록부터_지운다() {
+    fn removes_oldest_records_first_when_over_cap() {
         let mut registry = ScriptRegistry::new();
         for i in 0..20_001 {
             registry.record_script(1, None, &i.to_string(), &format!("u{i}"));
@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn 탭이_닫히면_그_탭의_기록만_지운다() {
+    fn closing_tab_removes_only_that_tabs_records() {
         let mut registry = ScriptRegistry::new();
         registry.record_script(1, None, "1", "a");
         registry.record_script(2, None, "1", "b");
@@ -133,7 +133,7 @@ mod tests {
     // Not in the TypeScript suite: the Map's delete-then-set is what this port rebuilt by hand.
 
     #[test]
-    fn 다시_기록한_스크립트는_가장_새_기록이_되어_밀려나지_않는다() {
+    fn rerecorded_script_becomes_newest_and_is_not_evicted() {
         let mut registry = ScriptRegistry::new();
         registry.record_script(1, None, "first", "old");
         registry.record_script(1, None, "second", "s");

@@ -836,7 +836,7 @@ mod tests {
     // U1 — binary-body encoding decision (the refetchBody fix)
 
     #[test]
-    fn wasm_본문은_base64로_인코딩하고_매직_바이트를_보존한다() {
+    fn wasm_body_is_base64_encoded_keeping_magic_bytes() {
         let buf = [&WASM_MAGIC[..], &[0x01, 0x00, 0x00, 0x00]].concat(); // + version
         let out = encode_refetched_body(&buf, Some("application/wasm"), None);
         assert!(out.response_body_base64);
@@ -845,14 +845,14 @@ mod tests {
     }
 
     #[test]
-    fn 텍스트_본문은_utf8로_유지한다() {
+    fn text_body_stays_utf8() {
         let out = encode_refetched_body(br#"{"ok":true}"#, Some("application/json"), None);
         assert!(!out.response_body_base64);
         assert_eq!(out.response_body, r#"{"ok":true}"#);
     }
 
     #[test]
-    fn 선언된_charset으로_euc_kr_본문을_디코딩한다() {
+    fn decodes_euc_kr_body_with_declared_charset() {
         // 4 bytes of euc-kr: "한글". Decoding these as utf8 yields replacement chars.
         let buf = [0xc7, 0xd1, 0xb1, 0xdb];
         assert_eq!(
@@ -866,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_charset_라벨이면_utf8로_대체한다() {
+    fn falls_back_to_utf8_for_unknown_charset_label() {
         let buf = "한글".as_bytes();
         assert_eq!(
             encode_refetched_body(buf, Some("text/html"), Some("x-not-a-charset")).response_body,
@@ -875,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn utf8_bom을_제거해_본문이_json으로_파싱된다() {
+    fn strips_utf8_bom_so_body_parses_as_json() {
         let buf = [&[0xef, 0xbb, 0xbf][..], br#"{"ok":true}"#].concat();
         let out = encode_refetched_body(&buf, Some("application/json"), Some("utf-8"));
         assert_eq!(out.response_body, r#"{"ok":true}"#);
@@ -883,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn charset_파라미터를_읽는다() {
+    fn reads_charset_parameter() {
         assert_eq!(
             charset_from_content_type(Some("application/json; charset=EUC-KR")).as_deref(),
             Some("euc-kr")
@@ -895,7 +895,7 @@ mod tests {
     }
 
     #[test]
-    fn charset_선언이_없으면_none을_돌려준다() {
+    fn returns_none_without_charset_declaration() {
         assert_eq!(charset_from_content_type(Some("application/json")), None);
         assert_eq!(charset_from_content_type(None), None);
     }
@@ -903,13 +903,13 @@ mod tests {
     // U2 — captured-body → bytes accessor
 
     #[test]
-    fn base64_wasm_본문을_매직_헤더가_있는_바이트로_디코딩한다() {
+    fn decodes_base64_wasm_body_to_bytes_with_magic_header() {
         let buf = get_wasm_buffer(&store_with_w1(), "w1").unwrap();
         assert_eq!(buf.get(..4), Some(&WASM_MAGIC[..]));
     }
 
     #[test]
-    fn 모르는_request_id면_버퍼_대신_에러_문자열을_돌려준다() {
+    fn unknown_request_id_returns_error_string_instead_of_buffer() {
         assert!(get_wasm_buffer(&store_with_w1(), "nope").is_err());
     }
 
@@ -954,7 +954,7 @@ mod tests {
     }
 
     #[test]
-    fn wasm_항목만_돌려주고_js와_이미지는_제외한다() {
+    fn returns_only_wasm_entries_excluding_js_and_images() {
         let store = store_with_mixed_resources();
         let mut ids: Vec<&str> = list_wasm(&store, None)
             .iter()
@@ -965,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn 잘림_플래그를_그대로_드러낸다() {
+    fn exposes_truncated_flag_as_is() {
         let store = store_with_mixed_resources();
         let rows = list_wasm(&store, None);
         let d = rows.iter().find(|r| r.request_id == "d");
@@ -975,7 +975,7 @@ mod tests {
     // U4 — tool error paths
 
     #[tokio::test]
-    async fn 모르는_request_id면_던지지_않고_err를_돌려준다() {
+    async fn unknown_request_id_returns_err_without_throwing() {
         let traffic = Mutex::new(store_with_w1());
         let res = decompile_request(&traffic, "nope", WasmFormat::Wat).await;
         assert!(res.is_error);
@@ -985,7 +985,7 @@ mod tests {
     // U5 — strings/constants extraction (grep_wasm)
 
     #[test]
-    fn 최소_길이_이상의_출력_가능한_문자열을_처음_나온_순서로_중복_없이_찾는다() {
+    fn finds_unique_printable_strings_of_min_length_in_first_seen_order() {
         let buf = [
             &[0x00][..],
             b"abc", // below min 4 -> dropped
@@ -1008,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn 정규식_패턴으로_거른다() {
+    fn filters_by_regex_pattern() {
         let buf = [&b"sign_request"[..], &[0x00], b"padding_bytes"].concat();
         let opts = StringsOptions {
             min: None,
@@ -1023,7 +1023,7 @@ mod tests {
     // U6 — WAT export parsing (feeds wasm_xref)
 
     #[test]
-    fn wat_덤프에서_export_이름을_뽑는다() {
+    fn extracts_export_names_from_wat_dump() {
         let wat = "(module\n  (func (;0;))\n  (export \"checksum\" (func 0))\n  (export \"sign\" (func 1)))";
         assert_eq!(parse_wat_exports(wat), ["checksum", "sign"]);
     }
@@ -1056,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn wasm_export를_그것을_참조하는_js_호출_지점과_연결한다() {
+    fn links_wasm_exports_to_js_call_sites_that_reference_them() {
         let res = xref_exports(&store_with_checksum_module(), "w1").unwrap();
         let cx = res.iter().find(|x| x.export == "checksum").unwrap();
         assert!(cx.referenced);
@@ -1064,14 +1064,14 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_request_id면_xref_대신_에러_문자열을_돌려준다() {
+    fn unknown_request_id_returns_error_string_instead_of_xref() {
         assert!(xref_exports(&store_with_checksum_module(), "nope").is_err());
     }
 
     // ── not covered by the TypeScript tests ─────────────────────────────────
 
     #[test]
-    fn 없는_wabt_바이너리는_던지지_않고_설치_안내를_돌려준다() {
+    fn missing_wabt_binary_returns_install_hint_without_throwing() {
         // The Rust stand-in for "wabt cannot be loaded": the binary is not on PATH.
         let error = run_wabt_bin("rever-no-such-wabt-tool", &WASM_MAGIC, &[]).unwrap_err();
         assert_eq!(error, WABT_INSTALL_HINT);
@@ -1080,7 +1080,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn c_형식을_만들_수_없으면_wat로_내려간다() {
+    async fn falls_back_to_wat_when_c_format_cannot_be_made() {
         // An empty module prints the same WAT whether or not wasm2c exists; with
         // wabt installed the C source comes back instead, and it is not WAT.
         let traffic = Mutex::new(store_with_w1());
@@ -1095,7 +1095,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모듈이_아닌_본문은_wat_에러를_돌려준다() {
+    async fn non_module_body_returns_wat_error() {
         let mut store = TrafficStore::default();
         store.upsert(
             binary(
@@ -1113,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn 바이너리는_임시_파일_경로를_마지막_인자로_받고_출력을_돌려준다() {
+    fn binary_gets_temp_file_path_as_last_arg_and_returns_output() {
         assert_eq!(run_wabt_bin("cat", b"hello", &[]), Ok("hello".to_owned()));
         // Extra arguments come before the path: `cat -n <file>` numbers the line.
         assert_eq!(
@@ -1123,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn 출력_없이_실패한_바이너리는_종료_코드를_알린다() {
+    fn binary_failing_without_output_reports_exit_code() {
         // `false` ignores its argument and exits 1 without output.
         assert_eq!(
             run_wabt_bin("false", b"", &[]),
@@ -1132,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn 시간이나_출력_한도를_넘긴_바이너리는_죽이고_에러를_돌려준다() {
+    fn kills_binary_over_time_or_output_limit_and_returns_error() {
         let slow = run_bin("sleep", &[], Path::new("5"), Duration::from_millis(100), 10);
         assert_eq!(
             slow,
@@ -1149,7 +1149,7 @@ mod tests {
     }
 
     #[test]
-    fn 임시_파일은_실행_뒤에_지운다() {
+    fn deletes_temp_file_after_the_run() {
         // `echo` prints the path it was handed.
         let path = run_wabt_bin("echo", b"x", &[]).unwrap();
         let path = Path::new(path.trim());
@@ -1159,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn 바이너리가_아닌_mime은_접두사로_판단한다() {
+    fn tells_non_binary_mime_from_binary_by_prefix() {
         for mime in [
             "application/octet-stream",
             "image/png",
@@ -1175,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn 결과는_camel_case_키로_직렬화한다() {
+    fn serializes_result_with_camel_case_keys() {
         assert_eq!(
             serde_json::to_string(&encode_refetched_body(b"x", None, None)).unwrap(),
             r#"{"responseBody":"x","responseBodyBase64":false}"#
@@ -1183,7 +1183,7 @@ mod tests {
     }
 
     #[test]
-    fn 잘못된_utf8은_대체_문자로_읽고_빈_charset은_utf8로_읽는다() {
+    fn reads_invalid_utf8_as_replacement_chars_and_empty_charset_as_utf8() {
         let out = encode_refetched_body(&[b'a', 0xff, b'b'], Some("text/plain"), Some(""));
         assert_eq!(out.response_body, "a\u{fffd}b");
         // "replacement" and "x-user-defined" are labels Node's TextDecoder
@@ -1195,7 +1195,7 @@ mod tests {
     }
 
     #[test]
-    fn charset은_따옴표와_공백을_건너뛰고_소문자로_읽는다() {
+    fn reads_charset_lowercased_skipping_quotes_and_spaces() {
         let parse = |text| charset_from_content_type(Some(text));
         assert_eq!(
             parse("text/html; CHARSET = 'Shift_JIS'; x=1").as_deref(),
@@ -1206,7 +1206,7 @@ mod tests {
     }
 
     #[test]
-    fn wasm은_mime이나_url_확장자로_알아본다() {
+    fn recognizes_wasm_by_mime_or_url_extension() {
         let request = |url: &str, mime: Option<&str>| StoredRequest {
             url: url.into(),
             mime_type: mime.map(str::to_owned),
@@ -1221,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn 목록은_본문이_큰_순서이고_host로_거른다() {
+    fn list_is_sorted_by_body_size_desc_and_filtered_by_host() {
         let mut store = TrafficStore::default();
         for (id, url, body) in [
             ("small", "http://a.test/s.wasm", "AAAA"),
@@ -1242,7 +1242,7 @@ mod tests {
     }
 
     #[test]
-    fn 본문_크기는_base64면_디코딩된_바이트_수다() {
+    fn body_size_is_decoded_byte_count_when_base64() {
         let sized = |body: &str, base64: bool| {
             body_byte_length(&StoredRequest {
                 response_body: Some(body.into()),
@@ -1260,7 +1260,7 @@ mod tests {
     }
 
     #[test]
-    fn 본문이_없거나_비었으면_안내_문구를_돌려준다() {
+    fn returns_hint_when_body_is_missing_or_empty() {
         let mut store = TrafficStore::default();
         store.upsert(patch("none", "http://h/a.wasm", "Other", None), 1);
         assert_eq!(
@@ -1277,7 +1277,7 @@ mod tests {
     }
 
     #[test]
-    fn base64가_아닌_본문은_글자마다_하위_바이트를_쓴다() {
+    fn non_base64_body_uses_low_byte_of_each_char() {
         let mut store = TrafficStore::default();
         store.upsert(
             RequestPatch {
@@ -1293,7 +1293,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열_추출은_기본_최소_길이_4와_끝의_문자열을_지킨다() {
+    fn string_extraction_keeps_default_min_length_4_and_trailing_string() {
         let buf = [&b"abc"[..], &[0x7f], b"abcd", &[0x1f], b"tail~ "].concat();
         assert_eq!(
             extract_wasm_strings(&buf, StringsOptions::default()),
@@ -1306,7 +1306,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열_추출의_최소_길이는_어떤_숫자든_받는다() {
+    fn string_extraction_min_length_accepts_any_number() {
         let buf = [&b"ab"[..], &[0x00], b"abcde"].concat();
         let with_min = |min| {
             extract_wasm_strings(
@@ -1324,7 +1324,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열_추출의_패턴은_자바스크립트_정규식이고_잘못되면_에러다() {
+    fn string_extraction_pattern_is_js_regex_and_errors_when_invalid() {
         let buf = [&b"AES-256-GCM"[..], &[0x00], b"aes_key_1"].concat();
         let with_pattern = |pattern| {
             extract_wasm_strings(
@@ -1346,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_문자열은_최소_길이가_0이어도_한_번만_나온다() {
+    fn empty_string_appears_only_once_even_with_min_length_0() {
         let found = extract_wasm_strings(
             &[0x00, 0x00, b'a'],
             StringsOptions {
@@ -1358,7 +1358,7 @@ mod tests {
     }
 
     #[test]
-    fn wat는_export와_함수_본문을_담는다() {
+    fn wat_contains_exports_and_function_bodies() {
         let bytes = node_base64_decode(MINIMAL_CHECKSUM_WASM_B64);
         let wat = wasm_to_wat(&bytes).unwrap();
         assert_eq!(parse_wat_exports(&wat), ["checksum"]);
@@ -1367,7 +1367,7 @@ mod tests {
     }
 
     #[test]
-    fn xref는_단어_경계로만_잡고_참조가_없으면_false다() {
+    fn xref_matches_on_word_boundaries_only_and_is_false_without_refs() {
         let mut store = store_with_checksum_module();
         store.upsert(
             RequestPatch {
@@ -1388,7 +1388,7 @@ mod tests {
     }
 
     #[test]
-    fn xref_결과는_ts와_같은_키로_직렬화한다() {
+    fn serializes_xref_result_with_same_keys_as_ts() {
         let res = xref_exports(&store_with_checksum_module(), "w1").unwrap();
         assert_eq!(
             serde_json::to_string(&res).unwrap(),
@@ -1397,7 +1397,7 @@ mod tests {
     }
 
     #[test]
-    fn 요약은_타입과_export와_함수_이름을_보여준다() {
+    fn summary_shows_types_exports_and_function_names() {
         let bytes = node_base64_decode(MINIMAL_CHECKSUM_WASM_B64);
         assert_eq!(
             wasm_objdump(&bytes).unwrap(),
@@ -1411,7 +1411,7 @@ mod tests {
     }
 
     #[test]
-    fn 요약은_import와_메모리와_전역과_데이터와_이름_섹션을_읽는다() {
+    fn summary_reads_import_memory_global_data_and_name_sections() {
         // (module
         //   (import "env" "log" (func $log (param i32)))
         //   (memory 1 2) (global (mut i32) (i32.const 66560))

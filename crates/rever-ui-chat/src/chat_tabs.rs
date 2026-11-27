@@ -458,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn 처음에는_탭_하나가_앞에_있다() {
+    fn starts_with_one_active_tab() {
         let state = TabsState::new();
         assert_eq!(state.tabs(), ["chat-1"]);
         assert_eq!(state.active_id(), "chat-1");
@@ -468,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn 탭을_더하면_끝에_붙고_앞으로_나오며_고른_에이전트를_기억한다() {
+    fn added_tab_goes_last_becomes_active_and_remembers_agent() {
         let mut state = TabsState::new();
         assert_eq!(state.add(AcpAgentId::Codex), "chat-2");
         assert_eq!(state.add(AcpAgentId::Grok), "chat-3");
@@ -479,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn 앞에_있는_탭을_닫으면_왼쪽_탭이_앞으로_나온다() {
+    fn closing_active_tab_activates_left_tab() {
         let mut state = TabsState::new();
         state.add(AcpAgentId::Codex);
         state.add(AcpAgentId::Grok);
@@ -489,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn 맨_왼쪽_탭을_닫으면_그_자리에_온_탭이_앞으로_나온다() {
+    fn closing_leftmost_tab_activates_tab_taking_its_place() {
         let mut state = TabsState::new();
         state.add(AcpAgentId::Codex);
         state.add(AcpAgentId::Grok);
@@ -500,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn 가운데_탭이_앞에_있을_때_닫으면_왼쪽_탭이_앞으로_나온다() {
+    fn closing_active_middle_tab_activates_left_tab() {
         let mut state = TabsState::new();
         state.add(AcpAgentId::Codex);
         state.add(AcpAgentId::Grok);
@@ -511,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn 뒤에_있는_탭을_닫아도_앞의_탭은_그대로다() {
+    fn closing_background_tab_keeps_active_tab() {
         let mut state = TabsState::new();
         state.add(AcpAgentId::Codex);
         state.add(AcpAgentId::Grok);
@@ -521,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn 마지막_탭을_닫으면_새_탭_하나가_대신_열린다() {
+    fn closing_last_tab_opens_one_new_tab_in_its_place() {
         let mut state = TabsState::new();
         state.on_meta("chat-1", meta("hello", false));
         state.close("chat-1");
@@ -535,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn 닫힌_탭의_제목과_에이전트는_잊는다() {
+    fn forgets_title_and_agent_of_closed_tab() {
         let mut state = TabsState::new();
         state.add(AcpAgentId::Codex);
         state.on_meta("chat-2", meta("second", true));
@@ -545,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn 없는_탭을_닫아도_아무_일도_없다() {
+    fn closing_missing_tab_does_nothing() {
         let mut state = TabsState::new();
         state.add(AcpAgentId::Codex);
         let before = state.clone();
@@ -554,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn 패널의_보고는_달라졌을_때만_바뀐_것으로_친다() {
+    fn panel_report_counts_as_change_only_when_different() {
         let mut state = TabsState::new();
         assert!(state.on_meta("chat-1", meta("hello", false)));
         assert!(!state.on_meta("chat-1", meta("hello", false)));
@@ -569,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn 바쁨_표시는_1에서_0_3까지_갔다가_돌아온다() {
+    fn busy_pulse_goes_from_1_to_0_3_and_back() {
         assert!((pulse_opacity(0.0) - 1.0).abs() < 1e-3);
         assert!((pulse_opacity(0.5) - 0.3).abs() < 1e-3);
         assert!((pulse_opacity(1.0) - 1.0).abs() < 1e-3);
@@ -675,7 +675,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 첫_탭의_패널만_지난_대화를_되살린다(cx: &mut TestAppContext) {
+    fn only_first_tab_panel_restores_past_conversation(cx: &mut TestAppContext) {
         let (fixture, cx) = tabs(cx);
         pick_codex(cx);
         assert_eq!(
@@ -701,7 +701,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 탭을_누르면_그_탭이_앞으로_나온다(cx: &mut TestAppContext) {
+    fn clicking_tab_activates_it(cx: &mut TestAppContext) {
         let (fixture, cx) = tabs(cx);
         pick_codex(cx);
         click("chat-tab-0", cx);
@@ -713,9 +713,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 닫기를_누르면_탭이_닫히고_탭을_누른_것으로는_치지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn clicking_close_closes_tab_without_counting_as_tab_click(cx: &mut TestAppContext) {
         let (fixture, cx) = tabs(cx);
         pick_codex(cx);
         // The first tab is behind: closing it must not bring it forward first.
@@ -733,7 +731,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 가운데_버튼으로_눌러도_탭이_닫힌다(cx: &mut TestAppContext) {
+    fn middle_click_also_closes_tab(cx: &mut TestAppContext) {
         let (fixture, cx) = tabs(cx);
         pick_codex(cx);
         let at = center("chat-tab-1", cx);
@@ -746,7 +744,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 마지막_탭을_닫으면_새_패널이_열린다(cx: &mut TestAppContext) {
+    fn closing_last_tab_opens_new_panel(cx: &mut TestAppContext) {
         let (fixture, cx) = tabs(cx);
         click("chat-tab-close-0", cx);
         assert_eq!(state(&fixture, cx).tabs(), ["chat-2"]);
@@ -768,9 +766,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 초점이_있는_탭에서_엔터나_스페이스를_누르면_앞으로_나온다(
-        cx: &mut TestAppContext,
-    ) {
+    fn enter_or_space_on_focused_tab_activates_it(cx: &mut TestAppContext) {
         let (fixture, cx) = tabs(cx);
         pick_codex(cx);
         let focus_first = |cx: &mut VisualTestContext| {
@@ -789,9 +785,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 패널이_보고한_제목이_탭에_보이고_탭은_180픽셀을_넘지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn tab_shows_panel_reported_title_and_stays_within_180px(cx: &mut TestAppContext) {
         let (fixture, cx) = tabs(cx);
         fixture.tabs.update(cx, |tabs, cx| {
             tabs.set_meta(

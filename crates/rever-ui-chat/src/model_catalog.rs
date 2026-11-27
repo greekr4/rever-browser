@@ -177,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn 시작하면_두_cli_에이전트의_목록을_요청하고_갱신을_구독한다() {
+    fn start_requests_both_cli_agent_lists_and_subscribes_to_updates() {
         let host = FakeHost::default();
         let mut store = ModelCatalogStore::new();
         store.start(&host);
@@ -188,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn 시작은_한_번만_한다() {
+    fn starts_only_once() {
         let host = FakeHost::default();
         let mut store = ModelCatalogStore::new();
         store.start(&host);
@@ -197,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn 라이브_목록이_없으면_하드코딩된_카탈로그를_쓴다() {
+    fn uses_hardcoded_catalog_without_live_list() {
         let store = ModelCatalogStore::new();
         assert_eq!(
             names(&store.agent_models(AcpAgentId::ClaudeCode)),
@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn 라이브_목록이_오면_그_에이전트의_모델은_그_목록이다() {
+    fn live_list_becomes_that_agents_models() {
         let mut store = ModelCatalogStore::new();
         let live = catalog(json!([
             { "modelId": "opus[1m]", "name": "Opus 1M", "description": "Long context",
@@ -248,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn 없는_목록과_빈_목록은_무시한다() {
+    fn ignores_missing_and_empty_lists() {
         let mut store = ModelCatalogStore::new();
         assert!(store.put(
             "codex",
@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_에이전트_id의_목록은_버린다() {
+    fn drops_lists_for_unknown_agent_ids() {
         let mut store = ModelCatalogStore::new();
         let live = catalog(json!([{ "modelId": "x", "name": "X" }]));
         assert!(!store.put("gemini", Some(&live)));
@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn 전체_목록은_라이브가_없는_에이전트의_카탈로그_다음에_라이브_목록을_도착한_순서로_붙인다() {
+    fn full_list_is_non_live_catalog_then_live_lists_in_arrival_order() {
         let mut store = ModelCatalogStore::new();
         store.put(
             "codex",
@@ -303,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn 모델은_camelcase로_직렬화되고_없는_필드는_빠진다() {
+    fn model_serializes_as_camelcase_and_omits_missing_fields() {
         let store = ModelCatalogStore::new();
         let first = store.agent_models(AcpAgentId::Codex).remove(0);
         assert_eq!(

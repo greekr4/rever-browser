@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn v10_암호문을_왕복_복호화한다() {
+    fn decrypts_v10_ciphertext_round_trip() {
         let key = derive_key(b"s3cr3t-keychain-pw");
         let blob = seal(b"session=abc123; theme=dark", &key, b"v10");
         assert_eq!(
@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트_해시가_앞에_붙은_값은_해시를_떼고_돌려준다() {
+    fn strips_host_hash_prefix_from_value() {
         // Chrome 130 이후: 평문 앞에 SHA-256(host_key) 32바이트가 붙는다.
         let key = derive_key(b"pw");
         let plain = [&Sha256::digest(b".a.test")[..], b"token=xyz"].concat();
@@ -247,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn 다른_호스트의_해시는_값의_일부로_둔다() {
+    fn keeps_other_host_hash_as_part_of_value() {
         let key = derive_key(b"pw");
         let plain = [&Sha256::digest(b".other.test")[..], b"token=xyz"].concat();
         let blob = seal(&plain, &key, b"v10");
@@ -255,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn 틀린_키는_실패하거나_다른_평문을_낸다() {
+    fn wrong_key_fails_or_yields_different_plaintext() {
         let key = derive_key(b"right");
         let blob = seal(b"secret=42", &key, b"v10");
         // A wrong key fails PKCS7 unpadding or yields garbage — never the plaintext.
@@ -267,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn 프리픽스가_없으면_평문으로_취급한다() {
+    fn treats_value_without_prefix_as_plaintext() {
         let key = derive_key(b"k");
         assert_eq!(
             decrypt_value(b"plainvalue", &key, "a.test").unwrap(),
@@ -276,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn derive_key는_결정적_16바이트() {
+    fn derive_key_is_deterministic_16_bytes() {
         let a = derive_key(b"pw");
         let b = derive_key(b"pw");
         assert_eq!(a, b);
@@ -285,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn chrome_시각을_unix초로_변환한다() {
+    fn converts_chrome_time_to_unix_seconds() {
         assert_eq!(chrome_time_to_unix(0), None);
         // 13_000_000_000_000_000 µs since 1601 ≈ 2011-11-26 in Unix seconds.
         let secs = chrome_time_to_unix(13_000_000_000_000_000).unwrap();
@@ -293,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn hex를_바이트로_디코드한다() {
+    fn decodes_hex_to_bytes() {
         assert_eq!(
             decode_hex("76313061ff00"),
             vec![0x76, 0x31, 0x30, 0x61, 0xff, 0x00]

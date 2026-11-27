@@ -341,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_int는_자바스크립트처럼_앞의_정수만_읽는다() {
+    fn parse_int_reads_only_leading_integer_like_javascript() {
         assert_eq!(parse_int("420"), Some(420.0));
         assert_eq!(parse_int("  420.7px"), Some(420.0));
         assert_eq!(parse_int("\u{FEFF}\t+12"), Some(12.0));
@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_int는_숫자로_시작하지_않으면_nan이다() {
+    fn parse_int_is_nan_when_not_starting_with_a_number() {
         for text in [
             "", "abc", "-", "+", ".5", "Infinity", "NaN", "- 5", "\u{85}5",
         ] {
@@ -360,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_값이_없으면_initial을_그대로_쓴다() {
+    fn uses_initial_as_is_without_stored_value() {
         let opts = options(Side::Left, Axis::X);
         assert_eq!(initial_width(&opts, None), 420.0);
         assert_eq!(initial_width(&opts, Some("")), 420.0);
@@ -374,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_값은_min과_max_사이로_잘라_쓴다() {
+    fn clamps_stored_value_between_min_and_max() {
         let opts = options(Side::Left, Axis::X);
         assert_eq!(initial_width(&opts, Some("500")), 500.0);
         assert_eq!(initial_width(&opts, Some("500.9")), 500.0);
@@ -384,14 +384,14 @@ mod tests {
     }
 
     #[test]
-    fn 유한하지_않은_저장값은_버린다() {
+    fn discards_non_finite_stored_value() {
         let opts = options(Side::Left, Axis::X);
         // 400 digits overflow to Infinity, which `Number.isFinite` rejects.
         assert_eq!(initial_width(&opts, Some(&"9".repeat(400))), 420.0);
     }
 
     #[test]
-    fn min이_max보다_크면_min이_이긴다() {
+    fn min_wins_when_greater_than_max() {
         let opts = ResizeOptions {
             min: 500.0,
             max: 400.0,
@@ -402,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn 왼쪽과_위쪽_손잡이는_반대_방향으로_끌어야_커진다() {
+    fn left_and_top_handles_grow_when_dragged_the_opposite_way() {
         for side in [Side::Left, Side::Top] {
             let opts = options(side, Axis::X);
             assert_eq!(dragged_width(&opts, 800.0, 420.0, 750.0), 470.0);
@@ -411,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn 오른쪽과_아래쪽_손잡이는_같은_방향으로_끌어야_커진다() {
+    fn right_and_bottom_handles_grow_when_dragged_the_same_way() {
         for side in [Side::Right, Side::Bottom] {
             let opts = options(side, Axis::X);
             assert_eq!(dragged_width(&opts, 800.0, 420.0, 850.0), 470.0);
@@ -420,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn 끌어도_min과_max를_넘지_않는다() {
+    fn dragging_stays_within_min_and_max() {
         let opts = options(Side::Left, Axis::X);
         assert_eq!(dragged_width(&opts, 800.0, 420.0, 0.0), 720.0);
         assert_eq!(dragged_width(&opts, 800.0, 420.0, 2000.0), 300.0);
@@ -429,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장_문자열은_자바스크립트_string과_같다() {
+    fn stored_string_matches_javascript_string() {
         assert_eq!(stored_width(420.0), "420");
         assert_eq!(stored_width(420.5), "420.5");
         assert_eq!(stored_width(-0.0), "0");
@@ -439,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn 기본값은_왼쪽_손잡이와_x축이다() {
+    fn defaults_are_left_handle_and_x_axis() {
         assert_eq!(Side::default(), Side::Left);
         assert_eq!(Axis::default(), Axis::X);
     }
@@ -523,7 +523,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 만들자마자_처음_크기를_저장한다(cx: &mut TestAppContext) {
+    fn stores_initial_size_right_on_creation(cx: &mut TestAppContext) {
         let storage = Rc::new(MemoryStorage::new());
         let (resize, cx) = stage(Side::Left, Axis::X, HandleLook::Bar, storage.clone(), cx);
         assert_eq!(width(&resize, cx), 420.0);
@@ -531,7 +531,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 저장된_크기로_시작한다(cx: &mut TestAppContext) {
+    fn starts_with_stored_size(cx: &mut TestAppContext) {
         let storage = Rc::new(MemoryStorage::new());
         storage.set("rev:chat-w", "9000").unwrap();
         let (resize, cx) = stage(Side::Left, Axis::X, HandleLook::Bar, storage.clone(), cx);
@@ -541,7 +541,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 막대_손잡이는_4px이고_양옆_3px까지_잡힌다(cx: &mut TestAppContext) {
+    fn bar_handle_is_4px_and_grabbable_3px_on_each_side(cx: &mut TestAppContext) {
         let storage = Rc::new(MemoryStorage::new());
         let (resize, cx) = stage(Side::Left, Axis::X, HandleLook::Bar, storage, cx);
         let grab = cx.debug_bounds("resize-handle").unwrap();
@@ -559,9 +559,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 왼쪽_손잡이를_왼쪽으로_끌면_넓어지고_놓으면_저장한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn dragging_left_handle_left_widens_and_release_stores(cx: &mut TestAppContext) {
         let storage = Rc::new(MemoryStorage::new());
         let (resize, cx) = stage(Side::Left, Axis::X, HandleLook::Bar, storage.clone(), cx);
         let at = center("resize-handle", cx);
@@ -590,9 +588,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 어느_버튼으로든_끌_수_있고_어느_버튼을_떼도_끝난다(
-        cx: &mut TestAppContext,
-    ) {
+    fn drags_with_any_button_and_ends_on_any_button_release(cx: &mut TestAppContext) {
         let storage = Rc::new(MemoryStorage::new());
         let (resize, cx) = stage(Side::Left, Axis::X, HandleLook::Bar, storage, cx);
         let at = center("resize-handle", cx);
@@ -605,9 +601,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 다음_프레임이_그려지기_전에_버튼을_떼도_끌기가_끝난다(
-        cx: &mut TestAppContext,
-    ) {
+    fn drag_ends_even_if_released_before_next_frame_draws(cx: &mut TestAppContext) {
         let storage = Rc::new(MemoryStorage::new());
         let (resize, cx) = stage(Side::Left, Axis::X, HandleLook::Bar, storage, cx);
         let at = center("resize-handle", cx);
@@ -623,7 +617,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 위쪽_가장자리_손잡이는_y축으로_끈다(cx: &mut TestAppContext) {
+    fn top_edge_handle_drags_along_y_axis(cx: &mut TestAppContext) {
         let storage = Rc::new(MemoryStorage::new());
         let (resize, cx) = stage(Side::Top, Axis::Y, HandleLook::Bar, storage, cx);
         let grab = cx.debug_bounds("resize-handle").unwrap();
@@ -639,7 +633,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 가장자리_띠는_패널_경계에_6px로_걸친다(cx: &mut TestAppContext) {
+    fn edge_strip_straddles_pane_border_6px_wide(cx: &mut TestAppContext) {
         let storage = Rc::new(MemoryStorage::new());
         let (resize, cx) = stage(Side::Right, Axis::X, HandleLook::Edge, storage, cx);
         let pane = cx.debug_bounds("pane").unwrap();
@@ -654,7 +648,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn set_width는_자르지_않고_바로_저장한다(cx: &mut TestAppContext) {
+    fn set_width_stores_immediately_without_clamping(cx: &mut TestAppContext) {
         let storage = Rc::new(MemoryStorage::new());
         let (resize, cx) = stage(Side::Left, Axis::X, HandleLook::Bar, storage.clone(), cx);
         resize.update(cx, |resize, cx| resize.set_width(100.0, cx));
@@ -663,7 +657,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 저장_키가_없으면_아무것도_저장하지_않는다(cx: &mut TestAppContext) {
+    fn stores_nothing_without_storage_key(cx: &mut TestAppContext) {
         let storage = Rc::new(MemoryStorage::new());
         let resize = cx.new(|_| {
             Resizable::new(

@@ -86,7 +86,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn js_공백과_단어_경계는_자바스크립트_정의를_따른다() {
+    fn js_whitespace_and_word_boundary_follow_javascript_definition() {
         assert_eq!(js_trim("\u{FEFF} a\u{85} "), "a\u{85}");
         // ASCII-only \b and \w: "é" is not a word character in JavaScript.
         assert!(js_regex(r"\bcaf\b").is_match("café"));

@@ -536,19 +536,19 @@ mod tests {
     // ── readGrokLogin ──
 
     #[test]
-    fn 유효한_grok_com_로그인이면_구독으로_본다() {
+    fn valid_grok_com_login_counts_as_subscription() {
         assert_eq!(parse_iso_ms("2026-10-19T00:00:00.000Z"), Some(NOW));
         assert_eq!(read_grok_login(&blob(&[]), NOW), grok_login());
     }
 
     #[test]
-    fn 액세스_토큰이_만료돼도_리프레시_토큰이_있으면_로그인이다() {
+    fn logged_in_when_access_token_expired_but_refresh_token_present() {
         let raw = blob(&[("expires_at", json!(iso(NOW - HOUR)))]);
         assert_eq!(read_grok_login(&raw, NOW), grok_login());
     }
 
     #[test]
-    fn 토큰이_둘_다_없으면_로그인이_아니다() {
+    fn not_logged_in_without_either_token() {
         let raw = blob(&[("key", json!("")), ("refresh_token", json!(""))]);
         assert!(!read_grok_login(&raw, NOW).logged_in);
         assert_eq!(read_grok_login("not json", NOW), LoginInfo::NO_LOGIN);
@@ -558,7 +558,7 @@ mod tests {
     // ── applyGrokTokenResponse ──
 
     #[test]
-    fn 새_액세스_토큰과_만료_시각을_같은_항목에_넣는다() {
+    fn puts_new_access_token_and_expiry_in_same_entry() {
         let applied = apply_grok_token_response(
             &blob(&[]),
             &token(Some("next"), Some("rotated"), Some(120.0)),
@@ -575,14 +575,14 @@ mod tests {
     }
 
     #[test]
-    fn 액세스_토큰이_없으면_파일을_바꾸지_않는다() {
+    fn leaves_file_unchanged_without_access_token() {
         assert!(apply_grok_token_response(&blob(&[]), &token(None, None, None), NOW).is_none());
     }
 
     // ── not covered by the TypeScript tests ──
 
     #[test]
-    fn 만료된_액세스_토큰만_있으면_로그인이_아니다() {
+    fn not_logged_in_with_only_expired_access_token() {
         let expired = ("expires_at", json!(iso(NOW - HOUR)));
         let raw = blob(&[expired.clone(), ("refresh_token", json!(""))]);
         assert_eq!(read_grok_login(&raw, NOW), LoginInfo::NO_LOGIN);
@@ -600,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn 만료_시각을_읽을_수_없으면_키가_있는_것만으로_로그인이다() {
+    fn logged_in_by_key_presence_alone_when_expiry_unreadable() {
         for expires_at in [json!("soon"), json!(""), json!(null), json!(12345)] {
             let raw = blob(&[("expires_at", expires_at), ("refresh_token", json!(""))]);
             assert_eq!(read_grok_login(&raw, NOW), grok_login(), "{raw}");
@@ -608,27 +608,27 @@ mod tests {
     }
 
     #[test]
-    fn 리프레시_토큰만_있어도_로그인이다() {
+    fn refresh_token_alone_is_logged_in() {
         let raw = blob(&[("key", json!(""))]);
         assert_eq!(read_grok_login(&raw, NOW), grok_login());
     }
 
     #[test]
-    fn 문자열이_아닌_토큰은_토큰으로_치지_않는다() {
+    fn non_string_token_does_not_count_as_token() {
         // Truthy, so the entry is picked, but neither field is usable text.
         let raw = blob(&[("key", json!(42)), ("refresh_token", json!(true))]);
         assert_eq!(read_grok_login(&raw, NOW), LoginInfo::NO_LOGIN);
     }
 
     #[test]
-    fn 객체가_아닌_루트는_로그인이_아니다() {
+    fn non_object_root_is_not_logged_in() {
         for raw in ["[]", "null", "5", "\"x\"", "[{\"key\":\"a\"}]", ""] {
             assert_eq!(read_grok_login(raw, NOW), LoginInfo::NO_LOGIN, "{raw}");
         }
     }
 
     #[test]
-    fn oidc_항목을_먼저_고르고_없으면_토큰이_있는_첫_항목을_고른다() {
+    fn picks_oidc_entry_first_else_first_entry_with_token() {
         let root = parse_root(
             r#"{
                 "z-legacy": {"key": "legacy"},
@@ -652,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn 정수_모양_키는_자바스크립트처럼_오름차순으로_먼저_본다() {
+    fn visits_integer_like_keys_first_in_ascending_order_like_javascript() {
         // Expected values are what the TypeScript returns for the same file.
         let raw = r#"{"b":{"auth_mode":"oidc","key":"kb"},"10":{"auth_mode":"oidc","key":"k10","z":1,"2":{"y":0,"1":0},"0":[{"b":0,"7":0}]},"9":{"key":"k9"},"01":{"auth_mode":"oidc","key":"k01"}}"#;
         let root = parse_root(raw).unwrap_or_default();
@@ -689,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn 만료_한_분_전부터는_키를_쓰지_않는다() {
+    fn stops_using_key_from_one_minute_before_expiry() {
         let key_expiring_in = |ms: i64| {
             let raw = blob(&[("expires_at", json!(iso(NOW + ms)))]);
             usable_key(&saved_entry(&raw), NOW).map(str::to_owned)
@@ -707,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn 한_줄짜리_파일은_한_줄로_키_순서를_지켜_다시_쓴다() {
+    fn rewrites_single_line_file_on_one_line_keeping_key_order() {
         let raw = r#"{"z":{"key":"old","refresh_token":"r","note":"n/a"},"a":{"key":"other"}}"#;
         let applied = apply_grok_token_response(raw, &token(Some("new"), None, Some(1.5)), NOW);
         assert_eq!(
@@ -719,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn 여러_줄짜리_파일은_들여쓰기_두_칸과_끝_줄바꿈으로_다시_쓴다() {
+    fn rewrites_multiline_file_with_two_space_indent_and_trailing_newline() {
         let raw = "{\n  \"z\": { \"refresh_token\": \"r\", \"scopes\": [], \"extra\": {} }\n}";
         let applied = apply_grok_token_response(raw, &token(Some("new"), Some("r2"), None), NOW);
         let expected = "{\n  \"z\": {\n    \"refresh_token\": \"r2\",\n    \"scopes\": [],\n    \"extra\": {},\n    \"key\": \"new\"\n  }\n}\n";
@@ -727,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn 응답에_없는_값은_기존_값을_그대로_둔다() {
+    fn keeps_existing_values_missing_from_response() {
         let before = saved_entry(&blob(&[]));
         for response in [
             token(Some("next"), None, None),
@@ -744,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn 쓸_수_없는_응답이나_파일이면_none이다() {
+    fn unusable_response_or_file_is_none() {
         let next = token(Some("next"), None, None);
         assert!(apply_grok_token_response(&blob(&[]), &token(Some(""), None, None), NOW).is_none());
         assert!(apply_grok_token_response("not json", &next, NOW).is_none());
@@ -759,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn 응답_본문은_타입이_맞는_필드만_읽는다() {
+    fn response_body_reads_only_correctly_typed_fields() {
         let body = json!({ "access_token": "a", "refresh_token": "r", "expires_in": 3600 });
         assert!(TokenResponse::from_value(&body) == token(Some("a"), Some("r"), Some(3600.0)));
         let body = json!({ "access_token": 5, "refresh_token": "", "expires_in": "3600" });
@@ -768,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn 갱신_요청은_발급자의_토큰_주소로_폼을_보낸다() {
+    fn refresh_request_posts_form_to_issuer_token_url() {
         let request = |over: &[(&str, Value)]| grok_refresh_request(&saved_entry(&blob(over)));
         let expected_body = "grant_type=refresh_token&refresh_token=refresh&client_id=client";
         let default = request(&[]);
@@ -799,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn 폼_인코딩은_urlsearchparams와_같다() {
+    fn form_encoding_matches_urlsearchparams() {
         // Expected value is what Node prints for the same pairs.
         assert_eq!(
             form_urlencode(&[
@@ -839,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn 유효한_키가_있으면_갱신하지_않고_그대로_돌려준다() {
+    fn returns_valid_key_as_is_without_refreshing() {
         let file = AuthFile::new("grok-current", &blob(&[]));
         let called = Cell::new(false);
         let token = file.ensure(|_| {
@@ -852,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn 만료가_임박하면_갱신하고_파일을_새_토큰으로_바꾼다() {
+    fn refreshes_near_expiry_and_updates_file_with_new_token() {
         let stale = blob(&[("expires_at", json!(iso(NOW + 30_000)))]);
         let file = AuthFile::new("grok-refresh", &stale);
         #[cfg(unix)]
@@ -888,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn 갱신에_실패하면_none이고_파일은_그대로다() {
+    fn failed_refresh_is_none_and_leaves_file_unchanged() {
         let stale = blob(&[("expires_at", json!(iso(NOW - HOUR)))]);
         let file = AuthFile::new("grok-refresh-fails", &stale);
         assert_eq!(file.ensure(|_| None), None);
@@ -897,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn 갱신할_수_없는_항목이면_요청을_보내지_않는다() {
+    fn sends_no_request_for_entry_that_cannot_refresh() {
         let stale = blob(&[
             ("expires_at", json!(iso(NOW - HOUR))),
             ("oidc_client_id", json!("")),
@@ -913,7 +913,7 @@ mod tests {
     }
 
     #[test]
-    fn 파일을_쓰지_못해도_새_토큰은_돌려준다() {
+    fn returns_new_token_even_when_file_write_fails() {
         let stale = blob(&[("expires_at", json!(iso(NOW - HOUR)))]);
         let file = AuthFile::new("grok-write-fails", &stale);
         let missing_tmp = file.dir.path().join("no-such-dir");
@@ -925,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn 인증_파일이_없거나_깨졌으면_none이다() {
+    fn missing_or_broken_auth_file_is_none() {
         let dir = TempDir::new("grok-missing");
         let missing = dir.path().join("auth.json");
         let refresh = |_: &GrokRefreshRequest| Some(token(Some("next"), None, None));
@@ -944,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn 인증_파일_경로는_홈_아래_grok_auth_json이다() {
+    fn auth_file_path_is_grok_auth_json_under_home() {
         assert_eq!(
             grok_auth_path_in(Path::new("/home/u")),
             Path::new("/home/u").join(".grok").join("auth.json")
@@ -954,7 +954,7 @@ mod tests {
     // ── resolveGrokCredential ──
 
     #[test]
-    fn 구독_토큰이_있으면_저장된_키보다_먼저_쓴다() {
+    fn prefers_subscription_token_over_saved_key() {
         let picked = pick_grok_credential(|| Some("oauth".to_owned()), Some("xai-key"));
         assert!(picked.is_some_and(|c| {
             c.token == "oauth" && c.source == GrokCredentialSource::Subscription
@@ -962,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn 구독_토큰이_없으면_저장된_키를_쓰고_둘_다_없으면_none이다() {
+    fn uses_saved_key_without_subscription_token_and_none_without_both() {
         let picked = pick_grok_credential(|| None, Some("xai-key"));
         assert!(
             picked.is_some_and(|c| {
@@ -975,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn 자격_증명_출처는_타입스크립트와_같은_이름으로_직렬화한다() {
+    fn serializes_credential_source_with_typescript_names() {
         let sources = [
             GrokCredentialSource::Subscription,
             GrokCredentialSource::ApiKey,
@@ -989,7 +989,7 @@ mod tests {
     // ── Date.parse / toISOString ── expected values are what Node 24 prints.
 
     #[test]
-    fn iso_날짜를_자바스크립트와_같은_밀리초로_읽는다() {
+    fn parses_iso_date_to_same_millis_as_javascript() {
         for (text, expected) in [
             ("2026-10-19", 1_792_368_000_000),
             ("2026-10-19T00:00:00.000Z", 1_792_368_000_000),
@@ -1018,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn 읽을_수_없는_날짜는_none이다() {
+    fn unreadable_date_is_none() {
         for text in [
             "",
             "soon",
@@ -1039,7 +1039,7 @@ mod tests {
     }
 
     #[test]
-    fn 밀리초를_to_iso_string과_같은_문자열로_쓴다() {
+    fn formats_millis_same_as_to_iso_string() {
         for (ms, expected) in [
             (0, "1970-01-01T00:00:00.000Z"),
             (1_792_368_120_000, "2026-10-19T00:02:00.000Z"),

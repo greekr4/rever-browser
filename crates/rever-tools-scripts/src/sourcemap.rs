@@ -771,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn 영_기반_line과_column을_받아_원본_위치를_찾는다() {
+    fn finds_original_position_from_zero_based_line_and_column() {
         let position = original_at(&fixture(), 2, 4);
         assert_eq!(position.source.as_deref(), Some("app.ts"));
         assert_eq!(position.line, Some(11));
@@ -779,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn 매핑이_없는_줄은_source가_null이다() {
+    fn line_without_mapping_has_null_source() {
         assert_eq!(original_at(&fixture(), 1, 4).source, None);
     }
 
@@ -847,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn 열이_정확히_맞으면_그_세그먼트를_아니면_바로_앞_세그먼트를_쓴다() {
+    fn uses_exact_column_segment_else_the_one_just_before() {
         let tm = TraceMap::new(&serde_json::from_str(MAP).unwrap()).unwrap();
         // Line 1 holds segments at columns 4 and 9.
         let at = |column| original_at(&tm, 1, column);
@@ -889,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn 원본이_없는_세그먼트와_뒤섞인_세그먼트를_읽는다() {
+    fn reads_sourceless_and_out_of_order_segments() {
         // Columns 4 (mapped), 5 (unmapped) and, one back, 4 again: out of order.
         let tm = TraceMap::new(&json!({ "sources": ["a.ts"], "mappings": "IAAA,C,DAAC" })).unwrap();
         assert_eq!(original_at(&tm, 0, 5), OriginalPosition::default());
@@ -899,7 +899,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_매핑도_패닉_없이_읽는다() {
+    fn reads_broken_mappings_without_panic() {
         for mappings in [
             "",
             ";;;",
@@ -932,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_매핑을_라이브러리와_같은_값으로_읽는다() {
+    fn reads_broken_mappings_to_same_values_as_the_library() {
         // Expected values are what @jridgewell/trace-mapping returns.
         let at = |mappings: &str, line, column| {
             let map = json!({ "sources": ["a.ts"], "names": ["n"], "mappings": mappings });
@@ -952,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn 맵에_없는_소스나_이름을_가리키면_그_키를_빼고_직렬화한다() {
+    fn omits_key_when_it_points_to_source_or_name_missing_from_map() {
         // Expected texts are what JSON.stringify prints for trace-mapping's
         // result: undefined (index out of range) is left out, null is kept.
         let tm = TraceMap::new(&json!({
@@ -979,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn 디코딩된_매핑_배열과_문자열로_감싼_맵도_받는다() {
+    fn accepts_decoded_mappings_array_and_string_wrapped_map() {
         let decoded = json!({ "sources": ["a.ts"], "names": ["n"], "mappings": [[[9, 0, 4, 1, 0], [2]], []] });
         let tm = TraceMap::new(&decoded).unwrap();
         assert_eq!(original_at(&tm, 0, 3), OriginalPosition::default());
@@ -1003,7 +1003,7 @@ mod tests {
     }
 
     #[test]
-    fn 소스맵이_아닌_json은_에러다() {
+    fn non_source_map_json_is_an_error() {
         assert_eq!(
             TraceMap::new(&json!({ "sources": [], "sections": [] })).unwrap_err(),
             "TraceMap passed sectioned source map, please use FlattenMap export instead"
@@ -1019,7 +1019,7 @@ mod tests {
     }
 
     #[test]
-    fn 소스_이름은_source_root를_붙여_정규화한다() {
+    fn normalizes_source_names_with_source_root_prepended() {
         // Expected values are what @jridgewell/resolve-uri returns without a base.
         let cases = [
             ("app.ts", "app.ts"),
@@ -1087,7 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn 오프셋은_utf16_단위로_줄과_열이_된다() {
+    fn offset_becomes_line_and_column_in_utf16_units() {
         assert_eq!(offset_to_line_col("ab\ncd", 0), (0, 0));
         assert_eq!(offset_to_line_col("ab\ncd", 2), (0, 2));
         assert_eq!(offset_to_line_col("ab\ncd", 4), (1, 1));
@@ -1097,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn data_url은_base64와_퍼센트_인코딩을_모두_읽는다() {
+    fn data_url_reads_both_base64_and_percent_encoding() {
         let b64 = format!(
             "data:application/json;base64,{}",
             STANDARD.encode("{\"a\":\"한\"}")
@@ -1116,7 +1116,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 인라인_소스맵으로_줄과_열을_원본_위치와_스니펫으로_바꾼다() {
+    async fn maps_line_column_to_original_position_and_snippet_via_inline_map() {
         let ctx = context(vec![inline("s1", "a();\n    sign(key);", MAP)]);
         assert_eq!(
             call(
@@ -1152,7 +1152,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 매핑이_없는_위치와_본문이_없는_소스는_null과_스니펫_없이_돌려준다() {
+    async fn unmapped_position_gives_null_and_contentless_source_gives_no_snippet() {
         let ctx = context(vec![inline("s1", "a();\n    sign(key);", MAP)]);
         assert_eq!(
             call(ResolveSource, &ctx, json!({ "requestId": "s1", "line": 2 })).await,
@@ -1174,7 +1174,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 소스_목록은_맵에_적힌_그대로이고_원본은_두_이름_모두로_찾는다() {
+    async fn lists_sources_as_written_and_finds_original_by_both_names() {
         let ctx = context(vec![inline("s1", "a();", MAP)]);
         assert_eq!(
             call(ListSources, &ctx, json!({ "requestId": "s1" })).await,
@@ -1216,7 +1216,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 맵을_찾을_수_없는_이유를_알린다() {
+    async fn reports_why_the_map_cannot_be_found() {
         let ctx = context(vec![
             script("plain", "http://h/a.js", "a();"),
             script("empty", "http://h/b.js", ""),
@@ -1286,7 +1286,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 외부_소스맵은_스크립트_url_기준으로_받아오고_한_번만_받는다() {
+    async fn fetches_external_map_relative_to_script_url_only_once() {
         let base = serve_once(
             "200 OK",
             "\u{feff}{\"version\":3,\"sources\":[\"ext.ts\"],\"mappings\":\"AAAA\"}",
@@ -1312,7 +1312,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 외부_소스맵을_받지_못하면_상태_코드나_이유를_알린다() {
+    async fn reports_status_code_or_reason_when_external_map_fetch_fails() {
         let base = serve_once("404 Not Found", "nope");
         let ctx = context(vec![
             script(

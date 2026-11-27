@@ -442,7 +442,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 베지어_곡선은_양_끝이_고정이고_ease_in_out은_가운데가_절반이다() {
+    fn bezier_fixes_both_ends_and_ease_in_out_is_half_at_middle() {
         let ease_in_out = |x| cubic_bezier(x, 0.42, 0.0, 0.58, 1.0);
         assert!(ease_in_out(0.0).abs() < 1e-3);
         assert!((ease_in_out(1.0) - 1.0).abs() < 1e-3);
@@ -453,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn 한_줄로_만들면_줄바꿈과_이어진_공백이_한_칸이_된다() {
+    fn single_line_collapses_newlines_and_space_runs_to_one_space() {
         assert_eq!(single_line("  a\n\n b\t\r\nc  "), "a b c");
         assert_eq!(single_line("가 나\n다"), "가 나 다");
         assert_eq!(single_line(" \n "), "");
@@ -462,9 +462,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 글의_너비는_글이_길거나_크거나_굵을수록_넓다(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn text_width_grows_with_longer_larger_or_bolder_text(cx: &mut gpui::TestAppContext) {
         let cx = cx.add_empty_window();
         cx.update(|window, _| {
             let width = |text: &str, size: f32, weight| natural_width(text, size, weight, window);
@@ -495,9 +493,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 줄임표_상자는_부모_너비까지_줄고_한_줄_높이다(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn ellipsis_box_shrinks_to_parent_width_and_is_one_line_tall(cx: &mut gpui::TestAppContext) {
         let (_, cx) = testing::window(cx, |_, _| Clip);
         cx.run_until_parked();
         let clip = cx.debug_bounds("clip").unwrap();
@@ -506,28 +502,28 @@ mod tests {
     }
 
     #[test]
-    fn js_trim은_자바스크립트_공백만_잘라낸다() {
+    fn js_trim_strips_only_javascript_whitespace() {
         assert_eq!(js_trim("\u{FEFF} a b \u{A0}\n"), "a b");
         // NEL is whitespace for Rust's trim but not for JavaScript's.
         assert_eq!(js_trim("\u{85}a\u{85}"), "\u{85}a\u{85}");
     }
 
     #[test]
-    fn svg_색은_빨강과_파랑을_바꿔_적는다() {
+    fn svg_color_is_written_with_red_and_blue_swapped() {
         assert_eq!(svg_paint(rgb(0xd97757)), ("#5777d9".to_owned(), 1.0));
         assert_eq!(svg_paint(rgba(0x10203080)).0, "#302010");
         assert!((svg_paint(rgba(0x10203080)).1 - 128.0 / 255.0).abs() < 1e-6);
     }
 
     #[test]
-    fn svg_문서는_네_배_크기로_그린다() {
+    fn svg_document_is_drawn_at_four_times_size() {
         assert!(svg_open(16.0, "fill=\"none\"").contains("width=\"64\" height=\"64\""));
         assert!(svg_open(13.0, "").contains("width=\"52\""));
         assert!(svg_open(0.0, "").contains("width=\"1\""));
     }
 
     #[test]
-    fn js_round는_절반을_양의_방향으로_올린다() {
+    fn js_round_rounds_halves_toward_positive() {
         assert_eq!(js_round(-1.5), -1.0);
         assert_eq!(js_round(-2.5), -2.0);
         assert_eq!(js_round(2.5), 3.0);
@@ -536,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn 사각형은_오른쪽과_아래_끝을_포함하지_않는다() {
+    fn rect_excludes_right_and_bottom_edges() {
         let rect = Rect {
             left: 10.0,
             top: 10.0,

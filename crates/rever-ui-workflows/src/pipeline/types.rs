@@ -100,7 +100,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn 노드는_type으로_구분되는_json이다() {
+    fn nodes_are_json_tagged_by_type() {
         let nodes = vec![
             PipeNode::Tool {
                 id: "n1".into(),
@@ -147,7 +147,7 @@ mod tests {
     }
 
     #[test]
-    fn 모양이_맞지_않는_데이터는_빈_파이프라인으로_읽는다() {
+    fn misshaped_data_reads_as_empty_pipeline() {
         assert_eq!(
             PipelineData::from_value(&json!(null)),
             PipelineData::default()
@@ -167,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn 노드_id는_n으로_시작하고_난수_네_자리로_끝난다() {
+    fn node_id_starts_with_n_and_ends_with_four_random_chars() {
         let id = new_id('n', 1_700_000_000_000, 4);
         assert!(id.starts_with("nloyw3v28"), "{id}");
         assert_eq!(id.len(), 1 + 8 + 4);

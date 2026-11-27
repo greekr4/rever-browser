@@ -209,7 +209,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn 실행_단계는_preload와_같은_필드_이름으로_직렬화한다() {
+    fn run_step_serializes_with_same_field_names_as_preload() {
         let step = WorkflowRunStep {
             tool: "browser_click".into(),
             input: json!({ "ref": "r1" }),
@@ -233,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn 진행_메시지를_preload_형식에서_읽는다() {
+    fn reads_progress_messages_in_preload_format() {
         let step: WorkflowStepProgress = serde_json::from_value(
             json!({ "index": 2, "tool": "t", "status": "waiting", "waitingFor": "#a" }),
         )
@@ -249,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn 실행_결과에서_json_판정에_쓰는_부분만_꺼낸다() {
+    fn extracts_only_part_of_run_result_used_for_json_check() {
         let result = CliRunResult {
             ok: true,
             status: Some(200),

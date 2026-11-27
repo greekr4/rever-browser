@@ -244,7 +244,7 @@ mod tests {
     // arguments, called through the MCP SDK with bun.
 
     #[test]
-    fn 필수_인자가_없으면_모든_문제를_한번에_zod_문구로_알린다() {
+    fn missing_required_args_report_all_issues_at_once_in_zod_wording() {
         let error = validate(&def("bp_add"), &json!({})).unwrap_err();
         assert_eq!(
             error,
@@ -253,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn 인자_객체가_아예_없으면_객체가_필요하다고_알린다() {
+    fn missing_args_object_reports_object_required() {
         let error = validate(&def("bp_remove"), &Value::Null).unwrap_err();
         assert_eq!(
             error,
@@ -262,13 +262,13 @@ mod tests {
     }
 
     #[test]
-    fn 스키마_없이_등록된_도구는_인자를_검사하지_않는다() {
+    fn tool_registered_without_schema_skips_arg_validation() {
         assert_eq!(validate(&def("bp_list"), &json!({ "junk": 1 })), Ok(()));
         assert_eq!(validate(&def("intercept_pending"), &Value::Null), Ok(()));
     }
 
     #[test]
-    fn 모르는_키는_무시하고_올바른_인자는_통과시킨다() {
+    fn ignores_unknown_keys_and_passes_valid_args() {
         let args = json!({ "urlGlob": "a", "line": 1, "extra": 1 });
         assert_eq!(validate(&def("bp_add"), &args), Ok(()));
         let args = json!({ "urlGlob": "a", "line": 0, "column": 3.0, "condition": "" });
@@ -276,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn 타입이_틀리면_받은_타입_이름을_알린다() {
+    fn wrong_type_reports_received_type_name() {
         assert_eq!(
             issues(
                 "bp_add",
@@ -294,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn 정수가_아닌_수는_범위_검사_없이_int_문제_하나만_낸다() {
+    fn non_integer_number_gives_single_int_issue_without_range_check() {
         assert_eq!(
             issues("bp_add", json!({ "urlGlob": "a", "line": -1.5 })),
             json!([
@@ -305,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn 음수_줄_번호는_too_small로_거부한다() {
+    fn rejects_negative_line_number_as_too_small() {
         let error = validate(&def("bp_add"), &json!({ "urlGlob": "a", "line": -1 })).unwrap_err();
         assert!(error.ends_with(
             "[\n  {\n    \"origin\": \"number\",\n    \"code\": \"too_small\",\n    \"minimum\": 0,\n    \"inclusive\": true,\n    \"path\": [\n      \"line\"\n    ],\n    \"message\": \"Too small: expected number to be >=0\"\n  }\n]"
@@ -313,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn 안전한_정수_범위를_넘으면_too_big_또는_too_small을_낸다() {
+    fn beyond_safe_integer_range_gives_too_big_or_too_small() {
         let too_big = json!([
             { "code": "too_big", "maximum": 9007199254740991i64,
               "note": "Integers must be within the safe integer range.",
@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn 열거형은_없거나_타입이_틀려도_허용값_목록을_알린다() {
+    fn enum_reports_allowed_values_when_missing_or_mistyped() {
         let mode = json!({
             "code": "invalid_value", "values": ["log", "block", "modify"], "path": ["mode"],
             "message": "Invalid option: expected one of \"log\"|\"block\"|\"modify\""
@@ -382,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn 레코드는_값마다_검사하고_객체가_아니면_record를_기대한다고_알린다() {
+    fn record_checks_each_value_and_expects_record_for_non_object() {
         assert_eq!(
             issues(
                 "intercept_add",
@@ -406,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn 배열_항목은_인덱스_경로로_알리고_항목의_남는_키는_무시한다() {
+    fn array_items_report_index_paths_and_ignore_extra_item_keys() {
         assert_eq!(
             issues(
                 "intercept_continue",
@@ -437,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn 엄격한_객체는_모르는_키를_속성_문제_뒤에_알린다() {
+    fn strict_object_reports_unknown_keys_after_property_issues() {
         let error = validate(
             &def("replay_request"),
             &json!({ "requestId": "r", "overrides": { "nope": 1, "headers": { "a": 1 } } }),
@@ -460,7 +460,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모르는_키는_자바스크립트_객체의_키_순서로_알린다() {
+    async fn unknown_keys_are_reported_in_javascript_object_key_order() {
         // Integer-like keys first, ascending: what the TypeScript answered (bun).
         let context = rever_tools_api::tool::ToolContext::for_tests();
         let args = json!({ "requestId": "r", "overrides": { "2": 1, "b": 1, "1": 1 } });
@@ -474,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn 배열_안의_null과_틀린_항목은_항목마다_알린다() {
+    fn reports_each_null_or_invalid_array_item() {
         // What the TypeScript answered to the same arguments (bun).
         assert_eq!(
             issues(
@@ -493,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn 속성_문제는_입력_순서가_아니라_스키마_순서로_나온다() {
+    fn property_issues_follow_schema_order_not_input_order() {
         assert_eq!(
             issues(
                 "replay_request",
@@ -509,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn 선택_객체에_null이나_배열을_주면_객체가_필요하다고_알린다() {
+    fn null_or_array_for_optional_object_reports_object_required() {
         for (given, name) in [
             (Value::Null, "null"),
             (json!([]), "array"),
@@ -529,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn 정수_인자는_소수점_표기로_와도_정수로_읽는다() {
+    fn integer_arg_is_read_as_integer_even_in_decimal_notation() {
         let args = json!({ "a": 3, "b": 4.0, "c": "x" });
         assert_eq!(int(&args, "a"), Some(3));
         assert_eq!(int(&args, "b"), Some(4));
@@ -540,7 +540,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 검사는_호출_경로에서도_핸들러보다_먼저_돈다() {
+    async fn validation_runs_before_handler_on_call_path_too() {
         // Through the tool itself: a bad call never reaches the state.
         let context = rever_tools_api::tool::ToolContext::for_tests();
         let result = crate::intercept::InterceptAdd

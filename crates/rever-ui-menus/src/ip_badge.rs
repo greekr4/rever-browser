@@ -214,7 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn 처음에는_불러오는_중이다() {
+    fn starts_out_loading() {
         let state = IpState::default();
         assert!(state.is_loading());
         assert_eq!(state.display(), "…");
@@ -222,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn 응답이_오면_ip를_보여준다() {
+    fn shows_ip_when_response_arrives() {
         let mut state = IpState::default();
         let id = state.begin();
         assert!(state.finish(id, ok("203.0.113.7")));
@@ -232,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_요청이_시작되면_늦게_온_앞선_응답은_버린다() {
+    fn drops_late_earlier_response_once_new_request_starts() {
         let mut state = IpState::default();
         let first = state.begin();
         let second = state.begin();
@@ -245,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn 다시_확인하는_동안에는_말줄임표를_보여준다() {
+    fn shows_ellipsis_while_rechecking() {
         let mut state = IpState::default();
         let id = state.begin();
         state.finish(id, ok("203.0.113.7"));
@@ -255,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn 오류_응답은_줄표와_오류_문구를_남긴다() {
+    fn error_response_leaves_dash_and_error_text() {
         let mut state = IpState::default();
         let id = state.begin();
         assert!(state.finish(
@@ -270,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn ip도_오류도_없으면_unknown으로_친다() {
+    fn treats_neither_ip_nor_error_as_unknown() {
         let mut state = IpState::default();
         let id = state.begin();
         state.finish(id, Ok(IpResult::default()));
@@ -279,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn 호출이_실패하면_그_메시지가_오류가_된다() {
+    fn failed_call_message_becomes_error() {
         let mut state = IpState::default();
         let id = state.begin();
         state.finish(id, Err("ipc closed".to_owned()));
@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn 성공하면_앞선_오류를_지운다() {
+    fn success_clears_previous_error() {
         let mut state = IpState::default();
         let id = state.begin();
         state.finish(id, Err("ipc closed".to_owned()));
@@ -298,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_ip는_그대로_보이지만_실패로_친다() {
+    fn empty_ip_is_shown_as_is_but_counts_as_failure() {
         let mut state = IpState::default();
         let id = state.begin();
         state.finish(id, ok(""));
@@ -307,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn ip가_있으면_함께_온_오류는_무시한다() {
+    fn ignores_error_that_comes_with_ip() {
         let mut state = IpState::default();
         let id = state.begin();
         state.finish(
@@ -321,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn 제목은_숨김_오류_정상_순으로_고른다() {
+    fn title_is_picked_in_hidden_error_normal_order() {
         let mut state = IpState::default();
         let id = state.begin();
         state.finish(id, Err("timeout".to_owned()));
@@ -344,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_오류_문구는_오류_제목을_만들지_않는다() {
+    fn empty_error_text_makes_no_error_title() {
         let mut state = IpState::default();
         let id = state.begin();
         state.finish(
@@ -359,14 +359,14 @@ mod tests {
     }
 
     #[test]
-    fn 숨기면_글자_수만큼_점으로_가린다() {
+    fn hiding_masks_with_one_dot_per_char() {
         assert_eq!(masked("203.0.113.7"), "•••••••••••");
         assert_eq!(masked("…"), "•");
         assert_eq!(masked(""), "");
     }
 
     #[test]
-    fn 응답은_필드가_빠져도_읽힌다() {
+    fn response_parses_with_missing_fields() {
         let result: IpResult = serde_json::from_str(r#"{"ip":"203.0.113.7"}"#).unwrap();
         assert_eq!(result.ip.as_deref(), Some("203.0.113.7"));
         assert_eq!(result.error, None);
@@ -425,7 +425,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 만들어지면_바로_ip를_가져와_보여준다(cx: &mut TestAppContext) {
+    fn fetches_and_shows_ip_right_after_creation(cx: &mut TestAppContext) {
         let (badge, host, cx) = badge(cx);
         assert_eq!(host.fetches.get(), 1);
         assert_eq!(shown(&badge, cx), "203.0.113.1");
@@ -433,7 +433,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 누르면_숨김만_바꾸고_다시_가져오지_않는다(cx: &mut TestAppContext) {
+    fn click_toggles_hidden_only_without_refetching(cx: &mut TestAppContext) {
         let (badge, host, cx) = badge(cx);
         let at = center("ip-badge", cx);
         cx.simulate_click(at, Modifiers::none());
@@ -447,9 +447,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 오른쪽_버튼은_숨김을_건드리지_않고_다시_가져온다(
-        cx: &mut TestAppContext,
-    ) {
+    fn right_click_refetches_without_touching_hidden(cx: &mut TestAppContext) {
         let (badge, host, cx) = badge(cx);
         let at = center("ip-badge", cx);
         cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
@@ -461,7 +459,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 숨긴_채로도_새로_가져온_값이_반영된다(cx: &mut TestAppContext) {
+    fn refetched_value_applies_even_while_hidden(cx: &mut TestAppContext) {
         let (badge, host, cx) = badge(cx);
         host.hidden.set(true);
         badge.update(cx, |badge, cx| badge.refresh(cx));

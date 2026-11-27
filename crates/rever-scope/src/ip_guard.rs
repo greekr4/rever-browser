@@ -224,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn 사설_주소는_금지된다() {
+    fn private_addresses_are_forbidden() {
         assert!(is_forbidden_ip(v4(10, 0, 0, 1)));
         assert!(is_forbidden_ip(v4(192, 168, 0, 1)));
         assert!(is_forbidden_ip(v4(172, 16, 0, 1)));
@@ -232,12 +232,12 @@ mod tests {
     }
 
     #[test]
-    fn 클라우드_메타데이터_주소는_금지된다() {
+    fn cloud_metadata_address_is_forbidden() {
         assert!(is_forbidden_ip(v4(169, 254, 169, 254)));
     }
 
     #[test]
-    fn cgnat와_벤치마크_대역도_금지된다() {
+    fn cgnat_and_benchmark_ranges_are_also_forbidden() {
         // 클라우드 메타데이터가 이 대역에 사는 경우가 있다.
         assert!(is_forbidden_ip(v4(100, 100, 100, 200)));
         assert!(is_forbidden_ip(v4(100, 64, 0, 1)));
@@ -245,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn ipv4를_감싼_ipv6도_잡는다() {
+    fn catches_ipv6_wrapping_ipv4_too() {
         let mapped: IpAddr = "::ffff:127.0.0.1".parse().expect("valid v6");
         assert!(is_forbidden_ip(mapped));
         let metadata: IpAddr = "::ffff:169.254.169.254".parse().expect("valid v6");
@@ -253,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn 공개_주소는_허용된다() {
+    fn public_addresses_are_allowed() {
         assert!(!is_forbidden_ip(v4(93, 184, 216, 34)));
         assert!(!is_forbidden_ip(v4(1, 1, 1, 1)));
         let public: IpAddr = "2606:2800:220:1:248:1893:25c8:1946"
@@ -263,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn 전_주소가_금지면_차단한다() {
+    fn blocks_when_every_address_is_forbidden() {
         let guard = guard(&[v4(10, 1, 2, 3), v4(192, 168, 1, 1)]);
         assert_eq!(
             guard.block_reason("http://rebound.test/admin"),
@@ -272,19 +272,19 @@ mod tests {
     }
 
     #[test]
-    fn 공개_후보가_하나라도_있으면_허용한다() {
+    fn allows_when_any_candidate_is_public() {
         let guard = guard(&[v4(10, 1, 2, 3), v4(93, 184, 216, 34)]);
         assert_eq!(guard.block_reason("https://dualstack.test/page"), None);
     }
 
     #[test]
-    fn 해석_실패는_차단하지_않는다() {
+    fn resolution_failure_does_not_block() {
         let guard = guard(&[]);
         assert_eq!(guard.block_reason("http://offline.test/x"), None);
     }
 
     #[test]
-    fn http_외_스킴은_검사하지_않는다() {
+    fn does_not_check_non_http_schemes() {
         let guard = guard(&[v4(10, 1, 2, 3)]);
         assert_eq!(guard.block_reason("file:///tmp/page.html"), None);
     }

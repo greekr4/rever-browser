@@ -761,7 +761,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 포인터_아래의_웹_링크만_새_탭으로_연다() {
+    fn opens_only_web_link_under_pointer_in_new_tab() {
         let open = |link: &str| link_to_open(Some(link.to_owned())).map(String::from);
         assert_eq!(
             open("https://a.test/x?y=1"),
@@ -776,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn 휠_버튼과_오른쪽_버튼은_페이지의_보조_버튼이_된다() {
+    fn wheel_and_right_buttons_become_non_primary_page_buttons() {
         assert_eq!(page_button(MouseButton::Left), servo::MouseButton::Primary);
         assert_eq!(
             page_button(MouseButton::Middle),
@@ -801,42 +801,42 @@ mod tests {
     }
 
     #[test]
-    fn 한글_입력기는_글자를_조합하는_입력_소스다() {
+    fn korean_input_method_is_composing_input_source() {
         assert!(composes_text("com.apple.inputmethod.Korean.2SetKorean"));
     }
 
     #[test]
-    fn 영문_자판은_글자를_조합하지_않는다() {
+    fn english_layout_does_not_compose_text() {
         assert!(!composes_text("com.apple.keylayout.ABC"));
     }
 
     #[test]
-    fn 글자를_치는_키는_입력기에_맡길_키다() {
+    fn text_typing_keys_are_left_to_input_method() {
         assert!(types_text(&typed("r", "r")));
     }
 
     #[test]
-    fn 띄어쓰기도_입력기에_맡긴다() {
+    fn space_is_also_left_to_input_method() {
         assert!(types_text(&typed("space", " ")));
     }
 
     #[test]
-    fn 단축키는_입력기에_맡기지_않는다() {
+    fn shortcuts_are_not_left_to_input_method() {
         assert!(!types_text(&typed("cmd-r", "r")));
     }
 
     #[test]
-    fn 엔터는_입력기에_맡기지_않고_페이지가_받는다() {
+    fn enter_goes_to_page_not_input_method() {
         assert!(!types_text(&typed("enter", "\n")));
     }
 
     #[test]
-    fn 글자가_없는_방향키는_입력기에_맡길_키가_아니다() {
+    fn arrow_key_without_text_is_not_left_to_input_method() {
         assert!(!types_text(&keystroke("left")));
     }
 
     #[test]
-    fn 페이지가_요청한_커서는_시스템_커서로_바뀐다() {
+    fn page_requested_cursor_maps_to_system_cursor() {
         assert_eq!(cursor_style(Cursor::Pointer), CursorStyle::PointingHand);
         assert_eq!(cursor_style(Cursor::Text), CursorStyle::IBeam);
         assert_eq!(cursor_style(Cursor::Default), CursorStyle::Arrow);

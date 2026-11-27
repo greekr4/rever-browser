@@ -193,7 +193,7 @@ mod tests {
     use crate::common::url_slot_to_marker;
 
     #[test]
-    fn 탈출_컨텍스트별_페이로드를_만들고_기대결과는_산술곱을_nonce로_감싼다() {
+    fn builds_payload_per_escape_context_expecting_nonce_wrapped_product() {
         let cases = build_cmd_cases(101, 103, "zXYZz");
         let prod = 101 * 103; // 10403
         let contexts: Vec<&str> = cases.iter().map(|c| c.context).collect();
@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn 셸이_실행한_경우만_confirmed_리터럴_반사는_아니다() {
+    fn confirmed_only_when_shell_ran_not_on_literal_reflection() {
         let cases = build_cmd_cases(101, 103, "zXYZz");
         let sq = &cases[0];
         assert!(cmd_evaluated("<h1>zXYZz10403zXYZz</h1>", sq));
@@ -229,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn url_slot은_기존_쿼리_파라미터_값을_마커로_바꾼다() {
+    fn url_slot_replaces_existing_query_param_value_with_marker() {
         assert_eq!(
             url_slot_to_marker("http://x/?format=%Y-%m-%d&b=2", "format"),
             "http://x/?format=§&b=2"
@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn url_slot은_파라미터가_없으면_추가한다() {
+    fn url_slot_adds_missing_param() {
         assert_eq!(
             url_slot_to_marker("http://x/", "format"),
             "http://x/?format=§"
@@ -253,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn url_slot은_파라미터명의_정규식_특수문자는_이스케이프된다() {
+    fn url_slot_escapes_regex_special_chars_in_param_name() {
         assert_eq!(
             url_slot_to_marker("http://x/?f.mt=1", "f.mt"),
             "http://x/?f.mt=§"

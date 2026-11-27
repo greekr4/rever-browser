@@ -133,7 +133,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 길이와_자르기는_utf16_단위로_센다() {
+    fn length_and_truncation_count_utf16_units() {
         assert_eq!(utf16_len("가😀a"), 4);
         assert_eq!(utf16_prefix("가😀a", 1), "가");
         // The cut lands inside the emoji's surrogate pair: it is left out whole.
@@ -144,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn 밀리초를_to_iso_string과_같은_문자열로_쓴다() {
+    fn formats_millis_the_same_as_to_iso_string() {
         // Expected strings are what `new Date(ms).toISOString()` prints in node.
         let cases = [
             (0, "1970-01-01T00:00:00.000Z"),
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자를_자바스크립트가_쓰는_대로_쓴다() {
+    fn formats_numbers_the_way_javascript_does() {
         // Expected strings are what `String(n)` prints in node.
         let cases = [
             (0.0, "0"),
@@ -201,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn json_stringify는_숫자만_빼고_serde_json의_압축_출력과_같다() {
+    fn json_stringify_matches_serde_json_compact_output_except_numbers() {
         use serde_json::json;
         let value = json!({
             "s": "a\"b\n한😀\u{1}", "t": true, "n": null, "e": [], "o": {},
@@ -218,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn 키는_자바스크립트처럼_정수_키를_먼저_오름차순으로_둔다() {
+    fn puts_integer_keys_first_in_ascending_order_like_javascript() {
         let members = ["b", "10", "a", "2", "01", "4294967295"].map(|k| (k.to_owned(), ()));
         let keys: Vec<String> = js_key_order(members).into_iter().map(|(k, _)| k).collect();
         // "01" and 2^32-1 are not array indices, so they keep their place.

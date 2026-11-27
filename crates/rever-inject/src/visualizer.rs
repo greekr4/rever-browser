@@ -660,7 +660,7 @@ mod tests {
     ];
 
     #[test]
-    fn 타입스크립트가_만드는_스크립트와_같다() {
+    fn matches_script_typescript_builds() {
         let Some(expected) = crate::test_support::ts_string_export(
             "src/main/mcp/visualizer.ts",
             "VISUALIZER_INIT_SCRIPT",
@@ -671,18 +671,18 @@ mod tests {
     }
 
     #[test]
-    fn 즉시_실행_함수_하나로_감싸져_있다() {
+    fn is_wrapped_in_one_iife() {
         assert!(VISUALIZER_INIT_SCRIPT.starts_with("\n(() => {\n"));
         assert!(VISUALIZER_INIT_SCRIPT.ends_with("\n})();\n"));
     }
 
     #[test]
-    fn 이미_주입된_문서에서는_다시_실행하지_않는다() {
+    fn does_not_run_again_in_already_injected_document() {
         assert!(VISUALIZER_INIT_SCRIPT.starts_with("\n(() => {\n  if (window.__reverAi) return\n"));
     }
 
     #[test]
-    fn 도구가_부르는_헬퍼를_모두_정의하고_노출한다() {
+    fn defines_and_exposes_every_helper_the_tools_call() {
         for name in API {
             assert!(
                 VISUALIZER_INIT_SCRIPT.contains(&format!("  function {name}(")),
@@ -698,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn 전역_헬퍼는_열거되지_않게_정의한다() {
+    fn global_helper_is_defined_non_enumerable() {
         assert!(VISUALIZER_INIT_SCRIPT.contains("Object.defineProperty(window, '__reverAi', {"));
         assert!(
             VISUALIZER_INIT_SCRIPT
@@ -707,14 +707,14 @@ mod tests {
     }
 
     #[test]
-    fn 오버레이는_닫힌_섀도_돔_안에_둔다() {
+    fn overlay_lives_in_closed_shadow_dom() {
         assert!(VISUALIZER_INIT_SCRIPT.contains("host.id = '__rever_ai_overlay_host__'"));
         assert!(VISUALIZER_INIT_SCRIPT.contains("root = host.attachShadow({ mode: 'closed' })"));
         assert!(VISUALIZER_INIT_SCRIPT.contains("z-index:2147483647;pointer-events:none"));
     }
 
     #[test]
-    fn 템플릿_이스케이프가_풀린_자바스크립트다() {
+    fn is_javascript_with_template_escapes_resolved() {
         // The style sheet is a template literal of the page script, so its
         // backticks must be real ones.
         assert!(VISUALIZER_INIT_SCRIPT.contains("  const STYLE = `\n    .cursor {"));
@@ -728,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn 분석_카드는_다섯_장까지이고_넘치면_if로_한_장만_뺀다() {
+    fn analysis_cards_cap_at_five_and_overflow_removes_one_via_if() {
         assert!(VISUALIZER_INIT_SCRIPT.contains("  const MAX_CARDS = 5\n"));
         // As a while loop this froze the page: removal is deferred, so the
         // count never drops inside a synchronous loop.
@@ -737,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn 한도와_지연_시간_상수가_그대로다() {
+    fn limit_and_delay_constants_are_unchanged() {
         for piece in [
             // scanCandidates gives up on very large documents.
             "if (++examined > 4000) break",

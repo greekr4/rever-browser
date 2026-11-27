@@ -336,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn 요청_라인을_그대로_쓰고_fragment를_지우지_않는다() {
+    fn writes_request_line_verbatim_without_stripping_fragment() {
         let request = build_raw_request("GET", "/x#/healthcheck-dev", &[], None, "127.0.0.1:1337");
         assert_eq!(
             request.split("\r\n").next(),
@@ -348,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn body가_있으면_content_length를_자동으로_계산한다() {
+    fn computes_content_length_automatically_when_body_present() {
         let request = build_raw_request(
             "POST",
             "/x",
@@ -362,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn 사용자가_준_host_connection_content_length는_중복_추가하지_않는다() {
+    fn does_not_duplicate_user_given_host_connection_content_length() {
         let request = build_raw_request(
             "GET",
             "/",
@@ -376,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn status_line_헤더_바디를_분리한다() {
+    fn splits_status_line_headers_and_body() {
         let raw =
             b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nno";
         let parsed = parse_raw_response(raw);
@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn 바디_없는_응답() {
+    fn response_without_body() {
         let parsed = parse_raw_response(b"HTTP/1.1 200 OK\r\nServer: x\r\n\r\n");
         assert_eq!(parsed.status, 200);
         assert_eq!(

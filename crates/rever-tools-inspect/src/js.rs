@@ -275,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자는_자바스크립트가_찍는_모양으로_쓴다() {
+    fn writes_numbers_the_way_javascript_prints_them() {
         // Expected strings are what node prints for String(n).
         assert_eq!(js_number(1.0), "1");
         assert_eq!(js_number(-0.0), "0");
@@ -291,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn json은_들여쓰기_두_칸과_한_줄_두_가지로_쓴다() {
+    fn writes_json_with_two_space_indent_or_on_one_line() {
         let value = json!({ "a": [], "b": {}, "c": [1, 2.0, { "d": "한\"\n" }], "e": null });
         assert_eq!(
             json_stringify(&value, true),
@@ -304,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn 안전한_정수_범위를_넘는_수는_자바스크립트처럼_반올림된다() {
+    fn numbers_beyond_safe_integer_range_round_like_javascript() {
         let value = json_parse("[9007199254740993, 1e3, 1.50, 123456789012345678901234567890]");
         assert_eq!(
             value.ok().map(|v| json_stringify(&v, false)),
@@ -313,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn 파싱한_객체의_정수_키는_숫자_순서로_앞에_온다() {
+    fn integer_keys_of_parsed_object_come_first_in_numeric_order() {
         let value = json_parse(r#"{"b":1,"10":2,"2":{"z":0,"1":0},"01":3}"#);
         assert_eq!(
             value.ok().map(|v| json_stringify(&v, false)),
@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn 참_거짓_판정은_자바스크립트와_같다() {
+    fn truthiness_matches_javascript() {
         for falsy in [json!(null), json!(false), json!(0), json!(0.0), json!("")] {
             assert!(!is_truthy(Some(&falsy)), "{falsy}");
         }
@@ -334,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열_변환은_자바스크립트의_string_함수와_같다() {
+    fn string_conversion_matches_javascript_string_function() {
         // Checked against node: String(JSON.parse(...)).
         let value = json!([1, [2, null, [3]], { "a": 1 }, "x", true]);
         assert_eq!(to_js_string(Some(&value)), "1,2,,3,[object Object],x,true");
@@ -345,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn 길이와_자르기는_utf16_단위로_센다() {
+    fn length_and_truncation_count_utf16_units() {
         assert_eq!(utf16_len("가😀a"), 4);
         assert_eq!(utf16_prefix("가😀a", 1), "가");
         // Cutting inside the pair leaves the whole emoji out.
@@ -355,14 +355,14 @@ mod tests {
     }
 
     #[test]
-    fn trim은_자바스크립트의_공백만_잘라낸다() {
+    fn trim_strips_only_javascript_whitespace() {
         assert_eq!(js_trim("\u{feff} \t\na\u{a0}\u{2028}"), "a");
         // U+0085 is whitespace for Rust but not for JavaScript.
         assert_eq!(js_trim("\u{85}a\u{85}"), "\u{85}a\u{85}");
     }
 
     #[test]
-    fn base64는_노드처럼_너그럽게_읽는다() {
+    fn base64_decodes_leniently_like_node() {
         // Every expectation is what node's Buffer.from(s, 'base64') returns.
         assert_eq!(base64_bytes(units("aGVsbG8=")), b"hello");
         assert_eq!(base64_bytes(units("aGVs bG8")), b"hello");
@@ -383,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn hex는_처음으로_잘못된_쌍에서_멈춘다() {
+    fn hex_stops_at_first_invalid_pair() {
         // Every expectation is what node's Buffer.from(s, 'hex') returns.
         assert_eq!(hex_bytes(units("AbCd")), [171, 205]);
         assert_eq!(hex_bytes(units("abc")), [171]);
@@ -397,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn binary는_코드_단위의_하위_바이트만_남긴다() {
+    fn binary_keeps_only_low_byte_of_each_code_unit() {
         assert_eq!(latin1_bytes("a\u{e9}\u{141}😀"), [97, 233, 65, 61, 0]);
     }
 }
