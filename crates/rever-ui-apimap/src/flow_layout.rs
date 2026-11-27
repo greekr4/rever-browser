@@ -217,7 +217,7 @@ pub fn layout(leaves: &[Leaf], width: f32, height: f32) -> FlowLayout {
                     format!("h:{}", host_calls[g].0),
                     host_calls[g].0.to_string(),
                 ),
-                n => (MORE_HOSTS_KEY.to_string(), format!("{n} more hosts")),
+                n => (MORE_HOSTS_KEY.to_string(), format!("{n}+ hosts")),
             };
             let calls = list.iter().map(|(_, l)| calls_of(l)).sum();
             HostNode {

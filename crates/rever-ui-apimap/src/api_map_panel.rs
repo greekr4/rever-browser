@@ -746,6 +746,8 @@ struct Scene {
     /// The site's endpoints; a layout leaf's id is its index here.
     eps: Vec<ApiEndpoint>,
     overrides: HashMap<String, bool>,
+    /// The one host Flow shows in full, opened from its "N+" row.
+    flow_host: Option<String>,
     hover: Option<String>,
     pulses: Vec<Pulse>,
     now: Instant,
@@ -1096,6 +1098,18 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
             status_counts: ep.status_counts.clone(),
         })
         .collect();
+    // A host opened from its "N+" row gets a row per endpoint: the body grows and scrolls.
+    let (leaves, h) = match &s.flow_host {
+        Some(host) => {
+            let leaves: Vec<_> = leaves
+                .into_iter()
+                .filter(|leaf| &leaf.host == host)
+                .collect();
+            let tall = leaves.len() as f32 * 16.0 / 0.85 + 40.0;
+            (leaves, h.max(tall))
+        }
+        None => (leaves, h),
+    };
     let lay = flow_layout::layout(&leaves, w, h);
     let hover = s.hover.as_deref().and_then(|key| hover_of(&lay, key));
     let (lit, keys) = hover
@@ -1307,6 +1321,36 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
                 .lang
                 .t("apimap.more")
                 .replace("{n}", &grouped(row.leaves.len()));
+            let mut list: Vec<String> = row
+                .leaves
+                .iter()
+                .take(12)
+                .map(|&leaf| format!("{} {}", s.eps[leaf].method, s.eps[leaf].path))
+                .collect();
+            if row.leaves.len() > 12 {
+                list.push("…".into());
+            }
+            let hover_bg = t.theme.chrome_hover;
+            let el = el
+                .tooltip(tooltip(&list.join("\n"), t))
+                .hover(move |style| style.bg(hover_bg));
+            // Folded hosts have no host of their own to open.
+            let host = lay
+                .hosts
+                .get(row.host)
+                .filter(|host| host.folded == 0)
+                .and_then(|host| host.key.strip_prefix("h:"))
+                .map(str::to_owned);
+            let el = match host {
+                Some(host) => {
+                    let panel = panel.clone();
+                    el.cursor_pointer().on_click(move |_, _, cx| {
+                        let host = host.clone();
+                        panel.update(cx, |this, cx| this.focus_host(Some(host), cx));
+                    })
+                }
+                None => el,
+            };
             el.child(method_squares(squares, 50.0, t)).child(
                 div()
                     .flex_1()
@@ -1371,10 +1415,18 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
     }
 
     div()
-        .relative()
+        .id("apimap-flow")
         .size_full()
-        .child(shapes)
-        .children(boxes)
+        .overflow_y_scroll()
+        .track_scroll(&s.scroll)
+        .child(
+            div()
+                .relative()
+                .w(px(w))
+                .h(px(h))
+                .child(shapes)
+                .children(boxes),
+        )
         .into_any_element()
 }
 
@@ -1436,6 +1488,8 @@ pub struct ApiMapPanel {
     view: MapView,
     /// Tree nodes the user opened (true) or folded (false), by node key.
     overrides: HashMap<String, bool>,
+    /// The host a Flow "N+" row opened: only its endpoints show, every one of them.
+    flow_host: Option<String>,
     /// Key of the Flow node under the pointer.
     hover: Option<String>,
     /// Calls being animated, oldest first.
@@ -1465,6 +1519,7 @@ impl ApiMapPanel {
             picked: None,
             view,
             overrides: HashMap::new(),
+            flow_host: None,
             hover: None,
             pulses: Vec::new(),
             primed: false,
@@ -1549,6 +1604,7 @@ impl ApiMapPanel {
         if self.current_domain().as_deref() != Some(domain) {
             self.picked = Some(domain.to_owned());
             self.overrides.clear();
+            self.flow_host = None;
             self.pulses.clear();
             self.hover = None;
         }
@@ -1562,6 +1618,14 @@ impl ApiMapPanel {
         self.view = view;
         self.hover = None;
         cx.emit(ApiMapEvent::ViewChanged(view));
+        cx.notify();
+    }
+
+    /// Show only `host` in Flow, all its endpoints (a "N+" row was clicked), or every
+    /// host again with `None`.
+    fn focus_host(&mut self, host: Option<String>, cx: &mut Context<Self>) {
+        self.flow_host = host;
+        self.hover = None;
         cx.notify();
     }
 
@@ -1793,33 +1857,62 @@ impl Render for ApiMapPanel {
                 .child(method)
         });
         // `.panel-toolbar`
-        let toolbar = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(10.0))
-            .py(px(6.0))
-            .border_b_1()
-            .border_color(t.theme.border)
-            .text_size(px(11.0))
-            .line_height(px(13.0))
-            .child(self.domain_select(&domains, domain, &t, cx))
-            .child(chip(hosts_text))
-            .child(chip(calls_text))
-            // `margin-left: auto` on the legend. Taffy drops the row's gaps once an
-            // item has an auto margin, so a spacer pushes the legend right instead.
-            .child(div().flex_1())
-            .child(
-                div()
-                    .debug_selector(|| "apimap-legend".into())
-                    .flex()
-                    .flex_none()
-                    .gap(px(10.0))
-                    .opacity(0.6)
-                    .children(legend),
-            )
-            .child(self.view_toggle(&t, cx));
+        let toolbar =
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(t.theme.border)
+                .text_size(px(11.0))
+                .line_height(px(13.0))
+                .child(self.domain_select(&domains, domain, &t, cx))
+                .child(chip(hosts_text))
+                .child(chip(calls_text))
+                .when_some(
+                    self.flow_host
+                        .clone()
+                        .filter(|_| self.view == MapView::Flow),
+                    |bar, host| {
+                        let hover_bg = t.theme.chrome_hover;
+                        bar.child(
+                            div()
+                                .id("apimap-focus")
+                                .debug_selector(|| "apimap-focus".into())
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(6.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(t.theme.border_2)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover_bg))
+                                .child(host)
+                                .child("✕")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.focus_host(None, cx)
+                                })),
+                        )
+                    },
+                )
+                // `margin-left: auto` on the legend. Taffy drops the row's gaps once an
+                // item has an auto margin, so a spacer pushes the legend right instead.
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .debug_selector(|| "apimap-legend".into())
+                        .flex()
+                        .flex_none()
+                        .gap(px(10.0))
+                        .opacity(0.6)
+                        .children(legend),
+                )
+                .child(self.view_toggle(&t, cx));
 
         let scene = Scene {
             view: self.view,
@@ -1829,6 +1922,7 @@ impl Render for ApiMapPanel {
                 .flat_map(|group| group.eps.iter().map(|ep| (*ep).clone()))
                 .collect(),
             overrides: self.overrides.clone(),
+            flow_host: self.flow_host.clone(),
             hover: self.hover.clone(),
             pulses: self.pulses.clone(),
             now,
@@ -2558,6 +2652,28 @@ mod view_tests {
             opened.try_recv().ok(),
             Some(ApiMapEvent::OpenRequest("r1".into()))
         );
+    }
+
+    #[gpui::test]
+    fn flow_more_row_opens_its_host_in_full_and_the_chip_goes_back(cx: &mut TestAppContext) {
+        let urls: Vec<String> = (0..20)
+            .map(|i| format!("https://api.example.com/e{i}"))
+            .collect();
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let store = store_of(&urls);
+        let (panel, cx) = open_in(MapView::Flow, &store, cx);
+        // 170px of rows hold eight endpoints and one "N+" row.
+        cx.simulate_resize(gpui::size(px(1020.0), px(230.0)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("apimap-focus").is_none());
+        click("apimap-flow-row-8", cx);
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.flow_host.as_deref(), Some("api.example.com"))
+        });
+        // Every endpoint has its own row now, past the bottom of the panel.
+        assert!(cx.debug_bounds("apimap-flow-row-19").is_some());
+        click("apimap-focus", cx);
+        panel.read_with(cx, |panel, _| assert_eq!(panel.flow_host, None));
     }
 
     #[gpui::test]
