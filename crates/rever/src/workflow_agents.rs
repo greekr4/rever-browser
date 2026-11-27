@@ -62,6 +62,7 @@ fn provider(name: &str) -> Option<ApiProvider> {
         "openai" => ApiProvider::Openai,
         "grok" => ApiProvider::Grok,
         "glm" => ApiProvider::Glm,
+        "deepseek" => ApiProvider::Deepseek,
         _ => return None,
     })
 }

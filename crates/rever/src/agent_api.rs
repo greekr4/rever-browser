@@ -7,7 +7,8 @@
 //! reply asks for no tool. The conversation is kept here, since these APIs are
 //! stateless.
 //!
-//! Two wire formats: OpenAI's Chat Completions (OpenAI, xAI Grok and Z.ai GLM speak it)
+//! Two wire formats: OpenAI's Chat Completions (OpenAI, xAI Grok, Z.ai GLM and DeepSeek
+//! speak it)
 //! and Anthropic's Messages.
 
 use std::collections::{BTreeMap, HashSet};
@@ -70,6 +71,13 @@ impl ApiConfig {
         base_url: "https://api.z.ai/api/paas/v4",
         default_model: "glm-5.3",
         missing_key: "No Z.ai API key set. Add one in the model picker.",
+    };
+    pub const DEEPSEEK: Self = Self {
+        label: "DeepSeek",
+        wire: Wire::ChatCompletions,
+        base_url: "https://api.deepseek.com",
+        default_model: "deepseek-chat",
+        missing_key: "No DeepSeek API key set. Add one in the model picker.",
     };
     pub const ANTHROPIC: Self = Self {
         label: "Anthropic",

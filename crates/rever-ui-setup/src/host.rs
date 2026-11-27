@@ -45,6 +45,7 @@ pub enum KeyProvider {
     Openai,
     Grok,
     Glm,
+    Deepseek,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

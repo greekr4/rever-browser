@@ -126,6 +126,7 @@ impl SetupHost for SetupBridge {
             KeyProvider::Openai => ApiProvider::Openai,
             KeyProvider::Grok => ApiProvider::Grok,
             KeyProvider::Glm => ApiProvider::Glm,
+            KeyProvider::Deepseek => ApiProvider::Deepseek,
         };
         cx.background_executor()
             .spawn(async move { set_api_key(provider, &key) })

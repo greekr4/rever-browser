@@ -12,6 +12,15 @@ pub enum AcpAgentId {
     Openai,
     Grok,
     Glm,
+    Deepseek,
+    Opencode,
+    Kimi,
+    Cursor,
+    Copilot,
+    Hermes,
+    Omp,
+    Antigravity,
+    GrokCli,
 }
 
 impl AcpAgentId {
@@ -23,12 +32,21 @@ impl AcpAgentId {
             Self::Openai => "openai",
             Self::Grok => "grok",
             Self::Glm => "glm",
+            Self::Deepseek => "deepseek",
+            Self::Opencode => "opencode",
+            Self::Kimi => "kimi",
+            Self::Cursor => "cursor",
+            Self::Copilot => "copilot",
+            Self::Hermes => "hermes",
+            Self::Omp => "omp",
+            Self::Antigravity => "antigravity",
+            Self::GrokCli => "grok-cli",
         }
     }
 }
 
 /// How the agent loop runs. `Acp` spawns an external ACP binary; `Anthropic`,
-/// `Openai`, `Grok`, and `Glm` call their APIs directly in-process and are
+/// `Openai`, `Grok`, `Glm` and `Deepseek` call their APIs directly in-process and are
 /// gated on an API key instead of a PATH binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -39,6 +57,7 @@ pub enum AcpProvider {
     Openai,
     Grok,
     Glm,
+    Deepseek,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -53,6 +72,9 @@ pub struct AcpAgentDef {
     pub fallback_bins: Option<&'static [&'static str]>,
     /// Argv passed to the binary at spawn time.
     pub args: &'static [&'static str],
+    /// Environment set on top of the app's own when the binary is spawned.
+    #[serde(skip)]
+    pub env: &'static [(&'static str, &'static str)],
     /// True if this binary speaks ACP and can drive our MCP tool loop.
     pub acp_supported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,6 +95,7 @@ pub const ACP_AGENTS: &[AcpAgentDef] = &[
         command: "",
         fallback_bins: None,
         args: &[],
+        env: &[],
         acp_supported: true,
         provider: Some(AcpProvider::Anthropic),
         install_hint: "Add an Anthropic API key in settings",
@@ -85,6 +108,7 @@ pub const ACP_AGENTS: &[AcpAgentDef] = &[
         command: "",
         fallback_bins: None,
         args: &[],
+        env: &[],
         acp_supported: true,
         provider: Some(AcpProvider::Openai),
         install_hint: "Add an OpenAI API key in settings",
@@ -97,6 +121,7 @@ pub const ACP_AGENTS: &[AcpAgentDef] = &[
         command: "",
         fallback_bins: None,
         args: &[],
+        env: &[],
         acp_supported: true,
         provider: Some(AcpProvider::Grok),
         install_hint: "Add an xAI API key in settings",
@@ -109,6 +134,7 @@ pub const ACP_AGENTS: &[AcpAgentDef] = &[
         command: "",
         fallback_bins: None,
         args: &[],
+        env: &[],
         acp_supported: true,
         provider: Some(AcpProvider::Glm),
         install_hint: "Add a Z.ai API key in settings",
@@ -116,11 +142,25 @@ pub const ACP_AGENTS: &[AcpAgentDef] = &[
         icon: "Z",
     },
     AcpAgentDef {
+        id: AcpAgentId::Deepseek,
+        name: "DeepSeek (API)",
+        command: "",
+        fallback_bins: None,
+        args: &[],
+        env: &[],
+        acp_supported: true,
+        provider: Some(AcpProvider::Deepseek),
+        install_hint: "Add a DeepSeek API key in settings",
+        login_hint: None,
+        icon: "D",
+    },
+    AcpAgentDef {
         id: AcpAgentId::ClaudeCode,
         name: "Claude Code",
         command: "claude",
         fallback_bins: None,
         args: &[],
+        env: &[],
         acp_supported: true,
         // Driven directly over stream-json (src/main/providers/claude-cli-provider.ts).
         provider: Some(AcpProvider::ClaudeCli),
@@ -134,11 +174,119 @@ pub const ACP_AGENTS: &[AcpAgentDef] = &[
         command: "codex-acp",
         fallback_bins: None,
         args: &[],
+        env: &[],
         acp_supported: true,
         provider: None,
         install_hint: "npm i -g @agentclientprotocol/codex-acp",
         login_hint: Some("codex login"),
         icon: "X",
+    },
+    AcpAgentDef {
+        id: AcpAgentId::Opencode,
+        name: "OpenCode",
+        command: "opencode",
+        fallback_bins: None,
+        args: &["acp"],
+        env: &[
+            ("OPENCODE_CLIENT", "acp"),
+            ("OPENCODE_ENABLE_QUESTION_TOOL", "false"),
+        ],
+        acp_supported: true,
+        provider: None,
+        install_hint: "curl -fsSL https://opencode.ai/install | bash",
+        login_hint: Some("opencode auth login"),
+        icon: "O",
+    },
+    AcpAgentDef {
+        id: AcpAgentId::Kimi,
+        name: "Kimi",
+        command: "kimi",
+        fallback_bins: None,
+        args: &["acp"],
+        env: &[("KIMI_CODE_NO_AUTO_UPDATE", "1")],
+        acp_supported: true,
+        provider: None,
+        install_hint: "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash",
+        login_hint: Some("kimi login"),
+        icon: "K",
+    },
+    AcpAgentDef {
+        id: AcpAgentId::Cursor,
+        name: "Cursor",
+        command: "cursor-agent",
+        fallback_bins: None,
+        args: &["--disable-auto-update", "acp"],
+        env: &[],
+        acp_supported: true,
+        provider: None,
+        install_hint: "curl https://cursor.com/install -fsS | bash",
+        login_hint: Some("cursor-agent login"),
+        icon: "U",
+    },
+    AcpAgentDef {
+        id: AcpAgentId::Copilot,
+        name: "Copilot",
+        command: "copilot",
+        fallback_bins: None,
+        args: &["--acp"],
+        env: &[],
+        acp_supported: true,
+        provider: None,
+        install_hint: "curl -fsSL https://gh.io/copilot-install | bash",
+        login_hint: Some("copilot login"),
+        icon: "P",
+    },
+    AcpAgentDef {
+        id: AcpAgentId::Hermes,
+        name: "Hermes",
+        command: "hermes",
+        fallback_bins: None,
+        args: &["acp"],
+        env: &[],
+        acp_supported: true,
+        provider: None,
+        install_hint: "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
+        login_hint: Some("hermes model"),
+        icon: "H",
+    },
+    AcpAgentDef {
+        id: AcpAgentId::Omp,
+        name: "OMP",
+        command: "omp",
+        fallback_bins: None,
+        args: &["acp"],
+        env: &[("PI_NO_PTY", "1")],
+        acp_supported: true,
+        provider: None,
+        install_hint: "https://omp.sh",
+        login_hint: None,
+        icon: "M",
+    },
+    AcpAgentDef {
+        id: AcpAgentId::Antigravity,
+        name: "Antigravity",
+        command: "agy",
+        fallback_bins: None,
+        args: &["acp"],
+        env: &[],
+        acp_supported: true,
+        provider: None,
+        install_hint: "https://antigravity.google/docs/cli/install/",
+        login_hint: None,
+        icon: "V",
+    },
+    AcpAgentDef {
+        id: AcpAgentId::GrokCli,
+        name: "Grok CLI",
+        command: "grok",
+        fallback_bins: None,
+        args: &["agent", "stdio"],
+        env: &[],
+        acp_supported: true,
+        provider: None,
+        install_hint: "https://x.ai/cli",
+        login_hint: Some("grok login"),
+        icon: "G",
     },
 ];
 
@@ -215,6 +363,22 @@ pub const MODEL_CATALOG: &[CatalogModel] = &[
     model(AcpAgentId::Glm, "glm-5.3-flashx", "GLM-5.3 FlashX"),
     model(AcpAgentId::Glm, "glm-5.2", "GLM-5.2"),
     model(AcpAgentId::Glm, "glm-4.6", "GLM-4.6"),
+    // DeepSeek — exact ids of its OpenAI-compatible API.
+    model(AcpAgentId::Deepseek, "deepseek-chat", "DeepSeek Chat"),
+    model(
+        AcpAgentId::Deepseek,
+        "deepseek-reasoner",
+        "DeepSeek Reasoner",
+    ),
+    // ACP CLIs — one row each so the agent shows; `default` keeps the CLI's own model.
+    model(AcpAgentId::Opencode, "default", "Default"),
+    model(AcpAgentId::Kimi, "default", "Default"),
+    model(AcpAgentId::Cursor, "default", "Default"),
+    model(AcpAgentId::Copilot, "default", "Default"),
+    model(AcpAgentId::Hermes, "default", "Default"),
+    model(AcpAgentId::Omp, "default", "Default"),
+    model(AcpAgentId::Antigravity, "default", "Default"),
+    model(AcpAgentId::GrokCli, "default", "Default"),
 ];
 
 #[cfg(test)]
@@ -230,7 +394,23 @@ mod tests {
         let ids: Vec<&str> = ACP_AGENTS.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["anthropic", "openai", "grok", "glm", "claude-code", "codex"]
+            [
+                "anthropic",
+                "openai",
+                "grok",
+                "glm",
+                "deepseek",
+                "claude-code",
+                "codex",
+                "opencode",
+                "kimi",
+                "cursor",
+                "copilot",
+                "hermes",
+                "omp",
+                "antigravity",
+                "grok-cli"
+            ]
         );
         for agent in ACP_AGENTS {
             assert_eq!(json!(agent.id), json!(agent.id.as_str()));
@@ -282,18 +462,22 @@ mod tests {
     #[test]
     fn model_catalog_keeps_per_agent_model_count_and_order() {
         let count = |id| MODEL_CATALOG.iter().filter(|m| m.agent_id == id).count();
-        assert_eq!(MODEL_CATALOG.len(), 24);
+        assert_eq!(MODEL_CATALOG.len(), 34);
         assert_eq!(count(AcpAgentId::ClaudeCode), 5);
         assert_eq!(count(AcpAgentId::Codex), 2);
         assert_eq!(count(AcpAgentId::Anthropic), 4);
         assert_eq!(count(AcpAgentId::Openai), 4);
         assert_eq!(count(AcpAgentId::Grok), 4);
         assert_eq!(count(AcpAgentId::Glm), 5);
+        assert_eq!(count(AcpAgentId::Deepseek), 2);
+        for cli in ACP_AGENTS.iter().filter(|a| !a.args.is_empty()) {
+            assert_eq!(count(cli.id), 1, "{}", cli.name);
+        }
         assert_eq!(
             json!(MODEL_CATALOG.first().unwrap()),
             json!({ "agentId": "claude-code", "modelId": "default", "name": "Default" })
         );
-        assert_eq!(MODEL_CATALOG.last().unwrap().model_id, "glm-4.6");
+        assert_eq!(MODEL_CATALOG.last().unwrap().agent_id, AcpAgentId::GrokCli);
     }
 
     #[test]
@@ -307,8 +491,17 @@ mod tests {
                 r#"{"id":"openai","name":"OpenAI (API)","command":"","args":[],"acpSupported":true,"provider":"openai","installHint":"Add an OpenAI API key in settings","icon":"O"},"#,
                 r#"{"id":"grok","name":"Grok (API)","command":"","args":[],"acpSupported":true,"provider":"grok","installHint":"Add an xAI API key in settings","loginHint":"grok login","icon":"G"},"#,
                 r#"{"id":"glm","name":"GLM (API)","command":"","args":[],"acpSupported":true,"provider":"glm","installHint":"Add a Z.ai API key in settings","icon":"Z"},"#,
+                r#"{"id":"deepseek","name":"DeepSeek (API)","command":"","args":[],"acpSupported":true,"provider":"deepseek","installHint":"Add a DeepSeek API key in settings","icon":"D"},"#,
                 r#"{"id":"claude-code","name":"Claude Code","command":"claude","args":[],"acpSupported":true,"provider":"claude-cli","installHint":"npm i -g @anthropic-ai/claude-code","loginHint":"claude login","icon":"C"},"#,
-                r#"{"id":"codex","name":"Codex","command":"codex-acp","args":[],"acpSupported":true,"installHint":"npm i -g @agentclientprotocol/codex-acp","loginHint":"codex login","icon":"X"}]"#,
+                r#"{"id":"codex","name":"Codex","command":"codex-acp","args":[],"acpSupported":true,"installHint":"npm i -g @agentclientprotocol/codex-acp","loginHint":"codex login","icon":"X"},"#,
+                r#"{"id":"opencode","name":"OpenCode","command":"opencode","args":["acp"],"acpSupported":true,"installHint":"curl -fsSL https://opencode.ai/install | bash","loginHint":"opencode auth login","icon":"O"},"#,
+                r#"{"id":"kimi","name":"Kimi","command":"kimi","args":["acp"],"acpSupported":true,"installHint":"curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash","loginHint":"kimi login","icon":"K"},"#,
+                r#"{"id":"cursor","name":"Cursor","command":"cursor-agent","args":["--disable-auto-update","acp"],"acpSupported":true,"installHint":"curl https://cursor.com/install -fsS | bash","loginHint":"cursor-agent login","icon":"U"},"#,
+                r#"{"id":"copilot","name":"Copilot","command":"copilot","args":["--acp"],"acpSupported":true,"installHint":"curl -fsSL https://gh.io/copilot-install | bash","loginHint":"copilot login","icon":"P"},"#,
+                r#"{"id":"hermes","name":"Hermes","command":"hermes","args":["acp"],"acpSupported":true,"installHint":"curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash","loginHint":"hermes model","icon":"H"},"#,
+                r#"{"id":"omp","name":"OMP","command":"omp","args":["acp"],"acpSupported":true,"installHint":"https://omp.sh","icon":"M"},"#,
+                r#"{"id":"antigravity","name":"Antigravity","command":"agy","args":["acp"],"acpSupported":true,"installHint":"https://antigravity.google/docs/cli/install/","icon":"V"},"#,
+                r#"{"id":"grok-cli","name":"Grok CLI","command":"grok","args":["agent","stdio"],"acpSupported":true,"installHint":"https://x.ai/cli","loginHint":"grok login","icon":"G"}]"#,
             )
         );
         assert_eq!(
@@ -325,7 +518,12 @@ mod tests {
                 r#"{"agentId":"grok","modelId":"grok-4.6","name":"Grok 4.6"},{"agentId":"grok","modelId":"grok-4.5","name":"Grok 4.5"},"#,
                 r#"{"agentId":"grok","modelId":"grok-4.3","name":"Grok 4.3"},{"agentId":"glm","modelId":"glm-5.3","name":"GLM-5.3"},"#,
                 r#"{"agentId":"glm","modelId":"glm-5.3-flash","name":"GLM-5.3 Flash"},{"agentId":"glm","modelId":"glm-5.3-flashx","name":"GLM-5.3 FlashX"},"#,
-                r#"{"agentId":"glm","modelId":"glm-5.2","name":"GLM-5.2"},{"agentId":"glm","modelId":"glm-4.6","name":"GLM-4.6"}]"#,
+                r#"{"agentId":"glm","modelId":"glm-5.2","name":"GLM-5.2"},{"agentId":"glm","modelId":"glm-4.6","name":"GLM-4.6"},"#,
+                r#"{"agentId":"deepseek","modelId":"deepseek-chat","name":"DeepSeek Chat"},{"agentId":"deepseek","modelId":"deepseek-reasoner","name":"DeepSeek Reasoner"},"#,
+                r#"{"agentId":"opencode","modelId":"default","name":"Default"},{"agentId":"kimi","modelId":"default","name":"Default"},"#,
+                r#"{"agentId":"cursor","modelId":"default","name":"Default"},{"agentId":"copilot","modelId":"default","name":"Default"},"#,
+                r#"{"agentId":"hermes","modelId":"default","name":"Default"},{"agentId":"omp","modelId":"default","name":"Default"},"#,
+                r#"{"agentId":"antigravity","modelId":"default","name":"Default"},{"agentId":"grok-cli","modelId":"default","name":"Default"}]"#,
             )
         );
     }

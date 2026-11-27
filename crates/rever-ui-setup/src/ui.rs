@@ -496,7 +496,7 @@ pub(crate) fn brand_svg(agent: AcpAgentId, color: Rgba) -> Option<String> {
             fill(color),
             format!("<path d=\"{OPENAI_PATH}\"/>"),
         )),
-        AcpAgentId::Grok => Some(document(
+        AcpAgentId::Grok | AcpAgentId::GrokCli => Some(document(
             fill(color),
             format!("<path d=\"{GROK_PATH}\" fill-rule=\"evenodd\"/>"),
         )),
@@ -504,6 +504,15 @@ pub(crate) fn brand_svg(agent: AcpAgentId, color: Rgba) -> Option<String> {
             fill(color),
             format!("<path d=\"{GLM_PATH}\" fill-rule=\"evenodd\"/>"),
         )),
+        // No brand mark: the tile shows the agent's letter.
+        AcpAgentId::Deepseek
+        | AcpAgentId::Opencode
+        | AcpAgentId::Kimi
+        | AcpAgentId::Cursor
+        | AcpAgentId::Copilot
+        | AcpAgentId::Hermes
+        | AcpAgentId::Omp
+        | AcpAgentId::Antigravity => None,
     }
 }
 
@@ -828,11 +837,25 @@ mod tests {
     }
 
     #[test]
-    fn every_agent_has_brand_mark() {
+    fn branded_agents_have_mark_and_the_rest_use_their_letter() {
         let ink = rgb(0x1b1d21);
+        let branded = [
+            AcpAgentId::Anthropic,
+            AcpAgentId::ClaudeCode,
+            AcpAgentId::Openai,
+            AcpAgentId::Codex,
+            AcpAgentId::Grok,
+            AcpAgentId::GrokCli,
+            AcpAgentId::Glm,
+        ];
         for agent in rever_ui_state::constants::ACP_AGENTS {
-            let svg = brand_svg(agent.id, ink).unwrap();
-            assert!(svg.starts_with("<svg") && svg.ends_with("</svg>"));
+            match brand_svg(agent.id, ink) {
+                Some(svg) => assert!(svg.starts_with("<svg") && svg.ends_with("</svg>")),
+                None => assert!(!branded.contains(&agent.id), "{:?}", agent.id),
+            }
+        }
+        for agent in branded {
+            assert!(brand_svg(agent, ink).is_some(), "{agent:?}");
         }
         // The Claude mark: twelve blades and the core, in its own color whatever the ink.
         let claude = brand_svg(AcpAgentId::ClaudeCode, ink).unwrap();

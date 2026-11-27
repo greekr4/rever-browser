@@ -56,6 +56,7 @@ pub fn key_provider(def: &AcpAgentDef) -> Option<KeyProvider> {
         AcpProvider::Openai => Some(KeyProvider::Openai),
         AcpProvider::Grok => Some(KeyProvider::Grok),
         AcpProvider::Glm => Some(KeyProvider::Glm),
+        AcpProvider::Deepseek => Some(KeyProvider::Deepseek),
         AcpProvider::Acp | AcpProvider::ClaudeCli => None,
     }
 }
@@ -899,6 +900,11 @@ mod tests {
         );
         assert_eq!(key_provider(def(AcpAgentId::Grok)), Some(KeyProvider::Grok));
         assert_eq!(key_provider(def(AcpAgentId::Glm)), Some(KeyProvider::Glm));
+        assert_eq!(
+            key_provider(def(AcpAgentId::Deepseek)),
+            Some(KeyProvider::Deepseek)
+        );
+        assert_eq!(key_provider(def(AcpAgentId::Opencode)), None);
         // claude-cli, and Codex with no provider at all.
         assert_eq!(key_provider(def(AcpAgentId::ClaudeCode)), None);
         assert_eq!(key_provider(def(AcpAgentId::Codex)), None);
@@ -1102,6 +1108,14 @@ mod view_tests {
     fn skip_for_now_skips_and_closes(cx: &mut TestAppContext) {
         let host = first_run();
         let (modal, presses, cx) = modal(&host, cx);
+        // The agent list is taller than the window: the button is at the card's bottom.
+        let card = center("onboarding-card", cx);
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: card,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-5000.0))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
         click("onboard-skip", cx);
         assert_eq!(host.calls().last().unwrap(), "skip_onboarding");
         assert!(!modal.read_with(cx, |modal, _| modal.is_visible()));

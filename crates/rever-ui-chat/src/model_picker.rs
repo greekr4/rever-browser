@@ -60,10 +60,17 @@ pub enum KeyProvider {
     Openai,
     Grok,
     Glm,
+    Deepseek,
 }
 
 impl KeyProvider {
-    const ALL: [Self; 4] = [Self::Anthropic, Self::Openai, Self::Grok, Self::Glm];
+    const ALL: [Self; 5] = [
+        Self::Anthropic,
+        Self::Openai,
+        Self::Grok,
+        Self::Glm,
+        Self::Deepseek,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -71,6 +78,7 @@ impl KeyProvider {
             Self::Openai => "openai",
             Self::Grok => "grok",
             Self::Glm => "glm",
+            Self::Deepseek => "deepseek",
         }
     }
 }
@@ -82,6 +90,7 @@ pub fn key_provider(def: &AcpAgentDef) -> Option<KeyProvider> {
         AcpProvider::Openai => Some(KeyProvider::Openai),
         AcpProvider::Grok => Some(KeyProvider::Grok),
         AcpProvider::Glm => Some(KeyProvider::Glm),
+        AcpProvider::Deepseek => Some(KeyProvider::Deepseek),
         AcpProvider::Acp | AcpProvider::ClaudeCli => None,
     }
 }
@@ -1045,6 +1054,12 @@ mod tests {
         );
         assert_eq!(json!(AgentHealthStatus::AuthFailed), json!("auth-failed"));
         assert_eq!(json!(KeyProvider::Openai), json!("openai"));
+        assert_eq!(json!(KeyProvider::Deepseek), json!("deepseek"));
+        assert_eq!(
+            serde_json::from_value::<KeyProvider>(json!("deepseek")).unwrap(),
+            KeyProvider::Deepseek
+        );
+        assert_eq!(KeyProvider::Deepseek.as_str(), "deepseek");
         assert_eq!(
             json!(health("codex", AgentHealthStatus::Ready)),
             json!({ "id": "codex", "status": "ready", "resolvedPath": null,
@@ -1064,6 +1079,11 @@ mod tests {
         );
         assert_eq!(key_provider(def(AcpAgentId::Grok)), Some(KeyProvider::Grok));
         assert_eq!(key_provider(def(AcpAgentId::Glm)), Some(KeyProvider::Glm));
+        assert_eq!(
+            key_provider(def(AcpAgentId::Deepseek)),
+            Some(KeyProvider::Deepseek)
+        );
+        assert_eq!(key_provider(def(AcpAgentId::Opencode)), None);
         assert_eq!(key_provider(def(AcpAgentId::ClaudeCode)), None);
         assert_eq!(key_provider(def(AcpAgentId::Codex)), None);
     }
@@ -1125,10 +1145,8 @@ mod tests {
     #[test]
     fn no_query_groups_in_agent_table_order_with_ready_ones_first() {
         let none_ready = group_models(&catalog(), "", &Health::new());
-        assert_eq!(
-            ids(&none_ready),
-            ["anthropic", "openai", "grok", "glm", "claude-code", "codex"]
-        );
+        let table: Vec<&str> = ACP_AGENTS.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids(&none_ready), table);
         let by_id = health_by_id(vec![
             health("codex", AgentHealthStatus::Ready),
             health("grok", AgentHealthStatus::Ready),
@@ -1136,10 +1154,9 @@ mod tests {
         ]);
         let groups = group_models(&catalog(), "", &by_id);
         // Stable inside each half.
-        assert_eq!(
-            ids(&groups),
-            ["grok", "codex", "anthropic", "openai", "glm", "claude-code"]
-        );
+        let rest = table.iter().filter(|id| !["grok", "codex"].contains(id));
+        let expected: Vec<&str> = ["grok", "codex"].into_iter().chain(rest.copied()).collect();
+        assert_eq!(ids(&groups), expected);
         let codex = &groups[1];
         assert_eq!(
             codex
@@ -1166,7 +1183,7 @@ mod tests {
         // "(api)" is in four agent names.
         assert_eq!(
             ids(&group_models(&catalog(), "(api)", &health)),
-            ["anthropic", "openai", "grok", "glm"]
+            ["anthropic", "openai", "grok", "glm", "deepseek"]
         );
         assert!(group_models(&catalog(), "gemini", &health).is_empty());
     }

@@ -17,6 +17,7 @@ pub enum ApiProvider {
     Openai,
     Grok,
     Glm,
+    Deepseek,
 }
 
 impl ApiProvider {
@@ -26,6 +27,7 @@ impl ApiProvider {
             Self::Openai => "openai",
             Self::Grok => "grok",
             Self::Glm => "glm",
+            Self::Deepseek => "deepseek",
         }
     }
 
@@ -35,6 +37,7 @@ impl ApiProvider {
             Self::Openai => "OPENAI_API_KEY",
             Self::Grok => "XAI_API_KEY",
             Self::Glm => "GLM_API_KEY",
+            Self::Deepseek => "DEEPSEEK_API_KEY",
         }
     }
 }
@@ -130,6 +133,17 @@ mod tests {
                 "add-generic-password -U -s \"rever-browser API key\" -a openai -w sk-proj_Ab-12\n"
             )
         );
+    }
+
+    #[test]
+    fn deepseek_key_is_saved_under_its_own_account() {
+        assert_eq!(
+            save_command(ApiProvider::Deepseek, "sk-0123abcd").as_deref(),
+            Some(
+                "add-generic-password -U -s \"rever-browser API key\" -a deepseek -w sk-0123abcd\n"
+            )
+        );
+        assert_eq!(ApiProvider::Deepseek.env_var(), "DEEPSEEK_API_KEY");
     }
 
     #[test]

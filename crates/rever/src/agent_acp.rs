@@ -1,5 +1,5 @@
 //! Port of `src/main/acp-session.ts`: a chat session with an agent that speaks the
-//! Agent Client Protocol over stdio (Codex, through `codex-acp`).
+//! Agent Client Protocol over stdio (Codex through `codex-acp`, and the other ACP CLIs).
 //!
 //! JSON-RPC 2.0, one message per line. Nothing here blocks: the handshake
 //! (`initialize`, then `session/new`) advances as the answers arrive in
@@ -252,19 +252,24 @@ impl AcpState {
 }
 
 impl AcpSession {
-    /// Start `command` (the agent's ACP binary) and begin the handshake. `wake` is
-    /// called from a reader thread whenever [`AcpSession::drain`] has something new.
+    /// Start `command args…` (the agent's ACP binary) with `env` on top of the app's
+    /// environment, and begin the handshake. `wake` is called from a reader thread
+    /// whenever [`AcpSession::drain`] has something new.
     pub fn spawn(
         command: &str,
+        args: &[String],
+        env: &[(&str, &str)],
         cwd: &Path,
         model: Option<&str>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(cwd).map_err(|error| format!("{}: {error}", cwd.display()))?;
         let mut child = Command::new(command)
+            .args(args)
             .current_dir(cwd)
             .env_clear()
             .envs(agent_env(command, &ClaudeCliFinder::new()))
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -70,7 +70,7 @@ pub fn mark(agent_id: &str) -> Mark {
             path: OPENAI_PATH,
             even_odd: false,
         },
-        "grok" => Mark::Mono {
+        "grok" | "grok-cli" => Mark::Mono {
             path: GROK_PATH,
             even_odd: true,
         },
