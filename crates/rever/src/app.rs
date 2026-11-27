@@ -614,13 +614,19 @@ fn memory_budget(asked: Option<&str>) -> u64 {
 /// Over the budget: the tab to put to sleep now, the one left alone longest that
 /// nobody is looking at or driving. One a pass, so the memory it frees shows before
 /// the next is chosen.
+/// A tab left this recently is not put to sleep for memory: switching back and forth
+/// would reload the page every time.
+const OVER_BUDGET_MIN_IDLE: Duration = Duration::from_secs(60);
+
 fn over_budget_victim(tabs: &[TabState], footprint: u64, budget: u64) -> Option<usize> {
     if footprint <= budget {
         return None;
     }
     tabs.iter()
         .enumerate()
-        .filter(|(_, tab)| !tab.shown && !tab.asleep && !tab.agent)
+        .filter(|(_, tab)| {
+            !tab.shown && !tab.asleep && !tab.agent && tab.idle >= OVER_BUDGET_MIN_IDLE
+        })
         .max_by_key(|(_, tab)| tab.idle)
         .map(|(index, _)| index)
 }
@@ -1816,11 +1822,13 @@ impl Browser {
         .detach();
     }
 
-    /// Open a sleeping tab's page again, and count the tab as used now.
+    /// Open a sleeping tab's page again, and count the tab as used now. The page gets
+    /// the size of the shown tab's page, so it is not laid out twice.
     fn wake_tab(&mut self, index: usize) {
         let size = self
-            .engine
-            .size(self.active_id())
+            .tabs
+            .iter()
+            .find_map(|tab| self.engine.size(tab.id))
             .unwrap_or(PhysicalSize::new(800, 600));
         let tab = &mut self.tabs[index];
         tab.used = Instant::now();
@@ -2261,6 +2269,9 @@ impl Browser {
             .address
             .update(cx, |input, cx| input.set_text(url, cx));
         self.fit_page(window, cx);
+        // The tab paints again now, not at the next network event.
+        self.update_painting();
+        let _ = self.wake.unbounded_send(());
         self.capture(window);
         self.save_session();
         cx.notify();
@@ -4156,6 +4167,12 @@ mod tests {
     const MB: u64 = 1024 * 1024;
 
     #[test]
+    fn a_tab_left_within_a_minute_stays_awake_over_budget() {
+        let tabs = [idle(5), idle(59)];
+        assert_eq!(over_budget_victim(&tabs, 3_000 * MB, 1_536 * MB), None);
+    }
+
+    #[test]
     fn puts_no_tab_to_sleep_within_budget() {
         let tabs = [idle(600), idle(30)];
         assert_eq!(over_budget_victim(&tabs, 1_000 * MB, 1_536 * MB), None);
@@ -4182,7 +4199,7 @@ mod tests {
                 asleep: true,
                 ..idle(700)
             },
-            idle(10),
+            idle(90),
         ];
         assert_eq!(over_budget_victim(&tabs, 3_000 * MB, 1_536 * MB), Some(3));
         assert_eq!(over_budget_victim(&tabs[..3], 3_000 * MB, 1_536 * MB), None);
