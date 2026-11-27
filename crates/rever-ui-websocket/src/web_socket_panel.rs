@@ -19,7 +19,9 @@ use gpui::{
     ListOffset, ListState, Rgba, SharedString, Stateful, Window, div, list, prelude::*, px,
     relative, rgb,
 };
-use rever_core::traffic::{ListFilter, TrafficStore, WsDirection, WsFrame};
+use rever_core::traffic::{
+    ListFilter, MAX_WS_FRAMES_PER_REQUEST, TrafficStore, WsDirection, WsFrame,
+};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::Submitted;
 use rever_ui_kit::theme::{Theme, ThemeMode};
@@ -270,6 +272,9 @@ impl PanelState {
         }
         let count = next.len();
         self.frames.extend(next);
+        // As many as the store keeps: a busy socket grew this copy without end.
+        let over = self.frames.len().saturating_sub(MAX_WS_FRAMES_PER_REQUEST);
+        self.frames.drain(..over);
         count
     }
 
@@ -1196,6 +1201,7 @@ mod tests {
     #[test]
     fn frames_are_given_from_since_onward_oldest_first() {
         let mut store = TrafficStore::default();
+        socket(&mut store, "1", "wss://a.test/", 1);
         for ts in [100, 200, 300] {
             frame(&mut store, "1", WsDirection::Received, &ts.to_string(), ts);
         }
@@ -1215,6 +1221,7 @@ mod tests {
     #[test]
     fn frames_are_given_up_to_latest_100_at_a_time() {
         let mut store = TrafficStore::default();
+        socket(&mut store, "1", "wss://a.test/", 1);
         for ts in 1..=250 {
             frame(&mut store, "1", WsDirection::Sent, &ts.to_string(), ts);
         }

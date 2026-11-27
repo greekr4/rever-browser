@@ -139,7 +139,8 @@ pub fn response_body(data: &StoredRequest) -> ResponseBody<'_> {
     match data.response_body_error.as_deref() {
         Some(error) if !error.is_empty() => ResponseBody::Error(error),
         _ if data.response_body_base64 == Some(true) => ResponseBody::Base64 {
-            chars: body.map_or(0, |body| body.encode_utf16().count()),
+            // base64 is ASCII: its length in bytes is its length in characters.
+            chars: body.map_or(0, str::len),
         },
         _ => ResponseBody::Text(body),
     }

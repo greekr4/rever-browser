@@ -448,17 +448,23 @@ fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: Network
                     downloads.record(&url, &name, &mime, &body, now_ms());
                 }
             }
-            let (stored, base64) = traffic::encode_body(&body, &mime);
+            let length = body.len() as u64;
+            let (stored, base64) = if traffic::skips_body(&mime) {
+                (None, None)
+            } else {
+                let (stored, base64) = traffic::encode_body(body, &mime);
+                (Some(stored), Some(base64))
+            };
             RequestPatch {
                 request_id: id,
                 url: Some(url.to_string()),
                 status: Some(status),
                 completed_at: Some(now_ms()),
-                encoded_data_length: Some(body.len() as u64),
+                encoded_data_length: Some(length),
                 mime_type: Some(mime),
                 response_headers: Some(response_headers),
-                response_body: Some(stored),
-                response_body_base64: Some(base64),
+                response_body: stored,
+                response_body_base64: base64,
                 ..RequestPatch::default()
             }
         }

@@ -15,8 +15,12 @@ pub const MAX_ENTRIES: usize = 500;
 /// Per-body ceiling. 8MB sits above webcrack's 5MB deobfuscation limit, so large
 /// JS bundles survive intact; longer bodies are truncated and flagged.
 pub const MAX_BODY_CHARS: usize = 8 * 1024 * 1024;
-/// Budget for all bodies together; past it the oldest bodies are dropped (metadata stays).
-pub const MAX_TOTAL_BODY_BYTES: usize = 256 * 1024 * 1024;
+/// Budget for all bodies together, in bytes held; past it the oldest bodies are
+/// dropped (metadata stays).
+pub const MAX_TOTAL_BODY_BYTES: usize = 128 * 1024 * 1024;
+/// A binary body is cut to this many bytes before base64, which grows it by a third
+/// to about [`MAX_BODY_CHARS`].
+pub const MAX_BINARY_BODY_BYTES: usize = MAX_BODY_CHARS / 4 * 3;
 /// Cap frames per request so a single long-lived socket can't grow unbounded
 /// even while its request stays inside the ring buffer.
 pub const MAX_WS_FRAMES_PER_REQUEST: usize = 2000;
@@ -260,8 +264,8 @@ impl TrafficStore {
             entry.url = url;
         }
         if let Some(body) = patch.response_body {
-            let old = entry.response_body.as_deref().map_or(0, utf16_len);
-            self.total_body_bytes = self.total_body_bytes.saturating_sub(old) + utf16_len(&body);
+            let old = entry.response_body.as_ref().map_or(0, String::len);
+            self.total_body_bytes = self.total_body_bytes.saturating_sub(old) + body.len();
             entry.response_body = Some(body);
         }
         macro_rules! merge {
@@ -296,7 +300,7 @@ impl TrafficStore {
                 break;
             };
             if let Some(entry) = self.entries.remove(&oldest) {
-                let freed = entry.response_body.as_deref().map_or(0, utf16_len);
+                let freed = entry.response_body.as_ref().map_or(0, String::len);
                 self.total_body_bytes = self.total_body_bytes.saturating_sub(freed);
             }
             // Free any WebSocket frames keyed by this request id — otherwise the
@@ -316,7 +320,7 @@ impl TrafficStore {
                 continue;
             };
             if let Some(body) = entry.response_body.take_if(|body| !body.is_empty()) {
-                self.total_body_bytes = self.total_body_bytes.saturating_sub(utf16_len(&body));
+                self.total_body_bytes = self.total_body_bytes.saturating_sub(body.len());
                 entry.response_body_truncated = Some(true);
             }
         }
@@ -343,6 +347,10 @@ impl TrafficStore {
     // ── WebSocket frames ────────────────────────────────────────────────────
 
     pub fn append_ws_frame(&mut self, request_id: &str, frame: WsFrame) {
+        // A socket whose entry left the ring keeps no frames: they could never be freed.
+        if !self.entries.contains_key(request_id) {
+            return;
+        }
         let frames = self.ws_frames.entry(request_id.to_owned()).or_default();
         frames.push_back(frame);
         if frames.len() > MAX_WS_FRAMES_PER_REQUEST {
@@ -511,6 +519,7 @@ impl TrafficStore {
 }
 
 /// JavaScript's `string.length`.
+#[cfg(test)]
 fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
@@ -538,6 +547,8 @@ fn cap_body(body: &mut String) -> bool {
     let keep = utf16_prefix_len(body, MAX_BODY_CHARS);
     let over = keep < body.len();
     body.truncate(keep);
+    // truncate keeps the whole allocation: a 30MB body held 40MB after the cut.
+    body.shrink_to_fit();
     over
 }
 
@@ -640,18 +651,36 @@ pub fn mime_of(headers: &Headers) -> String {
         .unwrap_or_default()
 }
 
-/// How a response body is stored: text bodies as-is, everything else base64.
-/// Returns the stored string and whether it is base64.
-pub fn encode_body(body: &[u8], mime: &str) -> (String, bool) {
-    use base64::Engine as _;
+/// Bodies not kept in the store: pictures, media and fonts are most of a page's bytes
+/// and say little about its API. `fetch_body` gets one when it is wanted.
+pub fn skips_body(mime: &str) -> bool {
+    ["image/", "video/", "audio/", "font/"]
+        .iter()
+        .any(|kind| mime.starts_with(kind))
+        || mime.contains("font-woff")
+        || mime.contains("x-font")
+}
+
+/// How a response body is stored: text bodies as-is, everything else base64 (cut to
+/// [`MAX_BINARY_BODY_BYTES`] first). Returns the stored string and whether it is base64.
+pub fn encode_body(body: Vec<u8>, mime: &str) -> (String, bool) {
     let textual = mime.starts_with("text/")
         || ["json", "javascript", "xml", "x-www-form-urlencoded"]
             .iter()
             .any(|kind| mime.contains(kind));
-    match std::str::from_utf8(body) {
-        Ok(text) if textual => (text.to_owned(), false),
-        _ => (base64::engine::general_purpose::STANDARD.encode(body), true),
+    if textual {
+        match String::from_utf8(body) {
+            Ok(text) => return (text, false),
+            Err(error) => return encode_binary(error.as_bytes()),
+        }
     }
+    encode_binary(&body)
+}
+
+fn encode_binary(body: &[u8]) -> (String, bool) {
+    use base64::Engine as _;
+    let cut = &body[..body.len().min(MAX_BINARY_BODY_BYTES)];
+    (base64::engine::general_purpose::STANDARD.encode(cut), true)
 }
 
 /// `host[:port]` of a URL, or empty when it has none.
@@ -778,14 +807,54 @@ mod tests {
     }
 
     #[test]
-    fn total_body_budget_also_counts_utf16_units() {
+    fn total_body_budget_counts_bytes_held() {
         let mut store = TrafficStore::default();
         store.upsert(body("a", "가나다".into()), 1);
-        assert_eq!(store.total_body_bytes, 3);
+        assert_eq!(store.total_body_bytes, 9);
         store.upsert(body("a", "😀".into()), 1);
-        assert_eq!(store.total_body_bytes, 2);
+        assert_eq!(store.total_body_bytes, 4);
         store.upsert(body("b", "한글 ok".into()), 1);
-        assert_eq!(store.total_body_bytes, 7);
+        assert_eq!(store.total_body_bytes, 13);
+    }
+
+    #[test]
+    fn a_capped_body_gives_back_the_rest_of_its_memory() {
+        let mut text = "a".repeat(MAX_BODY_CHARS + 1_000_000);
+        assert!(cap_body(&mut text));
+        assert_eq!(text.capacity(), MAX_BODY_CHARS);
+    }
+
+    #[test]
+    fn pictures_media_and_fonts_are_not_kept() {
+        for mime in [
+            "image/png",
+            "video/mp4",
+            "audio/mpeg",
+            "font/woff2",
+            "application/font-woff",
+            "application/x-font-ttf",
+        ] {
+            assert!(skips_body(mime), "{mime}");
+        }
+        for mime in [
+            "text/css",
+            "application/json",
+            "application/javascript",
+            "application/wasm",
+            "application/octet-stream",
+        ] {
+            assert!(!skips_body(mime), "{mime}");
+        }
+    }
+
+    #[test]
+    fn binary_bodies_are_cut_before_base64() {
+        let (stored, base64) = encode_body(
+            vec![0u8; MAX_BINARY_BODY_BYTES + 3_000],
+            "application/octet-stream",
+        );
+        assert!(base64);
+        assert_eq!(stored.len(), MAX_BINARY_BODY_BYTES / 3 * 4);
     }
 
     #[test]
@@ -855,16 +924,16 @@ mod tests {
     #[test]
     fn stores_text_bodies_as_is_and_others_as_base64() {
         assert_eq!(
-            encode_body(b"{\"n\":1}", "application/json"),
+            encode_body(b"{\"n\":1}".to_vec(), "application/json"),
             ("{\"n\":1}".into(), false)
         );
         assert_eq!(
-            encode_body(&[0x89, 0x50], "image/png"),
+            encode_body(vec![0x89, 0x50], "image/png"),
             ("iVA=".into(), true)
         );
         // 텍스트 mime이어도 UTF-8이 아니면 깨뜨리지 않고 base64로 둔다.
         assert_eq!(
-            encode_body(&[0xff, 0xfe], "text/plain"),
+            encode_body(vec![0xff, 0xfe], "text/plain"),
             ("//4=".into(), true)
         );
         let headers = Headers::from([("Content-Type".into(), "Text/HTML; charset=utf-8".into())]);
@@ -1262,6 +1331,7 @@ mod tests {
     #[test]
     fn stores_frames_per_request_and_filters_by_since() {
         let mut store = TrafficStore::default();
+        store.upsert(request("ws1", "wss://a.test/socket", "GET"), 1);
         store.append_ws_frame("ws1", frame(WsDirection::Sent, "a", 10));
         store.append_ws_frame("ws1", frame(WsDirection::Received, "b", 20));
         assert_eq!(store.ws_frames("ws1", None).len(), 2);
@@ -1275,8 +1345,17 @@ mod tests {
     }
 
     #[test]
+    fn frames_of_a_socket_not_in_the_store_are_not_kept() {
+        let mut store = TrafficStore::default();
+        store.append_ws_frame("gone", frame(WsDirection::Received, "x", 1));
+        assert!(store.ws_frames("gone", None).is_empty());
+        assert!(store.ws_frames.is_empty());
+    }
+
+    #[test]
     fn caps_frames_per_request_so_long_lived_sockets_do_not_grow_unbounded() {
         let mut store = TrafficStore::default();
+        store.upsert(request("wsCap", "wss://a.test/socket", "GET"), 1);
         for i in 0..2100 {
             store.append_ws_frame("wsCap", frame(WsDirection::Received, &format!("f{i}"), i));
         }
