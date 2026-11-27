@@ -1449,7 +1449,10 @@ impl Painter {
                     .line_height(relative(CODE_LINE_HEIGHT))
                     .text_color(context.color)
                     .whitespace_nowrap()
-                    .child(self.raw_text(shown)),
+                    // The code keeps its own width so a long line scrolls instead of
+                    // running past the clipped edge.
+                    .flex()
+                    .child(div().flex_none().child(self.raw_text(shown))),
             )
             .child(CopyButton {
                 // `innerText` of the <pre>: the code with its final newline.
