@@ -1955,7 +1955,11 @@ impl Browser {
         // Tabs behind the active one that built a frame.
         let mut behind = Vec::new();
         let mut closed = Vec::new();
+        // A turn or scan that ends in this pump still needs its last redraw.
+        let was_busy = self.agent_busy || self.scan.is_some();
+        let mut any_event = false;
         for event in self.engine.pump() {
+            any_event = true;
             match event {
                 EngineEvent::FrameReady(tab) if tab == active => frame_ready = true,
                 EngineEvent::FrameReady(tab) => {
@@ -2104,7 +2108,8 @@ impl Browser {
                 .exceptions
                 .update(cx, |panel, cx| panel.refresh(cx));
         }
-        if self.traffic_changed.swap(false, Ordering::Relaxed) {
+        let traffic_changed = self.traffic_changed.swap(false, Ordering::Relaxed);
+        if traffic_changed {
             // The CLI editor lists the captured requests.
             self.views.workflows.update(cx, |_, cx| cx.notify());
             self.views.traffic.update(cx, |panel, cx| panel.refresh(cx));
@@ -2146,9 +2151,20 @@ impl Browser {
                 }
             }
         }
-        self.run_tool_commands(window, cx);
+        let commanded = self.run_tool_commands(window, cx);
         self.update_painting();
-        cx.notify();
+        // Redrawing every view costs a frame of main-thread time: only when something
+        // could have changed what they show.
+        if any_event
+            || traffic_changed
+            || commanded
+            || was_busy
+            || self.agent_busy
+            || self.scan.is_some()
+            || !self.waiting_shots.is_empty()
+        {
+            cx.notify();
+        }
     }
 
     /// Paint the active tab and keep the result for the next render.
@@ -3537,10 +3553,13 @@ impl Browser {
         cx.notify();
     }
 
-    fn run_tool_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether any command ran.
+    fn run_tool_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         use bridge::Command;
         let scale = f64::from(window.scale_factor());
+        let mut ran = false;
         while let Ok(command) = self.tool_commands.try_recv() {
+            ran = true;
             // The app's own panels send commands too; only an agent's leave a mark.
             let command = match command {
                 Command::ByAgent(command) => {
@@ -3764,6 +3783,7 @@ impl Browser {
                 Command::ByAgent(_) => {}
             }
         }
+        ran
     }
 
     /// Apply what the agent said since the last pump.

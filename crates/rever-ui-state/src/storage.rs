@@ -96,7 +96,8 @@ impl FileStorage {
         let tmp = self.path.with_file_name(tmp_name);
         let mut file = fs::File::create(&tmp)?;
         file.write_all(serde_json::to_string(entries)?.as_bytes())?;
-        file.sync_all()?;
+        // No fsync: on macOS it is a full flush of the disk cache (about 4ms on the main
+        // thread per write). The rename still never leaves a half-written file.
         fs::rename(&tmp, &self.path)
     }
 }

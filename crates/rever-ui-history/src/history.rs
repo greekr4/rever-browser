@@ -73,8 +73,8 @@ impl HistoryStore {
             });
             let excess = self.entries.len().saturating_sub(MAX_ENTRIES);
             self.entries.drain(..excess);
+            self.persist();
         }
-        self.persist();
     }
 
     /// Sets the title of the most recent visit of `url` in `tab_id`.
@@ -87,8 +87,8 @@ impl HistoryStore {
             && entry.title != title
         {
             entry.title = title.to_string();
+            self.persist();
         }
-        self.persist();
     }
 
     pub fn clear(&mut self) {
@@ -96,8 +96,8 @@ impl HistoryStore {
         self.persist();
     }
 
-    // zustand's persist writes after every `set`, including one that changes nothing,
-    // so every action ends here.
+    // Unlike zustand's persist, only a change is written: a page that sets its title
+    // over and over rewrote the whole storage file each time.
     fn persist(&mut self) {
         save_state(
             self.storage.as_mut(),
@@ -302,16 +302,19 @@ mod tests {
     }
 
     #[test]
-    fn saves_even_on_actions_that_change_nothing() {
-        // zustand persist는 set이 불릴 때마다 쓴다.
-        let shared = SharedStorage::default();
+    fn writes_nothing_for_actions_that_change_nothing() {
+        let mut shared = SharedStorage::default();
         let mut store = HistoryStore::new(Box::new(shared.clone()));
-        assert_eq!(shared.get(STORAGE_KEY), None);
         store.update_title("t1", "https://a.test/", "A");
-        assert_eq!(
-            shared.get(STORAGE_KEY).as_deref(),
-            Some(r#"{"state":{"entries":[]},"version":0}"#)
-        );
+        assert_eq!(shared.get(STORAGE_KEY), None);
+        store.push_at(visit("t1", "https://a.test/", "A"), 10);
+        let saved = shared.get(STORAGE_KEY);
+        assert!(saved.is_some());
+        // The same visit again and the same title again change nothing.
+        shared.set(STORAGE_KEY, "untouched");
+        store.push_at(visit("t1", "https://a.test/", "A"), 20);
+        store.update_title("t1", "https://a.test/", "A");
+        assert_eq!(shared.get(STORAGE_KEY).as_deref(), Some("untouched"));
     }
 
     #[test]
