@@ -31,6 +31,8 @@ servo-devtools = { path = "vendor/servo-devtools" }
 servo-fonts = { path = "vendor/servo-fonts" }
 # The embedder takes the presented frame's surface instead of reading the pixels back.
 servo-paint-api = { path = "vendor/servo-paint-api" }
+# A wheel event scrolls after 33ms even when the page has not answered it.
+servo-paint = { path = "vendor/servo-paint" }
 # One freetype-sys version for both GPUI and Servo.
 zed-font-kit = { path = "vendor/zed-font-kit" }
 # Without log's serde key-value feature, which breaks Servo's CSS engine at compile time.

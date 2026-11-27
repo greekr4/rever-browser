@@ -491,7 +491,7 @@ impl Browser {
         );
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, _: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Both sides use "positive scrolls up/left"; Servo's pixel deltas are device pixels.
         let scale = f64::from(window.scale_factor());
         let (x, y, mode) = match event.delta {
@@ -511,6 +511,7 @@ impl Browser {
                 self.page_point(event.position),
             )),
         );
+        self.wake_after_wheel(cx);
     }
 
     fn on_key(&mut self, state: KeyState, keystroke: &Keystroke) {

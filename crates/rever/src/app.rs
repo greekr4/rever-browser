@@ -970,6 +970,8 @@ pub(crate) struct Browser {
     tool_acted: Option<Instant>,
     /// The once-a-second repaint for the agent's marks is running.
     agent_marks_watched: bool,
+    /// A wake after a wheel event is already on its way.
+    wheel_wake_due: bool,
     /// Screenshots of tabs that were not painting, waiting for a fresh frame.
     waiting_shots: Vec<WaitingShot>,
     /// Height of the open bottom chip panel; the user drags its top edge.
@@ -1589,6 +1591,7 @@ impl Browser {
             tool_acted: None,
             agent_marks_watched: false,
             waiting_shots: Vec::new(),
+            wheel_wake_due: false,
             panel_height: 320.0,
             panel_drag: None,
             redteam_open: false,
@@ -1805,6 +1808,25 @@ impl Browser {
                 idle: tab.used.elapsed(),
             })
             .collect()
+    }
+
+    /// Wake the engine shortly after a wheel event: a page that has not answered it by
+    /// then is scrolled anyway (the servo-paint patch), and nothing else may wake it.
+    pub(crate) fn wake_after_wheel(&mut self, cx: &mut Context<Self>) {
+        if self.wheel_wake_due {
+            return;
+        }
+        self.wheel_wake_due = true;
+        let wake = self.wake.clone();
+        cx.spawn(async move |this, cx| {
+            // Just past the patch's 33ms wait.
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+            let _ = this.update(cx, |this, _| this.wheel_wake_due = false);
+            let _ = wake.unbounded_send(());
+        })
+        .detach();
     }
 
     /// Paint only the tabs someone is looking at or driving.
