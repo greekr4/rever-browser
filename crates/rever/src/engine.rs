@@ -9,10 +9,11 @@ use dpi::PhysicalSize;
 use image::RgbaImage;
 use servo::{
     ConsoleLogLevel, CookieSource, CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize,
-    EmbedderControl, EventLoopWaker, InputEvent, JSValue, PrefValue, RenderingContext, Servo,
-    ServoBuilder, ServoDelegate, SoftwareRenderingContext, Theme, UserContentManager, UserScript,
-    WebDriverCommandMsg, WebDriverFrameId, WebDriverScriptCommand, WebResourceLoad, WebView,
-    WebViewBuilder, WebViewDelegate,
+    EmbedderControl, EventLoopWaker, InputEvent, JSValue, Notification, PermissionFeature,
+    PermissionRequest, PrefValue, RenderingContext, Servo, ServoBuilder, ServoDelegate,
+    SoftwareRenderingContext, Theme, UserContentManager, UserScript, WebDriverCommandMsg,
+    WebDriverFrameId, WebDriverScriptCommand, WebResourceLoad, WebView, WebViewBuilder,
+    WebViewDelegate,
 };
 use servo_base::generic_channel;
 use servo_base::id::BrowsingContextId;
@@ -59,6 +60,11 @@ pub enum EngineEvent {
     Console {
         level: String,
         message: String,
+    },
+    /// A page showed a notification (it was allowed to: see [`Engine::set_notifications`]).
+    Notification {
+        title: String,
+        body: String,
     },
 }
 
@@ -147,6 +153,7 @@ struct Delegate {
     opened: Rc<RefCell<Vec<Page>>>,
     controls: Controls,
     loads: LoadHook,
+    notifications: Rc<Cell<bool>>,
 }
 
 impl Delegate {
@@ -184,6 +191,7 @@ impl WebViewDelegate for Delegate {
                 opened: self.opened.clone(),
                 controls: self.controls.clone(),
                 loads: self.loads.clone(),
+                notifications: self.notifications.clone(),
             }))
             .build();
         self.opened.borrow_mut().push(Page {
@@ -225,6 +233,27 @@ impl WebViewDelegate for Delegate {
 
     fn notify_url_changed(&self, _: WebView, url: Url) {
         self.push(EngineEvent::Url(self.tab, url.into()));
+    }
+
+    // Only the notification permission is answered here; any other request is dropped,
+    // which denies it, as before.
+    fn request_permission(&self, _: WebView, request: PermissionRequest) {
+        if matches!(request.feature(), PermissionFeature::Notifications) {
+            if self.notifications.get() {
+                request.allow();
+            } else {
+                request.deny();
+            }
+        }
+    }
+
+    fn show_notification(&self, _: WebView, notification: Notification) {
+        if self.notifications.get() {
+            self.push(EngineEvent::Notification {
+                title: notification.title,
+                body: notification.body,
+            });
+        }
     }
 
     fn show_console_message(&self, _: WebView, level: ConsoleLogLevel, message: String) {
@@ -307,6 +336,8 @@ pub struct Engine {
     opened: Rc<RefCell<Vec<Page>>>,
     controls: Controls,
     loads: LoadHook,
+    /// Pages may show notifications (the menu's switch).
+    notifications: Rc<Cell<bool>>,
     /// What the engine called itself at start, to go back to from mobile mode.
     desktop_user_agent: String,
     /// Init scripts by the id they were handed out under: Servo removes one only
@@ -350,6 +381,9 @@ impl Engine {
                 // Variable fonts (one file for every weight, as next/font ships them):
                 // without this every weight is drawn at the font's default.
                 layout_css_font_variations_enabled: true,
+                // The Notification API, off in Servo by default. Whether a page may show
+                // one is the app's switch, which answers its permission request.
+                dom_notification_enabled: true,
                 // Servo keeps the last 20 documents of every tab alive for an instant
                 // "back", and as many ahead: a tab that had walked through news sites
                 // held 16GB. None is kept: going back loads the page again.
@@ -388,6 +422,7 @@ impl Engine {
             opened: Rc::default(),
             controls: Rc::default(),
             loads: Rc::default(),
+            notifications: Rc::default(),
             desktop_user_agent: servo::prefs::get().user_agent.clone(),
             init_scripts: Vec::new(),
             next_script: 1,
@@ -436,6 +471,7 @@ impl Engine {
                 opened: self.opened.clone(),
                 controls: self.controls.clone(),
                 loads: self.loads.clone(),
+                notifications: self.notifications.clone(),
             }))
             .build();
         webview.notify_theme_change(page_theme(self.dark));
@@ -747,6 +783,11 @@ impl Engine {
 
     /// Tell every page, and the ones opened later, whether the color scheme is dark, so
     /// `prefers-color-scheme` follows the app's theme as it follows the OS in Chrome.
+    /// Let pages ask for and show notifications, or not.
+    pub fn set_notifications(&self, on: bool) {
+        self.notifications.set(on);
+    }
+
     pub fn set_dark(&mut self, dark: bool) {
         if self.dark == dark {
             return;

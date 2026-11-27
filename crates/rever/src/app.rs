@@ -1024,6 +1024,10 @@ pub(crate) struct Browser {
     debug_endpoint: crate::debug::Endpoint,
     /// Mobile mode: the page is a phone-wide column in the middle of its area.
     pub mobile: bool,
+    /// The color scheme pages are told to use (the menu's "Page theme").
+    pub page_theme: crate::page_settings::PageTheme,
+    /// Pages may show notifications (the menu's switch).
+    notifications: bool,
     /// Requests a modify rule holds until the agent decides them.
     held_requests: crate::intercept::Held,
     /// The text the input method is still composing in the page (한 before it
@@ -1275,6 +1279,19 @@ impl Browser {
         }
 
         let app_theme = AppThemeStore::load(stores.storage.as_ref());
+        let page_theme = crate::page_settings::PageTheme::from_name(
+            stores
+                .storage
+                .get(crate::page_settings::PAGE_THEME_KEY)
+                .as_deref(),
+        );
+        let notifications = crate::page_settings::notifications_on(
+            stores
+                .storage
+                .get(crate::page_settings::NOTIFICATIONS_KEY)
+                .as_deref(),
+        );
+        engine.set_notifications(notifications);
         // REVER_THEME wins over the saved choice, for previews and captures.
         let theme_mode = if std::env::var("REVER_THEME").is_ok_and(|mode| !mode.is_empty()) {
             ThemeMode::from_env()
@@ -1614,6 +1631,8 @@ impl Browser {
             context_menu: None,
             color_picker: None,
             mobile: false,
+            page_theme,
+            notifications,
             debug_endpoint,
             held_requests,
             composing: None,
@@ -1930,6 +1949,9 @@ impl Browser {
                 EngineEvent::Memory(report) => {
                     self.page_memory = report;
                     cx.notify();
+                }
+                EngineEvent::Notification { title, body } => {
+                    crate::page_settings::show_notification(&title, &body);
                 }
                 EngineEvent::Console { level, message } => {
                     self.stores
@@ -2549,6 +2571,100 @@ impl Browser {
             eprintln!("rever: the theme choice was not saved: {error}");
         }
         self.rebuild_views(cx);
+    }
+
+    fn cycle_page_theme(&mut self, cx: &mut Context<Self>) {
+        self.page_theme = self.page_theme.next();
+        let key = crate::page_settings::PAGE_THEME_KEY;
+        if let Err(error) = self.stores.storage.set(key, self.page_theme.name()) {
+            eprintln!("rever: {key} was not saved: {error}");
+        }
+        cx.notify();
+    }
+
+    fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
+        self.notifications = !self.notifications;
+        self.engine.set_notifications(self.notifications);
+        let key = crate::page_settings::NOTIFICATIONS_KEY;
+        let value = if self.notifications { "on" } else { "off" };
+        if let Err(error) = self.stores.storage.set(key, value) {
+            eprintln!("rever: {key} was not saved: {error}");
+        }
+        cx.notify();
+    }
+
+    /// Desktop or mobile: the user agent and the page's width change, and the page is
+    /// asked again so the site serves the other layout.
+    pub(crate) fn set_viewport(
+        &mut self,
+        mobile: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mobile = mobile;
+        self.engine.set_mobile_user_agent(mobile);
+        self.fit_page(window, cx);
+        self.engine.reload(self.active_id());
+        cx.notify();
+    }
+
+    /// The menu's "View page source": the page's HTML as the server sent it, in a new
+    /// tab. When the response was not captured, the page's current DOM instead.
+    fn view_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.tabs[self.active].url.clone();
+        let tab_key = self.engine.webview_u64(self.active_id());
+        let captured = {
+            let store = self.stores.traffic.lock().unwrap();
+            let filter = rever_core::traffic::ListFilter {
+                tab_id: tab_key,
+                limit: Some(500),
+                ..Default::default()
+            };
+            store
+                .list(&filter)
+                .into_iter()
+                .find(|entry| {
+                    entry.url == url
+                        && entry.response_body_base64 != Some(true)
+                        && entry.response_body.is_some()
+                })
+                .and_then(|entry| entry.response_body.clone())
+        };
+        if let Some(source) = captured {
+            return self.open_source_tab(&url, &source, window, cx);
+        }
+        let (answer, answered) = oneshot::channel();
+        let script = "document.documentElement ? document.documentElement.outerHTML : ''";
+        self.engine
+            .evaluate(self.active_id(), script.to_owned(), move |result| {
+                let _ = answer.send(result);
+            });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(JSValue::String(source))) = answered.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.open_source_tab(&url, &source, window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_source_tab(
+        &mut self,
+        url: &str,
+        source: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = std::env::temp_dir().join(format!("rever-view-source-{}.html", now_ms()));
+        let page = crate::page_settings::view_source_page(url, source);
+        if let Err(error) = std::fs::write(&file, page) {
+            eprintln!("rever: the page source was not written: {error}");
+            return;
+        }
+        if let Ok(file_url) = Url::from_file_path(&file) {
+            self.open_tab(file_url, window, cx);
+        }
     }
 
     fn toggle_lang(&mut self, cx: &mut Context<Self>) {
@@ -3527,12 +3643,7 @@ impl Browser {
                     let _ = answer.send(decided);
                 }
                 Command::SetViewport(mobile, answer) => {
-                    self.mobile = mobile;
-                    self.engine.set_mobile_user_agent(mobile);
-                    self.fit_page(window, cx);
-                    // The page has to ask again to be served the other layout.
-                    self.engine.reload(tab);
-                    cx.notify();
+                    self.set_viewport(mobile, window, cx);
                     let _ = answer.send(Ok(()));
                 }
                 Command::WriteClipboard(text, answer) => {
@@ -3702,8 +3813,6 @@ impl Browser {
     }
 }
 
-/// The "⋮" menu, as App.tsx fills it. Items whose feature the Rust app does not have yet
-/// (page theme, notifications, viewport, view source) are listed disabled.
 /// The agents whose own CLIs report a model list, by the catalog's ids.
 const LIVE_MODEL_AGENTS: [&str; 2] = ["claude-code", "codex"];
 pub(crate) const AGENT_STORAGE_KEY: &str = "rever.chat.agent";
@@ -3785,10 +3894,23 @@ fn scan_picker_props(browser: &WeakEntity<Browser>, cx: &App) -> ModelPickerProp
     }
 }
 
+/// The "⋮" menu, as App.tsx fills it.
 fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
     let (theme_mode, lang, layout) = browser
         .read_with(cx, |this, _| (this.theme_mode, this.lang, this.layout))
         .unwrap_or((ThemeMode::Light, Lang::En, Layout::default()));
+    let (page_theme, notifications, mobile) = browser
+        .read_with(cx, |this, _| {
+            (this.page_theme, this.notifications, this.mobile)
+        })
+        .unwrap_or_default();
+    // An action that needs the window (to lay the page out or open a tab).
+    let act_in = |action: fn(&mut Browser, &mut Window, &mut Context<Browser>)| {
+        let browser = browser.clone();
+        move |window: &mut Window, cx: &mut App| {
+            let _ = browser.update(cx, |this, cx| action(this, window, cx));
+        }
+    };
     let t = |key| lang.t(key);
     let mode = theme_name(theme_mode);
     let act = |action: fn(&mut Browser, &mut Context<Browser>)| {
@@ -3797,7 +3919,6 @@ fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
             let _ = browser.update(cx, action);
         }
     };
-    let not_yet = |key| AppMenuItem::new(t(key), |_, _| {}).disabled(true);
     AppMenuProps {
         title: t("menu.title").into(),
         footer: Some(format!("Rever Browser v{}", env!("CARGO_PKG_VERSION")).into()),
@@ -3814,16 +3935,25 @@ fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
                 Layout::TabsOnSide => "menu.layout.side",
                 Layout::Sidebar => "menu.layout.sidebar",
             })),
-            not_yet("menu.pageTheme"),
+            AppMenuItem::new(t("menu.pageTheme"), act(Browser::cycle_page_theme))
+                .hint(t(page_theme.label_key())),
             AppMenuItem::new(t("lang.label"), act(Browser::toggle_lang)).hint(match lang {
                 Lang::En => "English",
                 Lang::Ko => "한국어",
             }),
-            not_yet("menu.notifications"),
-            not_yet("menu.viewport")
-                .hint(t("toolbar.viewport.desktop"))
-                .sep(),
-            not_yet("menu.viewSource")
+            AppMenuItem::new(t("menu.notifications"), act(Browser::toggle_notifications))
+                .hint(t(if notifications { "menu.on" } else { "menu.off" })),
+            AppMenuItem::new(
+                t("menu.viewport"),
+                act_in(|this, window, cx| this.set_viewport(!this.mobile, window, cx)),
+            )
+            .hint(t(if mobile {
+                "toolbar.viewport.mobile"
+            } else {
+                "toolbar.viewport.desktop"
+            }))
+            .sep(),
+            AppMenuItem::new(t("menu.viewSource"), act_in(Browser::view_source))
                 .title(t("toolbar.viewSource"))
                 .sep(),
             AppMenuItem::new(t("import.title"), act(Browser::open_browser_import)),

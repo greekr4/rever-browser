@@ -1,6 +1,6 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/document/document.rs b/dom/document/document.rs
---- a/dom/document/document.rs	2026-11-24 14:49:32
-+++ b/dom/document/document.rs	2026-11-24 14:31:37
+--- a/dom/document/document.rs	2026-11-27 10:42:41
++++ b/dom/document/document.rs	2026-11-27 10:42:41
 @@ -590,6 +590,8 @@
      fired_unload: Cell<bool>,
      /// List of responsive images
@@ -81,8 +81,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              resource_fetch_timing: RefCell::new(None),
              completely_loaded: Cell::new(false),
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/html/embedded_content/htmlimageelement.rs b/dom/html/embedded_content/htmlimageelement.rs
---- a/dom/html/embedded_content/htmlimageelement.rs	2026-11-24 14:49:32
-+++ b/dom/html/embedded_content/htmlimageelement.rs	2026-11-24 14:31:37
+--- a/dom/html/embedded_content/htmlimageelement.rs	2026-11-27 10:42:41
++++ b/dom/html/embedded_content/htmlimageelement.rs	2026-11-27 10:42:41
 @@ -132,9 +132,30 @@
      line_number: u64,
      image_request: Cell<ImageRequestPhase>,
@@ -149,9 +149,25 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              // <https://html.spec.whatwg.org/multipage/#reacting-to-dom-mutations>
              // > The element's src, srcset, width, or sizes attributes are set, changed, or
              // > removed.
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/serviceworker/notification.rs b/dom/serviceworker/notification.rs
+--- a/dom/serviceworker/notification.rs	2026-11-27 10:42:41
++++ b/dom/serviceworker/notification.rs	2026-11-27 10:42:41
+@@ -881,6 +881,12 @@
+             }
+         }
+ 
++        // rever patch: a notification without an image, icon or badge has nothing to
++        // fetch, and only a finished fetch shows it: it was never shown.
++        if pending_requests.is_empty() {
++            self.show();
++            return;
++        }
+         for (request, resource_type) in pending_requests {
+             self.fetch_and_show_when_ready(request, resource_type);
+         }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/window/location.rs b/dom/window/location.rs
---- a/dom/window/location.rs	2026-11-24 14:49:32
-+++ b/dom/window/location.rs	2026-11-24 14:31:37
+--- a/dom/window/location.rs	2026-11-27 10:42:41
++++ b/dom/window/location.rs	2026-11-27 10:42:41
 @@ -625,8 +625,11 @@
          }
          // Step 3. Assert: this's relevant Document's ancestor origins list is not null.
@@ -168,8 +184,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
  }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/event_loop/script_thread.rs b/event_loop/script_thread.rs
---- a/event_loop/script_thread.rs	2026-11-24 14:49:32
-+++ b/event_loop/script_thread.rs	2026-11-24 14:31:37
+--- a/event_loop/script_thread.rs	2026-11-27 10:42:40
++++ b/event_loop/script_thread.rs	2026-11-27 10:42:41
 @@ -1251,6 +1251,9 @@
              // TODO(stevennovaryo): The time attribute should be relative to the time origin of the global object
              document.update_intersection_observer_steps(cx, CrossProcessInstant::now());
