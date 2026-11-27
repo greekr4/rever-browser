@@ -267,17 +267,11 @@ impl Render for AppMenu {
             }))
             .children(rows);
 
-        // Snapped into the window: with the toolbar in a narrow sidebar the button sits
-        // near the left edge, and a right-aligned menu ran off the window.
+        // With the toolbar in the sidebar the button sits near the left edge: a menu that
+        // would run off the window opens to the right of the button instead.
         wrap.child(
             div().absolute().top(px(36.0)).right_0().child(
-                deferred(
-                    anchored()
-                        .anchor(Corner::TopRight)
-                        .snap_to_window_with_margin(px(8.0))
-                        .child(menu),
-                )
-                .with_priority(Z_MENU),
+                deferred(anchored().anchor(Corner::TopRight).child(menu)).with_priority(Z_MENU),
             ),
         )
     }
@@ -417,7 +411,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn menu_near_the_left_edge_stays_inside_the_window(cx: &mut TestAppContext) {
+    fn menu_near_the_left_edge_opens_to_the_right(cx: &mut TestAppContext) {
         // A toolbar in a narrow sidebar puts the button near the window's left edge.
         struct Left(Entity<AppMenu>);
         impl Render for Left {
@@ -444,8 +438,10 @@ mod view_tests {
             }))
         });
         click("app-menu-button", cx);
+        let button = cx.debug_bounds("app-menu-button").unwrap();
         let popup = cx.debug_bounds("app-menu").unwrap();
-        assert!(popup.left() >= px(8.0), "menu starts at {:?}", popup.left());
+        assert_eq!(popup.left(), button.right());
+        assert_eq!(popup.top(), button.bottom() + px(4.0));
     }
 
     #[gpui::test]
