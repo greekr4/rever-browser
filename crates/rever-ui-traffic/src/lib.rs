@@ -2,7 +2,7 @@
 //!
 //! The host makes one [`store::TrafficState`] entity and hands it to both views:
 //! [`traffic_list::TrafficList`] goes in the bottom panel, and
-//! [`detail_drawer::DetailDrawer`] in a positioned container over the page.
+//! [`detail_drawer::DetailDrawer`] in the chat column.
 
 pub mod detail_drawer;
 pub mod json_view;

@@ -342,7 +342,15 @@ impl Render for Preview {
                     .border_color(theme.border_2)
                     .child(self.list.clone()),
             )
-            .child(self.drawer.clone())
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(px(480.0))
+                    .child(self.drawer.clone()),
+            )
     }
 }
 
@@ -422,8 +430,8 @@ fn main() {
         };
         // Made after the detail is open, so the drawer is there on the first frame:
         // a preview window behind other windows gets no animation frames.
-        let drawer = cx
-            .new(|cx| DetailDrawer::new(store.clone(), state.clone(), None, lang, theme_mode, cx));
+        let drawer =
+            cx.new(|cx| DetailDrawer::new(store.clone(), state.clone(), lang, theme_mode, cx));
         let content = drawer.read(cx).content().cloned();
         if let Some(content) = content {
             content.update(cx, |content, cx| content.set_tab(tab, cx));

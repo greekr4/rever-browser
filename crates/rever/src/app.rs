@@ -1097,6 +1097,8 @@ pub(crate) struct Browser {
     pub chat_collapsed: bool,
     /// The chat panel covers the page.
     pub chat_expanded: bool,
+    /// The chat column shows the open request instead of the conversation.
+    pub request_in_front: bool,
     /// The panel's width as the user dragged it; the window can ask for less.
     pub chat_width: f32,
     /// While the panel's left edge is dragged: (pointer x at start, width at start).
@@ -1651,6 +1653,7 @@ impl Browser {
             chat_collapsed: chat_collapsed_store.collapsed(),
             chat_collapsed_store,
             chat_expanded: false,
+            request_in_front: false,
             chat_width: crate::shell::CHAT_WIDTH,
             chat_drag: None,
             chat_drawn: 0.0,
@@ -2703,6 +2706,20 @@ impl Browser {
             let text = draft_text(input.text(), draft);
             input.set_text(text, cx);
         });
+        // The draft waits in the composer: show it.
+        self.request_in_front = false;
+        cx.notify();
+    }
+
+    /// A request was picked in a panel: its detail comes to the front of the chat
+    /// column, and a folded column opens for it.
+    pub fn show_request(&mut self, cx: &mut Context<Self>) {
+        self.request_in_front = true;
+        if self.chat_collapsed {
+            self.toggle_chat(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// Run what was typed in the console panel in the active tab; `pump` hands the

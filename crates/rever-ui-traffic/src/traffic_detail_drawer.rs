@@ -4,7 +4,7 @@
 //! The React component asks the main process for the request and shows
 //! "Loading…" meanwhile; here the capture store is read directly when the view
 //! is made, so there is no loading state. The view is rebuilt for every request
-//! id, which resets the tab the way the component's effect does.
+//! id; unlike the component, the host hands the new view the tab the user picked.
 
 use std::sync::Mutex;
 
@@ -145,6 +145,17 @@ pub fn response_body(data: &StoredRequest) -> ResponseBody<'_> {
     }
 }
 
+/// Whether the body tab has more than dashes to show.
+pub fn has_body(data: &StoredRequest) -> bool {
+    data.request_post_data
+        .as_deref()
+        .is_some_and(|body| !body.is_empty())
+        || !matches!(
+            response_body(data),
+            ResponseBody::Text(None | Some("")) | ResponseBody::Base64 { chars: 0 }
+        )
+}
+
 /// What the drawer asks of its host.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrafficDetailDrawerEvent {
@@ -158,6 +169,8 @@ pub enum TrafficDetailDrawerEvent {
 pub struct TrafficDetailDrawer {
     state: LoadState,
     tab: Tab,
+    /// The tab the user asked for; `tab` differs while this request cannot show it.
+    wanted: Tab,
     /// The body viewers exist only while the body tab shows, so leaving the tab
     /// resets their tree and mode as unmounting does in React.
     request_json: Option<Entity<JsonView>>,
@@ -178,6 +191,7 @@ impl TrafficDetailDrawer {
         Self {
             state: load(store, request_id),
             tab: Tab::Overview,
+            wanted: Tab::Overview,
             request_json: None,
             response_json: None,
             lang,
@@ -189,7 +203,22 @@ impl TrafficDetailDrawer {
         self.tab
     }
 
+    pub fn wanted_tab(&self) -> Tab {
+        self.wanted
+    }
+
+    /// Open on the tab the user picked for an earlier request, when this one can show it.
+    pub fn keep_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        let fits =
+            tab != Tab::Body || matches!(&self.state, LoadState::Loaded(data) if has_body(data));
+        if fits {
+            self.set_tab(tab, cx);
+        }
+        self.wanted = tab;
+    }
+
     pub fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.wanted = tab;
         if self.tab == tab {
             return;
         }
@@ -398,11 +427,6 @@ impl Render for TrafficDetailDrawer {
                     .border_color(t.theme.border)
                     .text_size(px(12.0))
                     .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .child(lang.t("drawer.request")),
-                    )
-                    .child(
                         button("detail-send", lang.t("drawer.sendToChat"), &t).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.on_send_to_chat(cx)),
                         ),
@@ -484,6 +508,25 @@ mod tests {
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn body_tab_fits_only_a_request_with_a_body_to_show() {
+        let mut data = request();
+        assert!(!has_body(&data));
+        data.request_post_data = Some(String::new());
+        data.response_body = Some(String::new());
+        assert!(!has_body(&data));
+        data.request_post_data = Some("a=1".into());
+        assert!(has_body(&data));
+        data.request_post_data = None;
+        data.response_body = Some("{}".into());
+        assert!(has_body(&data));
+        data.response_body = None;
+        data.response_body_base64 = Some(true);
+        assert!(!has_body(&data));
+        data.response_body_error = Some("No data found for resource".into());
+        assert!(has_body(&data));
     }
 
     #[test]

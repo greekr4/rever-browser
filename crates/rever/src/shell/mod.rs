@@ -166,7 +166,7 @@ impl Render for Browser {
         self.panel_last = self.open_panel.or(self.panel_last);
         // A panel that is sliding shut is drawn until it is gone.
         let shown_panel = self.panel_last.filter(|_| panel_height > 0.0);
-        // The box App.tsx positions the bottom panel, the chip bar and the detail drawer in.
+        // The box App.tsx positions the bottom panel and the chip bar in.
         let page_box = div()
             .flex_1()
             .min_h_0()
@@ -186,8 +186,7 @@ impl Render for Browser {
                         .child(self.panel(panel, &theme, cx)),
                 )
             })
-            .child(self.chip_bar(&theme, cx))
-            .child(self.views.drawer.clone());
+            .child(self.chip_bar(&theme, cx));
         // The chat panel takes what the user gave it, as far as the window allows.
         let window_width: f32 = window.viewport_size().width.into();
         // A sidebar takes its width from what the page and the chat share.

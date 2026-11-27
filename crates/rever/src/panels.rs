@@ -27,7 +27,7 @@ use rever_ui_repeater::{RepeaterRequestSpec, RepeaterResponse, RepeaterStore};
 use rever_ui_state::ip_visibility::IpVisibilityStore;
 use rever_ui_state::{FileStorage, MemoryStorage, Storage};
 use rever_ui_storage::cookies_panel::CookiesPanel;
-use rever_ui_traffic::detail_drawer::{DetailDrawer, DetailDrawerEvent, WIDTH_STORAGE_KEY};
+use rever_ui_traffic::detail_drawer::{DetailDrawer, DetailDrawerEvent};
 use rever_ui_traffic::store::TrafficState;
 use rever_ui_traffic::traffic_list::{TrafficList, TrafficListEvent};
 use rever_ui_websocket::{LiveSocket, SendOutcome, SendRequest, WebSocketPanel, WsHost};
@@ -180,21 +180,13 @@ impl Views {
             cx.notify();
         })
         .detach();
-        let saved_width = stores.storage.get(WIDTH_STORAGE_KEY);
-        let drawer = cx.new(|cx| {
-            let width = saved_width.as_deref();
-            DetailDrawer::new(store.clone(), state, width, lang, theme_mode, cx)
-        });
+        let drawer = cx.new(|cx| DetailDrawer::new(store.clone(), state, lang, theme_mode, cx));
         cx.subscribe(
             &drawer,
             |this, _, event: &DetailDrawerEvent, cx| match event {
                 DetailDrawerEvent::PushDraft(text) => this.push_draft(text, cx),
                 DetailDrawerEvent::SendToRepeater(id) => this.load_repeater(id, cx),
-                DetailDrawerEvent::Resized(width) => save(
-                    this.stores.storage.as_ref(),
-                    WIDTH_STORAGE_KEY,
-                    &width.to_string(),
-                ),
+                DetailDrawerEvent::Opened => this.show_request(cx),
             },
         )
         .detach();

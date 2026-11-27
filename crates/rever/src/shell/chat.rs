@@ -70,6 +70,29 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.lang;
+        // The open request is a second tab next to the conversation.
+        let has_request = self.views.drawer.read(cx).content().is_some();
+        let show_request = has_request && self.request_in_front;
+        let tab = move |id: &'static str, active: bool| {
+            div()
+                .id(id)
+                .h(px(32.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .rounded_t(px(8.0))
+                .text_size(px(12.0))
+                .cursor_pointer()
+                .map(|tab| {
+                    if active {
+                        tab.bg(theme.surface_3)
+                    } else {
+                        tab.text_color(theme.text_dim)
+                            .hover(|style| style.bg(theme.chrome_hover))
+                    }
+                })
+        };
         // The chip names what happens now: tools run on their own, or each one asks.
         let approve_key = if self.permissions.borrow().acp_auto_approve() {
             "chat.perm.auto"
@@ -235,7 +258,7 @@ impl Browser {
             }
             index += 1;
         }
-        div()
+        let panel = div()
             .relative()
             .w(px(width))
             .h_full()
@@ -282,18 +305,24 @@ impl Browser {
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
-                        div()
-                            .h(px(32.0))
-                            .px(px(12.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .rounded_t(px(8.0))
-                            .bg(theme.surface_3)
-                            .text_size(px(12.0))
+                        tab("chat-tab", !show_request)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.request_in_front = false;
+                                cx.notify();
+                            }))
                             .child(self.chat_agent_name())
                             .child(icon("close", 10.0, theme.text_dim)),
                     )
+                    .when(has_request, |tabs| {
+                        tabs.child(
+                            tab("chat-request-tab", show_request)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.request_in_front = true;
+                                    cx.notify();
+                                }))
+                                .child(lang.t("drawer.request")),
+                        )
+                    })
                     .child(div().pb(px(2.0)).child(icon_button(
                         "chat-new-tab",
                         "plus",
@@ -319,7 +348,18 @@ impl Browser {
                             )),
                         ),
                     ),
-            )
+            );
+        if show_request {
+            return panel.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.views.drawer.clone()),
+            );
+        }
+        panel
             .child(
                 div()
                     .h(px(36.0))
