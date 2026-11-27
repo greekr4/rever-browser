@@ -411,11 +411,16 @@ impl Browser {
         Some(list.into_any_element())
     }
 
+    /// Where the pointer is on the page, in device pixels. A `Page` point is in CSS
+    /// pixels, which Servo scales by the page zoom: with the page zoomed out every
+    /// click landed off by the zoom factor.
     fn page_point(&self, position: Point<Pixels>) -> WebViewPoint {
         let origin = page_area(self.page_bounds.get(), self.mobile).origin;
-        WebViewPoint::Page(Point2D::new(
-            f32::from(position.x - origin.x),
-            f32::from(position.y - origin.y),
+        // The page's own device pixels per CSS pixel, fixed when the engine started.
+        let scale = self.engine.scale();
+        WebViewPoint::Device(Point2D::new(
+            f32::from(position.x - origin.x) * scale,
+            f32::from(position.y - origin.y) * scale,
         ))
     }
 
