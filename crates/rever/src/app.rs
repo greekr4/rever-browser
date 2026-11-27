@@ -2538,7 +2538,7 @@ impl Browser {
         let list = self.stores.traffic_state.read(cx);
         match panel {
             "traffic" => list.order.len(),
-            "apimap" => list.endpoints.len(),
+            "apimap" => self.views.apimap.read(cx).endpoint_count(),
             "console" => store.console_count(),
             "exceptions" => store.exception_count(),
             "websocket" => store.web_socket_count(),

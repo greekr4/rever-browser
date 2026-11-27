@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use gpui::{App, Context, Entity, Task, prelude::*};
 use rever_core::traffic::TrafficStore;
 use rever_formats::console_format::EvalReply;
-use rever_ui_apimap::api_map_panel::ApiMapPanel;
+use rever_ui_apimap::api_map_panel::{ApiMapEvent, ApiMapPanel};
 use rever_ui_console::console_panel::{ConsolePanel, Evaluate};
 use rever_ui_console::exceptions_panel::ExceptionsPanel;
 use rever_ui_history::OpenUrl;
@@ -232,6 +232,14 @@ impl Views {
             )
         });
         let apimap = cx.new(|cx| ApiMapPanel::new(stores.traffic.clone(), lang, theme_mode, cx));
+        cx.subscribe(&apimap, |this, _, event: &ApiMapEvent, cx| {
+            let ApiMapEvent::OpenRequest(id) = event;
+            this.stores.traffic_state.update(cx, |state, cx| {
+                state.open_detail(id);
+                cx.notify();
+            });
+        })
+        .detach();
         let repeater_store = cx.new(|_| RepeaterStore::new());
         let repeater = {
             let sender = Arc::new(RepeaterBridge {

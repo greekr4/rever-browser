@@ -984,6 +984,11 @@ impl ApiMapPanel {
         panel
     }
 
+    /// Every endpoint the map holds, over all domains: the panel chip's number.
+    pub fn endpoint_count(&self) -> usize {
+        self.endpoints.len()
+    }
+
     /// Read the capture store again. The host calls this when traffic arrives.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         // A poisoned lock means a capture thread died mid-write: keep what is shown.
