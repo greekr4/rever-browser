@@ -18,6 +18,18 @@ use servo_base::generic_channel;
 use servo_base::id::BrowsingContextId;
 use url::Url;
 
+/// GL hands a frame over bottom row first: put the rows `stride` bytes long upright.
+fn flip_rows(pixels: &mut [u8], stride: usize) {
+    if stride == 0 {
+        return;
+    }
+    let rows = pixels.len() / stride;
+    for row in 0..rows / 2 {
+        let (top, bottom) = pixels.split_at_mut((rows - row - 1) * stride);
+        top[row * stride..(row + 1) * stride].swap_with_slice(&mut bottom[..stride]);
+    }
+}
+
 /// `REVER_DEBUGGING_SERVER=1` starts Servo's debugging server, for the breakpoint tools.
 const DEBUGGING_SERVER_ENV: &str = "REVER_DEBUGGING_SERVER";
 
@@ -537,6 +549,33 @@ impl Engine {
         image
     }
 
+    /// The tab's frame in the byte order GPUI paints (BGRA, in an `RgbaImage`). Read that
+    /// way from the GPU: the framebuffer is BGRA on macOS, so asking for RGBA made the
+    /// driver convert every pixel and the app convert it back. Those two were the top of
+    /// a profile taken while scrolling.
+    pub fn frame_bgra(&self, id: TabId) -> Option<RgbaImage> {
+        let page = self.page(id)?;
+        page.webview.paint();
+        let size = page.context.size();
+        page.context.make_current().ok()?;
+        // Binds the surface's framebuffer, which is what is read.
+        page.context.prepare_for_rendering();
+        let gl = page.context.gleam_gl_api();
+        // Servo's own readback does this for an OSMesa bug; kept to read the same way.
+        gl.bind_vertex_array(0);
+        let mut pixels = gl.read_pixels(
+            0,
+            0,
+            size.width as i32,
+            size.height as i32,
+            gleam::gl::BGRA,
+            gleam::gl::UNSIGNED_INT_8_8_8_8_REV,
+        );
+        page.context.present();
+        flip_rows(&mut pixels, size.width as usize * 4);
+        RgbaImage::from_raw(size.width, size.height, pixels)
+    }
+
     /// The cookies sent to `url`, HTTP-only ones included.
     pub fn cookies(&self, url: Url) -> Vec<cookie::Cookie<'static>> {
         self.servo
@@ -824,6 +863,17 @@ fn favicon_rgba(image: &servo::Image) -> Option<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 위아래가_뒤집힌_프레임을_줄_단위로_바로_세운다() {
+        // 한 줄에 2바이트씩 세 줄: GL은 아래 줄부터 준다.
+        let mut pixels = vec![5, 6, 3, 4, 1, 2];
+        flip_rows(&mut pixels, 2);
+        assert_eq!(pixels, [1, 2, 3, 4, 5, 6]);
+        let mut even = vec![3, 4, 1, 2];
+        flip_rows(&mut even, 2);
+        assert_eq!(even, [1, 2, 3, 4]);
+    }
 
     #[test]
     fn 디버깅_서버는_요청할_때만_켠다() {

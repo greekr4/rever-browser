@@ -2006,15 +2006,15 @@ impl Browser {
 
     /// Paint the active tab and keep the result for the next render.
     fn capture(&mut self, window: &mut Window) {
-        let Some(mut image) = self.engine.frame(self.active_id()) else {
+        let Some(image) = self.engine.frame_bgra(self.active_id()) else {
             return;
         };
         if self.self_check.is_some() {
-            self.last_rgba = Some(image.clone());
-        }
-        // GPUI paints BGRA.
-        for pixel in image.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
+            let mut rgba = image.clone();
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            self.last_rgba = Some(rgba);
         }
         self.frames += 1;
         let frame = Arc::new(RenderImage::new(vec![Frame::new(image)]));
@@ -2312,16 +2312,12 @@ impl Browser {
                 .iter()
                 .find(|tab| Some(tab.id) == space.shown)
                 .or_else(|| self.tabs.iter().find(|tab| tab.space == space.id));
-            let Some(mut image) = tab
+            let Some(image) = tab
                 .filter(|tab| !tab.asleep)
-                .and_then(|tab| self.engine.frame(tab.id))
+                .and_then(|tab| self.engine.frame_bgra(tab.id))
             else {
                 continue;
             };
-            // GPUI paints BGRA.
-            for pixel in image.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
             let shot = Arc::new(RenderImage::new(vec![Frame::new(image)]));
             match self.space_shots.iter_mut().find(|(of, _)| *of == space.id) {
                 Some((_, old)) => {
