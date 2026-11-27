@@ -710,31 +710,52 @@ pub(crate) struct ChatLine {
 }
 
 /// How much of the reply being written is on screen: chat line `line`, its first
-/// `chars` characters, as of `at`.
+/// `chars` characters out of the `total` seen so far, drawn at `per_second` since `at`.
 #[derive(Clone, Copy)]
 pub(crate) struct Reveal {
     pub line: usize,
     pub chars: usize,
+    pub total: usize,
+    pub per_second: f32,
     pub at: Instant,
 }
 
 impl Reveal {
-    pub fn none() -> Self {
+    pub fn start(line: usize, now: Instant) -> Self {
         Self {
-            line: usize::MAX,
+            line,
             chars: 0,
-            at: Instant::now(),
+            total: 0,
+            per_second: 60.0,
+            at: now,
         }
+    }
+
+    pub fn none() -> Self {
+        Self::start(usize::MAX, Instant::now())
     }
 }
 
 /// The model sends a reply in bursts of a few words; drawing it at a steady pace reads
-/// as writing. Characters on screen `elapsed` after `shown` were: at least 60 a second,
-/// and quick enough to clear what is waiting in about a quarter second.
-pub(crate) fn reveal_step(shown: usize, total: usize, elapsed: Duration) -> usize {
-    let waiting = total.saturating_sub(shown);
-    let per_second = (waiting as f32 * 4.0).max(60.0);
-    (shown + (per_second * elapsed.as_secs_f32()) as usize).min(total)
+/// as writing. When more text arrives the pace is set to clear what waits in a quarter
+/// second, never under 60 characters a second; the part of a character a frame did not
+/// reach carries to the next frame.
+pub(crate) fn reveal_step(mut reveal: Reveal, total: usize, now: Instant) -> Reveal {
+    if total > reveal.total {
+        reveal.per_second = ((total - reveal.chars) as f32 / 0.25).max(60.0);
+        reveal.total = total;
+    }
+    let due = now.saturating_duration_since(reveal.at).as_secs_f32() * reveal.per_second;
+    let advanced = (due as usize).min(total.saturating_sub(reveal.chars));
+    if advanced > 0 {
+        reveal.chars += advanced;
+        reveal.at += Duration::from_secs_f32(advanced as f32 / reveal.per_second);
+    }
+    if reveal.chars >= total {
+        // Nothing waits: idle time must not let the next burst jump out at once.
+        reveal.at = now;
+    }
+    reveal
 }
 
 /// Whether a scrolled list shows its end: within a few lines of it counts, so a reader
@@ -4477,17 +4498,37 @@ mod tests {
     }
 
     #[test]
-    fn reveal_moves_at_a_steady_pace_and_catches_up_with_a_backlog() {
-        let ms = Duration::from_millis;
-        // A short wait shows nothing new yet; the time carries to the next frame.
-        assert_eq!(reveal_step(0, 10, ms(10)), 0);
-        // At least 60 characters a second.
-        assert_eq!(reveal_step(0, 10, ms(100)), 6);
-        // A long backlog drains in about a quarter second.
-        assert_eq!(reveal_step(0, 400, ms(16)), 25);
-        assert_eq!(reveal_step(0, 400, ms(250)), 400);
-        // Never past the end.
-        assert_eq!(reveal_step(8, 10, ms(1_000)), 10);
+    fn reveal_clears_a_backlog_in_about_a_quarter_second() {
+        let t0 = Instant::now();
+        let frame = |n: u64| t0 + Duration::from_millis(16 * n);
+        let mut reveal = Reveal::start(3, t0);
+        let mut frames = 0;
+        while reveal.chars < 400 {
+            frames += 1;
+            reveal = reveal_step(reveal, 400, frame(frames));
+            assert!(frames < 100, "never finished");
+        }
+        // 400 characters at once: done by the 17th frame of 16ms (0.27s).
+        assert!(frames <= 17, "took {frames} frames");
+    }
+
+    #[test]
+    fn reveal_writes_a_short_reply_at_sixty_characters_a_second() {
+        let t0 = Instant::now();
+        let reveal = reveal_step(Reveal::start(0, t0), 10, t0);
+        // Ten characters: a sixth of a second, not a quarter.
+        assert_eq!(
+            reveal_step(reveal, 10, t0 + Duration::from_millis(100)).chars,
+            6
+        );
+        assert_eq!(
+            reveal_step(reveal, 10, t0 + Duration::from_millis(170)).chars,
+            10
+        );
+        // Waiting with nothing new does not bank time for the next burst.
+        let idle = reveal_step(reveal, 10, t0 + Duration::from_secs(5));
+        let burst = reveal_step(idle, 410, t0 + Duration::from_secs(5));
+        assert_eq!(burst.chars, 10);
     }
 
     #[test]

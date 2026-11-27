@@ -80,19 +80,12 @@ impl Browser {
         }
         let now = Instant::now();
         if reveal.line != index {
-            reveal = Reveal {
-                line: index,
-                chars: 0,
-                at: now,
-            };
+            reveal = Reveal::start(index, now);
         }
         let total = text.chars().count();
-        let chars = reveal_step(reveal.chars, total, now - reveal.at);
-        if chars != reveal.chars {
-            reveal.chars = chars;
-            reveal.at = now;
-        }
+        reveal = reveal_step(reveal, total, now);
         self.chat_reveal.set(reveal);
+        let chars = reveal.chars;
         if chars < total {
             window.request_animation_frame();
             if follow {
