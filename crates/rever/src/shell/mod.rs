@@ -252,7 +252,7 @@ impl Render for Browser {
             // Clipped only while it slides: the handle that resizes the panel reaches
             // over its left edge, and clipped it was too thin to take hold of.
             .when(sliding_from.is_some(), |chat| chat.overflow_hidden())
-            .child(self.chat_panel(&theme, panel_width, cx));
+            .child(self.chat_panel(&theme, panel_width, window, cx));
         // The handle on the border between the page and the chat: folds the chat away,
         // and stays at the window's edge to bring it back.
         let folded = self.chat_collapsed;

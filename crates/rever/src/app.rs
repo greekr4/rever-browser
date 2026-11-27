@@ -709,6 +709,34 @@ pub(crate) struct ChatLine {
     pub tool: Option<bool>,
 }
 
+/// How much of the reply being written is on screen: chat line `line`, its first
+/// `chars` characters, as of `at`.
+#[derive(Clone, Copy)]
+pub(crate) struct Reveal {
+    pub line: usize,
+    pub chars: usize,
+    pub at: Instant,
+}
+
+impl Reveal {
+    pub fn none() -> Self {
+        Self {
+            line: usize::MAX,
+            chars: 0,
+            at: Instant::now(),
+        }
+    }
+}
+
+/// The model sends a reply in bursts of a few words; drawing it at a steady pace reads
+/// as writing. Characters on screen `elapsed` after `shown` were: at least 60 a second,
+/// and quick enough to clear what is waiting in about a quarter second.
+pub(crate) fn reveal_step(shown: usize, total: usize, elapsed: Duration) -> usize {
+    let waiting = total.saturating_sub(shown);
+    let per_second = (waiting as f32 * 4.0).max(60.0);
+    (shown + (per_second * elapsed.as_secs_f32()) as usize).min(total)
+}
+
 /// Whether a scrolled list shows its end: within a few lines of it counts, so a reader
 /// who is at the newest line stays there as more arrives. `offset` is zero at the top
 /// and negative below it, as GPUI reports it.
@@ -1087,6 +1115,8 @@ pub(crate) struct Browser {
     chat_model: Option<(String, String)>,
     /// When the running turn started, for the "working" line.
     pub turn_started: Option<Instant>,
+    /// How far the newest reply is drawn; set while the chat is drawn.
+    pub chat_reveal: Cell<Reveal>,
     /// The saved conversations, and the "history" chip that lists them.
     chat_history: ChatHistory,
     pub history_menu: Entity<ChatHistoryMenu>,
@@ -1647,6 +1677,7 @@ impl Browser {
             chat_agent,
             chat_model,
             turn_started: None,
+            chat_reveal: Cell::new(Reveal::none()),
             chat_history,
             history_menu,
             conversation_id,
@@ -2819,6 +2850,7 @@ impl Browser {
         agent.send(text)?;
         self.agent_busy = true;
         self.turn_started = Some(Instant::now());
+        self.chat_reveal.set(Reveal::none());
         Ok(())
     }
 
@@ -4431,6 +4463,20 @@ mod tests {
         );
         // 스크롤할 것이 없는 짧은 대화는 늘 끝이다.
         assert!(shows_end(0.0, 0.0));
+    }
+
+    #[test]
+    fn reveal_moves_at_a_steady_pace_and_catches_up_with_a_backlog() {
+        let ms = Duration::from_millis;
+        // A short wait shows nothing new yet; the time carries to the next frame.
+        assert_eq!(reveal_step(0, 10, ms(10)), 0);
+        // At least 60 characters a second.
+        assert_eq!(reveal_step(0, 10, ms(100)), 6);
+        // A long backlog drains in about a quarter second.
+        assert_eq!(reveal_step(0, 400, ms(16)), 25);
+        assert_eq!(reveal_step(0, 400, ms(250)), 400);
+        // Never past the end.
+        assert_eq!(reveal_step(8, 10, ms(1_000)), 10);
     }
 
     #[test]

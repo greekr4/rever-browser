@@ -1,16 +1,16 @@
 //! The chat panel on the right: the conversation and the composer.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, ClipboardItem, Context, DragMoveEvent,
-    MouseButton, MouseDownEvent, Transformation, div, percentage, prelude::*, px, svg,
+    MouseButton, MouseDownEvent, Transformation, Window, div, percentage, prelude::*, px, svg,
 };
 use rever_ui_kit::theme::Theme;
 use rever_ui_markdown::{markdown, plain};
 
 use super::{icon, icon_button};
-use crate::app::{Browser, ChatLine, link_target, shows_end};
+use crate::app::{Browser, ChatLine, Reveal, link_target, reveal_step, shows_end};
 
 /// The chat panel's width until the user drags its edge.
 pub(crate) const CHAT_WIDTH: f32 = 420.0;
@@ -63,10 +63,52 @@ fn elapsed_label(seconds: u64) -> String {
 }
 
 impl Browser {
+    /// How much of reply `index` to draw. The newest reply of a running turn grows at a
+    /// steady pace (and keeps going after the turn ends until it is whole); every other
+    /// line is drawn whole.
+    fn revealed<'a>(
+        &self,
+        index: usize,
+        text: &'a str,
+        follow: bool,
+        window: &mut Window,
+    ) -> &'a str {
+        let mut reveal = self.chat_reveal.get();
+        let newest = index + 1 == self.chat.len();
+        if !newest || (!self.agent_busy && reveal.line != index) {
+            return text;
+        }
+        let now = Instant::now();
+        if reveal.line != index {
+            reveal = Reveal {
+                line: index,
+                chars: 0,
+                at: now,
+            };
+        }
+        let total = text.chars().count();
+        let chars = reveal_step(reveal.chars, total, now - reveal.at);
+        if chars != reveal.chars {
+            reveal.chars = chars;
+            reveal.at = now;
+        }
+        self.chat_reveal.set(reveal);
+        if chars < total {
+            window.request_animation_frame();
+            if follow {
+                self.chat_scroll.scroll_to_bottom();
+            }
+        }
+        text.char_indices()
+            .nth(chars)
+            .map_or(text, |(at, _)| &text[..at])
+    }
+
     pub(super) fn chat_panel(
         &self,
         theme: &Theme,
         width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.lang;
@@ -240,7 +282,7 @@ impl Browser {
                         .items_start()
                         .gap(px(2.0))
                         .child(
-                            markdown(&line.text, theme)
+                            markdown(self.revealed(index, &line.text, at_end, window), theme)
                                 .id(("chat-message", index))
                                 .lang(lang)
                                 .selectable(true)
