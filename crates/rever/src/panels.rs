@@ -529,9 +529,20 @@ impl RepeaterSender for RepeaterBridge {
             body: spec.body,
         };
         let expression = rever_tools_http::repeater::build_eval_expression(&request);
-        let value = futures::executor::block_on(self.browser.evaluate(&expression))?;
+        let value = block_on_timers(self.browser.evaluate(&expression))?;
         serde_json::from_value(value).map_err(|error| error.to_string())
     }
+}
+
+/// Runs a page call from a panel's worker thread. A promise result is polled with
+/// tokio's timer, so a plain executor panicked ("no reactor running") and aborted the
+/// app on Send to repeater.
+fn block_on_timers<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a current-thread runtime with timers")
+        .block_on(future)
 }
 
 /// The WebSocket panel's page side, over the engine bridge: sockets come from
@@ -551,7 +562,7 @@ struct WrapperEntry {
 
 impl WsHost for PageSockets {
     fn sockets(&self) -> Result<Vec<LiveSocket>, String> {
-        let value = futures::executor::block_on(
+        let value = block_on_timers(
             self.browser
                 .evaluate(&rever_tools_traffic::websocket::sockets_expression()),
         )?;
@@ -577,7 +588,7 @@ impl WsHost for PageSockets {
             request.as_binary,
             request.reconnect,
         );
-        let answer = futures::executor::block_on(self.browser.evaluate(&expression));
+        let answer = block_on_timers(self.browser.evaluate(&expression));
         match answer {
             Ok(serde_json::Value::String(word)) if word == "ok" => SendOutcome {
                 ok: true,
