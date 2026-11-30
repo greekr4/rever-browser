@@ -51,7 +51,9 @@ pub struct PhaseTotal {
 /// Which phase a session belongs to, by the prompt that started it.
 pub fn phase_of(prompt: &str) -> &'static str {
     let start = |n| start(prompt, n);
-    if start(600).contains("여러 탭이 열려 있다") {
+    // A worker told its tab gets another first sentence than one that has to find it.
+    if start(600).contains("여러 탭이 열려 있다") || start(600).contains("이 페이지다(URL")
+    {
         "worker"
     } else if start(60).starts_with("Red Team 단일 엔드포인트") {
         "probe"
@@ -303,6 +305,10 @@ mod tests {
         );
         assert_eq!(phase_of("scope_add({ hosts: [] }) 로"), "scope-add");
         assert_eq!(phase_of("여러 탭이 열려 있다. browser_tabs"), "worker");
+        assert_eq!(
+            phase_of("탭 3 이 이 페이지다(URL http://a.test/x)."),
+            "worker"
+        );
         assert_eq!(phase_of("Red Team 단일 엔드포인트 활성 프로브"), "probe");
         assert_eq!(phase_of("path_probe({ baseUrl: \"x\" }) 를"), "path-probe");
         assert_eq!(

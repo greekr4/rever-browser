@@ -20,7 +20,7 @@ use rever_agent::claude_cli_protocol::{
 };
 use rever_chat_core::acp_permission::RequestPermissionResponse;
 use rever_tool_profile::risky_tools::is_risky_tool_request;
-use rever_tool_profile::risky_tools::{is_own_cli, own_cli_command};
+use rever_tool_profile::risky_tools::{is_own_cli, own_cli_parts, part_revb_command};
 use serde_json::{Value, json};
 
 use rever_core::paths::user_data_dir;
@@ -52,17 +52,28 @@ impl PartialEq for PermissionAsk {
     }
 }
 
-/// What a scan may run with nobody to ask: a tool call, or reading the tool list,
+/// What a scan may run with nobody to ask: tool calls, or reading the tool list,
 /// through the `revb` the app put on the PATH. `revb run` executes a program, and a
 /// `revb` found by a path is not necessarily the app's.
 fn scan_allows(command: &str) -> bool {
-    let Some(mut words) = own_cli_command(command).map(str::split_whitespace) else {
+    let Some(parts) = own_cli_parts(command) else {
         return false;
     };
-    matches!(
-        (words.next(), words.next()),
-        (Some("revb"), Some("call" | "list" | "describe"))
-    )
+    let mut tool = false;
+    for part in parts {
+        // A `cd` or an `echo` is in a line only to keep it readable.
+        if let Some(command) = part_revb_command(part) {
+            let mut words = command.split_whitespace();
+            if !matches!(
+                (words.next(), words.next()),
+                (Some("revb"), Some("call" | "list" | "describe"))
+            ) {
+                return false;
+            }
+            tool = true;
+        }
+    }
+    tool
 }
 
 /// Lines for an agent's stdin that are ready only after its `drain` returned: the
@@ -653,6 +664,12 @@ mod tests {
         assert!(!scan_allows("revb run script.mjs"));
         assert!(!scan_allows("/opt/homebrew/bin/revb call list_requests"));
         assert!(!scan_allows("cd /repo && revb call x && curl http://evil"));
+        // A line of tool reads is one turn instead of five.
+        assert!(scan_allows(
+            "revb describe ui_crawl; echo ---; revb describe finding_add"
+        ));
+        assert!(!scan_allows("revb list; revb run x.mjs"));
+        assert!(!scan_allows("cd /repo; revb list; ls"));
     }
 
     #[test]

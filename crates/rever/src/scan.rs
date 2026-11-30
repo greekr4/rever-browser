@@ -9,20 +9,29 @@
 //! asks for them with a [`ScanAction`] and the app does it.
 
 use std::collections::VecDeque;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use rever_chat_core::acp_permission::{RequestPermissionOutcome, RequestPermissionResponse};
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
-use rever_tool_profile::risky_tools::own_cli_call;
+use rever_tool_profile::risky_tools::own_cli_calls;
+use rever_tools_api::tool::ToolDef;
 use serde_json::Value;
 
 use crate::agent::{AgentEvent, AgentSession};
 
-/// The TypeScript pool cap (`MAX_PARALLEL = 8`). Eight sessions at once hit the
-/// model API's rate limits in the 2026-11-25 measurement, so the pool gets narrower
-/// while that happens, down to this.
-const MAX_PARALLEL: usize = 8;
+/// How many workers start at once. The TypeScript pool capped at 8, but eight sessions
+/// at once hit the model API's rate limits in the 2026-11-25 measurement and again on
+/// 2026-11-30, so the pool gets narrower while that happens, down to [`MIN_PARALLEL`].
+/// `REVER_SCAN_PARALLEL` sets the starting size, to measure one against another.
+static MAX_PARALLEL: LazyLock<usize> = LazyLock::new(|| {
+    std::env::var("REVER_SCAN_PARALLEL")
+        .ok()
+        .and_then(|size| size.parse().ok())
+        .filter(|size| (MIN_PARALLEL..=64).contains(size))
+        .unwrap_or(8)
+});
 const MIN_PARALLEL: usize = 2;
 /// How long the pool waits before starting the next worker after the model's API
 /// refused one for its rate limit.
@@ -549,23 +558,28 @@ pub fn discovery_prompt(target: &str, scope_host: &str, pages: u32) -> String {
     )
 }
 
-pub fn worker_prompt(url: &str, crawl: bool, aggressive: bool) -> String {
-    let crawl_line = if crawl {
-        "- 먼저 ui_crawl({tab:N}) 를 한 번 호출한다 — 페이지의 모든 버튼/링크를 결정적으로 눌러 숨은 API 를 드러내고 버튼→API 맵을 만든다(펜스가 변이 요청을 204 로 막아 서버는 안전). 반환된 'endpoints discovered' 가 캡처되어 이후 점검 대상에 포함된다. 그 다음 아래를 진행한다.\n"
-    } else {
-        ""
+/// What a page worker does on its own tab. `tab` is that tab's index in
+/// `browser_tabs`, which the app reports when it opens the tab: a worker told the
+/// index does not spend its first turn looking for it.
+pub fn worker_prompt(tab: Option<usize>, url: &str, aggressive: bool) -> String {
+    let index = tab.map_or_else(|| "N".to_owned(), |tab| tab.to_string());
+    let own = match tab {
+        Some(tab) => format!("탭 {tab} 이 이 페이지다(URL {url}). 그 탭만 다룬다."),
+        None => format!(
+            "browser_tabs({{action:\"list\"}}) 로 URL 이 \"{url}\" 인 탭의 인덱스 N 을 찾는다. 그 탭만 다룬다."
+        ),
     };
     let rules_line = if aggressive {
-        "- 오직 rever 도구만 사용한다. Terminal/Bash/셸/curl/wget 및 ToolSearch 금지(scope 를 우회한다). 다른 탭 열기/닫기/선택 금지. 이 타겟은 일회성(사용자 소유)이므로 제출·삭제·결제 컨트롤을 포함한 모든 조작이 허용된다 — 숨은 API 를 드러내는 버튼은 주저 없이 눌러라.\n"
+        "- 오직 rever 도구만 사용한다. Terminal/Bash/셸/curl/wget 및 ToolSearch 금지(scope 를 우회한다). 다른 탭 열기/닫기/선택 금지. 이 타겟은 일회성(사용자 소유)이므로 제출·삭제·결제 컨트롤을 포함한 모든 조작이 허용된다.\n"
     } else {
         "- 오직 rever 도구만 사용한다. Terminal/Bash/셸/curl/wget 및 ToolSearch 금지(scope 를 우회한다). 다른 탭 열기/닫기/선택 금지. buy/pay/delete/결제/삭제/제출 확인 컨트롤 클릭 금지. 로그인 페이지는 기록만.\n"
     };
     format!(
-        "여러 탭이 열려 있다. browser_tabs({{action:\"list\"}}) 로 목록을 보고 URL 이 \"{url}\" 인 탭의 인덱스 N 을 찾는다. 그 탭만 다룬다:\n{crawl_line}\
-- 읽기: list_endpoints({{tab:N}}), list_requests({{tab:N}}), 흥미로운 요청은 get_request/get_request_initiator, security_inspect({{url:\"{url}\"}})\n\
-- 동적 탐색(필요할 때): browser_snapshot({{tab:N}}) → browser_click/browser_type/browser_navigate 에 같은 tab:N 을 전달한다(아코디언 펼치기, 페이지네이션, 더보기, 검색). ref 는 탭별 네임스페이스라 같은 tab:N 으로만 동작한다.\n{rules_line}\
+        "{own}\n\
+- tab 인자는 list_endpoints 와 list_requests 와 browser_evaluate 와 browser_screenshot 만 받는다. 이 엔진은 아직 배경 탭을 누르지 못하니 ui_crawl 과 browser_snapshot 과 browser_click 과 browser_type 은 호출하지 않는다.\n\
+- 읽기: list_endpoints({{tab:{index}}}), list_requests({{tab:{index}}}), 흥미로운 요청은 get_request/get_request_initiator, security_inspect({{url:\"{url}\"}})\n{rules_line}\
 - finding_add 는 소형 템플릿: 한 줄 제목(엔드포인트/이슈), 관측 불릿 3개 이하, 재현 curl 한 줄. 이미 finding_list 에 같은 엔드포인트가 있으면 추가하지 않는다.\n\
-- 정밀도 규칙(중요): ①클라이언트에 보호장치가 \"안 보인다\"는 이유만으로 서버 취약점을 기록하지 않는다 — 실제로 재현/실증했을 때만 category:\"vuln\". ②단순 엔드포인트·인증흐름 목록은 category:\"endpoint\" 로만 적는다(정찰 자료, vuln 아님). ③\"공개가 설계상 정상\" 같은 음성 결론은 기록하지 않는다. ④실증 못 했으면 status 는 candidate 로 두고 본문에 \"미확인: ~ 검증 필요\"라고 적는다. ⑤세션 Set-Cookie 의 Domain 이 여러 환경이 공유하는 상위 도메인이면 기록한다 — dev 토큰이 운영에도 전송된다(tag: shared-cookie-scope).\n\
+- 정밀도 규칙(중요): ①클라이언트에 보호장치가 \"안 보인다\"는 이유만으로 서버 취약점을 기록하지 않는다. 실제로 재현/실증했을 때만 category:\"vuln\". ②단순 엔드포인트와 인증흐름 목록은 category:\"endpoint\" 로만 적는다(정찰 자료). ③\"공개가 설계상 정상\" 같은 음성 결론은 기록하지 않는다. ④실증 못 했으면 status 는 candidate 로 두고 본문에 \"미확인: ~ 검증 필요\"라고 적는다. ⑤세션 Set-Cookie 의 Domain 이 여러 환경이 공유하는 상위 도메인이면 기록한다(tag: shared-cookie-scope).\n\
 - 끝나면 발견 개수만 한 줄로 답한다."
     )
 }
@@ -656,6 +670,61 @@ fn is_rate_limited(error: &str) -> bool {
         || error.contains("529")
         || error.contains("rate limit")
         || error.contains("overloaded")
+}
+
+/// The tools a scan's sessions call, in the order the phases need them.
+const SCAN_TOOLS: &[&str] = &[
+    "list_requests",
+    "get_request",
+    "get_request_initiator",
+    "finding_list",
+    "finding_add",
+    "scope_set",
+    "scope_add",
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_type",
+    "browser_click",
+    "cookie_list",
+    "cookie_set",
+    "redteam_alt_session_set",
+    "browser_tabs",
+    "list_endpoints",
+    "browser_evaluate",
+    "browser_screenshot",
+    "security_inspect",
+    "scan_secrets",
+    "grep_scripts",
+    "noauth_probe",
+    "idor_probe",
+    "replay_request",
+    "ssti_probe",
+    "cmd_probe",
+    "sqli_probe",
+    "nosqli_probe",
+    "path_write_probe",
+    "payload_probe",
+    "crlf_test",
+    "lfi_probe",
+    "path_probe",
+    "raw_http",
+    "grpc_call",
+];
+
+/// [`SCAN_TOOLS`] with their arguments on one line each. The sessions reach the tools
+/// through `revb`, so no schema is in their context, and in the 2026-11-30 baseline
+/// looking them up was a third of all calls and the first five turns of every worker.
+/// A tool the registry does not have is left out.
+pub fn tool_cards(defs: &[ToolDef]) -> String {
+    let lines: Vec<String> = SCAN_TOOLS
+        .iter()
+        .filter_map(|name| defs.iter().find(|def| def.name == *name))
+        .map(|def| format!("- {}", def.signature()))
+        .collect();
+    format!(
+        "도구 인자 형태 (아래 도구는 `revb describe` 로 조회하지 않고 이대로 호출한다):\n{}",
+        lines.join("\n")
+    )
 }
 
 /// A phase's turn outcome, distilled.
@@ -791,6 +860,10 @@ pub struct ScanRun {
     parallel: usize,
     /// No worker is started before this: a moment of quiet after the API said no.
     pause_until: Option<Instant>,
+    /// The one-line tool signatures the app adds to every prompt ([`tool_cards`]).
+    tool_cards: String,
+    /// Each page's tab index in `browser_tabs`, once the app opened the tab.
+    tab_of: std::collections::HashMap<String, usize>,
     pub report: String,
     pub log: Vec<ScanLine>,
     /// One tile per opened tab: what its worker is doing (the tab grid).
@@ -829,8 +902,10 @@ impl ScanRun {
             opened: Vec::new(),
             findings: 0,
             warnings: 0,
-            parallel: MAX_PARALLEL,
+            parallel: *MAX_PARALLEL,
             pause_until: None,
+            tool_cards: String::new(),
+            tab_of: Default::default(),
             report: String::new(),
             log: Vec::new(),
             tabs: Vec::new(),
@@ -886,6 +961,33 @@ impl ScanRun {
         true
     }
 
+    /// The app opened the page's tab: its index in `browser_tabs`. `None` when the tab
+    /// could not be opened, which drops the page from the scan.
+    pub fn tab_opened(&mut self, url: &str, tab: Option<usize>) {
+        match tab {
+            Some(tab) => {
+                self.tab_of.insert(url.to_owned(), tab);
+            }
+            None => {
+                self.queue.retain(|job| job.url != url);
+                self.mark_tile(url, TabStatus::Failed, 0);
+                self.unanswered("open tab", Some(format!("{url}: the tab was not opened")));
+            }
+        }
+    }
+
+    pub fn set_tool_cards(&mut self, cards: String) {
+        self.tool_cards = cards;
+    }
+
+    /// The prompt as a session gets it: with the tool signatures under it.
+    fn with_cards(&self, prompt: impl AsRef<str>) -> String {
+        if self.tool_cards.is_empty() {
+            return prompt.as_ref().to_owned();
+        }
+        format!("{}\n\n{}", prompt.as_ref(), self.tool_cards)
+    }
+
     /// Something went wrong that the scan can report but not fix: a warning, said
     /// on stderr with the session's own error when it has one.
     fn unanswered(&mut self, phase: &str, failure: Option<String>) {
@@ -934,15 +1036,13 @@ impl ScanRun {
                 AgentEvent::ToolCall(name, input) => {
                     // The tools are a CLI: every call arrives as a Bash command, so
                     // the log and the count read the command.
-                    let called = input
+                    let calls = input
                         .get("command")
                         .and_then(Value::as_str)
-                        .and_then(own_cli_call);
-                    let shown = called
-                        .as_ref()
-                        .map_or(name.clone(), |(tool, _)| tool.clone());
+                        .map_or_else(Vec::new, own_cli_calls);
+                    let shown = calls.first().map_or(name.clone(), |(tool, _)| tool.clone());
                     self.log(LineKind::Tool, shown, turn.label.clone());
-                    if let Some((_, args)) = called.filter(|(tool, _)| tool == "finding_add") {
+                    for (_, args) in calls.iter().filter(|(tool, _)| tool == "finding_add") {
                         turn.outcome.finding_adds += 1;
                         if let Some(title) = finding_title(args.as_ref()) {
                             self.log(LineKind::Finding, title, turn.label.clone());
@@ -1149,7 +1249,7 @@ impl ScanRun {
                     let origin = url::Url::parse(&self.target)
                         .map(|parsed| parsed.origin().ascii_serialization())
                         .unwrap_or_else(|_| self.target.clone());
-                    let prompt = path_probe_prompt(&origin, &site);
+                    let prompt = self.with_cards(path_probe_prompt(&origin, &site));
                     if let Err(error) = Turn::spawn_into(
                         &mut self.pool,
                         spawn,
@@ -1267,10 +1367,17 @@ impl ScanRun {
             return;
         }
         while self.pool.len() < self.parallel {
-            let Some(job) = self.queue.pop_front() else {
+            // A page worker starts once the app opened its tab, so it can be told the index.
+            let ready =
+                |job: &Job| self.phase != Phase::Workers || self.tab_of.contains_key(&job.url);
+            let Some(at) = self.queue.iter().position(ready) else {
+                break;
+            };
+            let Some(job) = self.queue.remove(at) else {
                 break;
             };
             let url = &job.url;
+            let tab = self.tab_of.get(url).copied();
             let limit = Some(if self.phase == Phase::ProbeWorkers {
                 PROBE_DEADLINE
             } else {
@@ -1297,7 +1404,7 @@ impl ScanRun {
                 )
             } else {
                 (
-                    worker_prompt(url, self.intensity == "full", self.aggressive),
+                    worker_prompt(tab, url, self.aggressive),
                     Some(short_tag(url)),
                 )
             };
@@ -1306,6 +1413,7 @@ impl ScanRun {
             } else {
                 Some(url.clone())
             };
+            let prompt = self.with_cards(prompt);
             match Turn::spawn_into(
                 &mut self.pool,
                 spawn,
@@ -1428,7 +1536,8 @@ impl ScanRun {
     }
 
     fn start_turn(&mut self, spawn: &mut Spawner, prompt: &str) {
-        match spawn(prompt) {
+        let prompt = self.with_cards(prompt);
+        match spawn(&prompt) {
             Ok(session) => {
                 let mut turn = Turn {
                     session: Some(session),
@@ -1446,7 +1555,7 @@ impl ScanRun {
                     stopped: false,
                 };
                 if let Some(session) = turn.session.as_mut() {
-                    let _ = session.send(prompt);
+                    let _ = session.send(&prompt);
                 }
                 self.turn = Some(turn);
             }
@@ -1634,6 +1743,11 @@ mod tests {
         }
     }
 
+    /// The first `revb call` on a command line.
+    fn one_call(command: &str) -> Option<(String, Option<Value>)> {
+        own_cli_calls(command).into_iter().next()
+    }
+
     /// A pooled worker that ended with `error` after `attempts` earlier workers.
     fn failed_turn(url: &str, attempts: u8, error: &str) -> Turn {
         let mut turn = turn_with(Some(WORKER_DEADLINE), Instant::now());
@@ -1736,9 +1850,8 @@ mod tests {
 
     #[test]
     fn a_finding_added_through_the_cli_is_recognized_and_titled() {
-        let finding = own_cli_call(
-            "cd /repo && revb call finding_add '{\"title\":\"XSS in q\"}' 2>&1 | head",
-        );
+        let finding =
+            one_call("cd /repo && revb call finding_add '{\"title\":\"XSS in q\"}' 2>&1 | head");
         assert_eq!(
             finding.as_ref().map(|(tool, _)| tool.as_str()),
             Some("finding_add")
@@ -1751,7 +1864,7 @@ mod tests {
 
     #[test]
     fn a_finding_without_a_title_is_counted_but_not_shown() {
-        let finding = own_cli_call("revb call finding_add '{}' | head");
+        let finding = one_call("revb call finding_add '{}' | head");
         assert_eq!(
             finding.and_then(|(_, args)| finding_title(args.as_ref())),
             None
@@ -1786,6 +1899,34 @@ mod tests {
     }
 
     #[test]
+    fn tool_cards_list_the_scan_tools_with_their_arguments_in_order() {
+        let defs = [
+            ToolDef::new("other", "", serde_json::json!({})),
+            ToolDef::new(
+                "finding_add",
+                "",
+                serde_json::json!({
+                    "properties": { "title": { "type": "string" } }, "required": ["title"]
+                }),
+            ),
+            ToolDef::new("list_requests", "", serde_json::json!({ "properties": {} })),
+        ];
+        let cards = tool_cards(&defs);
+        // Only the scan's tools, in the scan's order; a missing one is left out.
+        assert!(cards.ends_with("- list_requests({})\n- finding_add({ title: string })"));
+        assert!(!cards.contains("other"));
+        assert!(cards.starts_with("도구 인자 형태"));
+    }
+
+    #[test]
+    fn tool_cards_go_under_a_prompt_once_the_app_set_them() {
+        let mut scan = ScanRun::new("http://a.test/", 4, "readonly");
+        assert_eq!(scan.with_cards("prompt"), "prompt");
+        scan.set_tool_cards("- cards".to_owned());
+        assert_eq!(scan.with_cards("prompt"), "prompt\n\n- cards");
+    }
+
+    #[test]
     fn an_unanswered_phase_is_a_warning() {
         let mut scan = ScanRun::new("http://a.test/", 4, "readonly");
         scan.unanswered("auth", None);
@@ -1814,7 +1955,7 @@ mod tests {
         );
         assert_eq!(scan.tabs[0].status, TabStatus::Opening);
         assert_eq!(scan.warnings, 1);
-        assert_eq!(scan.parallel, MAX_PARALLEL / 2);
+        assert_eq!(scan.parallel, *MAX_PARALLEL / 2);
         assert!(scan.pause_until.is_some());
     }
 
@@ -1859,7 +2000,7 @@ mod tests {
             "Claude Code turn failed: max_turns",
         )];
         scan.reap_pool();
-        assert_eq!(scan.parallel, MAX_PARALLEL);
+        assert_eq!(scan.parallel, *MAX_PARALLEL);
         assert_eq!(queued(&scan).len(), 1);
     }
 
@@ -1871,6 +2012,57 @@ mod tests {
         assert!(is_rate_limited(
             "API Error: 529 [1305][The service may be temporarily overloaded"
         ));
+
         assert!(!is_rate_limited("Claude Code turn failed: max_turns"));
+    }
+
+    #[test]
+    fn a_worker_told_its_tab_does_not_look_for_it_and_makes_no_refused_calls() {
+        let told = worker_prompt(Some(3), "http://a.test/x", false);
+        assert!(
+            told.starts_with("탭 3 이 이 페이지다(URL http://a.test/x)."),
+            "{told}"
+        );
+        assert!(!told.contains("browser_tabs("));
+        assert!(!told.contains("ui_crawl({"));
+        let untold = worker_prompt(None, "http://a.test/x", false);
+        assert!(untold.contains("browser_tabs("));
+    }
+
+    #[test]
+    fn a_page_worker_starts_once_the_app_opened_its_tab() {
+        let mut scan = ScanRun::new("http://a.test/", 4, "readonly");
+        scan.phase = Phase::Workers;
+        scan.tabs = vec![ScanTab {
+            url: "http://a.test/one".into(),
+            status: TabStatus::Opening,
+            findings: 0,
+        }];
+        scan.queue.push_back(Job::new("http://a.test/one".into()));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut spawn = |prompt: &str| {
+            asked.borrow_mut().push(prompt.to_owned());
+            Err(String::from("no CLI in a test"))
+        };
+        scan.pump_pool(&mut spawn);
+        assert!(asked.borrow().is_empty(), "the tab is not open yet");
+        scan.tab_opened("http://a.test/one", Some(4));
+        scan.pump_pool(&mut spawn);
+        assert!(asked.borrow()[0].starts_with("탭 4 이 이 페이지다"));
+    }
+
+    #[test]
+    fn a_page_whose_tab_did_not_open_is_dropped_with_a_warning() {
+        let mut scan = ScanRun::new("http://a.test/", 4, "readonly");
+        scan.tabs = vec![ScanTab {
+            url: "http://a.test/one".into(),
+            status: TabStatus::Opening,
+            findings: 0,
+        }];
+        scan.queue.push_back(Job::new("http://a.test/one".into()));
+        scan.tab_opened("http://a.test/one", None);
+        assert!(scan.queue.is_empty());
+        assert_eq!(scan.tabs[0].status, TabStatus::Failed);
+        assert_eq!(scan.warnings, 1);
     }
 }

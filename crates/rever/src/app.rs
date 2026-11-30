@@ -3237,12 +3237,16 @@ impl Browser {
         self.scan_spaces_due = true;
         let _ = self.wake.unbounded_send(());
         self.scan_tabs.clear();
-        self.scan = Some(crate::scan::ScanRun::new(
+        let mut scan = crate::scan::ScanRun::new(
             &target,
             pages,
             // "redteam" is the dialog's name for the orchestrator's "full".
             crate::scan::orchestrator_intensity(self.redteam_intensity),
-        ));
+        );
+        // Every session calls the tools through `revb`, so it gets their signatures
+        // up front instead of spending turns on looking them up.
+        scan.set_tool_cards(crate::scan::tool_cards(&tool_registry().defs()));
+        self.scan = Some(scan);
         self.redteam_running = true;
         self.redteam_log_open = true;
         // A 1s tick. It moves the stats row's clock between scan events, and it is what
@@ -3379,14 +3383,22 @@ impl Browser {
         for action in actions {
             match action {
                 crate::scan::ScanAction::OpenTab(url) => {
-                    // A background tab, opened through the same command the
-                    // MCP tools use; the answer (its index) is not needed.
-                    let (answer, _) = oneshot::channel();
+                    // A background tab, opened through the same command the tools
+                    // use. Its index goes back to the scan, which tells the page's
+                    // worker instead of the worker spending a turn looking for it.
+                    let (answer, opened) = oneshot::channel();
                     let _ = self
                         .tool_tx
                         .unbounded_send(bridge::Command::OpenTab(url.clone(), answer));
                     let _ = self.wake.unbounded_send(());
-                    self.scan_tabs.push(url);
+                    self.scan_tabs.push(url.clone());
+                    cx.spawn(async move |this, cx| {
+                        let Some(opened) = opened.await.ok() else {
+                            return;
+                        };
+                        let _ = this.update(cx, |this, cx| this.scan_tab_opened(&url, opened, cx));
+                    })
+                    .detach();
                 }
                 // The same call the `scope_add` tool makes, without a session for it.
                 crate::scan::ScanAction::AddScopeHosts(hosts) => {
@@ -3418,6 +3430,20 @@ impl Browser {
             cx.defer(move |cx| browser.update(cx, |this, cx| this.open_report_window(cx)));
         }
         cx.notify();
+    }
+
+    /// The tab the scan asked for is open, or was refused: the page's worker can start,
+    /// or the page is dropped.
+    fn scan_tab_opened(
+        &mut self,
+        url: &str,
+        opened: Result<usize, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(scan) = self.scan.as_mut() {
+            scan.tab_opened(url, opened.ok());
+        }
+        self.pump_scan(cx);
     }
 
     /// Write the conversation on screen to the history store.

@@ -218,21 +218,57 @@ const OUTPUT_READERS: [&str; 4] = ["head", "tail", "grep", "jq"];
 /// Redirections of stderr and of stdout to the void, as the CLI's guidance writes them.
 const HARMLESS_REDIRECTS: [&str; 3] = ["2>&1", "2>/dev/null", ">/dev/null"];
 
-/// The app reaches its own tools through `revb` in a shell, so a command that is
-/// exactly one `revb` invocation counts as the app's own work. The wrappers the CLI's
-/// own guidance puts around a command make no difference: a leading `cd <folder> &&`,
-/// and at the end a harmless redirection or a pipe into a program that only reads.
-/// Anything else — a program that acts, a second command, a file, a heredoc — is a
-/// shell the user has to approve. Returns that `revb` command.
-pub fn own_cli_command(command: &str) -> Option<&str> {
-    let mut rest = command.trim();
-    while let Some(after) = rest.strip_prefix("cd ") {
-        let (folder, next) = after.split_once("&&")?;
-        if !is_plain_folder(folder.trim()) {
-            return None;
-        }
-        rest = next.trim_start();
+/// The parts of a shell line that are each the app's own work, in order; `None` as
+/// soon as one is not. The line is cut at every `;` and `&&` whatever quotes say: an
+/// argument that contains one is refused, never misread for two commands.
+pub fn own_cli_parts(command: &str) -> Option<Vec<&str>> {
+    let parts = cut_at_separators(command);
+    parts.iter().all(|part| is_own_part(part)).then_some(parts)
+}
+
+/// The line between its `;` and `&&`, trimmed, without empty parts.
+fn cut_at_separators(command: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = command;
+    loop {
+        let at = match (rest.find(';'), rest.find("&&")) {
+            (Some(semi), Some(and)) => semi.min(and),
+            (Some(at), None) | (None, Some(at)) => at,
+            (None, None) => break,
+        };
+        parts.push(rest[..at].trim());
+        let separator = if rest[at..].starts_with("&&") { 2 } else { 1 };
+        rest = &rest[at + separator..];
     }
+    parts.push(rest.trim());
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+/// Whether the app may run this shell line by itself. Every part of it has to be a
+/// `revb` command, an `echo` of plain words or a `cd` to a plain folder, and one of
+/// them a `revb` command. The wrappers the CLI's own guidance puts around a command
+/// make no difference: at the end a harmless redirection, or a pipe into a program
+/// that only reads. Anything else — a program that acts, a file, a heredoc — is a
+/// shell the user has to approve.
+pub fn own_cli_line(command: &str) -> bool {
+    own_cli_parts(command)
+        .is_some_and(|parts| parts.iter().any(|part| part_revb_command(part).is_some()))
+}
+
+fn is_own_part(part: &str) -> bool {
+    if let Some(folder) = part.strip_prefix("cd ").map(str::trim) {
+        return is_plain_folder(folder);
+    }
+    if let Some(words) = part.strip_prefix("echo ") {
+        return is_plain_words(words.trim());
+    }
+    part_revb_command(part).is_some()
+}
+
+/// The `revb` command inside one part of a line ([`own_cli_line`]), without wrappers.
+pub fn part_revb_command(part: &str) -> Option<&str> {
+    let mut rest = part.trim();
     // The last wrapper comes off first; a `revb` call cannot end with one of these.
     loop {
         let end = rest.trim_end();
@@ -260,7 +296,7 @@ pub fn own_cli_command(command: &str) -> Option<&str> {
         "revb" => true,
         other => other.starts_with('/') && other.rsplit('/').next() == Some("revb"),
     };
-    // Reject the metacharacters a second command hides behind.
+    // Reject the metacharacters anything else hides behind.
     (is_revb
         && !rest.chars().any(|c| {
             matches!(
@@ -271,16 +307,36 @@ pub fn own_cli_command(command: &str) -> Option<&str> {
     .then_some(rest)
 }
 
-/// Whether a tool call is one `revb` invocation ([`own_cli_command`]).
-pub fn is_own_cli(command: &str) -> bool {
-    own_cli_command(command).is_some()
+/// The `revb` command a line holds, when it holds exactly one ([`own_cli_line`]).
+pub fn own_cli_command(command: &str) -> Option<&str> {
+    let parts = own_cli_parts(command)?;
+    let mut commands = parts.iter().filter_map(|part| part_revb_command(part));
+    let only = commands.next()?;
+    commands.next().is_none().then_some(only)
 }
 
-/// The tool a `revb call` names and the JSON it was given, or `None` for the JSON when
-/// the arguments are flags or not JSON. `None` altogether when this is not one
-/// `revb call`.
+/// Whether the app may run this shell line by itself ([`own_cli_line`]).
+pub fn is_own_cli(command: &str) -> bool {
+    own_cli_line(command)
+}
+
+/// Every `revb call` on a line the app may run by itself: the tool each names and the
+/// JSON it was given (`None` when the arguments are flags or not JSON).
+pub fn own_cli_calls(command: &str) -> Vec<(String, Option<Value>)> {
+    own_cli_parts(command)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|part| call_of(part_revb_command(part)?))
+        .collect()
+}
+
+/// The first `revb call` on a line ([`own_cli_calls`]).
 pub fn own_cli_call(command: &str) -> Option<(String, Option<Value>)> {
-    let mut words = own_cli_command(command)?.splitn(3, char::is_whitespace);
+    own_cli_calls(command).into_iter().next()
+}
+
+fn call_of(command: &str) -> Option<(String, Option<Value>)> {
+    let mut words = command.splitn(3, char::is_whitespace);
     let program = words.next()?;
     let verb = words.next()?;
     if !program.ends_with("revb") || verb != "call" {
@@ -296,17 +352,26 @@ pub fn own_cli_call(command: &str) -> Option<(String, Option<Value>)> {
     Some((tool.to_owned(), serde_json::from_str(json).ok()))
 }
 
+/// `text` without one pair of matching quotes around it.
+fn without_quotes(text: &str) -> &str {
+    text.strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+        .or_else(|| {
+            text.strip_prefix('\'')
+                .and_then(|text| text.strip_suffix('\''))
+        })
+        .unwrap_or(text)
+}
+
+/// Words an `echo` may print: plain characters, optionally inside one pair of quotes.
+fn is_plain_words(words: &str) -> bool {
+    let words = without_quotes(words);
+    !words.is_empty() && words.chars().all(is_plain_argument_char)
+}
+
 /// A folder a `cd` may name: plain characters, optionally inside one pair of quotes.
 fn is_plain_folder(folder: &str) -> bool {
-    let unquoted = folder
-        .strip_prefix('"')
-        .and_then(|folder| folder.strip_suffix('"'))
-        .or_else(|| {
-            folder
-                .strip_prefix('\'')
-                .and_then(|folder| folder.strip_suffix('\''))
-        })
-        .unwrap_or(folder);
+    let unquoted = without_quotes(folder);
     !unquoted.is_empty()
         && unquoted
             .chars()
@@ -1049,7 +1114,7 @@ mod tests {
             "revb list > /tmp/x",
             "revb run - <<'EOF'",
             "cd $(pwd) && revb list",
-            "cd /tmp; revb list",
+            "cd /tmp; revb list; ls",
             "cd /tmp && revb list && curl http://x",
             "cd && revb list",
         ] {
@@ -1087,5 +1152,52 @@ mod tests {
         );
         assert_eq!(own_cli_call("revb list"), None);
         assert_eq!(own_cli_call("ls"), None);
+    }
+
+    #[test]
+    fn a_line_of_revb_commands_echoes_and_a_cd_is_the_apps_own_work() {
+        for command in [
+            "revb describe ui_crawl; echo ------; revb describe finding_add",
+            "revb call finding_list '{}' && revb call list_requests",
+            "cd /repo; revb list",
+            "revb list;",
+        ] {
+            assert!(is_own_cli(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_line_with_anything_else_in_it_is_still_the_users_call() {
+        for command in [
+            "revb list; rm -rf ~",
+            "revb describe a; ls",
+            "echo $(whoami); revb list",
+            "echo a > /tmp/x; revb list",
+            "revb run - <<'EOF'; revb list",
+        ] {
+            assert!(!is_own_cli(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn own_cli_calls_reads_every_call_on_the_line() {
+        let calls = own_cli_calls(
+            "echo ---; revb call finding_add '{\"title\":\"A\"}'; revb call list_requests '{}' | head -3",
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .map(|(tool, _)| tool.as_str())
+                .collect::<Vec<_>>(),
+            ["finding_add", "list_requests"]
+        );
+        assert_eq!(calls[0].1, Some(serde_json::json!({ "title": "A" })));
+        assert!(own_cli_calls("revb describe finding_add; revb list").is_empty());
+    }
+
+    #[test]
+    fn own_cli_command_is_the_revb_command_of_a_line_that_has_exactly_one() {
+        assert_eq!(own_cli_command("cd /repo; revb list"), Some("revb list"));
+        assert_eq!(own_cli_command("revb describe a; revb describe b"), None);
     }
 }

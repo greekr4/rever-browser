@@ -13,7 +13,8 @@ while IFS= read -r line; do
   case "$line" in
     *AUTHED*'한 단어만'*) reply="PUBLIC" ;;
     *'scope_set('*) reply="[\\\"$SCAN_BENCH_ORIGIN/cart\\\"]" ;;
-    *'여러 탭이 열려 있다'*|*'path_probe('*|*'에스컬레이션 단계'*|*'Red Team 단일 엔드포인트'*) reply="0" ;;
+    *'finding_list · list_endpoints'*) reply="[]" ;;
+    *'이 페이지다'*|*'여러 탭이 열려 있다'*|*'path_probe('*|*'에스컬레이션 단계'*|*'Red Team 단일 엔드포인트'*) reply="0" ;;
   esac
   printf '%s\n' "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"$reply\"}}}"
   printf '%s\n' '{"type":"result","subtype":"success","stop_reason":"end_turn"}'
@@ -89,7 +90,19 @@ mod tests {
     #[test]
     fn workers_report_no_findings() {
         assert_eq!(answer("여러 탭이 열려 있다. browser_tabs"), "0");
+        assert_eq!(
+            answer("탭 3 이 이 페이지다(URL http://a.test/x). 그 탭만 다룬다."),
+            "0"
+        );
         assert_eq!(answer("Red Team 단일 엔드포인트 활성 프로브"), "0");
+    }
+
+    #[test]
+    fn collect_gets_an_empty_list() {
+        assert_eq!(
+            answer("finding_list · list_endpoints · list_requests 로 모은다"),
+            "[]"
+        );
     }
 
     #[test]

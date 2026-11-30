@@ -39,6 +39,72 @@ impl ToolDef {
             input_schema,
         }
     }
+
+    /// `name({ required: type, optional?: type })` on one line: the call as text.
+    /// For an agent that reaches the tools through a CLI, so has no schema in its
+    /// context and would spend a turn looking each one up.
+    pub fn signature(&self) -> String {
+        let no_properties = serde_json::Map::new();
+        let properties = self
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .unwrap_or(&no_properties);
+        let required: Vec<&str> = self
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut arguments: Vec<(bool, String)> = properties
+            .iter()
+            .map(|(name, schema)| {
+                let is_required = required.contains(&name.as_str());
+                let optional = if is_required { "" } else { "?" };
+                (
+                    is_required,
+                    format!("{name}{optional}: {}", argument_type(schema)),
+                )
+            })
+            .collect();
+        // A stable sort: the required arguments come first and keep their order.
+        arguments.sort_by_key(|(is_required, _)| !*is_required);
+        let arguments: Vec<String> = arguments
+            .into_iter()
+            .map(|(_, argument)| argument)
+            .collect();
+        match arguments.is_empty() {
+            true => format!("{}({{}})", self.name),
+            false => format!("{}({{ {} }})", self.name, arguments.join(", ")),
+        }
+    }
+}
+
+/// The type of one argument as the schema states it: its allowed values when it has
+/// an enum, `item[]` for an array.
+fn argument_type(schema: &Value) -> String {
+    let choices = schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|choice| format!("\"{choice}\""))
+        .collect::<Vec<_>>()
+        .join("|");
+    if !choices.is_empty() {
+        return choices;
+    }
+    if let Some(items) = schema.get("items") {
+        return format!("{}[]", argument_type(items));
+    }
+    schema
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("any")
+        .to_owned()
 }
 
 pub trait Tool: Send + Sync {
@@ -484,5 +550,33 @@ mod tests {
         let error = now(NoBrowser.evaluate("1 + 1")).unwrap_err();
         assert_eq!(error, unsupported("evaluate"));
         assert!(now(NoBrowser.cookies("https://a.test/")).is_err());
+    }
+
+    #[test]
+    fn signature_lists_the_required_arguments_first_with_their_types() {
+        let def = ToolDef::new(
+            "finding_add",
+            "Save a finding",
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "status": { "type": "string", "enum": ["candidate", "validated"] },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["title"]
+            }),
+        );
+        assert_eq!(
+            def.signature(),
+            "finding_add({ title: string, status?: \"candidate\"|\"validated\", tags?: string[], limit?: integer })"
+        );
+    }
+
+    #[test]
+    fn signature_of_a_tool_without_arguments_is_a_bare_call() {
+        let def = ToolDef::new("list", "List tools", json!({ "type": "object" }));
+        assert_eq!(def.signature(), "list({})");
     }
 }
