@@ -77,6 +77,15 @@ const DEFAULT_WORDLIST: &[&str] = &[
     "administrator/",
     "wp-admin/",
     "phpmyadmin/",
+    // Admin and internal API routes: no page links to them
+    "api/admin",
+    "api/admin/report",
+    "api/admin/users",
+    "api/admin/stats",
+    "api/v1/admin",
+    "admin/report",
+    "admin/stats",
+    "api/internal",
     // Sourcemap leaks
     "main.js.map",
     "app.js.map",
