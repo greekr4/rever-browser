@@ -1285,6 +1285,14 @@ mod tests {
     }
 
     #[gpui::test]
+    fn typed_keys_edit_the_url(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        stage.click("repeater-url");
+        stage.cx.simulate_keystrokes("end backspace backspace x");
+        assert_eq!(stage.active().url, "https://api.test/itex");
+    }
+
+    #[gpui::test]
     fn editing_header_value_and_name_changes_only_that_row(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         stage.click("repeater-header-value-1");
