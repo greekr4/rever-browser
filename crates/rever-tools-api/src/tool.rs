@@ -65,7 +65,11 @@ impl ToolDef {
                 let optional = if is_required { "" } else { "?" };
                 (
                     is_required,
-                    format!("{name}{optional}: {}", argument_type(schema)),
+                    format!(
+                        "{name}{optional}: {}{}",
+                        argument_type(schema),
+                        bounds(schema)
+                    ),
                 )
             })
             .collect();
@@ -79,6 +83,30 @@ impl ToolDef {
             true => format!("{}({{}})", self.name),
             false => format!("{}({{ {} }})", self.name, arguments.join(", ")),
         }
+    }
+}
+
+/// Where a number has to lie, as `1..200`, `1..` or `..5`; empty when the schema
+/// states no bound. An exclusive bound is shown as the first or last number it lets
+/// through.
+fn bounds(schema: &Value) -> String {
+    let number = |key: &str| schema.get(key).and_then(Value::as_f64);
+    let shown = |n: f64| {
+        if n.fract() == 0.0 {
+            (n as i64).to_string()
+        } else {
+            n.to_string()
+        }
+    };
+    let low = number("minimum").or_else(|| number("exclusiveMinimum").map(|n| n + 1.0));
+    let high = number("maximum").or_else(|| number("exclusiveMaximum").map(|n| n - 1.0));
+    match (low, high) {
+        (None, None) => String::new(),
+        (low, high) => format!(
+            " {}..{}",
+            low.map_or_else(String::new, shown),
+            high.map_or_else(String::new, shown)
+        ),
     }
 }
 
@@ -571,6 +599,29 @@ mod tests {
         assert_eq!(
             def.signature(),
             "finding_add({ title: string, status?: \"candidate\"|\"validated\", tags?: string[], limit?: integer })"
+        );
+    }
+
+    #[test]
+    fn signature_states_the_bounds_of_a_numbered_argument() {
+        let def = ToolDef::new(
+            "list_requests",
+            "List",
+            json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                    "size": { "type": "integer", "exclusiveMinimum": 0, "maximum": 60000 },
+                    "page": { "type": "integer", "minimum": 1 },
+                    "depth": { "type": "integer", "maximum": 5 },
+                    "ratio": { "type": "number", "minimum": 0.5, "maximum": 2 }
+                }
+            }),
+        );
+        assert_eq!(
+            def.signature(),
+            "list_requests({ limit?: integer 1..200, size?: integer 1..60000, page?: integer 1.., \
+             depth?: integer ..5, ratio?: number 0.5..2 })"
         );
     }
 
