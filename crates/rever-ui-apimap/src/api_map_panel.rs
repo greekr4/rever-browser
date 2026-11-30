@@ -352,6 +352,11 @@ pub fn clip(text: &str, n: usize) -> String {
 }
 
 /// 1234567 as "1,234,567".
+/// The dictionary key for `n` of something: English counts one apart from the rest.
+fn plural(n: usize, one: &'static str, many: &'static str) -> &'static str {
+    if n == 1 { one } else { many }
+}
+
 fn grouped(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -1021,7 +1026,7 @@ fn tree_row(
                 .saturating_sub(lay.nodes[row.owner].label.chars().count());
             let count = s
                 .lang
-                .t("apimap.endpoints")
+                .t(plural(leaves.len(), "apimap.endpoint", "apimap.endpoints"))
                 .replace("{n}", &grouped(leaves.len()));
             let room = budget.saturating_sub(count.chars().count() + 1);
             let squares = methods.iter().map(|m| method_color(m, t)).collect();
@@ -1236,7 +1241,7 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
         };
         let endpoints = s
             .lang
-            .t("apimap.endpoints")
+            .t(plural(host.endpoints, "apimap.endpoint", "apimap.endpoints"))
             .replace("{n}", &grouped(host.endpoints));
         let slab = div()
             .id(SharedString::from(format!("apimap-host:{}", host.key)))
@@ -1840,9 +1845,12 @@ impl Render for ApiMapPanel {
         };
         let hosts_text = self
             .lang
-            .t("apimap.hosts")
+            .t(plural(groups.len(), "apimap.host", "apimap.hosts"))
             .replace("{n}", &grouped(groups.len()));
-        let calls_text = self.lang.t("apimap.calls").replace("{n}", &grouped(calls));
+        let calls_text = self
+            .lang
+            .t(plural(calls, "apimap.call", "apimap.calls"))
+            .replace("{n}", &grouped(calls));
         let legend = METHODS.into_iter().map(|method| {
             div()
                 .flex()

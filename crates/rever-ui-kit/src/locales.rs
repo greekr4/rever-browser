@@ -6,6 +6,7 @@
 pub static STRINGS: &[(&str, &str, &str)] = &[
     ("agent.chat", "Chat", "채팅"),
     ("agent.terminal", "Terminal (CLI)", "터미널 (CLI)"),
+    ("apimap.call", "{n} call", "호출 {n}회"),
     ("apimap.calls", "{n} calls", "호출 {n}회"),
     ("apimap.col.calls", "Calls", "호출"),
     ("apimap.col.endpoint", "Endpoint", "엔드포인트"),
@@ -16,7 +17,9 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "No API calls yet. Browse the target site to fill the map.",
         "아직 API 호출이 없습니다. 대상 사이트를 둘러보면 지도가 채워집니다.",
     ),
+    ("apimap.endpoint", "{n} endpoint", "엔드포인트 {n}개"),
     ("apimap.endpoints", "{n} endpoints", "엔드포인트 {n}개"),
+    ("apimap.host", "{n} host", "호스트 {n}개"),
     ("apimap.hosts", "{n} hosts", "호스트 {n}개"),
     ("apimap.more", "{n}+", "{n}+"),
     ("apimap.moreHosts", "{n}+ hosts", "호스트 {n}+"),
