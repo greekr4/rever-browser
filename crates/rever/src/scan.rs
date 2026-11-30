@@ -19,8 +19,16 @@ use serde_json::Value;
 
 use crate::agent::{AgentEvent, AgentSession};
 
-/// The TypeScript pool cap (`MAX_PARALLEL = 8`).
+/// The TypeScript pool cap (`MAX_PARALLEL = 8`). Eight sessions at once hit the
+/// model API's rate limits in the 2026-11-25 measurement, so the pool gets narrower
+/// while that happens, down to this.
 const MAX_PARALLEL: usize = 8;
+const MIN_PARALLEL: usize = 2;
+/// How long the pool waits before starting the next worker after the model's API
+/// refused one for its rate limit.
+const API_BACKOFF: Duration = Duration::from_secs(20);
+/// Workers a page or an endpoint gets when the model's API cuts one off.
+const WORKER_TRIES: u8 = 2;
 const LOG_CAP: usize = 500;
 /// How long a tab worker may run before the scan stops it. The Electron app
 /// capped these at 6 minutes; the 2026-11-11 measurement (see
@@ -626,6 +634,30 @@ pub struct ScanTab {
     pub findings: u32,
 }
 
+/// A page or an endpoint waiting for its worker, with the number of workers that
+/// were cut off on it before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Job {
+    url: String,
+    attempts: u8,
+}
+
+impl Job {
+    fn new(url: String) -> Self {
+        Self { url, attempts: 0 }
+    }
+}
+
+/// Whether the model's API refused a worker for its rate limit (429) or was too busy
+/// (529): what the CLI gives up with once its own retries are spent.
+fn is_rate_limited(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("429")
+        || error.contains("529")
+        || error.contains("rate limit")
+        || error.contains("overloaded")
+}
+
 /// A phase's turn outcome, distilled.
 struct TurnOutcome {
     final_text: String,
@@ -638,9 +670,14 @@ struct Turn {
     label: Option<String>,
     /// The page URL this worker owns a tab for (page workers only).
     url: Option<String>,
+    /// What the worker is on, so a second one can take over when the first is cut off.
+    job: Option<Job>,
     outcome: TurnOutcome,
     failed: Option<String>,
     done: bool,
+    /// The scan ended this turn itself (its time cap, or the user's stop). That is not
+    /// the model's API failing, so it is neither a warning nor worth another worker.
+    stopped: bool,
     started: Instant,
     /// Only the pooled workers are capped; the sequential phases are not.
     limit: Option<Duration>,
@@ -648,12 +685,14 @@ struct Turn {
 
 impl Turn {
     /// Spawn, send the prompt, and add the turn to the pool.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_into(
         pool: &mut Vec<Turn>,
         spawn: &mut Spawner,
         prompt: &str,
         label: Option<String>,
         url: Option<String>,
+        job: Option<Job>,
         limit: Option<Duration>,
     ) -> Result<(), String> {
         let mut session = spawn(prompt)?;
@@ -662,12 +701,14 @@ impl Turn {
             session: Some(session),
             label,
             url,
+            job,
             outcome: TurnOutcome {
                 final_text: String::new(),
                 finding_adds: 0,
             },
             failed: None,
             done: false,
+            stopped: false,
             started: Instant::now(),
             limit,
         });
@@ -691,6 +732,7 @@ impl Turn {
         let secs = self.limit.map_or(0, |limit| limit.as_secs());
         self.session = None;
         self.failed = Some(format!("{secs}초 시간 상한 — 워커를 중단했다"));
+        self.stopped = true;
         self.done = true;
         Some(secs)
     }
@@ -737,10 +779,18 @@ pub struct ScanRun {
     turn: Option<Turn>,
     /// The parallel pool (workers / endpoint probes).
     pool: Vec<Turn>,
-    queue: VecDeque<String>,
+    queue: VecDeque<Job>,
     links: Vec<String>,
     opened: Vec<String>,
     pub findings: u32,
+    /// Phases and workers that did not do what they were for, so a scan that
+    /// quietly did nothing does not read as a clean one.
+    pub warnings: u32,
+    /// Workers running at once. Starts at [`MAX_PARALLEL`]; it is halved while the
+    /// model's API refuses workers for rate limits.
+    parallel: usize,
+    /// No worker is started before this: a moment of quiet after the API said no.
+    pause_until: Option<Instant>,
     pub report: String,
     pub log: Vec<ScanLine>,
     /// One tile per opened tab: what its worker is doing (the tab grid).
@@ -778,6 +828,9 @@ impl ScanRun {
             links: Vec::new(),
             opened: Vec::new(),
             findings: 0,
+            warnings: 0,
+            parallel: MAX_PARALLEL,
+            pause_until: None,
             report: String::new(),
             log: Vec::new(),
             tabs: Vec::new(),
@@ -828,8 +881,24 @@ impl ScanRun {
         };
         turn.session = None;
         turn.failed = Some("사용자가 워커를 중단했다".to_owned());
+        turn.stopped = true;
         turn.done = true;
         true
+    }
+
+    /// Something went wrong that the scan can report but not fix: a warning, said
+    /// on stderr with the session's own error when it has one.
+    fn unanswered(&mut self, phase: &str, failure: Option<String>) {
+        self.warnings += 1;
+        self.trace(format!(
+            "warning {phase}: {}",
+            failure.unwrap_or_else(|| "the session gave no usable answer".to_owned())
+        ));
+    }
+
+    /// Why the phase's turn ended early, when it did. Asked before the turn is taken.
+    fn turn_failure(&self) -> Option<String> {
+        self.turn.as_ref()?.failed.clone()
     }
 
     /// One line on stderr for whoever runs the scan unattended (the workbench
@@ -959,17 +1028,26 @@ impl ScanRun {
         let turn_done = self.turn.as_ref().is_some_and(|turn| turn.done);
         match &self.phase {
             Phase::Auth if turn_done => {
+                let failure = self.turn_failure();
                 let text = self.take_turn_text();
                 let authed = text.contains("AUTHED") && !text.contains("PUBLIC");
+                // Neither word means the session was refused its tools or died. Said
+                // as that, or a scan that never logged in reads as a site without a login.
+                let answered = text.contains("AUTHED") || text.contains("PUBLIC");
                 self.log(
                     LineKind::Phase,
                     if authed {
                         "인증 세션 확보됨"
-                    } else {
+                    } else if answered {
                         "인증 게이트 없음 (공개 스캔)"
+                    } else {
+                        "인증 확인 실패 (공개 스캔으로 진행)"
                     },
                     None,
                 );
+                if !answered {
+                    self.unanswered("auth", failure);
+                }
                 if authed && self.intensity == "full" {
                     // A second identity is what confirms BOLA/IDOR: anonymous is
                     // denied, but can a different tenant read the owner's object?
@@ -985,23 +1063,39 @@ impl ScanRun {
                 }
             }
             Phase::AltTenant if turn_done => {
+                let failure = self.turn_failure();
                 let text = self.take_turn_text();
                 let ready = text.contains("ALT_READY") && !text.contains("NO_ALT");
+                let answered = ready || text.contains("NO_ALT");
                 self.log(
                     LineKind::Phase,
                     if ready {
                         "공격자 테넌트 준비됨 — idor_probe 교차 검증 가능"
-                    } else {
+                    } else if answered {
                         "대체 테넌트 없음 (IDOR 은 후보로 남음)"
+                    } else {
+                        "대체 테넌트 등록 실패 (IDOR 은 후보로 남음)"
                     },
                     None,
                 );
+                if !answered {
+                    self.unanswered("alt-tenant", failure);
+                }
                 self.start_discovery(spawn);
             }
             Phase::Discovery if turn_done => {
+                let failure = self.turn_failure();
                 let text = self.take_turn_text();
                 let site = scope_key(&self.target).unwrap_or_default();
                 self.links = parse_links(&text, &site, self.pages as usize);
+                if self.links.is_empty() {
+                    if failure.is_some() || !text.contains('[') {
+                        self.unanswered("discovery", failure);
+                    }
+                    // Whatever came back, the page the scan started on deserves a worker:
+                    // with no page there is no worker, and so no scan at all.
+                    self.links = vec![self.target.clone()];
+                }
                 self.log(
                     LineKind::Phase,
                     format!("검사할 페이지 {}개", self.links.len()),
@@ -1021,7 +1115,7 @@ impl ScanRun {
                 self.enter_workers(spawn, &mut actions);
             }
             Phase::Workers => {
-                self.pump_pool(spawn, &mut actions);
+                self.pump_pool(spawn);
                 if self.pool.is_empty() && self.queue.is_empty() {
                     if self.intensity == "readonly" {
                         self.start_report();
@@ -1034,16 +1128,20 @@ impl ScanRun {
                 }
             }
             Phase::ProbeCollect if turn_done => {
+                let failure = self.turn_failure();
                 let text = self.take_turn_text();
                 let site = scope_key(&self.target).unwrap_or_default();
                 let mut endpoints = parse_endpoints(&text, &site, 30);
                 endpoints = merge_query_endpoints(endpoints, &self.links, 30);
+                if endpoints.is_empty() && (failure.is_some() || !text.contains('[')) {
+                    self.unanswered("collect", failure);
+                }
                 self.log(
                     LineKind::Phase,
                     format!("활성 프로브 대상 {}개", endpoints.len()),
                     None,
                 );
-                self.queue = endpoints.into();
+                self.queue = endpoints.into_iter().map(Job::new).collect();
                 self.phase = Phase::ProbeWorkers;
                 self.trace("phase probe");
                 // Hidden-path sweep, redteam only: one deterministic worker.
@@ -1058,6 +1156,7 @@ impl ScanRun {
                         &prompt,
                         Some("scan".into()),
                         None,
+                        None,
                         Some(PROBE_DEADLINE),
                     ) {
                         self.log(LineKind::Error, error, None);
@@ -1065,7 +1164,7 @@ impl ScanRun {
                 }
             }
             Phase::ProbeWorkers => {
-                self.pump_pool(spawn, &mut actions);
+                self.pump_pool(spawn);
                 if self.pool.is_empty() && self.queue.is_empty() {
                     if self.intensity == "full" && self.aggressive {
                         self.log(LineKind::Phase, "에스컬레이션 — 임팩트 증명", None);
@@ -1078,7 +1177,11 @@ impl ScanRun {
                 }
             }
             Phase::Escalate if turn_done => {
+                let failure = self.turn_failure();
                 self.take_turn_text();
+                if let Some(failure) = failure {
+                    self.unanswered("escalate", Some(failure));
+                }
                 self.start_report();
             }
             Phase::Failed(_) | Phase::Done => {}
@@ -1087,41 +1190,87 @@ impl ScanRun {
         actions
     }
 
-    /// Keep the pool at MAX_PARALLEL; reap finished workers.
-    fn pump_pool(&mut self, spawn: &mut Spawner, _actions: &mut [ScanAction]) {
+    /// Take out the workers that ended. One the model's API cut off before it could
+    /// look at its page gets another worker, and the pool then runs narrower.
+    fn reap_pool(&mut self) {
         let mut keep = Vec::new();
         for turn in std::mem::take(&mut self.pool) {
-            if turn.done {
-                if let Some(error) = turn.failed.clone() {
-                    self.log(LineKind::Error, error, turn.label.clone());
-                }
-                self.findings += turn.outcome.finding_adds;
-                if let Some(url) = &turn.url {
-                    self.trace(format!(
-                        "worker done {} findings={}{}",
-                        turn.label.as_deref().unwrap_or("scan"),
-                        turn.outcome.finding_adds,
-                        if turn.failed.is_some() { " failed" } else { "" }
-                    ));
-                    self.mark_tile(
-                        url,
-                        if turn.failed.is_some() {
-                            TabStatus::Failed
-                        } else {
-                            TabStatus::Done
-                        },
-                        turn.outcome.finding_adds,
-                    );
-                }
-            } else {
+            if !turn.done {
                 keep.push(turn);
+                continue;
+            }
+            let label = turn.label.clone();
+            let failed = turn.failed.clone();
+            let again = turn
+                .job
+                .clone()
+                .filter(|job| job.attempts + 1 < WORKER_TRIES && failed.is_some() && !turn.stopped);
+            let named = label.as_deref().unwrap_or("scan");
+            if let Some(error) = &failed {
+                if turn.stopped {
+                    // The scan's own time cap, or the user's stop: said, not counted.
+                    self.log(LineKind::Error, error.clone(), label.clone());
+                } else {
+                    self.warnings += 1;
+                    self.trace(format!("warning worker {named}: {error}"));
+                    match &again {
+                        Some(job) => {
+                            self.slow_down(error);
+                            self.log(
+                                LineKind::Phase,
+                                format!("워커가 중단돼 다시 시작한다 ({named})"),
+                                label.clone(),
+                            );
+                            self.queue.push_back(Job {
+                                attempts: job.attempts + 1,
+                                ..job.clone()
+                            });
+                        }
+                        None => self.log(LineKind::Error, error.clone(), label.clone()),
+                    }
+                }
+            }
+            self.findings += turn.outcome.finding_adds;
+            if let Some(url) = &turn.url {
+                self.trace(format!(
+                    "worker done {named} findings={}{}",
+                    turn.outcome.finding_adds,
+                    if turn.failed.is_some() { " failed" } else { "" }
+                ));
+                // A page that gets another worker is back to waiting for one.
+                let status = if failed.is_none() {
+                    TabStatus::Done
+                } else if again.is_some() {
+                    TabStatus::Opening
+                } else {
+                    TabStatus::Failed
+                };
+                self.mark_tile(url, status, turn.outcome.finding_adds);
             }
         }
         self.pool = keep;
-        while self.pool.len() < MAX_PARALLEL {
-            let Some(url) = self.queue.pop_front() else {
+    }
+
+    /// After the model's API cut a worker off: a moment of quiet, and fewer workers
+    /// at once when it said why.
+    fn slow_down(&mut self, error: &str) {
+        self.pause_until = Some(Instant::now() + API_BACKOFF);
+        if is_rate_limited(error) {
+            self.parallel = (self.parallel / 2).max(MIN_PARALLEL);
+        }
+    }
+
+    /// Keep the pool at its size, once the pause after an API refusal is over.
+    fn pump_pool(&mut self, spawn: &mut Spawner) {
+        self.reap_pool();
+        if self.pause_until.is_some_and(|until| Instant::now() < until) {
+            return;
+        }
+        while self.pool.len() < self.parallel {
+            let Some(job) = self.queue.pop_front() else {
                 break;
             };
+            let url = &job.url;
             let limit = Some(if self.phase == Phase::ProbeWorkers {
                 PROBE_DEADLINE
             } else {
@@ -1148,8 +1297,8 @@ impl ScanRun {
                 )
             } else {
                 (
-                    worker_prompt(&url, self.intensity == "full", self.aggressive),
-                    Some(short_tag(&url)),
+                    worker_prompt(url, self.intensity == "full", self.aggressive),
+                    Some(short_tag(url)),
                 )
             };
             let owned_tab = if self.phase == Phase::ProbeWorkers {
@@ -1163,14 +1312,15 @@ impl ScanRun {
                 &prompt,
                 label.clone(),
                 owned_tab.clone(),
+                Some(job),
                 limit,
             ) {
                 Ok(()) => {
+                    self.trace(format!(
+                        "worker start {}",
+                        label.as_deref().unwrap_or("scan")
+                    ));
                     if let Some(url) = &owned_tab {
-                        self.trace(format!(
-                            "worker start {}",
-                            label.as_deref().unwrap_or("scan")
-                        ));
                         self.mark_tile(url, TabStatus::Inspecting, 0);
                     }
                 }
@@ -1226,7 +1376,7 @@ impl ScanRun {
                 findings: 0,
             });
         }
-        self.queue = self.links.clone().into();
+        self.queue = self.links.clone().into_iter().map(Job::new).collect();
         self.log(
             LineKind::Phase,
             format!("탭 {}개 병렬 점검", self.queue.len()),
@@ -1236,7 +1386,7 @@ impl ScanRun {
         // Workers can start before the tabs attach; their first browser_tabs
         // call just won't see them yet — they retry by listing again.
         self.phase = Phase::Workers;
-        self.pump_pool(spawn, actions);
+        self.pump_pool(spawn);
     }
 
     /// Enter the report phase: the next pump asks the app for the report.
@@ -1252,12 +1402,20 @@ impl ScanRun {
         match report {
             Ok(report) => {
                 self.report = report;
+                let warnings = if self.warnings > 0 {
+                    format!(" (경고 {}건)", self.warnings)
+                } else {
+                    String::new()
+                };
                 self.log(
                     LineKind::Phase,
-                    format!("완료 — 발견 {}건", self.findings),
+                    format!("완료 — 발견 {}건{warnings}", self.findings),
                     None,
                 );
-                self.trace(format!("done findings={}", self.findings));
+                self.trace(format!(
+                    "done findings={} warnings={}",
+                    self.findings, self.warnings
+                ));
                 self.phase = Phase::Done;
             }
             Err(error) => {
@@ -1284,6 +1442,8 @@ impl ScanRun {
                     done: false,
                     started: Instant::now(),
                     limit: None,
+                    job: None,
+                    stopped: false,
                 };
                 if let Some(session) = turn.session.as_mut() {
                     let _ = session.send(prompt);
@@ -1469,7 +1629,29 @@ mod tests {
             done: false,
             started,
             limit,
+            job: None,
+            stopped: false,
         }
+    }
+
+    /// A pooled worker that ended with `error` after `attempts` earlier workers.
+    fn failed_turn(url: &str, attempts: u8, error: &str) -> Turn {
+        let mut turn = turn_with(Some(WORKER_DEADLINE), Instant::now());
+        turn.url = Some(url.to_owned());
+        turn.job = Some(Job {
+            url: url.to_owned(),
+            attempts,
+        });
+        turn.failed = Some(error.to_owned());
+        turn.done = true;
+        turn
+    }
+
+    fn queued(scan: &ScanRun) -> Vec<(String, u8)> {
+        scan.queue
+            .iter()
+            .map(|job| (job.url.clone(), job.attempts))
+            .collect()
     }
 
     fn run_with_workers(urls: &[&str]) -> ScanRun {
@@ -1581,7 +1763,10 @@ mod tests {
         let mut scan = ScanRun::new("http://a.test/", 4, "readonly");
         scan.phase = Phase::Report;
         scan.findings = 3;
+        scan.warnings = 2;
         let actions = scan.set_report(Ok("# report".to_owned()));
+        // A scan with warnings does not end on a clean "done".
+        assert_eq!(scan.log.last().unwrap().text, "완료 — 발견 3건 (경고 2건)");
         assert_eq!(
             (scan.report.as_str(), scan.running(), scan.phase),
             ("# report", false, Phase::Done)
@@ -1598,5 +1783,94 @@ mod tests {
             scan.phase,
             Phase::Failed("the store is unreadable".to_owned())
         );
+    }
+
+    #[test]
+    fn an_unanswered_phase_is_a_warning() {
+        let mut scan = ScanRun::new("http://a.test/", 4, "readonly");
+        scan.unanswered("auth", None);
+        scan.unanswered("discovery", Some("API Error: 429".to_owned()));
+        assert_eq!(scan.warnings, 2);
+    }
+
+    #[test]
+    fn a_worker_the_api_cut_off_gets_another_and_the_pool_slows_down() {
+        let mut scan = run_with_workers(&[]);
+        scan.tabs = vec![ScanTab {
+            url: "http://a.test/one".into(),
+            status: TabStatus::Inspecting,
+            findings: 0,
+        }];
+        scan.pool = vec![failed_turn(
+            "http://a.test/one",
+            0,
+            "API Error: Request rejected (429) · [1302][Rate limit reached]",
+        )];
+        scan.reap_pool();
+        assert_eq!(
+            queued(&scan),
+            [("http://a.test/one".to_owned(), 1)],
+            "the page is queued for one more worker"
+        );
+        assert_eq!(scan.tabs[0].status, TabStatus::Opening);
+        assert_eq!(scan.warnings, 1);
+        assert_eq!(scan.parallel, MAX_PARALLEL / 2);
+        assert!(scan.pause_until.is_some());
+    }
+
+    #[test]
+    fn a_second_cut_off_worker_is_the_last_one() {
+        let mut scan = run_with_workers(&[]);
+        scan.tabs = vec![ScanTab {
+            url: "http://a.test/one".into(),
+            status: TabStatus::Inspecting,
+            findings: 0,
+        }];
+        scan.pool = vec![failed_turn("http://a.test/one", 1, "API Error: 429")];
+        scan.reap_pool();
+        assert!(scan.queue.is_empty());
+        assert_eq!(scan.tabs[0].status, TabStatus::Failed);
+        assert_eq!(scan.warnings, 1);
+    }
+
+    #[test]
+    fn a_worker_the_scan_stopped_is_not_started_again_and_is_not_a_warning() {
+        let mut scan = run_with_workers(&[]);
+        scan.tabs = vec![ScanTab {
+            url: "http://a.test/one".into(),
+            status: TabStatus::Inspecting,
+            findings: 0,
+        }];
+        let mut stopped = failed_turn("http://a.test/one", 0, "360초 시간 상한 — 워커를 중단했다");
+        stopped.stopped = true;
+        scan.pool = vec![stopped];
+        scan.reap_pool();
+        assert!(scan.queue.is_empty());
+        assert_eq!(scan.tabs[0].status, TabStatus::Failed);
+        assert_eq!(scan.warnings, 0);
+    }
+
+    #[test]
+    fn a_cut_off_worker_with_another_cause_keeps_the_pool_size() {
+        let mut scan = run_with_workers(&[]);
+        scan.pool = vec![failed_turn(
+            "http://a.test/one",
+            0,
+            "Claude Code turn failed: max_turns",
+        )];
+        scan.reap_pool();
+        assert_eq!(scan.parallel, MAX_PARALLEL);
+        assert_eq!(queued(&scan).len(), 1);
+    }
+
+    #[test]
+    fn rate_limits_are_recognized_by_their_status_and_words() {
+        assert!(is_rate_limited(
+            "API Error: Request rejected (429) · [1302][Rate limit reached for requests]"
+        ));
+        assert!(is_rate_limited(
+            "API Error: 529 [1305][The service may be temporarily overloaded"
+        ));
+        assert!(!is_rate_limited("Claude Code turn failed: max_turns"));
     }
 }

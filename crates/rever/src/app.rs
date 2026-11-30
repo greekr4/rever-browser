@@ -3245,11 +3245,14 @@ impl Browser {
         ));
         self.redteam_running = true;
         self.redteam_log_open = true;
-        // A 1s tick so the stats row's elapsed clock moves between scan events.
+        // A 1s tick. It moves the stats row's clock between scan events, and it is what
+        // keeps the scan going when every session is silent: a worker's time cap and
+        // the pause after the model's API refused one are only kept by a pump.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let running = this.update(cx, |this, cx| {
+                    this.pump_scan(cx);
                     let running = this.redteam_running;
                     cx.notify();
                     running
