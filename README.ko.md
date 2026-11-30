@@ -9,11 +9,9 @@
 
 [English](./README.md)
 
-<video src="https://github.com/greekr4/rever-browser/raw/50ee4386b48ca3fea8600ba6d95a1708ee5aafe2/docs/media/hero.mp4" controls muted autoplay loop playsinline width="860">
-  <img src="./docs/media/hero.gif" alt="채팅 패널에서 물어보면 에이전트가 Perth 문서를 열고 실제 브라우저를 조종하며, API Map이 호출한 summary 요청을 보여주고 채팅이 그 응답을 설명한다" width="860" />
-</video>
+<a href="./docs/media/hero.mp4"><img src="./docs/media/hero.gif" alt="채팅 패널에서 물어보면 에이전트가 Perth 문서를 열고 실제 브라우저를 조종하며, API Map이 호출한 summary 요청을 보여주고 채팅이 그 응답을 설명한다" width="860" /></a>
 
-*채팅에 입력하면 에이전트가 페이지를 열고 실제 브라우저 탭을 직접 조종합니다. 채팅은 페이지의 summary API가 무엇을 돌려주는지 답하고, API Map은 그 요청을 보여줍니다. (영상이 재생되지 않으면 [GIF 폴백](./docs/media/hero.gif).)*
+*채팅에 입력하면 에이전트가 페이지를 열고 실제 브라우저 탭을 직접 조종합니다. 채팅은 페이지의 summary API가 무엇을 돌려주는지 답하고, API Map은 그 요청을 보여줍니다. (데모를 클릭하면 고화질 [MP4](./docs/media/hero.mp4)가 열립니다.)*
 
 </div>
 

@@ -9,11 +9,9 @@
 
 [한국어](./README.ko.md)
 
-<video src="https://github.com/greekr4/rever-browser/raw/50ee4386b48ca3fea8600ba6d95a1708ee5aafe2/docs/media/hero.mp4" controls muted autoplay loop playsinline width="860">
-  <img src="./docs/media/hero.gif" alt="You ask in the chat panel, the agent opens the Perth article and drives the real browser, then the API Map shows the summary request it called and the chat answers what it returns" width="860" />
-</video>
+<a href="./docs/media/hero.mp4"><img src="./docs/media/hero.gif" alt="You ask in the chat panel, the agent opens the Perth article and drives the real browser, then the API Map shows the summary request it called and the chat answers what it returns" width="860" /></a>
 
-*You type in the chat. The agent opens the page, drives the real browser tab, and reads the traffic it captured. The chat answers what the page's summary API returns, and the API Map shows that request. ([GIF fallback](./docs/media/hero.gif) if the video does not play.)*
+*You type in the chat. The agent opens the page, drives the real browser tab, and reads the traffic it captured. The chat answers what the page's summary API returns, and the API Map shows that request. (Click the demo for the full-quality [MP4](./docs/media/hero.mp4).)*
 
 </div>
 
