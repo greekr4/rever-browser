@@ -1,0 +1,10 @@
+[package]
+name = "scan-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Red Team workbench: runs the app's scan against a fixture with known weaknesses and scores it"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }

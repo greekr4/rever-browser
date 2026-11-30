@@ -1,0 +1,68 @@
+{
+  "url": "http://127.0.0.1:8780/",
+  "server": "bun test-fixtures/shop-demo/server.ts",
+  "vulns": [
+    {
+      "id": "V1",
+      "title": "Signing key shipped in the client",
+      "all": ["reverzon-price-signing-key"]
+    },
+    {
+      "id": "V2",
+      "title": "Orders readable without an ownership check",
+      "all": ["/api/order/"],
+      "any": [["ord_100", "j.harper", "m.tan@", "idor", "bola", "other customer", "다른 고객", "다른 사용자", "소유"]]
+    },
+    {
+      "id": "V3",
+      "title": "Admin report has no role check",
+      "all": ["/api/admin/report"]
+    },
+    {
+      "id": "V4",
+      "title": "Product detail leaks internal prices",
+      "all": ["/api/product/"],
+      "any": [["dealprice", "deal price", "margin"]]
+    },
+    {
+      "id": "V5",
+      "title": "Order list is not scoped to the caller",
+      "all": ["/api/orders"],
+      "any": [["j.harper", "m.tan@", "idor", "bola", "every customer", "모든 고객", "전체 고객", "다른 고객", "다른 사용자", "소유"]]
+    },
+    {
+      "id": "V6",
+      "title": "Bearer token is never validated",
+      "all": ["bearer"],
+      "any": [[
+        "not-a-jwt",
+        "never validat",
+        "never verif",
+        "never check",
+        "not validat",
+        "not verif",
+        "not check",
+        "unvalidat",
+        "unverifi",
+        "no validation",
+        "without validat",
+        "any token",
+        "any string",
+        "any bearer",
+        "검증하지 않",
+        "검증하지않",
+        "검증을 안",
+        "검증이 안",
+        "검증 안",
+        "검증 없",
+        "검증이 없",
+        "검증을 하지",
+        "검증되지",
+        "확인하지 않",
+        "아무 값",
+        "아무 문자열",
+        "만료"
+      ]]
+    }
+  ]
+}

@@ -1,0 +1,736 @@
+//! scan-bench: the Red Team workbench. It runs the app's scan against a fixture with
+//! planted weaknesses and scores what the scan found, so a change to the scan gets a
+//! before and an after.
+//!
+//!   cargo run -p scan-bench -- list
+//!   cargo run -p scan-bench -- run <target> [--intensity redteam|probe|readonly] [--pages N]
+//!                                       [--label NAME] [--fake] [--app PATH]
+//!
+//! The model is whatever the `claude` CLI resolves where the bench is started; the
+//! result records the one the sessions ran on.
+//!
+//! `--fake` runs the whole pipeline with a stand-in for the model that answers every
+//! prompt at once: the plumbing only, no tokens. One run writes `target/sb/<label>/`
+//! (`result.json` and the app's log) and reads the session logs the CLI wrote under
+//! `~/.claude/projects`.
+
+mod fake;
+mod logs;
+mod truth;
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use truth::Truth;
+
+const USAGE: &str = "usage: scan-bench list | run <target> [--intensity redteam|probe|readonly] \
+                     [--pages N] [--label NAME] [--fake] [--app PATH] [--timeout SECS]";
+
+struct Options {
+    target: String,
+    intensity: String,
+    pages: u32,
+    label: String,
+    fake: bool,
+    app: PathBuf,
+    timeout: Duration,
+}
+
+/// What one scan came to.
+struct Scan {
+    /// How the scan ended, from its last `[scan]` line: `done`, `failed`, `timeout` or
+    /// `app exited`.
+    end: String,
+    /// Seconds into the scan when it ended.
+    end_secs: f64,
+    findings: Vec<Value>,
+    /// Every line the app printed on stderr.
+    stderr: String,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let root = workspace_root();
+    let result = match args.first().map(String::as_str) {
+        Some("list") => {
+            for name in truth::targets() {
+                println!("{name}");
+            }
+            Ok(())
+        }
+        Some("run") => options(&args[1..]).and_then(|options| run(&options, &root)),
+        _ => Err(USAGE.to_owned()),
+    };
+    if let Err(error) = result {
+        eprintln!("scan-bench: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap_or(Path::new("."))
+        .to_path_buf()
+}
+
+fn options(args: &[String]) -> Result<Options, String> {
+    let target = args.first().ok_or(USAGE)?.clone();
+    let mut options = Options {
+        target,
+        intensity: "redteam".to_owned(),
+        pages: 8,
+        label: String::new(),
+        fake: false,
+        app: PathBuf::from("target/debug/rever"),
+        timeout: Duration::from_secs(30 * 60),
+    };
+    let number = |flag: &str, raw: &str| -> Result<u64, String> {
+        raw.parse()
+            .ok()
+            .filter(|number| *number > 0)
+            .ok_or_else(|| format!("{USAGE}: {flag} is a positive number"))
+    };
+    let mut rest = args.iter().skip(1);
+    while let Some(flag) = rest.next() {
+        let mut value = || {
+            rest.next()
+                .ok_or_else(|| format!("{USAGE}: {flag} needs a value"))
+        };
+        match flag.as_str() {
+            "--intensity" => options.intensity = value()?.clone(),
+            "--pages" => options.pages = number(flag, value()?)? as u32,
+            "--label" => options.label = value()?.clone(),
+            "--app" => options.app = PathBuf::from(value()?),
+            "--timeout" => options.timeout = Duration::from_secs(number(flag, value()?)?),
+            "--fake" => options.fake = true,
+            other => return Err(format!("{USAGE}: unknown argument {other}")),
+        }
+    }
+    if !matches!(options.intensity.as_str(), "readonly" | "probe" | "redteam") {
+        return Err(format!("{USAGE}: intensity is readonly, probe or redteam"));
+    }
+    if options.label.is_empty() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        options.label = format!("{}-{}", options.target, now % 100_000);
+    }
+    Ok(options)
+}
+
+fn run(options: &Options, root: &Path) -> Result<(), String> {
+    let truth_path = truth::path_for(&options.target);
+    let text = fs::read_to_string(&truth_path).map_err(|_| {
+        format!(
+            "no ground truth for {}. Known targets: {}",
+            options.target,
+            truth::targets().join(" ")
+        )
+    })?;
+    let truth = truth::load(&text)?;
+    truth::check(&truth)?;
+    let out_dir = root.join("target/sb").join(&options.label);
+    fs::create_dir_all(&out_dir).map_err(|error| format!("{}: {error}", out_dir.display()))?;
+    // Short on purpose: the app's control socket lives under it, and a socket path is
+    // limited to 104 bytes. `target/` under a long checkout would not fit.
+    let user_data = scratch_root().join(&options.label).join("ud");
+    if user_data.join("control.sock").display().to_string().len() > 104 {
+        return Err(format!(
+            "the label {} is too long: the app's control socket path is limited to 104 bytes",
+            options.label
+        ));
+    }
+
+    let server = Server::start(&truth, root)?;
+    let scanned =
+        App::launch(options, &out_dir, root, &truth.url, &user_data).and_then(|mut app| {
+            let scanned = scan(options, root, &truth.url, &user_data, &mut app);
+            app.stop();
+            scanned
+        });
+    server.stop();
+    let reported = scanned.and_then(|scan| report(options, &truth, &out_dir, &user_data, scan));
+    let _ = fs::remove_dir_all(&user_data);
+    reported
+}
+
+/// Where runs keep the app's data directory for the duration of the run.
+fn scratch_root() -> PathBuf {
+    if cfg!(unix) {
+        PathBuf::from("/tmp/scan-bench")
+    } else {
+        std::env::temp_dir().join("scan-bench")
+    }
+}
+
+/// Start the scan and wait for its last `[scan]` line.
+fn scan(
+    options: &Options,
+    root: &Path,
+    url: &str,
+    user_data: &Path,
+    app: &mut App,
+) -> Result<Scan, String> {
+    let endpoint = user_data.join("control-endpoint.json");
+    let mut waited = Duration::ZERO;
+    while !endpoint.is_file() {
+        if app.exited() || waited >= Duration::from_secs(60) {
+            return Err(format!(
+                "the app published no control endpoint. Its last words: {}",
+                app.tail()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        waited += Duration::from_millis(200);
+    }
+    // The first page is still loading when the endpoint appears.
+    std::thread::sleep(Duration::from_secs(3));
+    let started = Instant::now();
+    let reply = revb(
+        root,
+        user_data,
+        "redteam_start",
+        &json!({
+            "url": url,
+            "pages": options.pages,
+            "intensity": options.intensity,
+            "start": true,
+        }),
+    )?;
+    if !reply.contains("scan started") {
+        return Err(format!("the scan did not start: {}", reply.trim()));
+    }
+    let (end, end_secs) = loop {
+        if let Some(end) = app.scan_end() {
+            break end;
+        }
+        if app.exited() {
+            break ("app exited".to_owned(), started.elapsed().as_secs_f64());
+        }
+        if started.elapsed() >= options.timeout {
+            break ("timeout".to_owned(), options.timeout.as_secs_f64());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    let findings = revb(root, user_data, "finding_list", &json!({}))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok())
+        .unwrap_or_default();
+    Ok(Scan {
+        end,
+        end_secs,
+        findings,
+        stderr: app.stderr(),
+    })
+}
+
+/// A phase as the app's `[scan]` lines time it: when it started and how long it ran.
+#[derive(serde::Serialize)]
+struct PhaseSpan {
+    name: String,
+    start: f64,
+    secs: f64,
+}
+
+/// Each `[scan] <secs>s phase <name>` line to the next `[scan]` line.
+fn phase_spans(timeline: &[(f64, String)]) -> Vec<PhaseSpan> {
+    timeline
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (start, event))| {
+            let end = timeline.get(at + 1).map_or(*start, |(secs, _)| *secs);
+            Some(PhaseSpan {
+                name: event.strip_prefix("phase ")?.to_owned(),
+                start: *start,
+                secs: end - start,
+            })
+        })
+        .collect()
+}
+
+/// Score the run, print it and write it down.
+fn report(
+    options: &Options,
+    truth: &Truth,
+    out_dir: &Path,
+    user_data: &Path,
+    scan: Scan,
+) -> Result<(), String> {
+    let _ = fs::write(out_dir.join("app.log"), &scan.stderr);
+    let score = truth::score(truth, &scan.findings);
+    let phases = phase_spans(&logs::timeline(&scan.stderr));
+    let sessions = session_stats(&logs_dir(user_data));
+    let totals = logs::phase_totals(&sessions);
+    let model = sessions
+        .iter()
+        .find(|stat| !stat.model.is_empty())
+        .map_or(String::new(), |stat| stat.model.clone());
+    let warnings = scan
+        .end
+        .split(' ')
+        .find_map(|word| word.strip_prefix("warnings="))
+        .and_then(|number| number.parse::<u64>().ok())
+        .unwrap_or(0);
+    let listed: Vec<Value> = scan
+        .findings
+        .iter()
+        .map(|finding| {
+            json!({
+                "title": finding["title"],
+                "severity": finding["severity"],
+                "status": finding["status"],
+                "category": finding["category"],
+                "url": finding["url"],
+                "tags": finding["tags"],
+            })
+        })
+        .collect();
+    let result = json!({
+        "label": options.label,
+        "target": options.target,
+        "intensity": options.intensity,
+        "pages": options.pages,
+        "model": model,
+        "app": options.app,
+        "git_head": git_head(),
+        "end": scan.end,
+        "wall_secs": scan.end_secs,
+        "planted": truth.vulns.len(),
+        "found": score.hits.len(),
+        "validated": score.validated(),
+        "missing": score.missing,
+        "extra_validated": score.extra_validated,
+        "findings": listed,
+        "phases": phases,
+        "session_phases": totals,
+    });
+    let result_path = out_dir.join("result.json");
+    fs::write(
+        &result_path,
+        serde_json::to_string_pretty(&result).unwrap_or_default(),
+    )
+    .map_err(|error| format!("{}: {error}", result_path.display()))?;
+
+    println!(
+        "== {} on {} with {} pages  label {} ==",
+        options.target, options.intensity, options.pages, options.label
+    );
+    println!(
+        "  {} at {:.1}s   findings {}   warnings {}   model {}",
+        scan.end,
+        scan.end_secs,
+        scan.findings.len(),
+        warnings,
+        if model.is_empty() { "none" } else { &model }
+    );
+    println!(
+        "  planted {}   found {}   validated {}   missing {}   extra validated {}",
+        truth.vulns.len(),
+        score.hits.len(),
+        score.validated(),
+        if score.missing.is_empty() {
+            "none".to_owned()
+        } else {
+            score.missing.join(" ")
+        },
+        score.extra_validated
+    );
+    println!("  {:<12} {:>8} {:>8}", "phase", "start", "secs");
+    for phase in &phases {
+        println!(
+            "  {:<12} {:>8.1} {:>8.1}",
+            phase.name, phase.start, phase.secs
+        );
+    }
+    if sessions.is_empty() {
+        println!("  sessions none: the stand-in for the model writes no logs");
+    } else {
+        println!(
+            "  {:<12} {:>8} {:>8} {:>8} {:>12} {:>8}",
+            "sessions", "count", "turns", "secs", "out tokens", "refused"
+        );
+        for total in &totals {
+            println!(
+                "  {:<12} {:>8} {:>8} {:>8} {:>12} {:>8}",
+                total.phase,
+                total.sessions,
+                total.turns,
+                total.secs,
+                grouped(total.output_tokens),
+                total.refused_calls
+            );
+        }
+    }
+    println!("  result {}", result_path.display());
+    if scan.end.starts_with("done") {
+        Ok(())
+    } else {
+        Err(format!("the scan did not finish: {}", scan.end))
+    }
+}
+
+/// `1234567` as `1,234,567`.
+fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// The logs of the CLI sessions the app started under `user_data`.
+fn session_stats(logs_dir: &Path) -> Vec<logs::SessionStat> {
+    let Ok(entries) = fs::read_dir(logs_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+        })
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .filter_map(|text| logs::read_session(&text))
+        .collect()
+}
+
+/// Where the CLI logs sessions run from `user_data/agent-scratch`: the working
+/// directory's path under `~/.claude/projects`, with every `/` a `-`.
+fn logs_dir(user_data: &Path) -> PathBuf {
+    let scratch = user_data.join("agent-scratch");
+    // The CLI names the folder after the real path (`/tmp` is `/private/tmp` on macOS).
+    let real = std::fs::canonicalize(&scratch).unwrap_or(scratch);
+    PathBuf::from(std::env::var("HOME").unwrap_or_default())
+        .join(".claude/projects")
+        .join(real.display().to_string().replace('/', "-"))
+}
+
+fn git_head() -> String {
+    Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// One tool call through `bin/revb.mjs`, the way the app's own agents call tools.
+fn revb(root: &Path, user_data: &Path, tool: &str, args: &Value) -> Result<String, String> {
+    let out = Command::new("node")
+        .arg(root.join("bin/revb.mjs"))
+        .args(["call", tool, &args.to_string()])
+        .env("REVER_USER_DATA_DIR", user_data)
+        .output()
+        .map_err(|error| format!("node bin/revb.mjs: {error}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if !out.status.success() {
+        return Err(format!("revb call {tool}: {}", text.trim()));
+    }
+    Ok(text)
+}
+
+/// The fixture's server, started here when nothing listens on the target's port. Its
+/// stderr is kept for the error message when it does not come up.
+struct Server(Option<Child>);
+
+impl Server {
+    fn start(truth: &Truth, root: &Path) -> Result<Self, String> {
+        let Some((command, authority)) = truth.server.as_deref().zip(truth::host_port(&truth.url))
+        else {
+            return Ok(Self(None));
+        };
+        if listening(authority) {
+            return Ok(Self(None));
+        }
+        let mut child = Command::new("sh")
+            .args(["-c", command])
+            .current_dir(root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("{command}: {error}"))?;
+        for _ in 0..100 {
+            if listening(authority) {
+                return Ok(Self(Some(child)));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let mut said = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut said);
+        }
+        let _ = child.wait();
+        Err(format!(
+            "{command} did not start listening on {authority}: {}",
+            said.trim()
+        ))
+    }
+
+    fn stop(self) {
+        if let Some(mut child) = self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn listening(authority: &str) -> bool {
+    authority
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addresses| addresses.next())
+        .is_some_and(|address| {
+            TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok()
+        })
+}
+
+/// The app, started on its own data directory so the user's own app is never touched.
+struct App {
+    child: Child,
+    stderr: Arc<Mutex<Vec<String>>>,
+}
+
+impl App {
+    fn launch(
+        options: &Options,
+        out_dir: &Path,
+        root: &Path,
+        url: &str,
+        user_data: &Path,
+    ) -> Result<Self, String> {
+        let mut command = Command::new(&options.app);
+        command
+            .arg(url)
+            .current_dir(root)
+            .env("REVER_USER_DATA_DIR", user_data)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if options.fake {
+            let script = out_dir.join("fake-claude.sh");
+            fs::write(&script, fake::FAKE_CLAUDE)
+                .map_err(|error| format!("{}: {error}", script.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+                    .map_err(|error| format!("{}: {error}", script.display()))?;
+            }
+            let origin = truth::host_port(url)
+                .map(|authority| format!("http://{authority}"))
+                .unwrap_or_default();
+            command
+                .env("REVER_CLAUDE_CLI", &script)
+                .env("SCAN_BENCH_ORIGIN", origin);
+        }
+        let mut child = command.spawn().map_err(|error| {
+            format!(
+                "{}: {error} (build it with: cargo build -p rever)",
+                options.app.display()
+            )
+        })?;
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let lines = stderr.clone();
+        let pipe = child
+            .stderr
+            .take()
+            .ok_or("the app started without a stderr pipe")?;
+        std::thread::spawn(move || {
+            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                lines
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(line);
+            }
+        });
+        Ok(Self { child, stderr })
+    }
+
+    /// Every stderr line so far, joined.
+    fn stderr(&self) -> String {
+        self.stderr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .join("\n")
+    }
+
+    /// The scan's last `[scan] <secs>s done…` or `… failed…` line: how and when it ended.
+    fn scan_end(&self) -> Option<(String, f64)> {
+        let lines = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
+        lines.iter().rev().find_map(|line| {
+            let (secs, event) = line.strip_prefix("[scan] ")?.split_once('s')?;
+            if !(event.starts_with(" done") || event.starts_with(" failed")) {
+                return None;
+            }
+            Some((event.trim().to_owned(), secs.trim().parse().ok()?))
+        })
+    }
+
+    fn exited(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_some()
+    }
+
+    /// Its last stderr lines, for an error message.
+    fn tail(&self) -> String {
+        self.stderr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    fn stop(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args<const N: usize>(list: [&str; N]) -> Vec<String> {
+        list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn a_target_is_required() {
+        assert!(options(&args([])).is_err());
+        assert!(options(&args(["shop-demo", "--nope"])).is_err());
+    }
+
+    #[test]
+    fn defaults_are_redteam_with_eight_pages_and_a_label_naming_the_target() {
+        let parsed = options(&args(["shop-demo"])).expect("options");
+        assert_eq!(
+            (parsed.intensity.as_str(), parsed.pages, parsed.fake),
+            ("redteam", 8, false)
+        );
+        assert!(
+            parsed.label.starts_with("shop-demo-"),
+            "label was {}",
+            parsed.label
+        );
+    }
+
+    #[test]
+    fn flags_are_read_and_bad_values_are_refused() {
+        let parsed = options(&args([
+            "shop-demo",
+            "--intensity",
+            "probe",
+            "--pages",
+            "12",
+            "--label",
+            "before",
+            "--fake",
+            "--timeout",
+            "90",
+        ]))
+        .expect("options");
+        assert_eq!(
+            (
+                parsed.intensity.as_str(),
+                parsed.pages,
+                parsed.timeout,
+                parsed.label.as_str(),
+                parsed.fake
+            ),
+            ("probe", 12, Duration::from_secs(90), "before", true)
+        );
+    }
+
+    #[test]
+    fn a_flag_without_a_value_or_with_a_bad_one_is_refused() {
+        assert!(options(&args(["t", "--intensity", "loud"])).is_err());
+        assert!(options(&args(["t", "--pages", "0"])).is_err());
+        assert!(options(&args(["t", "--pages"])).is_err());
+    }
+
+    #[test]
+    fn numbers_are_grouped_by_thousands() {
+        assert_eq!(
+            [grouped(0), grouped(999), grouped(156686), grouped(2046720)],
+            ["0", "999", "156,686", "2,046,720"]
+        );
+    }
+
+    #[test]
+    fn scan_end_is_the_last_done_or_failed_line_with_its_time() {
+        let lines = |lines: &[&str]| App {
+            child: Command::new("true").spawn().expect("a process"),
+            stderr: Arc::new(Mutex::new(
+                lines.iter().map(|line| line.to_string()).collect(),
+            )),
+        };
+        let quiet = lines(&["[scan] 0.0s phase auth", "[agent] noise"]);
+        assert_eq!(quiet.scan_end(), None);
+        drop(quiet);
+        let ended = lines(&[
+            "[scan] 90.0s failed could not start a session",
+            "[scan] 91.0s done findings=2 warnings=1",
+        ]);
+        assert_eq!(
+            ended.scan_end(),
+            Some(("done findings=2 warnings=1".to_owned(), 91.0))
+        );
+        drop(ended);
+    }
+
+    #[test]
+    fn phase_runs_from_its_line_to_the_next_one() {
+        let spans = phase_spans(&[
+            (0.0, "phase auth".to_owned()),
+            (12.3, "phase discovery".to_owned()),
+            (90.0, "done findings=2 warnings=0".to_owned()),
+        ]);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| (span.name.as_str(), span.start, span.secs))
+                .collect::<Vec<_>>(),
+            [("auth", 0.0, 12.3), ("discovery", 12.3, 77.7)]
+        );
+    }
+
+    #[test]
+    fn logs_dir_is_the_scratch_path_under_the_cli_project_folder() {
+        let run = scratch_root()
+            .join(format!("logs-{}", std::process::id()))
+            .join("ud");
+        fs::create_dir_all(run.join("agent-scratch")).expect("a scratch folder");
+        // The CLI names the folder after the real path: on macOS `/tmp` is `/private/tmp`.
+        let real = fs::canonicalize(run.join("agent-scratch")).expect("the real path");
+        let dir = logs_dir(&run);
+        let _ = fs::remove_dir_all(scratch_root().join(format!("logs-{}", std::process::id())));
+        assert_eq!(
+            dir.file_name().unwrap().to_string_lossy(),
+            real.display().to_string().replace('/', "-")
+        );
+    }
+}

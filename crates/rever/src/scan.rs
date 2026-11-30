@@ -833,6 +833,15 @@ impl ScanRun {
         true
     }
 
+    /// One line on stderr for whoever runs the scan unattended (the workbench
+    /// reads them): `[scan] <secs>s <event>`.
+    fn trace(&self, event: impl std::fmt::Display) {
+        eprintln!(
+            "[scan] {:.1}s {event}",
+            self.started.elapsed().as_secs_f64()
+        );
+    }
+
     fn log(&mut self, kind: LineKind, text: impl Into<String>, tab: Option<String>) {
         self.log.push(ScanLine {
             kind,
@@ -933,6 +942,7 @@ impl ScanRun {
         // 3. The very first pump starts the auth bootstrap.
         if self.phase == Phase::Auth && self.turn.is_none() && self.pool.is_empty() {
             self.log(LineKind::Phase, "인증 부트스트랩", None);
+            self.trace("phase auth");
             self.start_turn(
                 spawn,
                 &auth_prompt(&self.target, &throwaway_user(), &throwaway_pass()),
@@ -959,6 +969,7 @@ impl ScanRun {
                     // A second identity is what confirms BOLA/IDOR: anonymous is
                     // denied, but can a different tenant read the owner's object?
                     self.log(LineKind::Phase, "대체 테넌트 등록", None);
+                    self.trace("phase alt-tenant");
                     self.start_turn(
                         spawn,
                         &alt_tenant_prompt(&self.origin(), &throwaway_user(), &throwaway_pass()),
@@ -999,6 +1010,7 @@ impl ScanRun {
                         format!("범위 확장: {}", hosts.join(", ")),
                         None,
                     );
+                    self.trace("phase scope-add");
                     self.start_turn(spawn, &scope_add_prompt(&hosts));
                     self.phase = Phase::ScopeExpand;
                 } else {
@@ -1016,6 +1028,7 @@ impl ScanRun {
                         self.start_report(spawn);
                     } else {
                         self.log(LineKind::Phase, "엔드포인트 수집", None);
+                        self.trace("phase collect");
                         self.start_turn(spawn, &probe_collect_prompt());
                         self.phase = Phase::ProbeCollect;
                     }
@@ -1033,6 +1046,7 @@ impl ScanRun {
                 );
                 self.queue = endpoints.into();
                 self.phase = Phase::ProbeWorkers;
+                self.trace("phase probe");
                 // Hidden-path sweep, redteam only: one deterministic worker.
                 if self.intensity == "full" {
                     let origin = url::Url::parse(&self.target)
@@ -1056,6 +1070,7 @@ impl ScanRun {
                 if self.pool.is_empty() && self.queue.is_empty() {
                     if self.intensity == "full" && self.aggressive {
                         self.log(LineKind::Phase, "에스컬레이션 — 임팩트 증명", None);
+                        self.trace("phase escalate");
                         self.start_turn(spawn, &escalate_prompt());
                         self.phase = Phase::Escalate;
                     } else {
@@ -1079,6 +1094,7 @@ impl ScanRun {
                     format!("완료 — 발견 {}건", self.findings),
                     None,
                 );
+                self.trace(format!("done findings={}", self.findings));
                 self.phase = Phase::Done;
                 actions.push(ScanAction::CloseScanTabs);
             }
@@ -1098,6 +1114,12 @@ impl ScanRun {
                 }
                 self.findings += turn.outcome.finding_adds;
                 if let Some(url) = &turn.url {
+                    self.trace(format!(
+                        "worker done {} findings={}{}",
+                        turn.label.as_deref().unwrap_or("scan"),
+                        turn.outcome.finding_adds,
+                        if turn.failed.is_some() { " failed" } else { "" }
+                    ));
                     self.mark_tile(
                         url,
                         if turn.failed.is_some() {
@@ -1162,6 +1184,10 @@ impl ScanRun {
             ) {
                 Ok(()) => {
                     if let Some(url) = &owned_tab {
+                        self.trace(format!(
+                            "worker start {}",
+                            label.as_deref().unwrap_or("scan")
+                        ));
                         self.mark_tile(url, TabStatus::Inspecting, 0);
                     }
                 }
@@ -1192,6 +1218,7 @@ impl ScanRun {
             .map(|parsed| parsed.host_str().unwrap_or_default().to_owned())
             .unwrap_or_else(|_| self.target.clone());
         self.log(LineKind::Phase, format!("탐색 단계 — {site}"), None);
+        self.trace("phase discovery");
         self.start_turn(
             spawn,
             &discovery_prompt(&self.target, &scope_host, self.pages),
@@ -1222,6 +1249,7 @@ impl ScanRun {
             format!("탭 {}개 병렬 점검", self.queue.len()),
             None,
         );
+        self.trace("phase workers");
         // Workers can start before the tabs attach; their first browser_tabs
         // call just won't see them yet — they retry by listing again.
         self.phase = Phase::Workers;
@@ -1230,6 +1258,7 @@ impl ScanRun {
 
     fn start_report(&mut self, spawn: &mut Spawner) {
         self.log(LineKind::Phase, "보고서 작성", None);
+        self.trace("phase report");
         self.start_turn(spawn, &report_prompt(&self.target));
         self.phase = Phase::Report;
     }
@@ -1260,6 +1289,7 @@ impl ScanRun {
                 eprintln!("[scan] turn spawn failed: {error}");
                 self.log(LineKind::Error, error, None);
                 self.phase = Phase::Failed("세션을 시작하지 못했다".into());
+                self.trace("failed could not start a session");
             }
         }
     }
