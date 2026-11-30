@@ -408,18 +408,33 @@ pub fn permission_response(request_id: &str, answer: &Value, input: Option<&Valu
             .pointer("/outcome/optionId")
             .and_then(Value::as_str)
             .is_some_and(|id| id.starts_with("allow"));
-    let response = if allow {
-        let updated_input = input
-            .filter(|input| !input.is_null())
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        json!({ "behavior": "allow", "updatedInput": updated_input })
+    let updated_input = input
+        .filter(|input| !input.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if allow {
+        line(&json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": { "behavior": "allow", "updatedInput": updated_input }
+            }
+        }))
     } else {
-        json!({ "behavior": "deny", "message": "The user rejected this tool call." })
-    };
+        permission_denied(request_id, "The user rejected this tool call.")
+    }
+}
+
+/// The refusal of a tool call, with the reason the model is told.
+pub fn permission_denied(request_id: &str, reason: &str) -> String {
     line(&json!({
         "type": "control_response",
-        "response": { "subtype": "success", "request_id": request_id, "response": response }
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": { "behavior": "deny", "message": reason }
+        }
     }))
 }
 
@@ -753,6 +768,20 @@ mod tests {
             Some(&json!({})),
         ));
         assert_eq!(cancelled["response"]["response"]["behavior"], "deny");
+    }
+
+    #[test]
+    fn a_denial_carries_the_reason_it_was_given() {
+        let parse = |line: String| serde_json::from_str::<Value>(&line).unwrap();
+        let denied = parse(permission_denied("r4", "run one revb call"));
+        assert_eq!(
+            denied["response"],
+            json!({
+                "subtype": "success",
+                "request_id": "r4",
+                "response": { "behavior": "deny", "message": "run one revb call" }
+            })
+        );
     }
 
     // ── modelState ──
