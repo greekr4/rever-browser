@@ -354,18 +354,19 @@ fn report(
         println!("  sessions none: the stand-in for the model writes no logs");
     } else {
         println!(
-            "  {:<12} {:>8} {:>8} {:>8} {:>12} {:>8}",
-            "sessions", "count", "turns", "secs", "out tokens", "refused"
+            "  {:<12} {:>8} {:>8} {:>8} {:>12} {:>8} {:>5}",
+            "sessions", "count", "turns", "secs", "out tokens", "refused", "429"
         );
         for total in &totals {
             println!(
-                "  {:<12} {:>8} {:>8} {:>8} {:>12} {:>8}",
+                "  {:<12} {:>8} {:>8} {:>8} {:>12} {:>8} {:>5}",
                 total.phase,
                 total.sessions,
                 total.turns,
                 total.secs,
                 grouped(total.output_tokens),
-                total.refused_calls
+                total.refused_calls,
+                total.api_errors
             );
         }
     }

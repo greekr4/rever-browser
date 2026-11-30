@@ -4,6 +4,13 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
 
+/// What the app says when it refuses a tool call: the user's answer in a chat, and
+/// the scan's own rule.
+const REFUSED: [&str; 2] = [
+    "rejected this tool call",
+    "Not allowed in an unattended scan",
+];
+
 /// The scan's phases in order; a session's phase is read from its first prompt.
 pub const PHASES: &[&str] = &[
     "auth",
@@ -32,6 +39,8 @@ pub struct SessionStat {
     pub calls: u64,
     pub failed_calls: u64,
     pub refused_calls: u64,
+    /// Times the model's API refused to answer and the CLI had to retry.
+    pub api_errors: u64,
     pub model: String,
 }
 
@@ -46,6 +55,7 @@ pub struct PhaseTotal {
     pub secs: f64,
     pub failed_calls: u64,
     pub refused_calls: u64,
+    pub api_errors: u64,
 }
 
 /// Which phase a session belongs to, by the prompt that started it.
@@ -131,6 +141,10 @@ pub fn read_session(text: &str) -> Option<SessionStat> {
         if entry["isSidechain"] == true {
             continue;
         }
+        if entry["type"] == "system" && entry["subtype"] == "api_error" {
+            stat.api_errors += 1;
+            continue;
+        }
         if let Some(at) = entry["timestamp"].as_str().and_then(clock) {
             first.get_or_insert(at);
             last = Some(at);
@@ -169,7 +183,10 @@ pub fn read_session(text: &str) -> Option<SessionStat> {
                     if part["is_error"] == true {
                         stat.failed_calls += 1;
                     }
-                    if text_of(&part["content"]).contains("rejected this tool call") {
+                    if REFUSED
+                        .iter()
+                        .any(|refusal| text_of(&part["content"]).contains(refusal))
+                    {
                         stat.refused_calls += 1;
                     }
                 }
@@ -208,6 +225,7 @@ pub fn phase_totals(sessions: &[SessionStat]) -> Vec<PhaseTotal> {
                 .sum(),
             failed_calls: sum_by(|stat| stat.failed_calls),
             refused_calls: sum_by(|stat| stat.refused_calls),
+            api_errors: sum_by(|stat| stat.api_errors),
         }
     };
     let mut totals: Vec<PhaseTotal> = PHASES
@@ -285,16 +303,30 @@ mod tests {
         let text = [
             r#"{"type":"user","timestamp":"2026-11-25T08:29:40.000Z","message":{"content":[{"type":"text","text":"scope_set({ hosts: [\"a\"] })"}]}}"#.to_owned(),
             result("t1", "The user rejected this tool call.", true),
-            result("t2", "driving a tab by index is not supported", true),
-            result("t3", "ok", false),
+            result("t2", "Not allowed in an unattended scan. Run a tool as one", true),
+            result("t3", "driving a tab by index is not supported", true),
             result("t4", "ok", false),
+            result("t5", "ok", false),
         ]
         .join("\n");
         let stat = read_session(&text).expect("a session");
         assert_eq!(
             (stat.calls, stat.failed_calls, stat.refused_calls),
-            (0, 2, 1)
+            (0, 3, 2)
         );
+    }
+
+    #[test]
+    fn api_errors_the_cli_retried_are_counted() {
+        let text = [
+            r#"{"type":"user","timestamp":"2026-11-25T08:29:40.000Z","message":{"content":[{"type":"text","text":"scope_set({ hosts: [\"a\"] })"}]}}"#.to_owned(),
+            r#"{"type":"system","subtype":"api_error","error":{"message":"429","status":429},"retryAttempt":1}"#.to_owned(),
+            response("a", "2026-11-25T08:29:41.000Z", 1, r#"{"type":"text","text":"x"}"#),
+            r#"{"type":"system","subtype":"api_error","error":{"message":"429","status":429},"retryAttempt":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let stat = read_session(&text).expect("a session");
+        assert_eq!(stat.api_errors, 2);
     }
 
     #[test]
@@ -359,6 +391,7 @@ mod tests {
                 secs: 140.0,
                 failed_calls: 2,
                 refused_calls: 0,
+                api_errors: 0,
             }
         );
         assert_eq!(totals[3].turns, 28);

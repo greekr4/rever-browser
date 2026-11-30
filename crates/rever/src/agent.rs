@@ -66,7 +66,7 @@ fn scan_allows(command: &str) -> bool {
             let mut words = command.split_whitespace();
             if !matches!(
                 (words.next(), words.next()),
-                (Some("revb"), Some("call" | "list" | "describe"))
+                (Some("revb"), Some("call" | "list" | "describe" | "skill"))
             ) {
                 return false;
             }
@@ -660,6 +660,7 @@ mod tests {
         ));
         assert!(scan_allows("revb list"));
         assert!(scan_allows("revb describe finding_add"));
+        assert!(scan_allows("revb skill"));
         assert!(!scan_allows("revb run - <<'EOF'"));
         assert!(!scan_allows("revb run script.mjs"));
         assert!(!scan_allows("/opt/homebrew/bin/revb call list_requests"));

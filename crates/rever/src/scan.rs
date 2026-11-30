@@ -262,24 +262,93 @@ pub fn merge_query_endpoints(endpoints: Vec<String>, links: &[String], cap: usiz
         .collect()
 }
 
-/// Hosts the app actually talked to on this site's connections — the store
-/// opens the follow-up scope for them deterministically.
-pub fn connected_hosts(requests: &[String], site: &str) -> Vec<String> {
-    let mut hosts = std::collections::BTreeSet::new();
-    for url in requests {
-        if scope_key(url).as_deref() != Some(site) {
-            continue;
-        }
-        if let Some(host) = url
-            .split("://")
-            .nth(1)
-            .and_then(|rest| rest.split(['/']).next())
-            .map(str::to_owned)
-        {
-            hosts.insert(host);
+/// What the scan needs to know about one request in the traffic store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedRequest {
+    pub url: String,
+    pub method: String,
+    pub status: Option<u16>,
+    pub request_id: String,
+}
+
+impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
+    fn from(request: &rever_core::traffic::StoredRequest) -> Self {
+        Self {
+            url: request.url.clone(),
+            method: request.method.clone(),
+            status: request.status,
+            request_id: request.request_id.clone(),
         }
     }
-    hosts.into_iter().collect()
+}
+
+/// Hosts the app actually talked to on this site's connections — the store
+/// opens the follow-up scope for them deterministically.
+pub fn connected_hosts<'a>(urls: impl IntoIterator<Item = &'a str>, site: &str) -> Vec<String> {
+    urls.into_iter()
+        .filter(|url| scope_key(url).as_deref() == Some(site))
+        .filter_map(|url| {
+            url.split("://")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+                .map(str::to_owned)
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// The captured requests that are an endpoint: the same URL, or else the same path
+/// and method. A successful one comes first; at most four.
+pub fn captures_of<'a>(
+    method: &str,
+    url: &str,
+    captured: &'a [CapturedRequest],
+) -> Vec<&'a CapturedRequest> {
+    let of_method = captured
+        .iter()
+        .filter(|request| request.method.eq_ignore_ascii_case(method));
+    let mut found: Vec<&CapturedRequest> = if of_method.clone().any(|request| request.url == url) {
+        of_method.filter(|request| request.url == url).collect()
+    } else {
+        of_method
+            .filter(|request| path_of(&request.url) == path_of(url))
+            .collect()
+    };
+    // A stable sort: the store's order stays within each group.
+    found.sort_by_key(|request| {
+        !request
+            .status
+            .is_some_and(|status| (200..300).contains(&status))
+    });
+    found.truncate(4);
+    found
+}
+
+/// The line of a probe prompt that names the captured requests of its endpoint. A
+/// probe works from a `requestId`, and in the 2026-11-30 run every probe spent its
+/// whole time looking for one.
+fn capture_note(method: &str, url: &str, captured: &[CapturedRequest]) -> String {
+    let found = captures_of(method, url, captured);
+    if found.is_empty() {
+        return "이 요청은 아직 캡처되지 않았다. 프로브 도구에 넘길 requestId 가 없으니 list_requests 로 같은 경로의 요청을 찾는다. 없으면 하는 수 없이 넘어간다.".to_owned();
+    }
+    let ids = found
+        .iter()
+        .map(|request| {
+            format!(
+                "{} (HTTP {})",
+                request.request_id,
+                request
+                    .status
+                    .map_or_else(|| "…".to_owned(), |status| status.to_string())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "이 요청의 캡처다. 프로브 도구의 requestId 에는 이 중 하나를 그대로 쓴다(다시 찾지 않는다): {ids}"
+    )
 }
 
 // ── Per-endpoint checklist (port of ai/redteam-categories.ts) ────────────────
@@ -578,6 +647,7 @@ pub fn worker_prompt(tab: Option<usize>, url: &str, aggressive: bool) -> String 
         "{own}\n\
 - tab 인자는 list_endpoints 와 list_requests 와 browser_evaluate 와 browser_screenshot 만 받는다. 이 엔진은 아직 배경 탭을 누르지 못하니 ui_crawl 과 browser_snapshot 과 browser_click 과 browser_type 은 호출하지 않는다.\n\
 - 읽기: list_endpoints({{tab:{index}}}), list_requests({{tab:{index}}}), 흥미로운 요청은 get_request/get_request_initiator, security_inspect({{url:\"{url}\"}})\n{rules_line}\
+- 확정한 발견은 그 자리에서 바로 finding_add 로 기록한다. 다음 검사로 넘어가기 전에 기록한다. 이 세션은 시간 상한에서 강제로 끊기고 끊긴 뒤에는 기록할 수 없다. 기록되지 않은 발견은 없는 발견이다.\n\
 - finding_add 는 소형 템플릿: 한 줄 제목(엔드포인트/이슈), 관측 불릿 3개 이하, 재현 curl 한 줄. 이미 finding_list 에 같은 엔드포인트가 있으면 추가하지 않는다.\n\
 - 정밀도 규칙(중요): ①클라이언트에 보호장치가 \"안 보인다\"는 이유만으로 서버 취약점을 기록하지 않는다. 실제로 재현/실증했을 때만 category:\"vuln\". ②단순 엔드포인트와 인증흐름 목록은 category:\"endpoint\" 로만 적는다(정찰 자료). ③\"공개가 설계상 정상\" 같은 음성 결론은 기록하지 않는다. ④실증 못 했으면 status 는 candidate 로 두고 본문에 \"미확인: ~ 검증 필요\"라고 적는다. ⑤세션 Set-Cookie 의 Domain 이 여러 환경이 공유하는 상위 도메인이면 기록한다(tag: shared-cookie-scope).\n\
 - 끝나면 발견 개수만 한 줄로 답한다."
@@ -607,7 +677,7 @@ pub fn level_line(intensity: &str, aggressive: bool) -> String {
 
 /// The base probe rules — `ai/redteam-probe.md`, condensed to what the pool
 /// worker needs (the full per-tool guidance lives in the tools' descriptions).
-pub const PROBE_PROMPT: &str = "Red Team 단일 엔드포인트 활성 프로브 — 승인된 사용자 소유 타겟 스윕의 프로브 워커다. 아래 엔드포인트 하나와 강도를 받는다. 기본 단발 요청(체크당 1~2개)으로만 프로브하고, 유지된 것과 아닌 것을 기록한다. 부하 테스트도 퍼징 캠페인도 아니다.\n\n허용: security_inspect, replay_request(강도가 허용하면 변형 1회 포함), ssti_probe, cmd_probe, sqli_probe, nosqli_probe, path_write_probe, noauth_probe, idor_probe, payload_probe, path_probe, crlf_test, scan_secrets — 각 도구의 설명을 따른다.\n\n금지: intruder_run, burst_send(수동 전용), Terminal/Bash/셸/curl/wget/ToolSearch, 체크당 요청 2개 초과(강도 문구가 허용할 때만 적응 재시도, 응답 근거 필수), 사이트 범위 밖의 모든 것, 파괴 경로 반복(확정 요청 1개면 충분).\n\n기록: 확정된 이슈만 finding_add(severity, 증명한 정확한 요청, 재현 한 줄). 응답이 실증했을 때만 validated. 클라이언트 통제 부재로 추정한 서버 약점은 vuln 금지 — candidate 로 두고 미확인 명시. 단순 목록은 category:\"endpoint\". 공개가 설계상 정상이면 기록하지 않는다. 한 줄 제목 / 관측 불릿 3개 이하 / 재현. 끝나면 추가한 발견 개수만 한 줄.";
+pub const PROBE_PROMPT: &str = "Red Team 단일 엔드포인트 활성 프로브 — 승인된 사용자 소유 타겟 스윕의 프로브 워커다. 아래 엔드포인트 하나와 강도를 받는다. 기본 단발 요청(체크당 1~2개)으로만 프로브하고, 유지된 것과 아닌 것을 기록한다. 부하 테스트도 퍼징 캠페인도 아니다.\n\n허용: security_inspect, replay_request(강도가 허용하면 변형 1회 포함), ssti_probe, cmd_probe, sqli_probe, nosqli_probe, path_write_probe, noauth_probe, idor_probe, payload_probe, path_probe, crlf_test, scan_secrets — 각 도구의 설명을 따른다.\n\n금지: intruder_run, burst_send(수동 전용), Terminal/Bash/셸/curl/wget/ToolSearch, 체크당 요청 2개 초과(강도 문구가 허용할 때만 적응 재시도, 응답 근거 필수), 사이트 범위 밖의 모든 것, 파괴 경로 반복(확정 요청 1개면 충분).\n\n기록: 확정한 이슈는 그 자리에서 바로 finding_add(severity, 증명한 정확한 요청, 재현 한 줄) 로 기록한다. 세션이 시간 상한에서 강제로 끊기므로 끝에 몰아 쓰지 않는다. 기록되지 않은 발견은 없는 발견이다.  응답이 실증했을 때만 validated. 클라이언트 통제 부재로 추정한 서버 약점은 vuln 금지 — candidate 로 두고 미확인 명시. 단순 목록은 category:\"endpoint\". 공개가 설계상 정상이면 기록하지 않는다. 한 줄 제목 / 관측 불릿 3개 이하 / 재현. 끝나면 추가한 발견 개수만 한 줄.";
 
 // ── Orchestrator ─────────────────────────────────────────────────────────────
 
@@ -1064,9 +1134,10 @@ impl ScanRun {
     }
 
     /// Advance the scan one tick. `spawn` creates a CLI session for a prompt;
-    /// `captured_urls` are the URLs in the traffic store (for scope follow-up).
+    /// `captured` is what the traffic store holds, for the scope follow-up and for
+    /// telling each probe the id of the request it works on.
     /// Returns actions the app must run.
-    pub fn pump(&mut self, spawn: &mut Spawner, captured_urls: &[String]) -> Vec<ScanAction> {
+    pub fn pump(&mut self, spawn: &mut Spawner, captured: &[CapturedRequest]) -> Vec<ScanAction> {
         let mut actions = Vec::new();
         if !self.running() {
             return actions;
@@ -1202,7 +1273,8 @@ impl ScanRun {
                     None,
                 );
                 // Scope follow for the hosts the app really talked to.
-                let hosts = connected_hosts(captured_urls, &site);
+                let hosts =
+                    connected_hosts(captured.iter().map(|request| request.url.as_str()), &site);
                 if !hosts.is_empty() {
                     self.log(
                         LineKind::Phase,
@@ -1212,10 +1284,10 @@ impl ScanRun {
                     // No session for a call whose arguments are already known.
                     actions.push(ScanAction::AddScopeHosts(hosts));
                 }
-                self.enter_workers(spawn, &mut actions);
+                self.enter_workers(spawn, captured, &mut actions);
             }
             Phase::Workers => {
-                self.pump_pool(spawn);
+                self.pump_pool(spawn, captured);
                 if self.pool.is_empty() && self.queue.is_empty() {
                     if self.intensity == "readonly" {
                         self.start_report();
@@ -1264,7 +1336,7 @@ impl ScanRun {
                 }
             }
             Phase::ProbeWorkers => {
-                self.pump_pool(spawn);
+                self.pump_pool(spawn, captured);
                 if self.pool.is_empty() && self.queue.is_empty() {
                     if self.intensity == "full" && self.aggressive {
                         self.log(LineKind::Phase, "에스컬레이션 — 임팩트 증명", None);
@@ -1361,7 +1433,7 @@ impl ScanRun {
     }
 
     /// Keep the pool at its size, once the pause after an API refusal is over.
-    fn pump_pool(&mut self, spawn: &mut Spawner) {
+    fn pump_pool(&mut self, spawn: &mut Spawner, captured: &[CapturedRequest]) {
         self.reap_pool();
         if self.pause_until.is_some_and(|until| Instant::now() < until) {
             return;
@@ -1397,8 +1469,9 @@ impl ScanRun {
                 };
                 (
                     format!(
-                        "{PROBE_PROMPT}\n\n{}\n대상: {url}\n{tail}",
-                        level_line(&self.intensity, self.aggressive)
+                        "{PROBE_PROMPT}\n\n{}\n대상: {url}\n{}\n{tail}",
+                        level_line(&self.intensity, self.aggressive),
+                        capture_note(method, rest, captured)
                     ),
                     Some(method.to_owned()),
                 )
@@ -1474,7 +1547,12 @@ impl ScanRun {
             .unwrap_or_else(|_| self.target.clone())
     }
 
-    fn enter_workers(&mut self, spawn: &mut Spawner, actions: &mut Vec<ScanAction>) {
+    fn enter_workers(
+        &mut self,
+        spawn: &mut Spawner,
+        captured: &[CapturedRequest],
+        actions: &mut Vec<ScanAction>,
+    ) {
         for url in self.links.clone() {
             actions.push(ScanAction::OpenTab(url.clone()));
             self.opened.push(url.clone());
@@ -1494,7 +1572,7 @@ impl ScanRun {
         // Workers can start before the tabs attach; their first browser_tabs
         // call just won't see them yet — they retry by listing again.
         self.phase = Phase::Workers;
-        self.pump_pool(spawn);
+        self.pump_pool(spawn, captured);
     }
 
     /// Enter the report phase: the next pump asks the app for the report.
@@ -1627,13 +1705,13 @@ mod tests {
     #[test]
     fn collects_only_same_site_connected_hosts() {
         let site = scope_key("https://app.test/").unwrap();
-        let urls = vec![
+        let urls = [
             "https://api.app.test/v1/x".to_owned(),
             "https://cdn.other.com/lib.js".to_owned(),
             "https://app.test:8080/ws".to_owned(),
         ];
         assert_eq!(
-            connected_hosts(&urls, &site),
+            connected_hosts(urls.iter().map(String::as_str), &site),
             vec!["api.app.test".to_owned(), "app.test:8080".to_owned()]
         );
     }
@@ -2016,6 +2094,44 @@ mod tests {
         assert!(!is_rate_limited("Claude Code turn failed: max_turns"));
     }
 
+    fn captured(id: &str, method: &str, url: &str, status: Option<u16>) -> CapturedRequest {
+        CapturedRequest {
+            url: url.to_owned(),
+            method: method.to_owned(),
+            status,
+            request_id: id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_probe_is_told_the_ids_of_its_endpoint_with_a_successful_one_first() {
+        let store = [
+            captured("r1", "GET", "http://a.test/api/orders?id=1", Some(403)),
+            captured("r2", "POST", "http://a.test/api/orders", Some(401)),
+            captured("r3", "GET", "http://a.test/api/orders?id=2", Some(200)),
+            captured("r4", "GET", "http://a.test/other", Some(200)),
+        ];
+        // The same URL wins over the same path.
+        assert_eq!(
+            captures_of("GET", "http://a.test/api/orders?id=1", &store)
+                .iter()
+                .map(|request| request.request_id.as_str())
+                .collect::<Vec<_>>(),
+            ["r1"]
+        );
+        // No capture has that query, so the path's captures stand in, successful first.
+        let note = capture_note("get", "http://a.test/api/orders?id=9", &store);
+        assert!(note.contains("r3 (HTTP 200), r1 (HTTP 403)"), "{note}");
+        assert!(!note.contains("r2"), "another method: {note}");
+        assert!(!note.contains("r4"), "another path: {note}");
+    }
+
+    #[test]
+    fn a_probe_of_an_endpoint_nothing_captured_is_told_to_look() {
+        let note = capture_note("GET", "http://a.test/none", &[]);
+        assert!(note.starts_with("이 요청은 아직 캡처되지 않았다."));
+    }
+
     #[test]
     fn a_worker_told_its_tab_does_not_look_for_it_and_makes_no_refused_calls() {
         let told = worker_prompt(Some(3), "http://a.test/x", false);
@@ -2044,10 +2160,10 @@ mod tests {
             asked.borrow_mut().push(prompt.to_owned());
             Err(String::from("no CLI in a test"))
         };
-        scan.pump_pool(&mut spawn);
+        scan.pump_pool(&mut spawn, &[]);
         assert!(asked.borrow().is_empty(), "the tab is not open yet");
         scan.tab_opened("http://a.test/one", Some(4));
-        scan.pump_pool(&mut spawn);
+        scan.pump_pool(&mut spawn, &[]);
         assert!(asked.borrow()[0].starts_with("탭 4 이 이 페이지다"));
     }
 

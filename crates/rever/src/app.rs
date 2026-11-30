@@ -3352,8 +3352,9 @@ impl Browser {
                 let _ = wake.unbounded_send(());
             })
         };
-        // The URLs in the store, for the discovery scope follow-up.
-        let captured: Vec<String> = self
+        // What the store holds: for the discovery scope follow-up, and so each
+        // probe is told the id of the request it works on.
+        let captured: Vec<crate::scan::CapturedRequest> = self
             .stores
             .traffic
             .lock()
@@ -3363,7 +3364,7 @@ impl Browser {
                 ..ListFilter::default()
             })
             .into_iter()
-            .map(|request| request.url.clone())
+            .map(crate::scan::CapturedRequest::from)
             .collect();
         let mut actions = scan.pump(&mut spawn, &captured);
         // The report is the app's to write (it holds the findings), and writing it
