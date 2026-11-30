@@ -3429,11 +3429,31 @@ impl Browser {
                     let wake = self.wake.clone();
                     std::thread::spawn(move || {
                         let registry = tool_registry();
-                        let ran = probes
+                        // Four at a time: a probe mostly waits on its socket.
+                        let piece_len = probes.len().div_ceil(4).max(1);
+                        let mut slots: Vec<Option<Result<String, String>>> =
+                            probes.iter().map(|_| None).collect();
+                        std::thread::scope(|scope| {
+                            for (piece, piece_slots) in
+                                probes.chunks(piece_len).zip(slots.chunks_mut(piece_len))
+                            {
+                                let (registry, context) = (&registry, &context);
+                                scope.spawn(move || {
+                                    for (probe, slot) in piece.iter().zip(piece_slots.iter_mut()) {
+                                        *slot = Some(match registry.find(probe.tool) {
+                                            Some(tool) => {
+                                                run_probe(&tool, context, probe.args.clone())
+                                            }
+                                            None => Err(format!("no tool named {}", probe.tool)),
+                                        });
+                                    }
+                                });
+                            }
+                        });
+                        let ran = slots
                             .into_iter()
-                            .map(|probe| match registry.find(probe.tool) {
-                                Some(tool) => run_probe(&tool, &context, probe.args),
-                                None => Err(format!("no tool named {}", probe.tool)),
+                            .map(|slot| {
+                                slot.unwrap_or_else(|| Err("the probe did not run".to_owned()))
                             })
                             .collect();
                         *outcomes
