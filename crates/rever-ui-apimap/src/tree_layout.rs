@@ -9,7 +9,7 @@ const ROW_MIN: f32 = 20.0;
 const ROW_MAX: f32 = 28.0;
 const BASE_W: f32 = 1020.0;
 const COL_X: [f32; 4] = [12.0, 128.0, 320.0, 436.0];
-const COL_CAP: [f32; 4] = [84.0, 170.0, 96.0, 112.0];
+const COL_CAP: [f32; 4] = [108.0, 170.0, 96.0, 112.0];
 const METHOD_ORDER: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 
 #[derive(Clone, Debug, PartialEq)]
