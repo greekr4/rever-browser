@@ -1267,12 +1267,21 @@ impl ScanRun {
             return;
         }
         self.phase = Phase::ProbeWorkers;
+        self.trace("phase probe");
         let mut fired = 0;
         let mut told = 0;
+        let mut refused = 0;
+        let mut first_refusal: Option<String> = None;
         for (endpoint, indices) in std::mem::take(&mut self.probe_plan) {
+            for outcome in indices.iter().filter_map(|at| outcomes.get(*at)) {
+                if let Err(reason) = outcome {
+                    refused += 1;
+                    first_refusal.get_or_insert_with(|| reason.chars().take(160).collect());
+                }
+            }
             let notes: Vec<String> = indices
-                .into_iter()
-                .filter_map(|at| outcomes.get(at))
+                .iter()
+                .filter_map(|at| outcomes.get(*at))
                 .filter_map(|outcome| match outcome {
                     Ok(result) if probe_fired(result) == Some(true) => Some(result.clone()),
                     _ => None,
@@ -1292,7 +1301,12 @@ impl ScanRun {
             );
             self.queue.push_back(Job::new(endpoint));
         }
-        self.trace(format!("probes fired: {fired} on {told} endpoint(s)"));
+        let first = first_refusal
+            .map(|refusal| format!("; first: {refusal}"))
+            .unwrap_or_default();
+        self.trace(format!(
+            "probes fired: {fired} on {told} endpoint(s); {refused} refused or failed{first}"
+        ));
     }
 
     pub fn set_tool_cards(&mut self, cards: String) {
