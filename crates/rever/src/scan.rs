@@ -2,10 +2,11 @@
 //!
 //! Phases: auth bootstrap → discovery (same-site links) → per-tab worker pool
 //! → endpoint collection → per-endpoint probe pool (probe+ intensity) → the
-//! merged report via `finding_export`. Workers are their own Claude CLI
+//! merged report. Workers are their own Claude CLI
 //! sessions (MAX_PARALLEL at a time), pumped from the app's wake loop; the
-//! scan never blocks the interface. Not ported here (v1): the alternate-tenant
-//! bootstrap, the escalation phase, and the pre-scan findings/cookie wipe.
+//! scan never blocks the interface. The scope follow-up and the report are not
+//! sessions: the scan works out the hosts and the app holds the findings, so it
+//! asks for them with a [`ScanAction`] and the app does it.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 use rever_chat_core::acp_permission::{RequestPermissionOutcome, RequestPermissionResponse};
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
+use rever_tool_profile::risky_tools::own_cli_call;
 use serde_json::Value;
 
 use crate::agent::{AgentEvent, AgentSession};
@@ -134,6 +136,14 @@ pub fn parse_endpoints(text: &str, site: &str, cap: usize) -> Vec<String> {
     out
 }
 
+/// The title of a finding a `revb call finding_add` was given, when it has one.
+fn finding_title(args: Option<&Value>) -> Option<String> {
+    ["title", "name"]
+        .iter()
+        .find_map(|key| args?.get(*key)?.as_str())
+        .map(str::to_owned)
+}
+
 fn path_of(url: &str) -> String {
     url::Url::parse(url)
         .map(|parsed| parsed.path().to_owned())
@@ -253,14 +263,6 @@ pub fn connected_hosts(requests: &[String], site: &str) -> Vec<String> {
         }
     }
     hosts.into_iter().collect()
-}
-
-/// The first JSON array line of `[\"METHOD URL\", …]` for scope_add.
-pub fn scope_add_prompt(hosts: &[String]) -> String {
-    format!(
-        "scope_add({{ hosts: {} }}) 로 이 앱이 연결된 호스트를 범위에 추가한다. 다른 설명 없이 호출만.",
-        serde_json::to_string(hosts).unwrap_or_default()
-    )
 }
 
 // ── Per-endpoint checklist (port of ai/redteam-categories.ts) ────────────────
@@ -570,12 +572,6 @@ pub fn path_probe_prompt(origin: &str, site: &str) -> String {
     )
 }
 
-pub fn report_prompt(target: &str) -> String {
-    format!(
-        "지금까지 기록된 finding 으로 finding_export({{ site: \"{target}\" }}) 를 한 번 호출한다. 반환 보고서는 앱이 직접 캡처하므로 본문을 다시 출력하지 말고 \"완료\"라고만 한 줄로 답한다."
-    )
-}
-
 pub fn level_line(intensity: &str, aggressive: bool) -> String {
     if intensity == "probe" {
         return "강도: probe — replay_request 는 캡처된 요청을 변경 없이 재생만 한다. payload_probe/path_probe/crlf_test 금지. security_inspect/scan_secrets/replay_request(변경 없음)만 사용.".to_owned();
@@ -634,7 +630,6 @@ pub struct ScanTab {
 struct TurnOutcome {
     final_text: String,
     finding_adds: u32,
-    export: Option<String>,
 }
 
 struct Turn {
@@ -670,7 +665,6 @@ impl Turn {
             outcome: TurnOutcome {
                 final_text: String::new(),
                 finding_adds: 0,
-                export: None,
             },
             failed: None,
             done: false,
@@ -708,7 +702,6 @@ enum Phase {
     /// The attacker tenant for BOLA cross-checks (redteam only, authed).
     AltTenant,
     Discovery,
-    ScopeExpand,
     Workers,
     ProbeCollect,
     ProbeWorkers,
@@ -720,9 +713,15 @@ enum Phase {
 }
 
 /// What the app must do for the scan between pumps.
+#[derive(Debug, PartialEq)]
 pub enum ScanAction {
     /// Open a background tab for a discovered page.
     OpenTab(String),
+    /// Put these hosts in scope: the app talked to them while loading the target.
+    AddScopeHosts(Vec<String>),
+    /// Write the report of what was found and hand it back with
+    /// [`ScanRun::set_report`]; the app holds the findings.
+    ExportReport,
     /// The scan finished; close the tabs it opened for its pages.
     CloseScanTabs,
 }
@@ -864,24 +863,24 @@ impl ScanRun {
             match event {
                 AgentEvent::Text(text) => turn.outcome.final_text.push_str(&text),
                 AgentEvent::ToolCall(name, input) => {
-                    self.log(LineKind::Tool, name.clone(), turn.label.clone());
-                    if name.ends_with("finding_add") {
+                    // The tools are a CLI: every call arrives as a Bash command, so
+                    // the log and the count read the command.
+                    let called = input
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .and_then(own_cli_call);
+                    let shown = called
+                        .as_ref()
+                        .map_or(name.clone(), |(tool, _)| tool.clone());
+                    self.log(LineKind::Tool, shown, turn.label.clone());
+                    if let Some((_, args)) = called.filter(|(tool, _)| tool == "finding_add") {
                         turn.outcome.finding_adds += 1;
-                        let title = input
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .or_else(|| input.get("name").and_then(Value::as_str))
-                            .unwrap_or("");
-                        if !title.is_empty() {
+                        if let Some(title) = finding_title(args.as_ref()) {
                             self.log(LineKind::Finding, title, turn.label.clone());
                         }
                     }
                 }
-                AgentEvent::ToolResult(name, output) => {
-                    if name.ends_with("finding_export") {
-                        turn.outcome.export = Some(output);
-                    }
-                }
+                AgentEvent::ToolResult(..) => {}
                 // A worker has nobody to ask: what its own rules do not allow is refused.
                 AgentEvent::Permission(ask) => (ask.answer)(RequestPermissionResponse {
                     outcome: RequestPermissionOutcome::Cancelled,
@@ -924,7 +923,7 @@ impl ScanRun {
         }
 
         // 2. A stop request jumps to the report (keeping what was found);
-        //    never twice — the report phase owns the turn from then on.
+        //    never twice — the report phase owns the scan from then on.
         if self.stop && self.phase != Phase::Report {
             self.pool.clear();
             self.turn = None;
@@ -934,8 +933,14 @@ impl ScanRun {
                 "중지 요청 — 수집된 것으로 보고서를 만든다",
                 None,
             );
-            self.start_turn(spawn, &report_prompt(&self.target));
-            self.phase = Phase::Report;
+            self.start_report();
+            return actions;
+        }
+
+        // The report is the app's to write: it holds the findings. Asked for on every
+        // pump until the app answers with `set_report`.
+        if self.phase == Phase::Report {
+            actions.push(ScanAction::ExportReport);
             return actions;
         }
 
@@ -1002,7 +1007,7 @@ impl ScanRun {
                     format!("검사할 페이지 {}개", self.links.len()),
                     None,
                 );
-                // Deterministic scope follow: hosts the app really talked to.
+                // Scope follow for the hosts the app really talked to.
                 let hosts = connected_hosts(captured_urls, &site);
                 if !hosts.is_empty() {
                     self.log(
@@ -1010,22 +1015,16 @@ impl ScanRun {
                         format!("범위 확장: {}", hosts.join(", ")),
                         None,
                     );
-                    self.trace("phase scope-add");
-                    self.start_turn(spawn, &scope_add_prompt(&hosts));
-                    self.phase = Phase::ScopeExpand;
-                } else {
-                    self.enter_workers(spawn, &mut actions);
+                    // No session for a call whose arguments are already known.
+                    actions.push(ScanAction::AddScopeHosts(hosts));
                 }
-            }
-            Phase::ScopeExpand if turn_done => {
-                self.take_turn_text();
                 self.enter_workers(spawn, &mut actions);
             }
             Phase::Workers => {
                 self.pump_pool(spawn, &mut actions);
                 if self.pool.is_empty() && self.queue.is_empty() {
                     if self.intensity == "readonly" {
-                        self.start_report(spawn);
+                        self.start_report();
                     } else {
                         self.log(LineKind::Phase, "엔드포인트 수집", None);
                         self.trace("phase collect");
@@ -1074,29 +1073,13 @@ impl ScanRun {
                         self.start_turn(spawn, &escalate_prompt());
                         self.phase = Phase::Escalate;
                     } else {
-                        self.start_report(spawn);
+                        self.start_report();
                     }
                 }
             }
             Phase::Escalate if turn_done => {
                 self.take_turn_text();
-                self.start_report(spawn);
-            }
-            Phase::Report if turn_done => {
-                let turn = self.turn.take().expect("turn finished");
-                let export = turn.outcome.export;
-                let text = turn.outcome.final_text;
-                self.report = export
-                    .filter(|text| !text.trim().is_empty())
-                    .unwrap_or_else(|| text.trim().to_owned());
-                self.log(
-                    LineKind::Phase,
-                    format!("완료 — 발견 {}건", self.findings),
-                    None,
-                );
-                self.trace(format!("done findings={}", self.findings));
-                self.phase = Phase::Done;
-                actions.push(ScanAction::CloseScanTabs);
+                self.start_report();
             }
             Phase::Failed(_) | Phase::Done => {}
             _ => {}
@@ -1256,11 +1239,34 @@ impl ScanRun {
         self.pump_pool(spawn, actions);
     }
 
-    fn start_report(&mut self, spawn: &mut Spawner) {
+    /// Enter the report phase: the next pump asks the app for the report.
+    fn start_report(&mut self) {
         self.log(LineKind::Phase, "보고서 작성", None);
         self.trace("phase report");
-        self.start_turn(spawn, &report_prompt(&self.target));
         self.phase = Phase::Report;
+    }
+
+    /// The app wrote the report ([`ScanAction::ExportReport`]): the scan ends with
+    /// it, well or badly. Either way its tabs are the app's to close.
+    pub fn set_report(&mut self, report: Result<String, String>) -> Vec<ScanAction> {
+        match report {
+            Ok(report) => {
+                self.report = report;
+                self.log(
+                    LineKind::Phase,
+                    format!("완료 — 발견 {}건", self.findings),
+                    None,
+                );
+                self.trace(format!("done findings={}", self.findings));
+                self.phase = Phase::Done;
+            }
+            Err(error) => {
+                self.log(LineKind::Error, error.clone(), None);
+                self.trace(format!("failed {error}"));
+                self.phase = Phase::Failed(error);
+            }
+        }
+        vec![ScanAction::CloseScanTabs]
     }
 
     fn start_turn(&mut self, spawn: &mut Spawner, prompt: &str) {
@@ -1273,7 +1279,6 @@ impl ScanRun {
                     outcome: TurnOutcome {
                         final_text: String::new(),
                         finding_adds: 0,
-                        export: None,
                     },
                     failed: None,
                     done: false,
@@ -1459,7 +1464,6 @@ mod tests {
             outcome: TurnOutcome {
                 final_text: String::new(),
                 finding_adds: 0,
-                export: None,
             },
             failed: None,
             done: false,
@@ -1546,5 +1550,53 @@ mod tests {
         assert!(!turn.over_deadline());
         turn.enforce_deadline();
         assert!(turn.failed.is_none());
+    }
+
+    #[test]
+    fn a_finding_added_through_the_cli_is_recognized_and_titled() {
+        let finding = own_cli_call(
+            "cd /repo && revb call finding_add '{\"title\":\"XSS in q\"}' 2>&1 | head",
+        );
+        assert_eq!(
+            finding.as_ref().map(|(tool, _)| tool.as_str()),
+            Some("finding_add")
+        );
+        assert_eq!(
+            finding.and_then(|(_, args)| finding_title(args.as_ref())),
+            Some("XSS in q".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_finding_without_a_title_is_counted_but_not_shown() {
+        let finding = own_cli_call("revb call finding_add '{}' | head");
+        assert_eq!(
+            finding.and_then(|(_, args)| finding_title(args.as_ref())),
+            None
+        );
+    }
+
+    #[test]
+    fn the_report_the_app_writes_ends_the_scan_and_closes_its_tabs() {
+        let mut scan = ScanRun::new("http://a.test/", 4, "readonly");
+        scan.phase = Phase::Report;
+        scan.findings = 3;
+        let actions = scan.set_report(Ok("# report".to_owned()));
+        assert_eq!(
+            (scan.report.as_str(), scan.running(), scan.phase),
+            ("# report", false, Phase::Done)
+        );
+        assert_eq!(actions, [ScanAction::CloseScanTabs]);
+    }
+
+    #[test]
+    fn a_report_that_could_not_be_written_fails_the_scan() {
+        let mut scan = ScanRun::new("http://a.test/", 4, "readonly");
+        scan.phase = Phase::Report;
+        scan.set_report(Err("the store is unreadable".to_owned()));
+        assert_eq!(
+            scan.phase,
+            Phase::Failed("the store is unreadable".to_owned())
+        );
     }
 }

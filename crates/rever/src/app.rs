@@ -3358,7 +3358,22 @@ impl Browser {
             .into_iter()
             .map(|request| request.url.clone())
             .collect();
-        for action in scan.pump(&mut spawn, &captured) {
+        let mut actions = scan.pump(&mut spawn, &captured);
+        // The report is the app's to write (it holds the findings), and writing it
+        // ends the scan: what the scan asks for after that is asked for right here.
+        if actions
+            .iter()
+            .any(|action| matches!(action, crate::scan::ScanAction::ExportReport))
+        {
+            let report = rever_tools_redteam::findings::export_findings(
+                &self.tool_context,
+                Some(scan.target()),
+                None,
+                false,
+            );
+            actions.extend(scan.set_report(report));
+        }
+        for action in actions {
             match action {
                 crate::scan::ScanAction::OpenTab(url) => {
                     // A background tab, opened through the same command the
@@ -3370,6 +3385,11 @@ impl Browser {
                     let _ = self.wake.unbounded_send(());
                     self.scan_tabs.push(url);
                 }
+                // The same call the `scope_add` tool makes, without a session for it.
+                crate::scan::ScanAction::AddScopeHosts(hosts) => {
+                    rever_scope::scope::add_scope_hosts(&hosts);
+                }
+                crate::scan::ScanAction::ExportReport => {}
                 // Closing needs the window (image teardown); the wake loop
                 // picks the flag up right after this pump.
                 crate::scan::ScanAction::CloseScanTabs => self.close_scan_tabs = true,
