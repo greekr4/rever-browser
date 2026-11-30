@@ -428,7 +428,7 @@ impl Tool for BundleAssets {
 fn bundle_assets(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
     let args = Args::new("bundle_assets", args)?;
     let host = args.opt_str("host")?.map(str::to_owned);
-    let limit = args.opt_int("limit", 1, Some(200))?.unwrap_or(50) as usize;
+    let limit = args.opt_int("limit", 1, Some(200))?.unwrap_or(50);
     let store = traffic(ctx);
     let scripts = list_scripts(
         &store,
@@ -501,7 +501,6 @@ pub fn register(registry: &mut ToolRegistry) {
 mod tests {
     use rever_core::traffic::RequestPatch;
     use rever_tools_api::utils::Content;
-
 
     #[tokio::test]
     async fn lists_referenced_but_uncaptured_chunks() {
