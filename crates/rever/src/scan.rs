@@ -23,14 +23,15 @@ use crate::agent::{AgentEvent, AgentSession};
 
 /// How many workers start at once. The TypeScript pool capped at 8, but eight sessions
 /// at once hit the model API's rate limits in the 2026-11-25 measurement and again on
-/// 2026-11-30, so the pool gets narrower while that happens, down to [`MIN_PARALLEL`].
+/// 2026-11-30 (180 retries in one scan, 11 probe sessions that never got a turn), so it
+/// starts at 4 and gets narrower while that happens, down to [`MIN_PARALLEL`].
 /// `REVER_SCAN_PARALLEL` sets the starting size, to measure one against another.
 static MAX_PARALLEL: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("REVER_SCAN_PARALLEL")
         .ok()
         .and_then(|size| size.parse().ok())
         .filter(|size| (MIN_PARALLEL..=64).contains(size))
-        .unwrap_or(8)
+        .unwrap_or(4)
 });
 const MIN_PARALLEL: usize = 2;
 /// How long the pool waits before starting the next worker after the model's API
@@ -46,6 +47,11 @@ const LOG_CAP: usize = 500;
 const WORKER_DEADLINE: Duration = Duration::from_secs(6 * 60);
 /// The same cap for one endpoint probe, which the Electron app put at 4 minutes.
 const PROBE_DEADLINE: Duration = Duration::from_secs(4 * 60);
+/// How long the escalation phase may take to prove an impact. It used to have no
+/// cap, and on 2026-11-30 it was still running when the measurement gave up.
+const ESCALATE_DEADLINE: Duration = Duration::from_secs(4 * 60);
+/// Endpoints one scan probes at most.
+const PROBE_CAP: usize = 30;
 
 // ── Parsers (pure) ───────────────────────────────────────────────────────────
 
@@ -122,35 +128,112 @@ pub fn parse_links(text: &str, site: &str, cap: usize) -> Vec<String> {
 }
 
 /// "METHOD URL" endpoint strings from the collector turn, same-site, deduped
-/// by bare path.
-pub fn parse_endpoints(text: &str, site: &str, cap: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for item in json_array(text).unwrap_or_default() {
-        let Some(x) = item.as_str() else { continue };
-        let x = x.trim();
-        let (method, url) = match x.split_once(' ') {
-            Some((m, u)) if m.len() <= 8 && m.chars().all(|c| c.is_ascii_uppercase()) => {
-                (m.to_owned(), u.to_owned())
-            }
-            _ => ("GET".to_owned(), x.to_owned()),
-        };
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            continue;
-        }
-        if scope_key(&url).as_deref() != Some(site) {
-            continue;
-        }
-        let bare = url.split(['?', '#']).next().unwrap_or(&url).to_owned();
-        if !seen.insert(bare) {
-            continue;
-        }
-        out.push(format!("{method} {url}"));
-        if out.len() >= cap {
-            break;
-        }
+/// Query parameters that only bust a cache: two requests that differ in them are
+/// the same endpoint, and there is nothing to test in the value.
+const CACHE_BUSTERS: [&str; 9] = [
+    "v",
+    "ver",
+    "version",
+    "t",
+    "ts",
+    "_",
+    "cb",
+    "cachebuster",
+    "bust",
+];
+
+/// `url` without the parameters that only bust a cache, and without the query
+/// altogether when nothing else is left.
+fn without_cache_busters(url: &str) -> String {
+    let (rest, fragment) = match url.split_once('#') {
+        Some((rest, fragment)) => (rest, Some(fragment)),
+        None => (url, None),
+    };
+    let Some((base, query)) = rest.split_once('?') else {
+        return url.to_owned();
+    };
+    let pairs: Vec<&str> = query.split('&').collect();
+    let kept: Vec<&str> = pairs
+        .iter()
+        .copied()
+        .filter(|pair| !CACHE_BUSTERS.contains(&pair.split('=').next().unwrap_or(pair)))
+        .collect();
+    if kept.len() == pairs.len() {
+        return url.to_owned();
+    }
+    let mut out = base.to_owned();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
     }
     out
+}
+
+/// What makes two requests the same thing to probe: the method, the path and the
+/// names of the query parameters.
+fn endpoint_key(method: &str, url: &str) -> (String, String, Vec<String>) {
+    let url = without_cache_busters(url);
+    let query = url
+        .split_once('?')
+        .map(|(_, query)| query)
+        .unwrap_or_default();
+    let mut names: Vec<String> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| pair.split('=').next().unwrap_or(pair).to_owned())
+        .collect();
+    names.sort();
+    (method.to_ascii_uppercase(), path_of(&url), names)
+}
+
+/// The API endpoints to probe, as `METHOD URL`: the site's XHR and Fetch calls and
+/// page loads that carry a query, one per method, path and set of query parameters.
+/// The representative is a request that succeeded when there is one. Static files
+/// and images are left out: a probe of an image finds nothing and costs a session.
+pub fn api_endpoints(captured: &[CapturedRequest], site: &str, cap: usize) -> Vec<String> {
+    type Key = (String, String, Vec<String>);
+    let mut by_key: std::collections::HashMap<Key, &CapturedRequest> = Default::default();
+    let mut order: Vec<Key> = Vec::new();
+    let succeeded = |request: &CapturedRequest| {
+        request
+            .status
+            .is_some_and(|status| (200..300).contains(&status))
+    };
+    for request in captured {
+        let is_api = matches!(request.resource_type.as_str(), "XHR" | "Fetch")
+            || (request.resource_type == "Document" && request.url.contains('?'));
+        if !is_api || scope_key(&request.url).as_deref() != Some(site) {
+            continue;
+        }
+        let key = endpoint_key(&request.method, &request.url);
+        if !by_key.contains_key(&key) {
+            order.push(key.clone());
+        }
+        match by_key.get_mut(&key) {
+            Some(held) => {
+                if !succeeded(held) && succeeded(request) {
+                    *held = request;
+                }
+            }
+            None => {
+                by_key.insert(key, request);
+            }
+        }
+    }
+    order
+        .into_iter()
+        .take(cap)
+        .map(|key| {
+            by_key
+                .get(&key)
+                .map(|request| format!("{} {}", key.0, without_cache_busters(&request.url)))
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 /// The title of a finding a `revb call finding_add` was given, when it has one.
@@ -269,6 +352,8 @@ pub struct CapturedRequest {
     pub method: String,
     pub status: Option<u16>,
     pub request_id: String,
+    /// What the page used the request for: `XHR`, `Fetch`, `Document`, `Image`, …
+    pub resource_type: String,
 }
 
 impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
@@ -278,6 +363,7 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
             method: request.method.clone(),
             status: request.status,
             request_id: request.request_id.clone(),
+            resource_type: request.resource_type.clone(),
         }
     }
 }
@@ -646,16 +732,13 @@ pub fn worker_prompt(tab: Option<usize>, url: &str, aggressive: bool) -> String 
     format!(
         "{own}\n\
 - tab 인자는 list_endpoints 와 list_requests 와 browser_evaluate 와 browser_screenshot 만 받는다. 이 엔진은 아직 배경 탭을 누르지 못하니 ui_crawl 과 browser_snapshot 과 browser_click 과 browser_type 은 호출하지 않는다.\n\
-- 읽기: list_endpoints({{tab:{index}}}), list_requests({{tab:{index}}}), 흥미로운 요청은 get_request/get_request_initiator, security_inspect({{url:\"{url}\"}})\n{rules_line}\
+- 읽기: list_endpoints({{tab:{index}}}), list_requests({{tab:{index}}}), 흥미로운 요청은 get_request/get_request_initiator, security_inspect({{url:\"{url}\"}})\n\
+- 응답 JSON 에 화면에 보이지 않는 내부 필드(원가·마진·내부가·내부 메모·다른 사용자의 정보)가 있으면 과다 노출로 기록한다. 숨은 관리자 경로나 다른 사용자의 리소스도 같은 방식으로 확인한다.\n{rules_line}\
 - 확정한 발견은 그 자리에서 바로 finding_add 로 기록한다. 다음 검사로 넘어가기 전에 기록한다. 이 세션은 시간 상한에서 강제로 끊기고 끊긴 뒤에는 기록할 수 없다. 기록되지 않은 발견은 없는 발견이다.\n\
 - finding_add 는 소형 템플릿: 한 줄 제목(엔드포인트/이슈), 관측 불릿 3개 이하, 재현 curl 한 줄. 이미 finding_list 에 같은 엔드포인트가 있으면 추가하지 않는다.\n\
 - 정밀도 규칙(중요): ①클라이언트에 보호장치가 \"안 보인다\"는 이유만으로 서버 취약점을 기록하지 않는다. 실제로 재현/실증했을 때만 category:\"vuln\". ②단순 엔드포인트와 인증흐름 목록은 category:\"endpoint\" 로만 적는다(정찰 자료). ③\"공개가 설계상 정상\" 같은 음성 결론은 기록하지 않는다. ④실증 못 했으면 status 는 candidate 로 두고 본문에 \"미확인: ~ 검증 필요\"라고 적는다. ⑤세션 Set-Cookie 의 Domain 이 여러 환경이 공유하는 상위 도메인이면 기록한다(tag: shared-cookie-scope).\n\
 - 끝나면 발견 개수만 한 줄로 답한다."
     )
-}
-
-pub fn probe_collect_prompt() -> String {
-    "finding_list · list_endpoints · list_requests 로 지금까지 기록된 엔드포인트를 중복 없이 모은다(같은 path 는 하나. 단, 쿼리 파라미터가 있는 엔드포인트는 파라미터 이름별 대표 URL 을 쿼리째 유지 — 쿼리가 사라지면 워커의 반사/주입 체크리스트가 아예 생성되지 않는다). HTTP 메서드를 아는 경우 \"METHOD URL\" 형식으로, 모르면 \"GET URL\". 최대 30개. 설명 없이 JSON 문자열 배열 한 줄만 출력.".to_owned()
 }
 
 pub fn path_probe_prompt(origin: &str, site: &str) -> String {
@@ -884,7 +967,6 @@ enum Phase {
     AltTenant,
     Discovery,
     Workers,
-    ProbeCollect,
     ProbeWorkers,
     /// Prove impact by chaining confirmed vulns (redteam, disposable targets).
     Escalate,
@@ -1292,46 +1374,7 @@ impl ScanRun {
                     if self.intensity == "readonly" {
                         self.start_report();
                     } else {
-                        self.log(LineKind::Phase, "엔드포인트 수집", None);
-                        self.trace("phase collect");
-                        self.start_turn(spawn, &probe_collect_prompt());
-                        self.phase = Phase::ProbeCollect;
-                    }
-                }
-            }
-            Phase::ProbeCollect if turn_done => {
-                let failure = self.turn_failure();
-                let text = self.take_turn_text();
-                let site = scope_key(&self.target).unwrap_or_default();
-                let mut endpoints = parse_endpoints(&text, &site, 30);
-                endpoints = merge_query_endpoints(endpoints, &self.links, 30);
-                if endpoints.is_empty() && (failure.is_some() || !text.contains('[')) {
-                    self.unanswered("collect", failure);
-                }
-                self.log(
-                    LineKind::Phase,
-                    format!("활성 프로브 대상 {}개", endpoints.len()),
-                    None,
-                );
-                self.queue = endpoints.into_iter().map(Job::new).collect();
-                self.phase = Phase::ProbeWorkers;
-                self.trace("phase probe");
-                // Hidden-path sweep, redteam only: one deterministic worker.
-                if self.intensity == "full" {
-                    let origin = url::Url::parse(&self.target)
-                        .map(|parsed| parsed.origin().ascii_serialization())
-                        .unwrap_or_else(|_| self.target.clone());
-                    let prompt = self.with_cards(path_probe_prompt(&origin, &site));
-                    if let Err(error) = Turn::spawn_into(
-                        &mut self.pool,
-                        spawn,
-                        &prompt,
-                        Some("scan".into()),
-                        None,
-                        None,
-                        Some(PROBE_DEADLINE),
-                    ) {
-                        self.log(LineKind::Error, error, None);
+                        self.enter_probes(spawn, captured);
                     }
                 }
             }
@@ -1341,7 +1384,7 @@ impl ScanRun {
                     if self.intensity == "full" && self.aggressive {
                         self.log(LineKind::Phase, "에스컬레이션 — 임팩트 증명", None);
                         self.trace("phase escalate");
-                        self.start_turn(spawn, &escalate_prompt());
+                        self.start_turn_capped(spawn, &escalate_prompt(), Some(ESCALATE_DEADLINE));
                         self.phase = Phase::Escalate;
                     } else {
                         self.start_report();
@@ -1349,7 +1392,10 @@ impl ScanRun {
                 }
             }
             Phase::Escalate if turn_done => {
-                let failure = self.turn_failure();
+                // Its cap stopping it is not a failure of the phase.
+                let failure = self
+                    .turn_failure()
+                    .filter(|_| !self.turn.as_ref().is_some_and(|turn| turn.stopped));
                 self.take_turn_text();
                 if let Some(failure) = failure {
                     self.unanswered("escalate", Some(failure));
@@ -1576,6 +1622,47 @@ impl ScanRun {
     }
 
     /// Enter the report phase: the next pump asks the app for the report.
+    /// Read the endpoints to probe from what the tabs called. No session for it: the
+    /// store already holds every call, and the session that listed them took minutes.
+    fn enter_probes(&mut self, spawn: &mut Spawner, captured: &[CapturedRequest]) {
+        let site = scope_key(&self.target).unwrap_or_default();
+        let mut endpoints = api_endpoints(captured, &site, PROBE_CAP);
+        endpoints = merge_query_endpoints(endpoints, &self.links, PROBE_CAP);
+        if endpoints.is_empty() {
+            self.unanswered(
+                "collect",
+                Some("no API call of the site was captured".to_owned()),
+            );
+        }
+        self.log(
+            LineKind::Phase,
+            format!("활성 프로브 대상 {}개", endpoints.len()),
+            None,
+        );
+        self.queue = endpoints.into_iter().map(Job::new).collect();
+        self.phase = Phase::ProbeWorkers;
+        self.trace("phase collect");
+        self.trace("phase probe");
+        // Hidden-path sweep, redteam only: one deterministic worker.
+        if self.intensity == "full" {
+            let origin = url::Url::parse(&self.target)
+                .map(|parsed| parsed.origin().ascii_serialization())
+                .unwrap_or_else(|_| self.target.clone());
+            let prompt = self.with_cards(path_probe_prompt(&origin, &site));
+            if let Err(error) = Turn::spawn_into(
+                &mut self.pool,
+                spawn,
+                &prompt,
+                Some("scan".into()),
+                None,
+                None,
+                Some(PROBE_DEADLINE),
+            ) {
+                self.log(LineKind::Error, error, None);
+            }
+        }
+    }
+
     fn start_report(&mut self) {
         self.log(LineKind::Phase, "보고서 작성", None);
         self.trace("phase report");
@@ -1614,6 +1701,12 @@ impl ScanRun {
     }
 
     fn start_turn(&mut self, spawn: &mut Spawner, prompt: &str) {
+        self.start_turn_capped(spawn, prompt, None);
+    }
+
+    /// `limit` is how long the turn may run before the scan stops it, as it stops
+    /// a worker; `None` for the phases that cannot be skipped.
+    fn start_turn_capped(&mut self, spawn: &mut Spawner, prompt: &str, limit: Option<Duration>) {
         let prompt = self.with_cards(prompt);
         match spawn(&prompt) {
             Ok(session) => {
@@ -1628,7 +1721,7 @@ impl ScanRun {
                     failed: None,
                     done: false,
                     started: Instant::now(),
-                    limit: None,
+                    limit,
                     job: None,
                     stopped: false,
                 };
@@ -1675,14 +1768,120 @@ mod tests {
         assert_eq!(parse_links("배열 없음", &site, 10), Vec::<String>::new());
     }
 
+    fn api_call(id: &str, method: &str, url: &str, status: Option<u16>) -> CapturedRequest {
+        CapturedRequest {
+            url: url.to_owned(),
+            method: method.to_owned(),
+            status,
+            request_id: id.to_owned(),
+            resource_type: "XHR".to_owned(),
+        }
+    }
+
     #[test]
-    fn endpoints_keep_method_and_drop_duplicates_by_path() {
+    fn api_endpoints_are_one_per_method_path_and_query_names() {
         let site = scope_key("https://shop.example.test/a").unwrap();
-        let text = r#"["POST https://shop.example.test/api/x","GET https://shop.example.test/api/x?p=1","GET https://shop.example.test/api/x","https://other.test/y"]"#;
-        // 같은 경로의 첫 등장(POST)만 남는다 — 쿼리 붙은 GET은 links 병합이 다시 싣는다.
+        let store = [
+            api_call(
+                "r1",
+                "GET",
+                "https://shop.example.test/api/orders?id=1",
+                Some(403),
+            ),
+            api_call(
+                "r2",
+                "get",
+                "https://shop.example.test/api/orders?id=2",
+                Some(200),
+            ),
+            api_call(
+                "r3",
+                "GET",
+                "https://shop.example.test/api/orders",
+                Some(200),
+            ),
+            api_call(
+                "r4",
+                "POST",
+                "https://shop.example.test/api/orders",
+                Some(201),
+            ),
+            api_call(
+                "r5",
+                "GET",
+                "https://shop.example.test/api/orders?page=2",
+                Some(200),
+            ),
+        ];
+        // Three of one path are three endpoints; the successful capture stands for them.
         assert_eq!(
-            parse_endpoints(text, &site, 10),
-            vec!["POST https://shop.example.test/api/x".to_owned()]
+            api_endpoints(&store, &site, 30),
+            [
+                "GET https://shop.example.test/api/orders?id=2",
+                "GET https://shop.example.test/api/orders",
+                "POST https://shop.example.test/api/orders",
+                "GET https://shop.example.test/api/orders?page=2",
+            ]
+        );
+        assert_eq!(api_endpoints(&store, &site, 2).len(), 2);
+    }
+
+    #[test]
+    fn api_endpoints_leave_out_static_files_and_other_sites() {
+        let site = scope_key("https://shop.example.test/a").unwrap();
+        let mut image = api_call(
+            "r1",
+            "GET",
+            "https://shop.example.test/img/7.jpg?v=7",
+            Some(200),
+        );
+        image.resource_type = "Image".to_owned();
+        let mut page = api_call("r2", "GET", "https://shop.example.test/cart", Some(200));
+        page.resource_type = "Document".to_owned();
+        let mut search = api_call(
+            "r3",
+            "GET",
+            "https://shop.example.test/search?q=x",
+            Some(200),
+        );
+        search.resource_type = "Document".to_owned();
+        let other = api_call("r4", "GET", "https://other.test/api/x", Some(200));
+        // A page load is probed only when it carries something to test.
+        assert_eq!(
+            api_endpoints(&[image, page, search, other], &site, 30),
+            ["GET https://shop.example.test/search?q=x"]
+        );
+    }
+
+    #[test]
+    fn api_endpoints_treat_a_cache_buster_as_no_parameter() {
+        let site = scope_key("https://shop.example.test/a").unwrap();
+        let store = [
+            api_call(
+                "r1",
+                "GET",
+                "https://shop.example.test/api/poll?t=1796",
+                Some(200),
+            ),
+            api_call(
+                "r2",
+                "GET",
+                "https://shop.example.test/api/poll?t=1800",
+                Some(200),
+            ),
+            api_call(
+                "r3",
+                "GET",
+                "https://shop.example.test/api/items?page=2&v=9#top",
+                Some(200),
+            ),
+        ];
+        assert_eq!(
+            api_endpoints(&store, &site, 30),
+            [
+                "GET https://shop.example.test/api/poll",
+                "GET https://shop.example.test/api/items?page=2#top",
+            ]
         );
     }
 
@@ -2100,6 +2299,7 @@ mod tests {
             method: method.to_owned(),
             status,
             request_id: id.to_owned(),
+            resource_type: "XHR".to_owned(),
         }
     }
 
