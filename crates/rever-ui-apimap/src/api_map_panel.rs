@@ -1241,7 +1241,11 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
         };
         let endpoints = s
             .lang
-            .t(plural(host.endpoints, "apimap.endpoint", "apimap.endpoints"))
+            .t(plural(
+                host.endpoints,
+                "apimap.endpoint",
+                "apimap.endpoints",
+            ))
             .replace("{n}", &grouped(host.endpoints));
         let slab = div()
             .id(SharedString::from(format!("apimap-host:{}", host.key)))

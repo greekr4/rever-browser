@@ -366,7 +366,10 @@ mod tests {
         assert!(note.contains("SHA-256"), "{note}");
         assert!(!note.contains("EXPIRED"), "{note}");
         // Not-a-signature second segments are left to the other decoders.
-        assert_eq!(decode_token(&format!("{HEADER}.{EXP_PAYLOAD}"), 0)["type"], "unknown");
+        assert_eq!(
+            decode_token(&format!("{HEADER}.{EXP_PAYLOAD}"), 0)["type"],
+            "unknown"
+        );
     }
 
     #[test]
