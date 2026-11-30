@@ -1007,6 +1007,9 @@ pub(crate) struct Browser {
     tool_tx: UnboundedSender<bridge::Command>,
     /// The scan asked for its tabs to be closed; the wake loop does it.
     close_scan_tabs: bool,
+    /// The outcomes of the probes the scan asked the app to run, once the thread
+    /// that ran them is done; taken by the next scan pump.
+    probe_outcomes: Arc<Mutex<Option<crate::scan::ProbeOutcomes>>>,
     /// Serves the tools to the agent CLI and to outside clients (control-endpoint.json);
     /// `None` when it could not start. Dropping it stops the server.
     mcp: Option<ToolServer>,
@@ -1665,6 +1668,7 @@ impl Browser {
             tool_commands,
             tool_tx: tool_tx_app,
             close_scan_tabs: false,
+            probe_outcomes: Default::default(),
             mcp,
             tool_context,
             page_focus: cx.focus_handle(),
@@ -3331,6 +3335,17 @@ impl Browser {
     /// Advance the scan one tick: spawn what the phases need, execute the
     /// actions it returns (open/close its tabs), and finish it cleanly.
     fn pump_scan(&mut self, cx: &mut Context<Self>) {
+        // Probes the app ran are handed to the scan before it is pumped.
+        let outcomes = self
+            .probe_outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(outcomes) = outcomes
+            && let Some(scan) = self.scan.as_mut()
+        {
+            scan.set_probe_outcomes(outcomes);
+        }
         let Some(mut scan) = self.scan.take() else {
             return;
         };
@@ -3406,6 +3421,27 @@ impl Browser {
                     rever_scope::scope::add_scope_hosts(&hosts);
                 }
                 crate::scan::ScanAction::ExportReport => {}
+                // The probes are tool calls; a thread runs them one after another and
+                // the outcomes wake the scan.
+                crate::scan::ScanAction::RunProbes(probes) => {
+                    let context = self.tool_context.clone();
+                    let outcomes = self.probe_outcomes.clone();
+                    let wake = self.wake.clone();
+                    std::thread::spawn(move || {
+                        let registry = tool_registry();
+                        let ran = probes
+                            .into_iter()
+                            .map(|probe| match registry.find(probe.tool) {
+                                Some(tool) => run_probe(&tool, &context, probe.args),
+                                None => Err(format!("no tool named {}", probe.tool)),
+                            })
+                            .collect();
+                        *outcomes
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ran);
+                        let _ = wake.unbounded_send(());
+                    });
+                }
                 // Closing needs the window (image teardown); the wake loop
                 // picks the flag up right after this pump.
                 crate::scan::ScanAction::CloseScanTabs => self.close_scan_tabs = true,
@@ -4044,6 +4080,27 @@ fn picker_props(browser: &WeakEntity<Browser>, cx: &App) -> ModelPickerProps {
         new_tab: false,
         column: None,
     }
+}
+
+/// One probe tool called in this process, the way the control server calls it. The
+/// probe tools wait on sockets with timers, so they get a runtime that has them.
+fn run_probe(
+    tool: &Arc<dyn rever_tools_api::tool::Tool>,
+    context: &Arc<ToolContext>,
+    args: serde_json::Value,
+) -> Result<String, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let result = runtime.block_on(tool.call(context, args));
+    let text = result
+        .content
+        .into_iter()
+        .map(|rever_tools_api::utils::Content::Text { text }| text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if result.is_error { Err(text) } else { Ok(text) }
 }
 
 /// The scan dialog's model chip: the scan's own choice over the CLI's models.

@@ -17,7 +17,7 @@ use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
 use rever_tool_profile::risky_tools::own_cli_calls;
 use rever_tools_api::tool::ToolDef;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::agent::{AgentEvent, AgentSession};
 
@@ -171,6 +171,122 @@ fn without_cache_busters(url: &str) -> String {
         out.push_str(fragment);
     }
     out
+}
+
+/// What the probes the app ran came to, one per probe.
+pub type ProbeOutcomes = Vec<Result<String, String>>;
+
+/// One probe the scan runs as it is: a tool, what it is given, and the check and
+/// severity the checklist names for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Probe {
+    /// The `METHOD URL` this probe belongs to.
+    pub endpoint: String,
+    pub tool: &'static str,
+    pub args: Value,
+    pub check: &'static str,
+    pub severity: &'static str,
+}
+
+/// The names of the parameters in a request body: the keys of a JSON object, the
+/// fields of a form, or of a multipart form.
+fn body_params(body: &str) -> Vec<String> {
+    if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(body) {
+        return fields.into_iter().map(|(key, _)| key).collect();
+    }
+    // ` form-data; name="x"`: the space tells a field's name from its `filename=`.
+    if body.contains(" name=\"") {
+        return body
+            .split(" name=\"")
+            .skip(1)
+            .filter_map(|after| after.split('"').next().map(str::to_owned))
+            .collect();
+    }
+    body.split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter_map(|pair| pair.split('=').next().map(str::to_owned))
+        .collect()
+}
+
+/// The probes a machine can run for one endpoint, each once: the checks whose tool
+/// takes a captured request and a parameter and says yes or no. Reflection, path
+/// and SSRF checks need a staged marker or judgement and stay with a model session.
+pub fn probes_for(
+    endpoint: &str,
+    method: &str,
+    url: &str,
+    request_id: &str,
+    body: Option<&str>,
+) -> Vec<Probe> {
+    let mut probes = Vec::new();
+    let mut add = |tool: &'static str, args: Value, check: &'static str| {
+        if let Some(known) = CHECKS.iter().find(|c| c.id == check) {
+            probes.push(Probe {
+                endpoint: endpoint.to_owned(),
+                tool,
+                args,
+                check,
+                severity: known.severity,
+            });
+        }
+    };
+    let with = |param: Option<&str>| {
+        let mut args = json!({ "requestId": request_id });
+        if let Some(param) = param {
+            args["param"] = json!(param);
+        }
+        args
+    };
+    add("noauth_probe", with(None), "broken_auth");
+    if has_id_param(url) {
+        add("idor_probe", with(None), "idor");
+    }
+    let query = query_pairs(url)
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| !CACHE_BUSTERS.contains(&name.as_str()));
+    let form = body
+        .filter(|_| {
+            matches!(
+                method.to_ascii_uppercase().as_str(),
+                "POST" | "PUT" | "PATCH"
+            )
+        })
+        .map(body_params)
+        .unwrap_or_default();
+    for param in query {
+        for (tool, check) in [
+            ("sqli_probe", "sqli"),
+            ("nosqli_probe", "nosqli"),
+            ("cmd_probe", "cmdi"),
+        ] {
+            add(tool, with(Some(&param)), check);
+        }
+    }
+    for param in form {
+        for (tool, check) in [
+            ("ssti_probe", "ssti"),
+            ("sqli_probe", "sqli"),
+            ("nosqli_probe", "nosqli"),
+            ("cmd_probe", "cmdi"),
+        ] {
+            add(tool, with(Some(&param)), check);
+        }
+    }
+    probes
+}
+
+/// Whether a probe's result says it fired: its JSON holds a `true`. `None` for a
+/// result that is not such a JSON (the tool refused, or failed).
+pub fn probe_fired(result: &str) -> Option<bool> {
+    let Value::Object(fields) = serde_json::from_str::<Value>(result).ok()? else {
+        return None;
+    };
+    Some(
+        fields
+            .iter()
+            .any(|(key, value)| *value == Value::Bool(true) && key != "ok" && key != "sent"),
+    )
 }
 
 /// What makes two requests the same thing to probe: the method, the path and the
@@ -354,6 +470,8 @@ pub struct CapturedRequest {
     pub request_id: String,
     /// What the page used the request for: `XHR`, `Fetch`, `Document`, `Image`, …
     pub resource_type: String,
+    /// The request body as it was sent, for the names of its parameters.
+    pub body: Option<String>,
 }
 
 impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
@@ -364,6 +482,7 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
             status: request.status,
             request_id: request.request_id.clone(),
             resource_type: request.resource_type.clone(),
+            body: request.request_post_data.clone(),
         }
     }
 }
@@ -967,6 +1086,8 @@ enum Phase {
     AltTenant,
     Discovery,
     Workers,
+    /// The app is running the probes; the scan waits for their outcomes.
+    Probing,
     ProbeWorkers,
     /// Prove impact by chaining confirmed vulns (redteam, disposable targets).
     Escalate,
@@ -985,6 +1106,9 @@ pub enum ScanAction {
     /// Write the report of what was found and hand it back with
     /// [`ScanRun::set_report`]; the app holds the findings.
     ExportReport,
+    /// Run these probes as they are and hand the outcomes back, in order, with
+    /// [`ScanRun::set_probe_outcomes`]; the app holds the tools.
+    RunProbes(Vec<Probe>),
     /// The scan finished; close the tabs it opened for its pages.
     CloseScanTabs,
 }
@@ -1016,6 +1140,11 @@ pub struct ScanRun {
     tool_cards: String,
     /// Each page's tab index in `browser_tabs`, once the app opened the tab.
     tab_of: std::collections::HashMap<String, usize>,
+    /// For each endpoint waiting for its probes, their indices in the list the app
+    /// was given.
+    probe_plan: Vec<(String, Vec<usize>)>,
+    /// What the machine-run probes found, per endpoint told to a model probe.
+    probe_notes: std::collections::HashMap<String, String>,
     pub report: String,
     pub log: Vec<ScanLine>,
     /// One tile per opened tab: what its worker is doing (the tab grid).
@@ -1058,6 +1187,8 @@ impl ScanRun {
             pause_until: None,
             tool_cards: String::new(),
             tab_of: Default::default(),
+            probe_plan: Vec::new(),
+            probe_notes: Default::default(),
             report: String::new(),
             log: Vec::new(),
             tabs: Vec::new(),
@@ -1126,6 +1257,42 @@ impl ScanRun {
                 self.unanswered("open tab", Some(format!("{url}: the tab was not opened")));
             }
         }
+    }
+
+    /// The app ran the probes ([`ScanAction::RunProbes`]): one outcome each, in the
+    /// order they were given. An endpoint where one fired gets a model probe, told
+    /// what fired. Where none did, there is nothing left for a session to confirm.
+    pub fn set_probe_outcomes(&mut self, outcomes: Vec<Result<String, String>>) {
+        if self.phase != Phase::Probing {
+            return;
+        }
+        self.phase = Phase::ProbeWorkers;
+        let mut fired = 0;
+        let mut told = 0;
+        for (endpoint, indices) in std::mem::take(&mut self.probe_plan) {
+            let notes: Vec<String> = indices
+                .into_iter()
+                .filter_map(|at| outcomes.get(at))
+                .filter_map(|outcome| match outcome {
+                    Ok(result) if probe_fired(result) == Some(true) => Some(result.clone()),
+                    _ => None,
+                })
+                .collect();
+            if notes.is_empty() {
+                continue;
+            }
+            fired += notes.len();
+            told += 1;
+            self.probe_notes.insert(
+                endpoint.clone(),
+                format!(
+                    "아래 프로브는 이미 실행했고 각각 격발했다. 다시 실행하지 말고 이 결과를 근거로 확정하고 바로 finding_add 로 기록한다(더 필요한 적응 재시도만 한다).\n{}",
+                    notes.join("\n")
+                ),
+            );
+            self.queue.push_back(Job::new(endpoint));
+        }
+        self.trace(format!("probes fired: {fired} on {told} endpoint(s)"));
     }
 
     pub fn set_tool_cards(&mut self, cards: String) {
@@ -1374,10 +1541,11 @@ impl ScanRun {
                     if self.intensity == "readonly" {
                         self.start_report();
                     } else {
-                        self.enter_probes(spawn, captured);
+                        self.enter_probes(spawn, captured, &mut actions);
                     }
                 }
             }
+            Phase::Probing => {}
             Phase::ProbeWorkers => {
                 self.pump_pool(spawn, captured);
                 if self.pool.is_empty() && self.queue.is_empty() {
@@ -1515,9 +1683,12 @@ impl ScanRun {
                 };
                 (
                     format!(
-                        "{PROBE_PROMPT}\n\n{}\n대상: {url}\n{}\n{tail}",
+                        "{PROBE_PROMPT}\n\n{}\n대상: {url}\n{}\n{}{tail}",
                         level_line(&self.intensity, self.aggressive),
-                        capture_note(method, rest, captured)
+                        capture_note(method, rest, captured),
+                        self.probe_notes
+                            .get(url)
+                            .map_or(String::new(), |note| format!("{note}\n")),
                     ),
                     Some(method.to_owned()),
                 )
@@ -1624,7 +1795,12 @@ impl ScanRun {
     /// Enter the report phase: the next pump asks the app for the report.
     /// Read the endpoints to probe from what the tabs called. No session for it: the
     /// store already holds every call, and the session that listed them took minutes.
-    fn enter_probes(&mut self, spawn: &mut Spawner, captured: &[CapturedRequest]) {
+    fn enter_probes(
+        &mut self,
+        spawn: &mut Spawner,
+        captured: &[CapturedRequest],
+        actions: &mut Vec<ScanAction>,
+    ) {
         let site = scope_key(&self.target).unwrap_or_default();
         let mut endpoints = api_endpoints(captured, &site, PROBE_CAP);
         endpoints = merge_query_endpoints(endpoints, &self.links, PROBE_CAP);
@@ -1639,15 +1815,49 @@ impl ScanRun {
             format!("활성 프로브 대상 {}개", endpoints.len()),
             None,
         );
-        self.queue = endpoints.into_iter().map(Job::new).collect();
-        self.phase = Phase::ProbeWorkers;
         self.trace("phase collect");
+        // Where a probe is really sent (a disposable target), the machine runs the
+        // probes that are only a tool call. A model session then goes to an endpoint
+        // where one fired: on 2026-11-30 sixteen sessions of four minutes each
+        // added two findings, and the scan did not end inside thirty minutes.
+        if self.aggressive && self.intensity == "full" {
+            let mut all = Vec::new();
+            self.probe_plan = endpoints
+                .iter()
+                .map(|endpoint| {
+                    let (method, url) = endpoint.split_once(' ').unwrap_or(("GET", endpoint));
+                    let id = captures_of(method, url, captured)
+                        .first()
+                        .map(|request| request.request_id.as_str())
+                        .unwrap_or_default();
+                    let body = captures_of(method, url, captured)
+                        .first()
+                        .and_then(|request| request.body.as_deref());
+                    let from = all.len();
+                    all.extend(probes_for(endpoint, method, url, id, body));
+                    (endpoint.clone(), (from..all.len()).collect())
+                })
+                .collect();
+            self.phase = Phase::Probing;
+            self.trace(format!("probes to run: {}", all.len()));
+            actions.push(ScanAction::RunProbes(all));
+            return;
+        }
+        self.queue = endpoints.into_iter().map(Job::new).collect();
+        self.start_probe_workers(spawn);
+        self.start_probe_workers(spawn);
+    }
+
+    /// Start the endpoint probes that are queued, and the hidden-path sweep.
+    fn start_probe_workers(&mut self, spawn: &mut Spawner) {
+        self.phase = Phase::ProbeWorkers;
         self.trace("phase probe");
         // Hidden-path sweep, redteam only: one deterministic worker.
         if self.intensity == "full" {
             let origin = url::Url::parse(&self.target)
                 .map(|parsed| parsed.origin().ascii_serialization())
                 .unwrap_or_else(|_| self.target.clone());
+            let site = scope_key(&self.target).unwrap_or_default();
             let prompt = self.with_cards(path_probe_prompt(&origin, &site));
             if let Err(error) = Turn::spawn_into(
                 &mut self.pool,
@@ -1775,6 +1985,7 @@ mod tests {
             status,
             request_id: id.to_owned(),
             resource_type: "XHR".to_owned(),
+            body: None,
         }
     }
 
@@ -1883,6 +2094,121 @@ mod tests {
                 "GET https://shop.example.test/api/items?page=2#top",
             ]
         );
+    }
+
+    #[test]
+    fn machine_probes_cover_auth_and_each_parameter_once() {
+        let get = probes_for(
+            "GET http://a.test/api/items?sort=asc&q=x&cb=now",
+            "GET",
+            "http://a.test/api/items?sort=asc&q=x&cb=now",
+            "r1",
+            None,
+        );
+        let tools: Vec<&str> = get.iter().map(|probe| probe.tool).collect();
+        // No body, so nothing to inject a template into; a cache-busting name is no parameter.
+        assert_eq!(
+            tools,
+            [
+                "noauth_probe",
+                "sqli_probe",
+                "nosqli_probe",
+                "cmd_probe",
+                "sqli_probe",
+                "nosqli_probe",
+                "cmd_probe",
+            ]
+        );
+        assert_eq!(
+            get[4].args,
+            serde_json::json!({ "requestId": "r1", "param": "q" })
+        );
+        assert_eq!(get[4].check, "sqli");
+        assert_eq!(get[4].severity, "critical");
+        // A write with a JSON body: its keys are parameters, and templates go in a body.
+        let post = probes_for(
+            "POST http://a.test/api/login",
+            "POST",
+            "http://a.test/api/login",
+            "r2",
+            Some(r#"{"username":"a","password":"b"}"#),
+        );
+        let checks: Vec<&str> = post.iter().map(|probe| probe.check).collect();
+        assert_eq!(
+            checks,
+            [
+                "broken_auth",
+                "ssti",
+                "sqli",
+                "nosqli",
+                "cmdi",
+                "ssti",
+                "sqli",
+                "nosqli",
+                "cmdi",
+            ]
+        );
+        // A form body and a path with an id.
+        let form = probes_for(
+            "PUT http://a.test/api/order/7",
+            "PUT",
+            "http://a.test/api/order/7",
+            "r3",
+            Some("note=hi&status=open"),
+        );
+        assert!(form.iter().any(|probe| probe.tool == "idor_probe"));
+        assert_eq!(
+            form[2].args,
+            serde_json::json!({ "requestId": "r3", "param": "note" })
+        );
+        assert_eq!(
+            body_params(
+                "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx\r\n--b--"
+            ),
+            ["file"]
+        );
+    }
+
+    #[test]
+    fn a_probe_result_fires_only_on_a_true_in_its_json() {
+        assert_eq!(
+            probe_fired(r#"{"sqli": true, "contexts": ["error"]}"#),
+            Some(true)
+        );
+        assert_eq!(
+            probe_fired(r#"{"sqli": false, "contexts": []}"#),
+            Some(false)
+        );
+        assert_eq!(
+            probe_fired(r#"{"brokenAuth": true, "note": "x"}"#),
+            Some(true)
+        );
+        assert_eq!(probe_fired("revb: no owner credential available"), None);
+    }
+
+    #[test]
+    fn an_endpoint_where_a_probe_fired_gets_a_model_probe_and_the_others_none() {
+        let mut scan = ScanRun::new("http://a.test/", 4, "full");
+        scan.probe_plan = vec![
+            ("GET http://a.test/a".to_owned(), vec![0, 1]),
+            ("GET http://a.test/b".to_owned(), vec![2, 3]),
+        ];
+        let outcomes = vec![
+            Ok(r#"{"brokenAuth": false}"#.to_owned()),
+            Ok(r#"{"sqli": true}"#.to_owned()),
+            Err("revb: no owner credential".to_owned()),
+            Ok(r#"{"brokenAuth": false, "note": "enforced"}"#.to_owned()),
+        ];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(outcomes);
+        assert_eq!(queued(&scan), [("GET http://a.test/a".to_owned(), 0)]);
+        assert!(scan.probe_notes["GET http://a.test/a"].contains(r#"{"sqli": true}"#));
+        assert_eq!(scan.phase, Phase::ProbeWorkers);
+        // Outcomes that come late, after the scan moved on, change nothing.
+        scan.phase = Phase::Done;
+        let before = queued(&scan);
+        scan.set_probe_outcomes(vec![Ok(r#"{"brokenAuth": true}"#.to_owned())]);
+        assert_eq!(queued(&scan), before);
     }
 
     #[test]
@@ -2300,6 +2626,7 @@ mod tests {
             status,
             request_id: id.to_owned(),
             resource_type: "XHR".to_owned(),
+            body: None,
         }
     }
 
