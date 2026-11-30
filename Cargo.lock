@@ -7545,6 +7545,7 @@ dependencies = [
  "servo",
  "servo-base",
  "servo-net",
+ "stylo_static_prefs",
  "surfman",
  "tokio",
  "url",

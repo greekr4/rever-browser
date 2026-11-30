@@ -55,6 +55,8 @@ rever-formats = { path = "../rever-formats" }
 servo = { version = "=0.8.0", features = ["subtlecrypto"] }
 # The callback type Servo's memory report answers through; `servo` does not re-export it.
 servo-base = "=0.8.0"
+# Stylo's own prefs, for the ones Servo's `Preferences` does not carry.
+stylo_static_prefs = "=0.23.0"
 # The cookie type of Servo's site data manager.
 cookie = "0.18"
 # The header and status types of a response the app answers a request with.

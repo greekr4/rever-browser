@@ -1,6 +1,6 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/context.rs b/context.rs
---- a/context.rs	2026-11-27 15:13:35
-+++ b/context.rs	2026-11-27 15:13:35
+--- a/context.rs	2026-11-30 10:04:22
++++ b/context.rs	2026-11-30 10:04:22
 @@ -140,8 +140,19 @@
  
      /// The current animation timeline value used to properly initialize animating images.
@@ -93,10 +93,243 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              },
          }
      }
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/display_list/background.rs b/display_list/background.rs
+--- a/display_list/background.rs	2026-11-30 10:04:22
++++ b/display_list/background.rs	2026-11-30 10:04:22
+@@ -179,6 +179,46 @@
+     let common =
+         painter.common_properties(fragment_builder, builder, state, layer_index, painting_area);
+ 
++    let b = painter.style.get_background();
++    let tile = layout_tile(
++        painting_area,
++        positioning_area,
++        natural_sizes,
++        get_cyclic(&b.background_size.0, layer_index),
++        get_cyclic(&b.background_repeat.0, layer_index),
++        get_cyclic(&b.background_position_x.0, layer_index),
++        get_cyclic(&b.background_position_y.0, layer_index),
++    )?;
++    let blend_mode = *get_cyclic(&b.background_blend_mode.0, layer_index);
++    Some(BackgroundLayer {
++        common,
++        bounds: tile.bounds,
++        tile_size: tile.tile_size,
++        tile_spacing: tile.tile_spacing,
++        repeat: tile.repeat,
++        blend_mode,
++    })
++}
++
++/// Where the tiles of one image layer go.
++pub(super) struct Tile {
++    pub bounds: units::LayoutRect,
++    pub tile_size: units::LayoutSize,
++    pub tile_spacing: units::LayoutSize,
++    pub repeat: bool,
++}
++
++/// rever: the size, repeat and position of one image layer, taken as values so that
++/// `mask-*` (the same types as `background-*`) lays out the same way.
++pub(super) fn layout_tile(
++    painting_area: units::LayoutRect,
++    positioning_area: units::LayoutRect,
++    natural_sizes: NaturalSizes,
++    size: &Size,
++    repeat: &RepeatXY,
++    position_x: &LengthPercentage,
++    position_y: &LengthPercentage,
++) -> Option<Tile> {
+     // https://drafts.csswg.org/css-backgrounds/#background-size
+     enum ContainOrCover {
+         Contain,
+@@ -204,8 +244,7 @@
+         tile_size
+     };
+ 
+-    let b = painter.style.get_background();
+-    let mut tile_size = match get_cyclic(&b.background_size.0, layer_index) {
++    let mut tile_size = match size {
+         Size::Contain => size_contain_or_cover(ContainOrCover::Contain),
+         Size::Cover => size_contain_or_cover(ContainOrCover::Cover),
+         Size::ExplicitSize { width, height } => {
+@@ -257,11 +296,11 @@
+         return None;
+     }
+ 
+-    let RepeatXY(repeat_x, repeat_y) = *get_cyclic(&b.background_repeat.0, layer_index);
++    let &RepeatXY(repeat_x, repeat_y) = repeat;
+     let result_x = layout_1d(
+         &mut tile_size.width,
+         repeat_x,
+-        get_cyclic(&b.background_position_x.0, layer_index),
++        position_x,
+         painting_area.min.x - positioning_area.min.x,
+         painting_area.size().width,
+         positioning_area.size().width,
+@@ -269,7 +308,7 @@
+     let result_y = layout_1d(
+         &mut tile_size.height,
+         repeat_y,
+-        get_cyclic(&b.background_position_y.0, layer_index),
++        position_y,
+         painting_area.min.y - positioning_area.min.y,
+         painting_area.size().height,
+         positioning_area.size().height,
+@@ -279,15 +318,11 @@
+         Size2D::new(result_x.bounds_size, result_y.bounds_size),
+     );
+     let tile_spacing = units::LayoutSize::new(result_x.tile_spacing, result_y.tile_spacing);
+-
+-    let blend_mode = *get_cyclic(&b.background_blend_mode.0, layer_index);
+-    Some(BackgroundLayer {
+-        common,
++    Some(Tile {
+         bounds,
+         tile_size,
+         tile_spacing,
+         repeat: result_x.repeat || result_y.repeat,
+-        blend_mode,
+     })
+ }
+ 
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/display_list/mod.rs b/display_list/mod.rs
---- a/display_list/mod.rs	2026-11-27 15:13:35
-+++ b/display_list/mod.rs	2026-11-27 15:13:35
-@@ -2040,8 +2040,24 @@
+--- a/display_list/mod.rs	2026-11-30 10:04:22
++++ b/display_list/mod.rs	2026-11-30 10:04:22
+@@ -1822,6 +1822,9 @@
+         state: &TraversalState,
+         painter: &BackgroundPainter,
+     ) {
++        if self.build_masked_background(builder, state, painter) {
++            return;
++        }
+         let b = painter.style.get_background();
+         let background_color = painter.style.resolve_color(&b.background_color);
+         if background_color.alpha > 0.0 {
+@@ -1846,6 +1849,122 @@
+         self.build_background_image(builder, state, painter);
+     }
+ 
++    /// rever: `mask-image` over a box painted only with a color, the way icon sets draw
++    /// (`background-color` + `mask-image: url(icon.svg)`). The mask image is drawn with a
++    /// color matrix that keeps its alpha and takes the color, so the icon shows instead
++    /// of a filled square. Returns whether it painted the background.
++    /// shortcut: one url() layer over a plain color, the box's own background only (not
++    /// its border or content), mask-origin and mask-clip taken as border-box; other masks
++    /// still paint unmasked. Upgrade to a WebRender image-mask clip for the general case.
++    fn build_masked_background(
++        &self,
++        builder: &mut DisplayListBuilder,
++        state: &TraversalState,
++        painter: &BackgroundPainter,
++    ) -> bool {
++        let style = painter.style;
++        let svg = style.get_svg();
++        let Some(mask @ style::values::computed::Image::Url(_)) = svg.mask_image.0.first() else {
++            return false;
++        };
++        let b = style.get_background();
++        if b.background_image
++            .0
++            .iter()
++            .any(|image| !matches!(image, style::values::computed::Image::None))
++        {
++            return false;
++        }
++        let color = style.resolve_color(&b.background_color);
++        if color.alpha <= 0.0 {
++            return false;
++        }
++        // A mask that has not loaded (or never will) is transparent black: paint nothing.
++        let node = self.fragment.base.tag.map(|tag| tag.node);
++        let Ok(ResolvedImage::Image { image, size, .. }) =
++            builder.image_resolver.resolve_image(node, mask)
++        else {
++            return true;
++        };
++        let mut natural = NaturalSizes::from_width_and_height(size.width, size.height);
++        if let net_traits::image_cache::Image::Vector(vector) = &image {
++            if !vector.has_natural_size {
++                natural.width = None;
++                natural.height = None;
++            }
++            if !vector.has_natural_ratio {
++                natural.ratio = None;
++            }
++        }
++        let area = self.border_rect;
++        let Some(tile) = background::layout_tile(
++            area,
++            area,
++            natural,
++            background::get_cyclic(&svg.mask_size.0, 0),
++            background::get_cyclic(&svg.mask_repeat.0, 0),
++            background::get_cyclic(&svg.mask_position_x.0, 0),
++            background::get_cyclic(&svg.mask_position_y.0, 0),
++        ) else {
++            return true;
++        };
++        let scale = builder.device_pixel_ratio.get();
++        let tile_px: DeviceIntSize =
++            Size2D::new(tile.tile_size.width * scale, tile.tile_size.height * scale).to_i32();
++        let Some(image_key) =
++            builder
++                .image_resolver
++                .image_key_from_cached_image(&image, tile_px, node)
++        else {
++            return true;
++        };
++        let last_layer = b.background_image.0.len() - 1;
++        let common = painter.common_properties(self, builder, state, last_layer, area);
++        let color = rgba(color);
++        // Columns are the inputs (r, g, b, a), then the offset: out = (color.rgb, a * color.a).
++        let mut matrix = [0.0; 20];
++        matrix[15] = color.a;
++        matrix[16..19].copy_from_slice(&[color.r, color.g, color.b]);
++        let spatial_id = builder.spatial_id(state.spatial_id);
++        builder.wr().push_stacking_context(
++            spatial_id,
++            PrimitiveFlags::default(),
++            None,
++            TransformStyle::Flat,
++            MixBlendMode::Normal,
++            &[wr::FilterOp::ColorMatrix(matrix)],
++            &[],
++            RasterSpace::Screen,
++            Default::default(),
++            None,
++        );
++        let rendering = style.get_image_rendering().to_webrender();
++        if tile.repeat {
++            builder.wr().push_repeating_image(
++                &common,
++                tile.bounds,
++                tile.tile_size,
++                tile.tile_spacing,
++                rendering,
++                wr::AlphaType::PremultipliedAlpha,
++                image_key,
++                wr::ColorF::WHITE,
++            );
++        } else {
++            builder.wr().push_image(
++                &common,
++                tile.bounds,
++                rendering,
++                wr::AlphaType::PremultipliedAlpha,
++                image_key,
++                wr::ColorF::WHITE,
++            );
++        }
++        builder.wr().pop_stacking_context();
++        builder.mark_is_paintable();
++        true
++    }
++
+     fn build_backdrop_filter(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
+         // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty
+         // > ... unless the element it applies to is a document root element in
+@@ -2040,8 +2159,24 @@
                  ResolvedImage::Image { image, size, url } => {
                      // FIXME: https://drafts.csswg.org/css-images-4/#the-image-resolution
                      let dppx = 1.0;
@@ -123,8 +356,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                          background::layout_layer(self, painter, builder, state, index, intrinsic);
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/flexbox/layout.rs b/flexbox/layout.rs
---- a/flexbox/layout.rs	2026-11-27 15:13:35
-+++ b/flexbox/layout.rs	2026-11-27 15:13:35
+--- a/flexbox/layout.rs	2026-11-30 10:04:22
++++ b/flexbox/layout.rs	2026-11-30 10:04:22
 @@ -404,6 +404,8 @@
      min_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
      max_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
@@ -292,8 +525,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          }
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/formatting_contexts.rs b/formatting_contexts.rs
---- a/formatting_contexts.rs	2026-11-27 15:13:35
-+++ b/formatting_contexts.rs	2026-11-27 15:13:35
+--- a/formatting_contexts.rs	2026-11-30 10:04:22
++++ b/formatting_contexts.rs	2026-11-30 10:04:22
 @@ -27,7 +27,9 @@
      self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
      SizeConstraint,
@@ -390,8 +623,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
      pub(crate) fn attached_to_tree(&self, layout_box: WeakLayoutBox) {
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/fragment_tree/base_fragment.rs b/fragment_tree/base_fragment.rs
---- a/fragment_tree/base_fragment.rs	2026-11-27 15:13:35
-+++ b/fragment_tree/base_fragment.rs	2026-11-27 15:13:35
+--- a/fragment_tree/base_fragment.rs	2026-11-30 10:04:22
++++ b/fragment_tree/base_fragment.rs	2026-11-30 10:04:22
 @@ -15,7 +15,6 @@
  use script::layout_dom::ServoLayoutNode;
  use style::dom::OpaqueNode;
@@ -453,8 +686,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  }
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/layout_impl.rs b/layout_impl.rs
---- a/layout_impl.rs	2026-11-27 15:13:35
-+++ b/layout_impl.rs	2026-11-27 15:13:35
+--- a/layout_impl.rs	2026-11-30 10:04:22
++++ b/layout_impl.rs	2026-11-30 10:04:22
 @@ -208,6 +208,9 @@
      // image data, or an error if the image cache failed to load/decode the image.
      resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, CachedImageOrError>>>,
@@ -482,8 +715,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              pending_rasterization_images: Mutex::default(),
              pending_svg_elements_for_serialization: Mutex::default(),
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/replaced.rs b/replaced.rs
---- a/replaced.rs	2026-11-27 15:13:35
-+++ b/replaced.rs	2026-11-27 15:13:35
+--- a/replaced.rs	2026-11-30 10:04:22
++++ b/replaced.rs	2026-11-30 10:04:22
 @@ -19,6 +19,8 @@
  use servo_base::id::{BrowsingContextId, PipelineId};
  use servo_url::ServoUrl;
@@ -775,8 +1008,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +    }
  }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/sizing.rs b/sizing.rs
---- a/sizing.rs	2026-11-27 15:13:35
-+++ b/sizing.rs	2026-11-27 15:13:35
+--- a/sizing.rs	2026-11-30 10:04:22
++++ b/sizing.rs	2026-11-30 10:04:22
 @@ -17,6 +17,7 @@
  };
  
@@ -842,8 +1075,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
      // Regardless of their sizing properties, tables are always forced to be at least
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/style_ext.rs b/style_ext.rs
---- a/style_ext.rs	2026-11-27 15:13:35
-+++ b/style_ext.rs	2026-11-27 15:13:35
+--- a/style_ext.rs	2026-11-30 10:04:22
++++ b/style_ext.rs	2026-11-30 10:04:22
 @@ -759,6 +759,15 @@
              return true;
          }
@@ -861,8 +1094,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          false
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/stylesheets/servo.css b/stylesheets/servo.css
---- a/stylesheets/servo.css	2026-11-27 15:13:35
-+++ b/stylesheets/servo.css	2026-11-27 15:13:35
+--- a/stylesheets/servo.css	2026-11-30 10:04:22
++++ b/stylesheets/servo.css	2026-11-30 10:04:22
 @@ -302,12 +302,12 @@
    display: inline-block;
    position: relative;
@@ -891,8 +1124,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
    width: 14px;
  }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/table/layout.rs b/table/layout.rs
---- a/table/layout.rs	2026-11-27 15:13:35
-+++ b/table/layout.rs	2026-11-27 15:13:35
+--- a/table/layout.rs	2026-11-30 10:04:22
++++ b/table/layout.rs	2026-11-30 10:04:22
 @@ -1854,6 +1854,7 @@
              row_fragment_layout.fragments.reserve(self.table.size.width);
              for column_index in column_indices {
@@ -970,8 +1203,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  }
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/traversal.rs b/traversal.rs
---- a/traversal.rs	2026-11-27 15:13:35
-+++ b/traversal.rs	2026-11-27 15:13:35
+--- a/traversal.rs	2026-11-30 10:04:22
++++ b/traversal.rs	2026-11-30 10:04:22
 @@ -90,6 +90,21 @@
      damage_from_environment: LayoutDamage,
      layout_roots: &mut Vec<LayoutRoot<'dom>>,
