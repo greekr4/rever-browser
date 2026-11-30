@@ -52,6 +52,12 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(4 * 60);
 const ESCALATE_DEADLINE: Duration = Duration::from_secs(4 * 60);
 /// Endpoints one scan probes at most.
 const PROBE_CAP: usize = 30;
+/// How long the phases before the workers may take. They run one after another and
+/// hold everything up: on 2026-11-30 the alternate tenant took 6.6 minutes and the
+/// discovery 9.7 minutes on one fixture, before a single page was looked at.
+const AUTH_DEADLINE: Duration = Duration::from_secs(3 * 60);
+const ALT_TENANT_DEADLINE: Duration = Duration::from_secs(3 * 60);
+const DISCOVERY_DEADLINE: Duration = Duration::from_secs(5 * 60);
 
 // ── Parsers (pure) ───────────────────────────────────────────────────────────
 
@@ -1331,6 +1337,12 @@ impl ScanRun {
         ));
     }
 
+    /// Whether the scan stopped the phase's turn at its time cap. Asked before the
+    /// turn is taken: that is the scan's doing, not a failure to warn about.
+    fn turn_was_stopped(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.stopped)
+    }
+
     /// Why the phase's turn ended early, when it did. Asked before the turn is taken.
     fn turn_failure(&self) -> Option<String> {
         self.turn.as_ref()?.failed.clone()
@@ -1454,6 +1466,7 @@ impl ScanRun {
             self.start_turn(
                 spawn,
                 &auth_prompt(&self.target, &throwaway_user(), &throwaway_pass()),
+                Some(AUTH_DEADLINE),
             );
             return actions;
         }
@@ -1462,6 +1475,7 @@ impl ScanRun {
         let turn_done = self.turn.as_ref().is_some_and(|turn| turn.done);
         match &self.phase {
             Phase::Auth if turn_done => {
+                let stopped = self.turn_was_stopped();
                 let failure = self.turn_failure();
                 let text = self.take_turn_text();
                 let authed = text.contains("AUTHED") && !text.contains("PUBLIC");
@@ -1474,12 +1488,14 @@ impl ScanRun {
                         "인증 세션 확보됨"
                     } else if answered {
                         "인증 게이트 없음 (공개 스캔)"
+                    } else if stopped {
+                        "인증 확인 시간 상한 (공개 스캔으로 진행)"
                     } else {
                         "인증 확인 실패 (공개 스캔으로 진행)"
                     },
                     None,
                 );
-                if !answered {
+                if !answered && !stopped {
                     self.unanswered("auth", failure);
                 }
                 if authed && self.intensity == "full" {
@@ -1490,6 +1506,7 @@ impl ScanRun {
                     self.start_turn(
                         spawn,
                         &alt_tenant_prompt(&self.origin(), &throwaway_user(), &throwaway_pass()),
+                        Some(ALT_TENANT_DEADLINE),
                     );
                     self.phase = Phase::AltTenant;
                 } else {
@@ -1497,6 +1514,7 @@ impl ScanRun {
                 }
             }
             Phase::AltTenant if turn_done => {
+                let stopped = self.turn_was_stopped();
                 let failure = self.turn_failure();
                 let text = self.take_turn_text();
                 let ready = text.contains("ALT_READY") && !text.contains("NO_ALT");
@@ -1507,23 +1525,26 @@ impl ScanRun {
                         "공격자 테넌트 준비됨 — idor_probe 교차 검증 가능"
                     } else if answered {
                         "대체 테넌트 없음 (IDOR 은 후보로 남음)"
+                    } else if stopped {
+                        "대체 테넌트 등록 시간 상한 (IDOR 은 후보로 남음)"
                     } else {
                         "대체 테넌트 등록 실패 (IDOR 은 후보로 남음)"
                     },
                     None,
                 );
-                if !answered {
+                if !answered && !stopped {
                     self.unanswered("alt-tenant", failure);
                 }
                 self.start_discovery(spawn);
             }
             Phase::Discovery if turn_done => {
+                let stopped = self.turn_was_stopped();
                 let failure = self.turn_failure();
                 let text = self.take_turn_text();
                 let site = scope_key(&self.target).unwrap_or_default();
                 self.links = parse_links(&text, &site, self.pages as usize);
                 if self.links.is_empty() {
-                    if failure.is_some() || !text.contains('[') {
+                    if !stopped && (failure.is_some() || !text.contains('[')) {
                         self.unanswered("discovery", failure);
                     }
                     // Whatever came back, the page the scan started on deserves a worker:
@@ -1566,7 +1587,7 @@ impl ScanRun {
                     if self.intensity == "full" && self.aggressive {
                         self.log(LineKind::Phase, "에스컬레이션 — 임팩트 증명", None);
                         self.trace("phase escalate");
-                        self.start_turn_capped(spawn, &escalate_prompt(), Some(ESCALATE_DEADLINE));
+                        self.start_turn(spawn, &escalate_prompt(), Some(ESCALATE_DEADLINE));
                         self.phase = Phase::Escalate;
                     } else {
                         self.start_report();
@@ -1767,6 +1788,7 @@ impl ScanRun {
         self.start_turn(
             spawn,
             &discovery_prompt(&self.target, &scope_host, self.pages),
+            Some(DISCOVERY_DEADLINE),
         );
         self.phase = Phase::Discovery;
     }
@@ -1924,13 +1946,9 @@ impl ScanRun {
         vec![ScanAction::CloseScanTabs]
     }
 
-    fn start_turn(&mut self, spawn: &mut Spawner, prompt: &str) {
-        self.start_turn_capped(spawn, prompt, None);
-    }
-
     /// `limit` is how long the turn may run before the scan stops it, as it stops
     /// a worker; `None` for the phases that cannot be skipped.
-    fn start_turn_capped(&mut self, spawn: &mut Spawner, prompt: &str, limit: Option<Duration>) {
+    fn start_turn(&mut self, spawn: &mut Spawner, prompt: &str, limit: Option<Duration>) {
         let prompt = self.with_cards(prompt);
         match spawn(&prompt) {
             Ok(session) => {
@@ -2423,6 +2441,29 @@ mod tests {
     fn worker_deadline_is_6_minutes_and_probe_is_4_minutes() {
         assert_eq!(WORKER_DEADLINE, Duration::from_secs(360));
         assert_eq!(PROBE_DEADLINE, Duration::from_secs(240));
+    }
+
+    #[test]
+    fn phases_before_the_workers_have_time_caps_too() {
+        // They run one after another and hold everything up.
+        assert_eq!(AUTH_DEADLINE, Duration::from_secs(3 * 60));
+        assert_eq!(ALT_TENANT_DEADLINE, Duration::from_secs(3 * 60));
+        assert_eq!(DISCOVERY_DEADLINE, Duration::from_secs(5 * 60));
+        assert_eq!(ESCALATE_DEADLINE, Duration::from_secs(4 * 60));
+    }
+
+    #[test]
+    fn a_turn_the_scan_stopped_is_told_from_one_that_failed() {
+        let mut scan = ScanRun::new("http://a.test/", 4, "full");
+        assert!(!scan.turn_was_stopped());
+        let mut turn = turn_with(
+            Some(Duration::from_secs(60)),
+            Instant::now() - Duration::from_secs(61),
+        );
+        turn.enforce_deadline();
+        scan.turn = Some(turn);
+        assert!(scan.turn_was_stopped());
+        assert!(scan.turn_failure().is_some());
     }
 
     #[test]
