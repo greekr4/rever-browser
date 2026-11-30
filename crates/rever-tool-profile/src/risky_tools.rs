@@ -218,38 +218,98 @@ const OUTPUT_READERS: [&str; 4] = ["head", "tail", "grep", "jq"];
 /// Redirections of stderr and of stdout to the void, as the CLI's guidance writes them.
 const HARMLESS_REDIRECTS: [&str; 3] = ["2>&1", "2>/dev/null", ">/dev/null"];
 
-/// The parts of a shell line that are each the app's own work, in order; `None` as
-/// soon as one is not. The line is cut at every `;` and `&&` whatever quotes say: an
-/// argument that contains one is refused, never misread for two commands.
-pub fn own_cli_parts(command: &str) -> Option<Vec<&str>> {
-    let parts = cut_at_separators(command);
-    parts.iter().all(|part| is_own_part(part)).then_some(parts)
+/// Stands in for a character inside quotes, where the shell takes every character as
+/// itself.
+const QUOTED: char = '\u{1}';
+
+/// `command` with every character inside quotes replaced by [`QUOTED`], so a look for
+/// a character the shell acts on sees only those it would act on. It has just as many
+/// characters as `command`: a position in one is the same position in the other.
+/// `None` when a quote is left open, or a double-quoted part holds a `$` or a backtick,
+/// which the shell would replace with something else.
+fn mask_quotes(command: &str) -> Option<String> {
+    let mut masked = String::with_capacity(command.len());
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                masked.push(QUOTED);
+            }
+            // A backslash outside quotes makes the next character literal, so an
+            // escaped quote opens nothing: reading it as a quote would hide what
+            // the shell runs between it and the next one.
+            (None, '\\') => {
+                chars.next()?;
+                masked.push(QUOTED);
+                masked.push(QUOTED);
+            }
+            (None, _) => masked.push(c),
+            (Some(open), c) if c == open => {
+                quote = None;
+                masked.push(QUOTED);
+            }
+            (Some('"'), '$' | '`') => return None,
+            (Some('"'), '\\') => {
+                chars.next()?;
+                masked.push(QUOTED);
+                masked.push(QUOTED);
+            }
+            (Some(_), _) => masked.push(QUOTED),
+        }
+    }
+    quote.is_none().then_some(masked)
 }
 
-/// The line between its `;` and `&&`, trimmed, without empty parts.
-fn cut_at_separators(command: &str) -> Vec<&str> {
+/// Where in bytes the `at`-th character of `text` begins; the length once `at` is past
+/// the end.
+fn byte_at(text: &str, at: usize) -> usize {
+    text.char_indices()
+        .map(|(offset, _)| offset)
+        .nth(at)
+        .unwrap_or(text.len())
+}
+
+/// The line between its `;` and `&&`, trimmed and without empty parts. `masked` is the
+/// line from [`mask_quotes`], so a separator inside quotes does not cut.
+fn cut_at_separators<'a>(command: &'a str, masked: &str) -> Vec<&'a str> {
+    let masked: Vec<char> = masked.chars().collect();
     let mut parts = Vec::new();
-    let mut rest = command;
-    loop {
-        let at = match (rest.find(';'), rest.find("&&")) {
-            (Some(semi), Some(and)) => semi.min(and),
-            (Some(at), None) | (None, Some(at)) => at,
-            (None, None) => break,
+    let mut from = 0;
+    let mut at = 0;
+    while at < masked.len() {
+        let separator = if masked[at] == ';' {
+            1
+        } else if masked[at] == '&' && masked.get(at + 1) == Some(&'&') {
+            2
+        } else {
+            at += 1;
+            continue;
         };
-        parts.push(rest[..at].trim());
-        let separator = if rest[at..].starts_with("&&") { 2 } else { 1 };
-        rest = &rest[at + separator..];
+        parts.push(command[byte_at(command, from)..byte_at(command, at)].trim());
+        from = at + separator;
+        at = from;
     }
-    parts.push(rest.trim());
+    parts.push(command[byte_at(command, from)..].trim());
     parts.retain(|part| !part.is_empty());
     parts
+}
+
+/// The parts of a shell line that are each the app's own work, in order; `None` as
+/// soon as one is not. The line is cut at every `;` and `&&` outside quotes.
+pub fn own_cli_parts(command: &str) -> Option<Vec<&str>> {
+    let masked = mask_quotes(command)?;
+    let parts = cut_at_separators(command, &masked);
+    parts.iter().all(|part| is_own_part(part)).then_some(parts)
 }
 
 /// Whether the app may run this shell line by itself. Every part of it has to be a
 /// `revb` command, an `echo` of plain words or a `cd` to a plain folder, and one of
 /// them a `revb` command. The wrappers the CLI's own guidance puts around a command
 /// make no difference: at the end a harmless redirection, or a pipe into a program
-/// that only reads. Anything else — a program that acts, a file, a heredoc — is a
+/// that only reads. Inside quotes a character is only itself, so a finding's body may
+/// have line breaks. Anything else — a program that acts, a file, a heredoc — is a
 /// shell the user has to approve.
 pub fn own_cli_line(command: &str) -> bool {
     own_cli_parts(command)
@@ -266,9 +326,31 @@ fn is_own_part(part: &str) -> bool {
     part_revb_command(part).is_some()
 }
 
+/// The characters the shell acts on where they are not quoted.
+fn is_shell_syntax(c: char) -> bool {
+    matches!(
+        c,
+        ';' | '|' | '&' | '`' | '<' | '>' | '(' | ')' | '$' | '\n'
+    )
+}
+
 /// The `revb` command inside one part of a line ([`own_cli_line`]), without wrappers.
 pub fn part_revb_command(part: &str) -> Option<&str> {
-    let mut rest = part.trim();
+    let masked = mask_quotes(part)?;
+    let core = without_readers(&masked);
+    let first = core.split_whitespace().next()?;
+    // Bare `revb` resolves through the app's PATH and an absolute path names one
+    // program. A relative path would run whatever sits in the folder a `cd` named.
+    let is_revb = match first {
+        "revb" => true,
+        other => other.starts_with('/') && other.rsplit('/').next() == Some("revb"),
+    };
+    (is_revb && !core.chars().any(is_shell_syntax))
+        .then(|| &part[..byte_at(part, core.chars().count())])
+}
+
+/// `masked` without the redirections and readers at its end.
+fn without_readers(mut rest: &str) -> &str {
     // The last wrapper comes off first; a `revb` call cannot end with one of these.
     loop {
         let end = rest.trim_end();
@@ -289,22 +371,7 @@ pub fn part_revb_command(part: &str) -> Option<&str> {
             _ => break,
         }
     }
-    let first = rest.split_whitespace().next()?;
-    // Bare `revb` resolves through the app's PATH and an absolute path names one
-    // program. A relative path would run whatever sits in the folder a `cd` named.
-    let is_revb = match first {
-        "revb" => true,
-        other => other.starts_with('/') && other.rsplit('/').next() == Some("revb"),
-    };
-    // Reject the metacharacters anything else hides behind.
-    (is_revb
-        && !rest.chars().any(|c| {
-            matches!(
-                c,
-                ';' | '|' | '&' | '`' | '<' | '>' | '(' | ')' | '$' | '\n'
-            )
-        }))
-    .then_some(rest)
+    rest
 }
 
 /// The `revb` command a line holds, when it holds exactly one ([`own_cli_line`]).
@@ -336,20 +403,70 @@ pub fn own_cli_call(command: &str) -> Option<(String, Option<Value>)> {
 }
 
 fn call_of(command: &str) -> Option<(String, Option<Value>)> {
-    let mut words = command.splitn(3, char::is_whitespace);
-    let program = words.next()?;
-    let verb = words.next()?;
-    if !program.ends_with("revb") || verb != "call" {
+    let masked = mask_quotes(command)?;
+    let words = words_of(&masked);
+    let word = |at: usize| {
+        words
+            .get(at)
+            .map(|(from, to)| &command[byte_at(command, *from)..byte_at(command, *to)])
+    };
+    let program = word(0)?;
+    if !program.ends_with("revb") || word(1) != Some("call") {
         return None;
     }
-    let rest = words.next().unwrap_or_default().trim();
-    let (tool, raw) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-    let json = raw
-        .trim()
-        .strip_prefix('\'')
-        .and_then(|raw| raw.strip_suffix('\''))
-        .unwrap_or(raw.trim());
-    Some((tool.to_owned(), serde_json::from_str(json).ok()))
+    let tool = word(2)?.to_owned();
+    // Everything after the tool name is its argument: one quoted JSON, or flags.
+    let argument = match (words.get(3), words.last()) {
+        (Some((from, _)), Some((_, to))) => {
+            Some(&command[byte_at(command, *from)..byte_at(command, *to)])
+        }
+        _ => None,
+    };
+    Some((
+        tool,
+        argument.and_then(|argument| serde_json::from_str(&unquote(argument)).ok()),
+    ))
+}
+
+/// Where each word of `masked` begins and ends, counted in characters. A word ends at
+/// whitespace, and nothing inside quotes is whitespace once it is masked.
+fn words_of(masked: &str) -> Vec<(usize, usize)> {
+    let mut words = Vec::new();
+    let mut start = None;
+    for (at, c) in masked.chars().chain([' ']).enumerate() {
+        if c.is_whitespace() {
+            if let Some(from) = start.take() {
+                words.push((from, at));
+            }
+        } else if start.is_none() {
+            start = Some(at);
+        }
+    }
+    words
+}
+
+/// A shell word as the program receives it: without the quotes around it, and with the
+/// escapes a double-quoted word allows undone.
+fn unquote(argument: &str) -> String {
+    let inner = || &argument[1..argument.len() - 1];
+    match argument.chars().next() {
+        Some('\'') if argument.len() > 1 && argument.ends_with('\'') => inner().to_owned(),
+        Some('"') if argument.len() > 1 && argument.ends_with('"') => {
+            let mut out = String::with_capacity(argument.len());
+            let mut chars = inner().chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        out.push(escaped);
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+        _ => argument.to_owned(),
+    }
 }
 
 /// `text` without one pair of matching quotes around it.
@@ -1193,6 +1310,70 @@ mod tests {
         );
         assert_eq!(calls[0].1, Some(serde_json::json!({ "title": "A" })));
         assert!(own_cli_calls("revb describe finding_add; revb list").is_empty());
+    }
+
+    #[test]
+    fn a_finding_with_line_breaks_in_its_body_is_the_apps_own_work() {
+        let command = "revb call finding_add '{\"title\":\"X\",\"body\":\"- first\\n- second; with a | in it\"}'\n";
+        assert!(is_own_cli(command));
+        assert_eq!(
+            own_cli_calls(command),
+            [(
+                "finding_add".to_owned(),
+                Some(serde_json::json!({
+                    "title": "X",
+                    "body": "- first\n- second; with a | in it"
+                }))
+            )]
+        );
+        assert_eq!(
+            own_cli_command("revb call x '{\"q\":\"a|b\"}' | head -3"),
+            Some("revb call x '{\"q\":\"a|b\"}'")
+        );
+    }
+
+    #[test]
+    fn double_quoted_json_is_read_unless_the_shell_would_change_it() {
+        assert_eq!(
+            own_cli_call("revb call finding_add \"{\\\"title\\\":\\\"X\\\"}\""),
+            Some((
+                "finding_add".to_owned(),
+                Some(serde_json::json!({ "title": "X" }))
+            ))
+        );
+        assert!(
+            !is_own_cli("revb call x \"{\\\"a\\\":\\\"$(whoami)\\\"}\""),
+            "a $ in double quotes"
+        );
+        assert!(
+            !is_own_cli("revb call x \"`id`\""),
+            "a backtick in double quotes"
+        );
+        // Inside single quotes the shell leaves those alone too.
+        assert!(is_own_cli("revb call x '{\"a\":\"$(whoami)\"}'"));
+    }
+
+    #[test]
+    fn a_command_after_a_closing_quote_or_an_open_quote_is_the_users_call() {
+        for command in [
+            "revb call x '{}'\nrm -rf ~",
+            "revb call x '{}'; rm -rf ~",
+            "revb call x 'a''; rm -rf ~' ; ls",
+            "revb call x '{\"a\":\"b",
+            "echo 'unterminated; revb list",
+        ] {
+            assert!(!is_own_cli(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_quote_outside_quotes_does_not_open_a_quote() {
+        // To the shell `\';` is a literal quote and then a separator, so `rm` would run.
+        // Read as a quote that stays open until the next one, the line would pass.
+        let command = "revb call x \\'; rm -rf ~ ; echo \\'; revb list";
+        assert!(!is_own_cli(command));
+        // In a word it is only a character.
+        assert!(is_own_cli("revb call x a\\'b"));
     }
 
     #[test]
