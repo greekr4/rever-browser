@@ -19,6 +19,19 @@
 
 > **Work in progress.** A Rust rewrite (GPUI + Servo) replaced the Electron app on 2026-11-19. It builds from source and has no installer yet; macOS only.
 
+## What it does
+
+A desktop browser written in Rust: a [GPUI](https://github.com/zed-industries/gpui) shell around the [Servo](https://servo.org) engine. You browse the target in a real tab, and an agent works on the traffic it makes, in the tab you are already looking at.
+
+- **You and the agent share one browser.** You watch every step in the real tab.
+- **Live capture.** A tap in the engine's network stack records every request and WebSocket frame.
+- **Reads the traffic.** Lists and diffs requests, and shows every endpoint the site called as an API Map.
+- **Digs into the code.** Greps and deobfuscates JavaScript bundles, recovers source maps, decompiles WASM, and hooks Web Crypto to catch keys and signatures as they are used.
+- **Replays and tampers.** Resends a captured request through the tab's own cookies and TLS and mutates it until it works standalone.
+- **Automates.** Freezes a working sequence into a macro, or exports a request to a CLI command or a Python client.
+- **Red Team mode.** Points at a target, registers and logs in, scans the pages in parallel, and writes a findings report, with a fence that keeps state-changing requests off anything but loopback and lab targets you name.
+- **Profiles.** Isolated cookie jars, with logged-in sessions imported from Chrome, Edge, Brave, Arc, Firefox, or Safari.
+
 ## Quick start
 
 Paste this into Claude Code (or any coding agent with a shell):
@@ -38,88 +51,14 @@ cargo run -p rever -- <url>       # the first build compiles Servo and takes a w
 
 You also need `claude` (Claude Code) on your PATH for the built-in agent. `webcrack` is optional and enables JavaScript deobfuscation.
 
-## What it is
-
-A desktop browser written in Rust: a [GPUI](https://github.com/zed-industries/gpui) shell around the [Servo](https://servo.org) engine. You browse the target in a real tab. A tap inside the engine's network stack records every request and WebSocket frame, and an agent works on that traffic with **178 tools**: it greps and deobfuscates bundles, hooks Web Crypto, decompiles WASM, replays requests through the tab's own cookies and TLS, and drives the page itself. You watch every step in the tab you are already looking at.
-
-The agent reaches those tools through `revb`, a dependency-free Node CLI that talks to the app over a Unix socket, so any agent (or you, from a shell) drives the same surface.
-
-| Phase | What the agent does | Example tools |
-|---|---|---|
-| **Capture** | Reads every request the tab made | `list_requests`, `get_request`, `browser_navigate` |
-| **Analyze** | Finds the code behind a request | `grep_scripts`, `crypto_trace_start`, `wasm_decompile` |
-| **Reproduce** | Replays and tampers with it in the browser context | `repeater_send`, `intruder_run` |
-| **Automate** | Freezes the working flow into a macro or a client | `create_macro`, `export_python_client` |
-
-## Features
-
-**Live traffic capture.** Every request the tab makes lands in a live list the agent can read, then filter, open, and diff. WebSocket connections and frames are captured too.
-
-<div align="center"><img src="./docs/media/traffic.gif" alt="Browse Wikipedia; every request lands in the Traffic list, filter to the summary API and open one" width="820" /></div>
-
-**API Map.** Every endpoint the site called, drawn as a flow or a tree, color-coded by method and sized by call count. Click one to open the request.
-
-<div align="center"><img src="./docs/media/apimap.gif" alt="The API Map shows every endpoint the page called as a flow and a tree" width="820" /></div>
-
-**Repeater.** Edit a captured request and replay it through the tab's own context (its cookies, TLS, HTTP/2), tampering until it works standalone.
-
-<div align="center"><img src="./docs/media/repeater.gif" alt="Edit a captured request in the Repeater and send it through the browser's own context" width="820" /></div>
-
-**Console.** Run JavaScript against the live page and read the result straight back.
-
-<div align="center"><img src="./docs/media/console.gif" alt="Run JavaScript against the live page from the Console panel" width="820" /></div>
-
-**More.**
-
-- **Bundle, script & WASM analysis.** Grep, extract, detect the bundler, and deobfuscate captured JavaScript (no re-download); recover original TS/JS from source maps; flag anti-bot "VM" bundles; and decompile `.wasm` to WAT or C, so request signing compiled into WebAssembly stops being a blind spot.
-- **Crypto & signatures.** Hook Web Crypto live to catch keys and signatures at the moment they are used; compute HMAC/hash; decode base64/hex/JWT chains and protobuf/gRPC-web bodies.
-- **Red Team mode.** One target in: it registers a throwaway account, logs in, opens the site's pages as a grid of tabs it scans in parallel, and writes a findings report. A network fence lets state-changing requests reach only loopback and lab targets you name; anywhere else they get a synthetic `204`, so auto-approve cannot break a live service.
-- **Macros & workflows.** Turn a working sequence of tool calls into a named macro that replays deterministically with no LLM in the loop, or export any captured request to a CLI command or a Python client.
-- **Profiles & cookie import.** Named persistent or incognito profiles, each an isolated cookie/storage jar; pull a logged-in session from Chrome, Edge, Brave, Arc, Chromium, Vivaldi, Firefox, or Safari.
-
-## How it works
-
-One Rust workspace. The `rever` crate is the app (a GPUI window hosting Servo tabs), and every concern lives in its own crate (`rever-core`, `rever-control-server`, `rever-tools-*`, `rever-ui-*`, …).
-
-- **Engine tap.** Servo is vendored with a patch (`patches/servo-net@0.8.0.patch`): every request, response body, and WebSocket frame flows to the embedder in-process, into a `TrafficStore` ring buffer that both the panels and the tools read.
-- **Control server.** `rever-control-server` serves the tool registry over a Unix socket (its path, token and pid are published to `control-endpoint.json`), so the agent and any outside client drive the same tools.
-- **Agent loop.** The `claude` CLI runs over stream-json; it is told every tool is a `revb` shell command. Permission requests are auto-approved only for a `revb` call that names no risky tool, with the capture-not-send fence as the safety net.
-
-## Measured
-
-An agent-driven browser is only useful if the work fits in a context window. rever's tools hand back the slice the agent needs (a grep match instead of a whole bundle, a captured signature instead of the code that computes it), so cost stays flat as the target grows.
-
-<div align="center"><img src="./docs/media/token-savings.svg" alt="Measured token cost: Playwright MCP vs rever-browser" width="820" /></div>
-
-| Task (measured, same agent flow) | Playwright MCP | rever-browser | |
-|---|--:|--:|:--|
-| Reproduce one signed request (shop demo) | 6,365 | 2,355 | **2.7× less** |
-| Find signing code in a real 422 KB bundle | 178,244 | 819 | **218× less** |
-
-Playwright MCP has no script-body grep, crypto hooks, or Repeater, so analyzing JavaScript forces the whole bundle into context. Counted with tiktoken (`cl100k`) on real captured traffic.
-
-## Use it from Claude Code (the `/rever` skill)
-
-rever ships a Claude Code skill so any `claude` session can drive a running app and use its tools. It lives in [greekr4/rever-browser-skill](https://github.com/greekr4/rever-browser-skill):
-
-```bash
-npx skills add greekr4/rever-browser-skill --global --agent claude-code
-```
-
-Launch the app (it publishes a control socket on startup), then type `/rever` in any `claude` session. macOS only for now.
-
 ## Status
 
-Work in progress. macOS only, built from source; there is no installer yet. The Electron app this replaced lives in the git history.
+Work in progress. macOS only, built from source; there is no installer yet. The Electron app this replaced lives in the git history. Bug reports and PRs are welcome; see [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ## License
 
-[MIT](./LICENSE). See [NOTICE](./NOTICE) for attribution. Every package in the dependency tree uses a permissive license (MIT, Apache-2.0, ISC, or BSD). [webcrack](https://www.npmjs.com/package/webcrack) (MIT) is invoked as a separate process, not bundled.
+[MIT](./LICENSE). See [NOTICE](./NOTICE) for attribution.
 
 ## Responsible use
 
-rever-browser is for **authorized** security research, API debugging, and interoperability work: systems you own or have explicit permission to test. Reproducing, tampering with, or probing an API you are not authorized to touch may violate a site's terms and the law. You are responsible for how you use it.
-
-## Contributing
-
-Bug reports, feature suggestions, and PRs are welcome. See [CONTRIBUTING.md](./CONTRIBUTING.md).
+rever-browser is for **authorized** security research, API debugging, and interoperability work: systems you own or have explicit permission to test. Probing an API you are not authorized to touch may violate a site's terms and the law. You are responsible for how you use it.
