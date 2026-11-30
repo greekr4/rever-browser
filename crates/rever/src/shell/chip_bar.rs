@@ -35,6 +35,7 @@ impl Browser {
             "console" => views.console.clone().into(),
             "exceptions" => views.exceptions.clone().into(),
             "websocket" => views.websocket.clone().into(),
+            "wasm" => views.wasm.clone().into(),
             "history" => views.history.clone().into(),
             "storage" => views.storage.clone().into(),
             "apimap" => views.apimap.clone().into(),

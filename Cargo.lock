@@ -7935,10 +7935,12 @@ dependencies = [
 name = "rever-ui-console"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "gpui",
  "rever-core",
  "rever-formats",
+ "rever-tools-scripts",
  "rever-ui-kit",
  "serde",
  "serde_json",

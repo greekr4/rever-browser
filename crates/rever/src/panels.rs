@@ -11,6 +11,7 @@ use rever_formats::console_format::EvalReply;
 use rever_ui_apimap::api_map_panel::{ApiMapEvent, ApiMapPanel, MapView};
 use rever_ui_console::console_panel::{ConsolePanel, Evaluate};
 use rever_ui_console::exceptions_panel::ExceptionsPanel;
+use rever_ui_console::wasm_panel::{self, WasmPanel};
 use rever_ui_history::OpenUrl;
 use rever_ui_history::bookmark_bar::BookmarkBar;
 use rever_ui_history::bookmarks::BookmarksStore;
@@ -132,6 +133,7 @@ pub(crate) struct Views {
     pub drawer: Entity<DetailDrawer>,
     pub console: Entity<ConsolePanel>,
     pub exceptions: Entity<ExceptionsPanel>,
+    pub wasm: Entity<WasmPanel>,
     pub websocket: Entity<WebSocketPanel>,
     pub history: Entity<HistoryPanel>,
     pub bookmark_bar: Entity<BookmarkBar>,
@@ -200,6 +202,11 @@ impl Views {
         })
         .detach();
         let exceptions = cx.new(|cx| ExceptionsPanel::new(store.clone(), lang, theme_mode, cx));
+        let wasm = cx.new(|cx| WasmPanel::new(store.clone(), lang, theme_mode, cx));
+        cx.subscribe(&wasm, |this, _, event: &wasm_panel::PushDraft, cx| {
+            this.push_draft(&event.0, cx)
+        })
+        .detach();
         let page_sockets = Arc::new(PageSockets {
             browser: browser.clone(),
         });
@@ -280,6 +287,7 @@ impl Views {
             drawer,
             console,
             exceptions,
+            wasm,
             websocket,
             history,
             bookmark_bar,

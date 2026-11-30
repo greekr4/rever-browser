@@ -146,7 +146,7 @@ pub fn list_wasm<'a>(store: &'a TrafficStore, host: Option<&str>) -> Vec<&'a Sto
 
 /// Size of the captured body: decoded bytes for a base64 body, UTF-16 units
 /// (the TypeScript's `length`) for a text one.
-pub(crate) fn body_byte_length(r: &StoredRequest) -> usize {
+pub fn body_byte_length(r: &StoredRequest) -> usize {
     let Some(body) = r.response_body.as_deref() else {
         return 0;
     };

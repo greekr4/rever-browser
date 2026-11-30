@@ -86,7 +86,7 @@ const NEW_TAB_URL: &str = "https://www.google.com";
 
 /// The bottom panels, grouped as in FloatingChips.tsx: related panels sit together.
 pub(crate) const PANEL_GROUPS: &[&[&str]] = &[
-    &["traffic", "apimap", "websocket"],
+    &["traffic", "apimap", "websocket", "wasm"],
     &["console", "exceptions"],
     &["repeater", "wsrepeater", "storage"],
     &["history", "workflows"],
@@ -97,6 +97,7 @@ pub(crate) fn panel_title_key(panel: &str) -> &'static str {
         "traffic" => "panel.traffic",
         "apimap" => "panel.apimap",
         "websocket" => "panel.websocket",
+        "wasm" => "panel.wasm",
         "console" => "panel.console",
         "exceptions" => "panel.exceptions",
         "repeater" => "panel.repeater",
@@ -2117,6 +2118,7 @@ impl Browser {
                 .websocket
                 .update(cx, |panel, cx| panel.refresh(cx));
             self.views.apimap.update(cx, |panel, cx| panel.refresh(cx));
+            self.views.wasm.update(cx, |panel, cx| panel.refresh(cx));
         }
         // The agent's macro tools write the workflows file from the MCP server's
         // thread: the panel reads it again when the file has changed.
@@ -2641,6 +2643,7 @@ impl Browser {
             "console" => store.console_count(),
             "exceptions" => store.exception_count(),
             "websocket" => store.web_socket_count(),
+            "wasm" => self.views.wasm.read(cx).modules().len(),
             "history" => self.stores.history.read(cx).entries().len(),
             _ => 0,
         }

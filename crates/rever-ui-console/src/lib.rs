@@ -1,8 +1,9 @@
-//! The console and exceptions panels
+//! The console, exceptions and WASM panels
 
 mod command_input;
 pub mod console_panel;
 pub mod exceptions_panel;
+pub mod wasm_panel;
 
 use chrono::{Local, TimeZone, Timelike};
 use gpui::{Div, Rgba, WindowAppearance, div, prelude::*, px, rgb};

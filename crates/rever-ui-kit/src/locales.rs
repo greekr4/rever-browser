@@ -454,6 +454,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("panel.noConsole", "No console output", "콘솔 출력 없음"),
     ("panel.noExceptions", "No exceptions", "예외 없음"),
     ("panel.noFrames", "No frames", "프레임 없음"),
+    (
+        "panel.noWasm",
+        "No WebAssembly modules yet",
+        "아직 잡힌 WebAssembly 모듈이 없습니다",
+    ),
     ("panel.noWs", "No WS connections", "WS 연결 없음"),
     ("panel.redteam", "Red Team", "레드팀"),
     ("panel.repeater", "Repeater", "리피터"),
@@ -462,8 +467,10 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "Select a connection",
         "연결을 선택하세요",
     ),
+    ("panel.selectWasm", "Select a module", "모듈을 선택하세요"),
     ("panel.storage", "Storage", "스토리지"),
     ("panel.traffic", "Traffic", "트래픽"),
+    ("panel.wasm", "WASM", "WASM"),
     ("panel.websocket", "WebSocket", "웹소켓"),
     ("panel.workflows", "Workflows", "워크플로"),
     (
