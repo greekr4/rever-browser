@@ -301,9 +301,13 @@ export class SocketClient {
     // downloads) — stderr keeps stdout parseable.
     for (const note of texts.slice(1)) process.stderr.write(`[revb] ${name}: ${note}\n`)
     if (texts.length === 0) return ''
-    const full = await fetchRest(texts[0], async (resultId, offset) =>
-      textOf(await this.request('tool_result_more', { resultId, offset, limit: PAGE_CHARS }))
-    )
+    // Like every call, `tool_result_more` answers `{ ok, result }`: the page is the
+    // text inside `result`, and a refusal says why.
+    const full = await fetchRest(texts[0], async (resultId, offset) => {
+      const reply = await this.request('tool_result_more', { resultId, offset, limit: PAGE_CHARS })
+      if (!reply.ok) throw new RpcError(reply.error)
+      return textOf(reply.result)
+    })
     return toValue(full)
   }
 
