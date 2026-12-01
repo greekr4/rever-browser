@@ -1,0 +1,8 @@
+# One logged-out URL per line. Blank lines and # comments are ignored.
+https://careernote.io
+https://blog.careernote.io
+https://www.naver.com
+https://en.wikipedia.org/wiki/Main_Page
+https://github.com/servo/servo
+https://news.ycombinator.com
+https://www.inkpad.kr

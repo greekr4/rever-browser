@@ -2232,6 +2232,17 @@ impl Browser {
 
     /// Make the active page as large as the area the interface gave it.
     pub fn fit_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A --self-check run can pin the page to a fixed CSS viewport at scale 1 via
+        // REVER_SELFCHECK_VIEWPORT="WIDTHxHEIGHT", so a capture matches another browser's
+        // screenshot regardless of this window's size or the screen's scale factor.
+        if let Some(size) = self.self_check.as_ref().and_then(|_| fixed_viewport()) {
+            self.engine.set_scale(1.0);
+            if self.engine.size(self.active_id()) != Some(size) {
+                self.engine.resize(self.active_id(), size);
+                self.pump(window, cx);
+            }
+            return;
+        }
         let bounds = page_area(self.page_bounds.get(), self.mobile);
         let scale = window.scale_factor();
         // Keep Servo's device-pixel ratio and the surface size in step with the screen
@@ -4359,6 +4370,16 @@ fn answer_dialog(dialog: SimpleDialog, accept: bool, text: Option<&str>) {
 ///
 /// shortcut: mobile mode keeps the window's height and pixel density, where the
 /// TypeScript emulated 390x844 at 3x; add those when a site needs the exact device.
+/// The fixed capture viewport from `REVER_SELFCHECK_VIEWPORT="WIDTHxHEIGHT"`, if set and valid.
+fn fixed_viewport() -> Option<PhysicalSize<u32>> {
+    let raw = std::env::var("REVER_SELFCHECK_VIEWPORT").ok()?;
+    let (w, h) = raw.split_once(['x', 'X'])?;
+    Some(PhysicalSize::new(
+        w.trim().parse().ok()?,
+        h.trim().parse().ok()?,
+    ))
+}
+
 pub fn page_area(bounds: Bounds<Pixels>, mobile: bool) -> Bounds<Pixels> {
     if !mobile {
         return bounds;

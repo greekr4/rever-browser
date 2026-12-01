@@ -7606,6 +7606,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rever-compat"
+version = "0.0.0"
+dependencies = [
+ "image",
+]
+
+[[package]]
 name = "rever-control"
 version = "0.0.0"
 dependencies = [
