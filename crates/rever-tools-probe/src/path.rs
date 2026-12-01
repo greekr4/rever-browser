@@ -14,7 +14,7 @@ use rever_tools_http::{build_request_spec, restore_marker, send};
 use serde_json::{Value, json};
 
 use crate::args::{strings, text, validate};
-use crate::common::{apply_payload, random_nonce};
+use crate::common::{apply_payload, mark_param, random_nonce};
 use crate::{pretty, schema};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -270,7 +270,12 @@ impl Tool for LfiProbe {
             "Try common LFI payloads (php://filter source disclosure, ../etc/passwd traversal) against a vulnerable URL parameter. The marker `§` is replaced with each payload.",
             schema(
                 json!({
-                    "requestId": { "type": "string", "description": "Base requestId (must contain § marker in URL/body)" },
+                    "requestId": { "type": "string", "description": "Base requestId with § marker in URL or body, or with the parameter named by `param`" },
+                    "param": {
+                        "type": "string",
+                        "description": "Mark this query parameter or form field yourself; then the request needs no staged § marker"
+                    },
+
                     "payloads": { "type": "array", "items": { "type": "string" }, "description": "Override default LFI payloads (max 500)" }
                 }),
                 &["requestId"],
@@ -284,13 +289,20 @@ impl Tool for LfiProbe {
                 return refusal;
             }
             let request_id = text(&args, "requestId").unwrap_or_default().to_owned();
-            let base = {
+            let mut base = {
                 let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
                 match build_request_spec(&store, Some(&request_id), None) {
                     Ok(spec) => restore_marker(spec),
                     Err(error) => return err(error),
                 }
             };
+            if let Some(param) = text(&args, "param")
+                && !mark_param(&mut base.url, &mut base.body, param)
+            {
+                return err(format!(
+                    "param {param} is neither a query parameter nor a form field of the request"
+                ));
+            }
             // lfi only injects the url or body; headers are not checked.
             if !base.url.contains('§') && !base.body.as_deref().unwrap_or_default().contains('§')
             {
