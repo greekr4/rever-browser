@@ -17,7 +17,8 @@ mod toolbar;
 use std::borrow::Cow;
 
 use gpui::{
-    AssetSource, Context, Div, Rgba, SharedString, Stateful, Window, div, prelude::*, px, svg,
+    AnyElement, AssetSource, Context, Div, Rgba, SharedString, Stateful, Window, div, prelude::*,
+    px, svg,
 };
 use rever_ui_kit::theme::Theme;
 
@@ -123,6 +124,67 @@ fn icon_button(
         .child(icon(name, diameter * 0.56, theme.text_2))
 }
 
+/// The page with the bottom panel either floating over its lower edge (the default:
+/// opening, closing or resizing it never changes the page area, so the webview and its
+/// layout viewport stay the same size) or docked below it, taking the page's height as
+/// the old split layout did. The chip bar stays at the bottom in both.
+fn panel_column(
+    page: AnyElement,
+    panel: Option<AnyElement>,
+    chip_bar: AnyElement,
+    panel_height: f32,
+    sliding: bool,
+    docked: bool,
+) -> Div {
+    let column = div().flex_1().min_h_0().relative().flex().flex_col();
+    if docked {
+        // A flex row under the page: the page shrinks to make room, as before.
+        column
+            .child(page)
+            .when_some(panel, |column, panel| {
+                // Drawn at its full height and clipped while it slides, like a drawer:
+                // its rows do not squeeze at every frame.
+                column.child(
+                    div()
+                        .h(px(panel_height))
+                        .flex_none()
+                        .when(sliding, |clip| clip.overflow_hidden())
+                        .child(panel),
+                )
+            })
+            .child(chip_bar)
+    } else {
+        // The page keeps the whole area above the chip bar; the panel floats over its
+        // lower edge with its own surface and a shadow, and `occlude` keeps its clicks
+        // and wheel off the page beneath while taps above it still reach the page.
+        column
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .child(page)
+                    .when_some(panel, |area, panel| {
+                        area.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(panel_height))
+                                .when(sliding, |clip| clip.overflow_hidden())
+                                .shadow_lg()
+                                .occlude()
+                                .child(panel),
+                        )
+                    }),
+            )
+            .child(chip_bar)
+    }
+}
+
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::resolve(self.theme_mode, window.appearance());
@@ -167,26 +229,17 @@ impl Render for Browser {
         // A panel that is sliding shut is drawn until it is gone.
         let shown_panel = self.panel_last.filter(|_| panel_height > 0.0);
         // The box App.tsx positions the bottom panel and the chip bar in.
-        let page_box = div()
-            .flex_1()
-            .min_h_0()
-            .relative()
-            .flex()
-            .flex_col()
-            .child(self.page(&theme, cx))
-            .when_some(shown_panel, |column, panel| {
-                // Drawn at its full height and clipped while it slides, like a drawer:
-                // its rows do not squeeze at every frame.
-                column.child(
-                    div()
-                        .h(px(panel_height))
-                        .flex_none()
-                        // Only while it slides: the resize handle reaches past the top edge.
-                        .when(panel_sliding, |clip| clip.overflow_hidden())
-                        .child(self.panel(panel, &theme, cx)),
-                )
-            })
-            .child(self.chip_bar(&theme, cx));
+        let page = self.page(&theme, cx);
+        let panel = shown_panel.map(|panel| self.panel(panel, &theme, cx).into_any_element());
+        let chip_bar = self.chip_bar(&theme, cx).into_any_element();
+        let page_box = panel_column(
+            page,
+            panel,
+            chip_bar,
+            panel_height,
+            panel_sliding,
+            self.panel_docked,
+        );
         // The chat panel takes what the user gave it, as far as the window allows.
         let window_width: f32 = window.viewport_size().width.into();
         // A sidebar takes its width from what the page and the chat share.
@@ -326,6 +379,90 @@ impl Render for Browser {
             .child(self.browser_import.clone())
             .child(self.onboarding.clone());
         self.shortcut_handlers(root, cx)
+    }
+}
+
+#[cfg(test)]
+mod panel_layout_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::{Bounds, Pixels, TestAppContext, canvas};
+
+    use super::*;
+
+    /// Records the bounds its page canvas is laid out at, the way the real page reads
+    /// the webview's area, so a test can compare it with a panel open and closed.
+    struct Harness {
+        page_bounds: Rc<Cell<Bounds<Pixels>>>,
+        panel_open: bool,
+        docked: bool,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let cell = self.page_bounds.clone();
+            let page = div()
+                .flex_1()
+                .min_h_0()
+                .child(canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| {}).size_full())
+                .into_any_element();
+            let panel = self
+                .panel_open
+                .then(|| div().size_full().into_any_element());
+            let chip_bar = div().h(px(30.0)).flex_none().into_any_element();
+            div().size_full().flex().flex_col().child(panel_column(
+                page,
+                panel,
+                chip_bar,
+                200.0,
+                false,
+                self.docked,
+            ))
+        }
+    }
+
+    fn page_bounds_with_panel(
+        cx: &mut TestAppContext,
+        docked: bool,
+        panel_open: bool,
+    ) -> Bounds<Pixels> {
+        let cell = Rc::new(Cell::new(Bounds::default()));
+        let (view, cx) = cx.add_window_view({
+            let cell = cell.clone();
+            move |_, _| Harness {
+                page_bounds: cell,
+                panel_open,
+                docked,
+            }
+        });
+        cx.run_until_parked();
+        view.update(cx, |harness, cx| {
+            harness.panel_open = panel_open;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cell.get()
+    }
+
+    #[gpui::test]
+    fn overlay_panel_leaves_the_webview_area_unchanged(cx: &mut TestAppContext) {
+        let closed = page_bounds_with_panel(cx, false, false);
+        let open = page_bounds_with_panel(cx, false, true);
+        assert_eq!(
+            closed, open,
+            "a floating panel must not resize the page area (webview)"
+        );
+    }
+
+    #[gpui::test]
+    fn docked_panel_still_shrinks_the_page(cx: &mut TestAppContext) {
+        let closed = page_bounds_with_panel(cx, true, false);
+        let open = page_bounds_with_panel(cx, true, true);
+        assert!(
+            open.size.height < closed.size.height,
+            "docked mode takes height from the page, as before"
+        );
     }
 }
 

@@ -59,6 +59,7 @@ pub(crate) const PAGE_THEME_KEY: &str = "rever.pageTheme";
 pub(crate) const NOTIFICATIONS_KEY: &str = "rever.notifications";
 pub(crate) const SHOW_MEMORY_KEY: &str = "rever.showMemory";
 pub(crate) const SHOW_BOOKMARKS_KEY: &str = "rever.showBookmarks";
+pub(crate) const PANEL_DOCK_KEY: &str = "rever.panelDock";
 
 /// The memory and frame-rate readout stays hidden until the user turns it on.
 pub(crate) fn show_memory_on(stored: Option<&str>) -> bool {
@@ -68,6 +69,12 @@ pub(crate) fn show_memory_on(stored: Option<&str>) -> bool {
 /// The bookmark bar is shown by default; it stays shown unless the user turned it off.
 pub(crate) fn show_bookmarks_on(stored: Option<&str>) -> bool {
     stored != Some("off")
+}
+
+/// The bottom panel floats over the page by default so opening it never resizes the
+/// webview; docked mode makes it take height from the page instead (the old split).
+pub(crate) fn panel_docked_on(stored: Option<&str>) -> bool {
+    stored == Some("on")
 }
 
 /// Pages may show notifications only once the user turned them on: a tool for
@@ -179,6 +186,13 @@ mod tests {
         assert!(show_bookmarks_on(None));
         assert!(show_bookmarks_on(Some("on")));
         assert!(!show_bookmarks_on(Some("off")));
+    }
+
+    #[test]
+    fn bottom_panel_overlays_by_default_and_docks_only_when_saved_as_on() {
+        assert!(!panel_docked_on(None));
+        assert!(!panel_docked_on(Some("off")));
+        assert!(panel_docked_on(Some("on")));
     }
 
     #[test]
