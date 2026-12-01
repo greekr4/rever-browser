@@ -50,16 +50,6 @@ pub const VISUALIZER_INIT_SCRIPT: &str = r#"
     }
     .beam.visible { animation: beam-blink 950ms step-end infinite; }
     @keyframes beam-blink { 0%,100% { opacity: 1 } 50% { opacity: 0.3 } }
-    .spark {
-      position: fixed; width: 4px; height: 4px; border-radius: 50%;
-      background: #7fe7ff; box-shadow: 0 0 6px rgba(0,212,255,0.8);
-      pointer-events: none;
-      animation: spark-fly 480ms ease-out forwards;
-    }
-    @keyframes spark-fly {
-      0%   { opacity: 1; transform: translate(0, 0) scale(1); }
-      100% { opacity: 0; transform: translate(var(--sx), var(--sy)) scale(0.3); }
-    }
     .box {
       position: fixed;
       box-sizing: border-box;
@@ -290,7 +280,63 @@ pub const VISUALIZER_INIT_SCRIPT: &str = r#"
   // is only measured for width, masked to • so the metrics match the glyphs).
   let beamEl = null
   let beamHideTimer = null
-  let measureCtx = null
+  let mirrorEl = null
+  // The caret's advance inside an <input>/<textarea>, measured by laying the
+  // text out with the page's own engine in a hidden mirror element. A canvas
+  // measureText() resolves fonts on its own path; in Servo it picked a wider
+  // fallback than the field's own layout, so the caret drew ~60px to the right
+  // of the real one. A real element shares the field's font resolution, padding,
+  // border and text-indent exactly, so the beam lands on the caret at any scale.
+  function fieldCaret(el, cs, b) {
+    const r = ensure()
+    if (!mirrorEl || !mirrorEl.isConnected) {
+      mirrorEl = document.createElement('div')
+      mirrorEl.setAttribute('aria-hidden', 'true')
+      mirrorEl.style.cssText = 'position:fixed;top:0;left:0;visibility:hidden;pointer-events:none;overflow:hidden;margin:0;padding:0;border:0'
+      r.appendChild(mirrorEl)
+    }
+    const area = el.tagName === 'TEXTAREA'
+    const m = mirrorEl.style
+    m.fontStyle = cs.fontStyle
+    m.fontWeight = cs.fontWeight
+    m.fontSize = cs.fontSize
+    m.fontFamily = cs.fontFamily
+    m.lineHeight = cs.lineHeight
+    m.letterSpacing = cs.letterSpacing
+    m.wordSpacing = cs.wordSpacing
+    m.textTransform = cs.textTransform
+    m.textIndent = cs.textIndent
+    m.whiteSpace = area ? 'pre-wrap' : 'pre'
+    m.wordBreak = cs.wordBreak
+    m.width = area ? el.clientWidth + 'px' : 'auto'
+    const upto = el.selectionEnd == null ? String(el.value).length : el.selectionEnd
+    let txt = String(el.value).slice(0, upto)
+    if (el.type === 'password') txt = '\u2022'.repeat(txt.length)
+    mirrorEl.textContent = txt
+    const marker = document.createElement('span')
+    marker.textContent = '\u200b' // a zero-width caret anchor at the text's end
+    mirrorEl.appendChild(marker)
+    const mb = mirrorEl.getBoundingClientRect()
+    const k = marker.getBoundingClientRect()
+    mirrorEl.textContent = ''
+    const fs = parseFloat(cs.fontSize) || 14
+    const lh = parseFloat(cs.lineHeight) || fs * 1.3
+    const padL = parseFloat(cs.paddingLeft) || 0
+    const padT = parseFloat(cs.paddingTop) || 0
+    const bordL = parseFloat(cs.borderLeftWidth) || 0
+    const bordT = parseFloat(cs.borderTopWidth) || 0
+    const x = Math.min(
+      Math.max(b.left + bordL + padL + (k.left - mb.left) - el.scrollLeft, b.left + 2),
+      b.right - 3
+    )
+    const y = area
+      ? Math.min(
+          Math.max(b.top + bordT + padT + (k.top - mb.top) + lh / 2 - el.scrollTop, b.top + lh / 2),
+          b.bottom - lh / 2
+        )
+      : b.top + b.height / 2
+    return { x, y, h: Math.min(fs * 1.25, b.height - 2) }
+  }
   function caretPoint() {
     const el = document.activeElement
     if (!el || el === document.body) return null
@@ -298,21 +344,7 @@ pub const VISUALIZER_INIT_SCRIPT: &str = r#"
     if (b.width === 0 && b.height === 0) return null
     const tag = el.tagName
     if (tag === 'INPUT' || tag === 'TEXTAREA') {
-      const cs = getComputedStyle(el)
-      if (!measureCtx) measureCtx = document.createElement('canvas').getContext('2d')
-      measureCtx.font = cs.fontStyle + ' ' + cs.fontWeight + ' ' + cs.fontSize + ' ' + cs.fontFamily
-      const upto = el.selectionEnd == null ? String(el.value).length : el.selectionEnd
-      let txt = String(el.value).slice(0, upto)
-      if (el.type === 'password') txt = '\u2022'.repeat(txt.length)
-      const lines = txt.split('\n') // textarea: measure the caret's own line
-      const w = measureCtx.measureText(lines[lines.length - 1]).width
-      const fs = parseFloat(cs.fontSize) || 14
-      const lh = parseFloat(cs.lineHeight) || fs * 1.3
-      const x = Math.min(b.left + (parseFloat(cs.paddingLeft) || 0) + w - el.scrollLeft, b.right - 3)
-      const y = tag === 'TEXTAREA'
-        ? Math.min(b.top + (parseFloat(cs.paddingTop) || 0) + (lines.length - 0.5) * lh - el.scrollTop, b.bottom - lh / 2)
-        : b.top + b.height / 2
-      return { x: Math.max(x, b.left + 2), y, h: Math.min(fs * 1.25, b.height - 2) }
+      return fieldCaret(el, getComputedStyle(el), b)
     }
     if (el.isContentEditable) {
       const sel = getSelection()
@@ -327,6 +359,9 @@ pub const VISUALIZER_INIT_SCRIPT: &str = r#"
     const p = caretPoint()
     if (!p) return
     const r = ensure()
+    // While typing only the caret shows: hide the mouse reticle left over from
+    // the click that focused the field, so nothing sits off to the side.
+    if (cursorEl) cursorEl.classList.remove('visible')
     if (!beamEl || !beamEl.isConnected) {
       beamEl = document.createElement('div')
       beamEl.className = 'beam'
@@ -338,16 +373,6 @@ pub const VISUALIZER_INIT_SCRIPT: &str = r#"
     beamEl.classList.add('visible')
     if (beamHideTimer) clearTimeout(beamHideTimer)
     beamHideTimer = setTimeout(() => beamEl && beamEl.classList.remove('visible'), 1200)
-    for (let i = 0; i < 3; i++) {
-      const sp = document.createElement('div')
-      sp.className = 'spark'
-      sp.style.left = (p.x + 2) + 'px'
-      sp.style.top = (p.y - 3) + 'px'
-      sp.style.setProperty('--sx', (Math.random() * 26 - 8) + 'px')
-      sp.style.setProperty('--sy', (-6 - Math.random() * 18) + 'px')
-      r.appendChild(sp)
-      setTimeout(() => sp.remove(), 500)
-    }
   }
 
   // ── Perception actions ──────────────────────────────────────────────────
@@ -722,7 +747,7 @@ mod tests {
         assert_eq!(VISUALIZER_INIT_SCRIPT.matches('`').count(), 2);
         // One backslash left: the page's JavaScript reads these as escapes.
         assert!(VISUALIZER_INIT_SCRIPT.contains(r"txt = '\u2022'.repeat(txt.length)"));
-        assert!(VISUALIZER_INIT_SCRIPT.contains(r"const lines = txt.split('\n')"));
+        assert!(VISUALIZER_INIT_SCRIPT.contains(r"marker.textContent = '\u200b'"));
         assert!(!VISUALIZER_INIT_SCRIPT.contains(r"\\"));
         assert!(!VISUALIZER_INIT_SCRIPT.contains("${"));
     }
