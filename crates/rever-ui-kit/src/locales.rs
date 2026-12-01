@@ -346,6 +346,7 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "모두 사이드바에",
     ),
     ("menu.layout.top", "Tabs on top", "탭을 위에"),
+    ("menu.memory", "Show memory and FPS", "메모리와 FPS 표시"),
     ("menu.notifications", "Notifications", "알림"),
     ("menu.off", "Off", "꺼짐"),
     ("menu.on", "On", "켜짐"),

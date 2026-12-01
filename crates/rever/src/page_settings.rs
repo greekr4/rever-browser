@@ -57,6 +57,12 @@ impl PageTheme {
 
 pub(crate) const PAGE_THEME_KEY: &str = "rever.pageTheme";
 pub(crate) const NOTIFICATIONS_KEY: &str = "rever.notifications";
+pub(crate) const SHOW_MEMORY_KEY: &str = "rever.showMemory";
+
+/// The memory and frame-rate readout stays hidden until the user turns it on.
+pub(crate) fn show_memory_on(stored: Option<&str>) -> bool {
+    stored == Some("on")
+}
 
 /// Pages may show notifications only once the user turned them on: a tool for
 /// looking at sites should not let every site it opens put up alerts.
@@ -153,6 +159,13 @@ mod tests {
         assert!(notifications_on(Some("on")));
         assert!(!notifications_on(Some("off")));
         assert!(!notifications_on(None));
+    }
+
+    #[test]
+    fn memory_readout_is_hidden_by_default_and_on_only_when_saved_as_on() {
+        assert!(!show_memory_on(None));
+        assert!(!show_memory_on(Some("off")));
+        assert!(show_memory_on(Some("on")));
     }
 
     #[test]

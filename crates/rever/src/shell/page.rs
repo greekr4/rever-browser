@@ -121,6 +121,9 @@ impl Browser {
     /// takes no clicks: they go through to the page.
     fn memory_overlay(&self, theme: &Theme) -> Option<AnyElement> {
         use crate::memory::megabytes;
+        if !self.show_memory {
+            return None;
+        }
         let now = self.memory.latest()?;
         let line = |label: &'static str, value: String| {
             div()

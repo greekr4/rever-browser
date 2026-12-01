@@ -39,6 +39,7 @@ actions!(
         Minimize,
         Hide,
         Quit,
+        ToggleMemory,
     ]
 );
 
@@ -82,6 +83,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd--", ZoomOut, None),
         KeyBinding::new("cmd-0", ZoomReset, None),
         KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-shift-m", ToggleMemory, None),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
@@ -180,6 +182,7 @@ impl Browser {
                 cx.listener(|this, _, _, _| this.engine.forward(this.active_id())),
             )
             .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
+            .on_action(cx.listener(|this, _: &ToggleMemory, _, cx| this.toggle_show_memory(cx)))
             .on_action(cx.listener(|_, _: &Hide, _, cx| cx.hide()))
     }
 }

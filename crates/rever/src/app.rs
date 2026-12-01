@@ -1121,6 +1121,10 @@ pub(crate) struct Browser {
     /// Page frames shown in the last full second, and the count of the running one.
     pub fps: u32,
     frames: u32,
+    /// Whether the memory/FPS readout is shown (the menu's "Show memory and FPS").
+    pub show_memory: bool,
+    /// A sampler task is running; keeps a second one from starting on a quick re-toggle.
+    memory_sampling: bool,
     /// Servo's latest memory report, for the card a hovered tab shows.
     pub page_memory: crate::engine::MemoryReport,
     page_memory_asked: Option<Instant>,
@@ -1258,23 +1262,6 @@ impl Browser {
             }
         })
         .detach();
-        // A development build watches its own memory; the shell draws it over the page.
-        if cfg!(debug_assertions) {
-            cx.spawn(async move |this, cx| {
-                while let Some(bytes) = crate::memory::footprint() {
-                    let recorded = this.update(cx, |this, cx| {
-                        this.memory.record(bytes);
-                        this.fps = std::mem::take(&mut this.frames);
-                        cx.notify();
-                    });
-                    if recorded.is_err() {
-                        break;
-                    }
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
-                }
-            })
-            .detach();
-        }
         // A --self-check run is a test: it must not add its pages to the user's history.
         let stores = Stores::new(traffic.clone(), self_check.is_none(), cx);
         let (pages, active) = start_pages(url, stores.storage.get(TABS_KEY).as_deref());
@@ -1358,6 +1345,16 @@ impl Browser {
                 .as_deref(),
         );
         engine.set_notifications(notifications);
+        let show_memory = crate::page_settings::show_memory_on(
+            stores
+                .storage
+                .get(crate::page_settings::SHOW_MEMORY_KEY)
+                .as_deref(),
+        );
+        // The shell watches our own memory and frame rate only while the readout is shown.
+        if show_memory {
+            Self::spawn_memory_sampling(cx);
+        }
         // REVER_THEME wins over the saved choice, for previews and captures.
         let theme_mode = if std::env::var("REVER_THEME").is_ok_and(|mode| !mode.is_empty()) {
             ThemeMode::from_env()
@@ -1639,6 +1636,8 @@ impl Browser {
             wheel_link: None,
             fps: 0,
             frames: 0,
+            show_memory,
+            memory_sampling: show_memory,
             page_memory: Vec::new(),
             page_memory_asked: None,
             permissions,
@@ -2697,6 +2696,54 @@ impl Browser {
             eprintln!("rever: {key} was not saved: {error}");
         }
         cx.notify();
+    }
+
+    /// Show or hide the memory/FPS readout (menu item and Cmd+Shift+M). The sampler
+    /// starts when it is shown and stops itself when it is hidden.
+    pub(crate) fn toggle_show_memory(&mut self, cx: &mut Context<Self>) {
+        self.show_memory = !self.show_memory;
+        let key = crate::page_settings::SHOW_MEMORY_KEY;
+        let value = if self.show_memory { "on" } else { "off" };
+        if let Err(error) = self.stores.storage.set(key, value) {
+            eprintln!("rever: {key} was not saved: {error}");
+        }
+        self.start_memory_sampling(cx);
+        cx.notify();
+    }
+
+    /// Start the once-a-second memory/FPS sampler if the readout is shown and none runs.
+    fn start_memory_sampling(&mut self, cx: &mut Context<Self>) {
+        if self.memory_sampling || !self.show_memory {
+            return;
+        }
+        self.memory_sampling = true;
+        Self::spawn_memory_sampling(cx);
+    }
+
+    /// The sampler loop: record memory and frame rate each second, and stop once the
+    /// readout is hidden.
+    fn spawn_memory_sampling(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let keep = this.update(cx, |this, cx| {
+                    if !this.show_memory {
+                        this.memory_sampling = false;
+                        return false;
+                    }
+                    if let Some(bytes) = crate::memory::footprint() {
+                        this.memory.record(bytes);
+                        this.fps = std::mem::take(&mut this.frames);
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        })
+        .detach();
     }
 
     /// Desktop or mobile: the user agent and the page's width change, and the page is
@@ -4029,6 +4076,9 @@ fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
             (this.page_theme, this.notifications, this.mobile)
         })
         .unwrap_or_default();
+    let show_memory = browser
+        .read_with(cx, |this, _| this.show_memory)
+        .unwrap_or(false);
     // An action that needs the window (to lay the page out or open a tab).
     let act_in = |action: fn(&mut Browser, &mut Window, &mut Context<Browser>)| {
         let browser = browser.clone();
@@ -4068,6 +4118,8 @@ fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
             }),
             AppMenuItem::new(t("menu.notifications"), act(Browser::toggle_notifications))
                 .hint(t(if notifications { "menu.on" } else { "menu.off" })),
+            AppMenuItem::new(t("menu.memory"), act(Browser::toggle_show_memory))
+                .hint(t(if show_memory { "menu.on" } else { "menu.off" })),
             AppMenuItem::new(
                 t("menu.viewport"),
                 act_in(|this, window, cx| this.set_viewport(!this.mobile, window, cx)),
