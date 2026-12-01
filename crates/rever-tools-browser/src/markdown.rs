@@ -163,7 +163,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 제목과_강조를_마크다운으로_옮긴다() {
+    fn converts_headings_and_emphasis_to_markdown() {
         let html = "<html><body><h1>보고서</h1><p>첫 줄 <b>강조</b> 그리고 <a href='/x'>링크</a></p></body></html>";
         let markdown = html_to_markdown(html);
         assert!(markdown.contains("# 보고서"), "{markdown}");
@@ -172,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn 표를_마크다운_표로_옮긴다() {
+    fn converts_tables_to_markdown_tables() {
         let html = "<table><tr><th>이름</th><th>값</th></tr><tr><td>a</td><td>1</td></tr></table>";
         let markdown = html_to_markdown(html);
         assert!(markdown.contains("| 이름 |"), "{markdown}");
@@ -180,13 +180,13 @@ mod tests {
     }
 
     #[test]
-    fn body가_없으면_문서_전체를_변환한다() {
+    fn converts_whole_document_without_body() {
         let markdown = html_to_markdown("<p>조각 텍스트</p>");
         assert!(markdown.contains("조각 텍스트"), "{markdown}");
     }
 
     #[test]
-    fn 길면_잘리고_표시를_남긴다() {
+    fn truncates_long_output_and_leaves_marker() {
         let html = format!("<p>{}</p>", "긴글".repeat(20_000));
         let markdown = html_to_markdown(&html);
         assert!(markdown.contains("[markdown truncated"), "{markdown}");

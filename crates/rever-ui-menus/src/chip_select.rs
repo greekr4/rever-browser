@@ -269,19 +269,19 @@ mod tests {
     }
 
     #[test]
-    fn 선택된_값의_라벨을_칩에_보여준다() {
+    fn chip_shows_label_of_selected_value() {
         assert_eq!(current_label(&options(), "manual").as_ref(), "Ask first");
         assert_eq!(current_label(&options(), "auto").as_ref(), "Auto-approve");
     }
 
     #[test]
-    fn 맞는_옵션이_없으면_값을_그대로_보여준다() {
+    fn shows_raw_value_when_no_option_matches() {
         assert_eq!(current_label(&options(), "recon").as_ref(), "recon");
         assert_eq!(current_label(&[], "").as_ref(), "");
     }
 
     #[test]
-    fn 값이_같은_옵션이_둘이면_앞의_것을_쓴다() {
+    fn uses_first_of_two_options_with_same_value() {
         let twice = vec![
             ChipOption::new("a", "First"),
             ChipOption::new("a", "Second"),
@@ -290,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn 옵션_빌더는_힌트를_선택으로_둔다() {
+    fn option_builder_makes_hint_optional() {
         let all = options();
         assert_eq!(all[0].hint, Some("Runs tools without asking".into()));
         assert_eq!(all[1].hint, None);
@@ -350,9 +350,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 칩을_누르면_메뉴가_칩_위로_왼쪽_끝을_맞춰_열린다(
-        cx: &mut TestAppContext,
-    ) {
+    fn chip_click_opens_menu_above_chip_aligned_to_left_edge(cx: &mut TestAppContext) {
         let (select, _, _, cx) = select(false, cx);
         assert!(cx.debug_bounds("chip-select-menu").is_none());
         click("chip-select", cx);
@@ -367,9 +365,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 옵션은_높이가_40_이상이고_힌트가_있으면_더_커진다(
-        cx: &mut TestAppContext,
-    ) {
+    fn option_is_at_least_40_tall_and_taller_with_hint(cx: &mut TestAppContext) {
         let (_, _, _, cx) = select(false, cx);
         click("chip-select", cx);
         let with_hint = cx.debug_bounds("chip-option-0").unwrap();
@@ -381,7 +377,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 옵션을_누르면_그_값을_알리고_닫힌다(cx: &mut TestAppContext) {
+    fn clicking_option_reports_its_value_and_closes(cx: &mut TestAppContext) {
         let (select, changes, _, cx) = select(false, cx);
         click("chip-select", cx);
         click("chip-option-1", cx);
@@ -390,7 +386,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 이미_선택된_옵션을_눌러도_값을_알린다(cx: &mut TestAppContext) {
+    fn clicking_already_selected_option_still_reports_value(cx: &mut TestAppContext) {
         let (_, changes, _, cx) = select(false, cx);
         click("chip-select", cx);
         click("chip-option-0", cx);
@@ -398,16 +394,14 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 비활성_칩은_눌러도_열리지_않는다(cx: &mut TestAppContext) {
+    fn disabled_chip_does_not_open_on_click(cx: &mut TestAppContext) {
         let (select, _, _, cx) = select(true, cx);
         click("chip-select", cx);
         assert!(!is_open(&select, cx));
     }
 
     #[gpui::test]
-    fn 바깥을_누르면_닫히고_그_클릭은_아래로_가지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn outside_click_closes_and_does_not_pass_through(cx: &mut TestAppContext) {
         let (select, changes, presses, cx) = select(false, cx);
         click("chip-select", cx);
         let before = presses.get();
@@ -419,7 +413,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 열린_채로_칩을_다시_누르면_닫힌다(cx: &mut TestAppContext) {
+    fn clicking_chip_again_while_open_closes(cx: &mut TestAppContext) {
         let (select, _, _, cx) = select(false, cx);
         click("chip-select", cx);
         click("chip-select", cx);
@@ -427,7 +421,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn esc를_누르면_값을_바꾸지_않고_닫힌다(cx: &mut TestAppContext) {
+    fn esc_closes_without_changing_value(cx: &mut TestAppContext) {
         let (select, changes, _, cx) = select(false, cx);
         click("chip-select", cx);
         cx.simulate_keystrokes("escape");

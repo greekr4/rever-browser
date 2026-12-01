@@ -856,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_data를_cli로_읽는다() {
+    fn reads_saved_data_as_cli() {
         let data = as_cli(&json!({
             "site": "shop",
             "title": "Shop",
@@ -873,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn 빠지거나_모양이_다른_값은_빈_값이다() {
+    fn missing_or_misshaped_values_become_empty() {
         for raw in [
             json!(null),
             json!({}),
@@ -892,7 +892,7 @@ mod tests {
     }
 
     #[test]
-    fn 명령이_아닌_항목은_빼고_깨진_추출_규칙은_떼어낸다() {
+    fn drops_non_command_entries_and_strips_broken_extract_rules() {
         let mut with_extract = command("list");
         with_extract["extract"] = json!({ "selector": "", "fields": [] });
         let data = as_cli(&json!({ "commands": [5, { "name": "x" }, with_extract, command("b")] }));
@@ -902,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn 최근_api_호출만_새것부터_보여준다() {
+    fn shows_only_recent_api_calls_newest_first() {
         let traffic = [
             call("1", "XHR"),
             call("2", "Document"),
@@ -921,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn 요청은_마흔_개까지만_보여준다() {
+    fn shows_at_most_forty_requests() {
         let traffic: Vec<TrafficCall> = (0..60).map(|n| call(&n.to_string(), "XHR")).collect();
         let calls = recent_api_calls(&traffic);
         assert_eq!(calls.len(), MAX_CALLS);
@@ -930,7 +930,7 @@ mod tests {
     }
 
     #[test]
-    fn 요청은_경로와_쿼리로_보여준다() {
+    fn shows_request_as_path_and_query() {
         assert_eq!(
             request_path("https://a.test/api/items?q=1&page=2#top"),
             "/api/items?q=1&page=2"
@@ -944,7 +944,7 @@ mod tests {
 
     // Expected values read from `new URL(...)` under bun.
     #[test]
-    fn 요청_경로는_브라우저의_url_풀이와_같다() {
+    fn request_path_matches_browser_url_parsing() {
         for (url, shown) in [
             ("data:text/plain,hi?x", "text/plain,hi?x"),
             ("about:blank", "blank"),
@@ -976,7 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn 추출한_실행_결과는_줄마다_번호를_붙인다() {
+    fn extracted_run_result_numbers_each_line() {
         let result = CliRunResult {
             ok: true,
             status: Some(200),
@@ -992,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn 일치_수가_없으면_줄_수를_쓰고_상태가_없으면_줄을_뺀다() {
+    fn uses_row_count_without_match_count_and_drops_line_without_status() {
         let result = CliRunResult {
             ok: true,
             items: Some(items()),
@@ -1019,7 +1019,7 @@ mod tests {
     }
 
     #[test]
-    fn 본문_실행_결과는_상태와_본문이고_잘렸으면_알린다() {
+    fn body_run_result_is_status_and_body_noting_truncation() {
         let result = CliRunResult {
             ok: true,
             status: Some(404),
@@ -1039,7 +1039,7 @@ mod tests {
     }
 
     #[test]
-    fn 추출_메모는_아는_것만_번역한다() {
+    fn translates_only_known_extract_notes() {
         let none = Lang::En.t("workflow.cli.noMatchExtract");
         let capped = Lang::En.t("workflow.cli.pageCapped");
         assert_eq!(note_text(None, Lang::En), None);
@@ -1144,7 +1144,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn api_호출만_보여주고_고른_것을_컴파일한다(cx: &mut TestAppContext) {
+    fn shows_only_api_calls_and_compiles_selected_ones(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let both = compiled(&["1.2", "1.3"]);
         *host.compiled.borrow_mut() = Some(Ok(CliData {
@@ -1182,7 +1182,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 이름이_있으면_컴파일해도_그대로_둔다(cx: &mut TestAppContext) {
+    fn compiling_keeps_existing_name(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         *host.compiled.borrow_mut() = Some(Ok(compiled(&["1.3"])));
         let (_, changes, cx) = open(&host, "My shop", json!({}), cx);
@@ -1194,9 +1194,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 컴파일이_명령을_못_만들거나_실패하면_까닭을_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn shows_reason_when_compile_makes_no_commands_or_fails(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         *host.compiled.borrow_mut() = Some(Ok(CliData {
             commands: Vec::new(),
@@ -1221,9 +1219,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 플래그는_잡힌_요청에서_한_번만_채우고_고친_값으로_실행한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn flags_fill_once_from_captured_request_and_run_with_edited_values(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         *host.cli_result.borrow_mut() = Some(Ok(CliRunResult {
             ok: true,
@@ -1281,9 +1277,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 실행_결과는_본문이나_실패_까닭을_글자로_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn run_result_shows_body_or_failure_reason_as_text(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let (editor, _, cx) = open(&host, "Shop", saved(&["1.3"]), cx);
         let run = |result: Result<CliRunResult, String>, cx: &mut VisualTestContext| {
@@ -1340,9 +1334,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 명령을_고르고_쓰기를_켜면_그_명령을_쓰기_허용으로_실행한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn selected_command_with_writes_on_runs_with_writes_allowed(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let data = compiled(&["1.2", "1.3"]);
         let (editor, changes, cx) = open(&host, "Shop", saved(&["1.2", "1.3"]), cx);
@@ -1365,7 +1357,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 명령이_없으면_내보내기와_실행이_꺼져_있다(cx: &mut TestAppContext) {
+    fn export_and_run_are_disabled_without_commands(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let (editor, _, cx) = open(&host, "", json!({}), cx);
         click(cx, "cli-export");
@@ -1376,9 +1368,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 내보내기는_curl을_보여주고_복사는_호출_예시를_클립보드에_넣는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn export_shows_curl_and_copy_puts_call_example_on_clipboard(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let data = compiled(&["1.2"]);
         let (editor, _, cx) = open(&host, "Shop", saved(&["1.2"]), cx);

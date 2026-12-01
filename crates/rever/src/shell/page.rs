@@ -21,19 +21,23 @@ use servo::{
     WheelMode,
 };
 
-use crate::app::{Browser, page_area};
+use crate::app::{Browser, PageFrame, page_area};
 
 impl Browser {
     pub(super) fn page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let frame = self.tabs[self.active].frame.clone();
         let bounds_cell = self.page_bounds.clone();
+        // The scale the engine laid out at. Compared against the window's live scale so a
+        // move to a screen with a different backing factor re-fits the page (the logical
+        // bounds do not change across that move, so a bounds check alone misses it).
+        let laid_out_scale = self.engine.scale();
         let this = cx.entity();
         let (input, focus) = (cx.entity(), self.page_focus.clone());
         let mobile = self.mobile;
         let painted = canvas(
             move |bounds, window, _| {
                 // The engine is resized after this frame: entities cannot be updated mid-paint.
-                if bounds_cell.get() != bounds {
+                if bounds_cell.get() != bounds || window.scale_factor() != laid_out_scale {
                     bounds_cell.set(bounds);
                     window.on_next_frame(move |window, cx| {
                         this.update(cx, |this, cx| this.fit_page(window, cx));
@@ -43,9 +47,14 @@ impl Browser {
             move |bounds, _, window, cx| {
                 // Composed text (Korean, Japanese, Chinese) reaches the page through this.
                 window.handle_input(&focus, ElementInputHandler::new(bounds, input), cx);
-                if let Some(frame) = frame {
-                    let area = page_area(bounds, mobile);
-                    let _ = window.paint_image(area, Corners::default(), frame, 0, false);
+                let area = page_area(bounds, mobile);
+                match frame {
+                    Some(PageFrame::Image(image)) => {
+                        let _ = window.paint_image(area, Corners::default(), image, 0, false);
+                    }
+                    #[cfg(target_os = "macos")]
+                    Some(PageFrame::Surface(surface)) => window.paint_surface(area, surface),
+                    None => {}
                 }
             },
         )
@@ -112,6 +121,9 @@ impl Browser {
     /// takes no clicks: they go through to the page.
     fn memory_overlay(&self, theme: &Theme) -> Option<AnyElement> {
         use crate::memory::megabytes;
+        if !self.show_memory {
+            return None;
+        }
         let now = self.memory.latest()?;
         let line = |label: &'static str, value: String| {
             div()
@@ -406,12 +418,14 @@ impl Browser {
         Some(list.into_any_element())
     }
 
+    /// Where the pointer is on the page, in device pixels. A `Page` point is in CSS
+    /// pixels, which Servo scales by the page zoom: with the page zoomed out every
+    /// click landed off by the zoom factor. The scale follows the window to whichever
+    /// screen it is on ([`Engine::set_scale`]), so a 1x and a 2x screen both hit right.
     fn page_point(&self, position: Point<Pixels>) -> WebViewPoint {
         let origin = page_area(self.page_bounds.get(), self.mobile).origin;
-        WebViewPoint::Page(Point2D::new(
-            f32::from(position.x - origin.x),
-            f32::from(position.y - origin.y),
-        ))
+        let (x, y) = device_offset(position, origin, self.engine.scale());
+        WebViewPoint::Device(Point2D::new(x, y))
     }
 
     fn on_mouse_down(
@@ -486,7 +500,7 @@ impl Browser {
         );
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, _: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Both sides use "positive scrolls up/left"; Servo's pixel deltas are device pixels.
         let scale = f64::from(window.scale_factor());
         let (x, y, mode) = match event.delta {
@@ -506,6 +520,7 @@ impl Browser {
                 self.page_point(event.position),
             )),
         );
+        self.wake_after_wheel(cx);
     }
 
     fn on_key(&mut self, state: KeyState, keystroke: &Keystroke) {
@@ -750,12 +765,21 @@ fn page_button(button: MouseButton) -> servo::MouseButton {
     }
 }
 
+/// Pointer offset from the page origin, in Servo device pixels. `position` and `origin`
+/// are window (CSS) pixels; `scale` is the current screen's device pixels per CSS pixel.
+fn device_offset(position: Point<Pixels>, origin: Point<Pixels>, scale: f32) -> (f32, f32) {
+    (
+        f32::from(position.x - origin.x) * scale,
+        f32::from(position.y - origin.y) * scale,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn 포인터_아래의_웹_링크만_새_탭으로_연다() {
+    fn opens_only_web_link_under_pointer_in_new_tab() {
         let open = |link: &str| link_to_open(Some(link.to_owned())).map(String::from);
         assert_eq!(
             open("https://a.test/x?y=1"),
@@ -770,7 +794,19 @@ mod tests {
     }
 
     #[test]
-    fn 휠_버튼과_오른쪽_버튼은_페이지의_보조_버튼이_된다() {
+    fn pointer_offset_converts_to_device_pixels_per_scale() {
+        let pos = Point::new(px(130.0), px(90.0));
+        let origin = Point::new(px(30.0), px(40.0));
+        // 1x screen: device pixels equal the CSS-pixel offset from the page origin.
+        assert_eq!(device_offset(pos, origin, 1.0), (100.0, 50.0));
+        // 2x screen: the same offset is twice as many device pixels.
+        assert_eq!(device_offset(pos, origin, 2.0), (200.0, 100.0));
+        // A fractional backing scale is carried through unrounded.
+        assert_eq!(device_offset(pos, origin, 1.5), (150.0, 75.0));
+    }
+
+    #[test]
+    fn wheel_and_right_buttons_become_non_primary_page_buttons() {
         assert_eq!(page_button(MouseButton::Left), servo::MouseButton::Primary);
         assert_eq!(
             page_button(MouseButton::Middle),
@@ -795,42 +831,42 @@ mod tests {
     }
 
     #[test]
-    fn 한글_입력기는_글자를_조합하는_입력_소스다() {
+    fn korean_input_method_is_composing_input_source() {
         assert!(composes_text("com.apple.inputmethod.Korean.2SetKorean"));
     }
 
     #[test]
-    fn 영문_자판은_글자를_조합하지_않는다() {
+    fn english_layout_does_not_compose_text() {
         assert!(!composes_text("com.apple.keylayout.ABC"));
     }
 
     #[test]
-    fn 글자를_치는_키는_입력기에_맡길_키다() {
+    fn text_typing_keys_are_left_to_input_method() {
         assert!(types_text(&typed("r", "r")));
     }
 
     #[test]
-    fn 띄어쓰기도_입력기에_맡긴다() {
+    fn space_is_also_left_to_input_method() {
         assert!(types_text(&typed("space", " ")));
     }
 
     #[test]
-    fn 단축키는_입력기에_맡기지_않는다() {
+    fn shortcuts_are_not_left_to_input_method() {
         assert!(!types_text(&typed("cmd-r", "r")));
     }
 
     #[test]
-    fn 엔터는_입력기에_맡기지_않고_페이지가_받는다() {
+    fn enter_goes_to_page_not_input_method() {
         assert!(!types_text(&typed("enter", "\n")));
     }
 
     #[test]
-    fn 글자가_없는_방향키는_입력기에_맡길_키가_아니다() {
+    fn arrow_key_without_text_is_not_left_to_input_method() {
         assert!(!types_text(&keystroke("left")));
     }
 
     #[test]
-    fn 페이지가_요청한_커서는_시스템_커서로_바뀐다() {
+    fn page_requested_cursor_maps_to_system_cursor() {
         assert_eq!(cursor_style(Cursor::Pointer), CursorStyle::PointingHand);
         assert_eq!(cursor_style(Cursor::Text), CursorStyle::IBeam);
         assert_eq!(cursor_style(Cursor::Default), CursorStyle::Arrow);

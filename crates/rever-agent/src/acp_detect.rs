@@ -552,7 +552,7 @@ mod tests {
     // ── node:path ── expected values are what Node 24 prints for the same call.
 
     #[test]
-    fn posix_join은_node와_같은_결과를_낸다() {
+    fn posix_join_matches_node() {
         let cases: &[(&[&str], &str)] = &[
             (&["/usr/bin/", "claude"], "/usr/bin/claude"),
             (&["/a//b/../c", "claude"], "/a/c/claude"),
@@ -572,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn win32_join은_node와_같은_결과를_낸다() {
+    fn win32_join_matches_node() {
         let cases: &[(&[&str], &str)] = &[
             (&["C:\\npm", "claude.cmd"], "C:\\npm\\claude.cmd"),
             (&["C:/npm/", "claude.cmd"], "C:\\npm\\claude.cmd"),
@@ -616,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn dirname은_node와_같은_결과를_낸다() {
+    fn dirname_matches_node() {
         let posix = [
             ("/usr/local/bin/codex-acp", "/usr/local/bin"),
             ("/x", "/"),
@@ -647,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn is_absolute는_플랫폼_규칙을_따른다() {
+    fn is_absolute_follows_platform_rules() {
         for (path, expected) in [
             ("C:\\x", true),
             ("C:x", false),
@@ -667,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn 멀티바이트_경로에서도_패닉하지_않는다() {
+    fn does_not_panic_on_multibyte_paths() {
         assert_eq!(join(&["/홈/사용자", "bin"], false), "/홈/사용자/bin");
         assert_eq!(join(&["C:\\사용자\\", "npm"], true), "C:\\사용자\\npm");
         assert_eq!(join(&["한", "x"], true), "한\\x");
@@ -679,7 +679,7 @@ mod tests {
     // ── PATH pieces ──
 
     #[test]
-    fn pathext가_없으면_기본_확장자를_쓴다() {
+    fn uses_default_extensions_without_pathext() {
         assert_eq!(
             windows_exts(None),
             strings(&["", ".com", ".exe", ".bat", ".cmd"])
@@ -687,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn pathext는_소문자로_바꾸고_빈_항목을_버린다() {
+    fn pathext_is_lowercased_and_drops_empty_entries() {
         assert_eq!(
             windows_exts(Some(".EXE;;.Ps1;")),
             strings(&["", ".exe", ".ps1"])
@@ -697,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn path를_구분자로_나누고_빈_항목을_버린_뒤_추가_디렉터리를_붙인다() {
+    fn splits_path_by_separator_drops_empty_entries_then_appends_extra_dirs() {
         assert_eq!(
             path_dirs(Some("/a::/b:"), strings(&["/extra"]), false),
             strings(&["/a", "/b", "/extra"])
@@ -713,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn posix_추가_디렉터리는_고정_위치와_홈_아래_bin들이다() {
+    fn posix_extra_dirs_are_fixed_locations_and_bins_under_home() {
         assert_eq!(
             extra_dirs_in(Some("/home/u"), false, |_| None),
             strings(&[
@@ -729,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn 홈_디렉터리를_모르면_홈_아래_항목은_넣지_않는다() {
+    fn omits_entries_under_home_when_home_dir_unknown() {
         assert_eq!(
             extra_dirs_in(None, false, |_| None),
             strings(&["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"])
@@ -738,7 +738,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_추가_디렉터리는_환경변수가_있는_것만_넣는다() {
+    fn windows_extra_dirs_include_only_those_with_env_vars_set() {
         let env = |name: &str| match name {
             "APPDATA" => Some("C:\\Users\\u\\AppData\\Roaming".to_owned()),
             "ProgramW6432" => Some("C:\\Program Files".to_owned()),
@@ -772,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn programw6432가_비어_있으면_programfiles를_쓴다() {
+    fn uses_programfiles_when_programw6432_is_empty() {
         let env = |name: &str| match name {
             "ProgramW6432" => Some(String::new()),
             "ProgramFiles" => Some("C:\\PF".to_owned()),
@@ -784,7 +784,7 @@ mod tests {
     // ── which / probes ──
 
     #[test]
-    fn which는_디렉터리_순서_다음_확장자_순서로_찾는다() {
+    fn which_searches_by_directory_order_then_extension_order() {
         let tried = std::cell::RefCell::new(Vec::new());
         let found = which(
             "codex",
@@ -810,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn which는_없으면_none을_돌려준다() {
+    fn which_returns_none_when_missing() {
         let dirs = strings(&["/a", "/b"]);
         assert_eq!(
             which("codex", &dirs, &strings(&[""]), false, &|_| false),
@@ -820,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn 프로브는_command를_먼저_보고_다음에_fallback을_순서대로_본다() {
+    fn probe_checks_command_first_then_fallbacks_in_order() {
         let probes = [
             AgentProbe {
                 command: "claude-agent-acp".to_owned(),
@@ -866,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn 프로브_json은_fallback_bins가_없거나_null이어도_읽힌다() {
+    fn probe_json_parses_with_missing_or_null_fallback_bins() {
         let probes: Vec<AgentProbe> = serde_json::from_str(
             r#"[{"command":"a"},{"command":"b","fallbackBins":null},{"command":"c","fallbackBins":["d"]}]"#,
         )
@@ -876,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn npm_prefix_출력에서_전역_bin_디렉터리를_만든다() {
+    fn builds_global_bin_dir_from_npm_prefix_output() {
         assert_eq!(
             npm_global_bin_dir("/Users/u/.nvm/versions/node/v24\n", false).as_deref(),
             Some("/Users/u/.nvm/versions/node/v24/bin")
@@ -891,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn js_trim은_자바스크립트_공백만_잘라낸다() {
+    fn js_trim_trims_only_javascript_whitespace() {
         assert_eq!(js_trim(" \t\r\n\u{a0}\u{feff}x y\u{2028}\u{3000}"), "x y");
         assert_eq!(js_trim("\u{85}x\u{85}"), "\u{85}x\u{85}");
     }
@@ -900,7 +900,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn 실제_환경에서_path와_추가_디렉터리의_실행_파일을_찾는다() {
+    fn finds_executables_in_path_and_extra_dirs_in_real_environment() {
         let missing = "rever-no-such-binary-for-tests";
         let probes = [
             AgentProbe {
@@ -932,7 +932,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn 실행_권한이_있는_파일만_실행_가능으로_본다() {
+    fn only_files_with_execute_permission_count_as_executable() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = crate::test_support::TempDir::new("is-executable");
@@ -953,7 +953,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn exec_file_stdout은_성공한_프로세스의_출력만_돌려준다() {
+    fn exec_file_stdout_returns_output_only_of_successful_process() {
         let second = Duration::from_secs(5);
         assert_eq!(
             exec_file_stdout("sh", &["-c", "printf ' hi\\n'"], second).as_deref(),
@@ -971,7 +971,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn exec_file_stdout은_제한_시간을_넘기면_프로세스를_끝낸다() {
+    fn exec_file_stdout_kills_process_past_time_limit() {
         let started = Instant::now();
         let out = exec_file_stdout("sh", &["-c", "sleep 30"], Duration::from_millis(150));
         assert_eq!(out, None);
@@ -980,7 +980,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn exec_file_stdout은_1mib를_넘는_출력을_버린다() {
+    fn exec_file_stdout_discards_output_over_1mib() {
         let script = "head -c 1048577 /dev/zero";
         assert_eq!(
             exec_file_stdout("sh", &["-c", script], Duration::from_secs(10)),

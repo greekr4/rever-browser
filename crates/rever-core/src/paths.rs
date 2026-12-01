@@ -30,13 +30,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 환경변수가_있으면_그_경로를_쓴다() {
+    fn uses_env_var_path_when_set() {
         let env = |name: &str| (name == "REVER_USER_DATA_DIR").then(|| "/tmp/e2e".to_owned());
         assert_eq!(user_data_dir(env, "macos", "/h"), PathBuf::from("/tmp/e2e"));
     }
 
     #[test]
-    fn 운영체제별_기본_위치를_쓴다() {
+    fn uses_default_location_per_os() {
         let none = |_: &str| None;
         assert_eq!(
             user_data_dir(none, "macos", "/h"),

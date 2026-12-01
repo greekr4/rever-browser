@@ -263,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn 요청_이벤트는_항목을_만들고_순서_끝에_붙인다() {
+    fn request_event_creates_entry_and_appends_it_to_order() {
         let mut state = TrafficState::default();
         state.apply_event(request("a", "https://a.test/x", "GET", "Document", 5.0));
         state.apply_event(request("b", "https://a.test/y", "POST", "Script", 6.0));
@@ -278,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_id의_요청이_다시_오면_무시한다() {
+    fn ignores_repeated_request_with_same_id() {
         let mut state = TrafficState::default();
         state.apply_event(request("a", "https://a.test/x", "GET", "XHR", 1.0));
         state.apply_event(request("a", "https://other.test/", "POST", "XHR", 2.0));
@@ -289,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn 응답과_완료는_기존_항목에_합친다() {
+    fn response_and_finished_merge_into_existing_entry() {
         let mut state = TrafficState::default();
         state.apply_event(request("a", "https://a.test/x", "GET", "Document", 1.0));
         state.apply_event(NetworkEvent::Response {
@@ -312,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_요청의_응답과_완료는_버린다() {
+    fn drops_response_and_finished_for_unknown_request() {
         let mut state = TrafficState::default();
         state.apply_event(response("ghost", 200));
         state.apply_event(NetworkEvent::Finished {
@@ -325,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn 상한을_넘으면_가장_오래된_항목부터_지운다() {
+    fn over_limit_removes_oldest_entries_first() {
         let mut state = filled(MAX_ENTRIES);
         assert_eq!(state.order.len(), MAX_ENTRIES);
         state.apply_event(request("new", "https://a.test/", "GET", "Document", 999.0));
@@ -338,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn xhr과_fetch만_엔드포인트로_모은다() {
+    fn groups_only_xhr_and_fetch_into_endpoints() {
         let mut state = TrafficState::default();
         state.apply_event(request(
             "1",
@@ -385,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn 메서드와_출처가_다르면_다른_엔드포인트다() {
+    fn different_method_or_origin_is_different_endpoint() {
         let mut state = TrafficState::default();
         state.apply_event(request("1", "https://a.test:8443/x", "GET", "XHR", 1.0));
         state.apply_event(request("2", "https://a.test:8443/x", "POST", "XHR", 2.0));
@@ -406,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn 경로의_id_조각은_접는다() {
+    fn folds_id_segments_in_path() {
         assert_eq!(template_path("/users/12/orders/0"), "/users/:id/orders/:id");
         assert_eq!(template_path("/f/0123456789ABCDEF00"), "/f/:id");
         // 15 hex digits are one short; a non-hex letter disqualifies.
@@ -424,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn 인증처럼_보이는_경로는_auth로_표시한다() {
+    fn marks_auth_looking_paths_as_auth() {
         let mut state = TrafficState::default();
         state.apply_event(request(
             "1",
@@ -454,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn 응답_상태는_엔드포인트에_한_번씩만_쌓인다() {
+    fn response_statuses_accumulate_once_each_per_endpoint() {
         let mut state = TrafficState::default();
         state.apply_event(request("1", "https://a.test/x", "GET", "XHR", 1.0));
         state.apply_event(request("2", "https://a.test/x", "GET", "XHR", 2.0));
@@ -466,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn 주소를_해석할_수_없으면_엔드포인트를_만들지_않는다() {
+    fn creates_no_endpoint_for_unparseable_url() {
         let mut state = TrafficState::default();
         state.apply_event(request("1", "not a url", "GET", "XHR", 1.0));
         assert!(state.endpoints.is_empty());
@@ -476,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn 엔드포인트가_상한을_넘으면_가장_오래_전에_본_것을_버린다() {
+    fn over_limit_endpoints_drop_least_recently_seen_one() {
         let mut state = TrafficState::default();
         for i in 0..MAX_ENDPOINTS {
             let url = format!("https://a.test/p{i}x");
@@ -498,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_시각에_본_엔드포인트는_먼저_들어온_것부터_버린다() {
+    fn endpoints_seen_at_same_time_are_dropped_oldest_inserted_first() {
         let mut state = TrafficState::default();
         for i in 0..=MAX_ENDPOINTS {
             let url = format!("https://a.test/p{i}x");
@@ -510,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn 엔드포인트는_항목이_밀려나도_남는다() {
+    fn endpoints_survive_entry_eviction() {
         let mut state = TrafficState::default();
         state.apply_event(request("api", "https://a.test/api", "GET", "XHR", 0.0));
         for i in 0..MAX_ENTRIES {
@@ -522,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn 선택은_누를_때마다_켜지고_꺼진다() {
+    fn selection_toggles_on_each_press() {
         let mut state = filled(3);
         state.toggle_select("1");
         state.toggle_select("0");
@@ -535,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn 기준이_없을_때의_범위_선택은_그_행만_고른다() {
+    fn range_select_without_anchor_picks_only_that_row() {
         let mut state = filled(5);
         state.selected = vec!["0".into()];
         state.select_range("3");
@@ -549,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn 범위_선택은_기준과_대상_사이를_모두_더한다() {
+    fn range_select_adds_everything_between_anchor_and_target() {
         let mut state = filled(6);
         state.toggle_select("1");
         state.select_range("4");
@@ -562,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn 기준이나_대상이_목록에_없으면_범위_선택은_아무것도_하지_않는다() {
+    fn range_select_does_nothing_when_anchor_or_target_not_in_list() {
         let mut state = filled(3);
         state.toggle_select("1");
         state.select_range("missing");
@@ -576,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn 선택_해제는_기준도_지운다() {
+    fn clearing_selection_also_clears_anchor() {
         let mut state = filled(3);
         state.toggle_select("1");
         state.clear_selection();
@@ -585,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn 상세는_열고_닫을_수_있다() {
+    fn detail_can_be_opened_and_closed() {
         let mut state = filled(2);
         state.open_detail("1");
         assert_eq!(state.detail_id.as_deref(), Some("1"));
@@ -596,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn 지우기는_모든_상태를_비운다() {
+    fn clear_empties_all_state() {
         let mut state = TrafficState::default();
         state.apply_event(request("1", "https://a.test/api", "GET", "XHR", 1.0));
         state.toggle_select("1");
@@ -611,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn 밀려난_항목의_선택과_상세는_그대로_남는다() {
+    fn selection_and_detail_of_evicted_entry_stay() {
         // The TypeScript store never prunes these; the views cope with the missing entry.
         let mut state = filled(MAX_ENTRIES);
         state.toggle_select("0");

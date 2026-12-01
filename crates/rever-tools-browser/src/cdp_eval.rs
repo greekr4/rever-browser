@@ -54,13 +54,13 @@ mod tests {
     use crate::test_support::{FakeBrowser, context, settle_overlay};
 
     #[test]
-    fn js_literal은_문자열을_자바스크립트_리터럴로_만든다() {
+    fn js_literal_turns_string_into_javascript_literal() {
         assert_eq!(js_literal("a\"b\\c\n</x>한"), r#""a\"b\\c\n</x>한""#);
         assert_eq!(js_literal(""), "\"\"");
     }
 
     #[tokio::test]
-    async fn 페이지에서_평가한_값과_오류를_그대로_돌려준다() {
+    async fn returns_page_evaluated_value_and_error_as_is() {
         let (browser, ctx) = context(FakeBrowser::answering([
             Ok(json!({ "a": 1 })),
             Err("ReferenceError: x is not defined".to_owned()),
@@ -77,7 +77,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 오버레이_호출은_인자를_json으로_넣고_기다리지_않는다() {
+    async fn overlay_call_passes_args_as_json_without_waiting() {
         let (browser, ctx) = context(FakeBrowser::answering([Ok(json!(1))]));
         visualize(&ctx.browser, "extractHighlight", &[json!("a.b"), json!(3)]);
         visualize(&ctx.browser, "shutter", &[]);
@@ -98,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn 런타임이_없으면_오버레이_호출을_버린다() {
+    fn drops_overlay_call_without_runtime() {
         let (browser, ctx) = context(FakeBrowser::new());
         visualize(&ctx.browser, "shutter", &[]);
         assert!(browser.overlay().is_empty());

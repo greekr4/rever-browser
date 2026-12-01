@@ -493,7 +493,7 @@ mod tests {
     };
 
     #[test]
-    fn 주변_문맥을_포함한_스니펫과_함께_매치를_찾는다() {
+    fn finds_matches_with_snippets_including_surrounding_context() {
         let hits = grep_body(
             "abcTOKENdef",
             &re("TOKEN"),
@@ -510,26 +510,26 @@ mod tests {
     }
 
     #[test]
-    fn 같은_200바이트_버킷_안의_동일한_매치는_하나로_합친다() {
+    fn merges_identical_matches_within_same_200_byte_bucket() {
         let body = format!("TOKEN{}TOKEN", " ".repeat(10));
         assert_eq!(grep_body(&body, &re("TOKEN"), &OPTS).len(), 1);
     }
 
     #[test]
-    fn 다른_200바이트_버킷의_동일한_매치는_유지한다() {
+    fn keeps_identical_matches_in_different_200_byte_buckets() {
         let body = format!("TOKEN{}TOKEN", " ".repeat(250));
         assert_eq!(grep_body(&body, &re("TOKEN"), &OPTS).len(), 2);
     }
 
     #[test]
-    fn max_상한을_지킨다() {
+    fn respects_max_limit() {
         let body = ["TOKEN", "TOKEN", "TOKEN"].join(&" ".repeat(250));
         let opts = GrepOptions { max: 2, ..OPTS };
         assert_eq!(grep_body(&body, &re("TOKEN"), &opts).len(), 2);
     }
 
     #[test]
-    fn 전역_플래그가_없는_정규식도_모든_매치를_찾는다() {
+    fn regex_without_global_flag_still_finds_all_matches() {
         // The TypeScript adds the `g` flag when the caller's regex lacks it;
         // a `regex::Regex` has no such flag and always searches the whole body.
         let body = format!("TOKEN{}TOKEN", " ".repeat(250));
@@ -537,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn urls_카테고리에서는_노이즈_호스트를_걸러낸다() {
+    fn urls_category_filters_out_noise_hosts() {
         let body = r#""https://w3.org/ns" and "https://api.example.com/v1/users""#;
         let hits = grep_body(body, pattern_for_category(Category::Urls), &OPTS);
         assert!(hits.iter().any(|h| h.text.contains("api.example.com")));
@@ -547,7 +547,7 @@ mod tests {
     // ── grepBodySafe ────────────────────────────────────────────────────────
 
     #[test]
-    fn 일반_패턴에서는_grep_body와_같은_매치를_돌려준다() {
+    fn returns_same_matches_as_grep_body_for_plain_patterns() {
         let body = "abcTOKENdefTOKENghi";
         let opts = GrepOptions {
             max: 10,
@@ -560,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn 제한_시간을_넘긴_검색은_타임아웃_오류가_되고_중단_신호를_받는다() {
+    fn search_over_time_limit_times_out_and_receives_cancel_signal() {
         let (stopped, wait) = mpsc::channel();
         let result = run_with_timeout(20, move |cancelled| {
             while !cancelled.load(Ordering::Relaxed) {
@@ -581,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn 파국적_역추적_패턴도_선형_시간에_끝난다() {
+    fn catastrophic_backtracking_pattern_finishes_in_linear_time() {
         // The TypeScript suite expects GrepTimeoutError here: V8 backtracks on
         // /(a+)+$/ and never returns. The regex crate does not backtrack, so the
         // same input answers at once — with no match, as the tail is "!".
@@ -597,19 +597,19 @@ mod tests {
     // ── patternForCategory ──────────────────────────────────────────────────
 
     #[test]
-    fn 카테고리에_맞는_정규식을_돌려준다() {
+    fn returns_regex_for_the_category() {
         assert!(pattern_for_category(Category::Api).is_match(r#"fetch("/api/users")"#));
     }
 
     // ── detectBundler ───────────────────────────────────────────────────────
 
     #[test]
-    fn import_meta로_vite를_감지한다() {
+    fn detects_vite_by_import_meta() {
         assert_eq!(detect_bundler("const x = import.meta.url").name, "vite");
     }
 
     #[test]
-    fn webpack_require로_webpack을_감지한다() {
+    fn detects_webpack_by_webpack_require() {
         assert_eq!(
             detect_bundler("function f(){ return __webpack_require__(0) }").name,
             "webpack"
@@ -617,12 +617,12 @@ mod tests {
     }
 
     #[test]
-    fn 마커로_turbopack을_감지한다() {
+    fn detects_turbopack_by_marker() {
         assert_eq!(detect_bundler("/* turbopack runtime */").name, "turbopack");
     }
 
     #[test]
-    fn 평범한_코드는_unknown을_돌려준다() {
+    fn plain_code_returns_unknown() {
         assert_eq!(detect_bundler("console.log(1 + 1)").name, "unknown");
     }
 
@@ -685,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn 스크립트_본문을_크기순으로_돌려주고_base64_비스크립트_본문_없는_것은_뺀다() {
+    fn lists_scripts_by_size_excluding_base64_non_script_and_bodiless() {
         let store = script_store();
         assert_eq!(
             ids(&list_scripts(&store, &ScriptFilter::default())),
@@ -694,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn min_size_필터를_적용한다() {
+    fn applies_min_size_filter() {
         let store = script_store();
         let filter = ScriptFilter {
             min_size: Some(100),
@@ -706,7 +706,7 @@ mod tests {
     // ── not in the TypeScript suite ─────────────────────────────────────────
 
     #[test]
-    fn limit과_host로_스크립트_목록을_좁힌다() {
+    fn narrows_script_list_by_limit_and_host() {
         let store = script_store();
         let limited = ScriptFilter {
             limit: Some(1),
@@ -721,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn 스크립트_크기는_encoded_data_length가_있으면_그것으로_잰다() {
+    fn script_size_uses_encoded_data_length_when_present() {
         let mut store = TrafficStore::default();
         store.upsert(
             RequestPatch {
@@ -742,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn 오프셋과_스니펫_폭은_utf16_단위로_센다() {
+    fn offset_and_snippet_width_count_utf16_units() {
         // "가" is one UTF-16 unit (three bytes), "😀" two units (four bytes).
         let hits = grep_body(
             "가나😀TOKEN😀다라",
@@ -769,14 +769,14 @@ mod tests {
     }
 
     #[test]
-    fn 버킷은_utf16_오프셋으로_나눈다() {
+    fn buckets_are_split_by_utf16_offset() {
         // 100 Hangul characters are 300 bytes but 100 UTF-16 units: same bucket.
         let body = format!("TOKEN{}TOKEN", "가".repeat(100));
         assert_eq!(grep_body(&body, &re("TOKEN"), &OPTS).len(), 1);
     }
 
     #[test]
-    fn 빈_문자열에_매치하는_패턴도_끝난다() {
+    fn pattern_matching_empty_string_still_terminates() {
         let hits = grep_body("abxxcx", &re("x*"), &OPTS);
         assert_eq!(
             hits.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(),
@@ -785,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn exec_시도는_만_번에서_멈춘다() {
+    fn exec_attempts_stop_at_ten_thousand() {
         // One hit survives dedup per 200-unit bucket; 10,000 attempts cover 50 buckets.
         let body = "x".repeat(30_000);
         let opts = GrepOptions { max: 1000, ..OPTS };
@@ -796,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn 본문이_10mb를_넘으면_빈_결과를_돌려준다() {
+    fn returns_empty_result_when_body_over_10mb() {
         let body = format!("TOKEN{}", " ".repeat(GREP_BODY_MAX_BYTES));
         assert!(grep_body(&body, &re("TOKEN"), &OPTS).is_empty());
         assert_eq!(grep_body_safe(&body, &re("TOKEN"), &OPTS), Ok(vec![]));
@@ -806,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn 호출자가_만든_같은_모양의_url_패턴에는_노이즈_필터를_걸지_않는다() {
+    fn no_noise_filter_for_caller_built_url_pattern_of_same_shape() {
         let body = r#""https://w3.org/ns""#;
         let own = re(pattern_for_category(Category::Urls).as_str());
         assert_eq!(grep_body(body, &own, &OPTS).len(), 1);
@@ -818,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn 카테고리마다_대표_문자열을_찾는다() {
+    fn finds_a_representative_string_for_each_category() {
         let cases = [
             (Category::Api, r#"x="/api/users""#, r#""/api/users""#),
             (
@@ -872,7 +872,7 @@ mod tests {
     }
 
     #[test]
-    fn hooks_패턴의_단어_경계는_아스키_기준이다() {
+    fn hooks_pattern_word_boundary_is_ascii_based() {
         // JavaScript's \b sees a boundary between Hangul and "use"; Unicode \b would not.
         let hooks = pattern_for_category(Category::Hooks);
         assert_eq!(
@@ -883,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn 패턴의_공백과_대소문자_무시는_자바스크립트_기준이다() {
+    fn pattern_whitespace_and_case_folding_follow_javascript() {
         // Checked against the TypeScript: \s takes NBSP, U+2028, U+3000 and the
         // BOM but not NEL, and the `i` flag does not fold "ſ" or the Kelvin sign.
         let calls = pattern_for_category(Category::FunctionCalling);
@@ -915,13 +915,13 @@ mod tests {
     }
 
     #[test]
-    fn 타임아웃을_건_검색은_원시_매치를_max까지_돌려준다() {
+    fn timed_search_returns_raw_matches_up_to_max() {
         let found = exec_regex_with_timeout("a a a a", &re("a"), 3, GREP_TIMEOUT_MS).unwrap();
         assert_eq!(found.iter().map(|m| m.index).collect::<Vec<_>>(), [0, 2, 4]);
     }
 
     #[test]
-    fn 카테고리_이름은_kebab_case로_직렬화한다() {
+    fn category_names_serialize_as_kebab_case() {
         assert_eq!(
             serde_json::to_string(&Category::FunctionCalling).unwrap(),
             r#""function-calling""#
@@ -933,7 +933,7 @@ mod tests {
     }
 
     #[test]
-    fn 매치는_match_필드로_직렬화한다() {
+    fn match_serializes_with_match_field() {
         let hits = grep_body("abcTOKEN", &re("TOKEN"), &OPTS);
         assert_eq!(
             serde_json::to_string(&hits[0]).unwrap(),
@@ -942,7 +942,7 @@ mod tests {
     }
 
     #[test]
-    fn browserify와_rollup을_감지한다() {
+    fn detects_browserify_and_rollup() {
         let browserify = detect_bundler("require=function (e,n){} /* Browserify */");
         assert_eq!(
             (browserify.name, browserify.signature),
@@ -957,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn 번들러_표식은_앞_8000자와_뒤_4000자에서만_찾는다() {
+    fn looks_for_bundler_markers_only_in_first_8000_and_last_4000_chars() {
         let filler = "x".repeat(20_000);
         assert_eq!(
             detect_bundler(&format!("{filler}__webpack_require__{filler}")).name,
@@ -982,7 +982,7 @@ mod tests {
     const SECOND: Duration = Duration::from_secs(10);
 
     #[test]
-    fn webcrack이_없으면_설치_방법을_알린다() {
+    fn explains_how_to_install_when_webcrack_missing() {
         let missing = Command::new("rever-analysis-no-such-webcrack-binary");
         assert_eq!(
             run_cli(missing, "var a = 1", SECOND, WEBCRACK_MAX_OUTPUT),
@@ -994,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn webcrack_제한값은_30초와_5mb다() {
+    fn webcrack_limits_are_30_seconds_and_5mb() {
         assert_eq!(WEBCRACK_TIMEOUT_MS, 30_000);
         assert_eq!(WEBCRACK_MAX_OUTPUT, 5 * 1024 * 1024);
         assert_eq!(GREP_TIMEOUT_MS, 5000);
@@ -1009,7 +1009,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn 표준입력으로_본문을_주고_표준출력을_돌려받는다() {
+    fn feeds_body_on_stdin_and_gets_stdout_back() {
         // Larger than a pipe buffer, so both directions must be pumped at once.
         let body = "var 가 = 1;\n".repeat(50_000);
         assert_eq!(
@@ -1020,7 +1020,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn 출력_없이_실패하면_종료_코드를_알린다() {
+    fn reports_exit_code_when_failing_without_output() {
         assert_eq!(
             run_cli(sh("cat >/dev/null; exit 3"), "x", SECOND, 1024),
             Err("webcrack exited with code 3".to_owned())
@@ -1034,7 +1034,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn 출력이_상한을_넘으면_죽이고_오류를_낸다() {
+    fn kills_and_errors_when_output_exceeds_cap() {
         assert_eq!(
             run_cli(Command::new("yes"), "", SECOND, 1024),
             Err("webcrack timed out or output exceeded 1024 bytes".to_owned())
@@ -1048,7 +1048,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn 제한_시간을_넘기면_죽이고_오류를_낸다() {
+    fn kills_and_errors_when_time_limit_exceeded() {
         let started = Instant::now();
         assert_eq!(
             run_cli(sh("sleep 30"), "", Duration::from_millis(100), 1024),

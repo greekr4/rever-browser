@@ -1884,8 +1884,7 @@ impl CookiesPanel {
             ),
         };
         div()
-            .flex_1()
-            .min_h_0()
+            .flex_none()
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -1896,14 +1895,7 @@ impl CookiesPanel {
             .text_size(px(11.0))
             .line_height(px(13.0))
             .child(head)
-            .child(
-                div()
-                    .id("storage-rows")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(rows),
-            )
+            .child(div().children(rows))
     }
 
     /// The row under the table: what can be added to this section.
@@ -2135,7 +2127,25 @@ impl CookiesPanel {
 impl Render for CookiesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Tokens::resolve(self.theme_mode, window);
-        let mut root = div()
+        // One scroll area under the tabs: in a short panel the settings bars left the
+        // table no height, and nothing above it could scroll.
+        let mut body = div()
+            .id("storage-body")
+            .debug_selector(|| "storage-body".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
+        if self.section == Section::Cookies {
+            body = body
+                .child(self.sticky_bar(&t, cx))
+                .children(self.import_bar(&t, cx))
+                .child(self.download_bar(&t, cx))
+                .child(self.dialog_bar(&t, cx))
+                .children(self.dialog_history(&t));
+        }
+        div()
             .size_full()
             .min_h_0()
             .flex()
@@ -2144,17 +2154,8 @@ impl Render for CookiesPanel {
             .text_size(px(12.0))
             .line_height(px(14.0))
             .text_color(t.theme.text_2)
-            .child(self.header(&t, cx));
-        if self.section == Section::Cookies {
-            root = root
-                .child(self.sticky_bar(&t, cx))
-                .children(self.import_bar(&t, cx))
-                .child(self.download_bar(&t, cx))
-                .child(self.dialog_bar(&t, cx))
-                .children(self.dialog_history(&t));
-        }
-        root.child(self.table(&t, cx))
-            .child(self.add_row(&t, cx))
+            .child(self.header(&t, cx))
+            .child(body.child(self.table(&t, cx)).child(self.add_row(&t, cx)))
             .children(self.editor_modal(&t, window, cx))
     }
 }
@@ -2189,14 +2190,14 @@ mod tests {
     // ── truncate ────────────────────────────────────────────────────────────
 
     #[test]
-    fn 제한_이하의_값은_그대로_둔다() {
+    fn leaves_value_within_limit_unchanged() {
         assert_eq!(truncate("", 80), "");
         assert_eq!(truncate("abc", 80), "abc");
         assert_eq!(truncate(&"a".repeat(80), 80), "a".repeat(80));
     }
 
     #[test]
-    fn 제한을_넘는_값은_잘라내고_말줄임표를_붙인다() {
+    fn truncates_value_over_limit_and_appends_ellipsis() {
         assert_eq!(
             truncate(&"a".repeat(81), 80),
             format!("{}…", "a".repeat(80))
@@ -2206,7 +2207,7 @@ mod tests {
     }
 
     #[test]
-    fn 길이는_utf16_단위로_센다() {
+    fn counts_length_in_utf16_units() {
         // 한글은 한 단위, 이모지는 두 단위다.
         assert_eq!(truncate("가나다라", 4), "가나다라");
         assert_eq!(truncate("가나다라마", 4), "가나다라…");
@@ -2215,7 +2216,7 @@ mod tests {
     }
 
     #[test]
-    fn 자르는_자리에_걸친_글자는_통째로_뺀다() {
+    fn drops_whole_char_straddling_cut_point() {
         // JS는 반쪽 대리 문자를 남기지만 Rust 문자열은 그럴 수 없다.
         assert_eq!(truncate("a😀b", 2), "a…");
     }
@@ -2223,7 +2224,7 @@ mod tests {
     // ── expires_label ───────────────────────────────────────────────────────
 
     #[test]
-    fn 만료가_없거나_거짓_값이면_session이다() {
+    fn missing_or_falsy_expiry_is_session() {
         assert_eq!(expires_label(None), "session");
         assert_eq!(expires_label(Some(0.0)), "session");
         assert_eq!(expires_label(Some(-0.0)), "session");
@@ -2231,7 +2232,7 @@ mod tests {
     }
 
     #[test]
-    fn 만료_시각은_utc_분까지_쓴다() {
+    fn writes_expiry_in_utc_to_the_minute() {
         assert_eq!(expires_label(Some(1_700_000_000.0)), "2023-11-14 22:13");
         // 초와 그 아래는 버린다.
         assert_eq!(expires_label(Some(1_700_000_039.9)), "2023-11-14 22:13");
@@ -2243,13 +2244,13 @@ mod tests {
     }
 
     #[test]
-    fn cdp의_세션_쿠키_표시인_음수_1은_참이라_1969년으로_보인다() {
+    fn cdp_session_cookie_minus_one_is_truthy_and_shows_as_1969() {
         // new Date(-1000).toISOString() === "1969-12-31T23:59:59.000Z"
         assert_eq!(expires_label(Some(-1.0)), "1969-12-31 23:59");
     }
 
     #[test]
-    fn 네_자리를_벗어난_해는_부호와_여섯_자리라_시까지만_남는다() {
+    fn year_beyond_four_digits_is_signed_six_digits_and_keeps_only_hour() {
         // new Date(253402300800000).toISOString() === "+010000-01-01T00:00:00.000Z"
         assert_eq!(expires_label(Some(253_402_300_800.0)), "+010000-01-01 00");
         // new Date(-62167305600000).toISOString() === "-000001-12-31T00:00:00.000Z"
@@ -2260,7 +2261,7 @@ mod tests {
     }
 
     #[test]
-    fn date가_담지_못하는_시각은_invalid_date로_쓴다() {
+    fn writes_invalid_date_for_time_date_cannot_hold() {
         assert_eq!(expires_label(Some(8.64e12 + 1.0)), "Invalid Date");
         assert_eq!(expires_label(Some(f64::INFINITY)), "Invalid Date");
         assert_eq!(expires_label(Some(-1e300)), "Invalid Date");
@@ -2269,7 +2270,7 @@ mod tests {
     // ── cookie rows ─────────────────────────────────────────────────────────
 
     #[test]
-    fn 플래그는_참인_것만_정해진_순서로_나온다() {
+    fn lists_only_true_flags_in_fixed_order() {
         let mut row = cookie("a", "a.test", "/");
         assert!(cookie_flags(&row).is_empty());
         row.secure = Some(false);
@@ -2284,7 +2285,7 @@ mod tests {
     }
 
     #[test]
-    fn 삭제_요청은_이름과_출처를_넘기고_빈_도메인과_경로는_뺀다() {
+    fn delete_request_passes_name_and_origin_and_omits_empty_domain_and_path() {
         assert_eq!(
             delete_params(&cookie("sid", ".a.test", "/app"), Some("https://a.test")),
             CookieDeleteParams {
@@ -2309,7 +2310,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장_요청은_거짓인_플래그와_빈_칸을_빼고_만료는_넘기지_않는다() {
+    fn set_request_omits_false_flags_and_empty_fields_and_never_sends_expiry() {
         let mut row = cookie("sid", "a.test", "/");
         row.value = "abc".into();
         row.expires = Some(1_700_000_000.0);
@@ -2347,7 +2348,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_쿠키는_출처의_호스트를_도메인으로_하고_경로는_루트다() {
+    fn new_cookie_uses_origin_host_as_domain_and_root_path() {
         let fresh = new_cookie(Some("https://www.example.com:8443")).unwrap();
         assert_eq!(fresh.domain, "www.example.com");
         assert_eq!(fresh.path, "/");
@@ -2365,20 +2366,20 @@ mod tests {
     }
 
     #[test]
-    fn 출처가_없으면_새_쿠키의_도메인은_비어_있다() {
+    fn new_cookie_domain_is_empty_without_origin() {
         assert_eq!(new_cookie(None).unwrap().domain, "");
         assert_eq!(new_cookie(Some("")).unwrap().domain, "");
     }
 
     #[test]
-    fn 출처가_url이_아니면_새_쿠키를_만들지_않는다() {
+    fn makes_no_new_cookie_when_origin_is_not_url() {
         // about:blank의 location.origin은 문자열 "null"이고 new URL("null")은 던진다.
         assert_eq!(new_cookie(Some("null")), None);
         assert_eq!(new_cookie(Some("not a url")), None);
     }
 
     #[test]
-    fn 문구는_컴포넌트에_적힌_영어_그대로다() {
+    fn strings_match_english_written_in_component() {
         assert_eq!(
             empty_cookies_message(Some("https://a.test")),
             "No cookies for https://a.test"
@@ -2401,7 +2402,7 @@ mod tests {
     }
 
     #[test]
-    fn 섹션은_저장소_영역으로_이어진다() {
+    fn section_maps_to_storage_area() {
         assert_eq!(Section::default(), Section::Cookies);
         assert_eq!(Section::Cookies.area(), None);
         assert_eq!(Section::Local.area(), Some(StorageArea::Local));
@@ -2411,13 +2412,13 @@ mod tests {
     // ── record_entries ──────────────────────────────────────────────────────
 
     #[test]
-    fn 저장소_항목은_들어온_순서를_지킨다() {
+    fn storage_entries_keep_insertion_order() {
         let entries = record_entries(pairs(&[("b", "1"), ("a", "2"), ("c", "3")]));
         assert_eq!(keys(&entries), ["b", "a", "c"]);
     }
 
     #[test]
-    fn 정수_꼴_키는_자바스크립트_객체처럼_오름차순으로_앞에_온다() {
+    fn integer_like_keys_come_first_ascending_like_javascript_object() {
         let entries = record_entries(pairs(&[
             ("b", ""),
             ("10", ""),
@@ -2429,7 +2430,7 @@ mod tests {
     }
 
     #[test]
-    fn 정수처럼_보여도_배열_색인이_아닌_키는_문자열_키다() {
+    fn integer_looking_keys_that_are_not_array_indexes_are_string_keys() {
         let entries = record_entries(pairs(&[
             ("01", ""),
             ("-1", ""),
@@ -2447,7 +2448,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_키가_두_번_오면_첫_자리에_마지막_값을_둔다() {
+    fn duplicate_key_keeps_first_position_with_last_value() {
         let entries = record_entries(pairs(&[("a", "1"), ("b", "2"), ("a", "3")]));
         assert_eq!(entries, pairs(&[("a", "3"), ("b", "2")]));
         assert!(record_entries(Vec::new()).is_empty());
@@ -2465,7 +2466,7 @@ mod tests {
     }
 
     #[test]
-    fn 기본_프로필은_default이고_없으면_첫_프로필이다() {
+    fn default_profile_is_default_else_first_profile() {
         assert_eq!(
             default_profile_id(&profiles(&["Profile 1", "Default"])),
             "Default"
@@ -2480,7 +2481,7 @@ mod tests {
     }
 
     #[test]
-    fn 도메인_칸은_쉼표로_나누고_다듬어_빈_것을_버린다() {
+    fn domain_field_splits_on_commas_trims_and_drops_empty() {
         assert_eq!(
             parse_hosts(" github.com , ,google.com,, "),
             ["github.com", "google.com"]
@@ -2509,7 +2510,7 @@ mod tests {
     }
 
     #[test]
-    fn 가져오기_결과는_개수와_건너뛴_수를_적는다() {
+    fn import_result_shows_count_and_skipped() {
         assert_eq!(
             import_result_text(Ok(imported(12, 15, 0, 0))),
             "✓ imported 12/15"
@@ -2533,7 +2534,7 @@ mod tests {
     }
 
     #[test]
-    fn 가져오기_실패는_경고_표시와_오류를_적는다() {
+    fn import_failure_shows_warning_mark_and_error() {
         let failed = |error: Option<&str>| BrowserImportResult {
             ok: false,
             error: error.map(str::to_string),
@@ -2550,7 +2551,7 @@ mod tests {
     }
 
     #[test]
-    fn 결과가_경고로_시작하면_오류_색이다() {
+    fn result_starting_with_warning_uses_error_color() {
         assert!(import_failed("⚠ boom"));
         assert!(!import_failed("✓ imported 1/1"));
         assert!(!import_failed(""));
@@ -2559,20 +2560,20 @@ mod tests {
     // ── select ──────────────────────────────────────────────────────────────
 
     #[test]
-    fn select는_값이_같은_옵션의_라벨을_보여준다() {
+    fn select_shows_label_of_option_with_same_value() {
         let options = same_site_options();
         assert_eq!(select_label(&options, "Lax"), "Lax");
         assert_eq!(select_label(&options, ""), "(none)");
     }
 
     #[test]
-    fn 맞는_옵션이_없으면_첫_옵션을_보여준다() {
+    fn shows_first_option_when_none_matches() {
         assert_eq!(select_label(&same_site_options(), "lax"), "(none)");
         assert_eq!(select_label(&[], "x"), "");
     }
 
     #[test]
-    fn samesite_옵션은_none_strict_lax_none_순이다() {
+    fn samesite_options_are_none_strict_lax_none_in_order() {
         let options = same_site_options();
         let values: Vec<&str> = options.iter().map(|(value, _)| value.as_str()).collect();
         assert_eq!(values, ["", "Strict", "Lax", "None"]);
@@ -2581,7 +2582,7 @@ mod tests {
     // ── dialog history ──────────────────────────────────────────────────────
 
     #[test]
-    fn 대화상자_종류마다_색이_다르다() {
+    fn each_dialog_kind_has_its_own_color() {
         assert_eq!(dialog_tone("alert"), DialogTone::Warn);
         assert_eq!(dialog_tone("confirm"), DialogTone::Info);
         assert_eq!(dialog_tone("prompt"), DialogTone::Magenta);
@@ -2595,7 +2596,7 @@ mod tests {
     }
 
     #[test]
-    fn 시각은_현지_12시간제로_쓴다() {
+    fn writes_time_in_local_12_hour_clock() {
         // 2023-11-14T22:13:20Z = 서울 15일 07:13:20
         let ts = 1_700_000_000_000.0;
         assert_eq!(time_label(ts, Lang::En, &kst()), "7:13:20\u{202f}AM");
@@ -2607,7 +2608,7 @@ mod tests {
     }
 
     #[test]
-    fn 자정과_정오는_12시다() {
+    fn midnight_and_noon_are_12() {
         assert_eq!(time_label(0.0, Lang::En, &Utc), "12:00:00\u{202f}AM");
         assert_eq!(
             time_label(43_200_000.0, Lang::En, &Utc),
@@ -2617,7 +2618,7 @@ mod tests {
     }
 
     #[test]
-    fn 표현할_수_없는_시각은_invalid_date다() {
+    fn unrepresentable_time_is_invalid_date() {
         assert_eq!(time_label(f64::NAN, Lang::En, &Utc), "Invalid Date");
         assert_eq!(time_label(8.64e15 + 1.0, Lang::En, &Utc), "Invalid Date");
         assert_eq!(time_label(-1e300, Lang::Ko, &Utc), "Invalid Date");
@@ -2626,7 +2627,7 @@ mod tests {
     // ── JSON ────────────────────────────────────────────────────────────────
 
     #[test]
-    fn cdp_쿠키를_읽고_모르는_필드는_넘긴다() {
+    fn reads_cdp_cookies_and_skips_unknown_fields() {
         let list: CookieList = serde_json::from_value(json!({
             "cookies": [{
                 "name": "sid", "value": "abc", "domain": ".a.test", "path": "/",
@@ -2659,7 +2660,7 @@ mod tests {
     }
 
     #[test]
-    fn 설정과_가져오기_값은_일렉트론_앱의_필드_이름을_쓴다() {
+    fn settings_and_import_values_use_electron_app_field_names() {
         let persistence: Persistence =
             serde_json::from_value(json!({ "enabled": true, "snapshotCount": 4 })).unwrap();
         assert_eq!(
@@ -2705,14 +2706,14 @@ mod tests {
     }
 
     #[test]
-    fn 첫_응답_전에는_대화상자_자동_응답이_켜진_것으로_본다() {
+    fn dialog_auto_dismiss_counts_as_on_before_first_response() {
         let initial = DialogSettings::default();
         assert!(initial.auto_dismiss);
         assert!(initial.history.is_empty());
     }
 
     #[test]
-    fn 줄바꿈은_화면에서는_공백이_되고_입력_칸에서는_사라진다() {
+    fn newlines_become_spaces_on_screen_and_vanish_in_input() {
         assert_eq!(flat("a\nb\r\nc\td"), "a b  c d");
         assert_eq!(input_value("a\nb\r\nc\td"), "abc\td");
     }
@@ -2723,7 +2724,10 @@ mod tests {
 mod view_tests {
     use super::*;
     use crate::memory_host::{MemoryState, MemoryStorageHost};
-    use gpui::{Modifiers, MouseUpEvent, TestAppContext, VisualTestContext};
+    use gpui::{
+        Modifiers, MouseUpEvent, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
+        size,
+    };
 
     fn cookie(name: &str, domain: &str) -> CookieRow {
         CookieRow {
@@ -2844,12 +2848,33 @@ mod view_tests {
         cookies.iter().map(|cookie| cookie.name.clone()).collect()
     }
 
+    #[gpui::test]
+    fn short_panel_scrolls_to_the_last_cookie_and_the_add_button(cx: &mut TestAppContext) {
+        let mut state = fixture();
+        state.cookies = (0..40)
+            .map(|i| cookie(&format!("c{i}"), "a.test"))
+            .collect();
+        let (_, panel, cx) = open(state, cx);
+        cx.simulate_resize(size(px(900.0), px(280.0)));
+        cx.run_until_parked();
+        let body = cx.debug_bounds("storage-body").unwrap();
+        assert!(cx.debug_bounds("cookie-add").unwrap().bottom() > body.bottom());
+
+        cx.simulate_event(ScrollWheelEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-4000.0))),
+            ..ScrollWheelEvent::default()
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("cookie-delete-39").unwrap().bottom() <= body.bottom());
+        click("cookie-add", cx);
+        panel.read_with(cx, |panel, _| assert!(panel.editor.is_some()));
+    }
+
     // ── loading ─────────────────────────────────────────────────────────────
 
     #[gpui::test]
-    fn 열리면_쿠키와_저장소와_설정을_호스트에서_읽는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn reads_cookies_storage_and_settings_from_host_on_open(cx: &mut TestAppContext) {
         let (_, panel, cx) = open(fixture(), cx);
         panel.read_with(cx, |panel, _| {
             assert_eq!(panel.section(), Section::Cookies);
@@ -2869,7 +2894,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 삼_초마다_다시_읽는다(cx: &mut TestAppContext) {
+    fn rereads_every_three_seconds(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         host.state.borrow_mut().cookies.pop();
         host.state
@@ -2895,7 +2920,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 새로고침_버튼은_바로_다시_읽는다(cx: &mut TestAppContext) {
+    fn refresh_button_rereads_immediately(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         host.state.borrow_mut().origin = Some("https://b.test".into());
         click("storage-refresh", cx);
@@ -2906,9 +2931,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 읽기가_하나라도_실패하면_이전_목록을_그대로_둔다(
-        cx: &mut TestAppContext,
-    ) {
+    fn keeps_previous_list_when_any_read_fails(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         host.state.borrow_mut().cookies.clear();
         host.state.borrow_mut().fail = Some("no active browser target".into());
@@ -2917,7 +2940,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 탭을_누르면_섹션이_바뀐다(cx: &mut TestAppContext) {
+    fn clicking_tab_switches_section(cx: &mut TestAppContext) {
         let (_, panel, cx) = open(fixture(), cx);
         assert!(cx.debug_bounds("cookie-add").is_some());
         click("storage-tab-local", cx);
@@ -2941,9 +2964,7 @@ mod view_tests {
     // ── cookie settings ─────────────────────────────────────────────────────
 
     #[gpui::test]
-    fn 설정_체크박스는_호스트에_쓰고_돌아온_값을_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn settings_checkbox_writes_to_host_and_shows_returned_value(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("sticky-toggle", cx);
         assert!(host.state.borrow().persistence.enabled);
@@ -2961,7 +2982,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 호출이_실패하면_체크박스는_그대로다(cx: &mut TestAppContext) {
+    fn checkbox_stays_unchanged_when_call_fails(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         host.state.borrow_mut().fail = Some("nope".into());
         click("sticky-toggle", cx);
@@ -2973,7 +2994,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn snapshot_now는_저장된_스냅숏_수를_갱신한다(cx: &mut TestAppContext) {
+    fn snapshot_now_updates_saved_snapshot_count(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("sticky-snapshot", cx);
         assert_eq!(host.state.borrow().persistence.snapshot_count, 3);
@@ -2984,7 +3005,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn clear는_대화상자_기록을_비운다(cx: &mut TestAppContext) {
+    fn clear_empties_dialog_history(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("dialog-clear", cx);
         assert!(host.state.borrow().dialog.history.is_empty());
@@ -2994,9 +3015,7 @@ mod view_tests {
     // ── cookies ─────────────────────────────────────────────────────────────
 
     #[gpui::test]
-    fn 쿠키의_삭제_버튼은_그_쿠키를_지우고_다시_읽는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn cookie_delete_button_deletes_that_cookie_and_rereads(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("cookie-delete-0", cx);
         assert_eq!(names(&host.state.borrow().cookies), ["theme"]);
@@ -3007,7 +3026,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 삭제가_실패하면_다시_읽지_않는다(cx: &mut TestAppContext) {
+    fn does_not_reread_when_delete_fails(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         host.state.borrow_mut().origin = Some("https://changed.test".into());
         host.state.borrow_mut().fail = Some("no active browser target".into());
@@ -3022,7 +3041,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 쿠키를_편집해_저장하면_만료_없이_다시_쓴다(cx: &mut TestAppContext) {
+    fn saving_edited_cookie_rewrites_it_without_expiry(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("cookie-edit-0", cx);
         assert!(panel.read_with(cx, |panel, _| panel.editor.is_some()));
@@ -3052,7 +3071,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 있는_쿠키의_이름은_고칠_수_없다(cx: &mut TestAppContext) {
+    fn existing_cookie_name_cannot_be_edited(cx: &mut TestAppContext) {
         let (host, _, cx) = open(fixture(), cx);
         click("cookie-edit-0", cx);
         click("editor-name", cx);
@@ -3062,9 +3081,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 새_쿠키는_출처의_호스트를_도메인으로_해서_만든다(
-        cx: &mut TestAppContext,
-    ) {
+    fn creates_new_cookie_with_origin_host_as_domain(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("cookie-add", cx);
         click("editor-name", cx);
@@ -3093,9 +3110,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 출처가_url이_아니면_cookie_추가_버튼은_아무것도_하지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn cookie_add_button_does_nothing_when_origin_is_not_url(cx: &mut TestAppContext) {
         let mut state = fixture();
         state.origin = Some("null".into());
         let (_, panel, cx) = open(state, cx);
@@ -3104,7 +3119,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn samesite를_고르면_그_값으로_저장한다(cx: &mut TestAppContext) {
+    fn saves_with_chosen_samesite_value(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("cookie-edit-0", cx);
         click("editor-same-site", cx);
@@ -3125,7 +3140,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 취소와_바깥_클릭은_저장하지_않고_닫는다(cx: &mut TestAppContext) {
+    fn cancel_and_outside_click_close_without_saving(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("cookie-edit-0", cx);
         click("editor-value", cx);
@@ -3148,7 +3163,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 저장이_실패하면_편집_창은_열린_채로_남는다(cx: &mut TestAppContext) {
+    fn editor_stays_open_when_save_fails(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("cookie-edit-0", cx);
         host.state.borrow_mut().fail = Some("no active browser target".into());
@@ -3157,9 +3172,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 편집_창이_열려_있으면_아래의_버튼은_눌리지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn buttons_underneath_are_not_clickable_while_editor_open(cx: &mut TestAppContext) {
         let (host, _, cx) = open(fixture(), cx);
         let delete = cx.debug_bounds("cookie-delete-1").unwrap().center();
         click("cookie-edit-0", cx);
@@ -3171,7 +3184,7 @@ mod view_tests {
     // ── storage entries ─────────────────────────────────────────────────────
 
     #[gpui::test]
-    fn 값을_고치고_엔터를_누르면_저장하고_다시_읽는다(cx: &mut TestAppContext) {
+    fn editing_value_and_pressing_enter_saves_and_rereads(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("storage-tab-local", cx);
         click("entry-edit-0", cx);
@@ -3192,7 +3205,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 세션_저장소의_값은_세션_저장소에_쓴다(cx: &mut TestAppContext) {
+    fn session_storage_value_is_written_to_session_storage(cx: &mut TestAppContext) {
         let (host, _, cx) = open(fixture(), cx);
         click("storage-tab-session", cx);
         click("entry-edit-0", cx);
@@ -3204,7 +3217,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 값을_두_번_누르면_편집이_시작된다(cx: &mut TestAppContext) {
+    fn double_clicking_value_starts_editing(cx: &mut TestAppContext) {
         let (_, panel, cx) = open(fixture(), cx);
         click("storage-tab-local", cx);
         click("entry-value-1", cx);
@@ -3217,7 +3230,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn esc는_저장하지_않고_편집을_끝낸다(cx: &mut TestAppContext) {
+    fn esc_ends_editing_without_saving(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("storage-tab-local", cx);
         click("entry-edit-0", cx);
@@ -3229,7 +3242,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 편집_칸_밖을_누르면_저장한다(cx: &mut TestAppContext) {
+    fn clicking_outside_edit_field_saves(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("storage-tab-local", cx);
         click("entry-edit-0", cx);
@@ -3243,7 +3256,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 창이_비활성이_되면_편집_중인_값을_저장한다(cx: &mut TestAppContext) {
+    fn saves_value_being_edited_when_window_deactivates(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
@@ -3259,9 +3272,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 편집_중에_다른_탭을_누르면_편집하던_저장소에_쓴다(
-        cx: &mut TestAppContext,
-    ) {
+    fn switching_tab_while_editing_writes_to_storage_being_edited(cx: &mut TestAppContext) {
         let mut state = fixture();
         // The same key in both storages: only the one being edited may change.
         state.session.push(("alpha".into(), "s".into()));
@@ -3282,9 +3293,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 추가_칸은_탭을_바꿔도_남고_add는_보이는_저장소에_쓴다(
-        cx: &mut TestAppContext,
-    ) {
+    fn add_row_survives_tab_switch_and_add_writes_to_visible_storage(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("storage-tab-local", cx);
         click("entry-add-start", cx);
@@ -3301,7 +3310,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 바꾸지_않아도_편집을_끝내면_값을_다시_쓴다(cx: &mut TestAppContext) {
+    fn ending_edit_rewrites_value_even_when_unchanged(cx: &mut TestAppContext) {
         let (host, _, cx) = open(fixture(), cx);
         click("storage-tab-local", cx);
         click("entry-edit-0", cx);
@@ -3313,7 +3322,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 항목의_삭제_버튼은_그_키를_지운다(cx: &mut TestAppContext) {
+    fn entry_delete_button_removes_that_key(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("storage-tab-local", cx);
         click("entry-delete-0", cx);
@@ -3323,7 +3332,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 키와_값을_적고_add를_누르면_항목이_생긴다(cx: &mut TestAppContext) {
+    fn entering_key_and_value_and_clicking_add_creates_entry(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("storage-tab-local", cx);
         click("entry-add-start", cx);
@@ -3343,7 +3352,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 키가_비어_있으면_add는_아무것도_하지_않는다(cx: &mut TestAppContext) {
+    fn add_does_nothing_when_key_is_empty(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("storage-tab-session", cx);
         click("entry-add-start", cx);
@@ -3358,7 +3367,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn clear_all은_확인을_받은_뒤에만_그_저장소를_비운다(cx: &mut TestAppContext) {
+    fn clear_all_empties_that_storage_only_after_confirmation(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("storage-tab-local", cx);
         click("entry-clear", cx);
@@ -3391,9 +3400,7 @@ mod view_tests {
     // ── browser import ──────────────────────────────────────────────────────
 
     #[gpui::test]
-    fn 가져오기는_고른_브라우저와_프로필과_도메인을_넘기고_결과를_적는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn import_passes_chosen_browser_profile_and_domains_and_shows_result(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("import-hosts", cx);
         cx.simulate_input(" github , ,nowhere ");
@@ -3417,7 +3424,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 가져오는_동안에는_버튼이_눌리지_않는다(cx: &mut TestAppContext) {
+    fn buttons_are_not_clickable_while_importing(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         host.state.borrow_mut().hold_import = true;
         click("import-run", cx);
@@ -3435,9 +3442,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 가져오기_호출이_실패하면_오류를_적고_다시_누를_수_있다(
-        cx: &mut TestAppContext,
-    ) {
+    fn failed_import_call_shows_error_and_can_be_retried(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         host.state.borrow_mut().fail = Some("Keychain access denied".into());
         click("import-run", cx);
@@ -3449,9 +3454,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 브라우저를_바꾸면_프로필은_그_브라우저의_기본_프로필이_된다(
-        cx: &mut TestAppContext,
-    ) {
+    fn switching_browser_sets_profile_to_its_default_profile(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         // Chrome has two profiles, so its profile select is there.
         click("import-profile", cx);
@@ -3485,7 +3488,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 열린_select는_바깥을_누르면_닫힌다(cx: &mut TestAppContext) {
+    fn open_select_closes_on_outside_click(cx: &mut TestAppContext) {
         let (_, panel, cx) = open(fixture(), cx);
         click("import-browser", cx);
         assert!(panel.read_with(cx, |panel, _| panel.open_select.is_some()));
@@ -3504,7 +3507,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 설정_줄은_쿠키_섹션에만_있다(cx: &mut TestAppContext) {
+    fn settings_row_exists_only_in_cookies_section(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("storage-tab-local", cx);
         click_where_it_was("sticky-toggle", cx);
@@ -3523,7 +3526,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 기록이_없으면_clear_버튼도_없다(cx: &mut TestAppContext) {
+    fn no_clear_button_without_history(cx: &mut TestAppContext) {
         let mut state = fixture();
         state.dialog.history.clear();
         let (_, _, cx) = open(state, cx);
@@ -3532,7 +3535,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 프로필_select는_프로필이_둘_이상일_때만_있다(cx: &mut TestAppContext) {
+    fn profile_select_exists_only_with_two_or_more_profiles(cx: &mut TestAppContext) {
         let (_, panel, cx) = open(fixture(), cx);
         click("import-profile", cx);
         assert_eq!(
@@ -3557,9 +3560,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 찾은_브라우저가_없으면_가져오기_줄을_그리지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn does_not_render_import_row_when_no_browser_found(cx: &mut TestAppContext) {
         let mut state = fixture();
         state.browsers.clear();
         let (_, _, cx) = open(state, cx);
@@ -3568,9 +3569,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 쿠키_섹션을_떠났다_오면_가져오기_줄은_처음부터_다시다(
-        cx: &mut TestAppContext,
-    ) {
+    fn import_row_resets_after_leaving_and_returning_to_cookies_section(cx: &mut TestAppContext) {
         let (_, panel, cx) = open(fixture(), cx);
         click("import-hosts", cx);
         cx.simulate_input("github");

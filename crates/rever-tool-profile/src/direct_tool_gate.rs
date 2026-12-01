@@ -36,7 +36,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn browse에서_빈_dispatched로_intruder_run을_두_번_거부하고_다음_목록에_넣지_않는다() {
+    fn browse_refuses_intruder_run_twice_on_empty_dispatched_and_never_lists_it() {
         let mut dispatched = HashSet::new();
         let allowed = begin_direct_turn(ToolProfile::Browse, &dispatched);
         let first = take_direct_tool("intruder_run", &allowed, &mut dispatched);
@@ -51,7 +51,7 @@ mod tests {
     }
 
     #[test]
-    fn call_tool에_넘긴_browser_snapshot은_다음_목록에_남는다() {
+    fn browser_snapshot_passed_to_call_tool_stays_in_next_list() {
         let mut dispatched = HashSet::new();
         let allowed = begin_direct_turn(ToolProfile::Browse, &dispatched);
         assert_eq!(
@@ -63,7 +63,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_배치의_allowed는_tool_profile_set_이후에도_바뀌지_않는다() {
+    fn allowed_in_same_batch_is_unchanged_after_tool_profile_set() {
         let mut dispatched = HashSet::new();
         let allowed = begin_direct_turn(ToolProfile::Browse, &dispatched);
         assert_eq!(
@@ -79,7 +79,7 @@ mod tests {
     // --- Not in the TypeScript tests. ---
 
     #[test]
-    fn 거부_문구는_도구_이름만_바뀐다() {
+    fn refusal_text_differs_only_by_tool_name() {
         assert_eq!(
             direct_tool_refusal("intruder_run"),
             "refused intruder_run: not in the current tool profile or this session's prior calls."
@@ -87,7 +87,7 @@ mod tests {
     }
 
     #[test]
-    fn 다른_프로파일에서_이미_넘긴_이름은_허용하고_hidden과_모르는_이름은_허용하지_않는다() {
+    fn allows_names_dispatched_in_other_profile_but_not_hidden_or_unknown() {
         let mut dispatched: HashSet<String> = ["grep_scripts", "bp_add", "not_a_tool"]
             .into_iter()
             .map(str::to_owned)

@@ -25,7 +25,7 @@ mod tests {
 
     // The case of src/main/mcp/pure-helpers.test.ts.
     #[test]
-    fn 정렬된_배열에서_최근접_순위를_쓴다() {
+    fn uses_nearest_rank_on_sorted_array() {
         let s = [10.0, 20.0, 30.0, 40.0, 50.0];
         assert_eq!(percentile(&s, 0.5), 30.0);
         assert_eq!(percentile(&s, 0.95), 40.0); // floor((5-1)*0.95)=3 → 40
@@ -34,12 +34,12 @@ mod tests {
     }
 
     #[test]
-    fn 빈_배열의_백분위수는_0이다() {
+    fn percentile_of_empty_array_is_zero() {
         assert_eq!(percentile(&[], 0.5), 0.0);
     }
 
     #[test]
-    fn 최근접_순위로_백분위수를_고른다() {
+    fn picks_percentile_by_nearest_rank() {
         let sorted = [10.0, 20.0, 30.0, 40.0, 50.0];
         assert_eq!(percentile(&sorted, 0.0), 10.0);
         assert_eq!(percentile(&sorted, 0.5), 30.0);
@@ -50,13 +50,13 @@ mod tests {
     }
 
     #[test]
-    fn p가_1을_넘으면_마지막_값으로_막는다() {
+    fn clamps_to_last_value_when_p_exceeds_1() {
         assert_eq!(percentile(&[1.0, 2.0, 3.0], 2.0), 3.0);
         assert_eq!(percentile(&[1.0, 2.0, 3.0], f64::INFINITY), 3.0);
     }
 
     #[test]
-    fn p가_음수거나_nan이면_값이_없다() {
+    fn no_value_when_p_is_negative_or_nan() {
         assert!(percentile(&[1.0, 2.0, 3.0], -0.5).is_nan());
         assert!(percentile(&[1.0, 2.0, 3.0], f64::NAN).is_nan());
     }

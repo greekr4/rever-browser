@@ -355,36 +355,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 타일_둘은_창_너비를_둘로_나눠_쓴다() {
+    fn two_tiles_split_window_width_in_half() {
         // 1,440에서 양쪽 여백 96과 사이 28을 뺀 나머지의 절반.
         assert_eq!(tile_width(1440.0, 2), 658.0);
     }
 
     #[test]
-    fn 타일이_많으면_한_줄에_셋을_놓는다() {
+    fn many_tiles_place_three_per_row() {
         let three = tile_width(1440.0, 6);
         assert!(three * 3.0 + GAP * 2.0 + MARGIN * 2.0 <= 1440.0);
     }
 
     #[test]
-    fn 좁은_창에서도_타일은_알아볼_만큼의_너비를_지킨다() {
+    fn tiles_keep_recognizable_width_in_narrow_window() {
         assert_eq!(tile_width(200.0, 3), 160.0);
     }
 
     #[test]
-    fn 첫_타일의_그림은_여백_안쪽_탭_줄_아래에서_시작한다() {
+    fn first_tile_image_starts_inside_margin_below_tab_strip() {
         let (left, top, ..) = tile_place(0, 2, 1440.0);
         assert_eq!((left, top), (MARGIN, STRIP_HEIGHT + PAD_TOP));
     }
 
     #[test]
-    fn 둘째_타일은_첫_타일_옆에_간격만큼_떨어져_놓인다() {
+    fn second_tile_sits_beside_first_one_gap_apart() {
         let (first, _, width, _) = tile_place(0, 2, 1440.0);
         assert_eq!(tile_place(1, 2, 1440.0).0, first + width + GAP);
     }
 
     #[test]
-    fn 다음_줄의_타일은_그림과_이름_줄만큼_아래에_놓인다() {
+    fn next_row_tile_sits_lower_by_image_and_label_height() {
         // 타일 셋이면 두 칸: 셋째가 둘째 줄의 첫 칸이다.
         let (left, top, _, height) = tile_place(0, 3, 1440.0);
         assert_eq!(
@@ -399,13 +399,13 @@ mod tests {
     }
 
     #[test]
-    fn 전환의_끝은_도착_자리와_같다() {
+    fn transition_end_equals_target_place() {
         let (from, to) = ((0.0, 0.0, 1000.0, 700.0), (48.0, 62.0, 658.0, 421.0));
         assert_eq!(between(from, to, 1.0), to);
     }
 
     #[test]
-    fn 전환의_시작은_출발_자리와_같다() {
+    fn transition_start_equals_source_place() {
         let (from, to) = ((0.0, 0.0, 1000.0, 700.0), (48.0, 62.0, 658.0, 421.0));
         assert_eq!(between(from, to, 0.0), from);
     }

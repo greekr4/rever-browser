@@ -570,14 +570,14 @@ mod tests {
     }
 
     #[test]
-    fn 검색어가_없으면_모든_모델을_보여준다() {
+    fn shows_all_models_without_query() {
         let models = [model("Opus", None), model("Haiku", Some("Fast"))];
         assert_eq!(names(&shown_models(&models, "")), ["Opus", "Haiku"]);
         assert_eq!(names(&shown_models(&models, "  \t")), ["Opus", "Haiku"]);
     }
 
     #[test]
-    fn 이름이나_설명에_검색어가_들어_있는_모델만_남긴다() {
+    fn keeps_only_models_whose_name_or_description_contains_query() {
         let models = [
             model("Opus", Some("Most capable")),
             model("Haiku", Some("Fastest, for quick answers")),
@@ -593,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn 이름과_설명은_빈칸_하나로_이어서_찾는다() {
+    fn searches_name_and_description_joined_by_one_space() {
         let models = [model("Opus", Some("Most capable")), model("Sonnet", None)];
         assert_eq!(names(&shown_models(&models, "opus most")), ["Opus"]);
         // Not the other way round, and not across two models.
@@ -602,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn 검색어는_자바스크립트처럼_다듬고_소문자로_바꾼다() {
+    fn query_is_trimmed_and_lowercased_like_javascript() {
         let models = [model("Claude Opus", None), model("ÉCLAIR", Some("ΣΑΣ"))];
         // U+FEFF is whitespace for String.prototype.trim, not for Rust's trim.
         assert_eq!(
@@ -616,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn 아는_추론_단계만_사전_키가_있다() {
+    fn only_known_effort_levels_have_dictionary_keys() {
         assert_eq!(effort_key("low"), Some("model.effort.low"));
         assert_eq!(effort_key("medium"), Some("model.effort.medium"));
         assert_eq!(effort_key("high"), Some("model.effort.high"));
@@ -637,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn 메뉴는_칩_위_6픽셀에서_위로_열리고_컴포저의_오른쪽_끝에_맞춘다() {
+    fn menu_opens_upward_6px_above_chip_aligned_to_composer_right_edge() {
         let panel = Some(Span {
             left: 612.0,
             right: 988.0,
@@ -653,7 +653,7 @@ mod tests {
     }
 
     #[test]
-    fn 컴포저가_좁으면_메뉴도_그_너비다() {
+    fn narrow_composer_gives_menu_its_width() {
         let panel = Some(Span {
             left: 700.0,
             right: 988.0,
@@ -662,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn 컴포저를_모르면_칩의_오른쪽_끝에_맞추고_너비는_340이다() {
+    fn without_composer_aligns_to_chip_right_edge_with_width_340() {
         assert_eq!(
             menu_placement(chip(), None, (1000.0, 640.0)),
             MenuPlacement {
@@ -674,13 +674,13 @@ mod tests {
     }
 
     #[test]
-    fn 메뉴_상자는_최소_260에_테두리를_더한_너비다() {
+    fn menu_box_is_at_least_260_wide_plus_border() {
         assert_eq!(outer_width(340.0), 342.0);
         assert_eq!(outer_width(200.0), 262.0);
     }
 
     #[test]
-    fn 모델은_camelcase_json과_오간다() {
+    fn model_round_trips_through_camelcase_json() {
         let parsed: MenuModel = serde_json::from_value(json!({
             "modelId": "opus", "name": "Opus", "description": null,
             "effortLevels": ["low", "high"], "supportsFastMode": true
@@ -698,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn 라이브_모델에서_메뉴의_모델을_만든다() {
+    fn builds_menu_model_from_live_model() {
         let live = LiveModel {
             agent_id: AcpAgentId::ClaudeCode,
             model_id: "opus".into(),
@@ -828,7 +828,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 칩을_누르면_메뉴가_칩_위로_열린다(cx: &mut TestAppContext) {
+    fn clicking_chip_opens_menu_above_it(cx: &mut TestAppContext) {
         let (fixture, cx) = stage(true, false, cx);
         click("model-chip", cx);
         assert!(is_open(&fixture, cx));
@@ -841,14 +841,14 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 비활성_칩은_눌러도_열리지_않는다(cx: &mut TestAppContext) {
+    fn disabled_chip_does_not_open_on_click(cx: &mut TestAppContext) {
         let (fixture, cx) = stage(true, true, cx);
         click("model-chip", cx);
         assert!(!is_open(&fixture, cx));
     }
 
     #[gpui::test]
-    fn 모델을_누르면_그_모델을_알리고_닫힌다(cx: &mut TestAppContext) {
+    fn clicking_model_reports_it_and_closes(cx: &mut TestAppContext) {
         let (fixture, cx) = stage(true, false, cx);
         click("model-chip", cx);
         click("model-menu-row-1", cx);
@@ -860,9 +860,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 검색어를_치면_목록이_줄고_다시_열면_검색어가_비워진다(
-        cx: &mut TestAppContext,
-    ) {
+    fn typing_query_narrows_list_and_reopening_clears_query(cx: &mut TestAppContext) {
         let (fixture, cx) = stage(true, false, cx);
         click("model-chip", cx);
         // The search field has the focus as soon as the menu opens.
@@ -882,9 +880,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 세션이_있으면_추론_단계와_빠른_모드를_바꿀_수_있다(
-        cx: &mut TestAppContext,
-    ) {
+    fn with_session_effort_and_fast_mode_can_be_changed(cx: &mut TestAppContext) {
         let (fixture, cx) = stage(true, false, cx);
         click("model-chip", cx);
         click("model-effort-0", cx);
@@ -904,9 +900,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 세션이_없으면_추론_단계와_빠른_모드는_눌러도_바뀌지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn without_session_effort_and_fast_mode_clicks_change_nothing(cx: &mut TestAppContext) {
         let (fixture, cx) = stage(false, false, cx);
         click("model-chip", cx);
         click("model-effort-0", cx);
@@ -916,7 +910,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn esc를_누르면_닫힌다(cx: &mut TestAppContext) {
+    fn pressing_esc_closes(cx: &mut TestAppContext) {
         let (fixture, cx) = stage(true, false, cx);
         click("model-chip", cx);
         cx.simulate_keystrokes("escape");
@@ -926,9 +920,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 바깥을_누르면_닫히고_그_클릭은_아래로_가지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn clicking_outside_closes_without_passing_click_through(cx: &mut TestAppContext) {
         let (fixture, cx) = stage(true, false, cx);
         click("model-chip", cx);
         let before = fixture.presses.get();
@@ -939,7 +931,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 열린_채로_칩을_다시_누르면_닫힌다(cx: &mut TestAppContext) {
+    fn clicking_chip_again_while_open_closes(cx: &mut TestAppContext) {
         let (fixture, cx) = stage(true, false, cx);
         click("model-chip", cx);
         click("model-chip", cx);

@@ -1166,7 +1166,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 줄바꿈마다_줄_범위를_나누고_빈_글도_한_줄이다() {
+    fn splits_line_ranges_at_each_newline_and_empty_text_is_one_line() {
         assert_eq!(line_ranges(""), vec![0..0]);
         assert_eq!(line_ranges("abc"), vec![0..3]);
         assert_eq!(line_ranges("ab\n\ncd"), vec![0..2, 3..3, 4..6]);
@@ -1175,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn 줄_끝의_오프셋은_그_줄에_속한다() {
+    fn offset_at_line_end_belongs_to_that_line() {
         let ranges = line_ranges("ab\n\ncd");
         assert_eq!(line_at(&ranges, 0), 0);
         assert_eq!(line_at(&ranges, 2), 0);
@@ -1188,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    fn 화면_줄은_입력한_줄을_접힌_자리에서_나눈_것이다() {
+    fn visual_rows_split_lines_at_wrap_points() {
         // "abcdefgh\nxy": 첫 줄이 3, 6 에서 접힌다.
         let lines = line_ranges("abcdefgh\nxy");
         assert_eq!(
@@ -1206,7 +1206,7 @@ mod tests {
     }
 
     #[test]
-    fn 접힌_자리의_오프셋은_앞_줄_끝에_속한다() {
+    fn offset_at_wrap_point_belongs_to_end_of_previous_row() {
         assert_eq!(row_in_line(&[3, 6], 0), 0);
         assert_eq!(row_in_line(&[3, 6], 3), 0);
         assert_eq!(row_in_line(&[3, 6], 4), 1);
@@ -1216,7 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn 위아래_이동은_같은_열을_유지하고_짧은_줄에서는_줄_끝에_선다() {
+    fn vertical_move_keeps_column_and_stops_at_end_of_short_line() {
         let text = "abcdef\nxy\n한글입니다";
         let rows = line_ranges(text);
         // "abcd|ef" 에서 아래로: "xy" 는 짧으므로 줄 끝.
@@ -1230,7 +1230,7 @@ mod tests {
     }
 
     #[test]
-    fn 위아래_이동은_접힌_줄_사이도_한_줄씩_오간다() {
+    fn vertical_move_steps_one_row_through_wrapped_lines() {
         // 한 줄 "abcdefgh" 가 3글자씩 접혀 있다.
         let text = "abcdefgh";
         let rows = visual_rows(&line_ranges(text), &[vec![3, 6]]);
@@ -1245,7 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn 첫_줄에서_위로는_글의_처음_마지막_줄에서_아래로는_글의_끝이다() {
+    fn up_from_first_line_goes_to_start_and_down_from_last_to_end() {
         let text = "abc\ndef";
         let rows = line_ranges(text);
         assert_eq!(vertical_target(text, &rows, 2, -1), 0);
@@ -1257,7 +1257,7 @@ mod tests {
     }
 
     #[test]
-    fn 스크롤은_커서_줄이_보이는_만큼만_움직이고_내용_밖으로_나가지_않는다() {
+    fn scroll_moves_just_enough_to_show_cursor_line_and_stays_in_content() {
         // 줄 높이 10, 보이는 높이 30, 내용 100.
         assert_eq!(scroll_for(0.0, Some(10.0), 10.0, 30.0, 100.0), 0.0);
         assert_eq!(scroll_for(0.0, Some(30.0), 10.0, 30.0, 100.0), 10.0);
@@ -1277,7 +1277,7 @@ mod tests {
         clippy::reversed_empty_ranges,
         reason = "a reversed range is the input under test"
     )]
-    fn 조합_중인_범위는_글을_앞_안_뒤로_나눈다() {
+    fn marked_range_splits_text_into_before_inside_and_after() {
         assert_eq!(marked_split(10, Some(&(6..8))), [6, 2, 2]);
         assert_eq!(marked_split(10, None), [10, 0, 0]);
         // 글 밖으로 걸친 범위는 글 안쪽만.
@@ -1292,7 +1292,7 @@ mod tests {
         clippy::reversed_empty_ranges,
         reason = "a reversed range is the input under test"
     )]
-    fn 조합_중인_한글을_지워도_선택_범위가_글자_밖으로_나가지_않는다() {
+    fn deleting_composing_hangul_keeps_selection_within_text() {
         assert_eq!(marked_selection(0, "", Some(0..0)), 0..0);
         assert_eq!(marked_selection(0, "하", Some(1..1)), 3..3);
         assert_eq!(marked_selection(6, "한", Some(1..1)), 9..9);
@@ -1302,7 +1302,7 @@ mod tests {
     }
 
     #[test]
-    fn 낡은_범위는_글자_경계_안으로_잘라낸다() {
+    fn stale_range_is_clamped_to_char_boundaries() {
         assert_eq!(clamp_range("", 0..3), 0..0);
         assert_eq!(clamp_range("한", 3..6), 3..3);
         assert_eq!(clamp_range("한글", 1..4), 0..3);
@@ -1312,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn crlf와_홀로_있는_cr은_lf가_된다() {
+    fn crlf_and_lone_cr_become_lf() {
         assert_eq!(normalize_newlines("a\r\nb\rc\nd"), "a\nb\nc\nd");
         assert_eq!(normalize_newlines(""), "");
     }
@@ -1386,7 +1386,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 필드는_부모가_준_높이를_채운다(cx: &mut TestAppContext) {
+    fn field_fills_height_given_by_parent(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         let bounds = area
             .read_with(cx, |area, _| area.last_bounds)
@@ -1400,7 +1400,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn enter와_shift_enter는_줄을_바꾸고_제출하지_않는다(cx: &mut TestAppContext) {
+    fn enter_and_shift_enter_insert_newline_without_submitting(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         let submitted = submissions(&area, cx);
         cx.simulate_input("ab");
@@ -1414,7 +1414,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 메시지_칸의_enter는_줄을_바꾸지_않고_보낸다(cx: &mut TestAppContext) {
+    fn enter_in_message_field_sends_without_newline(cx: &mut TestAppContext) {
         let (area, cx) = open_message(cx);
         let submitted = submissions(&area, cx);
         cx.simulate_input("안녕");
@@ -1424,7 +1424,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 메시지_칸의_shift_enter는_보내지_않고_줄을_바꾼다(cx: &mut TestAppContext) {
+    fn shift_enter_in_message_field_inserts_newline_without_sending(cx: &mut TestAppContext) {
         let (area, cx) = open_message(cx);
         let submitted = submissions(&area, cx);
         cx.simulate_input("첫 줄");
@@ -1435,7 +1435,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 줄이_늘면_글의_높이도_늘어난다(cx: &mut TestAppContext) {
+    fn content_height_grows_with_more_lines(cx: &mut TestAppContext) {
         let (area, cx) = open_message(cx);
         cx.simulate_input("한 줄");
         cx.run_until_parked();
@@ -1448,9 +1448,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn cmd_enter와_ctrl_enter는_줄을_바꾸지_않고_내용을_제출한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn cmd_enter_and_ctrl_enter_submit_without_newline(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         let submitted = submissions(&area, cx);
         cx.simulate_input("ab");
@@ -1460,7 +1458,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 조합_중의_enter는_줄을_바꾸지_않는다(cx: &mut TestAppContext) {
+    fn enter_during_composition_does_not_insert_newline(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         area.update_in(cx, |area, window, cx| {
             area.replace_and_mark_text_in_range(None, "한", Some(1..1), window, cx)
@@ -1477,9 +1475,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn crlf가_든_글은_고치기_전에는_그대로_고치면_lf로_읽힌다(
-        cx: &mut TestAppContext,
-    ) {
+    fn crlf_text_stays_as_is_until_edited_then_reads_as_lf(cx: &mut TestAppContext) {
         // textarea 는 CRLF·CR 을 LF 로 보여주지만, React 상태는 첫 입력 전까지 받은 문자열 그대로다.
         let (area, cx) = open(cx);
         set(&area, cx, "SEND\r\nid:1\rbody");
@@ -1498,7 +1494,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 맨_앞의_backspace는_고친_것이_아니다(cx: &mut TestAppContext) {
+    fn backspace_at_start_is_not_an_edit(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "a\r\nb");
         cx.simulate_keystrokes("cmd-a left backspace");
@@ -1508,7 +1504,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 위아래_화살표는_줄_사이를_오간다(cx: &mut TestAppContext) {
+    fn up_and_down_arrows_move_between_lines(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "abcd\nxy");
         cx.simulate_keystrokes("up");
@@ -1524,7 +1520,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn shift와_화살표는_줄을_넘어_선택한다(cx: &mut TestAppContext) {
+    fn shift_arrow_selects_across_lines(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "ab\ncd");
         cx.simulate_keystrokes("shift-up");
@@ -1537,7 +1533,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn home과_end는_커서가_있는_줄_안에서_움직인다(cx: &mut TestAppContext) {
+    fn home_and_end_move_within_cursor_line(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "ab\ncd");
         cx.simulate_keystrokes("home");
@@ -1549,9 +1545,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 지우기는_줄바꿈과_여러_바이트_글자를_한_번에_지운다(
-        cx: &mut TestAppContext,
-    ) {
+    fn delete_removes_newline_or_multibyte_char_in_one_step(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "한😀\n");
         cx.simulate_keystrokes("backspace");
@@ -1566,9 +1560,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 붙여넣기는_줄바꿈을_유지하고_전체_선택_후_잘라내면_비워진다(
-        cx: &mut TestAppContext,
-    ) {
+    fn paste_keeps_newlines_and_select_all_cut_empties_field(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         cx.write_to_clipboard(ClipboardItem::new_string(
             "SEND\r\nid:1\n\nbody\rend".into(),
@@ -1583,7 +1575,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 긴_줄은_필드_폭에서_접히고_위아래는_접힌_줄을_한_줄씩_오간다(
+    fn long_line_wraps_at_field_width_and_up_down_step_through_wrapped_rows(
         cx: &mut TestAppContext,
     ) {
         let (area, cx) = open(cx);
@@ -1620,7 +1612,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 필드보다_긴_글은_커서를_따라_안에서_스크롤된다(cx: &mut TestAppContext) {
+    fn text_taller_than_field_scrolls_to_follow_cursor(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9");
         let scroll = |cx: &mut VisualTestContext| area.read_with(cx, |area, _| area.scroll_y);
@@ -1636,9 +1628,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 휠은_글을_범위_안에서_굴리고_커서는_그대로_둔다(
-        cx: &mut TestAppContext,
-    ) {
+    fn wheel_scrolls_text_within_range_and_leaves_cursor_alone(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9");
         cx.simulate_keystrokes("cmd-a left");
@@ -1668,9 +1658,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 누른_자리의_줄로_커서가_가고_끌면_그_사이가_선택된다(
-        cx: &mut TestAppContext,
-    ) {
+    fn click_moves_cursor_to_that_line_and_drag_selects_between(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "abc\ndef");
         let bounds = area
@@ -1702,9 +1690,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 한글_조합은_둘째_줄에서도_밑줄_범위를_지키며_확정된다(
-        cx: &mut TestAppContext,
-    ) {
+    fn hangul_composition_on_second_line_keeps_marked_range_and_commits(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "ab\n");
         let compose = |cx: &mut VisualTestContext, text: &str| {
@@ -1750,9 +1736,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn ime가_낡은_범위를_보내도_글자_밖을_건드리지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn stale_ime_range_does_not_touch_outside_text(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "한글");
         area.update_in(cx, |area, window, cx| {
@@ -1794,9 +1778,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 한_줄_필드는_글_한_줄_높이이고_enter를_받지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn single_line_field_is_one_line_tall_and_ignores_enter(cx: &mut TestAppContext) {
         let (field, cx) = open_line(cx);
         let submitted = submissions(&field, cx);
         let bounds = field.read_with(cx, |field, _| field.last_bounds).unwrap();
@@ -1819,9 +1801,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 한_줄_필드에_준_값의_줄바꿈은_보이지_않지만_고치기_전에는_값에_남는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn single_line_field_hides_newlines_but_keeps_them_until_edit(cx: &mut TestAppContext) {
         let (field, cx) = open_line(cx);
         set(&field, cx, "a\r\nb\nc");
         assert_eq!(field.read_with(cx, |field, _| field.content.clone()), "abc");
@@ -1835,9 +1815,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 한_줄_필드는_접히지_않고_커서를_따라_옆으로_민다(
-        cx: &mut TestAppContext,
-    ) {
+    fn single_line_field_does_not_wrap_and_scrolls_sideways_with_cursor(cx: &mut TestAppContext) {
         let (field, cx) = open_line(cx);
         // 120px 에 11px 고정폭 글자는 18자쯤 들어간다.
         set(&field, cx, &"a".repeat(60));
@@ -1875,7 +1853,7 @@ mod tests {
     }
 
     #[test]
-    fn 옆으로_미는_양도_커서가_보이는_만큼만이다() {
+    fn horizontal_scroll_is_just_enough_to_show_cursor() {
         // 폭 100, 글 폭 300, 커서 폭 2.
         assert_eq!(scroll_for(0.0, Some(50.0), 2.0, 100.0, 302.0), 0.0);
         assert_eq!(scroll_for(0.0, Some(300.0), 2.0, 100.0, 302.0), 202.0);
@@ -1885,9 +1863,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 빈_필드는_자리표시자를_보이고_바꾸면_다시_그린다(
-        cx: &mut TestAppContext,
-    ) {
+    fn empty_field_shows_placeholder_and_redraws_on_placeholder_change(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         assert_eq!(text(&area, cx), "");
         // 자리표시자는 글이 아니다: 눌러도 오프셋은 0 이다.

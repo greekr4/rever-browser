@@ -808,7 +808,7 @@ mod tests {
     // --- buildPageLayout: index correlation ---
 
     #[test]
-    fn 맵의_키를_node_index가_가리키는_backend_node_id로_잡는다() {
+    fn keys_map_by_backend_node_id_that_node_index_points_to() {
         // nodeIndex is deliberately out of order: layout row 0 describes node 2.
         let snap = capture(json!({
             "strings": strings(),
@@ -831,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn 레이아웃_항목이_하나도_없으면_none을_반환한다() {
+    fn returns_none_when_there_are_no_layout_entries() {
         let empty = capture(json!({
             "strings": strings(),
             "documents": [{
@@ -846,7 +846,7 @@ mod tests {
     // --- rendered 판정 ---
 
     #[test]
-    fn visibility_hidden이면_rendered_false로_표시한다() {
+    fn visibility_hidden_marks_rendered_false() {
         let layout = layout_of(&[NodeSpec {
             visibility: Some(S_HIDDEN),
             ..spec(1, [0.0, 0.0, 100.0, 100.0])
@@ -856,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn opacity_0이면_rendered_false로_표시한다() {
+    fn opacity_0_marks_rendered_false() {
         let layout = layout_of(&[NodeSpec {
             opacity: Some(S_OPACITY_0),
             ..spec(1, [0.0, 0.0, 100.0, 100.0])
@@ -866,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn 크기가_0인_박스는_zero_size_true로_표시한다() {
+    fn size_0_box_marks_zero_size_true() {
         // Separate from `rendered` on purpose: a zero-size wrapper is invisible
         // itself, but its children can overflow it and be visible.
         let layout = layout_of(&[spec(1, [10.0, 10.0, 0.0, 0.0])]);
@@ -876,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn 보이는_박스는_rendered_true로_표시한다() {
+    fn visible_box_marks_rendered_true() {
         let layout = layout_of(&[spec(1, [10.0, 10.0, 100.0, 40.0])]);
 
         assert!(layout.get(1).unwrap().rendered);
@@ -885,21 +885,21 @@ mod tests {
     // --- 뷰포트 교차 ---
 
     #[test]
-    fn 뷰포트_안_박스는_in_viewport_true다() {
+    fn box_inside_viewport_is_in_viewport_true() {
         let layout = layout_of(&[spec(1, [10.0, 10.0, 100.0, 40.0])]);
 
         assert!(layout.get(1).unwrap().in_viewport);
     }
 
     #[test]
-    fn 스크롤_아래쪽_박스는_in_viewport_false다() {
+    fn box_below_the_scroll_is_in_viewport_false() {
         let layout = layout_of(&[spec(1, [10.0, 5000.0, 100.0, 40.0])]);
 
         assert!(!layout.get(1).unwrap().in_viewport);
     }
 
     #[test]
-    fn 스크롤된_뷰포트를_문서_좌표_기준으로_판정한다() {
+    fn judges_scrolled_viewport_in_document_coordinates() {
         let scrolled = Viewport {
             x: 0.0,
             y: 4000.0,
@@ -921,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn 경계에_걸친_박스는_in_viewport_true다() {
+    fn box_straddling_the_edge_is_in_viewport_true() {
         let layout = layout_of(&[spec(1, [10.0, 780.0, 100.0, 100.0])]);
 
         assert!(layout.get(1).unwrap().in_viewport);
@@ -938,7 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn 나중에_그려진_전체_화면_오버레이가_덮은_박스를_occluded로_표시한다() {
+    fn marks_box_covered_by_later_painted_fullscreen_overlay_occluded() {
         let layout = layout_of(&[
             painted(1, [100.0, 100.0, 200.0, 50.0], 1.0, false),
             painted(2, [0.0, 0.0, 1000.0, 800.0], 9.0, true),
@@ -948,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn 오버레이보다_나중에_그려진_모달_내용은_occluded가_아니다() {
+    fn modal_content_painted_after_overlay_is_not_occluded() {
         let layout = layout_of(&[
             painted(1, [0.0, 0.0, 1000.0, 800.0], 5.0, true), // overlay
             painted(2, [300.0, 300.0, 200.0, 60.0], 9.0, false), // modal button
@@ -958,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn 먼저_그려진_조상_컨테이너는_자식을_가리지_않는다() {
+    fn earlier_painted_ancestor_container_does_not_occlude_child() {
         let layout = layout_of(&[
             painted(1, [0.0, 0.0, 1000.0, 800.0], 1.0, false), // ancestor
             painted(2, [100.0, 100.0, 200.0, 50.0], 4.0, false), // child
@@ -968,7 +968,7 @@ mod tests {
     }
 
     #[test]
-    fn 뷰포트의_25퍼센트_미만인_작은_박스는_가리개로_치지_않는다() {
+    fn box_under_25_percent_of_viewport_is_not_an_occluder() {
         let layout = layout_of(&[
             painted(1, [100.0, 100.0, 50.0, 20.0], 1.0, false),
             painted(2, [90.0, 90.0, 200.0, 100.0], 9.0, true),
@@ -978,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn 오버레이가_완전히_감싸지_않으면_occluded가_아니다() {
+    fn not_occluded_unless_overlay_fully_covers_it() {
         let layout = layout_of(&[
             painted(1, [900.0, 100.0, 200.0, 50.0], 1.0, false),
             painted(2, [0.0, 0.0, 1000.0, 800.0], 9.0, true),
@@ -1027,7 +1027,7 @@ mod tests {
     // --- buildElementPaths ---
 
     #[test]
-    fn 요소_자식_인덱스_경로를_backend_node_id에_매핑한다() {
+    fn maps_element_child_index_paths_to_backend_node_id() {
         let by_path = build_element_paths(&tree().documents[0]);
 
         assert_eq!(by_path.get("0"), Some(&902)); // body
@@ -1037,12 +1037,12 @@ mod tests {
     }
 
     #[test]
-    fn document_element_자신은_경로를_갖지_않는다() {
+    fn document_element_itself_has_no_path() {
         assert!(!build_element_paths(&tree().documents[0]).contains_key(""));
     }
 
     #[test]
-    fn 노드_트리_정보가_없으면_빈_맵을_반환한다() {
+    fn returns_empty_map_without_node_tree_info() {
         let bare = DocumentSnapshot {
             nodes: SnapshotNodes {
                 backend_node_id: Some(vec![1]),
@@ -1056,7 +1056,7 @@ mod tests {
     // --- 클릭 스캔 경로 매칭 ---
 
     #[test]
-    fn 경로가_일치하는_노드에만_clickable_true를_붙인다() {
+    fn sets_clickable_true_only_on_nodes_with_matching_path() {
         let layout = build_page_layout(&tree(), VIEWPORT, Some(&paths(&["0.0"]))).unwrap();
 
         assert!(layout.get(903).unwrap().clickable);
@@ -1066,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn 좌표가_어긋나도_경로_매칭은_영향받지_않는다() {
+    fn path_matching_is_unaffected_by_mismatched_coordinates() {
         // Bounds here are deliberately nothing like a viewport-relative rect; the
         // geometry-keyed version scored 0 correlated on exactly this mismatch.
         let scaled = capture(tree_value(json!([
@@ -1082,7 +1082,7 @@ mod tests {
     }
 
     #[test]
-    fn 스캔_결과를_주지_않으면_clickable은_전부_false다() {
+    fn without_scan_result_clickable_is_all_false() {
         let layout = build_page_layout(&tree(), VIEWPORT, None).unwrap();
 
         assert!(!layout.get(903).unwrap().clickable);
@@ -1090,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn 없는_경로는_무시하고_매칭_수에_세지_않는다() {
+    fn ignores_missing_paths_and_does_not_count_them_as_matches() {
         let layout = build_page_layout(&tree(), VIEWPORT, Some(&paths(&["9.9.9"]))).unwrap();
 
         assert_eq!(layout.click_matched, 0);
@@ -1104,7 +1104,7 @@ mod tests {
     // that contains another candidate, so only the inner one survives.
 
     #[test]
-    fn 자식_후보를_가진_컨테이너는_경로_목록에서_빠진다() {
+    fn container_with_child_candidates_is_left_out_of_paths() {
         // Emulates what the in-page dedup emits: only '0.0.0' (the inner span),
         // never '0.0' (the delegation root that contains it).
         let layout = build_page_layout(&tree(), VIEWPORT, Some(&paths(&["0.0.0"]))).unwrap();
@@ -1115,7 +1115,7 @@ mod tests {
     }
 
     #[test]
-    fn 자식_후보가_없는_컨테이너는_그대로_살아남는다() {
+    fn container_without_child_candidates_survives() {
         // C1's nested spans never become candidates (cursor inherits), so the
         // outer element is the only hit and must keep its ref.
         let layout = build_page_layout(&tree(), VIEWPORT, Some(&paths(&["0.0"]))).unwrap();
@@ -1164,7 +1164,7 @@ mod tests {
     // --- 조상 클립 박스 ---
 
     #[test]
-    fn 스크롤_컨테이너_밖으로_잘린_자식은_in_viewport_false다() {
+    fn child_clipped_out_of_scroll_container_is_in_viewport_false() {
         let layout = build_page_layout(&clipping(), VIEWPORT, None).unwrap();
 
         assert!(layout.get(903).unwrap().in_viewport); // inside the band
@@ -1172,14 +1172,14 @@ mod tests {
     }
 
     #[test]
-    fn 컨테이너_자신은_뷰포트_안이면_그대로_보인다() {
+    fn container_itself_stays_visible_when_inside_viewport() {
         let layout = build_page_layout(&clipping(), VIEWPORT, None).unwrap();
 
         assert!(layout.get(902).unwrap().in_viewport);
     }
 
     #[test]
-    fn 클리핑_조상이_없으면_판정이_달라지지_않는다() {
+    fn verdict_is_unchanged_without_clipping_ancestor() {
         // same geometry, but the container no longer clips
         let no_clip = clip_tree(json!([
             [0, 2, -1, -1],
@@ -1215,14 +1215,14 @@ mod tests {
     }
 
     #[test]
-    fn 넘치는_auto_박스는_남은_픽셀을_보고한다() {
+    fn overflowing_auto_box_reports_remaining_pixels() {
         let layout = build_page_layout(&with_rects(S_AUTO, 270.0, 90.0), VIEWPORT, None).unwrap();
 
         assert_eq!(layout.get(901).unwrap().scrollable_by, 180.0);
     }
 
     #[test]
-    fn overflow_visible이면_내용이_넘쳐도_스크롤로_치지_않는다() {
+    fn overflow_visible_is_not_scrollable_even_when_content_overflows() {
         // The distinction that removed 38 false positives from one page: content
         // spilling out of a visible box is not something the agent can scroll.
         let layout = build_page_layout(&with_rects(-1, 270.0, 90.0), VIEWPORT, None).unwrap();
@@ -1231,7 +1231,7 @@ mod tests {
     }
 
     #[test]
-    fn 넘치지_않는_auto_박스는_표시하지_않는다() {
+    fn does_not_mark_auto_box_that_does_not_overflow() {
         let layout = build_page_layout(&with_rects(S_AUTO, 92.0, 90.0), VIEWPORT, None).unwrap();
 
         assert_eq!(layout.get(901).unwrap().scrollable_by, 0.0);
@@ -1265,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_가지의_전체_페이지_래퍼는_오버레이로_치지_않는다() {
+    fn full_page_wrapper_on_same_branch_is_not_an_overlay() {
         // Naver blanked entirely on this shape: a wrapper as tall as the document
         // contains the viewport-sized root box and paints after it.
         let layout = build_page_layout(&ancestry(1), VIEWPORT, None).unwrap();
@@ -1274,7 +1274,7 @@ mod tests {
     }
 
     #[test]
-    fn 다른_가지의_큰_박스는_여전히_가리는_것으로_본다() {
+    fn large_box_on_another_branch_still_counts_as_occluding() {
         // Same geometry, but the big box hangs off the document node instead of
         // sitting on the target's own ancestor line — that is a real overlay.
         let layout = build_page_layout(&ancestry(0), VIEWPORT, None).unwrap();
@@ -1285,7 +1285,7 @@ mod tests {
     // --- Not in layout.test.ts: helpers the TypeScript left untested ---
 
     #[test]
-    fn 배경색의_알파가_0이면_불투명으로_치지_않는다() {
+    fn background_color_with_alpha_0_is_not_opaque() {
         assert!(!is_opaque_background(""));
         assert!(!is_opaque_background("transparent"));
         assert!(!is_opaque_background("rgba(0, 0, 0, 0)"));
@@ -1300,7 +1300,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_float는_숫자로_시작하는_앞부분만_읽는다() {
+    fn parse_float_reads_only_the_leading_numeric_prefix() {
         assert_eq!(parse_float(" 0.5"), 0.5);
         assert_eq!(parse_float(".25px"), 0.25);
         assert_eq!(parse_float("-3e2x"), -300.0);
@@ -1312,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn 배율을_주면_모든_사각형을_css_픽셀로_나눈다() {
+    fn scale_factor_divides_all_rects_into_css_pixels() {
         let mut snap = with_rects(S_AUTO, 540.0, 180.0);
         normalize_snapshot_scale(&mut snap, 2.0);
         let layout = &snap.documents[0].layout;
@@ -1326,7 +1326,7 @@ mod tests {
     }
 
     #[test]
-    fn 스캔_응답이_없으면_건너뛴_것으로_본다() {
+    fn missing_scan_response_counts_as_skipped() {
         assert!(scan_clickable(None).skipped);
 
         let scan = scan_clickable(Some(ClickScanPayload {
@@ -1340,7 +1340,7 @@ mod tests {
     }
 
     #[test]
-    fn 부모_표가_순환해도_멈추지_않고_끝난다() {
+    fn finishes_without_hanging_when_parent_table_cycles() {
         // Nodes 1 and 2 name each other as parent; node 3 points outside the table.
         let snap = capture(json!({
             "strings": ["auto"],

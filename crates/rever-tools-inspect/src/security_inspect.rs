@@ -267,7 +267,7 @@ mod tests {
     // --- ported from security_inspect.test.ts ---
 
     #[test]
-    fn 헤더가_비어_있는_document를_건너뛰고_헤더_있는_최신_항목을_고른다() {
+    fn skips_document_with_empty_headers_and_picks_latest_with_headers() {
         let store = HashMap::from([
             ("a", Headers::new()), // a cache hit, a failed navigation, …
             ("b", arqoven_headers()),
@@ -278,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn get_request가_none을_돌려주는_밀려난_엔트리도_건너뛴다() {
+    fn also_skips_evicted_entry_where_get_request_returns_none() {
         let full = arqoven_headers();
         let list = candidates(["gone", "ok"]);
         let picked = pick_inspectable(&list, |c| c.request_id, |id| (id == "ok").then_some(&full));
@@ -286,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn 전부_비어_있으면_none이다_빈_맵_감사_금지() {
+    fn none_when_all_empty_no_audit_of_empty_map() {
         let empty = Headers::new();
         let list = candidates(["a", "b"]);
         let picked = pick_inspectable(&list, |c| c.request_id, |_| Some(&empty));
@@ -294,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn 헤더가_온전히_있으면_csp_hsts_xfo_nosniff_이슈를_내지_않는다() {
+    fn full_headers_raise_no_csp_hsts_xfo_nosniff_issues() {
         let issues = analyze(&arqoven_headers());
         let headers: Vec<&str> = issues.iter().map(|i| i.header).collect();
         assert!(!headers.contains(&"content-security-policy"));
@@ -324,13 +324,13 @@ mod tests {
     ];
 
     #[test]
-    fn 보안_헤더가_하나도_없으면_네_가지를_지적한다() {
+    fn no_security_headers_reports_four_issues() {
         assert_eq!(found(&[("server", "nginx")]), NO_HEADERS);
         assert_eq!(found(&[]), NO_HEADERS);
     }
 
     #[test]
-    fn 값이_빈_헤더는_없는_것으로_본다() {
+    fn header_with_empty_value_counts_as_missing() {
         let issues = analyze(&headers(&[
             ("content-security-policy", ""),
             ("strict-transport-security", ""),
@@ -353,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn csp의_unsafe_지시어와_와일드카드를_각각_지적한다() {
+    fn reports_csp_unsafe_directives_and_wildcard_separately() {
         let csp = "default-src * 'unsafe-inline' 'unsafe-eval'";
         let issues = analyze(&headers(&[("content-security-policy", csp)]));
         let csp_issues: Vec<(&str, Option<&str>)> = issues
@@ -377,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn hsts는_max_age_뒤에_숫자가_있고_0이_아니어야_한다() {
+    fn hsts_needs_nonzero_number_after_max_age() {
         let hsts_issue = |value: &str| {
             analyze(&headers(&[("strict-transport-security", value)]))
                 .into_iter()
@@ -407,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn csp의_frame_ancestors가_x_frame_options를_대신한다() {
+    fn csp_frame_ancestors_substitutes_for_x_frame_options() {
         let clickjacking = "medium x-frame-options".to_owned();
         assert!(
             found(&[("content-security-policy", "default-src 'self'")]).contains(&clickjacking)
@@ -420,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn nosniff는_대소문자만_무시하고_정확히_같아야_한다() {
+    fn nosniff_must_match_exactly_ignoring_only_case() {
         let nosniff_issue = |value: &str| {
             analyze(&headers(&[("x-content-type-options", value)]))
                 .into_iter()
@@ -434,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn 와일드카드_cors와_자격_증명이_함께면_지적한다() {
+    fn reports_wildcard_cors_combined_with_credentials() {
         let cors = "high cors".to_owned();
         let both = [
             ("access-control-allow-origin", "*"),
@@ -451,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn 헤더_이름의_대소문자는_무시한다() {
+    fn ignores_header_name_case() {
         let mixed = [
             (
                 "Content-Security-Policy",
@@ -495,7 +495,7 @@ mod tests {
         "no matching request with response headers yet (response may still be in flight)";
 
     #[tokio::test]
-    async fn 가장_최근_document의_헤더를_검사한다() {
+    async fn inspects_headers_of_most_recent_document() {
         // The text the TypeScript tool returned for the same traffic.
         let expected = r#"{
   "url": "https://site.test/bad",
@@ -579,7 +579,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 값이_빈_보안_헤더도_있는_헤더로_적는다() {
+    async fn lists_security_headers_with_empty_values_as_present() {
         let expected = r#"{
   "url": "https://site.test/odd",
   "securityHeaders": {
@@ -638,7 +638,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 헤더가_아직_없는_document는_건너뛰고_그_앞의_것을_검사한다() {
+    async fn skips_document_without_headers_yet_and_inspects_earlier_one() {
         let ctx = ToolContext::for_tests();
         assert_eq!(
             inspect(&ctx, json!({})).await,
@@ -679,7 +679,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn url을_주면_종류와_상관없이_정확히_같은_url의_요청을_검사한다() {
+    async fn given_url_inspects_exact_url_match_of_any_type() {
         let ctx = ToolContext::for_tests();
         store(
             &ctx,
@@ -725,7 +725,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 최근_200개_요청_안에서만_찾는다() {
+    async fn searches_only_last_200_requests() {
         let ctx = ToolContext::for_tests();
         store(
             &ctx,
@@ -751,7 +751,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn url이_문자열이_아니면_검증_오류다() {
+    async fn non_string_url_is_validation_error() {
         let (failed, text) = inspect(&ToolContext::for_tests(), json!({ "url": 5 })).await;
         assert!(failed);
         assert_eq!(

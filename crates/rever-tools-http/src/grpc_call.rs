@@ -389,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn 표준_leb128_인코딩() {
+    fn standard_leb128_encoding() {
         assert_eq!(encode_varint(0), [0x00]);
         assert_eq!(encode_varint(1), [0x01]);
         assert_eq!(encode_varint(127), [0x7f]);
@@ -398,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn string_필드는_wire_type_2() {
+    fn string_field_is_wire_type_2() {
         assert_eq!(
             encode_field(&field(1, FieldType::String, json!("ab"))).unwrap(),
             [0x0a, 0x02, 0x61, 0x62]
@@ -406,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn int_필드는_wire_type_0() {
+    fn int_field_is_wire_type_0() {
         assert_eq!(
             encode_field(&field(2, FieldType::Int, json!(300))).unwrap(),
             [0x10, 0xac, 0x02]
@@ -414,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn bool은_varint_0_1() {
+    fn bool_is_varint_0_or_1() {
         assert_eq!(
             encode_field(&field(3, FieldType::Bool, json!(true))).unwrap(),
             [0x18, 0x01]
@@ -426,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn bytes는_base64를_디코드해_넣는다() {
+    fn bytes_decodes_base64_into_field() {
         assert_eq!(
             encode_field(&field(1, FieldType::Bytes, json!("QUI="))).unwrap(),
             [0x0a, 0x02, 0x41, 0x42]
@@ -434,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn 두_string_필드를_이어_붙인다() {
+    fn concatenates_two_string_fields() {
         let buffer = encode_message(&[
             field(1, FieldType::String, json!("../x")),
             field(2, FieldType::String, json!("hi")),
@@ -447,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn 프레임을_붙이고_되돌린다() {
+    fn frames_and_unframes_message() {
         let framed = frame_message(&[0xaa, 0xbb, 0xcc]);
         assert_eq!(framed.len(), 8);
         assert_eq!(framed[0], 0);
@@ -461,7 +461,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn h2c로_요청을_보내고_트레일러의_grpc_status를_읽는다() {
+    async fn sends_request_over_h2c_and_reads_grpc_status_from_trailers() {
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -516,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn 길이지정_필드만_utf8로_뽑고_varint는_건너뛴다() {
+    fn extracts_only_length_delimited_fields_as_utf8_skipping_varints() {
         let buffer = encode_message(&[
             field(1, FieldType::String, json!("submitted")),
             field(2, FieldType::Int, json!(7)),

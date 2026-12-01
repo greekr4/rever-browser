@@ -430,7 +430,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 쿠키와_저장소와_최근_인증_헤더를_모아_돌려준다() {
+    async fn returns_cookies_storage_and_recent_auth_headers() {
         // The text the TypeScript tool returned for the same page and traffic.
         let expected = r#"{
   "origin": "https://shop.test",
@@ -531,7 +531,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn origin을_주면_페이지에_묻지_않고_그_호스트의_요청만_본다() {
+    async fn given_origin_does_not_ask_page_and_reads_only_that_hosts_requests() {
         let browser = Arc::new(shop_page());
         let ctx = context(browser.clone());
         let args = json!({ "origin": "https://other.test:8443" });
@@ -548,7 +548,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn origin의_호스트는_url로_해석해_비교한다() {
+    async fn origin_host_is_parsed_as_url_for_comparison() {
         let ctx = context(Arc::new(shop_page()));
         // Upper case and the default port are normalized away: host "shop.test".
         let args = json!({ "origin": "https://SHOP.test:443/path?x=1" });
@@ -573,7 +573,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 최근_요청은_스무_개까지만_본다() {
+    async fn looks_at_only_last_twenty_requests() {
         let ctx = context(Arc::new(shop_page()));
         for index in 0..25 {
             let id = format!("new{index}");
@@ -594,7 +594,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 저장소_값이_없으면_빈_저장소로_적고_없는_키는_뺀다() {
+    async fn writes_empty_storage_when_absent_and_omits_missing_keys() {
         let empty = FakeBrowser {
             origin: "https://nomatch.test",
             ..FakeBrowser::default()
@@ -622,7 +622,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 저장소_값이_json이_아니면_오류다() {
+    async fn non_json_storage_value_is_error() {
         let broken = FakeBrowser {
             storage: json!("{not json"),
             ..FakeBrowser::default()
@@ -644,7 +644,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 브라우저가_못_하는_일은_그_오류를_그대로_돌려준다() {
+    async fn returns_browser_unsupported_error_as_is() {
         let ctx = ToolContext::for_tests();
         assert_eq!(
             run(&AuthDump, &ctx, json!({})).await,
@@ -657,7 +657,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn origin이_문자열이_아니면_검증_오류다() {
+    async fn non_string_origin_is_validation_error() {
         let (failed, text) =
             run(&AuthDump, &ToolContext::for_tests(), json!({ "origin": 5 })).await;
         assert!(failed);
@@ -668,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn origin의_호스트는_자바스크립트의_url_host와_같다() {
+    fn origin_host_matches_javascript_url_host() {
         assert_eq!(host_of_origin("https://Example.COM"), "example.com");
         assert_eq!(host_of_origin("https://example.com:443/a"), "example.com");
         assert_eq!(
@@ -704,7 +704,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 파이썬_스니펫은_비밀값을_가리지_않는다() {
+    async fn python_snippet_does_not_mask_secrets() {
         // The text the TypeScript tool returned for the same request.
         let expected = r#"import requests
 
@@ -739,7 +739,7 @@ print(resp.status_code, resp.text[:500])"#;
     }
 
     #[tokio::test]
-    async fn 헤더도_본문도_없는_요청은_짧은_스니펫이_된다() {
+    async fn request_without_headers_or_body_gives_short_snippet() {
         let ctx = ToolContext::for_tests();
         store(&ctx, request("ex4", "https://shop.test/noheaders"));
         assert_eq!(
@@ -753,7 +753,7 @@ print(resp.status_code, resp.text[:500])"#;
     }
 
     #[tokio::test]
-    async fn export_client는_기본으로_비밀값을_가린다() {
+    async fn export_client_masks_secrets_by_default() {
         // Each text is what the TypeScript tool returned for the same request.
         let masked_curl = r#"curl -X POST 'https://shop.test/api/login?token=****&q=1' \
   -H 'accept: */*' \
@@ -783,7 +783,7 @@ print(resp.status_code, resp.text[:500])"#;
     }
 
     #[tokio::test]
-    async fn export_client는_언어와_파이썬_라이브러리를_고른다() {
+    async fn export_client_picks_language_and_python_library() {
         let typescript = r#"const res = await fetch("https://shop.test/api/login?token=****&q=1", {
   method: "POST",
   headers: {
@@ -836,7 +836,7 @@ print(resp.status_code, resp.text[:500])"#;
     }
 
     #[tokio::test]
-    async fn 모르는_요청과_틀린_인자는_오류다() {
+    async fn unknown_request_and_invalid_args_are_errors() {
         let ctx = ToolContext::for_tests();
         let unknown = (true, "unknown requestId: nope".to_owned());
         let args = json!({ "requestId": "nope" });

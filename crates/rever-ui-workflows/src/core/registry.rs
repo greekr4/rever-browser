@@ -116,7 +116,7 @@ mod tests {
     }
 
     #[test]
-    fn 등록한_순서대로_나열한다() {
+    fn lists_in_registration_order() {
         let mut registry = WorkflowRegistry::new();
         assert!(registry.list().is_empty());
         registry.register(kind("template", "Template"));
@@ -126,7 +126,7 @@ mod tests {
     }
 
     #[test]
-    fn id로_찾고_없는_id는_none이다() {
+    fn finds_by_id_and_missing_id_is_none() {
         let mut registry = WorkflowRegistry::new();
         registry.register(kind("macro", "Macro"));
         assert_eq!(registry.get("macro").map(|kind| kind.label), Some("Macro"));
@@ -135,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_id로_다시_등록하면_자리는_그대로_두고_바꿔_넣는다() {
+    fn reregistering_same_id_replaces_it_in_place() {
         let mut registry = WorkflowRegistry::new();
         registry.register(kind("template", "Template"));
         registry.register(kind("macro", "Macro"));

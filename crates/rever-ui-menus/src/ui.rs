@@ -315,7 +315,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 자리표시자를_값으로_채운다() {
+    fn fills_placeholders_with_values() {
         assert_eq!(
             fill(
                 "Download {state}: {name}",
@@ -326,18 +326,18 @@ mod tests {
     }
 
     #[test]
-    fn 같은_자리표시자가_여러_번_나오면_모두_채운다() {
+    fn fills_every_occurrence_of_repeated_placeholder() {
         assert_eq!(fill("{n} of {n}", &[("n", "3")]), "3 of 3");
     }
 
     #[test]
-    fn 모르는_자리표시자는_그대로_둔다() {
+    fn leaves_unknown_placeholders_as_is() {
         assert_eq!(fill("Hello {who}", &[("name", "x")]), "Hello {who}");
         assert_eq!(fill("Hello {who}", &[]), "Hello {who}");
     }
 
     #[test]
-    fn 앞_값에_들어_있는_뒤_자리표시자도_순서대로_채워진다() {
+    fn later_placeholder_inside_earlier_value_is_filled_in_order() {
         // replaceAll runs once per variable, in order, over the whole string.
         assert_eq!(
             fill("{type}", &[("type", "{answer}"), ("answer", "OK")]),
@@ -350,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn 값_안의_달러_기호는_자바스크립트_replaceall처럼_풀린다() {
+    fn dollar_signs_in_value_expand_like_javascript_replaceall() {
         // Expected strings are what the TypeScript `t()` returns for the same input (bun).
         let name = |value| fill("Downloaded {name}", &[("name", value)]);
         assert_eq!(name("a$$b.zip"), "Downloaded a$b.zip");
@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn 달러_기호의_앞뒤_문맥은_그_변수를_채우기_전의_문자열이다() {
+    fn dollar_context_is_string_before_filling_that_variable() {
         assert_eq!(fill("{n} of {n}", &[("n", "$&")]), "{n} of {n}");
         assert_eq!(fill("{n} and {n}", &[("n", "<$`>")]), "<> and <{n} and >");
         assert_eq!(fill("{n} and {n}", &[("n", "<$'>")]), "< and {n}> and <>");
@@ -377,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn ease_곡선은_양_끝이_고정이고_중간은_css_값과_같다() {
+    fn ease_curve_has_fixed_ends_and_matches_css_in_middle() {
         assert!(css_ease(0.0).abs() < 1e-3);
         assert!((css_ease(1.0) - 1.0).abs() < 1e-3);
         // cubic-bezier(0.25, 0.1, 0.25, 1) at x = 0.5.
@@ -387,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn 키프레임은_구간마다_ease로_보간한다() {
+    fn keyframes_interpolate_each_segment_with_ease() {
         let stops = [(0.0, 0.0), (0.12, 1.0), (0.75, 1.0), (1.0, 0.0)];
         assert_eq!(keyframe(&stops, 0.0), 0.0);
         assert!((keyframe(&stops, 0.06) - css_ease(0.5)).abs() < 1e-4);
@@ -397,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn 키프레임_범위_밖과_빈_목록에서도_값을_돌려준다() {
+    fn keyframe_returns_value_outside_range_and_for_empty_list() {
         assert_eq!(keyframe(&[], 0.5), 0.0);
         assert_eq!(keyframe(&[(0.0, 2.0), (1.0, 4.0)], -1.0), 2.0);
         assert_eq!(keyframe(&[(0.0, 2.0), (1.0, 4.0)], 3.0), 4.0);

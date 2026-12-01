@@ -47,7 +47,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 에이전트_텍스트_생각_도구_호출이면_자율_턴의_시작으로_본다() {
+    fn agent_text_thought_or_tool_call_starts_background_turn() {
         assert!(starts_background_turn(
             &json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "done" } })
         ));
@@ -60,14 +60,14 @@ mod tests {
     }
 
     #[test]
-    fn 빈_텍스트_청크는_턴을_열지_않는다() {
+    fn empty_text_chunk_does_not_start_turn() {
         assert!(!starts_background_turn(
             &json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "" } })
         ));
     }
 
     #[test]
-    fn 명령_목록_사용량_이전_도구의_상태_갱신은_턴을_열지_않는다() {
+    fn command_list_usage_and_old_tool_updates_do_not_start_turn() {
         assert!(!starts_background_turn(
             &json!({ "sessionUpdate": "available_commands_update", "availableCommands": [] })
         ));
@@ -83,7 +83,7 @@ mod tests {
     }
 
     #[test]
-    fn 비용이_붙은_usage_update_턴_결과면_턴이_끝난_것으로_본다() {
+    fn usage_update_with_cost_turn_result_ends_turn() {
         assert!(ends_background_turn(&json!({
             "sessionUpdate": "usage_update",
             "used": 10,
@@ -93,7 +93,7 @@ mod tests {
     }
 
     #[test]
-    fn 턴_도중의_usage_update_비용_없음는_끝으로_보지_않는다() {
+    fn mid_turn_usage_update_without_cost_does_not_end_turn() {
         assert!(!ends_background_turn(
             &json!({ "sessionUpdate": "usage_update", "used": 10, "size": 200 })
         ));
@@ -104,7 +104,7 @@ mod tests {
 
     // Not in the TypeScript test file.
     #[test]
-    fn 텍스트가_아닌_콘텐츠는_턴을_열고_깨진_청크와_null_비용은_무시한다() {
+    fn non_text_content_starts_turn_and_broken_chunk_or_null_cost_ignored() {
         assert!(starts_background_turn(
             &json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "image", "data": "" } })
         ));

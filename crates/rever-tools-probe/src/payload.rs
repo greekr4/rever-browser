@@ -186,7 +186,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 기본_페이로드_세트는_payload_probe_ts와_같다() {
+    fn default_payload_set_matches_payload_probe_ts() {
         assert_eq!(DEFAULT_XSS_PAYLOADS.len(), 7);
         assert_eq!(DEFAULT_XSS_PAYLOADS[0], "<script>alert(1)</script>");
         assert_eq!(
@@ -196,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn detect_context는_script_안의_반사를_찾는다() {
+    fn detect_context_finds_reflection_inside_script() {
         assert_eq!(
             detect_context("<script>var x=PAYLOAD</script>", "PAYLOAD"),
             "script"
@@ -206,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn detect_context는_속성값_안의_반사를_찾는다() {
+    fn detect_context_finds_reflection_inside_attribute_value() {
         assert_eq!(
             detect_context("<input value=\"PAYLOAD\">", "PAYLOAD"),
             "attribute"
@@ -218,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn detect_context는_텍스트_노드의_반사를_찾는다() {
+    fn detect_context_finds_reflection_in_text_node() {
         // before window ends with `>…`
         assert_eq!(detect_context("<div>PAYLOAD</div>", "PAYLOAD"), "text");
         // after window starts with `…<`
@@ -226,13 +226,13 @@ mod tests {
     }
 
     #[test]
-    fn detect_context는_분류_불가면_unknown_없으면_none() {
+    fn detect_context_gives_unknown_when_unclassifiable_none_when_absent() {
         assert_eq!(detect_context("PAYLOAD plain tail", "PAYLOAD"), "unknown");
         assert_eq!(detect_context("nothing here", "PAYLOAD"), "none");
     }
 
     #[test]
-    fn html_escape는_순서대로_치환해_amp를_재이스케이프하지_않는다() {
+    fn html_escape_replaces_in_order_so_amp_is_not_reescaped() {
         // `&` first, so the `&` from `&lt;`/`&gt;`/`&quot;` is never re-escaped.
         assert_eq!(html_escape("\"&<>"), "&quot;&amp;&lt;&gt;");
         assert_eq!(
@@ -242,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn 반사_판정은_raw와_html이스케이프를_구분한다() {
+    fn reflection_check_tells_raw_from_html_escaped() {
         let p = "<script>alert(1)</script>";
         let html_esc = html_escape(p);
 
@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn preview는_매치_주변_윈도우를_utf8_안전하게_자른다() {
+    fn preview_cuts_window_around_match_utf8_safely() {
         // ASCII: ±40 window around the match.
         let body = format!("{}PAYLOAD{}", "a".repeat(100), "b".repeat(100));
         let p = preview(&body, "PAYLOAD");

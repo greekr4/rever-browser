@@ -267,21 +267,21 @@ mod tests {
     // compileUrlPattern
 
     #[test]
-    fn 별표는_임의_길이의_문자열로_보고_전체를_앵커한다() {
+    fn asterisk_matches_any_length_and_whole_pattern_is_anchored() {
         let re = compile_url_pattern("*/api/v1/*");
         assert!(re.is_match("https://x.com/api/v1/users"));
         assert!(!re.is_match("https://x.com/api/v2/users"));
     }
 
     #[test]
-    fn 물음표는_정확히_한_글자로_본다() {
+    fn question_mark_matches_exactly_one_char() {
         let re = compile_url_pattern("https://x.com/item?");
         assert!(re.is_match("https://x.com/item1"));
         assert!(!re.is_match("https://x.com/item12"));
     }
 
     #[test]
-    fn 짝이_안_맞는_정규식_메타문자에도_실패하지_않는다() {
+    fn does_not_fail_on_unbalanced_regex_metacharacters() {
         // Compiling cannot fail by construction; the pattern still has to match literally.
         let re = compile_url_pattern("*/api/(v1/*");
         assert!(re.is_match("https://x.com/api/(v1/z"));
@@ -289,12 +289,12 @@ mod tests {
     }
 
     #[test]
-    fn 점은_문자_그대로_본다() {
+    fn treats_dot_literally() {
         assert!(!compile_url_pattern("https://x.com/*").is_match("https://xzcom/"));
     }
 
     #[test]
-    fn 백슬래시_이스케이프를_따른다() {
+    fn honors_backslash_escapes() {
         let re = compile_url_pattern("https://x.com/a\\*b");
         assert!(re.is_match("https://x.com/a*b"));
         assert!(!re.is_match("https://x.com/aXb"));
@@ -303,7 +303,7 @@ mod tests {
     // findMatchingRule
 
     #[test]
-    fn 순서대로_처음_맞는_규칙을_돌려준다() {
+    fn returns_first_matching_rule_in_order() {
         let compiled = compile_rules(vec![
             Rule {
                 id: "a",
@@ -333,7 +333,7 @@ mod tests {
     // TypeScript builds for the same pattern (see the expected value beside it).
 
     #[test]
-    fn 정규식이_하던_가장자리_동작을_그대로_따른다() {
+    fn keeps_the_edge_case_behavior_the_regex_had() {
         let cases: &[(&str, &str, bool)] = &[
             // `.` never matches a line terminator
             ("a*b", "a\nb", false),

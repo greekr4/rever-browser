@@ -100,7 +100,7 @@ mod tests {
     // --- ws-sequence.test.ts ---
 
     #[test]
-    fn 순서대로_보내고_각_프레임_앞에서_지정한_시간만큼_기다린다() {
+    fn sends_in_order_waiting_given_delay_before_each_frame() {
         let log = RefCell::new(Vec::new());
         let r = block_on(run_sequence(
             &[step("auth", 0.0), step("subscribe", 100.0)],
@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn 첫_프레임만_재연결을_허용한다() {
+    fn allows_reconnect_only_for_first_frame() {
         let mut flags = Vec::new();
         block_on(run_sequence(
             &[step("a", 0.0), step("b", 0.0), step("c", 0.0)],
@@ -135,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn 실패한_단계에서_멈추고_몇_개를_보냈는지와_사유를_돌려준다() {
+    fn stops_at_failed_step_returning_sent_count_and_reason() {
         let mut sent = Vec::new();
         let r = block_on(run_sequence(
             &[step("a", 0.0), step("b", 0.0), step("c", 0.0)],
@@ -164,7 +164,7 @@ mod tests {
     // --- not covered by ws-sequence.test.ts ---
 
     #[test]
-    fn 사유_없는_실패는_error로_보고한다() {
+    fn reports_failure_without_reason_as_error() {
         let r = block_on(run_sequence(
             &[step("a", 0.0)],
             async |_, _| WsSendResult {
@@ -183,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn 실패한_단계의_대기는_이미_끝난_뒤이고_이후_단계는_기다리지도_않는다() {
+    fn failed_step_has_already_waited_and_later_steps_do_not_wait() {
         let waits = RefCell::new(Vec::new());
         let r = block_on(run_sequence(
             &[step("a", 5.0), step("b", 1.5), step("c", 30.0)],
@@ -198,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn 단계가_없으면_아무것도_보내지_않고_0을_돌려준다() {
+    fn sends_nothing_and_returns_0_without_steps() {
         let mut calls = 0;
         let r = block_on(run_sequence(
             &[],
@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn 음수나_nan_대기_시간은_기다리지_않는다() {
+    fn does_not_wait_for_negative_or_nan_delay() {
         let waits = RefCell::new(Vec::new());
         block_on(run_sequence(
             &[step("a", -1.0), step("b", f64::NAN)],
@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn 단계와_결과는_타입스크립트와_같은_필드_이름으로_직렬화된다() {
+    fn step_and_result_serialize_with_typescript_field_names() {
         assert_eq!(
             json!(step("ping", 250.0)),
             json!({ "payload": "ping", "delayMs": 250.0 })

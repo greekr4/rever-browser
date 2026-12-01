@@ -82,7 +82,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn 요청_이벤트는_type_태그와_스네이크_케이스_필드로_읽고_쓴다() {
+    fn request_event_reads_and_writes_type_tag_and_snake_case_fields() {
         let wire = json!({
             "type": "request",
             "request_id": "1.2",
@@ -107,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn 응답과_완료_이벤트도_같은_형식이다() {
+    fn response_and_finished_events_use_same_format() {
         let response: NetworkEvent = serde_json::from_value(json!({
             "type": "response", "request_id": "r", "status": 404,
             "mime_type": "text/html", "timestamp": 2.5
@@ -138,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_type이나_빠진_필드는_오류로_돌려준다() {
+    fn unknown_type_or_missing_field_returns_error() {
         assert!(serde_json::from_value::<NetworkEvent>(json!({ "type": "nope" })).is_err());
         assert!(
             serde_json::from_value::<NetworkEvent>(
@@ -149,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn 항목은_카멜_케이스로_쓰고_없는_값은_생략한다() {
+    fn entry_writes_camel_case_and_omits_missing_values() {
         let entry = TrafficEntry {
             request_id: "7".into(),
             url: "https://a.test/".into(),
@@ -178,7 +178,7 @@ mod tests {
     }
 
     #[test]
-    fn 엔드포인트는_카멜_케이스_필드를_쓴다() {
+    fn endpoint_uses_camel_case_fields() {
         let endpoint = ApiEndpoint {
             key: "GET https://a.test/u/:id".into(),
             origin: "https://a.test".into(),

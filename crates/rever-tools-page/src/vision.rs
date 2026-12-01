@@ -62,7 +62,7 @@ mod tests {
     use crate::test_support::{FakeBrowser, call, context, invalid};
 
     #[tokio::test]
-    async fn 질문이_없거나_인자_타입이_틀리면_거절한다() {
+    async fn rejects_missing_question_or_wrong_arg_types() {
         let (_, ctx) = context(FakeBrowser::default());
         assert_eq!(
             call(&VisionJudge, &ctx, json!({})).await,
@@ -79,7 +79,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모델_호출은_지원하지_않는다고_알리고_스크린샷도_찍지_않는다() {
+    async fn model_call_reports_unsupported_and_takes_no_screenshot() {
         let (browser, ctx) = context(FakeBrowser::default());
         for args in [
             json!({ "question": "Is a modal open?" }),
@@ -94,7 +94,7 @@ mod tests {
     }
 
     #[test]
-    fn 프롬프트와_기본_모델은_타입스크립트와_같다() {
+    fn prompt_and_default_models_match_typescript() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../src/main/mcp/tools/vision.ts"

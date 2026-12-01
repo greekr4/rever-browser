@@ -202,7 +202,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn encode_uri_component는_비예약문자만_남긴다() {
+    fn encode_uri_component_keeps_only_unreserved_chars() {
         assert_eq!(encode_uri_component("a b&c=d"), "a%20b%26c%3Dd");
         // The nine unreserved marks pass through.
         assert_eq!(encode_uri_component("-_.!~*'()"), "-_.!~*'()");
@@ -210,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn random_nonce는_z로_감싼_7글자() {
+    fn random_nonce_is_7_chars_wrapped_in_z() {
         let n = random_nonce();
         assert_eq!(n.len(), 7);
         assert!(n.starts_with('z') && n.ends_with('z'));
@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn url_slot은_쿼리_파라미터_값을_마커로_바꾼다() {
+    fn url_slot_replaces_query_param_value_with_marker() {
         assert_eq!(
             url_slot_to_marker("http://x/?format=%Y-%m-%d&b=2", "format"),
             "http://x/?format=§&b=2"
@@ -231,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn url_slot은_없으면_추가하고_정규식_특수문자를_이스케이프한다() {
+    fn url_slot_adds_when_missing_and_escapes_regex_special_chars() {
         assert_eq!(
             url_slot_to_marker("http://x/", "format"),
             "http://x/?format=§"
@@ -247,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn form_slot은_필드값을_마커로_바꾸거나_추가한다() {
+    fn form_slot_replaces_or_adds_field_value_as_marker() {
         assert_eq!(form_slot_to_marker("text=hello+world", "text"), "text=§");
         assert_eq!(
             form_slot_to_marker("a=1&text=%7B%7B7%2A7%7D%7D&b=2", "text"),
@@ -259,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn form_slot은_빈_형제_필드를_더미로_채운다() {
+    fn form_slot_fills_empty_sibling_fields_with_dummy() {
         assert_eq!(
             form_slot_to_marker("username=&password=", "username"),
             "username=§&password=reverprobe"
@@ -275,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn inject_kv는_대상을_교체하거나_덧붙이고_접두사_형제는_건드리지_않는다() {
+    fn inject_kv_replaces_or_appends_target_and_leaves_prefix_siblings_alone() {
         assert_eq!(
             inject_kv("username=rtuser&password=x", "username", "username[$ne]=zz"),
             "username[$ne]=zz&password=x"
@@ -295,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn inject_json은_대상_키를_연산자_객체나_스칼라로_세팅한다() {
+    fn inject_json_sets_target_key_to_operator_object_or_scalar() {
         let out = inject_json(
             "{\"username\":\"a\",\"password\":\"b\"}",
             "username",
@@ -314,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_payload는_url과_폼바디는_인코딩_헤더는_raw로_치환한다() {
+    fn apply_payload_encodes_url_and_form_body_and_keeps_headers_raw() {
         let base = RequestSpec {
             url: "http://x/?q=§".to_owned(),
             method: "POST".to_owned(),

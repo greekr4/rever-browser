@@ -368,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn 클로드_cli의_initialize_응답에서_모델을_읽는다() {
+    fn reads_models_from_claude_cli_initialize_response() {
         let dir = TempDir::new("models-claude");
         let cli = script(
             &dir,
@@ -391,7 +391,7 @@ sleep 5"#,
     }
 
     #[test]
-    fn 클로드_cli가_오류로_답하면_그_문구로_실패한다() {
+    fn fails_with_claude_cli_error_text_when_it_replies_error() {
         let dir = TempDir::new("models-claude-error");
         let cli = script(
             &dir,
@@ -406,7 +406,7 @@ echo '{"type":"control_response","response":{"request_id":"rever-models","subtyp
     }
 
     #[test]
-    fn 코덱스는_커서를_따라_여러_쪽을_모은다() {
+    fn codex_collects_pages_by_following_cursor() {
         let dir = TempDir::new("models-codex");
         let cli = script(
             &dir,
@@ -431,7 +431,7 @@ sleep 5"#,
     }
 
     #[test]
-    fn 코덱스가_오류를_보내면_그_메시지로_실패한다() {
+    fn fails_with_codex_error_message_when_it_sends_error() {
         let dir = TempDir::new("models-codex-error");
         let cli = script(
             &dir,
@@ -446,7 +446,7 @@ echo '{"id":1,"error":{"code":-1,"message":"bad client"}}'"#,
     }
 
     #[test]
-    fn 목록을_내기_전에_끝나거나_답이_없으면_실패한다() {
+    fn fails_when_exiting_or_silent_before_listing() {
         let dir = TempDir::new("models-exit");
         let quits = script(&dir, "quits", "exit 3");
         assert_eq!(
@@ -464,7 +464,7 @@ echo '{"id":1,"error":{"code":-1,"message":"bad client"}}'"#,
     }
 
     #[test]
-    fn 성공한_목록은_캐시_파일에_남고_다음_실행에서_읽힌다() {
+    fn successful_list_is_cached_to_file_and_read_on_next_run() {
         let dir = TempDir::new("models-cache");
         let catalog = ModelCatalog::new(dir.path());
         assert_eq!(catalog.cached("codex"), None);
@@ -485,7 +485,7 @@ echo '{"id":1,"error":{"code":-1,"message":"bad client"}}'"#,
     }
 
     #[test]
-    fn 실패하거나_빈_목록이면_이전_캐시를_지킨다() {
+    fn keeps_previous_cache_on_failure_or_empty_list() {
         let dir = TempDir::new("models-keep");
         let catalog = ModelCatalog::new(dir.path());
         let first = catalog.refresh_with("codex", || Ok(vec![entry("a")]), || 0);
@@ -507,7 +507,7 @@ echo '{"id":1,"error":{"code":-1,"message":"bad client"}}'"#,
     }
 
     #[test]
-    fn 모르는_에이전트는_탐색하지_않고_깨진_캐시는_빈_것으로_본다() {
+    fn skips_probing_unknown_agent_and_treats_broken_cache_as_empty() {
         let dir = TempDir::new("models-unknown");
         std::fs::write(dir.path().join("model-catalog.json"), "{broken").unwrap();
         let catalog = ModelCatalog::new(dir.path());

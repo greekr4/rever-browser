@@ -227,7 +227,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 잘못된_인자는_타입스크립트와_같은_문구로_거절한다() {
+    fn rejects_invalid_arguments_with_typescript_wording() {
         // The fixture is what the MCP SDK answered (through zod) for each call,
         // dumped with bun against macros.ts and cli.ts.
         let cases: Vec<Value> =
@@ -246,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_키는_무시하고_인자_없는_도구는_인자가_없어도_통과한다() {
+    fn ignores_unknown_keys_and_argless_tool_passes_without_arguments() {
         let mut registry = ToolRegistry::default();
         crate::register(&mut registry);
         let def = |name: &str| registry.find(name).unwrap().def();

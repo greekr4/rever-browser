@@ -1042,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn 미리보기는_공백을_한_칸으로_줄이고_120자에서_자른다() {
+    fn preview_collapses_whitespace_and_cuts_at_120_chars() {
         assert_eq!(preview("  a\n\t b\u{a0}\u{feff}c  "), "a b c");
         assert_eq!(preview(""), "");
         assert_eq!(preview(&"x".repeat(120)), "x".repeat(120));
@@ -1052,12 +1052,12 @@ mod tests {
     }
 
     #[test]
-    fn 필터_노트는_빠진_것이_없으면_비어_있다() {
+    fn filter_note_is_empty_when_nothing_left_out() {
         assert_eq!(filter_note(&SnapshotStats::default()), "");
     }
 
     #[test]
-    fn 필터_노트는_걸러진_것과_스캔_결과를_줄마다_적는다() {
+    fn filter_note_lists_filtered_items_and_scan_results_line_by_line() {
         let stats = SnapshotStats {
             hidden: 2,
             offscreen: 5,
@@ -1089,7 +1089,7 @@ mod tests {
     }
 
     #[test]
-    fn 필터_노트는_프레임_상태를_한_줄에_이어_적는다() {
+    fn filter_note_writes_frame_status_on_one_line() {
         let stats = SnapshotStats {
             frames: 2,
             frames_unreachable: 1,
@@ -1111,7 +1111,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 스냅샷은_주소와_제목과_윤곽을_돌려준다() {
+    async fn snapshot_returns_url_title_and_outline() {
         let (browser, ctx) = context(FakeBrowser::new());
         let text = call(&BrowserSnapshot, &ctx, json!({ "full": true }))
             .await
@@ -1125,7 +1125,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 스냅샷을_못_뜨면_오류로_알린다() {
+    async fn reports_error_when_snapshot_fails() {
         let (browser, ctx) = context(FakeBrowser::new());
         *browser.capture.lock().unwrap() = None;
         assert_eq!(
@@ -1135,7 +1135,7 @@ mod tests {
     }
 
     #[test]
-    fn 큰_결과는_앞부분만_돌려주고_나머지를_이어_읽게_한다() {
+    fn large_result_returns_head_and_lets_rest_be_read_on() {
         let (_, ctx) = context(FakeBrowser::new());
         assert_eq!(budgeted(&ctx, "small".to_owned()), "small");
         let text = budgeted(&ctx, "a".repeat(12_001));
@@ -1152,7 +1152,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 다른_탭을_지정한_호출은_지원하지_않는다고_알린다() {
+    async fn calls_targeting_another_tab_report_unsupported() {
         let _scope = SCOPE.lock().await;
         let (browser, ctx) = context(FakeBrowser::new());
         let refused = Err(unsupported("driving a tab by index"));
@@ -1203,7 +1203,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 이동하면_새_스냅샷과_그_동작이_일으킨_요청을_함께_돌려준다() {
+    async fn navigate_returns_new_snapshot_with_requests_it_triggered() {
         let _scope = SCOPE.lock().await;
         let (browser, ctx) = context(FakeBrowser::new());
         let text = call(&BrowserNavigate, &ctx, json!({ "url": "https://b.test/x" }))
@@ -1225,7 +1225,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 범위_밖_주소로는_이동하지_않는다() {
+    async fn does_not_navigate_to_out_of_scope_url() {
         let _scope = SCOPE.lock().await;
         rever_scope::scope::set_scope(&["allowed.test"]);
         let (browser, ctx) = context(FakeBrowser::new());
@@ -1262,7 +1262,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 스냅샷이_실패해도_동작_결과는_성공으로_돌려준다() {
+    async fn returns_action_success_even_when_snapshot_fails() {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
         *browser.capture.lock().unwrap() = None;
@@ -1273,7 +1273,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 클릭이_일으킨_요청을_결과_끝에_적는다() {
+    async fn appends_requests_triggered_by_click_to_result() {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
         let patch = RequestPatch {
@@ -1302,7 +1302,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 호버와_입력은_한_일을_첫_줄에_적는다() {
+    async fn hover_and_type_write_what_they_did_on_first_line() {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
         let text = call(&BrowserHover, &ctx, json!({ "ref": "r1" }))
@@ -1326,7 +1326,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 컨테이너_스크롤은_도착한_위치를_반올림해_적는다() {
+    async fn container_scroll_writes_rounded_landing_position() {
         let browser = FakeBrowser::new().with_actions([
             json!({ "ok": { "canScroll": true, "scrollTop": 0 } }),
             json!({ "ok": { "x": 10, "y": 20 } }),
@@ -1372,7 +1372,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 그리기는_요소_안에서_누르고_움직여_뗀다() {
+    async fn draw_presses_moves_and_releases_inside_element() {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
         let args = json!({ "ref": "r1", "from": { "x": 0, "y": 0 }, "to": { "x": 1, "y": 1 } });
@@ -1388,7 +1388,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 브라우저_엔진에_없는_기능은_지원하지_않는다고_알린다() {
+    async fn features_missing_from_engine_report_unsupported() {
         let _scope = SCOPE.lock().await;
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
@@ -1424,7 +1424,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 탭_열기와_파일_첨부는_인자를_먼저_확인한다() {
+    async fn tab_open_and_file_upload_validate_args_first() {
         let (browser, ctx) = context(FakeBrowser::new());
         for args in [
             json!({ "action": "open" }),
@@ -1457,7 +1457,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 히스토리_이동은_도착한_주소를_적는다() {
+    async fn history_nav_writes_landing_url() {
         let (browser, ctx) = context(FakeBrowser::answering([
             Ok(json!(4)),
             Ok(json!("https://a.test/prev")),
@@ -1479,7 +1479,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 기본_버튼의_클릭은_왼쪽_클릭으로_적는다() {
+    async fn default_button_click_is_written_as_left_click() {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
         let text = call(&BrowserClickModified, &ctx, json!({ "ref": "r1" }))
@@ -1493,7 +1493,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 드래그는_어떤_방식으로_했는지_적는다() {
+    async fn drag_writes_which_method_it_used() {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
         *browser.evaluations.lock().unwrap() = [Ok(json!("a|0|")), Ok(json!("a|1|x"))].into();
@@ -1511,7 +1511,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 키를_누르고_횟수와_함께_적는다() {
+    async fn presses_key_and_writes_it_with_count() {
         let (browser, ctx) = context(FakeBrowser::answering([Ok(json!(true)), Ok(json!(true))]));
         snapshot(&browser, &ctx).await;
         let text = call(&BrowserPressKey, &ctx, json!({ "key": "Escape" }))
@@ -1541,7 +1541,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 조합키와_포커스_없는_페이지의_키는_거절한다() {
+    async fn sends_chord_and_refuses_key_on_unfocused_page() {
         let (browser, ctx) = context(FakeBrowser::answering([Ok(json!(true)), Ok(json!(false))]));
         let args = json!({ "key": "a", "modifiers": ["Control"] });
         call(&BrowserPressKey, &ctx, args).await.unwrap();
@@ -1559,7 +1559,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 탭을_나열하고_고르고_뒤에서_연다() {
+    async fn lists_selects_and_opens_tabs_in_background() {
         let (browser, ctx) = context(FakeBrowser::new());
         assert_eq!(
             call(&BrowserTabs, &ctx, json!({ "action": "list" })).await,
@@ -1624,7 +1624,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 스크린샷은_png를_이미지_데이터_url로_돌려준다() {
+    async fn screenshot_returns_png_as_image_data_url() {
         let (_browser, ctx) = context(FakeBrowser::new());
         assert_eq!(
             call(&BrowserScreenshot, &ctx, json!({})).await,
@@ -1637,7 +1637,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 선택한_옵션의_라벨을_적고_못_고르면_선택지를_알린다() {
+    async fn writes_selected_option_labels_and_lists_choices_on_no_match() {
         let browser = FakeBrowser::new().with_actions([
             json!({ "ok": ["Two", "Three"] }),
             json!({ "error": "no option matched", "options": ["One", "Two"] }),
@@ -1663,7 +1663,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 선택자_도구는_스냅샷_없이_동작한다() {
+    async fn selector_tools_work_without_snapshot() {
         let (browser, ctx) = context(FakeBrowser::new());
         let text = call(&BrowserClickSelector, &ctx, json!({ "selector": "#go" }))
             .await
@@ -1694,7 +1694,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 페이지_스크롤은_도착한_위치를_적는다() {
+    async fn page_scroll_writes_landing_position() {
         let (browser, ctx) = context(FakeBrowser::answering([Ok(json!({ "scrollY": 300 }))]));
         assert_eq!(
             call(&BrowserScroll, &ctx, json!({ "deltaY": 300 })).await,
@@ -1721,7 +1721,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 평가_결과는_문자열이면_그대로_아니면_json으로_돌려준다() {
+    async fn evaluate_returns_strings_as_is_and_others_as_json() {
         let (browser, ctx) = context(FakeBrowser::answering([
             Ok(json!("plain \"text\"")),
             Ok(json!({ "a": [1, 2.0], "b": null })),
@@ -1760,7 +1760,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn dom_extract는_인자를_json_리터럴로_넣어_평가하고_결과를_돌려준다() {
+    async fn dom_extract_evaluates_with_args_as_json_literals_and_returns_result() {
         let result = json!({
             "matched": 1, "count": 1, "truncated": false,
             "items": [{ "index": 0, "text": "Hi" }]
@@ -1788,7 +1788,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn dom_extract의_기본값은_text_필드와_50개다() {
+    async fn dom_extract_defaults_to_text_field_and_50_items() {
         let (browser, ctx) = context(FakeBrowser::answering([
             Ok(json!({ "matched": 0, "count": 0, "truncated": false, "items": [] })),
             Ok(Value::Null),

@@ -94,7 +94,7 @@ mod tests {
     use crate::test_support::{FakeBrowser, call, context, invalid};
 
     #[tokio::test]
-    async fn 서비스_워커_등록을_들여쓴_json으로_돌려준다() {
+    async fn returns_service_worker_registrations_as_indented_json() {
         let registrations = json!([{
             "scope": "https://a.test/",
             "active": { "scriptURL": "https://a.test/sw.js", "state": "activated" },
@@ -125,7 +125,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 지원하지_않는_페이지의_답도_그대로_돌려준다() {
+    async fn returns_unsupported_page_answers_as_is_too() {
         let (_, ctx) = context(FakeBrowser::answering([
             Ok(json!({ "error": "not supported" })),
             Ok(json!({ "error": "caches API not available" })),
@@ -141,7 +141,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 범위로_서비스_워커를_해제한다() {
+    async fn unregisters_service_worker_by_scope() {
         let (browser, ctx) = context(FakeBrowser::answering([
             Ok(json!("ok")),
             Ok(json!("not-found")),
@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 범위가_없으면_거절한다() {
+    async fn rejects_missing_scope() {
         let (browser, ctx) = context(FakeBrowser::default());
         assert_eq!(
             call(&SwUnregister, &ctx, json!({})).await,
@@ -178,7 +178,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 캐시_항목을_캐시_이름별로_돌려준다() {
+    async fn returns_cache_entries_grouped_by_cache_name() {
         let (browser, ctx) = context(FakeBrowser::answering([Ok(
             json!({ "v1": ["https://a.test/app.js"], "empty": [] }),
         )]));
@@ -198,7 +198,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 페이지에서_난_오류는_오류_결과가_된다() {
+    async fn page_error_becomes_error_result() {
         for tool in [&SwList as &dyn rever_tools_api::tool::Tool, &SwCaches] {
             let (_, ctx) = context(FakeBrowser::answering([Err("SecurityError".to_owned())]));
             assert_eq!(

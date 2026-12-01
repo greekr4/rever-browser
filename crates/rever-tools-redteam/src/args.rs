@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn 올바른_인자는_통과하고_모르는_키는_무시한다() {
+    fn valid_arguments_pass_and_unknown_keys_are_ignored() {
         assert!(validate(&def(), &json!({ "url": "x" })).is_ok());
         assert!(validate(&def(), &json!({ "url": "x", "extra": 1 })).is_ok());
         let all = json!({
@@ -221,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn 잘못된_인자는_zod와_같은_문구로_거부한다() {
+    fn rejects_bad_arguments_with_zod_wording() {
         // The text is what zod 4 printed for these arguments with this schema.
         let args = json!({ "url": "x", "pages": 1.5, "intensity": "bad", "start": "no" });
         let Err(result) = validate(&def(), &args) else {
@@ -262,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn 필수_인자가_없거나_타입이_다르면_받은_타입을_알려준다() {
+    fn missing_or_mistyped_argument_reports_received_type() {
         assert_eq!(
             messages(json!({ "pages": "3" })),
             [
@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn 안전한_정수_범위를_넘는_숫자를_거부한다() {
+    fn rejects_numbers_beyond_safe_integer_range() {
         let Err(result) = validate(&def(), &json!({ "url": "x", "pages": 1e300 })) else {
             panic!("an unsafe integer must be rejected");
         };
@@ -306,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn 배열은_최소_길이와_원소_타입을_검사한다() {
+    fn checks_array_min_length_and_item_type() {
         let Err(result) = validate(&def(), &json!({ "url": "x", "hosts": [] })) else {
             panic!("an empty array must be rejected");
         };
@@ -346,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn 인자가_객체가_아니면_거부한다() {
+    fn rejects_non_object_arguments() {
         assert_eq!(
             messages(Value::Null),
             ["Invalid input: expected object, received undefined"]

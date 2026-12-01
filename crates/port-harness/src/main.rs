@@ -463,7 +463,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 마커_뒤의_문자열을_줄바꿈과_따옴표_종류에_상관없이_찾는다() {
+    fn finds_string_after_marker_across_newlines_and_quote_kinds() {
         let ts = "mcp.registerTool(\n    'list_requests',\n  {})\nmcp.registerTool(\"get_request\", {})\nregisterTool(name)";
         assert_eq!(
             string_after(ts, "registerTool("),

@@ -89,7 +89,7 @@ mod tests {
     }
 
     #[test]
-    fn profile을_생략하면_현재_프로파일과_도구_수를_읽는다() {
+    fn omitting_profile_reads_current_profile_and_tool_count() {
         let (_dir, state) = state();
         let advertised = advertised_names(ToolProfile::Browse, []).len();
         assert_eq!(
@@ -102,7 +102,7 @@ mod tests {
     }
 
     #[test]
-    fn reverse로_바꾸면_바뀐_프로파일과_도구_수를_알린다() {
+    fn switching_to_reverse_reports_new_profile_and_tool_count() {
         let (_dir, state) = state();
         let advertised = advertised_names(ToolProfile::Reverse, []).len();
         assert_eq!(
@@ -122,7 +122,7 @@ mod tests {
     }
 
     #[test]
-    fn 에이전트가_probe를_고르면_거절하고_프로파일을_그대로_둔다() {
+    fn rejects_agent_picking_probe_and_keeps_profile() {
         let (_dir, state) = state();
         assert_eq!(
             tool_profile_set(&state, &json!({ "profile": "probe" })),
@@ -132,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn 세_가지가_아닌_값은_sdk와_같은_검증_오류로_거절한다() {
+    fn rejects_values_other_than_the_three_with_sdk_validation_error() {
         let (_dir, state) = state();
         // The text the TypeScript SDK returned for the same arguments (zod 4).
         let expected = err(
@@ -148,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn 인자가_객체가_아니면_거절한다() {
+    fn rejects_args_that_are_not_an_object() {
         let (_dir, state) = state();
         assert_eq!(
             tool_profile_set(&state, &Value::Null),
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_키는_무시한다() {
+    fn ignores_unknown_keys() {
         let (_dir, state) = state();
         let result = tool_profile_set(&state, &json!({ "profile": "reverse", "extra": true }));
         assert!(!result.is_error);
@@ -170,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn 정의는_이름과_설명과_스키마를_그대로_싣는다() {
+    fn def_carries_name_description_and_schema_as_is() {
         let def = ToolProfileSet.def();
         assert_eq!(def.name, "tool_profile_set");
         assert_eq!(def.description, TOOL_PROFILE_SET_DESCRIPTION);
@@ -186,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn 도구는_컨텍스트의_상태를_쓴다() {
+    fn tool_uses_context_state() {
         let dir = TempDir::new("tool-profile-set");
         let context = ToolContext::new(
             Default::default(),

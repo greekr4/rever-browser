@@ -192,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn 비멱등_메서드는_mutation으로_막는다() {
+    fn blocks_non_idempotent_methods_as_mutation() {
         let _clean = isolated(reset);
         for m in ["POST", "PUT", "PATCH", "DELETE", "post", "delete"] {
             assert_eq!(
@@ -203,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn 멱등_읽기는_통과시킨다() {
+    fn lets_idempotent_reads_through() {
         let _clean = isolated(reset);
         for m in ["GET", "HEAD", "OPTIONS"] {
             assert_eq!(fence_reason(m, "https://x.test/api/items"), None);
@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn 인증_무효화_경로는_메서드와_무관하게_막는다() {
+    fn blocks_auth_invalidation_paths_regardless_of_method() {
         let _clean = isolated(reset);
         for url in [
             "https://x.test/logout",
@@ -226,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn 경로에_logout_유사_문자열이_포함돼도_토큰_경계가_아니면_막지_않는다() {
+    fn does_not_block_logout_like_substring_off_token_boundary() {
         let _clean = isolated(reset);
         assert_eq!(
             fence_reason("GET", "https://x.test/products/logouter-brand"),
@@ -235,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn loopback은_기본으로_변경_요청을_통과시킨다() {
+    fn loopback_lets_mutating_requests_through_by_default() {
         let _clean = isolated(reset);
         assert_eq!(fence_reason("POST", "http://localhost:1337/"), None);
         assert_eq!(fence_reason("POST", "http://127.0.0.1:5000/x"), None);
@@ -243,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn loopback_외의_호스트는_기본으로_막고_lab_target으로_지정하면_통과시킨다() {
+    fn blocks_non_loopback_hosts_by_default_and_passes_lab_target_hosts() {
         let _clean = isolated(reset);
         assert_eq!(
             fence_reason("POST", "https://staging.example.com/api"),
@@ -262,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn loopback_타겟만_true() {
+    fn only_loopback_targets_are_true() {
         assert!(is_loopback_host("http://localhost:1337/"));
         assert!(is_loopback_host("http://127.0.0.1:8080/x"));
         assert!(is_loopback_host("http://[::1]:3000/"));
@@ -270,14 +270,14 @@ mod tests {
     }
 
     #[test]
-    fn 공인_호스트는_false() {
+    fn public_hosts_are_false() {
         assert!(!is_loopback_host("https://example.com/"));
         assert!(!is_loopback_host("https://127.0.0.1.evil.com/"));
         assert!(!is_loopback_host("not a url"));
     }
 
     #[test]
-    fn set_get_clear로_랩_호스트_목록을_관리한다() {
+    fn manages_lab_host_list_with_set_get_clear() {
         let _clean = isolated(reset);
         assert_eq!(get_lab_hosts(), Vec::<String>::new());
         set_lab_hosts(&["http://localhost:1337/", "bad host"]);
@@ -287,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn is_lab_host는_포트_단위로_매칭한다() {
+    fn is_lab_host_matches_per_port() {
         let _clean = isolated(reset);
         set_lab_hosts(&["localhost:1337"]);
         assert!(is_lab_host("http://localhost:1337/path"));
@@ -295,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn 홀더가_있을_때만_활성이고_참조_카운트로_동작한다() {
+    fn active_only_while_held_and_ref_counted() {
         let _clean = isolated(reset);
         assert!(!is_fence_active());
         acquire_fence();
@@ -308,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn 첫_획득_시_지난_차단_원장을_비운다() {
+    fn first_acquire_clears_previous_block_ledger() {
         let _clean = isolated(reset);
         acquire_fence();
         record_fence_block("POST", "https://x.test/a", FenceReason::Mutation);

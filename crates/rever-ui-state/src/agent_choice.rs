@@ -111,7 +111,7 @@ mod tests {
     }
 
     #[test]
-    fn 첫_실행에는_온보딩_전이고_선택이_없다() {
+    fn first_run_is_before_onboarding_with_no_choice() {
         let storage = MemoryStorage::new();
         assert!(!has_onboarded(&storage));
         assert_eq!(read_agent_choice(&storage), None);
@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn pick은_id와_path를_json으로_저장하고_온보딩을_마친다() {
+    fn pick_saves_id_and_path_as_json_and_finishes_onboarding() {
         let storage = MemoryStorage::new();
         let mut store = AgentChoiceStore::load(&storage);
         store
@@ -146,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    fn path가_없으면_null로_저장한다() {
+    fn saves_null_when_path_is_missing() {
         let storage = MemoryStorage::new();
         let mut store = AgentChoiceStore::load(&storage);
         store.pick(&storage, AcpAgentId::Anthropic, None).unwrap();
@@ -164,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn skip은_온보딩만_마치고_선택은_남기지_않는다() {
+    fn skip_only_finishes_onboarding_without_keeping_a_choice() {
         let storage = MemoryStorage::new();
         let mut store = AgentChoiceStore::load(&storage);
         store.skip(&storage).unwrap();
@@ -182,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_저장값은_선택_없음이지만_온보딩은_마친_것으로_본다() {
+    fn broken_stored_value_means_no_choice_but_onboarding_done() {
         let storage = MemoryStorage::new();
         for raw in [
             "",
@@ -201,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열이_아닌_path는_없는_것으로_읽는다() {
+    fn non_string_path_reads_as_missing() {
         let storage = MemoryStorage::new();
         storage
             .set("rev:agent-onboarded", r#"{"id":"codex","path":5}"#)
@@ -216,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장에_실패하면_상태를_바꾸지_않는다() {
+    fn keeps_state_when_save_fails() {
         let mut store = AgentChoiceStore::load(&FailingStorage);
         assert!(
             store

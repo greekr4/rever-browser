@@ -70,7 +70,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn 워크플로_id는_w와_시각과_난수_여섯_자리다() {
+    fn workflow_id_is_w_plus_time_plus_six_random_chars() {
         // (1700000000000).toString(36) === "loyw3v28"
         let id = new_id('w', 1_700_000_000_000, 6);
         assert!(id.starts_with("wloyw3v28"), "{id}");
@@ -83,13 +83,13 @@ mod tests {
     }
 
     #[test]
-    fn 연달아_만든_id는_서로_다르다() {
+    fn ids_made_in_a_row_differ() {
         let ids: std::collections::HashSet<String> = (0..50).map(|_| new_id('w', 1, 6)).collect();
         assert!(ids.len() > 45);
     }
 
     #[test]
-    fn 저장_형식은_camel_case이고_없는_설명은_쓰지_않는다() {
+    fn storage_format_is_camel_case_and_omits_missing_description() {
         let workflow = Workflow {
             id: "w1".into(),
             kind: "template".into(),
@@ -118,7 +118,7 @@ mod tests {
     }
 
     #[test]
-    fn 빠진_필드는_기본값으로_읽는다() {
+    fn missing_fields_read_as_defaults() {
         let workflow: Workflow = serde_json::from_value(json!({ "id": "w1" })).unwrap();
         assert_eq!(workflow.id, "w1");
         assert_eq!(workflow.kind, "");

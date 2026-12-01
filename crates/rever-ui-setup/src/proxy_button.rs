@@ -775,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn 프록시가_없는_탭의_초안은_로컬_8080이다() {
+    fn draft_for_tab_without_proxy_is_local_8080() {
         assert_eq!(
             draft_from(None),
             Draft {
@@ -789,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn 프록시가_있는_탭의_초안은_그_설정이다() {
+    fn draft_for_proxied_tab_is_its_config() {
         assert_eq!(
             draft_from(Some(&proxy())),
             Draft {
@@ -816,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn 포트_입력란은_숫자만_남긴다() {
+    fn port_field_keeps_only_digits() {
         assert_eq!(digits_only("80a8 0"), "8080");
         assert_eq!(digits_only("-1.5e3"), "153");
         assert_eq!(digits_only("포트"), "");
@@ -825,7 +825,7 @@ mod tests {
     }
 
     #[test]
-    fn 초안은_켜진_프록시_설정이_된다() {
+    fn draft_becomes_enabled_proxy_config() {
         let config = config_from(&Draft {
             scheme: ProxyScheme::Https,
             host: "  proxy.example.com ".to_owned(),
@@ -849,7 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_사용자와_비밀번호는_설정에_넣지_않는다() {
+    fn blank_username_and_password_are_left_out_of_config() {
         let config = config_from(&Draft {
             username: "   ".to_owned(),
             ..Draft::default()
@@ -861,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트가_비면_호스트_오류다() {
+    fn empty_host_is_host_error() {
         assert_eq!(config_from(&draft("", "8080")), Err("proxy.errHost"));
         assert_eq!(config_from(&draft(" \t", "8080")), Err("proxy.errHost"));
         // The host is checked first.
@@ -869,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn 포트는_1에서_65535까지만_받는다() {
+    fn port_accepts_only_1_to_65535() {
         let port = |port: &str| config_from(&draft("h", port)).map(|config| config.port);
         assert_eq!(port("1"), Ok(1));
         assert_eq!(port("65535"), Ok(65535));
@@ -884,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn 포트는_number가_읽는_모든_꼴로_읽는다() {
+    fn port_parses_every_form_number_accepts() {
         // Each expectation is what `Number(port)` and the component's range check give (bun).
         let port = |port: &str| {
             config_from(&draft("h", port))
@@ -932,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_프록시_탭의_파티션은_시각과_무작위_네_자리로_만든다() {
+    fn new_proxy_tab_partition_uses_time_and_four_random_digits() {
         // (1700000000000).toString(36) === "loyw3v28"
         assert_eq!(
             proxy_partition(1_700_000_000_000, 0),
@@ -951,7 +951,7 @@ mod tests {
     }
 
     #[test]
-    fn 웹_페이지가_아니면_새_프록시_탭은_구글로_간다() {
+    fn new_proxy_tab_goes_to_google_for_non_web_page() {
         assert_eq!(nav_target("https://a.test/x?y=1"), "https://a.test/x?y=1");
         assert_eq!(nav_target("http://a.test"), "http://a.test");
         assert_eq!(nav_target("HTTPS://A.TEST"), "HTTPS://A.TEST");
@@ -967,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn 칩은_켜진_프록시의_호스트와_포트를_보여준다() {
+    fn chip_shows_host_and_port_of_enabled_proxy() {
         assert_eq!(chip_label(None, Lang::En), "Proxy");
         assert_eq!(chip_label(None, Lang::Ko), "프록시");
         assert_eq!(chip_label(Some(&proxy()), Lang::En), "Proxy: 10.0.0.2:1080");
@@ -979,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn 꺼진_프록시는_칩에_나타나지_않는다() {
+    fn disabled_proxy_does_not_appear_on_chip() {
         let off = ProxyConfig {
             enabled: false,
             ..proxy()
@@ -992,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn 스킴_이름은_설정에_쓰는_이름과_같다() {
+    fn scheme_names_match_config_names() {
         for scheme in SCHEMES {
             assert_eq!(serde_json::to_value(scheme).unwrap(), scheme_name(scheme));
         }
@@ -1083,9 +1083,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 칩을_누르면_칩_아래에_오른쪽_끝을_맞춰_열리고_탭의_설정을_채운다(
-        cx: &mut TestAppContext,
-    ) {
+    fn chip_click_opens_right_aligned_below_and_fills_tab_config(cx: &mut TestAppContext) {
         let fixture = fixture(Some(proxied()));
         let (button, _, cx) = button(&fixture, cx);
         assert!(cx.debug_bounds("proxy-popover").is_none());
@@ -1114,9 +1112,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 프록시가_없는_탭에서는_기본값으로_열리고_해제_버튼이_없다(
-        cx: &mut TestAppContext,
-    ) {
+    fn tab_without_proxy_opens_with_defaults_and_no_disable_button(cx: &mut TestAppContext) {
         let fixture = fixture(Some(tab("https://a.test/")));
         let (button, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);
@@ -1125,7 +1121,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 탭이_없으면_칩은_눌러도_열리지_않는다(cx: &mut TestAppContext) {
+    fn chip_does_not_open_without_tab(cx: &mut TestAppContext) {
         let fixture = fixture(None);
         let (button, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);
@@ -1133,9 +1129,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 다시_열면_고치다_만_값과_오류를_버리고_탭의_설정을_다시_채운다(
-        cx: &mut TestAppContext,
-    ) {
+    fn reopening_drops_unsaved_edits_and_errors_and_refills_tab_config(cx: &mut TestAppContext) {
         let fixture = fixture(Some(tab("https://a.test/")));
         let (button, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);
@@ -1161,7 +1155,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 포트_입력란에는_숫자만_남는다(cx: &mut TestAppContext) {
+    fn only_digits_remain_in_port_field(cx: &mut TestAppContext) {
         let fixture = fixture(Some(tab("https://a.test/")));
         let (button, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);
@@ -1175,7 +1169,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 일반_탭에서는_빈_새_탭을_프록시와_함께_열고_등록한_뒤에_현재_페이지로_보낸다(
+    fn plain_tab_opens_blank_proxied_tab_registers_then_loads_current_page(
         cx: &mut TestAppContext,
     ) {
         let fixture = fixture(Some(tab("https://a.test/page")));
@@ -1200,9 +1194,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 웹_페이지가_아닌_탭에서_연_프록시_탭은_구글로_간다(
-        cx: &mut TestAppContext,
-    ) {
+    fn proxy_tab_opened_from_non_web_tab_goes_to_google(cx: &mut TestAppContext) {
         let fixture = fixture(Some(tab("about:blank")));
         let (_, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);
@@ -1214,9 +1206,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 새_탭에_프록시를_걸지_못하면_그_탭을_닫고_오류를_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn failed_proxy_on_new_tab_closes_it_and_shows_error(cx: &mut TestAppContext) {
         let fixture = fixture(Some(tab("https://a.test/")));
         fixture.host.failing.borrow_mut().push("set_proxy");
         let (button, _, cx) = button(&fixture, cx);
@@ -1232,9 +1222,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 격리된_탭에서는_그_탭의_프록시를_바꾸고_다시_불러오게_한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn isolated_tab_changes_its_proxy_and_triggers_reload(cx: &mut TestAppContext) {
         let fixture = fixture(Some(proxied()));
         let (button, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);
@@ -1263,9 +1251,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn http만_되는_호스트에서는_다른_스킴을_호스트에_넘기지_않고_거절한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn http_only_host_rejects_other_schemes_without_passing_to_host(cx: &mut TestAppContext) {
         // The fixture's tab has a SOCKS5 proxy, which the draft is loaded from.
         let fixture = fixture(Some(proxied()));
         let (button, _, cx) = button(&fixture, cx);
@@ -1280,9 +1266,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 격리된_탭에_프록시를_걸지_못하면_열어_둔_채_오류를_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn failed_proxy_on_isolated_tab_stays_open_and_shows_error(cx: &mut TestAppContext) {
         let fixture = fixture(Some(proxied()));
         fixture.host.failing.borrow_mut().push("set_proxy");
         let (button, _, cx) = button(&fixture, cx);
@@ -1297,9 +1281,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 잘못된_입력은_호스트에_묻지_않고_오류를_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn invalid_input_shows_error_without_asking_host(cx: &mut TestAppContext) {
         let fixture = fixture(Some(tab("https://a.test/")));
         let (button, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);
@@ -1322,9 +1304,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 해제는_탭의_프록시를_지우고_닫은_뒤_다시_불러오게_한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn disable_clears_tab_proxy_closes_and_triggers_reload(cx: &mut TestAppContext) {
         let fixture = fixture(Some(proxied()));
         let (button, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);
@@ -1341,7 +1321,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 해제에_실패해도_닫고_다시_불러오게_한다(cx: &mut TestAppContext) {
+    fn failed_disable_still_closes_and_triggers_reload(cx: &mut TestAppContext) {
         let fixture = fixture(Some(proxied()));
         fixture.host.failing.borrow_mut().push("set_proxy");
         let (button, _, cx) = button(&fixture, cx);
@@ -1352,7 +1332,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 스킴_목록에서_고르면_초안의_스킴이_바뀐다(cx: &mut TestAppContext) {
+    fn picking_from_scheme_list_changes_draft_scheme(cx: &mut TestAppContext) {
         let fixture = fixture(Some(tab("https://a.test/")));
         let (button, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);
@@ -1371,9 +1351,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 열리면_스킴_선택이_포커스를_받고_화살표_키로_스킴을_바꾼다(
-        cx: &mut TestAppContext,
-    ) {
+    fn opening_focuses_scheme_select_and_arrow_keys_change_scheme(cx: &mut TestAppContext) {
         let fixture = fixture(Some(tab("https://a.test/")));
         let (button, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);
@@ -1398,7 +1376,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 열린_채로_칩을_다시_누르면_닫힌다(cx: &mut TestAppContext) {
+    fn clicking_chip_again_while_open_closes_it(cx: &mut TestAppContext) {
         let fixture = fixture(Some(tab("https://a.test/")));
         let (button, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);
@@ -1407,9 +1385,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 열린_동안_다른_탭이_활성이_되면_그_탭의_설정으로_바뀐다(
-        cx: &mut TestAppContext,
-    ) {
+    fn switching_active_tab_while_open_loads_that_tabs_config(cx: &mut TestAppContext) {
         let fixture = fixture(Some(tab("https://a.test/")));
         let (button, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);
@@ -1427,9 +1403,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 바깥을_누르면_닫히고_그_클릭은_아래로_가지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn outside_click_closes_and_does_not_pass_through(cx: &mut TestAppContext) {
         let fixture = fixture(Some(tab("https://a.test/")));
         let (button, presses, cx) = button(&fixture, cx);
         click("proxy-button", cx);
@@ -1442,7 +1416,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn esc와_취소는_아무것도_적용하지_않고_닫는다(cx: &mut TestAppContext) {
+    fn escape_and_cancel_close_without_applying(cx: &mut TestAppContext) {
         let fixture = fixture(Some(tab("https://a.test/")));
         let (button, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);

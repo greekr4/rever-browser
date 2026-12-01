@@ -394,7 +394,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 웹소켓_연결만_골라_보여준다() {
+    async fn shows_only_websocket_connections() {
         let ctx = socket_ctx();
         put(&ctx, request("x", "https://a.test/api", "GET", "XHR"), 200);
         let mut closed = request("ws2", "wss://b.test/live", "GET", "WebSocket");
@@ -433,7 +433,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 프레임을_오래된_순으로_돌려주고_mask는_있을_때만_적는다() {
+    async fn returns_frames_oldest_first_and_writes_mask_only_when_present() {
         let ctx = socket_ctx();
         {
             let mut store = lock(&ctx.traffic);
@@ -466,7 +466,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 긴_페이로드는_1kb에서_자르고_전체_길이를_적는다() {
+    async fn truncates_long_payload_at_1kb_and_writes_total_length() {
         let ctx = socket_ctx();
         {
             let mut store = lock(&ctx.traffic);
@@ -483,7 +483,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn since와_limit로_최근_프레임만_고른다() {
+    async fn selects_only_recent_frames_by_since_and_limit() {
         let ctx = socket_ctx();
         {
             let mut store = lock(&ctx.traffic);
@@ -525,7 +525,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모르는_연결은_에러이고_프레임이_없는_연결은_빈_목록이다() {
+    async fn unknown_connection_errors_and_frameless_connection_is_empty_list() {
         let ctx = socket_ctx();
         assert_eq!(
             call(&GetWsFrames, &ctx, json!({ "requestId": "nope" })).await,
@@ -538,7 +538,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 캡처를_켜면_초기화_스크립트를_등록하고_현재_문서에도_설치한다() {
+    async fn enabling_capture_registers_init_script_and_installs_in_current_document() {
         let browser = Arc::new(FakeBrowser {
             evaluate: Some(Ok(Value::Null)),
             ..FakeBrowser::default()
@@ -565,7 +565,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 엔진이_초기화_스크립트를_지원하지_않으면_그대로_알린다() {
+    async fn reports_as_is_when_engine_lacks_init_script_support() {
         let ctx = ToolContext::for_tests();
         assert_eq!(
             call(&WsCaptureEnable, &ctx, json!({})).await,
@@ -574,7 +574,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 캡처_목록은_래퍼_상태를_해석해_돌려준다() {
+    async fn capture_list_parses_and_returns_wrapper_state() {
         let browser = FakeBrowser {
             evaluate: Some(Ok(Value::String(
                 r#"[{"id":0,"url":"ws://a.test/ws","readyState":1,"openedAt":123,"protocols":null}]"#
@@ -595,7 +595,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn url로_보내기는_래퍼의_소켓을_찾아_보내고_상태를_그대로_전한다() {
+    async fn send_by_url_finds_wrapper_socket_sends_and_passes_on_state() {
         let browser = Arc::new(FakeBrowser {
             evaluate: Some(Ok(Value::String("ok".to_owned()))),
             ..FakeBrowser::default()
@@ -648,7 +648,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ws_send는_인자를_검증한다() {
+    async fn ws_send_validates_args() {
         let ctx = ToolContext::for_tests();
         assert_eq!(
             call(&WsSend, &ctx, json!({ "payload": "hi" })).await,
@@ -681,7 +681,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capture_id로_보내면_페이지에서_표현식을_실행한다() {
+    async fn sending_by_capture_id_runs_expression_in_page() {
         let browser = Arc::new(FakeBrowser {
             evaluate: Some(Ok(json!("ok"))),
             ..FakeBrowser::default()
@@ -701,7 +701,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 페이지가_ok가_아닌_답을_주면_실패로_알린다() {
+    async fn reports_failure_when_page_answers_other_than_ok() {
         let answer = |value: Result<Value, String>| async move {
             let ctx = ctx_with(Arc::new(FakeBrowser {
                 evaluate: Some(value),
@@ -744,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn 열린_소켓이면_ok를_반환하는_표현식을_만든다_텍스트() {
+    fn builds_expression_returning_ok_for_open_socket_text() {
         let payload = r#"{"move":[1,2]}"#;
         let expr = build_send_expression(0, payload, false);
         assert!(expr.contains("e.ws.send("));
@@ -753,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn 페이로드의_따옴표와_특수문자는_json_stringify로_이스케이프된다() {
+    fn payload_quotes_and_special_chars_are_escaped_with_json_stringify() {
         let expr = build_send_expression(1, "say \"hi\" \\ & newline\n", false);
         // JSON.stringify('say "hi" \\ & newline\n')
         assert!(expr.contains(r#""say \"hi\" \\ & newline\n""#));
@@ -761,26 +761,26 @@ mod tests {
     }
 
     #[test]
-    fn 바이너리_경로는_base64를_uint8array로_바꾸는_코드를_포함한다() {
+    fn binary_path_includes_code_converting_base64_to_uint8array() {
         let expr = build_send_expression(0, "AAECAwQ=", true);
         assert!(expr.contains(r#"atob("AAECAwQ=")"#));
         assert!(expr.contains("Uint8Array"));
     }
 
     #[test]
-    fn 닫힌_소켓이면_not_open을_반환하는_표현식이다() {
+    fn expression_returns_not_open_for_closed_socket() {
         let expr = build_send_expression(0, "x", false);
         assert_eq!(eval_result(&expr, &[3]), "not-open:3");
     }
 
     #[test]
-    fn 없는_capture_id면_no_such_capture를_반환하는_표현식이다() {
+    fn expression_returns_no_such_capture_for_missing_capture_id() {
         let expr = build_send_expression(5, "x", false);
         assert_eq!(eval_result(&expr, &[1]), "no-such-capture");
     }
 
     #[test]
-    fn 표현식은_타입스크립트가_만드는_것과_글자까지_같다() {
+    fn expression_matches_typescript_output_character_for_character() {
         // What buildSendExpression(2, 'a"b', false) returns in node.
         assert_eq!(
             build_send_expression(2, "a\"b", false),

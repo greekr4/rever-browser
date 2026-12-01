@@ -42,12 +42,12 @@ mod tests {
     // --- scan-mode.test.ts ---
 
     #[test]
-    fn 기본은_무장_해제() {
+    fn disarmed_by_default() {
         assert!(!ScanModeStore::new().consume());
     }
 
     #[test]
-    fn arm_후_consume는_한_번만_true() {
+    fn consume_after_arm_is_true_only_once() {
         let mut store = ScanModeStore::new();
         store.arm(|_| {});
         assert!(store.consume());
@@ -57,7 +57,7 @@ mod tests {
     // --- not covered by scan-mode.test.ts ---
 
     #[test]
-    fn arm은_도구_프로필을_reverse로_바꾼다() {
+    fn arm_switches_tool_profile_to_reverse() {
         let mut store = ScanModeStore::new();
         let mut requested = Vec::new();
         store.arm(|profile| requested.push(profile.to_owned()));

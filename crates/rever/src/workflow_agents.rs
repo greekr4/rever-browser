@@ -62,6 +62,7 @@ fn provider(name: &str) -> Option<ApiProvider> {
         "openai" => ApiProvider::Openai,
         "grok" => ApiProvider::Grok,
         "glm" => ApiProvider::Glm,
+        "deepseek" => ApiProvider::Deepseek,
         _ => return None,
     })
 }
@@ -195,7 +196,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 답의_조각을_차례로_넘기고_턴이_끝나면_성공한다() {
+    async fn passes_answer_chunks_in_order_and_succeeds_at_turn_end() {
         let events = vec![
             AgentEvent::Text("안".into()),
             AgentEvent::Text("녕".into()),
@@ -208,13 +209,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 에이전트가_실패하면_그_이유로_끝난다() {
+    async fn ends_with_reason_when_agent_fails() {
         let events = vec![AgentEvent::Failed("키가 없습니다".into())];
         assert_eq!(prompt(events).await.0, Err("키가 없습니다".to_owned()));
     }
 
     #[tokio::test]
-    async fn 프롬프트는_에이전트에게_그대로_보낸다() {
+    async fn sends_prompt_to_agent_unchanged() {
         let (mut session, sent) = session(vec![AgentEvent::Done]);
         run_prompt(&mut session, "요약해 줘", &mut |_| {})
             .await
@@ -223,7 +224,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 권한을_묻는_요청은_물어볼_사람이_없어_취소로_답한다() {
+    async fn answers_permission_request_with_cancel_as_nobody_can_be_asked() {
         let answered = Arc::new(Mutex::new(None));
         let ask = PermissionAsk {
             request: json!({}),
@@ -241,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn 답_조각은_실행기가_읽는_세션_알림_모양이다() {
+    fn answer_chunk_has_session_notification_shape_runner_reads() {
         let update = &answer_chunk("x")["update"];
         assert_eq!(
             (
@@ -253,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn 키를_쓰는_제공자가_아니면_키가_없는_것으로_본다() {
+    fn provider_not_using_keys_counts_as_having_no_key() {
         let agents = WorkflowAgents::new(None, None);
         assert!(!agents.has_api_key("claude-code"));
     }

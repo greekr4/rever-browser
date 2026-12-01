@@ -60,7 +60,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 간격마다_rever_pulse를_보내고_멈추면_더_보내지_않는다() {
+    fn sends_rever_pulse_each_interval_and_stops_after_stop() {
         let mut seen: Vec<String> = Vec::new();
         let mut pulse = TurnPulse::start("grok:1", 0, 15_000);
         let mut advance_to = |pulse: &mut TurnPulse, now_ms: u64| {

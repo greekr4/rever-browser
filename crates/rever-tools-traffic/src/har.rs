@@ -502,7 +502,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 캡처가_없으면_빈_har을_돌려준다() {
+    async fn returns_empty_har_when_nothing_captured() {
         let ctx = ToolContext::for_tests();
         assert_eq!(
             call(&HarExport, &ctx, json!({})).await.unwrap(),
@@ -520,7 +520,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 요청_하나를_har_1_2_항목으로_내보낸다() {
+    async fn exports_one_request_as_a_har_1_2_entry() {
         let ctx = ToolContext::for_tests();
         let mut patch = request(
             "1",
@@ -610,7 +610,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 끝나지_않은_요청과_빈_필드는_har의_기본값으로_채운다() {
+    async fn fills_unfinished_requests_and_empty_fields_with_har_defaults() {
         let ctx = ToolContext::for_tests();
         put(
             &ctx,
@@ -635,7 +635,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn content_type이_없으면_post_본문을_octet_stream으로_적는다() {
+    async fn writes_post_body_as_octet_stream_without_content_type() {
         let ctx = ToolContext::for_tests();
         let mut patch = request("1", "https://a.test/", "POST", "XHR");
         patch.request_post_data = Some("a=1".to_owned());
@@ -660,7 +660,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 주소를_해석할_수_없는_항목은_건너뛰고_개수를_적는다() {
+    async fn skips_entries_with_unparsable_urls_and_writes_the_count() {
         let ctx = ToolContext::for_tests();
         put(&ctx, request("1", "https://a.test/ok", "GET", "XHR"), 1000);
         put(&ctx, request("2", "", "GET", "Other"), 2000);
@@ -676,7 +676,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 본문은_옵션에_따라_빼고_base64와_잘림을_표시한다() {
+    async fn omits_bodies_per_option_and_marks_base64_and_truncation() {
         let ctx = ToolContext::for_tests();
         let mut binary = request("bin", "https://a.test/img", "GET", "Image");
         binary.response_body = Some("iVBORw==".to_owned());
@@ -709,7 +709,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host와_limit로_내보낼_항목을_고른다() {
+    async fn selects_entries_to_export_by_host_and_limit() {
         let ctx = ToolContext::for_tests();
         put(&ctx, request("1", "https://a.test/1", "GET", "XHR"), 1000);
         put(&ctx, request("2", "https://b.test/2", "GET", "XHR"), 2000);
@@ -732,7 +732,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn before_커서는_경계_항목과_같은_밀리초의_더_새_항목을_뺀다() {
+    async fn before_cursor_excludes_boundary_and_newer_entries_in_same_ms() {
         let ctx = ToolContext::for_tests();
         put(
             &ctx,
@@ -770,7 +770,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sse_한도를_넘으면_최신_항목만_남기고_커서로_나머지를_이어_받는다() {
+    async fn over_sse_limit_keeps_newest_entries_and_pages_rest_by_cursor() {
         let ctx = ToolContext::for_tests();
         // 8 entries of ~200KB each: 1.6MB against the 900KB bound. Two share a
         // millisecond, so paging needs the id half of the cursor too.
@@ -824,7 +824,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 잘린_응답의_키_순서는_entries_뒤에_커서_필드가_온다() {
+    async fn truncated_response_puts_cursor_fields_after_entries() {
         let ctx = ToolContext::for_tests();
         for n in 0..6_u64 {
             let mut patch = request(
@@ -863,7 +863,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 항목_하나로도_한도를_넘으면_에러를_돌려준다() {
+    async fn returns_error_when_a_single_entry_exceeds_the_limit() {
         let ctx = ToolContext::for_tests();
         put(&ctx, huge_request(), 2000);
         let error = call(&HarExport, &ctx, json!({})).await.unwrap_err();
@@ -877,7 +877,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 가장_새_항목이_한도를_넘으면_에러이고_커서로_그_뒤를_받을_수_있다() {
+    async fn newest_entry_over_limit_errors_and_cursor_fetches_the_rest() {
         let ctx = ToolContext::for_tests();
         put(
             &ctx,
@@ -901,7 +901,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 오래된_항목이_한도를_넘으면_그_앞까지만_내보내고_커서를_준다() {
+    async fn old_entry_over_limit_exports_up_to_it_and_gives_cursor() {
         let ctx = ToolContext::for_tests();
         put(&ctx, huge_request(), 1000);
         put(
@@ -917,7 +917,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn date가_표현할_수_없는_시각은_자바스크립트와_같은_에러다() {
+    async fn time_beyond_date_range_gives_same_error_as_javascript() {
         let ctx = ToolContext::for_tests();
         put(
             &ctx,
@@ -931,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn 가져오기_id는_라벨에서_허용_문자만_24자까지_쓴다() {
+    fn import_id_uses_up_to_24_allowed_chars_from_label() {
         assert_eq!(import_id(Some("my import/01!"), 0), "myimport01");
         assert_eq!(import_id(Some("a_b-C"), 0), "a_b-C");
         assert_eq!(import_id(Some(&"x".repeat(40)), 0), "x".repeat(24));
@@ -942,7 +942,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자를_36진수로_쓴다() {
+    fn writes_numbers_in_base_36() {
         assert_eq!(to_base36(0), "0");
         assert_eq!(to_base36(35), "z");
         assert_eq!(to_base36(36), "10");
@@ -972,7 +972,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn path가_없거나_상대_경로거나_파일이_없으면_에러다() {
+    async fn missing_relative_or_nonexistent_path_is_an_error() {
         let ctx = ToolContext::for_tests();
         let no_path = Err("pass path (absolute .har file) or clear=true".to_owned());
         assert_eq!(call(&ImportHar, &ctx, json!({})).await, no_path);
@@ -1011,7 +1011,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn json이_아니거나_har이_아니면_이유를_알린다() {
+    async fn reports_reason_when_not_json_or_not_har() {
         let ctx = ToolContext::for_tests();
         let text = TempFile::new("not-json.har", b"<html>");
         let error = call(&ImportHar, &ctx, json!({ "path": text.path() }))
@@ -1028,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn 짝_없는_서로게이트_이스케이프만_fffd로_바꾼다() {
+    fn replaces_only_lone_surrogate_escapes_with_fffd() {
         let fixed = |json: &str| {
             let mut bytes = json.as_bytes().to_vec();
             replace_lone_surrogate_escapes(&mut bytes);
@@ -1052,7 +1052,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 짝_없는_서로게이트가_든_har도_json_parse처럼_가져온다() {
+    async fn imports_har_with_lone_surrogates_like_json_parse() {
         let ctx = ToolContext::for_tests();
         // What Python's json.dumps writes for text decoded with surrogateescape.
         let file = TempFile::new(
@@ -1079,7 +1079,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 한도보다_큰_파일은_읽지_않고_거절한다() {
+    async fn rejects_file_over_limit_without_reading_it() {
         let ctx = ToolContext::for_tests();
         let big = TempFile::new("big.har", b"");
         // Sparse: only the length matters, the file is never read.
@@ -1111,7 +1111,7 @@ mod tests {
     } }"#;
 
     #[tokio::test]
-    async fn har을_가져와_요약을_돌려주고_가져온_항목을_조회할_수_있다() {
+    async fn imports_har_returns_summary_and_imported_entries_are_queryable() {
         let ctx = ToolContext::for_tests();
         let file = TempFile::new("sample.har", SAMPLE_HAR.as_bytes());
         let text = call(
@@ -1170,7 +1170,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 시각과_제작자가_없는_har은_null로_적는다() {
+    async fn writes_null_for_har_without_times_and_creator() {
         let ctx = ToolContext::for_tests();
         let file = TempFile::new(
             "bare.har",
@@ -1190,7 +1190,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear는_가져온_항목을_모두_지우고_개수를_알린다() {
+    async fn clear_removes_all_imported_entries_and_reports_count() {
         let ctx = ToolContext::for_tests();
         let file = TempFile::new("clear.har", SAMPLE_HAR.as_bytes());
         call(&ImportHar, &ctx, json!({ "path": file.path() }))

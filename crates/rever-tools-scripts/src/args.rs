@@ -148,7 +148,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 없는_선택_인자는_none이고_null은_거절한다() {
+    fn missing_optional_arg_is_none_and_null_is_rejected() {
         let value = json!({ "host": null });
         let args = Args::new("t", &value).unwrap();
         assert_eq!(args.opt_str("missing"), Ok(None));
@@ -162,14 +162,14 @@ mod tests {
     }
 
     #[test]
-    fn 인자_객체가_없으면_빈_객체로_읽고_객체가_아니면_거절한다() {
+    fn missing_args_read_as_empty_object_and_non_object_is_rejected() {
         assert_eq!(Args::new("t", &Value::Null).unwrap().opt_str("a"), Ok(None));
         assert!(Args::new("t", &json!([1])).is_err());
         assert!(Args::new("t", &json!("x")).is_err());
     }
 
     #[test]
-    fn 필수_인자가_없으면_거절한다() {
+    fn rejects_missing_required_arg() {
         let value = json!({});
         let args = Args::new("t", &value).unwrap();
         assert!(
@@ -182,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn 정수는_범위와_정수_여부를_확인한다() {
+    fn integer_checks_range_and_integrality() {
         let value = json!({ "a": 5, "b": 5.0, "c": 5.5, "d": 0, "e": 201, "f": "5", "g": -1, "h": 1e300, "i": MAX_SAFE_INTEGER, "j": MAX_SAFE_INTEGER + 1 });
         let args = Args::new("t", &value).unwrap();
         assert_eq!(args.opt_int("a", 1, Some(200)), Ok(Some(5)));
@@ -203,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn 열거형과_문자열_배열과_불리언을_확인한다() {
+    fn checks_enums_string_arrays_and_booleans() {
         let value = json!({ "action": "stop", "bad": "pause", "types": ["click", "submit"], "mixed": ["a", 1], "flag": true, "n": 1.5 });
         let args = Args::new("t", &value).unwrap();
         assert_eq!(args.enumeration("action", &["start", "stop"]), Ok("stop"));

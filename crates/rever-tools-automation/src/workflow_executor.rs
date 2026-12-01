@@ -763,7 +763,7 @@ mod tests {
     use crate::test_support::{Echo, FakeBrowser, TestContext, context, context_on, registry_with};
 
     #[tokio::test]
-    async fn 떼어_낸_실행은_진행_중인_실행을_끊지_않는다() {
+    async fn detached_run_does_not_cancel_running_run() {
         let ctx = context();
         registry_with(&ctx, |registry| registry.register(Echo("echo")));
         // 워크플로 패널의 실행이 진행 중인 상태.
@@ -785,7 +785,7 @@ mod tests {
     // --- ported from workflow-executor.test.ts ---
 
     #[test]
-    fn 빈_문자열이_아니라_원본_플레이스홀더를_남긴다_미해결_변수() {
+    fn unresolved_variable_keeps_original_placeholder_not_empty_string() {
         assert_eq!(
             substitute(&json!({ "q": "hello {{missing}}" }), &vars(json!({}))),
             json!({ "q": "hello {{missing}}" })
@@ -793,7 +793,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열_전체가_플레이스홀더면_값의_타입을_보존한다() {
+    fn whole_string_placeholder_keeps_value_type() {
         assert_eq!(
             substitute(&json!({ "limit": "{{n}}" }), &vars(json!({ "n": 5 }))),
             json!({ "limit": 5 })
@@ -808,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열_중간에_있으면_문자열로_보간한다() {
+    fn interpolates_as_string_when_inside_a_string() {
         assert_eq!(
             substitute(
                 &json!({ "q": "search: {{term}}!" }),
@@ -819,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn 점_표기로_중첩_필드를_읽는다() {
+    fn reads_nested_fields_with_dot_notation() {
         let vars = vars(json!({ "ai": { "title": "Acme", "tags": ["a", "b"] } }));
         assert_eq!(
             substitute(&json!({ "t": "{{ai.title}}" }), &vars),
@@ -832,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn 객체를_문자열에_보간하면_json으로_직렬화한다() {
+    fn interpolating_object_into_string_serializes_it_as_json() {
         assert_eq!(
             substitute(
                 &json!({ "body": "payload={{obj}}" }),
@@ -843,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn 배열과_중첩_객체를_재귀적으로_처리한다() {
+    fn handles_arrays_and_nested_objects_recursively() {
         let out = substitute(
             &json!({ "list": ["{{a}}", { "deep": "{{a}}" }] }),
             &vars(json!({ "a": "x" })),
@@ -852,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열이_아닌_값은_그대로_둔다() {
+    fn leaves_non_string_values_unchanged() {
         assert_eq!(
             substitute(&json!({ "n": 1, "b": true, "z": null }), &vars(json!({}))),
             json!({ "n": 1, "b": true, "z": null })
@@ -860,24 +860,24 @@ mod tests {
     }
 
     #[test]
-    fn json_펜스를_벗겨낸다() {
+    fn strips_json_fence() {
         assert_eq!(strip_fences("```json\n{\"a\":1}\n```"), "{\"a\":1}");
     }
 
     #[test]
-    fn 언어_표기_없는_펜스도_벗겨낸다() {
+    fn strips_fence_without_language_tag() {
         assert_eq!(strip_fences("```\n{\"a\":1}\n```"), "{\"a\":1}");
     }
 
     #[test]
-    fn 펜스가_없으면_트림만_한다() {
+    fn only_trims_without_fence() {
         assert_eq!(strip_fences("  {\"a\":1}  "), "{\"a\":1}");
     }
 
     // --- not covered by the TypeScript tests ---
 
     #[test]
-    fn 플레이스홀더의_경계_사례는_자바스크립트와_같다() {
+    fn placeholder_edge_cases_match_javascript() {
         // Expected values are what substitute() returns under bun.
         let vars = vars(json!({ "n": null, "f": 5.0, "list": ["a", "b"], "s": "text", "a-b": 1 }));
         let run = |text: &str| substitute(&json!(text), &vars);
@@ -897,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn 펜스는_대소문자를_가리지_않고_앞뒤_글은_버린다() {
+    fn fence_is_case_insensitive_and_drops_surrounding_text() {
         assert_eq!(strip_fences("Here:\n```JSON\n[1]\n```\nDone"), "[1]");
         assert_eq!(strip_fences("```json{\"a\":1}```"), "{\"a\":1}");
         assert_eq!(strip_fences("``` not closed"), "``` not closed");
@@ -927,7 +927,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 스텝을_순서대로_실행하고_진행_상황을_알린다() {
+    async fn runs_steps_in_order_and_reports_progress() {
         let ctx = with_tools();
         let steps = [
             step("echo", json!({ "a": 1 })),
@@ -959,7 +959,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 첫_실패에서_멈추고_에러_결과를_남긴다() {
+    async fn stops_at_first_failure_and_keeps_error_result() {
         let ctx = with_tools();
         let steps = [
             step("echo", json!({})),
@@ -975,7 +975,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_as로_저장한_결과를_다음_스텝이_쓴다() {
+    async fn next_step_uses_result_saved_with_save_as() {
         let ctx = with_tools();
         let mut first = step("echo", json!({ "q": 1 }));
         first.save_as = Some("r".to_owned());
@@ -994,7 +994,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모르는_도구와_연결_안_된_레지스트리는_스텝_에러가_된다() {
+    async fn unknown_tool_and_unconnected_registry_become_step_errors() {
         let ctx = with_tools();
         let (results, _) = run(&ctx, &[step("nope", json!({}))]).await;
         assert_eq!(
@@ -1013,7 +1013,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn wait_for는_요소가_나타날_때까지_기다린다() {
+    async fn wait_for_waits_until_element_appears() {
         // Not there, then an error mid-navigation, then there.
         let browser = FakeBrowser::new(Ok(json!(true)))
             .then(Ok(json!(false)))
@@ -1041,7 +1041,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn wait_for가_시간_안에_안_나타나면_스텝이_실패한다() {
+    async fn step_fails_when_wait_for_element_does_not_appear_in_time() {
         let ctx = context_on(FakeBrowser::new(Ok(json!(false))));
         registry_with(&ctx, |registry| registry.register(Echo("echo")));
         let mut waiting = step("echo", json!({}));
@@ -1072,7 +1072,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn delay만큼_쉬고_나서_실행한다() {
+    async fn runs_after_pausing_for_delay() {
         let ctx = with_tools();
         let mut slow = step("echo", json!({}));
         slow.delay = Some(350.0);
@@ -1093,7 +1093,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 취소하면_기다리는_중에도_멈춘다() {
+    async fn cancel_stops_even_while_waiting() {
         let ctx = with_tools();
         let mut slow = step("echo", json!({}));
         slow.delay = Some(60_000.0);
@@ -1112,7 +1112,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 새_실행은_진행_중인_실행을_밀어낸다() {
+    async fn new_run_supersedes_running_run() {
         let ctx = with_tools();
         let mut slow = step("echo", json!({ "first": true }));
         slow.delay = Some(1_000.0);
@@ -1128,7 +1128,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 터무니없는_대기_시간에도_패닉하지_않는다() {
+    async fn does_not_panic_on_absurd_wait_times() {
         let ctx = context_on(FakeBrowser::new(Ok(json!(false))));
         registry_with(&ctx, |registry| registry.register(Echo("echo")));
         let mut forever = step("echo", json!({}));
@@ -1147,7 +1147,7 @@ mod tests {
     }
 
     #[test]
-    fn 스텝은_camel_case_json에서_읽고_입력이_없으면_빈_객체다() {
+    fn step_reads_camel_case_json_and_missing_input_is_empty_object() {
         let step: RunStep = serde_json::from_value(json!({
             "tool": "t", "waitFor": "#a", "delay": 5, "waitTimeout": 100, "saveAs": "r"
         }))
@@ -1241,7 +1241,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ai_스텝은_에이전트의_답을_모아_결과와_변수로_쓴다() {
+    async fn ai_step_collects_agent_reply_into_result_and_variable() {
         let other = json!({ "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "hm" } } });
         let image = json!({ "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "image" } } });
         let agents = FakeAgents::replying(vec![Ok(vec![
@@ -1272,7 +1272,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ai_스텝의_json_답은_펜스를_벗겨_값으로_저장한다() {
+    async fn ai_step_json_reply_is_saved_as_value_with_fences_stripped() {
         let agents = FakeAgents::replying(vec![
             Ok(vec![chunk("```json\n{\"title\":\"Acme\",\"n\":2}\n```")]),
             Ok(vec![chunk("[1]")]),
@@ -1306,7 +1306,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ai_스텝의_실패는_스텝_에러가_되고_세션은_닫힌다() {
+    async fn ai_step_failure_becomes_step_error_and_session_closes() {
         let not_json = "가".repeat(250);
         let cases: Vec<(Value, Result<Vec<Value>, String>, String)> = vec![
             (
@@ -1356,7 +1356,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ai_스텝의_에이전트는_요청과_설정된_키로_고른다() {
+    async fn ai_step_picks_agent_by_request_and_configured_keys() {
         let keyed = Arc::new(FakeAgents {
             keys: vec!["grok", "openai"],
             ..FakeAgents::default()
@@ -1397,7 +1397,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 에이전트가_연결되지_않았으면_ai_스텝만_실패한다() {
+    async fn only_ai_step_fails_when_no_agent_is_connected() {
         let ctx = with_tools();
         let steps = [
             step("echo", json!({})),
@@ -1429,7 +1429,7 @@ mod tests {
     }
 
     #[test]
-    fn 조건은_마지막_결과의_출력이나_에러를_본다() {
+    fn condition_checks_output_or_error_of_last_result() {
         let good = outcome(" all fine \n", false);
         let bad = outcome("HTTP 500", true);
         let check =
@@ -1469,7 +1469,7 @@ mod tests {
     }
 
     #[test]
-    fn matches_조건은_자바스크립트_정규식으로_읽는다() {
+    fn matches_condition_reads_javascript_regex() {
         // Expected values are what evalCond answers under bun.
         let check = |value: &str, text: &str| {
             eval_cond(
@@ -1507,7 +1507,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 파이프라인은_마지막_결과에_따라_가지를_고른다() {
+    async fn pipeline_picks_branch_by_last_result() {
         let ctx = with_tools();
         let nodes = pipeline(json!([
             { "id": "a", "type": "tool", "tool": "echo", "input": { "fail": true } },
@@ -1542,7 +1542,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 파이프라인의_호출_실패도_에러_결과로_가지에_쓰인다() {
+    async fn pipeline_call_failure_also_feeds_branch_as_error_result() {
         // No registry connected: the call itself fails.
         let ctx = context();
         let nodes = pipeline(json!([
@@ -1563,7 +1563,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 취소된_파이프라인은_다음_노드를_실행하지_않는다() {
+    async fn cancelled_pipeline_does_not_run_next_node() {
         let ctx = with_tools();
         let nodes = pipeline(json!([
             { "id": "a", "type": "tool", "tool": "echo", "input": {} },

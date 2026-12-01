@@ -43,7 +43,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn 빈_파이프라인을_만든다() {
+    fn creates_empty_pipeline() {
         let workflow = create();
         assert!(workflow.id.starts_with('w'));
         assert_eq!(workflow.kind, "pipeline");
@@ -53,7 +53,7 @@ mod tests {
     }
 
     #[test]
-    fn 목록에는_동작_버튼이_없다() {
+    fn list_has_no_action_button() {
         let kind = kind();
         assert_eq!(kind.id, "pipeline");
         assert_eq!(kind.label, "Pipeline");

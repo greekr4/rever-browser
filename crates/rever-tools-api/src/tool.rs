@@ -441,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn 등록한_도구를_이름으로_찾아_호출한다() {
+    fn finds_registered_tool_by_name_and_calls_it() {
         let mut registry = ToolRegistry::default();
         registry.register(Echo("first"));
         registry.register(Echo("second"));
@@ -458,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_이름으로_다시_등록하면_나중_것이_남는다() {
+    fn re_registering_same_name_keeps_the_later_one() {
         let mut registry = ToolRegistry::default();
         registry.register(Echo("same"));
         registry.register(Echo("same"));
@@ -466,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn 상태는_타입마다_하나이고_호출_사이에_유지된다() {
+    fn state_is_one_per_type_and_persists_across_calls() {
         #[derive(Default)]
         struct Counter(AtomicUsize);
         #[derive(Default)]
@@ -480,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn 엔진이_구현하지_않은_동작은_지원하지_않는다고_알린다() {
+    fn reports_unsupported_for_actions_engine_does_not_implement() {
         let error = now(NoBrowser.evaluate("1 + 1")).unwrap_err();
         assert_eq!(error, unsupported("evaluate"));
         assert!(now(NoBrowser.cookies("https://a.test/")).is_err());

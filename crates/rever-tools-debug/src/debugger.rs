@@ -609,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn 글롭은_자바스크립트와_같은_정규식_소스로_바뀐다() {
+    fn glob_converts_to_same_regex_source_as_javascript() {
         // Expected values are what globToRegex returns in bun.
         for (glob, regex) in [
             ("*/main.*.js", r".*/main\..*\.js"),
@@ -626,7 +626,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bp_add는_엔진에_정규식과_위치를_넘기고_목록에_기록한다() {
+    async fn bp_add_passes_regex_and_location_to_engine_and_records_it() {
         let (engine, context) = context(FakeEngine::default());
         let args = json!({ "urlGlob": "*/main.js", "line": 10, "column": 4, "condition": "x > 1" });
         let text = call(&BpAdd, &context, args).await.unwrap();
@@ -663,7 +663,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bp_add는_열과_빈_조건을_엔진에_보내지_않지만_빈_조건은_기록에_남긴다() {
+    async fn bp_add_sends_no_column_or_empty_condition_but_records_empty_condition() {
         let (engine, context) = context(FakeEngine::default());
         let args = json!({ "urlGlob": "a.js", "line": 0, "condition": "" });
         call(&BpAdd, &context, args).await.unwrap();
@@ -684,7 +684,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bp_add는_엔진이_실패하면_아무것도_기록하지_않는다() {
+    async fn bp_add_records_nothing_when_engine_fails() {
         let (_, context) = context(FakeEngine {
             fail: Some("Debugger agent is not enabled"),
             ..FakeEngine::default()
@@ -698,7 +698,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bp_add는_인자가_틀리면_엔진을_부르지_않는다() {
+    async fn bp_add_does_not_call_engine_on_invalid_args() {
         let (engine, context) = context(FakeEngine::default());
         let error = call(&BpAdd, &context, json!({ "urlGlob": "a.js", "line": -1 }))
             .await
@@ -710,7 +710,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bp_list는_없는_필드를_빼고_추가한_순서대로_보여준다() {
+    async fn bp_list_omits_absent_fields_and_shows_insertion_order() {
         let context = ToolContext::for_tests();
         assert_eq!(call(&BpList, &context, json!({})).await.unwrap(), "[]");
 
@@ -728,7 +728,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bp_remove는_엔진의_id로_지우고_목록에서_뺀다() {
+    async fn bp_remove_deletes_by_engine_id_and_drops_from_list() {
         let (engine, context) = context(FakeEngine::default());
         let state = context.state::<DebugState>();
         state.add_breakpoint(entry("a"));
@@ -749,7 +749,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bp_remove는_엔진이_실패해도_목록에서는_이미_뺀다() {
+    async fn bp_remove_drops_from_list_even_when_engine_fails() {
         let (_, context) = context(FakeEngine {
             fail: Some("No breakpoint with given id"),
             ..FakeEngine::default()
@@ -764,7 +764,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 대상_페이지가_없으면_상태를_건드리기_전에_알린다() {
+    async fn without_target_page_reports_before_touching_state() {
         let (engine, context) = context(FakeEngine {
             detached: true,
             ..FakeEngine::default()
@@ -800,7 +800,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bp_status는_멈추지_않았으면_paused_false만_돌려준다() {
+    async fn bp_status_returns_only_paused_false_when_not_paused() {
         let context = ToolContext::for_tests();
         assert_eq!(
             call(&BpStatus, &context, json!({})).await.unwrap(),
@@ -809,7 +809,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bp_status는_위에서_다섯_프레임만_요약한다() {
+    async fn bp_status_summarizes_only_top_five_frames() {
         let context = ToolContext::for_tests();
         let state = context.state::<DebugState>();
         state.set_paused(Some(paused(7)));
@@ -840,7 +840,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bp_status의_출력은_키_순서까지_타입스크립트와_같다() {
+    async fn bp_status_output_matches_typescript_down_to_key_order() {
         let context = ToolContext::for_tests();
         context.state::<DebugState>().set_paused(Some(paused(1)));
         assert_eq!(
@@ -850,7 +850,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bp_status는_빈_설명은_그대로_두고_없는_설명만_물음표로_바꾼다() {
+    async fn bp_status_keeps_empty_description_and_shows_question_mark_if_missing() {
         // `??` only replaces a missing description: the TypeScript printed
         // "local: " for an empty one (bun).
         let context = ToolContext::for_tests();
@@ -875,7 +875,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 엔진이_실수로_돌려준_수도_자바스크립트처럼_출력한다() {
+    async fn prints_numbers_engine_returns_as_floats_like_javascript() {
         // An engine may hand every number over as a double; the TypeScript printed
         // 1000 and 1e+21 for these (bun), never 1000.0 or 1e21.
         struct Doubles;
@@ -928,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn 멈춤_상태는_빠진_필드가_있는_cdp_이벤트도_읽는다() {
+    fn paused_state_reads_cdp_events_with_missing_fields() {
         let state: PausedState =
             serde_json::from_value(json!({ "callFrames": [{ "scopeChain": [{}] }] })).unwrap();
         assert_eq!(state.reason, "");
@@ -945,7 +945,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 재개와_스텝은_엔진을_부르고_정해진_문구를_돌려준다() {
+    async fn resume_and_step_call_engine_and_return_fixed_text() {
         let (engine, context) = context(FakeEngine::default());
         assert_eq!(
             call(&BpResume, &context, json!({})).await,
@@ -970,7 +970,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 재개와_스텝은_엔진의_에러_문구를_그대로_돌려준다() {
+    async fn resume_and_step_return_engine_error_message_as_is() {
         let (_, context) = context(FakeEngine {
             fail: Some("Can only perform operation while paused."),
             ..FakeEngine::default()
@@ -985,7 +985,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bp_eval_in_frame은_멈춘_프레임의_id로_평가한_값을_출력한다() {
+    async fn bp_eval_in_frame_prints_value_evaluated_by_paused_frame_id() {
         let (engine, context) = context(FakeEngine {
             eval: FrameEval {
                 value: Some(json!({ "key": "abc", "n": [1, 2] })),
@@ -1004,7 +1004,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bp_eval_in_frame은_값이_없으면_설명을_null_값은_null을_출력한다() {
+    async fn bp_eval_in_frame_prints_description_without_value_and_null_for_null() {
         async fn eval(result: FrameEval) -> Result<String, String> {
             let (_, context) = context(FakeEngine {
                 eval: result,
@@ -1049,7 +1049,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bp_eval_in_frame은_멈추지_않았거나_프레임이_없으면_엔진을_부르지_않는다() {
+    async fn bp_eval_in_frame_skips_engine_when_not_paused_or_frame_missing() {
         let (engine, context) = context(FakeEngine::default());
         let args = json!({ "frameIndex": 0, "expression": "x" });
         assert_eq!(
@@ -1072,7 +1072,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 엔진을_꽂지_않으면_엔진이_필요한_동작은_지원하지_않는다고_알린다() {
+    async fn without_engine_engine_actions_report_unsupported() {
         let context = ToolContext::for_tests();
         let state = context.state::<DebugState>();
         let not_yet = |what: &str| Err(unsupported(what));
@@ -1119,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn 상태는_호출_사이에_유지되고_없는_id를_지우면_none이다() {
+    fn state_persists_across_calls_and_removing_missing_id_is_none() {
         let context = ToolContext::for_tests();
         context.state::<DebugState>().add_breakpoint(entry("a"));
         let state = context.state::<DebugState>();

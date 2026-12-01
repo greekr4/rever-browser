@@ -26,25 +26,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rate_limit_에러에는_모델_사용_불가_안내를_덧붙인다() {
+    fn rate_limit_error_appends_model_unavailable_hint() {
         let out = format_connection_error("Internal error: API Error: Rate limit reached");
         assert!(out.contains("Rate limit reached"));
         assert!(out.contains("switch model"));
     }
 
     #[test]
-    fn enoent는_바이너리_누락_안내로_바꾼다() {
+    fn enoent_becomes_missing_binary_hint() {
         assert!(format_connection_error("spawn claude-agent-acp ENOENT").contains("not found"));
     }
 
     #[test]
-    fn 그_외_메시지는_그대로_돌려준다() {
+    fn other_messages_are_returned_as_is() {
         assert_eq!(format_connection_error("boom"), "boom");
     }
 
     // Not in the TypeScript test file: the timeout branch and the branch order.
     #[test]
-    fn timeout은_응답_지연_안내로_바꾸고_spawn이_먼저_걸린다() {
+    fn timeout_becomes_slow_response_hint_and_spawn_matches_first() {
         assert_eq!(
             format_connection_error("Request Timeout"),
             "ACP server did not respond in time."

@@ -244,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn 캡처된_요청에서_스펙을_만들고_클라이언트_소유_헤더만_버린다() {
+    fn builds_spec_from_captured_request_dropping_only_client_owned_headers() {
         let store = store_with(
             "r1",
             "https://api.example.com/v1/x",
@@ -275,19 +275,19 @@ mod tests {
     }
 
     #[test]
-    fn 알_수_없는_요청아이디는_에러() {
+    fn unknown_request_id_is_error() {
         let store = TrafficStore::default();
         assert!(build_request_spec(&store, Some("nope"), None).is_err());
     }
 
     #[test]
-    fn 요청아이디도_url도_없으면_에러() {
+    fn missing_both_request_id_and_url_is_error() {
         let store = TrafficStore::default();
         assert!(build_request_spec(&store, None, None).is_err());
     }
 
     #[test]
-    fn mods_url만_주면_빈_get_요청() {
+    fn mods_url_alone_gives_empty_get_request() {
         let store = TrafficStore::default();
         let mods = Mods {
             url: Some("https://x.test/a".to_owned()),
@@ -301,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn mods는_헤더를_대소문자_무시로_교체하고_제거한다() {
+    fn mods_replace_and_remove_headers_case_insensitively() {
         let store = store_with(
             "r1",
             "https://x.test/a",
@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn 인코딩된_마커_c2a7를_리터럴_마커로_되돌린다() {
+    fn restores_encoded_marker_c2a7_to_literal_marker() {
         let spec = RequestSpec {
             url: "https://x.test/a?q=%c2%a7".to_owned(),
             method: "GET".to_owned(),

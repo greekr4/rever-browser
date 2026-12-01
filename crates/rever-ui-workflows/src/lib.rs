@@ -50,7 +50,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 네_종류를_템플릿_매크로_파이프라인_cli_순으로_등록한다() {
+    fn registers_four_kinds_in_template_macro_pipeline_cli_order() {
         let registry = default_registry();
         let ids: Vec<&str> = registry.list().iter().map(|kind| kind.id).collect();
         assert_eq!(ids, ["template", "macro", "pipeline", "cli"]);
@@ -59,7 +59,7 @@ mod tests {
     }
 
     #[test]
-    fn 등록된_종류는_제_종류의_빈_워크플로를_만든다() {
+    fn registered_kind_creates_empty_workflow_of_its_kind() {
         let registry = default_registry();
         for kind in registry.list() {
             let workflow = (kind.create)();
@@ -70,7 +70,7 @@ mod tests {
     }
 
     #[test]
-    fn 목록에서_바로_쓰는_동작은_템플릿과_매크로에만_있다() {
+    fn only_template_and_macro_have_direct_list_action() {
         let registry = default_registry();
         let with_action: Vec<&str> = registry
             .list()

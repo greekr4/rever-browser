@@ -10,6 +10,8 @@ gpui = { workspace = true }
 rever-ui-kit = { path = "../rever-ui-kit" }
 rever-core = { path = "../rever-core" }
 rever-formats = { path = "../rever-formats" }
+# The WASM panel lists and disassembles modules with the wasm tools' helpers.
+rever-tools-scripts = { path = "../rever-tools-scripts" }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: JSON.stringify prints a stack trace's keys in the order CDP sent them.
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -23,3 +25,4 @@ path = "examples/preview.rs"
 [dev-dependencies]
 # TestAppContext: the key handling (Enter, Shift+Enter, history) is tested against a real window tree.
 gpui = { workspace = true, features = ["test-support"] }
+base64 = "0.22"

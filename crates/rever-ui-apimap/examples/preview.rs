@@ -2,7 +2,7 @@
 //!
 //! The line at the bottom shows the last request the panel asked the host to open.
 //!   REVER_PREVIEW_DOMAIN=naver.co.kr       the domain picked in the select (default: the busiest)
-//!   REVER_PREVIEW_FOCUS=api.example.com    the host drilled into (default: the ring of hosts)
+//!   REVER_PREVIEW_VIEW=flow                tree or flow (default: tree)
 //!   REVER_PREVIEW_MENU=1                   start with the domain list open
 //!   REVER_PREVIEW_EMPTY=1                  start with no traffic
 //!   REVER_THEME, REVER_LANG                as in the app
@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{Context, Entity, SharedString, Window, div, prelude::*, px};
 use rever_core::traffic::{RequestPatch, TrafficStore};
-use rever_ui_apimap::api_map_panel::{ApiMapEvent, ApiMapPanel};
+use rever_ui_apimap::api_map_panel::{ApiMapEvent, ApiMapPanel, MapView};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 
@@ -118,21 +118,26 @@ impl Preview {
             fixture_store()
         };
         let (lang, theme_mode) = (Lang::detect(), ThemeMode::from_env());
+        let view = env("REVER_PREVIEW_VIEW")
+            .as_deref()
+            .and_then(MapView::parse)
+            .unwrap_or_default();
         let panel = cx.new(|cx| {
-            let mut panel = ApiMapPanel::new(Arc::new(Mutex::new(store)), lang, theme_mode, cx);
+            let store = Arc::new(Mutex::new(store));
+            let mut panel = ApiMapPanel::new(store, view, lang, theme_mode, cx);
             if let Some(domain) = env("REVER_PREVIEW_DOMAIN") {
                 panel.select_domain(&domain, cx);
             }
-            panel.set_focus(env("REVER_PREVIEW_FOCUS"), cx);
             if env("REVER_PREVIEW_MENU").is_some() {
                 panel.toggle_menu(cx);
             }
             panel
         });
         cx.subscribe(&panel, |this, _, event: &ApiMapEvent, cx| {
-            let ApiMapEvent::OpenRequest(id) = event;
-            this.last_request = Some(id.clone().into());
-            cx.notify();
+            if let ApiMapEvent::OpenRequest(id) = event {
+                this.last_request = Some(id.clone().into());
+                cx.notify();
+            }
         })
         .detach();
         Self {

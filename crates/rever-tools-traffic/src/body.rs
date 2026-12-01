@@ -47,7 +47,7 @@ tool!(
     FetchBody,
     ToolDef::new(
         "fetch_body",
-        "Force-retrieve the response body for a captured request whose body was skipped (image/video/font/css are skipped by default) or dropped (served from cache / a service worker). Tries the body the engine still holds first, then re-fetches the URL reusing the original request headers (so auth/cookies still apply). Binary bodies are returned base64. Use when you decided after the fact that you need a body list_requests/get_request does not have.",
+        "Force-retrieve the response body for a captured request whose body was skipped (image, video, audio and font bodies are not kept) or dropped (served from cache / a service worker). Tries the body the engine still holds first, then re-fetches the URL reusing the original request headers (so auth/cookies still apply). Binary bodies are returned base64. Use when you decided after the fact that you need a body list_requests/get_request does not have.",
         schema(
             json!({
                 "requestId": { "type": "string", "description": "requestId from list_requests" }
@@ -297,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn 다시_보내면_안_되는_헤더는_접두사로_걸러낸다() {
+    fn filters_headers_unsafe_to_resend_by_prefix() {
         for name in [
             "Host",
             "content-length",
@@ -322,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn 앞_1024바이트에_nul이_있으면_바이너리로_본다() {
+    fn treats_nul_in_first_1024_bytes_as_binary() {
         assert!(looks_binary(&[b'a', 0, b'b']));
         assert!(!looks_binary(b"plain text"));
         assert!(!looks_binary(&[]));
@@ -334,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn 메서드는_fetch가_정규화하는_여섯_개만_대문자로_바꾼다() {
+    fn uppercases_only_the_six_methods_fetch_normalizes() {
         // What `new Request(url, { method }).method` gives in node.
         for (stored, sent) in [
             ("", "GET"),
@@ -355,7 +355,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch가_거절하는_메서드는_보내지_않고_같은_에러를_돌려준다() {
+    async fn methods_fetch_rejects_are_not_sent_and_return_same_error() {
         let ctx = ToolContext::for_tests();
         // Port 9 is never contacted: the method is refused first.
         for (id, method, error) in [
@@ -373,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn http와_https_주소만_다시_가져올_수_있다() {
+    fn only_http_and_https_urls_can_be_refetched() {
         assert!(is_http_url("http://a.test/"));
         assert!(is_http_url("HTTPS://a.test/"));
         assert!(!is_http_url("ws://a.test/"));
@@ -385,7 +385,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모르는_요청과_잘못된_인자는_에러다() {
+    async fn unknown_request_and_invalid_args_are_errors() {
         let ctx = ToolContext::for_tests();
         assert_eq!(
             call(&FetchBody, &ctx, json!({ "requestId": "nope" })).await,
@@ -400,7 +400,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 이미_본문이_있으면_get_request를_쓰라고_알린다() {
+    async fn says_to_use_get_request_when_body_already_stored() {
         let ctx = ToolContext::for_tests();
         let mut patch = request("1", "https://a.test/x", "GET", "XHR");
         patch.response_body = Some("hello".to_owned());
@@ -414,7 +414,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http가_아닌_주소는_다시_가져오지_않는다() {
+    async fn does_not_refetch_non_http_urls() {
         let ctx = ToolContext::for_tests();
         put(
             &ctx,
@@ -428,7 +428,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 원래_요청_헤더로_다시_가져와_텍스트_본문을_돌려준다() {
+    async fn refetches_with_original_request_headers_and_returns_text_body() {
         let (url, head) = serve_once(http_response("200 OK", "안녕 body".as_bytes()));
         let ctx = ToolContext::for_tests();
         let mut patch = request("1", &url, "GET", "Image");
@@ -464,7 +464,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 바이너리_본문은_base64로_돌려주고_원래_메서드와_상태를_유지한다() {
+    async fn returns_binary_body_as_base64_keeping_original_method_and_status() {
         let (url, head) = serve_once(http_response("404 Not Found", &[0x89, b'P', 0, 0xff]));
         let ctx = ToolContext::for_tests();
         put(&ctx, request("1", &url, "POST", "Image"), 100);
@@ -481,7 +481,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 잘못된_utf8은_대체_문자로_읽는다() {
+    async fn reads_invalid_utf8_as_replacement_characters() {
         // A stray byte, cut-off sequences, a surrogate, an overlong form and an
         // out-of-range lead byte.
         let bytes = [
@@ -499,7 +499,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 본문이_8mb를_넘으면_앞부분만_돌려주고_전체_길이를_알린다() {
+    async fn body_over_8mb_returns_only_prefix_and_reports_full_length() {
         let (url, _head) = serve_once(http_response("200 OK", &vec![b'a'; MAX_BYTES + 5]));
         let ctx = ToolContext::for_tests();
         put(&ctx, request("1", &url, "GET", "Media"), 100);
@@ -510,7 +510,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 연결할_수_없으면_에러_결과다() {
+    async fn connection_failure_is_an_error_result() {
         // Bind then drop: nothing listens on the port any more.
         let port = {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -550,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn fetch가_스스로_넣는_헤더를_같이_보낸다() {
+    fn also_sends_the_headers_fetch_adds_itself() {
         // What a server receives from Node's fetch(url, { method, headers }).
         assert_eq!(
             lines(&fetch_headers(&Headers::new(), "GET", false).unwrap()),
@@ -605,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn 헤더_값은_문자_하나를_바이트_하나로_보내고_앞뒤_공백을_뗀다() {
+    fn header_values_send_one_byte_per_char_and_trim_whitespace() {
         let headers = fetch_headers(
             &captured(&[("X-Latin", "caf\u{e9}\u{ff}"), ("x-ws", "\t\n a\tb \r\n")]),
             "GET",
@@ -619,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn 보낼_수_없는_헤더는_fetch와_같은_에러다() {
+    fn unsendable_headers_give_same_error_as_fetch() {
         let error = |name: &str, value: &str| {
             fetch_headers(&captured(&[(name, value)]), "GET", false).unwrap_err()
         };
@@ -656,7 +656,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 에러는_fetch가_확인하는_순서대로_난다() {
+    async fn errors_follow_the_order_fetch_checks_them() {
         let ctx = ToolContext::for_tests();
         let add = |id: &str, url: &str, method: &str, header: Option<(&str, &str)>| {
             let mut patch = request(id, url, method, "XHR");
@@ -696,7 +696,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 압축된_응답은_풀어서_돌려준다() {
+    async fn decompresses_compressed_responses() {
         // gzip of "zipped body", sent whether or not it was asked for.
         let gzip = base64::engine::general_purpose::STANDARD
             .decode("H4sIAAAAAAAC/6vKLChITVFIyk+pBADAE813CwAAAA==")
@@ -723,7 +723,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 본문이_중간에_끊기면_terminated_에러다() {
+    async fn body_cut_off_midway_is_terminated_error() {
         let (url, _head) = serve_once(
             b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n0123456789"
                 .to_vec(),

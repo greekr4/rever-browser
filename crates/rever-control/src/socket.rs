@@ -243,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn 도구_호출을_받아_결과를_돌려준다() {
+    fn takes_tool_call_and_returns_result() {
         let path = temp_socket("call");
         let server = serve(&path, "t0ken", echo_handler()).unwrap();
         let reply = send(
@@ -257,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn 소켓_버퍼보다_큰_응답도_끝까지_온다() {
+    fn reply_larger_than_socket_buffer_arrives_in_full() {
         // macOS marks an accepted socket non-blocking, which used to cut the
         // reply at one buffer and hang the caller.
         let path = temp_socket("big");
@@ -271,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn 살아있는_다른_서버의_소켓은_빼앗지_않는다() {
+    fn does_not_take_socket_from_other_live_server() {
         let path = temp_socket("busy");
         let first = serve(&path, "t0ken", echo_handler()).unwrap();
         let second = serve(&path, "t0ken", echo_handler());
@@ -283,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn 죽은_소켓_파일은_지우고_다시_연다() {
+    fn removes_stale_socket_file_and_listens_again() {
         let path = temp_socket("stale");
         // A crashed run leaves the file behind with nothing listening on it.
         drop(UnixListener::bind(&path).unwrap());
@@ -295,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn 토큰이_틀리면_거절한다() {
+    fn rejects_wrong_token() {
         let path = temp_socket("token");
         let server = serve(&path, "t0ken", echo_handler()).unwrap();
         let reply = send(&path, r#"{"token":"wrong","tool":"list_requests"}"#);
@@ -305,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn 소켓_파일은_소유자만_연다() {
+    fn socket_file_opens_for_owner_only() {
         let path = temp_socket("mode");
         let server = serve(&path, "t0ken", echo_handler()).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
@@ -314,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn 닫으면_소켓_파일이_사라진다() {
+    fn close_removes_socket_file() {
         let path = temp_socket("close");
         let server = serve(&path, "t0ken", echo_handler()).unwrap();
         assert!(path.exists());

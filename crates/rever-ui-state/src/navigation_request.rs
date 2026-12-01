@@ -43,12 +43,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 처음에는_대기_중인_이동이_없다() {
+    fn starts_with_no_pending_navigation() {
         assert_eq!(NavigationRequestStore::new().pending(), None);
     }
 
     #[test]
-    fn request는_url과_시각을_담고_clear는_비운다() {
+    fn request_stores_url_and_time_and_clear_empties_it() {
         let mut store = NavigationRequestStore::new();
         store.request("https://a.test", 1_000);
         assert_eq!(
@@ -63,7 +63,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_url을_다시_요청하면_시각이_달라_새_요청이_된다() {
+    fn re_requesting_same_url_is_new_request_because_time_differs() {
         let mut store = NavigationRequestStore::new();
         store.request("https://a.test", 1_000);
         let first = store.pending().cloned();
@@ -73,7 +73,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_요청은_이전_요청을_대체한다() {
+    fn new_request_replaces_previous_one() {
         let mut store = NavigationRequestStore::new();
         store.request("https://a.test", 1_000);
         store.request("https://b.test", 1_001);

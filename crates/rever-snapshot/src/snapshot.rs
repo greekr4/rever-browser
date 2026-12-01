@@ -1805,7 +1805,7 @@ mod tests {
     // --- outline ---
 
     #[test]
-    fn 역할_이름_값_상태를_한_줄씩_쓰고_조작_가능한_노드에_ref를_붙인다() {
+    fn writes_role_name_value_state_per_line_and_refs_actionable_nodes() {
         let mut page = Page::new();
         page.el(2, 3, "heading", "Shop", [0.0, 0.0, 500.0, 40.0])["properties"] =
             json!([{ "name": "level", "value": { "value": 1 } }]);
@@ -1860,7 +1860,7 @@ mod tests {
     }
 
     #[test]
-    fn 무시된_노드와_이름_없는_generic은_줄을_쓰지_않고_자식만_올린다() {
+    fn ignored_nodes_and_unnamed_generic_hoist_children_without_a_line() {
         let mut page = Page::new();
         page.el(2, 3, "button", "Ghost", [0.0, 0.0, 100.0, 40.0])["ignored"] = json!(true);
         page.el(3, 4, "button", "Inner", [0.0, 0.0, 50.0, 40.0]);
@@ -1882,7 +1882,7 @@ mod tests {
     }
 
     #[test]
-    fn 뷰포트_밖과_숨겨진_노드는_빼고_스크롤_힌트로_요약한다() {
+    fn drops_offscreen_and_hidden_nodes_and_summarizes_as_scroll_hints() {
         let mut page = Page::new();
         page.el(2, 3, "button", "Top", [0.0, 10.0, 100.0, 40.0]);
         page.el(2, 4, "button", "Below", [0.0, 1000.0, 100.0, 40.0]);
@@ -1911,7 +1911,7 @@ mod tests {
     }
 
     #[test]
-    fn full이면_걸러내지_않고_전부_쓴다() {
+    fn full_writes_everything_without_filtering() {
         let mut page = Page::new();
         page.el(2, 3, "button", "Top", [0.0, 10.0, 100.0, 40.0]);
         page.el(2, 4, "button", "Below", [0.0, 1000.0, 100.0, 40.0]);
@@ -1934,7 +1934,7 @@ mod tests {
     }
 
     #[test]
-    fn 크기가_0인_래퍼는_자식을_데리고_사라지지_않는다() {
+    fn size_0_wrapper_does_not_vanish_with_its_children() {
         let mut page = Page::new();
         page.el(2, 3, "navigation", "Menu", [0.0, 0.0, 1000.0, 0.0]);
         page.el(3, 4, "link", "Docs", [0.0, 0.0, 80.0, 30.0]);
@@ -1952,7 +1952,7 @@ mod tests {
     }
 
     #[test]
-    fn 오버레이에_덮인_컨트롤은_빠지고_숨김으로_센다() {
+    fn control_covered_by_overlay_is_dropped_and_counted_hidden() {
         let mut page = Page::new();
         page.el(2, 3, "button", "Behind", [100.0, 100.0, 100.0, 40.0]);
         page.el(2, 4, "dialog", "Sign in", [0.0, 0.0, 1000.0, 800.0]);
@@ -1975,7 +1975,7 @@ mod tests {
     }
 
     #[test]
-    fn 필터가_이유_없이_전부_지우면_필터_없이_다시_만든다() {
+    fn rebuilds_unfiltered_when_filter_drops_everything_unexplained() {
         // The container reads as hidden, so the walk never reaches the button, while
         // the button's own box is fine and the tally has nothing to report.
         let mut page = Page::new();
@@ -2003,7 +2003,7 @@ mod tests {
     }
 
     #[test]
-    fn 컨트롤이_아예_없는_페이지는_좌표_불일치로_보고하지_않는다() {
+    fn page_without_any_controls_is_not_reported_as_coordinate_mismatch() {
         let mut page = Page::new();
         page.el(2, 3, "heading", "Not found", [0.0, 0.0, 300.0, 40.0]);
 
@@ -2014,7 +2014,7 @@ mod tests {
     }
 
     #[test]
-    fn 레이아웃이_없으면_걸러내지_않는다() {
+    fn does_not_filter_without_layout() {
         let mut page = Page::new();
         page.el(2, 3, "button", "Anywhere", [0.0, 5000.0, 100.0, 40.0]);
         let mut payload = page.payload();
@@ -2036,7 +2036,7 @@ mod tests {
     // --- click scan ---
 
     #[test]
-    fn 역할_없는_클릭_대상은_clickable로_ref를_받고_안쪽_글자로_이름을_단다() {
+    fn roleless_click_target_gets_clickable_ref_named_by_inner_text() {
         let mut page = Page::new();
         page.el(2, 3, "generic", "", [0.0, 0.0, 300.0, 100.0]);
         page.el(3, 4, "generic", "", [0.0, 0.0, 300.0, 50.0]);
@@ -2064,7 +2064,7 @@ mod tests {
     }
 
     #[test]
-    fn 클릭_신호가_있어도_역할이_있는_노드는_자기_역할을_쓴다() {
+    fn node_with_a_role_keeps_its_role_despite_click_signal() {
         let mut page = Page::new();
         page.el(2, 3, "button", "Save", [0.0, 0.0, 100.0, 40.0]);
         page.el(2, 4, "image", "Product photo", [0.0, 50.0, 100.0, 100.0]);
@@ -2084,7 +2084,7 @@ mod tests {
     }
 
     #[test]
-    fn 접근성_트리에_없는_클릭_대상은_끝에_따로_쓴다() {
+    fn click_targets_missing_from_a11y_tree_are_written_at_the_end() {
         let mut page = Page::new();
         page.el(2, 3, "button", "Save", [0.0, 0.0, 100.0, 40.0]);
         page.boxed(2, 4, [0.0, 100.0, 400.0, 300.0]); // a canvas hidden from the tree
@@ -2108,7 +2108,7 @@ mod tests {
     }
 
     #[test]
-    fn 클릭_스캔을_건너뛰었으면_통계에_남긴다() {
+    fn records_skipped_click_scan_in_stats() {
         let mut page = Page::new();
         page.el(2, 3, "button", "Save", [0.0, 0.0, 100.0, 40.0]);
         page.click_skipped = true;
@@ -2127,7 +2127,7 @@ mod tests {
     // --- scroll containers ---
 
     #[test]
-    fn 스크롤_컨테이너는_역할이_없어도_ref와_남은_픽셀을_받는다() {
+    fn scroll_container_gets_ref_and_remaining_pixels_even_without_role() {
         let mut page = Page::new();
         page.el(2, 3, "generic", "", [0.0, 0.0, 300.0, 100.0]);
         page.scrolls(3, 400.0, 100.0);
@@ -2171,7 +2171,7 @@ mod tests {
     const PAY_FRAME: &str = "window.__reverSnapshot.crossFrames.get(3)";
 
     #[test]
-    fn 다른_출처_프레임은_그_문서를_따로_읽어_iframe_아래에_붙인다() {
+    fn reads_cross_origin_frame_separately_and_attaches_under_iframe() {
         let (top, inside) = page_with_foreign_frame();
         let browser = FakeBrowser::with_captures([top]);
         browser.frame_captures.lock().unwrap().push_back(inside);
@@ -2200,7 +2200,7 @@ mod tests {
     }
 
     #[test]
-    fn 읽지_못한_다른_출처_프레임은_들어가지_못한_것으로_남긴다() {
+    fn unread_cross_origin_frame_is_recorded_as_unreachable() {
         let (top, _) = page_with_foreign_frame();
         let browser = FakeBrowser::with_captures([top]);
 
@@ -2218,7 +2218,7 @@ mod tests {
     }
 
     #[test]
-    fn 프레임_안의_ref는_그_프레임에서_실행하고_좌표에_프레임_위치를_더한다() {
+    fn frame_ref_runs_in_its_frame_and_adds_frame_position_to_coords() {
         let (top, inside) = page_with_foreign_frame();
         let browser = FakeBrowser::with_captures([top])
             .with_actions([json!({ "ok": { "x": 200.0, "y": 300.0 } })]);
@@ -2250,7 +2250,7 @@ mod tests {
     // --- frames ---
 
     #[test]
-    fn 같은_출처_프레임은_iframe_아래에_이어_붙이고_못_들어간_프레임은_센다() {
+    fn attaches_same_origin_frame_under_iframe_and_counts_unreachable() {
         let mut page = Page::new();
         page.el(2, 3, "Iframe", "Pay", [0.0, 0.0, 400.0, 300.0]);
         page.frame(3, 20, "Pay doc", "https://shop.test/pay");
@@ -2287,7 +2287,7 @@ mod tests {
     }
 
     #[test]
-    fn 읽지도_못하고_줄도_없는_프레임은_끝에_적고_못_들어간_것으로_센다() {
+    fn unread_lineless_frame_is_listed_at_end_and_counted_unreachable() {
         let mut page = Page::new();
         page.el(2, 3, "button", "Save", [0.0, 0.0, 100.0, 40.0]);
         let mut payload = page.payload();
@@ -2313,7 +2313,7 @@ mod tests {
     }
 
     #[test]
-    fn 루트뿐인_프레임은_빈_프레임으로_세고_주소가_없으면_id로_부른다() {
+    fn root_only_frame_counts_as_empty_and_is_named_by_id_without_url() {
         let mut page = Page::new();
         page.boxed(2, 5, [0.0, 0.0, 400.0, 100.0]);
         page.frame(5, 30, "", "");
@@ -2343,7 +2343,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_문서의_다음_스냅샷은_새로_나타난_ref에_new를_붙인다() {
+    fn next_snapshot_of_same_document_marks_newly_appeared_refs_new() {
         let before = buttons(&[(10, "Add"), (11, "Remove")]);
         let after = buttons(&[(10, "Add"), (12, "Undo"), (11, "Remove")]);
         let browser = FakeBrowser::with_captures([before.payload(), after.payload()]);
@@ -2367,7 +2367,7 @@ mod tests {
     }
 
     #[test]
-    fn 주소가_바뀌면_new를_붙이지_않는다() {
+    fn no_new_mark_when_url_changes() {
         let before = buttons(&[(10, "Add")]);
         let mut after = buttons(&[(10, "Add"), (12, "Undo")]);
         after.url = "https://shop.test/cart".to_owned();
@@ -2381,7 +2381,7 @@ mod tests {
     }
 
     #[test]
-    fn 걸러낸_스냅샷과_전체_스냅샷은_서로_비교하지_않는다() {
+    fn filtered_and_full_snapshots_are_not_compared() {
         let page = buttons(&[(10, "Add"), (11, "Remove")]);
         let mut more = buttons(&[(10, "Add"), (11, "Remove")]);
         more.el(2, 12, "button", "Far below", [0.0, 2000.0, 100.0, 40.0]);
@@ -2401,7 +2401,7 @@ mod tests {
     // --- settle retry ---
 
     #[test]
-    fn 컨트롤이_전부_화면_밖으로_읽히면_기다렸다가_다시_읽는다() {
+    fn waits_and_rereads_when_all_controls_read_as_offscreen() {
         let unsettled = buttons(&[(10, "Add")]);
         let mut unsettled_payload = unsettled.payload();
         unsettled_payload["layout"]["documents"][0]["layout"]["bounds"][1] =
@@ -2421,7 +2421,7 @@ mod tests {
     }
 
     #[test]
-    fn 다시_읽어도_ref가_없으면_첫_결과를_돌려준다() {
+    fn returns_first_result_when_reread_still_has_no_refs() {
         let mut page = Page::new();
         page.el(2, 3, "button", "Below", [0.0, 1000.0, 100.0, 40.0]);
         let mut later = Page::new();
@@ -2435,7 +2435,7 @@ mod tests {
     }
 
     #[test]
-    fn full_스냅샷은_다시_읽지_않는다() {
+    fn full_snapshot_does_not_reread() {
         let mut page = Page::new();
         page.el(
             2,
@@ -2454,7 +2454,7 @@ mod tests {
     // --- page script calls ---
 
     #[test]
-    fn 캡처에_한도를_넘기고_ref가_가리키는_요소를_페이지에_등록한다() {
+    fn passes_limits_to_capture_and_registers_ref_elements_on_page() {
         let page = buttons(&[(10, "Add"), (11, "Remove")]);
         let browser = FakeBrowser::with_captures([page.payload()]);
         let snapshotter = snapshotter();
@@ -2488,7 +2488,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_스냅샷은_이전_ref를_버린다() {
+    fn new_snapshot_discards_previous_refs() {
         let browser = FakeBrowser::with_captures([
             buttons(&[(10, "Add"), (11, "Remove")]).payload(),
             buttons(&[(11, "Remove")]).payload(),
@@ -2503,7 +2503,7 @@ mod tests {
     }
 
     #[test]
-    fn 스크립트가_json_문자열로_답해도_읽는다() {
+    fn reads_script_reply_even_as_json_string() {
         let page = buttons(&[(10, "Add")]);
         let browser = FakeBrowser::with_captures([Value::String(page.payload().to_string())]);
 
@@ -2511,7 +2511,7 @@ mod tests {
     }
 
     #[test]
-    fn 읽을_수_없는_응답은_패닉_없이_오류로_돌려준다() {
+    fn unreadable_reply_returns_error_without_panic() {
         for bad in [
             json!("not json"),
             json!(42),
@@ -2536,7 +2536,7 @@ mod tests {
     }
 
     #[test]
-    fn 브라우저_오류는_그대로_전달한다() {
+    fn passes_browser_error_through_unchanged() {
         let browser = FakeBrowser::default();
         let error = block_on(snapshotter().take_snapshot(&browser, SnapshotOptions::default()))
             .unwrap_err();
@@ -2544,7 +2544,7 @@ mod tests {
     }
 
     #[test]
-    fn 자식_목록이_순환하거나_지나치게_깊어도_끝난다() {
+    fn finishes_even_when_child_list_cycles_or_is_too_deep() {
         let looped = json!({
             "nodes": [
                 { "nodeId": "1", "role": { "value": "RootWebArea" }, "childIds": ["2", "2", "9"] },
@@ -2581,7 +2581,7 @@ mod tests {
     }
 
     #[test]
-    fn ref의_중심점을_페이지에_물어_돌려준다() {
+    fn asks_page_for_ref_center_point_and_returns_it() {
         let (snapshotter, browser) = ready();
         let browser = browser.with_actions([json!(
             "{\"ok\":{\"x\":50,\"y\":20.5,\"left\":0,\"top\":0.5,\"width\":100,\"height\":40}}"
@@ -2601,7 +2601,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_ref는_페이지에_묻지_않고_오류를_낸다() {
+    fn unknown_ref_errors_without_asking_the_page() {
         let (snapshotter, browser) = ready();
         let before = browser.calls().len();
 
@@ -2613,7 +2613,7 @@ mod tests {
     }
 
     #[test]
-    fn 페이지에서_사라진_ref는_페이지가_알려준_오류를_돌려준다() {
+    fn ref_gone_from_page_returns_the_page_reported_error() {
         let (snapshotter, browser) = ready();
         let gone = "ref \"r1\" is no longer on the page — call browser_snapshot again";
         let browser = browser.with_actions([json!({ "error": gone })]);
@@ -2625,7 +2625,7 @@ mod tests {
     }
 
     #[test]
-    fn 작은_동작은_이름과_값을_스크립트에_넘기고_결과를_돌려준다() {
+    fn small_actions_pass_name_and_value_to_script_and_return_result() {
         let (snapshotter, browser) = ready();
         let browser = browser.with_actions([
             json!({ "ok": true }),
@@ -2654,7 +2654,7 @@ mod tests {
     }
 
     #[test]
-    fn select는_고른_라벨을_돌려주고_못_고르면_선택지를_오류에_싣는다() {
+    fn select_returns_chosen_labels_or_puts_options_in_the_error() {
         let (snapshotter, browser) = ready();
         let browser = browser.with_actions([
             json!({ "ok": ["3 months"] }),
@@ -2678,7 +2678,7 @@ mod tests {
     }
 
     #[test]
-    fn 컨테이너_스크롤은_120픽셀씩_휠_입력으로_나눠_보낸다() {
+    fn container_scroll_is_sent_as_120px_wheel_steps() {
         let (snapshotter, browser) = ready();
         let browser = browser.with_actions([
             json!({ "ok": { "canScroll": true, "scrollTop": 0 } }),
@@ -2702,7 +2702,7 @@ mod tests {
     }
 
     #[test]
-    fn 스크롤되지_않는_요소와_끝없는_거리는_거절한다() {
+    fn rejects_non_scrolling_element_and_infinite_distance() {
         let (snapshotter, browser) = ready();
         let browser =
             browser.with_actions([json!({ "ok": { "canScroll": false, "scrollTop": 0 } })]);
@@ -2716,7 +2716,7 @@ mod tests {
     }
 
     #[test]
-    fn 선택자로도_스냅샷_없이_중심점을_구한다() {
+    fn finds_center_point_by_selector_without_snapshot() {
         let browser = FakeBrowser::default().with_actions([
             json!({ "ok": { "x": 5, "y": 6, "left": 0, "top": 0, "width": 10, "height": 12 } }),
             json!({ "error": "no element matches selector: #missing" }),
@@ -2737,7 +2737,7 @@ mod tests {
     // --- pure helpers ---
 
     #[test]
-    fn 이름은_utf16_80단위에서_자르고_말줄임표를_붙인다() {
+    fn name_is_cut_at_80_utf16_units_with_ellipsis() {
         assert_eq!(quote("Buy \"now\"\n"), "\"Buy \\\"now\\\"\\n\"");
         assert_eq!(quote(&"a".repeat(80)), format!("\"{}\"", "a".repeat(80)));
         assert_eq!(quote(&"a".repeat(81)), format!("\"{}…\"", "a".repeat(80)));
@@ -2753,7 +2753,7 @@ mod tests {
     }
 
     #[test]
-    fn 자바스크립트처럼_문자열로_바꾸고_참거짓을_가린다() {
+    fn stringifies_and_judges_truthiness_like_javascript() {
         assert_eq!(js_string(&json!(2)), "2");
         assert_eq!(js_string(&json!(2.0)), "2");
         assert_eq!(js_string(&json!(2.5)), "2.5");
@@ -2769,7 +2769,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자가_아닌_level과_거짓인_상태는_쓰지_않는다() {
+    fn omits_non_numeric_level_and_false_states() {
         let mut page = Page::new();
         page.el(2, 3, "heading", "Title", [0.0, 0.0, 300.0, 40.0])["properties"] = json!([
             { "name": "level", "value": { "value": "2" } },
@@ -2795,7 +2795,7 @@ mod tests {
     }
 
     #[test]
-    fn 첫_텍스트는_세_단계_아래까지만_찾는다() {
+    fn first_text_searches_only_three_levels_down() {
         let scope = |value: Value| -> HashMap<String, AxNode> {
             let nodes: Vec<AxNode> = serde_json::from_value(value).unwrap();
             nodes.into_iter().map(|n| (n.node_id.clone(), n)).collect()
@@ -2823,7 +2823,7 @@ mod tests {
     }
 
     #[test]
-    fn 걸러진_노드를_방향별로_세고_가장_가까운_거리를_남긴다() {
+    fn counts_filtered_nodes_by_direction_and_keeps_nearest_distance() {
         let mut page = Page::new();
         page.scroll_y = 1000.0;
         page.el(2, 3, "button", "Visible", [0.0, 1100.0, 100.0, 40.0]);
@@ -2917,7 +2917,7 @@ mod tests {
     }
 
     #[test]
-    fn 잘려나간_컨테이너_밑의_조작_가능_요소도_전부_집계한다() {
+    fn tallies_all_actionable_elements_under_pruned_container() {
         // The Hacker News shape: one off-screen container holding many off-screen
         // links. The tree walk prunes at the container and never visits the links,
         // so the tally must not depend on traversal.
@@ -2947,7 +2947,7 @@ mod tests {
     }
 
     #[test]
-    fn 가장_가까운_화면_밖_요소까지의_스크롤_거리를_보고한다() {
+    fn reports_scroll_distance_to_nearest_offscreen_element() {
         let nodes = [link("l1", 1), link("l2", 2)];
         let layout = page_layout(&[(1, lay(3000.0)), (2, lay(900.0))]);
 
@@ -2955,7 +2955,7 @@ mod tests {
     }
 
     #[test]
-    fn 뷰포트_안_요소는_집계하지_않는다() {
+    fn does_not_tally_elements_inside_viewport() {
         let nodes = [link("l1", 1)];
         let visible = NodeLayout {
             in_viewport: true,
@@ -2970,7 +2970,7 @@ mod tests {
     }
 
     #[test]
-    fn 숨김이나_가려진_요소는_hidden으로_분류한다() {
+    fn classifies_hidden_or_covered_elements_as_hidden() {
         let nodes = [link("l1", 1), link("l2", 2)];
         let unrendered = NodeLayout {
             rendered: false,
@@ -2986,7 +2986,7 @@ mod tests {
     }
 
     #[test]
-    fn 위쪽으로_벗어난_요소는_above로_분류한다() {
+    fn classifies_elements_off_the_top_as_above() {
         let scrolled = PageLayout::from_entries(
             [(1, lay(100.0))],
             Viewport {
@@ -3004,7 +3004,7 @@ mod tests {
     }
 
     #[test]
-    fn 조작_불가능한_노드는_집계에서_제외한다() {
+    fn excludes_non_actionable_nodes_from_tally() {
         let nodes = [container("c1", 100, &[])];
         let layout = page_layout(&[(100, lay(3000.0))]);
 
@@ -3014,14 +3014,14 @@ mod tests {
     }
 
     #[test]
-    fn 레이아웃_정보가_없는_노드는_건너뛴다() {
+    fn skips_nodes_without_layout_info() {
         let t = tally_filtered(&[link("l1", 999)], &page_layout(&[(1, lay(3000.0))]));
 
         assert_eq!(t.below + t.above + t.side + t.hidden, 0);
     }
 
     #[test]
-    fn 아래쪽_요소_개수와_스크롤_거리를_힌트로_만든다() {
+    fn builds_hint_from_below_count_and_scroll_distance() {
         let hints = describe_offscreen(&FilterTally {
             hidden: 0,
             below: 90,
@@ -3038,7 +3038,7 @@ mod tests {
     }
 
     #[test]
-    fn 벗어난_요소가_없으면_힌트를_만들지_않는다() {
+    fn no_hint_when_nothing_is_offscreen() {
         let hints = describe_offscreen(&FilterTally {
             hidden: 3,
             below: 0,
@@ -3055,7 +3055,7 @@ mod tests {
     // element, so refs hit 0. Falling back to the unfiltered tree there discards
     // a correct result and turns the filter off exactly when it matters most.
     #[test]
-    fn 전부_가려져서_ref가_0이면_tally가_이유를_설명하므로_밸브는_발동하지_않아야_한다() {
+    fn valve_must_not_fire_when_tally_explains_0_refs_from_full_occlusion() {
         let nodes = [link("l1", 1), link("l2", 2)];
         let covered = NodeLayout {
             occluded: true,
@@ -3070,7 +3070,7 @@ mod tests {
     }
 
     #[test]
-    fn 설명되지_않는_0건이면_밸브가_발동해야_한다() {
+    fn valve_must_fire_on_unexplained_0_count() {
         // No layout entries correlate, so nothing is attributed — the shape a real
         // coordinate mismatch produces.
         let t = tally_filtered(&[link("l1", 999)], &page_layout(&[(1, lay(100.0))]));
@@ -3079,7 +3079,7 @@ mod tests {
     }
 
     #[test]
-    fn 통계와_결과는_camel_case로_직렬화한다() {
+    fn serializes_stats_and_result_in_camel_case() {
         let page = buttons(&[(10, "Add")]);
         let value = serde_json::to_value(snap_once(&page)).unwrap();
 
@@ -3131,7 +3131,7 @@ mod tests {
     }
 
     #[test]
-    fn 페이지_스크립트가_읽은_dom으로_같은_윤곽을_만든다() {
+    fn builds_same_outline_from_dom_read_by_page_script() {
         let Some(run) = run_harness() else { return };
         // The script's own answer, a JSON string, goes through the same path as in the app.
         let browser = FakeBrowser::with_captures([run["capture"].clone(), run["capture2"].clone()]);
@@ -3230,7 +3230,7 @@ mod tests {
     }
 
     #[test]
-    fn 페이지_스크립트가_ref로_요소를_다시_찾아_동작한다() {
+    fn page_script_refinds_element_by_ref_and_acts_on_it() {
         let Some(run) = run_harness() else { return };
         let reply =
             |name: &str| -> Value { serde_json::from_str(run[name].as_str().unwrap()).unwrap() };

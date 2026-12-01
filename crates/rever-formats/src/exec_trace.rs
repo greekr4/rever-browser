@@ -389,7 +389,7 @@ mod tests {
     // positionAt / offsetAt
 
     #[test]
-    fn utf16_offset을_1_based_line_col로_0_based_line_col을_offset으로_바꾼다() {
+    fn maps_utf16_offset_to_1_based_line_col_and_0_based_line_col_to_offset() {
         let idx = line_index(SRC);
         assert_eq!(position_at(&idx, 0), Position { line: 1, column: 1 });
         assert_eq!(position_at(&idx, 22), Position { line: 4, column: 1 });
@@ -401,13 +401,13 @@ mod tests {
     // isTraceableScript
 
     #[test]
-    fn 페이지_스크립트는_남긴다() {
+    fn keeps_page_scripts() {
         assert!(is_traceable_script("https://x.io/app.js", false));
         assert!(is_traceable_script("http://localhost:8779/", false));
     }
 
     #[test]
-    fn electron_내부_확장_devtools_스크립트는_항상_뺀다() {
+    fn always_drops_electron_internal_extension_and_devtools_scripts() {
         assert!(!is_traceable_script(
             "node:electron/js2c/sandbox_bundle",
             true
@@ -417,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn url_없는_스크립트는_include_anonymous일_때만_남긴다() {
+    fn keeps_urlless_scripts_only_with_include_anonymous() {
         assert!(!is_traceable_script("", false));
         assert!(is_traceable_script("", true));
     }
@@ -425,7 +425,7 @@ mod tests {
     // executedFunctions
 
     #[test]
-    fn 구간_안에서_호출된_함수만_남기고_스크립트_최상위는_뺀다() {
+    fn keeps_only_functions_called_in_window_and_drops_script_top_level() {
         let cov: ScriptCoverage = serde_json::from_value(json!({
             "scriptId": "9",
             "url": "https://x.io/app.js",
@@ -451,7 +451,7 @@ mod tests {
     // summarizeTrace
 
     #[test]
-    fn 실행된_함수를_스크립트별_위치와_호출_횟수_resolve_source_인자로_정리한다() {
+    fn executed_functions_per_script_show_location_calls_resolve_source_args() {
         let s = summarize(50);
         assert_eq!(s.scripts.len(), 1);
         assert_eq!(s.scripts[0].url, "https://x.io/app.js");
@@ -474,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn 요청의_initiator_스택이_지나간_함수를_on_request_stack으로_표시한다() {
+    fn marks_functions_on_request_initiator_stack_as_on_request_stack() {
         let s = summarize(50);
         let find = |name: &str| {
             s.scripts[0]
@@ -492,14 +492,14 @@ mod tests {
     }
 
     #[test]
-    fn limit을_넘는_함수는_자르고_잘린_개수를_알려준다() {
+    fn cuts_functions_over_limit_and_reports_omitted_count() {
         let s = summarize(1);
         assert_eq!(s.total_functions, 2);
         assert_eq!(s.omitted_functions, 1);
     }
 
     #[test]
-    fn 원문이_없는_스크립트는_offset_위치로_표시한다() {
+    fn shows_scripts_without_source_by_offset_location() {
         let s = summarize_trace(TraceInput {
             coverage: &coverage(),
             scripts: &HashMap::new(),
@@ -512,7 +512,7 @@ mod tests {
     // Not in the TypeScript suite: the JSON shape the tool hands to the agent.
 
     #[test]
-    fn 요약은_타입스크립트와_같은_camel_case_필드로_직렬화된다() {
+    fn summary_serializes_with_same_camel_case_fields_as_typescript() {
         let summary = serde_json::to_value(summarize(1)).unwrap();
         assert_eq!(summary["totalFunctions"], 2);
         assert_eq!(summary["omittedFunctions"], 1);

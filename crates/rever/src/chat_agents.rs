@@ -14,15 +14,12 @@ use rever_agent::grok_login::{TokenResponse, read_grok_login_file, resolve_grok_
 use rever_control_server::ToolProfileState;
 use rever_ui_chat::model_catalog::{LiveModel, ModelCatalogStore};
 use rever_ui_chat::model_picker::{AgentHealth, AgentHealthStatus, KeyProvider, ModelPickerHost};
-use rever_ui_state::constants::{ACP_AGENTS, AcpAgentId};
+use rever_ui_state::constants::{ACP_AGENTS, AcpAgentDef, AcpAgentId};
 
 use crate::agent::{AgentSession, ChatAgent};
 use crate::agent_acp::AcpSession;
 use crate::agent_api::{ApiConfig, ApiSession};
 use crate::api_keys::{ApiProvider, api_key, set_api_key};
-
-/// The binary that speaks ACP for Codex.
-const CODEX_ACP: &str = "codex-acp";
 
 /// The agent with this id, as the picker and the storage name it.
 pub fn agent_by_id(id: &str) -> Option<AcpAgentId> {
@@ -32,12 +29,35 @@ pub fn agent_by_id(id: &str) -> Option<AcpAgentId> {
         .find(|agent| agent.as_str() == id)
 }
 
-fn codex_acp_path() -> Option<String> {
+/// The agent's row of [`ACP_AGENTS`].
+fn def(agent: AcpAgentId) -> &'static AcpAgentDef {
+    ACP_AGENTS
+        .iter()
+        .find(|def| def.id == agent)
+        .expect("ACP_AGENTS has a row for every agent id")
+}
+
+/// Where `command` is installed, looked up the way the picker's probe does.
+fn binary_path(command: &str) -> Option<String> {
     let probe = AgentProbe {
-        command: CODEX_ACP.to_owned(),
+        command: command.to_owned(),
         fallback_bins: None,
     };
     detect_agents(&[probe]).into_iter().next()?.resolved_path
+}
+
+/// An ACP CLI's argv after the binary, and the model to set over ACP once the session
+/// exists. OMP alone takes the model at launch; `default` keeps the CLI's own model.
+fn acp_launch<'a>(def: &AcpAgentDef, model: Option<&'a str>) -> (Vec<String>, Option<&'a str>) {
+    let model = model.filter(|model| *model != "default");
+    let mut args: Vec<String> = def.args.iter().map(|arg| (*arg).to_owned()).collect();
+    match (def.id, model) {
+        (AcpAgentId::Omp, Some(model)) => {
+            args.extend(["--model".to_owned(), model.to_owned()]);
+            (args, None)
+        }
+        _ => (args, model),
+    }
 }
 
 /// The xAI credential: a `grok login` subscription first, else the saved API key.
@@ -75,13 +95,26 @@ pub fn spawn_agent(
             let model = model.filter(|model| *model != "default");
             return Ok(Box::new(AgentSession::spawn(cwd, mcp, model, wake)?));
         }
-        AcpAgentId::Codex => {
-            let command = codex_acp_path().unwrap_or_else(|| CODEX_ACP.to_owned());
-            return Ok(Box::new(AcpSession::spawn(&command, cwd, model, wake)?));
+        AcpAgentId::Codex
+        | AcpAgentId::Opencode
+        | AcpAgentId::Kimi
+        | AcpAgentId::Cursor
+        | AcpAgentId::Copilot
+        | AcpAgentId::Hermes
+        | AcpAgentId::Omp
+        | AcpAgentId::Antigravity
+        | AcpAgentId::GrokCli => {
+            let def = def(agent);
+            let command = binary_path(def.command).unwrap_or_else(|| def.command.to_owned());
+            let (args, model) = acp_launch(def, model);
+            return Ok(Box::new(AcpSession::spawn(
+                &command, &args, def.env, cwd, model, wake,
+            )?));
         }
         AcpAgentId::Anthropic => (ApiConfig::ANTHROPIC, || api_key(ApiProvider::Anthropic)),
         AcpAgentId::Openai => (ApiConfig::OPENAI, || api_key(ApiProvider::Openai)),
         AcpAgentId::Glm => (ApiConfig::GLM, || api_key(ApiProvider::Glm)),
+        AcpAgentId::Deepseek => (ApiConfig::DEEPSEEK, || api_key(ApiProvider::Deepseek)),
         AcpAgentId::Grok => (ApiConfig::GROK, grok_key),
     };
     Ok(Box::new(ApiSession::new(
@@ -103,13 +136,14 @@ fn status(agent: AcpAgentId) -> (AgentHealthStatus, Option<String>) {
         AcpAgentId::Anthropic => keyed(ApiProvider::Anthropic),
         AcpAgentId::Openai => keyed(ApiProvider::Openai),
         AcpAgentId::Glm => keyed(ApiProvider::Glm),
+        AcpAgentId::Deepseek => keyed(ApiProvider::Deepseek),
         AcpAgentId::Grok if read_grok_login_file().logged_in => (AgentHealthStatus::Ready, None),
         AcpAgentId::Grok => keyed(ApiProvider::Grok),
         AcpAgentId::ClaudeCode => match ClaudeCliFinder::new().find() {
             Some(path) => (AgentHealthStatus::Ready, Some(path.to_owned())),
             None => (AgentHealthStatus::NotInstalled, None),
         },
-        AcpAgentId::Codex => match codex_acp_path() {
+        AcpAgentId::Codex => match binary_path(def(agent).command) {
             None => (AgentHealthStatus::NotInstalled, None),
             Some(path) => {
                 let signed_in = std::env::home_dir()
@@ -121,6 +155,19 @@ fn status(agent: AcpAgentId) -> (AgentHealthStatus, Option<String>) {
                 };
                 (status, Some(path))
             }
+        },
+        // shortcut: found reads "ready" and each CLI checks its own sign-in on the first
+        // turn; upgrade to an ACP `initialize` handshake when that failure confuses users.
+        AcpAgentId::Opencode
+        | AcpAgentId::Kimi
+        | AcpAgentId::Cursor
+        | AcpAgentId::Copilot
+        | AcpAgentId::Hermes
+        | AcpAgentId::Omp
+        | AcpAgentId::Antigravity
+        | AcpAgentId::GrokCli => match binary_path(def(agent).command) {
+            Some(path) => (AgentHealthStatus::Ready, Some(path)),
+            None => (AgentHealthStatus::NotInstalled, None),
         },
     }
 }
@@ -167,6 +214,7 @@ impl ModelPickerHost for PickerHost {
             KeyProvider::Openai => ApiProvider::Openai,
             KeyProvider::Grok => ApiProvider::Grok,
             KeyProvider::Glm => ApiProvider::Glm,
+            KeyProvider::Deepseek => ApiProvider::Deepseek,
         };
         cx.background_executor()
             .spawn(async move { set_api_key(provider, &key).map(|()| true) })
@@ -182,18 +230,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 저장된_아이디로_에이전트를_찾는다() {
+    fn finds_agent_by_stored_id() {
         assert_eq!(agent_by_id("codex"), Some(AcpAgentId::Codex));
         assert_eq!(agent_by_id("claude-code"), Some(AcpAgentId::ClaudeCode));
+        assert_eq!(agent_by_id("grok-cli"), Some(AcpAgentId::GrokCli));
+        assert_eq!(agent_by_id("deepseek"), Some(AcpAgentId::Deepseek));
         assert_eq!(agent_by_id("gemini"), None);
         assert_eq!(agent_by_id(""), None);
     }
 
     #[test]
-    fn 점검_결과는_모든_에이전트를_한_번씩_담는다() {
+    fn probe_result_holds_every_agent_once() {
         let health = probe();
         let ids: Vec<&str> = health.iter().map(|agent| agent.id.as_str()).collect();
         let expected: Vec<&str> = ACP_AGENTS.iter().map(|agent| agent.id.as_str()).collect();
         assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn each_acp_cli_launches_with_its_command_args_and_env() {
+        type Env = &'static [(&'static str, &'static str)];
+        let table: [(AcpAgentId, &str, &[&str], Env); 9] = [
+            (AcpAgentId::Codex, "codex-acp", &[], &[]),
+            (
+                AcpAgentId::Opencode,
+                "opencode",
+                &["acp"],
+                &[
+                    ("OPENCODE_CLIENT", "acp"),
+                    ("OPENCODE_ENABLE_QUESTION_TOOL", "false"),
+                ],
+            ),
+            (
+                AcpAgentId::Kimi,
+                "kimi",
+                &["acp"],
+                &[("KIMI_CODE_NO_AUTO_UPDATE", "1")],
+            ),
+            (
+                AcpAgentId::Cursor,
+                "cursor-agent",
+                &["--disable-auto-update", "acp"],
+                &[],
+            ),
+            (AcpAgentId::Copilot, "copilot", &["--acp"], &[]),
+            (AcpAgentId::Hermes, "hermes", &["acp"], &[]),
+            (AcpAgentId::Omp, "omp", &["acp"], &[("PI_NO_PTY", "1")]),
+            (AcpAgentId::Antigravity, "agy", &["acp"], &[]),
+            (AcpAgentId::GrokCli, "grok", &["agent", "stdio"], &[]),
+        ];
+        for (id, command, args, env) in table {
+            let def = def(id);
+            assert_eq!(def.command, command, "{id:?}");
+            assert_eq!(def.env, env, "{id:?}");
+            assert_eq!(acp_launch(def, None), (to_strings(args), None), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn only_omp_takes_chosen_model_at_launch() {
+        assert_eq!(
+            acp_launch(def(AcpAgentId::Omp), Some("anthropic/claude-opus-5-5")),
+            (
+                to_strings(&["acp", "--model", "anthropic/claude-opus-5-5"]),
+                None
+            )
+        );
+        assert_eq!(
+            acp_launch(def(AcpAgentId::Kimi), Some("kimi-k3")),
+            (to_strings(&["acp"]), Some("kimi-k3"))
+        );
+        // The catalog's `default` row means the CLI's own model, for OMP as for the rest.
+        assert_eq!(
+            acp_launch(def(AcpAgentId::Omp), Some("default")),
+            (to_strings(&["acp"]), None)
+        );
+        assert_eq!(
+            acp_launch(def(AcpAgentId::Codex), Some("gpt-5")),
+            (Vec::new(), Some("gpt-5"))
+        );
+    }
+
+    fn to_strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
     }
 }

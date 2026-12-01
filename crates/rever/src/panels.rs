@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use gpui::{App, Context, Entity, Task, prelude::*};
 use rever_core::traffic::TrafficStore;
 use rever_formats::console_format::EvalReply;
-use rever_ui_apimap::api_map_panel::ApiMapPanel;
+use rever_ui_apimap::api_map_panel::{ApiMapEvent, ApiMapPanel, MapView};
 use rever_ui_console::console_panel::{ConsolePanel, Evaluate};
 use rever_ui_console::exceptions_panel::ExceptionsPanel;
+use rever_ui_console::wasm_panel::{self, WasmPanel};
 use rever_ui_history::OpenUrl;
 use rever_ui_history::bookmark_bar::BookmarkBar;
 use rever_ui_history::bookmarks::BookmarksStore;
@@ -27,7 +28,7 @@ use rever_ui_repeater::{RepeaterRequestSpec, RepeaterResponse, RepeaterStore};
 use rever_ui_state::ip_visibility::IpVisibilityStore;
 use rever_ui_state::{FileStorage, MemoryStorage, Storage};
 use rever_ui_storage::cookies_panel::CookiesPanel;
-use rever_ui_traffic::detail_drawer::{DetailDrawer, DetailDrawerEvent, WIDTH_STORAGE_KEY};
+use rever_ui_traffic::detail_drawer::{DetailDrawer, DetailDrawerEvent};
 use rever_ui_traffic::store::TrafficState;
 use rever_ui_traffic::traffic_list::{TrafficList, TrafficListEvent};
 use rever_ui_websocket::{LiveSocket, SendOutcome, SendRequest, WebSocketPanel, WsHost};
@@ -48,6 +49,9 @@ use crate::storage_host::StorageBridge;
 /// The interface's own settings file in the shared data folder. The Electron app keeps
 /// these keys in Chromium's Local Storage and has no file of this name.
 const STORAGE_FILE: &str = "rust-ui-storage.json";
+
+/// The API map's Tree or Flow, as the user last picked it.
+const APIMAP_VIEW: &str = "rev:apimap-view";
 
 /// What a widget shows for something the page engine cannot give it yet.
 const NOT_YET: &str = "not available yet";
@@ -129,6 +133,7 @@ pub(crate) struct Views {
     pub drawer: Entity<DetailDrawer>,
     pub console: Entity<ConsolePanel>,
     pub exceptions: Entity<ExceptionsPanel>,
+    pub wasm: Entity<WasmPanel>,
     pub websocket: Entity<WebSocketPanel>,
     pub history: Entity<HistoryPanel>,
     pub bookmark_bar: Entity<BookmarkBar>,
@@ -180,21 +185,13 @@ impl Views {
             cx.notify();
         })
         .detach();
-        let saved_width = stores.storage.get(WIDTH_STORAGE_KEY);
-        let drawer = cx.new(|cx| {
-            let width = saved_width.as_deref();
-            DetailDrawer::new(store.clone(), state, width, lang, theme_mode, cx)
-        });
+        let drawer = cx.new(|cx| DetailDrawer::new(store.clone(), state, lang, theme_mode, cx));
         cx.subscribe(
             &drawer,
             |this, _, event: &DetailDrawerEvent, cx| match event {
                 DetailDrawerEvent::PushDraft(text) => this.push_draft(text, cx),
                 DetailDrawerEvent::SendToRepeater(id) => this.load_repeater(id, cx),
-                DetailDrawerEvent::Resized(width) => save(
-                    this.stores.storage.as_ref(),
-                    WIDTH_STORAGE_KEY,
-                    &width.to_string(),
-                ),
+                DetailDrawerEvent::Opened => this.show_request(cx),
             },
         )
         .detach();
@@ -205,6 +202,11 @@ impl Views {
         })
         .detach();
         let exceptions = cx.new(|cx| ExceptionsPanel::new(store.clone(), lang, theme_mode, cx));
+        let wasm = cx.new(|cx| WasmPanel::new(store.clone(), lang, theme_mode, cx));
+        cx.subscribe(&wasm, |this, _, event: &wasm_panel::PushDraft, cx| {
+            this.push_draft(&event.0, cx)
+        })
+        .detach();
         let page_sockets = Arc::new(PageSockets {
             browser: browser.clone(),
         });
@@ -231,7 +233,28 @@ impl Views {
                 cx,
             )
         });
-        let apimap = cx.new(|cx| ApiMapPanel::new(stores.traffic.clone(), lang, theme_mode, cx));
+        let view = stores
+            .storage
+            .get(APIMAP_VIEW)
+            .as_deref()
+            .and_then(MapView::parse)
+            .unwrap_or_default();
+        let traffic_store = stores.traffic.clone();
+        let apimap = cx.new(|cx| ApiMapPanel::new(traffic_store, view, lang, theme_mode, cx));
+        cx.subscribe(&apimap, |this, _, event: &ApiMapEvent, cx| match event {
+            ApiMapEvent::OpenRequest(id) => {
+                this.stores.traffic_state.update(cx, |state, cx| {
+                    state.open_detail(id);
+                    cx.notify();
+                });
+                // The same request picked again still comes forward.
+                this.show_request(cx);
+            }
+            ApiMapEvent::ViewChanged(view) => {
+                save(this.stores.storage.as_ref(), APIMAP_VIEW, view.as_str());
+            }
+        })
+        .detach();
         let repeater_store = cx.new(|_| RepeaterStore::new());
         let repeater = {
             let sender = Arc::new(RepeaterBridge {
@@ -264,6 +287,7 @@ impl Views {
             drawer,
             console,
             exceptions,
+            wasm,
             websocket,
             history,
             bookmark_bar,
@@ -513,9 +537,20 @@ impl RepeaterSender for RepeaterBridge {
             body: spec.body,
         };
         let expression = rever_tools_http::repeater::build_eval_expression(&request);
-        let value = futures::executor::block_on(self.browser.evaluate(&expression))?;
+        let value = block_on_timers(self.browser.evaluate(&expression))?;
         serde_json::from_value(value).map_err(|error| error.to_string())
     }
+}
+
+/// Runs a page call from a panel's worker thread. A promise result is polled with
+/// tokio's timer, so a plain executor panicked ("no reactor running") and aborted the
+/// app on Send to repeater.
+fn block_on_timers<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a current-thread runtime with timers")
+        .block_on(future)
 }
 
 /// The WebSocket panel's page side, over the engine bridge: sockets come from
@@ -535,7 +570,7 @@ struct WrapperEntry {
 
 impl WsHost for PageSockets {
     fn sockets(&self) -> Result<Vec<LiveSocket>, String> {
-        let value = futures::executor::block_on(
+        let value = block_on_timers(
             self.browser
                 .evaluate(&rever_tools_traffic::websocket::sockets_expression()),
         )?;
@@ -561,7 +596,7 @@ impl WsHost for PageSockets {
             request.as_binary,
             request.reconnect,
         );
-        let answer = futures::executor::block_on(self.browser.evaluate(&expression));
+        let answer = block_on_timers(self.browser.evaluate(&expression));
         match answer {
             Ok(serde_json::Value::String(word)) if word == "ok" => SendOutcome {
                 ok: true,
@@ -665,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn 스크립트_결과는_콘솔에_크롬처럼_찍힌다() {
+    fn script_results_print_to_console_like_chrome() {
         assert_eq!(printed(JSValue::Undefined), "undefined");
         assert_eq!(printed(JSValue::Null), "null");
         assert_eq!(printed(JSValue::Boolean(true)), "true");
@@ -675,14 +710,14 @@ mod tests {
     }
 
     #[test]
-    fn 유한하지_않은_수는_이름으로_찍힌다() {
+    fn non_finite_numbers_print_by_name() {
         assert_eq!(printed(JSValue::Number(f64::NAN)), "NaN");
         assert_eq!(printed(JSValue::Number(f64::INFINITY)), "Infinity");
         assert_eq!(printed(JSValue::Number(f64::NEG_INFINITY)), "-Infinity");
     }
 
     #[test]
-    fn 객체와_배열은_json_문자열로_찍힌다() {
+    fn objects_and_arrays_print_as_json_strings() {
         let list = JSValue::Array(vec![JSValue::Number(1.0), JSValue::String("a".into())]);
         assert_eq!(printed(list), "[1,\"a\"]");
         let object = JSValue::Object([("k".to_owned(), JSValue::Boolean(false))].into());
@@ -703,7 +738,7 @@ mod tests {
     }
 
     #[test]
-    fn 페이지_소켓_호스트는_래퍼_목록을_파싱하고_전송_답을_매핑한다() {
+    fn page_socket_host_parses_wrapper_list_and_maps_send_reply() {
         let host = PageSockets {
             browser: Arc::new(SocketsBrowser(serde_json::Value::String(
                 r#"[{"id":0,"url":"ws://a.test/ws","readyState":1,"openedAt":1,"protocols":null}]"#
@@ -760,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn 히스토리_저장소는_앱의_저장소에_쓰고_읽는다() {
+    fn history_storage_writes_to_and_reads_from_app_storage() {
         let shared: Rc<dyn Storage> = Rc::new(MemoryStorage::new());
         let mut adapter = HistoryStorage(shared.clone());
         assert_eq!(adapter.get("rev:history"), None);
@@ -770,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장하지_않는_실행은_파일을_열지_않는다() {
+    fn run_without_saving_opens_no_file() {
         // 메모리 저장소는 쓴 값을 돌려주고, 데이터 폴더에는 아무것도 남기지 않는다.
         let storage = open_storage(false);
         save(storage.as_ref(), "k", "v");

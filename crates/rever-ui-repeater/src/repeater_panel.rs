@@ -925,7 +925,7 @@ mod tests {
     // ── header table edits ──────────────────────────────────────────────────
 
     #[test]
-    fn 헤더_이름을_바꾸면_그_행만_바뀌고_순서는_그대로다() {
+    fn renaming_header_changes_only_that_row_and_keeps_order() {
         let before = headers(&[("accept", "*/*"), ("x-a", "1"), ("x-b", "2")]);
         let after = set_header_key(&before, 1, "x-renamed");
         assert_eq!(
@@ -935,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn 헤더_이름을_비우면_그_행이_사라진다() {
+    fn clearing_header_name_removes_that_row() {
         let before = headers(&[("accept", "*/*"), ("x-a", "1")]);
         assert_eq!(
             set_header_key(&before, 1, ""),
@@ -944,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn 헤더_이름이_다른_행과_같아지면_앞_행_자리에_뒤_행의_값으로_합쳐진다() {
+    fn duplicate_header_name_merges_into_earlier_row_with_later_value() {
         let before = headers(&[("a", "1"), ("b", "2"), ("c", "3")]);
         // 셋째 행을 "a" 로: 첫 행 자리에 값 3.
         assert_eq!(
@@ -959,7 +959,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자_이름으로_바꾼_헤더는_자바스크립트_객체처럼_앞으로_온다() {
+    fn header_renamed_to_number_moves_first_like_javascript_object() {
         // bun 으로 돌린 원본의 Object.entries 결과와 같다.
         let before = headers(&[("a", "1"), ("b", "2"), ("c", "3")]);
         assert_eq!(
@@ -984,7 +984,7 @@ mod tests {
     }
 
     #[test]
-    fn 헤더_값을_바꾸면_이름과_순서는_그대로다() {
+    fn changing_header_value_keeps_name_and_order() {
         let before = headers(&[("a", "1"), ("b", "2")]);
         assert_eq!(
             set_header_value(&before, 0, "changed"),
@@ -998,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn 헤더를_지우면_그_행만_빠지고_범위_밖_인덱스는_아무것도_지우지_않는다() {
+    fn removing_header_drops_only_that_row_and_out_of_range_removes_nothing() {
         let before = headers(&[("a", "1"), ("b", "2"), ("c", "3")]);
         assert_eq!(
             remove_header(&before, 1),
@@ -1011,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_헤더는_빈_값의_x_new_header이고_이름이_겹치면_번호를_붙인다() {
+    fn new_header_is_empty_x_new_header_numbered_on_name_clash() {
         let one = add_header(&headers(&[("accept", "*/*")]));
         assert_eq!(keys(&one), ["accept", "X-New-Header"]);
         assert_eq!(one.get("X-New-Header"), Some(""));
@@ -1030,7 +1030,7 @@ mod tests {
     // ── what the response side prints ───────────────────────────────────────
 
     #[test]
-    fn 상태_색은_0은_없음이고_300_400_500에서_바뀐다() {
+    fn status_color_is_none_for_0_and_changes_at_300_400_500() {
         let theme = Theme::light();
         assert_eq!(status_color(&theme, 0), theme.http_none);
         assert_eq!(status_color(&theme, 200), theme.http_2xx);
@@ -1046,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn 바이트_수는_b_kb_mb로_소수_한_자리까지_적는다() {
+    fn byte_count_is_written_in_b_kb_mb_with_one_decimal() {
         assert_eq!(format_bytes(0), "0B");
         assert_eq!(format_bytes(1023), "1023B");
         assert_eq!(format_bytes(1024), "1.0KB");
@@ -1059,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn 바이트_수의_반올림은_tofixed처럼_반을_올린다() {
+    fn byte_count_rounds_half_up_like_tofixed() {
         // (1280 / 1024).toFixed(1) === "1.3" (1.25); Rust 의 {:.1} 은 "1.2" 다.
         assert_eq!(format_bytes(1280), "1.3KB");
         // (1792 / 1024).toFixed(1) === "1.8" (1.75)
@@ -1079,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn 본문_자리표시자는_get과_head에서만_본문_없음을_알린다() {
+    fn body_placeholder_says_no_body_only_for_get_and_head() {
         assert_eq!(body_placeholder("GET"), "(no body for GET/HEAD)");
         assert_eq!(body_placeholder("HEAD"), "(no body for GET/HEAD)");
         assert_eq!(body_placeholder("POST"), "Request body…");
@@ -1089,7 +1089,7 @@ mod tests {
     }
 
     #[test]
-    fn 응답_헤더는_이름_콜론_값을_줄마다_적는다() {
+    fn response_headers_are_written_name_colon_value_per_line() {
         assert_eq!(
             headers_text(&headers(&[("content-type", "text/html"), ("x-a", "")])),
             "content-type: text/html\nx-a: "
@@ -1098,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn 상태_0은_대체_문구로_적는다() {
+    fn status_0_is_written_as_fallback_text() {
         assert_eq!(status_label(0, "—"), "—");
         assert_eq!(status_label(0, "ERR"), "ERR");
         assert_eq!(status_label(204, "—"), "204");
@@ -1238,7 +1238,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 불러온_요청이_없으면_안내만_보인다(cx: &mut TestAppContext) {
+    fn shows_only_hint_without_loaded_request(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), false);
         assert!(stage.shown("repeater-empty"));
         assert!(!stage.shown("repeater-send"));
@@ -1246,7 +1246,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 요청을_불러오면_필드가_그_요청으로_채워진다(cx: &mut TestAppContext) {
+    fn loading_request_fills_fields_from_it(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         assert!(!stage.shown("repeater-empty"));
         assert!(stage.shown("repeater-send"));
@@ -1273,7 +1273,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn url을_고치면_스토어의_요청이_바뀐다(cx: &mut TestAppContext) {
+    fn editing_url_changes_request_in_store(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         stage.click("repeater-url");
         stage.cx.simulate_keystrokes("end");
@@ -1285,7 +1285,15 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 헤더_값과_이름을_고치면_그_행만_바뀐다(cx: &mut TestAppContext) {
+    fn typed_keys_edit_the_url(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        stage.click("repeater-url");
+        stage.cx.simulate_keystrokes("end backspace backspace x");
+        assert_eq!(stage.active().url, "https://api.test/itex");
+    }
+
+    #[gpui::test]
+    fn editing_header_value_and_name_changes_only_that_row(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         stage.click("repeater-header-value-1");
         stage.cx.simulate_keystrokes("end");
@@ -1304,9 +1312,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 헤더_이름을_다_지우면_행이_사라지고_다음_행이_그_자리에_온다(
-        cx: &mut TestAppContext,
-    ) {
+    fn erasing_header_name_removes_row_and_next_row_takes_its_place(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         stage.click("repeater-header-key-0");
         stage.cx.simulate_keystrokes("cmd-a backspace");
@@ -1318,9 +1324,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 추가_버튼은_빈_헤더_행을_만들고_x_버튼은_그_행을_지운다(
-        cx: &mut TestAppContext,
-    ) {
+    fn add_button_creates_empty_header_row_and_x_removes_it(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         stage.click("repeater-add-header");
         stage.click("repeater-add-header");
@@ -1339,9 +1343,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 메서드_목록에서_고르면_요청의_메서드가_바뀌고_목록이_닫힌다(
-        cx: &mut TestAppContext,
-    ) {
+    fn picking_from_method_list_changes_request_method_and_closes_list(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         assert!(!stage.shown("repeater-method-menu"));
         stage.click("repeater-method");
@@ -1374,9 +1376,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 본문을_고치면_스토어에_반영되고_다_지우면_본문이_없어진다(
-        cx: &mut TestAppContext,
-    ) {
+    fn editing_body_updates_store_and_erasing_it_removes_body(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         stage.click("repeater-body");
         stage.cx.simulate_keystrokes("cmd-a");
@@ -1389,9 +1389,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 보내기는_편집한_요청을_보내고_응답과_기록을_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn send_sends_edited_request_and_shows_response_and_history(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         stage.click("repeater-url");
         stage.cx.simulate_keystrokes("end");
@@ -1422,7 +1420,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 보내는_동안에는_다시_보낼_수_없다(cx: &mut TestAppContext) {
+    fn cannot_send_again_while_sending(cx: &mut TestAppContext) {
         let stage = open(cx, Ok(ok_response()), true);
         stage.panel.update(stage.cx, |panel, cx| {
             panel.send(cx);
@@ -1436,9 +1434,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 응답_헤더는_눌러야_펼쳐지고_새로_보내면_다시_접힌다(
-        cx: &mut TestAppContext,
-    ) {
+    fn response_headers_expand_on_click_and_collapse_on_resend(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         stage.click("repeater-send");
         assert!(!stage.shown("repeater-response-headers-text"));
@@ -1455,9 +1451,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 응답_없이_끝난_전송은_오류와_함께_기록에_err로_남는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn send_without_response_is_recorded_as_err_with_error(cx: &mut TestAppContext) {
         let failed = RepeaterResponse {
             error: Some("net::ERR_CONNECTION_REFUSED".into()),
             ..RepeaterResponse::default()
@@ -1479,7 +1473,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 전송_호출이_실패하면_오류만_보이고_기록은_없다(cx: &mut TestAppContext) {
+    fn failed_send_call_shows_only_error_and_no_history(cx: &mut TestAppContext) {
         let mut stage = open(cx, Err("ipc closed".into()), true);
         stage.click("repeater-send");
         assert!(stage.shown("repeater-error"));
@@ -1488,7 +1482,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 빈_오류_문구는_오류로_보이지_않는다(cx: &mut TestAppContext) {
+    fn empty_error_text_is_not_shown_as_error(cx: &mut TestAppContext) {
         // `error && !loading`: 빈 문자열은 거짓이다.
         let mut stage = open(cx, Err(String::new()), true);
         stage.click("repeater-send");
@@ -1501,7 +1495,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 복원_버튼은_그때_보낸_요청을_편집기에_되돌린다(cx: &mut TestAppContext) {
+    fn restore_button_puts_sent_request_back_in_editor(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         stage.click("repeater-send");
         stage.click("repeater-url");
@@ -1520,7 +1514,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 지우기_버튼은_요청을_내리고_안내로_돌아간다(cx: &mut TestAppContext) {
+    fn clear_button_drops_request_and_returns_to_hint(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         stage.click("repeater-send");
         stage.click("repeater-clear");
@@ -1535,7 +1529,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 줄바꿈이_든_값도_한_줄_필드에_넣을_수_있고_고치기_전에는_스토어를_건드리지_않는다(
+    fn single_line_field_takes_value_with_newline_and_leaves_store_until_edit(
         cx: &mut TestAppContext,
     ) {
         let mut stage = open(cx, Ok(ok_response()), false);

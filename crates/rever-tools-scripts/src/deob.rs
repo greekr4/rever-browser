@@ -291,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn jsfuck은_공백을_뺀_앞_500자가_여섯_기호뿐일_때다() {
+    fn jsfuck_is_when_first_500_non_space_chars_are_only_six_symbols() {
         let result = detect("[+!+[]]+\n (!![]+[])[+[]]\t-()");
         assert_eq!(
             result,
@@ -311,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn aaencode는_얼굴_문자_기호로_알아본다() {
+    fn recognizes_aaencode_by_emoticon_symbols() {
         let result = detect("\u{ff9f}ω\u{ff9f}ノ= /｀ｍ´）ノ ~┻━┻   //*´∇｀*/ ['_'];");
         assert_eq!(result.packer, "aaencode");
         assert_eq!(result.confidence, json!(0.95));
@@ -325,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn jjencode는_머리말로_알아본다() {
+    fn recognizes_jjencode_by_header() {
         assert_eq!(
             detect("\u{feff} \n$=~[];$={___:++$};"),
             found("jjencode", 0.85, &["$= header"])
@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn dean_edwards_packer를_알아본다() {
+    fn recognizes_dean_edwards_packer() {
         let src = "eval(function(p,a,c,k,e,d){return p}('0 1',2,2,'a|b'.split('|'),0,{}))";
         assert_eq!(
             detect(src),
@@ -353,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn hex_배열은_선언의_앞_80자를_근거로_남긴다() {
+    fn hex_array_keeps_first_80_chars_of_declaration_as_evidence() {
         let items: Vec<String> = (0..40).map(|i| format!("'s{i}'")).collect();
         let src = format!("var _0x4f2a=[{}];(function(){{}})()", items.join(","));
         let result = detect(&src);
@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn webpack과_eval_chain과_unknown을_구분한다() {
+    fn distinguishes_webpack_eval_chain_and_unknown() {
         assert_eq!(
             detect("(()=>{__webpack_require__(1)})()"),
             found("webpack", 0.7, &["webpack runtime present"])
@@ -404,7 +404,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deob_detect는_url과_길이와_판정을_돌려준다() {
+    async fn deob_detect_returns_url_length_and_verdict() {
         let ctx = context("s1", "var 한 = __webpack_require__(1);");
         assert_eq!(
             call(DeobDetect, &ctx, json!({ "requestId": "s1" })).await,
@@ -425,7 +425,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 본문이_없으면_두_도구_모두_같은_에러를_돌려준다() {
+    async fn both_tools_return_the_same_error_without_body() {
         let ctx = context("empty", "");
         for id in ["empty", "nope"] {
             let expected = (true, format!("no body for {id}"));
@@ -443,7 +443,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deob_auto는_packer의_바깥_eval을_벗긴다() {
+    async fn deob_auto_strips_packer_outer_eval() {
         let inner = "function(p,a,c,k,e,d){return p}('0 1',2,2,'a|b'.split('|'),0,{})";
         let ctx = context("s1", &format!("eval({inner}) \n"));
         assert_eq!(
@@ -481,7 +481,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eval로_시작하지_않는_packer와_다른_packer는_그대로_둔다() {
+    async fn leaves_packer_not_starting_with_eval_and_other_packers_as_is() {
         // Detected as packer, but the eval is not the whole script: no unwrap.
         let src = "var x;eval(function(p,a,c,k,e,d){return p}('0',1,1,''.split('|'),0,{}))";
         let ctx = context("s1", src);
@@ -504,7 +504,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deob_auto는_일반_스크립트를_webcrack에_맡기고_실패해도_단계를_남긴다() {
+    async fn deob_auto_hands_plain_script_to_webcrack_and_keeps_step_on_failure() {
         let src = "var a = __webpack_require__(1);";
         let ctx = context("s1", src);
         let (is_error, text) = call(DeobAuto, &ctx, json!({ "requestId": "s1" })).await;
@@ -526,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn 바깥_eval은_끝의_공백을_넘어_마지막_괄호까지다() {
+    fn outer_eval_spans_to_last_paren_past_trailing_whitespace() {
         assert_eq!(eval_body("eval(a(b))\u{feff}\n"), Some("a(b)"));
         assert_eq!(eval_body("eval()"), Some(""));
         assert_eq!(eval_body("eval(a);"), None);

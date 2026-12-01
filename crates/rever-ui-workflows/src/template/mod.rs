@@ -67,7 +67,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_템플릿을_만든다() {
+    fn creates_empty_template() {
         let workflow = create();
         assert!(workflow.id.starts_with('w'));
         assert_eq!(workflow.kind, "template");
@@ -79,7 +79,7 @@ mod tests {
     }
 
     #[test]
-    fn 종류의_이름과_동작_라벨() {
+    fn kind_name_and_action_label() {
         let kind = kind();
         assert_eq!(kind.id, "template");
         assert_eq!(kind.label, "Template");
@@ -88,7 +88,7 @@ mod tests {
     }
 
     #[test]
-    fn use는_본문을_채팅_입력으로_보낸다() {
+    fn use_sends_body_to_chat_input() {
         let action = action(&with_body(json!("  Summarise the traffic.\n")));
         // 다듬지 않은 본문 그대로다.
         assert!(matches!(
@@ -98,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn 공백뿐인_본문은_보내지_않는다() {
+    fn does_not_send_whitespace_only_body() {
         for body in ["", "   ", "\n\t", "\u{feff}"] {
             assert!(
                 matches!(action(&with_body(json!(body))), Ok(WorkflowAction::Done)),
@@ -108,7 +108,7 @@ mod tests {
     }
 
     #[test]
-    fn 본문이_글자가_아니면_오류다() {
+    fn errors_when_body_is_not_text() {
         let missing = Workflow {
             data: json!({}),
             ..create()

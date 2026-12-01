@@ -149,7 +149,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn base64_데이터를_필드_구조로_풀고_범례를_붙인다() {
+    async fn decodes_base64_data_into_fields_and_appends_legend() {
         // The text the TypeScript tool returned for the same call.
         let expected = r##"{
   "grpcWeb": false,
@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hex_인코딩과_앞뒤_공백을_받아들인다() {
+    async fn accepts_hex_encoding_and_surrounding_whitespace() {
         let ctx = ToolContext::for_tests();
         let (_, from_base64) = decode(&ctx, json!({ "data": MESSAGE })).await;
         let hex = "0896011207 74657374696e67 1a02082a 2d0000c03f 310000000000000440 3a0200ff"
@@ -221,7 +221,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 실수는_자바스크립트가_찍는_모양으로_나온다() {
+    async fn floats_print_the_way_javascript_prints_them() {
         // Doubles 1, 1e21, 1e-7, NaN, 1e16; float 0.1.
         let data = "MQAAAAAAAPA/MVDv4tbkGktEMUivvJry13o+MQAAAAAAAPh/MQCA4Dd5w0FDLc3MzD0=";
         let ctx = ToolContext::for_tests();
@@ -236,7 +236,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grpc_프레임은_자동으로_벗기고_트레일러를_글자로_보여준다() {
+    async fn strips_grpc_frames_automatically_and_shows_trailer_as_text() {
         let ctx = ToolContext::for_tests();
         let (failed, text) = decode(&ctx, json!({ "data": GRPC })).await;
         assert!(!failed);
@@ -246,7 +246,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grpc_web_인자로_프레임_해석을_강제하거나_끈다() {
+    async fn grpc_web_arg_forces_or_disables_frame_parsing() {
         let ctx = ToolContext::for_tests();
         let (failed, forced) = decode(&ctx, json!({ "data": MESSAGE, "grpcWeb": true })).await;
         assert!(!failed);
@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 영_바이트로_풀리면_인코딩을_의심하라고_알린다() {
+    async fn zero_decoded_bytes_suggest_wrong_encoding() {
         let ctx = ToolContext::for_tests();
         for args in [
             json!({ "data": "" }),
@@ -284,7 +284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 잘못된_인코딩으로_읽으면_읽힌_만큼만_해석한다() {
+    async fn wrong_encoding_parses_only_what_was_read() {
         // Base64 text read as hex: "AAAAAC" is three zero bytes, then "II" stops it.
         let ctx = ToolContext::for_tests();
         let (failed, text) = decode(&ctx, json!({ "data": GRPC, "encoding": "hex" })).await;
@@ -293,7 +293,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn data도_request_id도_없으면_거부한다() {
+    async fn rejects_when_neither_data_nor_request_id() {
         let ctx = ToolContext::for_tests();
         for args in [json!({}), json!({ "requestId": "" })] {
             assert_eq!(
@@ -304,7 +304,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn data가_있으면_request_id보다_먼저_쓴다() {
+    async fn data_takes_precedence_over_request_id() {
         let ctx = ToolContext::for_tests();
         store(&ctx, body("pb1", Some(GRPC), true, None));
         let (failed, text) = decode(&ctx, json!({ "data": "", "requestId": "pb1" })).await;
@@ -313,7 +313,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 요청의_응답_본문을_먼저_쓰고_없으면_요청_본문을_쓴다() {
+    async fn uses_response_body_first_then_request_body() {
         let ctx = ToolContext::for_tests();
         store(
             &ctx,
@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 텍스트_본문은_코드_단위의_하위_바이트로_읽는다() {
+    async fn text_body_is_read_as_low_bytes_of_code_units() {
         // U+0196 → 0x96, é → 0xE9, the emoji → 0x3D 0x00: six bytes in all.
         let ctx = ToolContext::for_tests();
         store(&ctx, body("pb6", Some("\u{8}\u{196}\u{1}é😀"), false, None));
@@ -364,7 +364,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 본문이_없는_요청과_모르는_요청은_오류다() {
+    async fn requests_without_body_and_unknown_requests_are_errors() {
         let ctx = ToolContext::for_tests();
         store(&ctx, body("pb4", None, false, None));
         store(&ctx, body("pb5", Some(""), false, Some("")));
@@ -383,7 +383,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 타입이_틀린_인자는_검증_오류로_돌려준다() {
+    async fn mistyped_args_return_validation_error() {
         let ctx = ToolContext::for_tests();
         let args = json!({ "data": 5, "encoding": "utf8", "grpcWeb": "yes", "requestId": 1 });
         let (failed, text) = decode(&ctx, args).await;

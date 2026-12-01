@@ -126,6 +126,7 @@ impl SetupHost for SetupBridge {
             KeyProvider::Openai => ApiProvider::Openai,
             KeyProvider::Grok => ApiProvider::Grok,
             KeyProvider::Glm => ApiProvider::Glm,
+            KeyProvider::Deepseek => ApiProvider::Deepseek,
         };
         cx.background_executor()
             .spawn(async move { set_api_key(provider, &key) })
@@ -343,31 +344,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 처음_켠_앱에는_첫_실행_안내를_띄운다() {
+    fn shows_first_run_guide_on_fresh_app() {
         assert!(!set_up_before(&MemoryStorage::new(), false));
     }
 
     #[test]
-    fn 에이전트를_이미_쓰던_사용자에게는_안내를_띄우지_않는다() {
+    fn no_guide_for_user_already_using_agent() {
         let storage = MemoryStorage::new();
         storage.set(AGENT_STORAGE_KEY, "codex").unwrap();
         assert!(set_up_before(&storage, false));
     }
 
     #[test]
-    fn 안내를_건너뛴_뒤에는_다시_띄우지_않는다() {
+    fn does_not_show_guide_again_after_skip() {
         let storage = MemoryStorage::new();
         AgentChoiceStore::load(&storage).skip(&storage).unwrap();
         assert!(set_up_before(&storage, false));
     }
 
     #[test]
-    fn 자체_점검_실행에서는_안내를_띄우지_않는다() {
+    fn no_guide_in_self_check_run() {
         assert!(set_up_before(&MemoryStorage::new(), true));
     }
 
     #[test]
-    fn 고르기_화면의_에이전트_상태를_안내_화면의_모양으로_옮긴다() {
+    fn moves_picker_agent_status_into_guide_screen_shape() {
         let picker = PickerHealth {
             id: "claude-code".to_owned(),
             status: Picker::NeedsLogin,

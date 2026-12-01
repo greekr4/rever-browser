@@ -350,7 +350,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 녹화_창을_열고_닫으며_요청_id를_돌려준다() {
+    async fn opens_and_closes_recording_window_returning_request_ids() {
         let ctx = context();
         assert_eq!(
             call(&CliArmTool, &ctx, json!({ "action": "list" })).await,
@@ -370,7 +370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 고른_요청으로_cli를_만들어_저장한다() {
+    async fn builds_and_saves_cli_from_chosen_requests() {
         let (ctx, id) = shop().await;
         let listed = call_json(&CliList, &ctx, Value::Null).await;
         assert_eq!(
@@ -393,7 +393,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 이름을_안_주면_명령_하나는_그_이름을_여럿은_사이트_이름을_쓴다() {
+    async fn without_name_one_command_uses_its_name_and_several_use_site_name() {
         let ctx = context();
         capture_shop(&ctx);
         let one = call_json(
@@ -414,7 +414,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 컴파일할_것이_없거나_추출이_틀리면_저장하지_않는다() {
+    async fn does_not_save_when_nothing_to_compile_or_extract_is_invalid() {
         let ctx = context();
         capture_shop(&ctx);
         assert_eq!(
@@ -450,7 +450,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 컴파일할_때_준_추출은_모든_명령에_저장된다() {
+    async fn extract_given_at_compile_is_saved_on_every_command() {
         let ctx = context();
         capture_shop(&ctx);
         let extract = json!({ "selector": "li", "limit": 3, "fields": [{ "name": "title", "junk": 1 }], "junk": 2 });
@@ -466,7 +466,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 설명은_명령과_cli_run_예시를_돌려준다() {
+    async fn describe_returns_commands_and_cli_run_examples() {
         let (ctx, id) = shop().await;
         let data = saved_cli(&ctx, &id).unwrap();
         let all = call(&CliDescribe, &ctx, json!({ "id": id })).await.unwrap();
@@ -523,7 +523,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 읽기_명령을_실행해_상태와_본문을_돌려준다() {
+    async fn runs_read_command_and_returns_status_and_body() {
         let (ctx, id) = shop().await;
         let sender = FakeSender::body(&ctx, 200, r#"{"items":[]}"#);
         let args = json!({ "id": id, "command": "search", "inputs": { "q": "boots" } });
@@ -562,7 +562,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 잘린_html에는_추출을_알려_주는_안내를_붙인다() {
+    async fn cut_html_gets_note_pointing_to_extract() {
         let (ctx, id) = shop().await;
         let page = format!("<html><body>{}</body></html>", "x".repeat(5_000));
         FakeSender::body(&ctx, 200, &page);
@@ -574,7 +574,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 쓰기_명령은_스위치를_켜야_보내고_실패하면_결과를_모른다고_답한다() {
+    async fn write_command_needs_switch_on_and_failure_reports_unknown_outcome() {
         let (ctx, id) = shop().await;
         let sender = FakeSender::body(&ctx, 201, r#"{"id":7}"#);
         let args = json!({ "id": id, "command": "create", "inputs": { "title": "Boot" } });
@@ -613,7 +613,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 추출을_한_번_주면_저장되어_다음_실행부터_필드를_돌려준다() {
+    async fn extract_given_once_is_saved_and_later_runs_return_fields() {
         let page = json!({ "status": 200, "matched": 9, "items": [{ "title": "A", "link": "/a" }, { "title": "B", "link": "/b" }] });
         let browser = FakeBrowser::new(Ok(page));
         let ctx = context_on(browser.clone());
@@ -657,7 +657,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 추출_결과의_안내는_그대로_전한다() {
+    async fn passes_extract_result_note_through_as_is() {
         let page =
             json!({ "status": 200, "matched": 0, "items": [], "note": "selector matched nothing" });
         let ctx = context_on(FakeBrowser::new(Ok(page)));
@@ -676,7 +676,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn curl_스크립트로_내보낸다() {
+    async fn exports_as_curl_script() {
         let (ctx, id) = shop().await;
         let script = call(&CliExport, &ctx, json!({ "id": id })).await.unwrap();
         assert_eq!(script, export_curl(&saved_cli(&ctx, &id).unwrap()));

@@ -735,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn 도구_정의는_타입스크립트가_등록하는_정의와_같다() {
+    fn tool_defs_match_those_typescript_registers() {
         // The fixture is what browser.ts, ui-crawl.ts and wait.ts register, dumped
         // with bun through the MCP SDK's own zod → JSON Schema conversion.
         let expected: Vec<Value> =
@@ -762,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn 도구는_서버가_등록하는_순서대로_26개_등록된다() {
+    fn registers_26_tools_in_server_registration_order() {
         let names: Vec<String> = registry().defs().into_iter().map(|def| def.name).collect();
         assert_eq!(names.first().map(String::as_str), Some("browser_navigate"));
         assert_eq!(names.get(24).map(String::as_str), Some("ui_crawl"));
@@ -771,7 +771,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 잘못된_인자는_zod와_같은_글로_페이지에_닿기_전에_거절한다() {
+    async fn rejects_bad_args_with_zod_text_before_reaching_page() {
         // The fixture is what zod answers for these arguments, dumped with bun
         // through the MCP SDK's own parse and error formatting.
         let cases: Vec<Value> =
@@ -794,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn js_number는_number_to_string과_같은_글자를_낸다() {
+    fn js_number_prints_same_as_number_to_string() {
         // Expected strings are what String(n) prints in bun.
         for (number, text) in [
             (0.0, "0"),
@@ -814,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn pretty는_json_stringify의_두_칸_들여쓰기와_같은_모양이다() {
+    fn pretty_matches_json_stringify_two_space_indent() {
         assert_eq!(pretty(&json!({})), "{}");
         assert_eq!(
             pretty(&json!({ "a": [1, 2.0, 0.5], "b": {}, "c": "한\"\n", "d": [] })),
@@ -823,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn 글자_수는_utf16_단위로_세고_서로게이트_쌍은_쪼개지_않는다() {
+    fn counts_chars_in_utf16_units_without_splitting_surrogate_pairs() {
         assert_eq!(utf16_prefix("가나다라", 2), "가나");
         assert_eq!(utf16_prefix("ab", 5), "ab");
         // The emoji is two units; a cut inside it stops before it.
@@ -833,14 +833,14 @@ mod tests {
     }
 
     #[test]
-    fn 반올림은_자바스크립트처럼_절반을_위로_올린다() {
+    fn rounds_half_up_like_javascript() {
         assert_eq!(js_round(2.5), 3.0);
         assert_eq!(js_round(-2.5), -2.0);
         assert_eq!(js_round(2.4), 2.0);
     }
 
     #[test]
-    fn 공백과_참거짓은_자바스크립트의_기준을_따른다() {
+    fn whitespace_and_truthiness_follow_javascript() {
         assert!(js_space('\u{feff}') && js_space('\u{a0}') && js_space('\n'));
         assert!(!js_space('\u{85}') && !js_space('a'));
         assert!(!truthy(&json!(0)) && !truthy(&json!("")) && !truthy(&Value::Null));

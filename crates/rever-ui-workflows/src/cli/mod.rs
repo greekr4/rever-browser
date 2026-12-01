@@ -48,7 +48,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn 빈_cli를_만든다() {
+    fn creates_empty_cli() {
         let workflow = create();
         assert!(workflow.id.starts_with('w'));
         assert_eq!(workflow.kind, "cli");
@@ -61,7 +61,7 @@ mod tests {
     }
 
     #[test]
-    fn 목록에는_동작_버튼이_없다() {
+    fn list_has_no_action_button() {
         let kind = kind();
         assert_eq!(kind.id, "cli");
         assert_eq!(kind.label, "CLI");

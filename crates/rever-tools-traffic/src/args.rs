@@ -146,7 +146,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 인자가_없으면_빈_객체로_보고_객체가_아니면_거절한다() {
+    fn missing_args_are_empty_object_and_non_object_is_rejected() {
         let null = Value::Null;
         let args = Args::new(&null).unwrap();
         assert_eq!(args.str("host"), Ok(None));
@@ -158,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn 타입이_다른_값과_null은_거절한다() {
+    fn rejects_mistyped_values_and_null() {
         let value = json!({ "host": 1, "full": "yes", "since": "1", "tab": null, "x": null });
         let args = Args::new(&value).unwrap();
         assert_eq!(
@@ -174,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    fn limit은_1부터_상한까지의_정수만_받는다() {
+    fn limit_accepts_only_integers_from_1_to_max() {
         let limit = |value: Value| {
             let value = json!({ "limit": value });
             Args::new(&value).and_then(|args| args.limit(200))
@@ -194,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn 정수는_안전한_정수_범위까지만_받는다() {
+    fn integers_accepted_only_within_safe_integer_range() {
         let int = |value: Value| {
             let value = json!({ "tab": value });
             Args::new(&value).and_then(|args| args.any_int("tab"))
@@ -206,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn since는_올림하고_음수는_0으로_본다() {
+    fn since_rounds_up_and_treats_negative_as_zero() {
         let since = |value: Value| {
             let value = json!({ "since": value });
             Args::new(&value).and_then(|args| args.since())
@@ -218,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn 스키마는_필수_인자가_있을_때만_required를_넣는다() {
+    fn schema_adds_required_only_when_there_are_required_args() {
         let optional = schema(json!({ "host": prop("string", "h") }), &[]);
         assert_eq!(
             optional,

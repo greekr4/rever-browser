@@ -914,7 +914,7 @@ mod tests {
     }
 
     #[test]
-    fn 단계_입력을_json으로_읽는다() {
+    fn parses_step_input_as_json() {
         assert_eq!(
             resolve_steps(
                 &[step("browser_navigate", r#"{ "url": "https://a.test" }"#)],
@@ -928,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_입력은_빈_객체다() {
+    fn empty_input_is_empty_object() {
         for input in ["", "  \n", "\u{feff}"] {
             assert_eq!(
                 resolve_steps(&[step("t", input)], ""),
@@ -939,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn 변수를_입력에_끼워_넣는다() {
+    fn interpolates_variables_into_input() {
         let steps = [step(
             "t",
             r#"{ "user": "{{user}}", "n": "{{ n }}", "ok": "{{ok}}" }"#,
@@ -954,7 +954,7 @@ mod tests {
     }
 
     #[test]
-    fn 값이_json_문자열을_깨지_못하게_이스케이프한다() {
+    fn escapes_values_so_they_cannot_break_json_strings() {
         let steps = [step("t", r#"{ "q": "{{q}}" }"#)];
         assert_eq!(
             resolve_steps(&steps, r#"{ "q": "a\"b\\c\nd" }"#),
@@ -963,7 +963,7 @@ mod tests {
     }
 
     #[test]
-    fn 없는_변수와_null_변수의_자리표시자는_그대로_둔다() {
+    fn leaves_placeholders_of_missing_and_null_variables_as_is() {
         // 앞 단계가 saveAs로 남기는 값일 수 있어, 실행기가 풀도록 남긴다.
         let steps = [step(
             "t",
@@ -979,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn 변수가_json이_아니면_오류다() {
+    fn errors_when_variables_are_not_json() {
         assert_eq!(
             resolve_steps(&[step("t", "{}")], "{ user: 1 }"),
             Err("Variables are not valid JSON".to_owned())
@@ -987,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn 도구를_고르지_않은_단계는_오류다() {
+    fn step_without_selected_tool_is_error() {
         assert_eq!(
             resolve_steps(&[step("a", "{}"), step("", "{}")], ""),
             Err("A step has no tool selected".to_owned())
@@ -995,7 +995,7 @@ mod tests {
     }
 
     #[test]
-    fn 입력이_json이_아니면_도구_이름과_함께_오류다() {
+    fn non_json_input_errors_with_tool_name() {
         assert_eq!(
             resolve_steps(&[step("browser_click", "{ ref: 1 }")], ""),
             Err("Step \"browser_click\" input is not valid JSON".to_owned())
@@ -1003,7 +1003,7 @@ mod tests {
     }
 
     #[test]
-    fn 기다림과_지연과_저장_이름은_값이_있을_때만_넣는다() {
+    fn includes_wait_delay_and_save_name_only_when_set() {
         let full = MacroStep {
             wait_for: Some("  #go  ".into()),
             delay: Some(250.0),
@@ -1041,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn 지연_칸은_숫자_입력이_받는_글자만_숫자로_읽는다() {
+    fn delay_field_parses_only_text_a_number_input_accepts() {
         assert_eq!(parse_delay(""), None);
         assert_eq!(parse_delay("300"), Some(300.0));
         assert_eq!(parse_delay("0"), Some(0.0));
@@ -1059,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn 진행_줄은_상태마다_다르고_출력은_200자까지다() {
+    fn progress_line_differs_by_status_and_output_caps_at_200_chars() {
         let progress = |status| WorkflowStepProgress {
             index: 0,
             tool: "t".into(),
@@ -1096,12 +1096,12 @@ mod tests {
     }
 
     #[test]
-    fn 단계가_없으면_빈_목록이다() {
+    fn no_steps_gives_empty_list() {
         assert_eq!(resolve_steps(&[], ""), Ok(vec![]));
     }
 
     #[test]
-    fn 변수가_null이면_자리표시자를_읽을_때_오류다() {
+    fn null_variables_error_when_reading_placeholder() {
         // 타입스크립트는 여기서 TypeError를 던진다; 같은 문구의 오류로 돌려준다.
         assert_eq!(
             resolve_steps(&[step("t", r#"{ "a": "{{x}}" }"#)], "null"),
@@ -1110,7 +1110,7 @@ mod tests {
     }
 
     #[test]
-    fn 매크로_데이터는_저장_형식_그대로_읽고_쓴다() {
+    fn macro_data_reads_and_writes_storage_format_as_is() {
         let data = MacroData {
             steps: vec![
                 MacroStep {
@@ -1142,7 +1142,7 @@ mod tests {
     }
 
     #[test]
-    fn 모양이_맞지_않는_데이터는_빈_매크로로_읽는다() {
+    fn misshaped_data_reads_as_empty_macro() {
         assert_eq!(MacroData::from_value(&json!(null)), MacroData::default());
         assert_eq!(
             MacroData::from_value(&json!({ "steps": {}, "vars": [] })),
@@ -1156,7 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn 단계_id는_s로_시작한다() {
+    fn step_id_starts_with_s() {
         let id = step_id();
         assert!(id.starts_with('s'));
         assert!(id.len() > 5);
@@ -1215,7 +1215,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 도구_목록이_오기_전에는_단계를_더할_수_없다(cx: &mut TestAppContext) {
+    fn cannot_add_step_before_tool_list_arrives(cx: &mut TestAppContext) {
         let host = Rc::new(FakeHost::default());
         let (editor, changes, cx) = open(&host, json!({ "steps": [], "vars": "" }), cx);
         click(cx, "macro-add-step");
@@ -1227,7 +1227,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 단계를_더하면_첫_도구와_빈_입력으로_시작한다(cx: &mut TestAppContext) {
+    fn added_step_starts_with_first_tool_and_empty_input(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let (editor, changes, cx) = open(&host, json!({ "steps": [], "vars": "" }), cx);
         click(cx, "macro-add-step");
@@ -1247,7 +1247,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 단계를_위아래로_옮기고_지운다(cx: &mut TestAppContext) {
+    fn moves_steps_up_and_down_and_removes_them(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let steps = json!([
             step("a", "browser_click"),
@@ -1280,9 +1280,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 이름과_단계의_칸과_변수를_고치면_워크플로에_적힌다(
-        cx: &mut TestAppContext,
-    ) {
+    fn editing_name_step_fields_and_variables_writes_to_workflow(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let (_, changes, cx) = open(
             &host,
@@ -1331,7 +1329,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 목록에서_도구를_고른다(cx: &mut TestAppContext) {
+    fn picks_tool_from_list(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let (editor, _, cx) = open(&host, json!({ "steps": [step("s1", "")], "vars": "" }), cx);
         let tool_of = |cx: &mut VisualTestContext| {
@@ -1364,7 +1362,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 입력_스키마는_아는_도구에만_있고_눌러서_편다(cx: &mut TestAppContext) {
+    fn input_schema_only_for_known_tools_and_expands_on_click(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let steps = json!([
             step("s1", "browser_navigate"),
@@ -1382,9 +1380,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 실행하면_풀린_단계를_보내고_단계마다_진행을_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn run_sends_resolved_steps_and_shows_progress_per_step(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let progress =
             |index, status, output: Option<&str>, error: Option<&str>| WorkflowStepProgress {
@@ -1451,9 +1447,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 풀_수_없는_매크로는_실행하지_않고_까닭을_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn unresolvable_macro_does_not_run_and_shows_reason(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let (editor, _, cx) = open(
             &host,
@@ -1481,7 +1475,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 실행_중에는_멈춤_버튼이_실행을_취소한다(cx: &mut TestAppContext) {
+    fn stop_button_cancels_run_while_running(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         host.hold.set(true);
         let (editor, _, cx) = open(

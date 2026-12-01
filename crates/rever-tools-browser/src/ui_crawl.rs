@@ -351,7 +351,7 @@ mod tests {
     // --- ported from ui-crawl.test.ts ---
 
     #[test]
-    fn ref_가_붙은_행만_뽑고_라벨로_중복을_제거한다() {
+    fn picks_only_rows_with_ref_and_dedupes_by_label() {
         let tree = [
             "- document \"App\"",
             "  - button \"Load results\" [ref=r3]",
@@ -368,19 +368,19 @@ mod tests {
     }
 
     #[test]
-    fn ref_없는_트리는_빈_배열() {
+    fn tree_without_refs_is_empty_array() {
         assert_eq!(parse_actionable("- document \"x\"\n  - text \"y\""), []);
     }
 
     #[test]
-    fn 라벨이_비면_ref_를_키로_쓴다() {
+    fn uses_ref_as_key_when_label_empty() {
         let out = parse_actionable("  - [ref=r1]");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].key, "r1");
     }
 
     #[test]
-    fn 메서드를_대문자화하고_쿼리_프래그먼트를_제거한다() {
+    fn uppercases_method_and_strips_query_and_fragment() {
         assert_eq!(
             endpoint_sig("get", "https://x.test/api/items?page=2#frag"),
             "GET https://x.test/api/items"
@@ -392,14 +392,14 @@ mod tests {
     }
 
     #[test]
-    fn 파싱_불가_url_도_쿼리만_떼고_보존한다() {
+    fn keeps_unparsable_url_with_only_query_stripped() {
         assert_eq!(endpoint_sig("GET", "not a url?x=1"), "GET not a url");
     }
 
     // --- not covered by the TypeScript tests ---
 
     #[test]
-    fn ref_뒤의_표시는_버리고_앞의_들여쓰기와_글머리표를_떼어_라벨로_쓴다() {
+    fn drops_marks_after_ref_and_strips_indent_and_bullets_for_label() {
         let out = parse_actionable(
             "\t• | `- textbox \"Search\" [ref=r12] *new [focused]\n- link \"A\" [ref=r2] [ref=r3]",
         );
@@ -421,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn ref_모양이_아닌_것은_ref로_보지_않는다() {
+    fn does_not_treat_non_ref_shapes_as_ref() {
         // No digits, a letter after the digits, a missing bracket.
         assert_eq!(
             parse_actionable("- a [ref=r]\n- b [ref=r1x]\n- c [ref=r2"),
@@ -436,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn 줄_끝_문자가_뒤따르는_ref에서는_라벨을_자르지_않는다() {
+    fn does_not_cut_label_at_ref_followed_by_line_terminator() {
         // `.*$` cannot cross a carriage return, so the replace finds nothing to cut.
         let out = parse_actionable("- a [ref=r1]\rb");
         assert_eq!(out[0].r#ref, "r1");
@@ -447,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn 엔드포인트_서명은_출처와_경로만_남긴다() {
+    fn endpoint_signature_keeps_only_origin_and_path() {
         // Default ports drop, the host lowercases, credentials go: the URL's origin.
         assert_eq!(
             endpoint_sig("delete", "HTTPS://user:pw@X.test:443/a/../b?q#f"),
@@ -467,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn 까다로운_입력에서도_타입스크립트와_같은_결과를_낸다() {
+    fn matches_typescript_on_tricky_inputs() {
         // Expected values are what the TypeScript prints in bun for these inputs.
         for (url, want) in [
             // `.` stops at a line terminator, so `[?#].*$` only cuts on the last line.
@@ -536,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn 클릭_예산은_1에서_150_사이로_맞춘다() {
+    fn clamps_click_budget_between_1_and_150() {
         assert_eq!(click_budget(None), 40);
         assert_eq!(click_budget(Some(0.0)), 1);
         assert_eq!(click_budget(Some(-5.0)), 1);
@@ -553,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn 결과는_요약과_요소별_api와_발견한_엔드포인트를_적는다() {
+    fn result_lists_summary_per_element_api_and_found_endpoints() {
         let result = CrawlResult {
             start_url: "https://a.test/".to_owned(),
             elements: vec![
@@ -591,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn 요청이_없었던_결과는_api_표_없이_적는다() {
+    fn result_without_requests_omits_api_map() {
         assert_eq!(
             format_crawl(Some(2.0), &CrawlResult::default()),
             "--- ui_crawl (tab 2) ---\npage: \nelements: 0 — clicked 0, blocked-destructive 0, failed 0, navigated 0, noop 0\nendpoints discovered:\n[]"
@@ -599,7 +599,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 요청을_붙잡아_둘_수_없어_도구는_인자만_확인하고_거절한다() {
+    async fn tool_only_validates_args_and_refuses_since_requests_cannot_be_held() {
         let (browser, ctx) = context(FakeBrowser::new());
         assert_eq!(
             call(&UiCrawl, &ctx, json!({ "tab": 1 })).await,
@@ -639,7 +639,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 요소를_라벨마다_한_번씩_누르고_끝나면_멈춘다() {
+    async fn clicks_each_label_once_and_stops_when_done() {
         let here = || Ok(json!("https://a.test/"));
         let focused = || Ok(json!(true));
         // Per click: where the page is, then the focus check of Escape.
@@ -675,7 +675,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 예산만큼만_누른다() {
+    async fn clicks_only_up_to_budget() {
         let (_, ctx) = context(crawl_browser(&["One", "Two", "Three"], Vec::new()));
         let result = crawl(&ctx, 1).await;
         assert_eq!(result.elements.len(), 1);
@@ -683,14 +683,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 스냅샷을_못_뜨면_거기서_끝낸다() {
+    async fn stops_when_snapshot_fails() {
         let (browser, ctx) = context(FakeBrowser::new());
         *browser.capture.lock().unwrap() = None;
         assert_eq!(crawl(&ctx, 5).await, CrawlResult::default());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 누르지_못한_요소는_실패로_적고_다음으로_넘어간다() {
+    async fn records_unclickable_element_as_failed_and_moves_on() {
         let gone =
             json!({ "error": "ref \"r1\" is no longer on the page — call browser_snapshot again" });
         let browser = crawl_browser(&["One", "Two"], Vec::new()).with_actions([gone]);
@@ -706,7 +706,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 페이지가_바뀌면_뒤로_돌아가고_이동으로_적는다() {
+    async fn goes_back_and_records_navigated_when_page_changes() {
         let (browser, ctx) = context(crawl_browser(
             &["Go"],
             vec![Ok(json!("https://a.test/next")), Ok(json!(2))],
@@ -746,7 +746,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 누른_요소가_일으킨_요청을_엔드포인트로_모은다() {
+    async fn collects_requests_from_clicked_element_as_endpoints() {
         let _scope = SCOPE.lock().await;
         let (_, ctx) = context(crawl_browser(&["Load"], Vec::new()));
         // Newest first: requests of the same millisecond list in reverse. One reading of
@@ -770,7 +770,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 범위_안의_변경_요청은_막힌_것으로_적는다() {
+    async fn records_in_scope_mutating_requests_as_blocked() {
         let _scope = SCOPE.lock().await;
         rever_scope::scope::set_scope(&["a.test"]);
         let blocked = (

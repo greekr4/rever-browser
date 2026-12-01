@@ -1280,7 +1280,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 같은_사이트_페이지_링크만_자산을_제외하고_뽑는다() {
+    fn extracts_only_same_site_page_links_excluding_assets() {
         let site = scope_key("https://shop.example.test/a").unwrap();
         let text = r#"설명 ["https://shop.example.test/a","https://shop.example.test/b?x=1","https://other.test/c","https://shop.example.test/logo.png","https://shop.example.test/a"]"#;
         assert_eq!(
@@ -1294,7 +1294,7 @@ mod tests {
     }
 
     #[test]
-    fn 엔드포인트는_메서드를_보존하고_경로로_중복을_뺀다() {
+    fn endpoints_keep_method_and_drop_duplicates_by_path() {
         let site = scope_key("https://shop.example.test/a").unwrap();
         let text = r#"["POST https://shop.example.test/api/x","GET https://shop.example.test/api/x?p=1","GET https://shop.example.test/api/x","https://other.test/y"]"#;
         // 같은 경로의 첫 등장(POST)만 남는다 — 쿼리 붙은 GET은 links 병합이 다시 싣는다.
@@ -1305,7 +1305,7 @@ mod tests {
     }
 
     #[test]
-    fn 쿼리를_가진_발견_링크가_같은_경로의_맨_get을_대체한다() {
+    fn discovered_link_with_query_replaces_bare_get_on_same_path() {
         let endpoints = vec![
             "GET https://a.test/x".to_owned(),
             "POST https://a.test/y".to_owned(),
@@ -1321,7 +1321,7 @@ mod tests {
     }
 
     #[test]
-    fn 연결된_호스트는_같은_사이트만_모은다() {
+    fn collects_only_same_site_connected_hosts() {
         let site = scope_key("https://app.test/").unwrap();
         let urls = vec![
             "https://api.app.test/v1/x".to_owned(),
@@ -1335,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn 체크리스트는_반사_가능성과_파라미터에_따라_고른다() {
+    fn checklist_is_picked_by_reflectability_and_params() {
         // No params, GET: only the auth replay.
         assert!(checklist_for("GET", "https://a.test/health").contains("broken_auth"));
         assert!(!checklist_for("GET", "https://a.test/health").contains("ssti"));
@@ -1363,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn 로그_태그는_마지막_경로_조각으로_짧게_준다() {
+    fn log_tag_is_short_last_path_segment() {
         assert_eq!(short_tag("https://a.test/api/v3/items?page=1"), "items");
         assert_eq!(short_tag("https://a.test/"), "a.test");
         assert_eq!(
@@ -1373,14 +1373,14 @@ mod tests {
     }
 
     #[test]
-    fn 강도_문구는_모드와_일회성_여부를_따른다() {
+    fn level_line_follows_mode_and_one_shot_flag() {
         assert!(level_line("probe", true).contains("payload_probe/path_probe/crlf_test 금지"));
         assert!(level_line("full", true).contains("적응 재시도"));
         assert!(level_line("full", false).contains("변형 요청 최대 1개"));
     }
 
     #[test]
-    fn 대화상자의_redteam은_오케스트레이터의_full로_매핑된다() {
+    fn dialog_redteam_maps_to_orchestrator_full() {
         assert_eq!(orchestrator_intensity("redteam"), "full");
         assert_eq!(orchestrator_intensity("full"), "full");
         assert_eq!(orchestrator_intensity("probe"), "probe");
@@ -1389,7 +1389,7 @@ mod tests {
     }
 
     #[test]
-    fn 탭_타일은_url로_찾아_상태와_발견_수를_갱신한다() {
+    fn tab_tile_is_found_by_url_and_updates_status_and_finding_count() {
         let mut scan = ScanRun::new("http://a.test/", 4, "readonly");
         scan.tabs = vec![
             ScanTab {
@@ -1415,7 +1415,7 @@ mod tests {
     }
 
     #[test]
-    fn 타일_이름은_호스트와_경로를_쓴다() {
+    fn tile_name_uses_host_and_path() {
         assert_eq!(short_loc("https://a.test/"), "a.test");
         assert_eq!(short_loc("https://a.test/items?page=1"), "a.test/items");
         assert_eq!(short_loc("not a url"), "not a url");
@@ -1449,7 +1449,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_on은_끝나지_않은_워커의_주소에만_참이다() {
+    fn worker_on_is_true_only_for_unfinished_worker_url() {
         let mut run = run_with_workers(&["http://a.test/one", "http://a.test/two"]);
         run.pool[1].done = true;
         assert!(run.worker_on("http://a.test/one"));
@@ -1458,7 +1458,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_worker는_그_주소의_워커만_끝내고_이유를_남긴다() {
+    fn stop_worker_ends_only_that_url_worker_and_records_reason() {
         let mut run = run_with_workers(&["http://a.test/one", "http://a.test/two"]);
         assert!(run.stop_worker("http://a.test/one"));
         assert!(run.pool[0].done);
@@ -1473,13 +1473,13 @@ mod tests {
     }
 
     #[test]
-    fn 워커_상한은_6분이고_프로브는_4분이다() {
+    fn worker_deadline_is_6_minutes_and_probe_is_4_minutes() {
         assert_eq!(WORKER_DEADLINE, Duration::from_secs(360));
         assert_eq!(PROBE_DEADLINE, Duration::from_secs(240));
     }
 
     #[test]
-    fn 상한을_넘긴_턴은_세션을_버리고_이유를_남긴다() {
+    fn turn_over_deadline_drops_session_and_records_reason() {
         let started = Instant::now() - Duration::from_secs(61);
         let mut turn = turn_with(Some(Duration::from_secs(60)), started);
         assert!(turn.over_deadline());
@@ -1493,7 +1493,7 @@ mod tests {
     }
 
     #[test]
-    fn 상한_안의_턴과_상한이_없는_턴은_그대로_둔다() {
+    fn leaves_turns_within_deadline_or_without_deadline_alone() {
         let mut inside = turn_with(Some(Duration::from_secs(60)), Instant::now());
         assert!(!inside.over_deadline());
         inside.enforce_deadline();
@@ -1508,7 +1508,7 @@ mod tests {
     }
 
     #[test]
-    fn 이미_끝난_턴은_상한이_지나도_건드리지_않는다() {
+    fn leaves_finished_turn_alone_even_past_deadline() {
         let mut turn = turn_with(Some(Duration::from_secs(60)), Instant::now());
         turn.done = true;
         let started = Instant::now() - Duration::from_secs(120);

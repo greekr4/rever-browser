@@ -227,7 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn 기본_프로필_탭은_공유_파티션에서_열린다() {
+    fn default_profile_tab_opens_in_shared_partition() {
         let options = tab_options(&profile("default", ProfileKind::Persistent));
         assert_eq!(options.partition, None);
         assert_eq!(options.profile_id.as_deref(), Some("default"));
@@ -236,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn 다른_프로필_탭은_그_프로필의_파티션에서_열린다() {
+    fn other_profile_tab_opens_in_its_own_partition() {
         let options = tab_options(&profile("work", ProfileKind::Incognito));
         assert_eq!(
             options.partition.as_deref(),
@@ -246,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn 가져오기_결과는_카멜_케이스로_직렬화하고_없는_error는_뺀다() {
+    fn import_result_serializes_camel_case_and_omits_absent_error() {
         let result = ImportProfileResult {
             ok: true,
             imported: 3,
@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn 처음에는_비어_있고_load가_목록을_채운다(cx: &mut TestAppContext) {
+    async fn starts_empty_and_load_fills_list(cx: &mut TestAppContext) {
         let (host, store) = store(cx);
         *host.profiles.borrow_mut() = vec![
             profile("default", ProfileKind::Persistent),
@@ -275,9 +275,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn create는_만든_프로필을_목록_끝에_붙이고_돌려준다(
-        cx: &mut TestAppContext,
-    ) {
+    async fn create_appends_new_profile_and_returns_it(cx: &mut TestAppContext) {
         let (host, store) = store(cx);
         *host.profiles.borrow_mut() = vec![profile("default", ProfileKind::Persistent)];
         store.update(cx, |store, cx| store.load(cx)).await.unwrap();
@@ -298,7 +296,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn create가_실패하면_목록은_그대로다(cx: &mut TestAppContext) {
+    async fn failed_create_leaves_list_unchanged(cx: &mut TestAppContext) {
         let (host, store) = store(cx);
         host.failing.borrow_mut().push("create_profile");
         let created = store
@@ -311,7 +309,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn remove는_호스트에서_지운_뒤_목록에서_뺀다(cx: &mut TestAppContext) {
+    async fn remove_deletes_on_host_then_drops_from_list(cx: &mut TestAppContext) {
         let (host, store) = store(cx);
         *host.profiles.borrow_mut() = vec![
             profile("default", ProfileKind::Persistent),
@@ -328,7 +326,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn 기본_프로필은_지우지_않는다(cx: &mut TestAppContext) {
+    async fn does_not_remove_default_profile(cx: &mut TestAppContext) {
         let (host, store) = store(cx);
         *host.profiles.borrow_mut() = vec![profile("default", ProfileKind::Persistent)];
         store.update(cx, |store, cx| store.load(cx)).await.unwrap();
@@ -342,7 +340,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn 삭제에_실패하면_목록에_남는다(cx: &mut TestAppContext) {
+    async fn failed_delete_keeps_profile_in_list(cx: &mut TestAppContext) {
         let (host, store) = store(cx);
         *host.profiles.borrow_mut() = vec![profile("work", ProfileKind::Persistent)];
         store.update(cx, |store, cx| store.load(cx)).await.unwrap();
@@ -354,9 +352,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn 기본_프로필로_탭을_열면_파티션을_등록하지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    async fn opening_tab_with_default_profile_registers_no_partition(cx: &mut TestAppContext) {
         let (host, store) = store(cx);
         let default = profile("default", ProfileKind::Persistent);
         store
@@ -372,7 +368,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn 다른_프로필로_탭을_열면_파티션을_등록하고_활성_탭을_다시_알린다(
+    async fn other_profile_tab_registers_partition_and_reannounces_active_tab(
         cx: &mut TestAppContext,
     ) {
         let (host, store) = store(cx);
@@ -392,9 +388,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn 파티션_등록에_실패하면_활성_탭을_알리지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    async fn failed_partition_registration_skips_active_tab_notice(cx: &mut TestAppContext) {
         let (host, store) = store(cx);
         host.failing.borrow_mut().push("register_tab_partition");
         let work = profile("work", ProfileKind::Persistent);
@@ -411,7 +405,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn 브라우저에서_가져오면_프로필을_만들고_탭을_연_뒤_모든_호스트의_쿠키를_가져온다(
+    async fn from_browser_creates_profile_opens_tab_then_imports_all_host_cookies(
         cx: &mut TestAppContext,
     ) {
         let (host, store) = store(cx);
@@ -455,9 +449,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn 가져오기가_실패를_돌려주면_그_오류를_그대로_전한다(
-        cx: &mut TestAppContext,
-    ) {
+    async fn passes_on_import_failure_error_as_is(cx: &mut TestAppContext) {
         let (host, store) = store(cx);
         let (browser, source) = chrome();
         *host.import.borrow_mut() = Some(Ok(BrowserImportResult {
@@ -478,9 +470,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn 프로필을_만들지_못하면_탭도_열지_않고_가져오지도_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    async fn failed_profile_creation_opens_no_tab_and_imports_nothing(cx: &mut TestAppContext) {
         let (host, store) = store(cx);
         let (browser, source) = chrome();
         host.failing.borrow_mut().push("create_profile");

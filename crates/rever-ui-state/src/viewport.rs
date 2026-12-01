@@ -38,12 +38,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 기본은_desktop이다() {
+    fn defaults_to_desktop() {
         assert_eq!(ViewportStore::new().mode(), ViewportMode::Desktop);
     }
 
     #[test]
-    fn set_mode가_모드를_바꾼다() {
+    fn set_mode_changes_mode() {
         let mut store = ViewportStore::new();
         store.set_mode(ViewportMode::Mobile);
         assert_eq!(store.mode(), ViewportMode::Mobile);
@@ -52,7 +52,7 @@ mod tests {
     }
 
     #[test]
-    fn 모드는_소문자_문자열로_직렬화된다() {
+    fn mode_serializes_to_lowercase_string() {
         assert_eq!(json!(ViewportMode::Desktop), json!("desktop"));
         assert_eq!(json!(ViewportMode::Mobile), json!("mobile"));
         assert_eq!(

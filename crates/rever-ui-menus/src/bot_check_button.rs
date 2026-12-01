@@ -300,7 +300,7 @@ mod tests {
     use rever_ui_kit::i18n::Lang;
 
     #[test]
-    fn 사이트_목록은_원본과_같은_순서와_주소다() {
+    fn site_list_matches_original_order_and_urls() {
         let urls: Vec<&str> = SITES.iter().map(|site| site.url).collect();
         assert_eq!(
             urls,
@@ -326,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn 모든_사이트_설명과_버튼_문구가_사전에_있다() {
+    fn all_site_descriptions_and_button_texts_are_in_dictionary() {
         // An unknown key comes back as the key itself.
         for site in SITES {
             assert_ne!(Lang::En.t(site.desc_key), site.desc_key);
@@ -346,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn 스프링은_0에서_출발해_1에_멈춘다() {
+    fn spring_starts_at_0_and_settles_at_1() {
         assert!(spring(0.0).abs() < 1e-6);
         assert!(spring(-1.0).abs() < 1e-6);
         assert!((spring(SPRING_MS as f32 / 1000.0) - 1.0).abs() < 0.005);
@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn 스프링은_살짝_넘쳤다가_돌아온다() {
+    fn spring_overshoots_slightly_and_comes_back() {
         // Underdamped: the peak is just above 1, half a damped period in (π / 8 s).
         let peak = (1..400)
             .map(|step| spring(step as f32 / 1000.0))
@@ -364,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn 열릴_때는_아래에서_올라오며_나타난다() {
+    fn opening_rises_from_below_and_fades_in() {
         assert_eq!(menu_frame(true, 0.0), (0.0, TRAVEL));
         let (opacity, shift) = menu_frame(true, 1.0);
         assert!((opacity - 1.0).abs() < 0.005 && shift.abs() < 0.05);
@@ -373,14 +373,14 @@ mod tests {
     }
 
     #[test]
-    fn 닫힐_때는_아래로_내려가며_사라진다() {
+    fn closing_sinks_down_and_fades_out() {
         assert_eq!(menu_frame(false, 0.0), (1.0, 0.0));
         let (opacity, shift) = menu_frame(false, 1.0);
         assert!(opacity < 0.005 && (shift - TRAVEL).abs() < 0.05);
     }
 
     #[test]
-    fn 넘치는_구간에서도_투명도는_0과_1_사이다() {
+    fn opacity_stays_between_0_and_1_even_while_overshooting() {
         for step in 0..=100 {
             let progress = step as f32 / 100.0;
             for opening in [true, false] {
@@ -433,7 +433,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 처음에는_버튼만_보인다(cx: &mut TestAppContext) {
+    fn shows_only_button_at_first(cx: &mut TestAppContext) {
         let (button, _, _, cx) = button(cx);
         assert!(!is_open(&button, cx));
         assert!(cx.debug_bounds("botcheck-menu").is_none());
@@ -444,9 +444,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 버튼을_누른_것은_아래에_깔린_페이지로_가지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn button_press_does_not_reach_page_underneath(cx: &mut TestAppContext) {
         let (button, _, presses, cx) = button(cx);
         click("botcheck-trigger", cx);
         assert!(is_open(&button, cx));
@@ -454,9 +452,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 버튼을_누르면_메뉴가_버튼_위에_왼쪽_끝을_맞춰_열린다(
-        cx: &mut TestAppContext,
-    ) {
+    fn button_click_opens_menu_above_button_aligned_to_left_edge(cx: &mut TestAppContext) {
         let (button, _, _, cx) = button(cx);
         click("botcheck-trigger", cx);
         assert!(is_open(&button, cx));
@@ -486,7 +482,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 사이트를_누르면_그_주소로_이동하고_닫힌다(cx: &mut TestAppContext) {
+    fn clicking_site_navigates_to_its_url_and_closes(cx: &mut TestAppContext) {
         let (button, visited, _, cx) = button(cx);
         click("botcheck-trigger", cx);
         click("botcheck-item-1", cx);
@@ -498,9 +494,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 바깥을_누르면_닫히고_그_누름은_아래에도_전달된다(
-        cx: &mut TestAppContext,
-    ) {
+    fn outside_press_closes_and_also_passes_through(cx: &mut TestAppContext) {
         let (button, visited, presses, cx) = button(cx);
         click("botcheck-trigger", cx);
         let before = presses.get();
@@ -512,7 +506,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 열린_채로_버튼을_다시_누르면_닫힌다(cx: &mut TestAppContext) {
+    fn clicking_button_again_while_open_closes(cx: &mut TestAppContext) {
         let (button, _, _, cx) = button(cx);
         click("botcheck-trigger", cx);
         click("botcheck-trigger", cx);
@@ -522,7 +516,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn esc를_누르면_닫힌다(cx: &mut TestAppContext) {
+    fn esc_closes(cx: &mut TestAppContext) {
         let (button, visited, _, cx) = button(cx);
         click("botcheck-trigger", cx);
         cx.simulate_keystrokes("escape");
@@ -532,7 +526,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 닫으면_사라지는_동안은_남아_있다가_치워진다(cx: &mut TestAppContext) {
+    fn on_close_stays_mounted_while_fading_then_is_removed(cx: &mut TestAppContext) {
         let (button, visited, _, cx) = button(cx);
         let mounted = |cx: &mut VisualTestContext| button.read_with(cx, |button, _| button.mounted);
         assert!(!mounted(cx));
@@ -560,7 +554,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 사라지는_동안_다시_열면_치워지지_않는다(cx: &mut TestAppContext) {
+    fn reopening_while_fading_out_keeps_it_mounted(cx: &mut TestAppContext) {
         let (button, _, _, cx) = button(cx);
         click("botcheck-trigger", cx);
         click("botcheck-trigger", cx);

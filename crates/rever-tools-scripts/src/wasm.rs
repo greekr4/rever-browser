@@ -257,7 +257,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 캡처된_모듈을_크기와_상태와_함께_나열한다() {
+    async fn lists_captured_modules_with_size_and_state() {
         let ctx = context(vec![
             wasm("w1", "http://a.test/sign.wasm", Some(CHECKSUM_WASM_B64)),
             wasm("pending", "http://b.test/later.wasm", None),
@@ -302,7 +302,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 캡처된_모듈이_없으면_안내_문구를_돌려준다() {
+    async fn returns_hint_when_no_modules_are_captured() {
         let expected = (
             false,
             "No WASM modules captured yet. Load the page that fetches the .wasm, then retry."
@@ -321,7 +321,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모듈을_기본으로_wat로_풀어_준다() {
+    async fn decompiles_module_to_wat_by_default() {
         let ctx = checksum_context();
         let (is_error, wat) = call(WasmDecompile, &ctx, json!({ "requestId": "w1" })).await;
         assert!(!is_error);
@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wat가_아닌_형식은_만들_수_없어도_에러가_아니다() {
+    async fn non_wat_format_is_not_an_error_even_if_unavailable() {
         let ctx = checksum_context();
         for args in [
             json!({ "requestId": "w1", "format": "decompile" }),
@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 잘못된_인자와_모르는_요청은_에러다() {
+    async fn bad_args_and_unknown_requests_are_errors() {
         let ctx = checksum_context();
         assert!(
             call(
@@ -387,7 +387,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모듈_요약은_타입과_export를_보여주고_깨진_모듈은_에러다() {
+    async fn module_summary_shows_types_and_exports_and_broken_module_errors() {
         let ctx = context(vec![
             wasm("w1", "http://h/sign.wasm", Some(CHECKSUM_WASM_B64)),
             wasm("bad", "http://h/bad.wasm", Some("AAAA")),
@@ -403,7 +403,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 본문의_문자열을_찾고_패턴과_최소_길이로_거른다() {
+    async fn finds_body_strings_filtered_by_pattern_and_min_length() {
         let ctx = checksum_context();
         assert_eq!(
             call(GrepWasm, &ctx, json!({ "requestId": "w1" })).await,
@@ -437,7 +437,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export를_호출하는_js_위치를_돌려준다() {
+    async fn returns_js_locations_that_call_exports() {
         assert_eq!(
             call(WasmXref, &checksum_context(), json!({ "requestId": "w1" })).await,
             (

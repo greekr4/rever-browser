@@ -331,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn 스키마를_sdl로_재구성한다() {
+    fn rebuilds_schema_as_sdl() {
         let id = type_ref(
             "NON_NULL",
             None,
@@ -402,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn 인트로스펙션이_꺼져_있으면_한_줄_json으로_알린다() {
+    fn reports_disabled_introspection_as_one_line_json() {
         // Numbers and key order of `serverErrors` are those of a JavaScript
         // round trip: integer keys first, 1.0 as 1, the big integer rounded.
         let body = r#"{"errors":[{"message":"introspection disabled","extensions":{"code":"X","n":1.0,"big":12345678901234567890,"2":"a","1":"b","f":1e21,"s":1e-7}}]}"#;
@@ -414,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn 스키마가_없거나_types가_거짓이면_꺼진_것으로_본다() {
+    fn missing_schema_or_falsy_types_counts_as_disabled() {
         for body in [
             "null",
             "5",
@@ -437,14 +437,14 @@ mod tests {
     }
 
     #[test]
-    fn 꺼진_응답의_raw는_본문_앞_400자다() {
+    fn disabled_response_raw_is_first_400_chars_of_body() {
         let body = format!("{{{}\"data\": {{}}, \"errors\": \"e\"}}", " ".repeat(500));
         let raw: String = body.chars().take(400).collect();
         assert_eq!(describe(200, &body), (false, disabled(200, "\"e\"", &raw)));
     }
 
     #[test]
-    fn 꺼진_응답의_raw가_서로게이트_쌍을_자르면_반쪽을_이스케이프로_적는다() {
+    fn disabled_raw_cut_inside_surrogate_pair_escapes_the_half() {
         // 394 code units, then emoji: the cut at 400 falls inside the fourth one.
         let body = format!("{{\"e\":\"{}{}\"}}", "x".repeat(387), "😀".repeat(20));
         let (failed, text) = describe(200, &body);
@@ -461,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn types가_비어_있어도_켜진_것으로_본다() {
+    fn empty_types_still_counts_as_enabled() {
         let expected = "{\n  \"introspectionEnabled\": true,\n  \"typeCount\": 0,\n  \"typeNames\": [],\n  \"sdl\": \"\"\n}";
         assert_eq!(
             describe(200, &with_types(json!([]))),
@@ -470,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_키가_두_번_나오면_뒤의_값을_쓴다() {
+    fn duplicate_key_uses_the_later_value() {
         let body = r#"{"data":{"__schema":{"types":[]}},"data":{"__schema":{"types":[{"kind":"ENUM","name":"Second"}]}}}"#;
         let (failed, text) = describe(200, body);
         assert!(!failed);
@@ -478,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn json이_아니면_상태와_본문_앞_300자를_돌려준다() {
+    fn non_json_returns_status_and_first_300_chars_of_body() {
         assert_eq!(
             describe(404, "nope"),
             (true, "response was not JSON (status 404): nope".to_owned())
@@ -507,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn 모양이_틀린_스키마는_자바스크립트의_오류_문구로_실패한다() {
+    fn malformed_schema_fails_with_javascript_error_message() {
         let object = |fields: Value| json!([{ "kind": "OBJECT", "name": "A", "fields": fields }]);
         let cases = [
             (json!(5), "schema.types.filter is not a function"),
@@ -563,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn 이상한_값은_자바스크립트의_문자열_변환대로_적는다() {
+    fn odd_values_are_written_via_javascript_string_conversion() {
         // Written as text: the literal is too deep for the json! macro.
         let body = r#"{ "data": { "__schema": {
             "queryType": { "name": null }, "mutationType": "str", "extra": 1,
@@ -657,7 +657,7 @@ mod tests {
     const TINY_ANSWER: &str = "{\n  \"introspectionEnabled\": true,\n  \"queryType\": \"Q\",\n  \"typeCount\": 1,\n  \"typeNames\": [\n    \"OBJECT Q\"\n  ],\n  \"sdl\": \"type Q {\\n  a: Int\\n}\"\n}";
 
     #[tokio::test]
-    async fn 인트로스펙션_쿼리를_post하고_응답을_해석한다() {
+    async fn posts_introspection_query_and_parses_response() {
         let (base, server) = serve(vec![(200, "", TINY_SCHEMA.as_bytes().to_vec())]);
         let ctx = ToolContext::for_tests();
         let args = json!({ "url": format!("{base}/graphql") });
@@ -690,7 +690,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 캡처한_요청의_인증_헤더만_다시_쓴다() {
+    async fn reuses_only_auth_headers_of_captured_request() {
         let (base, server) = serve(vec![
             (200, "", b"{}".to_vec()),
             (200, "", b"{}".to_vec()),
@@ -743,7 +743,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 리다이렉트를_따라가고_bom과_깨진_utf8을_견딘다() {
+    async fn follows_redirects_and_tolerates_bom_and_broken_utf8() {
         let with_bom = [b"\xEF\xBB\xBF".as_slice(), TINY_SCHEMA.as_bytes()].concat();
         let (base, server) = serve(vec![
             (302, "Location: /moved\r\n", Vec::new()),
@@ -772,7 +772,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 요청을_보낼_수_없으면_fetch의_오류_문구로_실패한다() {
+    async fn unsendable_request_fails_with_fetch_error_message() {
         let ctx = ToolContext::for_tests();
         // A port nothing listens on: bound, read, and released.
         let closed = TcpListener::bind("127.0.0.1:0")
@@ -803,7 +803,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 헤더로_보낼_수_없는_값은_fetch의_오류_문구로_실패한다() {
+    async fn invalid_header_value_fails_with_fetch_error_message() {
         let ctx = ToolContext::for_tests();
         store(
             &ctx,
@@ -823,7 +823,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn url이_없거나_문자열이_아니면_검증_오류다() {
+    async fn missing_or_non_string_url_is_validation_error() {
         let ctx = ToolContext::for_tests();
         let (failed, text) = run(&GraphqlIntrospect, &ctx, json!({})).await;
         assert!(failed);

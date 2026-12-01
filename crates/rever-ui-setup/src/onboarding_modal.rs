@@ -56,6 +56,7 @@ pub fn key_provider(def: &AcpAgentDef) -> Option<KeyProvider> {
         AcpProvider::Openai => Some(KeyProvider::Openai),
         AcpProvider::Grok => Some(KeyProvider::Grok),
         AcpProvider::Glm => Some(KeyProvider::Glm),
+        AcpProvider::Deepseek => Some(KeyProvider::Deepseek),
         AcpProvider::Acp | AcpProvider::ClaudeCli => None,
     }
 }
@@ -676,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn 처음에는_확인_중이고_결과가_없다() {
+    fn starts_scanning_with_no_results() {
         let state = OnboardingState::default();
         assert!(state.is_scanning());
         assert_eq!(state.ready_count(), 0);
@@ -685,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn 확인이_끝나면_사용_가능한_수를_보여준다() {
+    fn shows_ready_count_after_scan() {
         let state = scanned(vec![
             health("claude-code", AgentHealthStatus::Ready),
             health("codex", AgentHealthStatus::NotInstalled),
@@ -698,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_결과는_앞선_결과를_통째로_바꾼다() {
+    fn new_results_replace_previous_ones_entirely() {
         let mut state = scanned(vec![health("codex", AgentHealthStatus::Ready)]);
         state.begin_scan();
         assert!(state.is_scanning());
@@ -710,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_id가_두_번_오면_뒤의_것이_남는다() {
+    fn later_entry_wins_for_duplicate_id() {
         let state = scanned(vec![
             health("codex", AgentHealthStatus::Failed),
             health("codex", AgentHealthStatus::Ready),
@@ -723,13 +724,13 @@ mod tests {
     }
 
     #[test]
-    fn 카탈로그에_없는_id의_결과도_사용_가능_수에_든다() {
+    fn results_for_ids_outside_catalog_count_toward_ready_count() {
         let state = scanned(vec![health("gemini", AgentHealthStatus::Ready)]);
         assert_eq!(state.ready_count(), 1);
     }
 
     #[test]
-    fn 아직_확인되지_않은_에이전트는_실패로_보이고_확인_중에는_흐리다() {
+    fn unchecked_agent_shows_failed_and_is_dimmed_while_scanning() {
         let state = OnboardingState::default();
         let row = state.row(def(AcpAgentId::Codex));
         assert_eq!(row.status, AgentHealthStatus::Failed);
@@ -744,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn 다시_확인하는_동안_이미_결과가_있는_줄은_흐려지지_않는다() {
+    fn rows_with_results_stay_undimmed_during_rescan() {
         let mut state = scanned(vec![health("codex", AgentHealthStatus::Ready)]);
         state.begin_scan();
         assert!(!state.row(def(AcpAgentId::Codex)).dimmed);
@@ -752,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn 설치되지_않은_에이전트는_설치_명령을_보여준다() {
+    fn uninstalled_agent_shows_install_command() {
         let state = scanned(vec![health("codex", AgentHealthStatus::NotInstalled)]);
         let row = state.row(def(AcpAgentId::Codex));
         assert_eq!(
@@ -766,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn 로그인이_필요한_에이전트는_로그인_명령을_보여준다() {
+    fn agent_needing_login_shows_login_command() {
         let state = scanned(vec![health("claude-code", AgentHealthStatus::NeedsLogin)]);
         let row = state.row(def(AcpAgentId::ClaudeCode));
         assert_eq!(
@@ -780,14 +781,14 @@ mod tests {
     }
 
     #[test]
-    fn 로그인_명령이_없는_에이전트는_로그인이_필요해도_명령_줄이_없다() {
+    fn agent_without_login_command_has_no_command_line_even_needing_login() {
         // `anthropic` has no loginHint.
         let state = scanned(vec![health("anthropic", AgentHealthStatus::NeedsLogin)]);
         assert_eq!(state.row(def(AcpAgentId::Anthropic)).hint, None);
     }
 
     #[test]
-    fn 다른_상태에는_명령_줄이_없다() {
+    fn other_statuses_have_no_command_line() {
         for status in [
             AgentHealthStatus::Ready,
             AgentHealthStatus::NeedsKey,
@@ -804,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn 자동_연결은_상태_문구_대신_자동_연결_문구를_쓴다() {
+    fn auto_connect_uses_auto_connect_text_instead_of_status() {
         let state = scanned(vec![AgentHealth {
             auto: true,
             plan: Some("max".to_owned()),
@@ -820,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn api_key_플랜과_빈_플랜은_보여주지_않는다() {
+    fn hides_api_key_plan_and_empty_plan() {
         for plan in ["api-key", ""] {
             let state = scanned(vec![AgentHealth {
                 plan: Some(plan.to_owned()),
@@ -835,7 +836,7 @@ mod tests {
     }
 
     #[test]
-    fn 상세_사유는_상태_뒤에_붙고_빈_사유는_붙지_않는다() {
+    fn detail_is_appended_after_status_unless_empty() {
         let with = |detail: &str| {
             scanned(vec![AgentHealth {
                 detail: Some(detail.to_owned()),
@@ -853,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn 상태마다_문구_키가_있다() {
+    fn every_status_has_a_text_key() {
         for (status, text) in [
             (AgentHealthStatus::Ready, "Ready"),
             (AgentHealthStatus::NotInstalled, "Not installed"),
@@ -867,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn 상태_색은_컴포넌트의_표와_같다() {
+    fn status_colors_match_component_table() {
         let tokens = Tokens::light();
         let color = |status| status_color(status, &tokens);
         assert_eq!(color(AgentHealthStatus::Ready), tokens.status_ok);
@@ -888,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn api_키로_쓰는_에이전트만_키_제공자다() {
+    fn only_api_key_agents_are_key_providers() {
         assert_eq!(
             key_provider(def(AcpAgentId::Anthropic)),
             Some(KeyProvider::Anthropic)
@@ -899,13 +900,18 @@ mod tests {
         );
         assert_eq!(key_provider(def(AcpAgentId::Grok)), Some(KeyProvider::Grok));
         assert_eq!(key_provider(def(AcpAgentId::Glm)), Some(KeyProvider::Glm));
+        assert_eq!(
+            key_provider(def(AcpAgentId::Deepseek)),
+            Some(KeyProvider::Deepseek)
+        );
+        assert_eq!(key_provider(def(AcpAgentId::Opencode)), None);
         // claude-cli, and Codex with no provider at all.
         assert_eq!(key_provider(def(AcpAgentId::ClaudeCode)), None);
         assert_eq!(key_provider(def(AcpAgentId::Codex)), None);
     }
 
     #[test]
-    fn 키_입력란은_키_제공자가_준비되지_않았을_때만_나온다() {
+    fn key_field_shows_only_when_key_provider_not_ready() {
         let state = scanned(vec![
             health("anthropic", AgentHealthStatus::NeedsKey),
             health("openai", AgentHealthStatus::Ready),
@@ -930,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장_버튼은_빈_입력과_저장_중에_꺼진다() {
+    fn save_button_disabled_for_empty_input_and_while_saving() {
         let mut state = OnboardingState::default();
         assert!(state.save_disabled(KeyProvider::Openai, ""));
         assert!(state.save_disabled(KeyProvider::Openai, " \t\u{FEFF}"));
@@ -946,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn 복사한_명령의_버튼만_복사됨으로_바뀐다() {
+    fn only_copied_commands_button_turns_to_copied() {
         let mut state = OnboardingState::default();
         assert_eq!(state.copy_label("claude login", Lang::En), "Copy");
         state.copied = Some("claude login".to_owned());
@@ -1035,7 +1041,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 첫_실행에는_창_전체를_덮고_에이전트를_확인한다(cx: &mut TestAppContext) {
+    fn first_run_covers_whole_window_and_checks_agents(cx: &mut TestAppContext) {
         let host = first_run();
         let (modal, _, cx) = modal(&host, cx);
         assert!(modal.read_with(cx, |modal, _| modal.is_visible()));
@@ -1053,9 +1059,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 이미_온보딩을_마쳤으면_아무것도_그리지_않고_확인도_하지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn finished_onboarding_draws_nothing_and_checks_nothing(cx: &mut TestAppContext) {
         let host = first_run();
         host.onboarded.set(true);
         let (modal, presses, cx) = modal(&host, cx);
@@ -1068,7 +1072,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 열려_있는_동안_아래로는_클릭이_가지_않는다(cx: &mut TestAppContext) {
+    fn clicks_do_not_pass_through_while_open(cx: &mut TestAppContext) {
         let host = first_run();
         let (modal, presses, cx) = modal(&host, cx);
         cx.simulate_click(elsewhere(), Modifiers::none());
@@ -1079,9 +1083,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 준비된_에이전트의_사용_버튼은_그_에이전트와_경로를_고르고_닫는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn ready_agents_use_button_picks_agent_and_path_and_closes(cx: &mut TestAppContext) {
         let host = first_run();
         let (modal, _, cx) = modal(&host, cx);
         click("onboard-use-claude-code", cx);
@@ -1093,9 +1095,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 준비되지_않은_에이전트의_사용_버튼은_눌러도_아무_일도_없다(
-        cx: &mut TestAppContext,
-    ) {
+    fn use_button_of_unready_agent_does_nothing(cx: &mut TestAppContext) {
         let host = first_run();
         let (modal, _, cx) = modal(&host, cx);
         click("onboard-use-codex", cx);
@@ -1105,9 +1105,17 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 나중에_하기는_건너뛰고_닫는다(cx: &mut TestAppContext) {
+    fn skip_for_now_skips_and_closes(cx: &mut TestAppContext) {
         let host = first_run();
         let (modal, presses, cx) = modal(&host, cx);
+        // The agent list is taller than the window: the button is at the card's bottom.
+        let card = center("onboarding-card", cx);
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: card,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-5000.0))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
         click("onboard-skip", cx);
         assert_eq!(host.calls().last().unwrap(), "skip_onboarding");
         assert!(!modal.read_with(cx, |modal, _| modal.is_visible()));
@@ -1117,7 +1125,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 다시_확인은_에이전트를_한_번_더_확인한다(cx: &mut TestAppContext) {
+    fn recheck_checks_agents_once_more(cx: &mut TestAppContext) {
         let host = first_run();
         let (modal, _, cx) = modal(&host, cx);
         host.health.borrow_mut()[5] = health("codex", AgentHealthStatus::Ready);
@@ -1130,9 +1138,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 키를_저장하면_앞뒤_공백을_떼어_보내고_입력란을_비운_뒤_다시_확인한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn saving_key_sends_trimmed_key_clears_field_and_rechecks(cx: &mut TestAppContext) {
         let host = first_run();
         let (modal, _, cx) = modal(&host, cx);
         type_key(&modal, KeyProvider::Openai, "  sk-test-123  ", cx);
@@ -1150,7 +1156,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 엔터로도_키를_저장한다(cx: &mut TestAppContext) {
+    fn enter_also_saves_key(cx: &mut TestAppContext) {
         let host = first_run();
         let (modal, _, cx) = modal(&host, cx);
         type_key(&modal, KeyProvider::Grok, "xai-9", cx);
@@ -1164,7 +1170,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 빈_키는_저장하지_않는다(cx: &mut TestAppContext) {
+    fn does_not_save_blank_key(cx: &mut TestAppContext) {
         let host = first_run();
         let (modal, _, cx) = modal(&host, cx);
         type_key(&modal, KeyProvider::Openai, "   ", cx);
@@ -1175,9 +1181,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 저장에_실패하면_키를_남겨_두고_다시_확인하지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn failed_save_keeps_key_and_skips_recheck(cx: &mut TestAppContext) {
         let host = first_run();
         host.failing.borrow_mut().push("set_api_key");
         let (modal, _, cx) = modal(&host, cx);
@@ -1192,7 +1196,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 준비된_제공자에는_키_입력란이_없다(cx: &mut TestAppContext) {
+    fn ready_provider_has_no_key_field(cx: &mut TestAppContext) {
         let host = first_run();
         host.health.borrow_mut()[1] = health("openai", AgentHealthStatus::Ready);
         let (_, _, cx) = modal(&host, cx);
@@ -1203,9 +1207,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 복사_버튼은_명령을_클립보드에_넣고_잠시_복사됨을_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn copy_button_puts_command_on_clipboard_and_briefly_shows_copied(cx: &mut TestAppContext) {
         let host = first_run();
         let (modal, _, cx) = modal(&host, cx);
         let codex = "npm i -g @agentclientprotocol/codex-acp";
@@ -1228,9 +1230,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 줄은_아이콘과_이름_상태_사용_버튼을_한_줄에_둔다(
-        cx: &mut TestAppContext,
-    ) {
+    fn row_lays_out_icon_name_status_and_use_button_on_one_line(cx: &mut TestAppContext) {
         let host = first_run();
         let (_, _, cx) = modal(&host, cx);
         let row = cx.debug_bounds("onboard-row-claude-code").unwrap();

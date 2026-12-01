@@ -86,7 +86,7 @@ const NEW_TAB_URL: &str = "https://www.google.com";
 
 /// The bottom panels, grouped as in FloatingChips.tsx: related panels sit together.
 pub(crate) const PANEL_GROUPS: &[&[&str]] = &[
-    &["traffic", "apimap", "websocket"],
+    &["traffic", "apimap", "websocket", "wasm"],
     &["console", "exceptions"],
     &["repeater", "wsrepeater", "storage"],
     &["history", "workflows"],
@@ -97,6 +97,7 @@ pub(crate) fn panel_title_key(panel: &str) -> &'static str {
         "traffic" => "panel.traffic",
         "apimap" => "panel.apimap",
         "websocket" => "panel.websocket",
+        "wasm" => "panel.wasm",
         "console" => "panel.console",
         "exceptions" => "panel.exceptions",
         "repeater" => "panel.repeater",
@@ -448,17 +449,23 @@ fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: Network
                     downloads.record(&url, &name, &mime, &body, now_ms());
                 }
             }
-            let (stored, base64) = traffic::encode_body(&body, &mime);
+            let length = body.len() as u64;
+            let (stored, base64) = if traffic::skips_body(&mime) {
+                (None, None)
+            } else {
+                let (stored, base64) = traffic::encode_body(body, &mime);
+                (Some(stored), Some(base64))
+            };
             RequestPatch {
                 request_id: id,
                 url: Some(url.to_string()),
                 status: Some(status),
                 completed_at: Some(now_ms()),
-                encoded_data_length: Some(body.len() as u64),
+                encoded_data_length: Some(length),
                 mime_type: Some(mime),
                 response_headers: Some(response_headers),
-                response_body: Some(stored),
-                response_body_base64: Some(base64),
+                response_body: stored,
+                response_body_base64: base64,
                 ..RequestPatch::default()
             }
         }
@@ -608,13 +615,19 @@ fn memory_budget(asked: Option<&str>) -> u64 {
 /// Over the budget: the tab to put to sleep now, the one left alone longest that
 /// nobody is looking at or driving. One a pass, so the memory it frees shows before
 /// the next is chosen.
+/// A tab left this recently is not put to sleep for memory: switching back and forth
+/// would reload the page every time.
+const OVER_BUDGET_MIN_IDLE: Duration = Duration::from_secs(60);
+
 fn over_budget_victim(tabs: &[TabState], footprint: u64, budget: u64) -> Option<usize> {
     if footprint <= budget {
         return None;
     }
     tabs.iter()
         .enumerate()
-        .filter(|(_, tab)| !tab.shown && !tab.asleep && !tab.agent)
+        .filter(|(_, tab)| {
+            !tab.shown && !tab.asleep && !tab.agent && tab.idle >= OVER_BUDGET_MIN_IDLE
+        })
         .max_by_key(|(_, tab)| tab.idle)
         .map(|(index, _)| index)
 }
@@ -642,14 +655,37 @@ pub(crate) struct Space {
     pub shown: Option<TabId>,
 }
 
+/// What the window shows of a page.
+#[derive(Clone)]
+pub(crate) enum PageFrame {
+    /// Pixels read back from the GPU, in the BGRA layout GPUI paints.
+    Image(Arc<RenderImage>),
+    /// The GPU's own picture, drawn without a copy.
+    #[cfg(target_os = "macos")]
+    Surface(core_video::pixel_buffer::CVPixelBuffer),
+}
+
+impl PageFrame {
+    /// Let go of the frame: an image has to leave GPUI's atlas too.
+    fn release(self, window: &mut Window) {
+        match self {
+            PageFrame::Image(image) => {
+                let _ = window.drop_image(image);
+            }
+            #[cfg(target_os = "macos")]
+            PageFrame::Surface(_) => {}
+        }
+    }
+}
+
 pub(crate) struct Tab {
     pub id: TabId,
     /// The space whose tab strip holds this tab.
     pub space: SpaceId,
     pub title: SharedString,
     pub url: String,
-    /// The latest page frame, in the BGRA layout GPUI paints.
-    pub frame: Option<Arc<RenderImage>>,
+    /// The latest page frame.
+    pub frame: Option<PageFrame>,
     /// The page's icon, in the same layout.
     pub favicon: Option<Arc<RenderImage>>,
     /// When the tab was last shown or driven by a tool.
@@ -684,6 +720,55 @@ pub(crate) struct ChatLine {
     pub failed: bool,
     /// A tool the agent called: `text` is its name. `Some(true)` once it returned.
     pub tool: Option<bool>,
+}
+
+/// How much of the reply being written is on screen: chat line `line`, its first
+/// `chars` characters out of the `total` seen so far, drawn at `per_second` since `at`.
+#[derive(Clone, Copy)]
+pub(crate) struct Reveal {
+    pub line: usize,
+    pub chars: usize,
+    pub total: usize,
+    pub per_second: f32,
+    pub at: Instant,
+}
+
+impl Reveal {
+    pub fn start(line: usize, now: Instant) -> Self {
+        Self {
+            line,
+            chars: 0,
+            total: 0,
+            per_second: 60.0,
+            at: now,
+        }
+    }
+
+    pub fn none() -> Self {
+        Self::start(usize::MAX, Instant::now())
+    }
+}
+
+/// The model sends a reply in bursts of a few words; drawing it at a steady pace reads
+/// as writing. When more text arrives the pace is set to clear what waits in a quarter
+/// second, never under 60 characters a second; the part of a character a frame did not
+/// reach carries to the next frame.
+pub(crate) fn reveal_step(mut reveal: Reveal, total: usize, now: Instant) -> Reveal {
+    if total > reveal.total {
+        reveal.per_second = ((total - reveal.chars) as f32 / 0.25).max(60.0);
+        reveal.total = total;
+    }
+    let due = now.saturating_duration_since(reveal.at).as_secs_f32() * reveal.per_second;
+    let advanced = (due as usize).min(total.saturating_sub(reveal.chars));
+    if advanced > 0 {
+        reveal.chars += advanced;
+        reveal.at += Duration::from_secs_f32(advanced as f32 / reveal.per_second);
+    }
+    if reveal.chars >= total {
+        // Nothing waits: idle time must not let the next burst jump out at once.
+        reveal.at = now;
+    }
+    reveal
 }
 
 /// Whether a scrolled list shows its end: within a few lines of it counts, so a reader
@@ -947,6 +1032,8 @@ pub(crate) struct Browser {
     tool_acted: Option<Instant>,
     /// The once-a-second repaint for the agent's marks is running.
     agent_marks_watched: bool,
+    /// A wake after a wheel event is already on its way.
+    wheel_wake_due: bool,
     /// Screenshots of tabs that were not painting, waiting for a fresh frame.
     waiting_shots: Vec<WaitingShot>,
     /// Height of the open bottom chip panel; the user drags its top edge.
@@ -999,6 +1086,10 @@ pub(crate) struct Browser {
     debug_endpoint: crate::debug::Endpoint,
     /// Mobile mode: the page is a phone-wide column in the middle of its area.
     pub mobile: bool,
+    /// The color scheme pages are told to use (the menu's "Page theme").
+    pub page_theme: crate::page_settings::PageTheme,
+    /// Pages may show notifications (the menu's switch).
+    notifications: bool,
     /// Requests a modify rule holds until the agent decides them.
     held_requests: crate::intercept::Held,
     /// The text the input method is still composing in the page (한 before it
@@ -1030,6 +1121,12 @@ pub(crate) struct Browser {
     /// Page frames shown in the last full second, and the count of the running one.
     pub fps: u32,
     frames: u32,
+    /// Whether the memory/FPS readout is shown (the menu's "Show memory and FPS").
+    pub show_memory: bool,
+    /// Whether the bookmark bar is shown (the menu's "Show bookmarks bar"); on by default.
+    pub show_bookmarks: bool,
+    /// A sampler task is running; keeps a second one from starting on a quick re-toggle.
+    memory_sampling: bool,
     /// Servo's latest memory report, for the card a hovered tab shows.
     pub page_memory: crate::engine::MemoryReport,
     page_memory_asked: Option<Instant>,
@@ -1058,6 +1155,8 @@ pub(crate) struct Browser {
     chat_model: Option<(String, String)>,
     /// When the running turn started, for the "working" line.
     pub turn_started: Option<Instant>,
+    /// How far the newest reply is drawn; set while the chat is drawn.
+    pub chat_reveal: Cell<Reveal>,
     /// The saved conversations, and the "history" chip that lists them.
     chat_history: ChatHistory,
     pub history_menu: Entity<ChatHistoryMenu>,
@@ -1068,6 +1167,8 @@ pub(crate) struct Browser {
     pub chat_collapsed: bool,
     /// The chat panel covers the page.
     pub chat_expanded: bool,
+    /// The chat column shows the open request instead of the conversation.
+    pub request_in_front: bool,
     /// The panel's width as the user dragged it; the window can ask for less.
     pub chat_width: f32,
     /// While the panel's left edge is dragged: (pointer x at start, width at start).
@@ -1082,6 +1183,8 @@ pub(crate) struct Browser {
     pub panel_drawn: f32,
     /// The panel last open: it is still the one drawn while it slides shut.
     pub panel_last: Option<&'static str>,
+    /// The chip bar's overflow menu is open: the chips that did not fit are listed in it.
+    pub panel_overflow_open: bool,
 }
 
 impl Browser {
@@ -1163,23 +1266,6 @@ impl Browser {
             }
         })
         .detach();
-        // A development build watches its own memory; the shell draws it over the page.
-        if cfg!(debug_assertions) {
-            cx.spawn(async move |this, cx| {
-                while let Some(bytes) = crate::memory::footprint() {
-                    let recorded = this.update(cx, |this, cx| {
-                        this.memory.record(bytes);
-                        this.fps = std::mem::take(&mut this.frames);
-                        cx.notify();
-                    });
-                    if recorded.is_err() {
-                        break;
-                    }
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
-                }
-            })
-            .detach();
-        }
         // A --self-check run is a test: it must not add its pages to the user's history.
         let stores = Stores::new(traffic.clone(), self_check.is_none(), cx);
         let (pages, active) = start_pages(url, stores.storage.get(TABS_KEY).as_deref());
@@ -1250,6 +1336,35 @@ impl Browser {
         }
 
         let app_theme = AppThemeStore::load(stores.storage.as_ref());
+        let page_theme = crate::page_settings::PageTheme::from_name(
+            stores
+                .storage
+                .get(crate::page_settings::PAGE_THEME_KEY)
+                .as_deref(),
+        );
+        let notifications = crate::page_settings::notifications_on(
+            stores
+                .storage
+                .get(crate::page_settings::NOTIFICATIONS_KEY)
+                .as_deref(),
+        );
+        engine.set_notifications(notifications);
+        let show_memory = crate::page_settings::show_memory_on(
+            stores
+                .storage
+                .get(crate::page_settings::SHOW_MEMORY_KEY)
+                .as_deref(),
+        );
+        // The shell watches our own memory and frame rate only while the readout is shown.
+        if show_memory {
+            Self::spawn_memory_sampling(cx);
+        }
+        let show_bookmarks = crate::page_settings::show_bookmarks_on(
+            stores
+                .storage
+                .get(crate::page_settings::SHOW_BOOKMARKS_KEY)
+                .as_deref(),
+        );
         // REVER_THEME wins over the saved choice, for previews and captures.
         let theme_mode = if std::env::var("REVER_THEME").is_ok_and(|mode| !mode.is_empty()) {
             ThemeMode::from_env()
@@ -1505,6 +1620,13 @@ impl Browser {
             })
             .detach();
         }
+        // Escape closes the open request, but only while it is on screen.
+        cx.observe_keystrokes(|this: &mut Self, event, _, cx| {
+            if event.keystroke.key == "escape" && this.request_in_front && !this.chat_collapsed {
+                this.views.drawer.update(cx, |drawer, cx| drawer.close(cx));
+            }
+        })
+        .detach();
         // The bot-check floating button is hidden in the browser, so it is not built.
         Self {
             engine,
@@ -1524,6 +1646,9 @@ impl Browser {
             wheel_link: None,
             fps: 0,
             frames: 0,
+            show_memory,
+            show_bookmarks,
+            memory_sampling: show_memory,
             page_memory: Vec::new(),
             page_memory_asked: None,
             permissions,
@@ -1566,6 +1691,7 @@ impl Browser {
             tool_acted: None,
             agent_marks_watched: false,
             waiting_shots: Vec::new(),
+            wheel_wake_due: false,
             panel_height: 320.0,
             panel_drag: None,
             redteam_open: false,
@@ -1588,6 +1714,8 @@ impl Browser {
             context_menu: None,
             color_picker: None,
             mobile: false,
+            page_theme,
+            notifications,
             debug_endpoint,
             held_requests,
             composing: None,
@@ -1600,17 +1728,20 @@ impl Browser {
             chat_agent,
             chat_model,
             turn_started: None,
+            chat_reveal: Cell::new(Reveal::none()),
             chat_history,
             history_menu,
             conversation_id,
             chat_collapsed: chat_collapsed_store.collapsed(),
             chat_collapsed_store,
             chat_expanded: false,
+            request_in_front: false,
             chat_width: crate::shell::CHAT_WIDTH,
             chat_drag: None,
             chat_drawn: 0.0,
             chat_slide: None,
             panel_slide: None,
+            panel_overflow_open: false,
             panel_drawn: 0.0,
             panel_last: None,
         }
@@ -1628,6 +1759,10 @@ impl Browser {
             store.load_from_traffic(request_id, stored.as_ref());
             cx.notify();
         });
+        // An expanded chat covers the bottom panel.
+        if self.chat_expanded {
+            self.toggle_chat_expanded(cx);
+        }
         self.set_open_panel(Some("repeater"), cx);
     }
 
@@ -1699,11 +1834,13 @@ impl Browser {
         .detach();
     }
 
-    /// Open a sleeping tab's page again, and count the tab as used now.
+    /// Open a sleeping tab's page again, and count the tab as used now. The page gets
+    /// the size of the shown tab's page, so it is not laid out twice.
     fn wake_tab(&mut self, index: usize) {
         let size = self
-            .engine
-            .size(self.active_id())
+            .tabs
+            .iter()
+            .find_map(|tab| self.engine.size(tab.id))
             .unwrap_or(PhysicalSize::new(800, 600));
         let tab = &mut self.tabs[index];
         tab.used = Instant::now();
@@ -1737,7 +1874,7 @@ impl Browser {
             tab.asleep = true;
             // Its last picture goes too: a page's worth of pixels per tab.
             if let Some(frame) = tab.frame.take() {
-                let _ = window.drop_image(frame);
+                frame.release(window);
             }
             cx.notify();
         }
@@ -1748,7 +1885,7 @@ impl Browser {
             self.engine.close(tab.id);
             tab.asleep = true;
             if let Some(frame) = tab.frame.take() {
-                let _ = window.drop_image(frame);
+                frame.release(window);
             }
             cx.notify();
         }
@@ -1784,6 +1921,25 @@ impl Browser {
             .collect()
     }
 
+    /// Wake the engine shortly after a wheel event: a page that has not answered it by
+    /// then is scrolled anyway (the servo-paint patch), and nothing else may wake it.
+    pub(crate) fn wake_after_wheel(&mut self, cx: &mut Context<Self>) {
+        if self.wheel_wake_due {
+            return;
+        }
+        self.wheel_wake_due = true;
+        let wake = self.wake.clone();
+        cx.spawn(async move |this, cx| {
+            // Just past the patch's 33ms wait.
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+            let _ = this.update(cx, |this, _| this.wheel_wake_due = false);
+            let _ = wake.unbounded_send(());
+        })
+        .detach();
+    }
+
     /// Paint only the tabs someone is looking at or driving.
     fn update_painting(&self) {
         for (tab, state) in self.tabs.iter().zip(self.tab_states()) {
@@ -1811,7 +1967,11 @@ impl Browser {
         // Tabs behind the active one that built a frame.
         let mut behind = Vec::new();
         let mut closed = Vec::new();
+        // A turn or scan that ends in this pump still needs its last redraw.
+        let was_busy = self.agent_busy || self.scan.is_some();
+        let mut any_event = false;
         for event in self.engine.pump() {
+            any_event = true;
             match event {
                 EngineEvent::FrameReady(tab) if tab == active => frame_ready = true,
                 EngineEvent::FrameReady(tab) => {
@@ -1886,6 +2046,9 @@ impl Browser {
                     self.page_memory = report;
                     cx.notify();
                 }
+                EngineEvent::Notification { title, body } => {
+                    crate::page_settings::show_notification(&title, &body);
+                }
                 EngineEvent::Console { level, message } => {
                     self.stores
                         .traffic
@@ -1957,7 +2120,8 @@ impl Browser {
                 .exceptions
                 .update(cx, |panel, cx| panel.refresh(cx));
         }
-        if self.traffic_changed.swap(false, Ordering::Relaxed) {
+        let traffic_changed = self.traffic_changed.swap(false, Ordering::Relaxed);
+        if traffic_changed {
             // The CLI editor lists the captured requests.
             self.views.workflows.update(cx, |_, cx| cx.notify());
             self.views.traffic.update(cx, |panel, cx| panel.refresh(cx));
@@ -1965,6 +2129,7 @@ impl Browser {
                 .websocket
                 .update(cx, |panel, cx| panel.refresh(cx));
             self.views.apimap.update(cx, |panel, cx| panel.refresh(cx));
+            self.views.wasm.update(cx, |panel, cx| panel.refresh(cx));
         }
         // The agent's macro tools write the workflows file from the MCP server's
         // thread: the panel reads it again when the file has changed.
@@ -1999,27 +2164,51 @@ impl Browser {
                 }
             }
         }
-        self.run_tool_commands(window, cx);
+        let commanded = self.run_tool_commands(window, cx);
         self.update_painting();
-        cx.notify();
+        // Redrawing every view costs a frame of main-thread time: only when something
+        // could have changed what they show.
+        if any_event
+            || traffic_changed
+            || commanded
+            || was_busy
+            || self.agent_busy
+            || self.scan.is_some()
+            || !self.waiting_shots.is_empty()
+        {
+            cx.notify();
+        }
     }
 
     /// Paint the active tab and keep the result for the next render.
     fn capture(&mut self, window: &mut Window) {
-        let Some(mut image) = self.engine.frame(self.active_id()) else {
+        // The GPU's picture as it is. A self-check run compares pixels, so it reads them.
+        #[cfg(target_os = "macos")]
+        if self.self_check.is_none() {
+            if let Some(surface) = self.engine.frame_surface(self.active_id()) {
+                self.frames += 1;
+                self.show_frame(PageFrame::Surface(surface), window);
+            }
+            return;
+        }
+        let Some(image) = self.engine.frame_bgra(self.active_id()) else {
             return;
         };
         if self.self_check.is_some() {
-            self.last_rgba = Some(image.clone());
-        }
-        // GPUI paints BGRA.
-        for pixel in image.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
+            let mut rgba = image.clone();
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            self.last_rgba = Some(rgba);
         }
         self.frames += 1;
         let frame = Arc::new(RenderImage::new(vec![Frame::new(image)]));
+        self.show_frame(PageFrame::Image(frame), window);
+    }
+
+    fn show_frame(&mut self, frame: PageFrame, window: &mut Window) {
         if let Some(old) = self.tabs[self.active].frame.replace(frame) {
-            let _ = window.drop_image(old);
+            old.release(window);
         }
     }
 
@@ -2027,6 +2216,10 @@ impl Browser {
     pub fn fit_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let bounds = page_area(self.page_bounds.get(), self.mobile);
         let scale = window.scale_factor();
+        // Keep Servo's device-pixel ratio and the surface size in step with the screen
+        // the window is on, so moving between a 1x and a 2x screen re-lays-out instead
+        // of leaving the page shrunk and clicks offset.
+        self.engine.set_scale(scale);
         let device = |length: Pixels| (f32::from(length) * scale).round().max(1.0) as u32;
         let size = PhysicalSize::new(device(bounds.size.width), device(bounds.size.height));
         if self.engine.size(self.active_id()) != Some(size) {
@@ -2109,6 +2302,9 @@ impl Browser {
             .address
             .update(cx, |input, cx| input.set_text(url, cx));
         self.fit_page(window, cx);
+        // The tab paints again now, not at the next network event.
+        self.update_painting();
+        let _ = self.wake.unbounded_send(());
         self.capture(window);
         self.save_session();
         cx.notify();
@@ -2190,8 +2386,11 @@ impl Browser {
         if is_web_url(&tab.url) {
             self.closed_tabs.push(tab.url.clone());
         }
-        for image in [tab.frame, tab.favicon].into_iter().flatten() {
-            let _ = window.drop_image(image);
+        if let Some(frame) = tab.frame {
+            frame.release(window);
+        }
+        if let Some(favicon) = tab.favicon {
+            let _ = window.drop_image(favicon);
         }
     }
 
@@ -2312,16 +2511,12 @@ impl Browser {
                 .iter()
                 .find(|tab| Some(tab.id) == space.shown)
                 .or_else(|| self.tabs.iter().find(|tab| tab.space == space.id));
-            let Some(mut image) = tab
+            let Some(image) = tab
                 .filter(|tab| !tab.asleep)
-                .and_then(|tab| self.engine.frame(tab.id))
+                .and_then(|tab| self.engine.frame_bgra(tab.id))
             else {
                 continue;
             };
-            // GPUI paints BGRA.
-            for pixel in image.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
             let shot = Arc::new(RenderImage::new(vec![Frame::new(image)]));
             match self.space_shots.iter_mut().find(|(of, _)| *of == space.id) {
                 Some((_, old)) => {
@@ -2422,7 +2617,14 @@ impl Browser {
 
     pub fn toggle_panel(&mut self, panel: &'static str, cx: &mut Context<Self>) {
         let next = (self.open_panel != Some(panel)).then_some(panel);
+        self.panel_overflow_open = false;
         self.set_open_panel(next, cx);
+    }
+
+    /// Open or close the chip bar's overflow menu (the "»" at the right end).
+    pub(crate) fn set_panel_overflow(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.panel_overflow_open = open;
+        cx.notify();
     }
 
     /// Open, switch or close the bottom panel. Opening and closing slide; switching
@@ -2459,10 +2661,11 @@ impl Browser {
         let list = self.stores.traffic_state.read(cx);
         match panel {
             "traffic" => list.order.len(),
-            "apimap" => list.endpoints.len(),
+            "apimap" => self.views.apimap.read(cx).endpoint_count(),
             "console" => store.console_count(),
             "exceptions" => store.exception_count(),
             "websocket" => store.web_socket_count(),
+            "wasm" => self.views.wasm.read(cx).modules().len(),
             "history" => self.stores.history.read(cx).entries().len(),
             _ => 0,
         }
@@ -2492,6 +2695,159 @@ impl Browser {
             eprintln!("rever: the theme choice was not saved: {error}");
         }
         self.rebuild_views(cx);
+    }
+
+    fn cycle_page_theme(&mut self, cx: &mut Context<Self>) {
+        self.page_theme = self.page_theme.next();
+        let key = crate::page_settings::PAGE_THEME_KEY;
+        if let Err(error) = self.stores.storage.set(key, self.page_theme.name()) {
+            eprintln!("rever: {key} was not saved: {error}");
+        }
+        cx.notify();
+    }
+
+    fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
+        self.notifications = !self.notifications;
+        self.engine.set_notifications(self.notifications);
+        let key = crate::page_settings::NOTIFICATIONS_KEY;
+        let value = if self.notifications { "on" } else { "off" };
+        if let Err(error) = self.stores.storage.set(key, value) {
+            eprintln!("rever: {key} was not saved: {error}");
+        }
+        cx.notify();
+    }
+
+    /// Show or hide the memory/FPS readout (menu item and Cmd+Shift+M). The sampler
+    /// starts when it is shown and stops itself when it is hidden.
+    pub(crate) fn toggle_show_memory(&mut self, cx: &mut Context<Self>) {
+        self.show_memory = !self.show_memory;
+        let key = crate::page_settings::SHOW_MEMORY_KEY;
+        let value = if self.show_memory { "on" } else { "off" };
+        if let Err(error) = self.stores.storage.set(key, value) {
+            eprintln!("rever: {key} was not saved: {error}");
+        }
+        self.start_memory_sampling(cx);
+        cx.notify();
+    }
+
+    /// Show or hide the bookmark bar (menu item and Cmd+Shift+B). It is shown by default.
+    pub(crate) fn toggle_show_bookmarks(&mut self, cx: &mut Context<Self>) {
+        self.show_bookmarks = !self.show_bookmarks;
+        let key = crate::page_settings::SHOW_BOOKMARKS_KEY;
+        let value = if self.show_bookmarks { "on" } else { "off" };
+        if let Err(error) = self.stores.storage.set(key, value) {
+            eprintln!("rever: {key} was not saved: {error}");
+        }
+        cx.notify();
+    }
+
+    /// Start the once-a-second memory/FPS sampler if the readout is shown and none runs.
+    fn start_memory_sampling(&mut self, cx: &mut Context<Self>) {
+        if self.memory_sampling || !self.show_memory {
+            return;
+        }
+        self.memory_sampling = true;
+        Self::spawn_memory_sampling(cx);
+    }
+
+    /// The sampler loop: record memory and frame rate each second, and stop once the
+    /// readout is hidden.
+    fn spawn_memory_sampling(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let keep = this.update(cx, |this, cx| {
+                    if !this.show_memory {
+                        this.memory_sampling = false;
+                        return false;
+                    }
+                    if let Some(bytes) = crate::memory::footprint() {
+                        this.memory.record(bytes);
+                        this.fps = std::mem::take(&mut this.frames);
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Desktop or mobile: the user agent and the page's width change, and the page is
+    /// asked again so the site serves the other layout.
+    pub(crate) fn set_viewport(
+        &mut self,
+        mobile: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mobile = mobile;
+        self.engine.set_mobile_user_agent(mobile);
+        self.fit_page(window, cx);
+        self.engine.reload(self.active_id());
+        cx.notify();
+    }
+
+    /// The menu's "View page source": the page's HTML as the server sent it, in a new
+    /// tab. When the response was not captured, the page's current DOM instead.
+    fn view_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.tabs[self.active].url.clone();
+        let tab_key = self.engine.webview_u64(self.active_id());
+        let captured = {
+            let store = self.stores.traffic.lock().unwrap();
+            let filter = rever_core::traffic::ListFilter {
+                tab_id: tab_key,
+                limit: Some(500),
+                ..Default::default()
+            };
+            store
+                .list(&filter)
+                .into_iter()
+                .find(|entry| {
+                    entry.url == url
+                        && entry.response_body_base64 != Some(true)
+                        && entry.response_body.is_some()
+                })
+                .and_then(|entry| entry.response_body.clone())
+        };
+        if let Some(source) = captured {
+            return self.open_source_tab(&url, &source, window, cx);
+        }
+        let (answer, answered) = oneshot::channel();
+        let script = "document.documentElement ? document.documentElement.outerHTML : ''";
+        self.engine
+            .evaluate(self.active_id(), script.to_owned(), move |result| {
+                let _ = answer.send(result);
+            });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(JSValue::String(source))) = answered.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.open_source_tab(&url, &source, window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_source_tab(
+        &mut self,
+        url: &str,
+        source: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = std::env::temp_dir().join(format!("rever-view-source-{}.html", now_ms()));
+        let page = crate::page_settings::view_source_page(url, source);
+        if let Err(error) = std::fs::write(&file, page) {
+            eprintln!("rever: the page source was not written: {error}");
+            return;
+        }
+        if let Ok(file_url) = Url::from_file_path(&file) {
+            self.open_tab(file_url, window, cx);
+        }
     }
 
     fn toggle_lang(&mut self, cx: &mut Context<Self>) {
@@ -2530,6 +2886,20 @@ impl Browser {
             let text = draft_text(input.text(), draft);
             input.set_text(text, cx);
         });
+        // The draft waits in the composer: show it.
+        self.request_in_front = false;
+        cx.notify();
+    }
+
+    /// A request was picked in a panel: its detail comes to the front of the chat
+    /// column, and a folded column opens for it.
+    pub fn show_request(&mut self, cx: &mut Context<Self>) {
+        self.request_in_front = true;
+        if self.chat_collapsed {
+            self.toggle_chat(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// Run what was typed in the console panel in the active tab; `pump` hands the
@@ -2629,6 +2999,7 @@ impl Browser {
         agent.send(text)?;
         self.agent_busy = true;
         self.turn_started = Some(Instant::now());
+        self.chat_reveal.set(Reveal::none());
         Ok(())
     }
 
@@ -3266,10 +3637,13 @@ impl Browser {
         cx.notify();
     }
 
-    fn run_tool_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether any command ran.
+    fn run_tool_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         use bridge::Command;
         let scale = f64::from(window.scale_factor());
+        let mut ran = false;
         while let Ok(command) = self.tool_commands.try_recv() {
+            ran = true;
             // The app's own panels send commands too; only an agent's leave a mark.
             let command = match command {
                 Command::ByAgent(command) => {
@@ -3470,12 +3844,7 @@ impl Browser {
                     let _ = answer.send(decided);
                 }
                 Command::SetViewport(mobile, answer) => {
-                    self.mobile = mobile;
-                    self.engine.set_mobile_user_agent(mobile);
-                    self.fit_page(window, cx);
-                    // The page has to ask again to be served the other layout.
-                    self.engine.reload(tab);
-                    cx.notify();
+                    self.set_viewport(mobile, window, cx);
                     let _ = answer.send(Ok(()));
                 }
                 Command::WriteClipboard(text, answer) => {
@@ -3498,6 +3867,7 @@ impl Browser {
                 Command::ByAgent(_) => {}
             }
         }
+        ran
     }
 
     /// Apply what the agent said since the last pump.
@@ -3645,8 +4015,6 @@ impl Browser {
     }
 }
 
-/// The "⋮" menu, as App.tsx fills it. Items whose feature the Rust app does not have yet
-/// (page theme, notifications, viewport, view source) are listed disabled.
 /// The agents whose own CLIs report a model list, by the catalog's ids.
 const LIVE_MODEL_AGENTS: [&str; 2] = ["claude-code", "codex"];
 pub(crate) const AGENT_STORAGE_KEY: &str = "rever.chat.agent";
@@ -3728,10 +4096,29 @@ fn scan_picker_props(browser: &WeakEntity<Browser>, cx: &App) -> ModelPickerProp
     }
 }
 
+/// The "⋮" menu, as App.tsx fills it.
 fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
     let (theme_mode, lang, layout) = browser
         .read_with(cx, |this, _| (this.theme_mode, this.lang, this.layout))
         .unwrap_or((ThemeMode::Light, Lang::En, Layout::default()));
+    let (page_theme, notifications, mobile) = browser
+        .read_with(cx, |this, _| {
+            (this.page_theme, this.notifications, this.mobile)
+        })
+        .unwrap_or_default();
+    let show_memory = browser
+        .read_with(cx, |this, _| this.show_memory)
+        .unwrap_or(false);
+    let show_bookmarks = browser
+        .read_with(cx, |this, _| this.show_bookmarks)
+        .unwrap_or(true);
+    // An action that needs the window (to lay the page out or open a tab).
+    let act_in = |action: fn(&mut Browser, &mut Window, &mut Context<Browser>)| {
+        let browser = browser.clone();
+        move |window: &mut Window, cx: &mut App| {
+            let _ = browser.update(cx, |this, cx| action(this, window, cx));
+        }
+    };
     let t = |key| lang.t(key);
     let mode = theme_name(theme_mode);
     let act = |action: fn(&mut Browser, &mut Context<Browser>)| {
@@ -3740,7 +4127,6 @@ fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
             let _ = browser.update(cx, action);
         }
     };
-    let not_yet = |key| AppMenuItem::new(t(key), |_, _| {}).disabled(true);
     AppMenuProps {
         title: t("menu.title").into(),
         footer: Some(format!("Rever Browser v{}", env!("CARGO_PKG_VERSION")).into()),
@@ -3757,16 +4143,34 @@ fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
                 Layout::TabsOnSide => "menu.layout.side",
                 Layout::Sidebar => "menu.layout.sidebar",
             })),
-            not_yet("menu.pageTheme"),
+            AppMenuItem::new(t("menu.pageTheme"), act(Browser::cycle_page_theme))
+                .hint(t(page_theme.label_key())),
             AppMenuItem::new(t("lang.label"), act(Browser::toggle_lang)).hint(match lang {
                 Lang::En => "English",
                 Lang::Ko => "한국어",
             }),
-            not_yet("menu.notifications"),
-            not_yet("menu.viewport")
-                .hint(t("toolbar.viewport.desktop"))
-                .sep(),
-            not_yet("menu.viewSource")
+            AppMenuItem::new(t("menu.notifications"), act(Browser::toggle_notifications))
+                .hint(t(if notifications { "menu.on" } else { "menu.off" })),
+            AppMenuItem::new(t("menu.memory"), act(Browser::toggle_show_memory))
+                .hint(t(if show_memory { "menu.on" } else { "menu.off" })),
+            AppMenuItem::new(t("menu.bookmarks"), act(Browser::toggle_show_bookmarks)).hint(t(
+                if show_bookmarks {
+                    "menu.on"
+                } else {
+                    "menu.off"
+                },
+            )),
+            AppMenuItem::new(
+                t("menu.viewport"),
+                act_in(|this, window, cx| this.set_viewport(!this.mobile, window, cx)),
+            )
+            .hint(t(if mobile {
+                "toolbar.viewport.mobile"
+            } else {
+                "toolbar.viewport.desktop"
+            }))
+            .sep(),
+            AppMenuItem::new(t("menu.viewSource"), act_in(Browser::view_source))
                 .title(t("toolbar.viewSource"))
                 .sep(),
             AppMenuItem::new(t("import.title"), act(Browser::open_browser_import)),
@@ -3810,7 +4214,7 @@ mod tests {
     const LONG: Duration = Duration::from_secs(3600);
 
     #[test]
-    fn 도구_설명문에_일렉트론이라는_말이_없다() {
+    fn tool_descriptions_do_not_mention_electron() {
         // The Electron app is gone, so a description that explains itself by
         // Electron's behaviour can only mislead the agent reading it.
         let defs = tool_registry().defs();
@@ -3822,41 +4226,41 @@ mod tests {
     }
 
     #[test]
-    fn 오래_쓰지_않은_뒤_탭은_잠든다() {
+    fn background_tab_sleeps_after_long_idle() {
         assert!(sleeps(false, false, LONG, false, TAB_SLEEP_AFTER));
     }
 
     #[test]
-    fn 보고_있는_탭은_오래_두어도_잠들지_않는다() {
+    fn viewed_tab_does_not_sleep_even_after_long_idle() {
         assert!(!sleeps(true, false, LONG, false, TAB_SLEEP_AFTER));
     }
 
     #[test]
-    fn 방금_쓴_탭은_잠들지_않는다() {
+    fn recently_used_tab_does_not_sleep() {
         let idle = TAB_SLEEP_AFTER - Duration::from_secs(1);
         assert!(!sleeps(false, false, idle, false, TAB_SLEEP_AFTER));
     }
 
     #[test]
-    fn 에이전트나_스캔이_일하는_동안에는_아무_탭도_잠들지_않는다() {
+    fn no_tab_sleeps_while_agent_or_scan_is_working() {
         assert!(!sleeps(false, false, LONG, true, TAB_SLEEP_AFTER));
     }
 
     #[test]
-    fn 방금_도구가_건드린_탭은_에이전트_작업_중이다() {
+    fn tab_just_touched_by_tool_is_under_agent_work() {
         let now = Instant::now();
         assert!(agent_on_tab(Some(now), None, false, now));
     }
 
     #[test]
-    fn 건드린_지_오래됐거나_건드린_적_없는_탭은_작업_중이_아니다() {
+    fn tab_touched_long_ago_or_never_is_not_under_work() {
         let now = Instant::now();
         assert!(!agent_on_tab(None, None, false, now));
         assert!(!agent_on_tab(Some(now), None, false, now + AGENT_RECENT));
     }
 
     #[test]
-    fn 대화_턴이_도는_동안은_이번_턴에_건드린_탭이_계속_작업_중이다() {
+    fn tab_touched_this_turn_stays_under_work_while_chat_turn_runs() {
         let turn = Instant::now();
         let touched = turn + Duration::from_secs(1);
         let later = touched + Duration::from_secs(600);
@@ -3866,7 +4270,7 @@ mod tests {
     }
 
     #[test]
-    fn 스캔_워커가_맡은_탭은_건드리지_않아도_작업_중이다() {
+    fn tab_owned_by_scan_worker_is_under_work_even_untouched() {
         assert!(agent_on_tab(None, None, true, Instant::now()));
     }
 
@@ -3882,19 +4286,25 @@ mod tests {
     const MB: u64 = 1024 * 1024;
 
     #[test]
-    fn 예산_안이면_아무_탭도_재우지_않는다() {
+    fn a_tab_left_within_a_minute_stays_awake_over_budget() {
+        let tabs = [idle(5), idle(59)];
+        assert_eq!(over_budget_victim(&tabs, 3_000 * MB, 1_536 * MB), None);
+    }
+
+    #[test]
+    fn puts_no_tab_to_sleep_within_budget() {
         let tabs = [idle(600), idle(30)];
         assert_eq!(over_budget_victim(&tabs, 1_000 * MB, 1_536 * MB), None);
     }
 
     #[test]
-    fn 예산을_넘으면_가장_오래_안_쓴_뒤쪽_탭을_재운다() {
+    fn over_budget_puts_longest_idle_background_tab_to_sleep() {
         let tabs = [idle(30), idle(600), idle(120)];
         assert_eq!(over_budget_victim(&tabs, 2_000 * MB, 1_536 * MB), Some(1));
     }
 
     #[test]
-    fn 보이는_탭과_에이전트가_쓰는_탭과_잠든_탭은_예산을_넘어도_재우지_않는다() {
+    fn shown_agent_and_asleep_tabs_not_put_to_sleep_even_over_budget() {
         let tabs = [
             TabState {
                 shown: true,
@@ -3908,14 +4318,14 @@ mod tests {
                 asleep: true,
                 ..idle(700)
             },
-            idle(10),
+            idle(90),
         ];
         assert_eq!(over_budget_victim(&tabs, 3_000 * MB, 1_536 * MB), Some(3));
         assert_eq!(over_budget_victim(&tabs[..3], 3_000 * MB, 1_536 * MB), None);
     }
 
     #[test]
-    fn 보이는_탭과_에이전트가_쓰는_탭만_그린다() {
+    fn paints_only_shown_tabs_and_agent_tabs() {
         assert!(paints(&TabState {
             shown: true,
             ..idle(0)
@@ -3928,7 +4338,7 @@ mod tests {
     }
 
     #[test]
-    fn 예산은_환경_변수로_바꿀_수_있고_잘못된_값은_기본값이다() {
+    fn budget_can_be_set_by_env_var_and_invalid_value_is_default() {
         assert_eq!(memory_budget(None), DEFAULT_MEMORY_BUDGET);
         assert_eq!(memory_budget(Some("2048")), 2_048 * MB);
         assert_eq!(memory_budget(Some("lots")), DEFAULT_MEMORY_BUDGET);
@@ -3936,19 +4346,19 @@ mod tests {
     }
 
     #[test]
-    fn 그리지_않던_탭의_스크린샷은_새_프레임이_나오거나_시간이_다_되면_답한다() {
+    fn unpainted_tab_screenshot_answers_on_new_frame_or_timeout() {
         assert!(!shot_ready(false, Duration::from_millis(100)));
         assert!(shot_ready(true, Duration::from_millis(100)));
         assert!(shot_ready(false, SHOT_WAIT));
     }
 
     #[test]
-    fn 이미_잠든_탭은_다시_재우지_않는다() {
+    fn does_not_put_already_asleep_tab_to_sleep_again() {
         assert!(!sleeps(false, true, LONG, false, TAB_SLEEP_AFTER));
     }
 
     #[test]
-    fn 시작할_때는_주소_인자가_먼저고_없으면_지난번_탭을_다시_연다() {
+    fn startup_prefers_url_arg_and_otherwise_reopens_last_tabs() {
         let saved = r#"{"tabs":[{"url":"https://a.test/","title":"A"},{"url":"not a url"},{"url":"https://c.test/x","title":"C"}],"activeIndex":2}"#;
         let urls = |pages: &[(Url, String)]| -> Vec<String> {
             pages.iter().map(|(url, _)| url.to_string()).collect()
@@ -3976,7 +4386,7 @@ mod tests {
     }
 
     #[test]
-    fn 웹소켓_이벤트는_연결을_항목으로_프레임을_붙여_기록한다() {
+    fn records_websocket_events_as_connection_entry_with_frames() {
         let store = Mutex::new(TrafficStore::default());
         record_ws(
             &store,
@@ -4034,7 +4444,7 @@ mod tests {
     }
 
     #[test]
-    fn 레이아웃은_위_옆_사이드바_순서로_돌고_저장값과_오간다() {
+    fn layout_cycles_top_side_sidebar_and_round_trips_stored_value() {
         assert_eq!(Layout::TabsOnTop.next(), Layout::TabsOnSide);
         assert_eq!(Layout::TabsOnSide.next(), Layout::Sidebar);
         assert_eq!(Layout::Sidebar.next(), Layout::TabsOnTop);
@@ -4044,20 +4454,20 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_레이아웃이_없거나_모르는_값이면_탭이_위에_있다() {
+    fn missing_or_unknown_stored_layout_puts_tabs_on_top() {
         assert_eq!(Layout::from_name(None), Layout::TabsOnTop);
         assert_eq!(Layout::from_name(Some("floating")), Layout::TabsOnTop);
     }
 
     #[test]
-    fn 탭이_위에_있을_때만_사이드바가_없다() {
+    fn only_tabs_on_top_has_no_sidebar() {
         assert!(!Layout::TabsOnTop.has_sidebar());
         assert!(Layout::TabsOnSide.has_sidebar());
         assert!(Layout::Sidebar.has_sidebar());
     }
 
     #[test]
-    fn 테마는_시스템_라이트_다크_순서로_돌고_저장값과_오간다() {
+    fn theme_cycles_system_light_dark_and_round_trips_stored_value() {
         assert_eq!(next_theme(ThemeMode::System), ThemeMode::Light);
         assert_eq!(next_theme(ThemeMode::Light), ThemeMode::Dark);
         assert_eq!(next_theme(ThemeMode::Dark), ThemeMode::System);
@@ -4068,7 +4478,7 @@ mod tests {
     }
 
     #[test]
-    fn http와_https_주소만_북마크할_수_있다() {
+    fn only_http_and_https_urls_can_be_bookmarked() {
         assert!(is_web_url("https://example.com/"));
         assert!(is_web_url("HTTP://EXAMPLE.COM"));
         assert!(!is_web_url("about:blank"));
@@ -4077,7 +4487,7 @@ mod tests {
     }
 
     #[test]
-    fn 채팅_링크는_http와_https_주소만_탭으로_연다() {
+    fn chat_links_open_in_tab_only_for_http_and_https() {
         assert_eq!(
             link_target("https://example.com/a?b=1").map(String::from),
             Some("https://example.com/a?b=1".to_owned())
@@ -4090,7 +4500,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_입력란에는_초안이_줄바꿈까지_그대로_들어간다() {
+    fn empty_input_gets_draft_as_is_including_newlines() {
         assert_eq!(
             draft_text("", "Analyze this:\n\nQuestion: "),
             "Analyze this:\n\nQuestion: "
@@ -4098,19 +4508,19 @@ mod tests {
     }
 
     #[test]
-    fn 쓰던_글이_있으면_초안은_다음_줄에_붙는다() {
+    fn draft_goes_on_next_line_after_existing_text() {
         assert_eq!(draft_text("already typed", "more"), "already typed\nmore");
     }
 
     #[test]
-    fn 서보의_warn은_cdp의_warning으로_기록한다() {
+    fn records_servo_warn_as_cdp_warning() {
         assert_eq!(console_kind("warn"), "warning");
         assert_eq!(console_kind("error"), "error");
         assert_eq!(console_kind("log"), "log");
     }
 
     #[test]
-    fn 도구_호출은_대화에_한_줄씩_남고_뒤의_글은_새_답으로_시작한다() {
+    fn tool_calls_leave_one_line_each_and_later_text_starts_new_reply() {
         let mut chat = vec![ChatLine {
             from_user: false,
             text: String::new(),
@@ -4148,7 +4558,7 @@ mod tests {
     }
 
     #[test]
-    fn 대화는_저장했다가_그대로_다시_읽힌다() {
+    fn chat_is_saved_and_read_back_unchanged() {
         let line = |from_user, text: &str, failed, tool| ChatLine {
             from_user,
             text: text.into(),
@@ -4186,7 +4596,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_세션에는_앞_대화를_붙여서_보낸다() {
+    fn new_session_gets_earlier_chat_attached() {
         let line = |from_user, text: &str, tool| ChatLine {
             from_user,
             text: text.into(),
@@ -4217,7 +4627,7 @@ mod tests {
     }
 
     #[test]
-    fn 끝에서_몇_줄_안이면_끝을_보고_있는_것이다() {
+    fn within_a_few_lines_of_end_counts_as_viewing_end() {
         // 내용 높이가 화면보다 600 크다: 맨 아래의 offset은 -600.
         assert!(shows_end(-600.0, 600.0));
         assert!(shows_end(-570.0, 600.0));
@@ -4230,7 +4640,41 @@ mod tests {
     }
 
     #[test]
-    fn 히스토리의_탭_아이디는_t와_번호다() {
+    fn reveal_clears_a_backlog_in_about_a_quarter_second() {
+        let t0 = Instant::now();
+        let frame = |n: u64| t0 + Duration::from_millis(16 * n);
+        let mut reveal = Reveal::start(3, t0);
+        let mut frames = 0;
+        while reveal.chars < 400 {
+            frames += 1;
+            reveal = reveal_step(reveal, 400, frame(frames));
+            assert!(frames < 100, "never finished");
+        }
+        // 400 characters at once: done by the 17th frame of 16ms (0.27s).
+        assert!(frames <= 17, "took {frames} frames");
+    }
+
+    #[test]
+    fn reveal_writes_a_short_reply_at_sixty_characters_a_second() {
+        let t0 = Instant::now();
+        let reveal = reveal_step(Reveal::start(0, t0), 10, t0);
+        // Ten characters: a sixth of a second, not a quarter.
+        assert_eq!(
+            reveal_step(reveal, 10, t0 + Duration::from_millis(100)).chars,
+            6
+        );
+        assert_eq!(
+            reveal_step(reveal, 10, t0 + Duration::from_millis(170)).chars,
+            10
+        );
+        // Waiting with nothing new does not bank time for the next burst.
+        let idle = reveal_step(reveal, 10, t0 + Duration::from_secs(5));
+        let burst = reveal_step(idle, 410, t0 + Duration::from_secs(5));
+        assert_eq!(burst.chars, 10);
+    }
+
+    #[test]
+    fn history_tab_id_is_t_plus_number() {
         assert_eq!(history_tab_id(TabId(3)), "t3");
     }
 }

@@ -26,7 +26,7 @@ mod tests {
     use crate::test_support::TempDir;
 
     #[test]
-    fn 스킬_파일은_홈_아래_claude_skills_rever에_있다() {
+    fn skill_file_is_under_home_claude_skills_rever() {
         assert_eq!(
             skill_path(Path::new("/home/u")),
             Path::new("/home/u")
@@ -38,7 +38,7 @@ mod tests {
     }
 
     #[test]
-    fn skill_md가_있어야_설치된_것으로_본다() {
+    fn counts_as_installed_only_with_skill_md() {
         let home = TempDir::new("skill-install");
         assert!(!skill_installed_in(home.path()));
 
@@ -53,7 +53,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn 끊어진_심볼릭_링크는_설치로_보지_않는다() {
+    fn broken_symlink_does_not_count_as_installed() {
         let home = TempDir::new("skill-install-link");
         let skill_dir = home.path().join(".claude").join("skills").join("rever");
         assert!(std::fs::create_dir_all(&skill_dir).is_ok());

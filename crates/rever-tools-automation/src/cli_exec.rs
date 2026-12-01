@@ -599,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn 캡처한_요청을_명령으로_컴파일한다() {
+    fn compiles_captured_requests_into_commands() {
         let ctx = context();
         let data = shop(&ctx);
         assert_eq!(data.base_url, "https://shop.test");
@@ -619,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_id는_건너뛰고_base64_본문은_컴파일에_넘기지_않는다() {
+    fn skips_unknown_ids_and_keeps_base64_bodies_out_of_compile() {
         let ctx = context();
         capture(&ctx, "bin", "GET", "https://shop.test/api/blob", |patch| {
             patch.response_body = Some("eyJvayI6dHJ1ZX0=".to_owned());
@@ -645,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn 녹화_창은_시작과_정지_사이의_xhr과_fetch만_돌려준다() {
+    fn recording_window_returns_only_xhr_and_fetch_between_start_and_stop() {
         let ctx = context();
         assert_eq!(
             serde_json::to_value(arm_cli(&ctx, ArmAction::List)).unwrap(),
@@ -719,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn 세션_헤더_값은_같은_출처의_최근_요청에서_찾는다() {
+    fn finds_session_header_values_in_latest_same_origin_request() {
         let ctx = context();
         let want = ["X-CSRF-Token".to_owned(), "authorization".to_owned()];
         capture(&ctx, "old", "GET", "https://shop.test/a", |patch| {
@@ -756,7 +756,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 읽기_명령은_세션_헤더를_붙여_보내고_본문을_돌려준다() {
+    async fn read_command_sends_with_session_headers_and_returns_body() {
         let ctx = context();
         let data = shop(&ctx);
         let sender = FakeSender::body(&ctx, 200, r#"{"items":[1]}"#);
@@ -779,7 +779,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 쓰기_명령은_쓰기가_꺼져_있으면_보내지_않는다() {
+    async fn write_command_is_not_sent_while_writes_are_off() {
         let ctx = context();
         let data = shop(&ctx);
         let sender = FakeSender::body(&ctx, 200, "{}");
@@ -805,7 +805,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 폼_본문은_폼_콘텐츠_타입으로_보내고_본문이_없으면_타입도_없다() {
+    async fn form_body_sends_form_content_type_and_no_body_sends_no_type() {
         let ctx = context();
         capture(&ctx, "f1", "POST", "https://shop.test/login", |patch| {
             patch.request_headers =
@@ -854,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn 녹화_창은_최근_200개까지만_본다() {
+    fn recording_window_sees_only_latest_200() {
         let ctx = context();
         let t0 = arm_cli(&ctx, ArmAction::Start).started_at.unwrap();
         for n in 0..205 {
@@ -871,7 +871,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 필요한_값이_없으면_보내기_전에_실패한다() {
+    async fn fails_before_sending_when_required_value_is_missing() {
         let ctx = context();
         let data = shop(&ctx);
         let sender = FakeSender::body(&ctx, 200, "{}");
@@ -888,7 +888,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 보낸_뒤의_실패는_쓰기면_결과를_알_수_없다고_답한다() {
+    async fn failure_after_send_reports_unknown_outcome_for_writes() {
         let ctx = context();
         let data = shop(&ctx);
         let failed = SendResponse {
@@ -916,7 +916,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn html_페이지는_미리보기로_줄이고_비밀값은_가린다() {
+    async fn html_page_is_cut_to_preview_and_secrets_are_masked() {
         let ctx = context();
         let data = shop(&ctx);
         let page = format!("<!doctype html><html>{}</html>", "가".repeat(3_000));
@@ -984,7 +984,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 추출이_있는_명령은_탭_안에서_읽어_필드만_돌려준다() {
+    async fn command_with_extract_reads_in_tab_and_returns_only_fields() {
         let page = json!({
             "status": 200,
             "matched": 12,
@@ -1010,7 +1010,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 추출_결과에_개수와_상태가_없으면_행_수를_센다() {
+    async fn counts_rows_when_extract_result_lacks_count_and_status() {
         let (result, ..) =
             run_extract(Ok(json!({ "items": [{ "title": "A" }] })), CliEffect::Read).await;
         assert_eq!(
@@ -1031,7 +1031,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 추출_중_실패는_읽기면_이유를_쓰기면_알_수_없음을_답한다() {
+    async fn extract_failure_gives_reason_for_reads_and_unknown_for_writes() {
         let failed = json!({ "error": "HTTP 500 Bearer abc.def-123", "status": 500 });
         let (read, ..) = run_extract(Ok(failed.clone()), CliEffect::Read).await;
         assert_eq!(
@@ -1053,7 +1053,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 평가를_못_하는_엔진에서는_추출이_보내지_않았다고_답한다() {
+    async fn extract_reports_not_sent_on_engine_that_cannot_evaluate() {
         let ctx = context();
         let data = shop(&ctx);
         let page = with_extract(&data, "page", CliEffect::Write);
@@ -1104,7 +1104,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 기본_전송기는_요청을_보내고_응답을_읽는다() {
+    async fn default_sender_sends_request_and_reads_response() {
         let ctx = context();
         let body = "\u{feff}{\"saved\":true}".as_bytes();
         let (url, served) = serve_once(http("201 Created", "x-reply: yes\r\n", body)).await;
@@ -1136,7 +1136,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 기본_전송기는_큰_본문을_상한에서_자르고_get에는_본문을_싣지_않는다() {
+    async fn default_sender_cuts_large_body_at_cap_and_sends_no_body_with_get() {
         let ctx = context();
         // 3-byte characters: the 64 KiB cap falls inside one.
         let big = "가".repeat(30_000);
@@ -1154,7 +1154,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 기본_전송기의_네트워크_실패는_응답의_error로_돌아온다() {
+    async fn default_sender_network_failure_comes_back_as_response_error() {
         let ctx = context();
         // A port nobody listens on any more.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1181,7 +1181,7 @@ mod tests {
     // The scope and the fence are process-wide, so this is the only test that
     // sets them, and every other test here stays on hosts it keeps in scope.
     #[tokio::test]
-    async fn 범위_밖의_대상은_보내지_않고_울타리가_쳐진_쓰기는_204로_답한다() {
+    async fn does_not_send_out_of_scope_targets_and_fenced_writes_answer_204() {
         set_scope(&["shop.test", "127.0.0.1"]);
         let ctx = context_on(FakeBrowser::new(Ok(json!({ "items": [] }))));
         let mut request = SendRequest {

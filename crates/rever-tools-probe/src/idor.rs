@@ -453,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn with_cookie는_관리헤더와_기존쿠키를_버리고_새쿠키를_넣는다() {
+    fn with_cookie_drops_managed_headers_and_old_cookie_and_sets_new_one() {
         let h = headers(&[
             ("Accept", "application/json"),
             ("Cookie", "old=1"),
@@ -471,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn with_cookie_none이면_쿠키를_넣지_않는다() {
+    fn with_cookie_none_sets_no_cookie() {
         assert_eq!(
             with_cookie(&headers(&[("Accept", "json"), ("cookie", "old=1")]), None),
             vec![("Accept".to_owned(), "json".to_owned())]
@@ -483,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn original_cookie는_대소문자_무관하게_뽑는다() {
+    fn original_cookie_is_extracted_case_insensitively() {
         assert_eq!(
             original_cookie(&headers(&[("cookie", "ats_token=A")])).as_deref(),
             Some("ats_token=A")
@@ -492,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn same_resource는_공백차이는_무시하고_짧은본문은_판정안한다() {
+    fn same_resource_ignores_whitespace_and_skips_short_bodies() {
         assert!(same_resource(
             "{\"id\":\"abc\",\"name\":\"X\"}",
             "{ \"id\": \"abc\", \"name\": \"X\" }"
@@ -507,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn bogus_cookie는_이름은_유지하고_값만_바꾼다() {
+    fn bogus_cookie_keeps_names_and_replaces_only_values() {
         assert_eq!(
             bogus_cookie("session=abc123; ats_token=eyJhbGc.iJ"),
             "session=reverbogus0; ats_token=reverbogus0"
@@ -517,7 +517,7 @@ mod tests {
     const OWNER: &str = "{\"id\":\"cdb11ac2-9993-4ac6-bb9d-6959df5228a9\",\"applicants\":[{\"email\":\"uoojin12@naver.com\"}]}";
 
     #[test]
-    fn idor_익명거부_타테넌트_동일리소스면_확정() {
+    fn idor_confirmed_when_anon_denied_and_cross_tenant_sees_same_resource() {
         let (bola, _) = idor_decision(
             &reply("baseline", 200, OWNER),
             &reply("noauth", 401, "{\"message\":\"Unauthorized\"}"),
@@ -527,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn idor_익명도_같은리소스면_공개노출_음성() {
+    fn idor_negative_as_public_exposure_when_anon_sees_same_resource() {
         let (bola, note) = idor_decision(
             &reply("baseline", 200, OWNER),
             &reply("noauth", 200, OWNER),
@@ -543,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn idor_타테넌트_403이나_다른본문이면_음성() {
+    fn idor_negative_when_cross_tenant_gets_403_or_different_body() {
         let (bola, _) = idor_decision(
             &reply("baseline", 200, OWNER),
             &reply("noauth", 401, "no"),
@@ -559,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn idor_baseline이_2xx가_아니면_판정불가() {
+    fn idor_inconclusive_when_baseline_is_not_2xx() {
         let (bola, note) = idor_decision(
             &reply("baseline", 404, "not found"),
             &reply("noauth", 401, "no"),
@@ -573,7 +573,7 @@ mod tests {
         "{\"id\":\"cdb11ac2-9993-4ac6-bb9d-6959df5228a9\",\"member\":{\"email\":\"te@test.com\"}}";
 
     #[test]
-    fn noauth_무쿠키_보호리소스_쓰레기쿠키거부면_확정() {
+    fn noauth_confirmed_when_no_cookie_gets_resource_and_bogus_cookie_denied() {
         let (broken, _) = noauth_decision(
             &reply("baseline", 200, AUTH_OWNER),
             &reply("noauth", 200, AUTH_OWNER),
@@ -583,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn noauth_무쿠키_쓰레기쿠키_모두_같으면_공개설계_음성() {
+    fn noauth_negative_as_public_by_design_when_no_and_bogus_cookie_match() {
         let (broken, note) = noauth_decision(
             &reply("baseline", 200, AUTH_OWNER),
             &reply("noauth", 200, AUTH_OWNER),
@@ -594,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn noauth_쿠키없으면_401이면_정상보호_음성() {
+    fn noauth_negative_as_properly_protected_when_no_cookie_gets_401() {
         let (broken, _) = noauth_decision(
             &reply("baseline", 200, AUTH_OWNER),
             &reply("noauth", 401, "{\"message\":\"Unauthorized\"}"),
@@ -604,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn noauth_무쿠키_200이나_다른본문이면_음성() {
+    fn noauth_negative_when_no_cookie_gets_200_but_different_body() {
         let (broken, _) = noauth_decision(
             &reply("baseline", 200, AUTH_OWNER),
             &reply("noauth", 200, "{\"session\":null}"),
@@ -614,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn noauth_baseline이_2xx가_아니면_판정불가() {
+    fn noauth_inconclusive_when_baseline_is_not_2xx() {
         let (broken, note) = noauth_decision(
             &reply("baseline", 500, "err"),
             &reply("noauth", 401, "no"),

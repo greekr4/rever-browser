@@ -969,7 +969,7 @@ mod tests {
     // --- rules ---
 
     #[tokio::test]
-    async fn intercept_add는_규칙을_기록하고_엔진에_다시_적용한다() {
+    async fn intercept_add_records_rule_and_reapplies_to_engine() {
         let (engine, context) = context(FakeEngine::default());
         let args = json!({ "urlPattern": "*/api/v1/*", "mode": "modify" });
         let text = call(&InterceptAdd, &context, args).await.unwrap();
@@ -1008,7 +1008,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn intercept_add는_엔진_적용이_실패해도_규칙을_남기고_성공으로_답한다() {
+    async fn intercept_add_keeps_rule_and_succeeds_when_engine_apply_fails() {
         let (engine, context) = context(FakeEngine {
             fail: Some("Fetch.enable failed"),
             ..FakeEngine::default()
@@ -1020,7 +1020,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 대상_페이지가_없으면_규칙은_기록만_하고_엔진을_부르지_않는다() {
+    async fn without_target_page_rules_are_recorded_without_calling_engine() {
         let (engine, context) = context(FakeEngine {
             detached: true,
             ..FakeEngine::default()
@@ -1037,7 +1037,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn intercept_list는_없는_필드를_빼고_추가한_순서대로_보여준다() {
+    async fn intercept_list_omits_absent_fields_and_shows_insertion_order() {
         let context = ToolContext::for_tests();
         assert_eq!(
             call(&InterceptList, &context, json!({})).await.unwrap(),
@@ -1065,7 +1065,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn intercept_remove는_규칙을_지우고_남은_규칙을_다시_적용한다() {
+    async fn intercept_remove_deletes_rule_and_reapplies_remaining_rules() {
         let (engine, context) = context(FakeEngine::default());
         let state = context.state::<InterceptState>();
         state.set_rules(vec![
@@ -1095,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn 규칙은_url_전체에_먼저_맞는_것이_이긴다() {
+    fn first_rule_matching_whole_url_wins() {
         let state = InterceptState::default();
         assert_eq!(state.matching_rule("https://x.test/api/v1/users"), None);
         state.set_rules(vec![
@@ -1126,7 +1126,7 @@ mod tests {
     // --- paused requests ---
 
     #[tokio::test]
-    async fn intercept_pending은_멈춘_요청을_멈춘_순서대로_보여준다() {
+    async fn intercept_pending_lists_paused_requests_in_pause_order() {
         let context = ToolContext::for_tests();
         assert_eq!(
             call(&InterceptPending, &context, json!({})).await.unwrap(),
@@ -1151,7 +1151,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn intercept_continue는_덮어쓸_것만_엔진에_넘기고_대기열에서_뺀다() {
+    async fn intercept_continue_passes_only_overrides_to_engine_and_dequeues() {
         let _scope = scope_guard();
         let (engine, context) = context(FakeEngine::default());
         let state = context.state::<InterceptState>();
@@ -1188,7 +1188,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn intercept_continue는_빈_문자열_덮어쓰기는_보내지_않고_빈_헤더_목록은_보낸다() {
+    async fn intercept_continue_skips_empty_string_overrides_but_sends_empty_headers() {
         let _scope = scope_guard();
         let (engine, context) = context(FakeEngine::default());
         let args =
@@ -1203,7 +1203,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn intercept_continue는_범위_밖_url로_바꾸지_못한다() {
+    async fn intercept_continue_cannot_change_url_to_out_of_scope_url() {
         let _scope = scope_guard();
         let (engine, context) = context(FakeEngine::default());
         let state = context.state::<InterceptState>();
@@ -1231,7 +1231,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn intercept_fulfill은_응답을_엔진에_넘기고_상태_코드를_알린다() {
+    async fn intercept_fulfill_passes_response_to_engine_and_reports_status_code() {
         let (engine, context) = context(FakeEngine::default());
         let state = context.state::<InterceptState>();
         state.hold(held("r1", "https://x.test/a"));
@@ -1263,7 +1263,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn intercept_fail은_기본_사유로_blocked_by_client를_쓴다() {
+    async fn intercept_fail_defaults_reason_to_blocked_by_client() {
         let (engine, context) = context(FakeEngine::default());
         let state = context.state::<InterceptState>();
         state.hold(held("r1", "https://x.test/a"));
@@ -1284,7 +1284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 엔진이_실패하면_에러_문구를_돌려주고_요청은_대기열에_남는다() {
+    async fn engine_failure_returns_error_message_and_keeps_request_queued() {
         let _scope = scope_guard();
         let (_, context) = context(FakeEngine {
             fail: Some("Invalid InterceptionId."),
@@ -1308,7 +1308,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 대상_페이지가_없으면_멈춘_요청_도구는_no_active_target으로_답한다() {
+    async fn without_target_page_paused_request_tools_answer_no_active_target() {
         let _scope = scope_guard();
         let (engine, context) = context(FakeEngine {
             detached: true,
@@ -1329,7 +1329,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 엔진을_꽂지_않으면_규칙은_기록되지만_멈춘_요청_도구는_지원하지_않는다고_알린다() {
+    async fn no_engine_records_rules_but_paused_request_tools_report_unsupported() {
         let _scope = scope_guard();
         let context = ToolContext::for_tests();
         let state = context.state::<InterceptState>();
@@ -1482,7 +1482,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_request는_모르는_요청_id를_거부한다() {
+    async fn replay_request_rejects_unknown_request_id() {
         let _scope = scope_guard();
         let context = ToolContext::for_tests();
         assert_eq!(
@@ -1492,7 +1492,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_request는_캡처한_요청을_페이지_쿠키와_함께_다시_보낸다() {
+    async fn replay_request_resends_captured_request_with_page_cookies() {
         let _scope = scope_guard();
         let response = http_response(
             "201 Created",
@@ -1550,7 +1550,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_request의_덮어쓰기는_캡처를_이기고_빈_헤더는_인증을_제거한다() {
+    async fn replay_request_overrides_beat_capture_and_empty_header_strips_auth() {
         let _scope = scope_guard();
         let (origin, request) = serve_once(http_response("200 OK", &[], b"fine"));
         let (browser, context) = cookie_context(&[("sid", "abc")]);
@@ -1601,7 +1601,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_request는_응답_본문을_10000자에서_자르고_잘렸다고_알린다() {
+    async fn replay_request_truncates_body_at_10000_chars_and_reports_it() {
         let _scope = scope_guard();
         // 9,999 ASCII characters, then Hangul: the cut counts characters, not bytes.
         let long = format!("{}{}", "a".repeat(9_999), "가나다");
@@ -1617,7 +1617,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_request는_본문_없는_post에_content_length_0을_보낸다() {
+    async fn replay_request_sends_content_length_0_for_bodyless_post() {
         let _scope = scope_guard();
         // Node's fetch does; some servers answer 411 without it.
         let (origin, request) = serve_once(http_response("204 No Content", &[], b""));
@@ -1635,7 +1635,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_request는_정확히_10000자인_본문은_자르지_않고_bom은_버린다() {
+    async fn replay_request_keeps_exact_10000_char_body_and_drops_bom() {
         let _scope = scope_guard();
         let exact = format!("\u{feff}{}", "b".repeat(10_000));
         let (origin, _request) = serve_once(http_response("404 Not Found", &[], exact.as_bytes()));
@@ -1650,7 +1650,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_request는_gzip_응답을_풀어서_돌려준다() {
+    async fn replay_request_returns_gzip_response_decompressed() {
         let _scope = scope_guard();
         // "hello gz" gzipped by Node's zlib.gzipSync.
         let gzipped: [u8; 28] = [
@@ -1666,7 +1666,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_request는_범위_밖_주소로는_보내지_않는다() {
+    async fn replay_request_does_not_send_to_out_of_scope_address() {
         let _scope = scope_guard();
         let (browser, context) = cookie_context(&[("sid", "abc")]);
         capture(&context, "req-1", "https://example.com/a", "GET");
@@ -1691,7 +1691,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_request는_fetch가_거부하는_요청을_같은_문구로_거부한다() {
+    async fn replay_request_rejects_what_fetch_rejects_with_same_message() {
         let _scope = scope_guard();
         // Every message is what Node's fetch rejects with for the same input.
         async fn replay(url: &str, method: &str, overrides: Value) -> Result<String, String> {
@@ -1790,7 +1790,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_request의_overrides는_모르는_키를_거부한다() {
+    async fn replay_request_overrides_reject_unknown_keys() {
         let _scope = scope_guard();
         let context = ToolContext::for_tests();
         capture(&context, "req-1", "http://127.0.0.1:9/", "GET");
@@ -1803,7 +1803,7 @@ mod tests {
     }
 
     #[test]
-    fn utf16_prefix는_utf16_단위로_세고_글자_중간에서는_자르지_않는다() {
+    fn utf16_prefix_counts_utf16_units_and_never_cuts_mid_char() {
         assert_eq!(utf16_prefix("abc", 5), "abc");
         assert_eq!(utf16_prefix("abc", 3), "abc");
         assert_eq!(utf16_prefix("abc", 2), "ab");
@@ -1815,7 +1815,7 @@ mod tests {
     }
 
     #[test]
-    fn 대소문자만_다른_덮어쓰기_헤더는_나중에_준_것이_이긴다() {
+    fn later_override_header_wins_when_only_case_differs() {
         let folded = |headers: Value| {
             let headers = crate::js_key_order(headers);
             let overrides = fold_override_headers(headers.as_object().unwrap());
@@ -1836,7 +1836,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn intercept_list는_정수_모양_헤더_이름을_자바스크립트_객체처럼_앞에_둔다() {
+    async fn intercept_list_puts_integer_like_header_names_first_like_js_object() {
         // The TypeScript printed exactly this order for the same arguments (bun).
         let context = ToolContext::for_tests();
         let args = json!({
@@ -1855,7 +1855,7 @@ mod tests {
     }
 
     #[test]
-    fn 규칙의_헤더는_준_순서대로_객체로_직렬화한다() {
+    fn rule_headers_serialize_as_object_in_given_order() {
         let with_headers = InterceptRule {
             modify_headers: Some(vec![
                 ("x-b".to_owned(), "2".to_owned()),

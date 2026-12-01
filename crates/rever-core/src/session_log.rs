@@ -86,7 +86,7 @@ mod tests {
     }
 
     #[test]
-    fn 프롬프트_업데이트_종료를_한_줄씩_세션_파일에_덧붙인다() {
+    fn appends_prompt_update_and_stop_as_lines_to_session_file() {
         let root = temp("append");
         let log = SessionLog::new(&root);
         log.log_prompt("glm:abc", "hello", NOW);
@@ -109,7 +109,7 @@ mod tests {
     }
 
     #[test]
-    fn 비밀값은_디스크에_쓰기_전에_가린다() {
+    fn masks_secrets_before_writing_to_disk() {
         let root = temp("redact");
         let log = SessionLog::new(&root);
         let secret = "6c70a033abcd1234efgh5678";
@@ -123,7 +123,7 @@ mod tests {
     }
 
     #[test]
-    fn 세션_id는_안전한_파일_이름으로_바꾼다() {
+    fn turns_session_id_into_safe_file_name() {
         let log = SessionLog::new(Path::new("/data"));
         assert_eq!(
             log.file_for("../grok:a b/한😀.x_-"),
@@ -132,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn 쓸_수_없는_위치여도_패닉하지_않는다() {
+    fn does_not_panic_on_unwritable_location() {
         let root = temp("blocked");
         // A file where the directory should be: create_dir_all fails.
         fs::write(&root, "x").unwrap();

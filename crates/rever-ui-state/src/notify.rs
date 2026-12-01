@@ -60,13 +60,13 @@ mod tests {
     // --- notify.test.ts ---
 
     #[test]
-    fn 기본값은_켜짐이다() {
+    fn defaults_to_enabled() {
         let store = NotifyStore::load(&MemoryStorage::new());
         assert!(store.enabled());
     }
 
     #[test]
-    fn toggle이_상태를_뒤집고_저장소에_저장한다() {
+    fn toggle_flips_state_and_saves_to_storage() {
         let storage = MemoryStorage::new();
         let mut store = NotifyStore::load(&storage);
 
@@ -82,7 +82,7 @@ mod tests {
     // --- not covered by notify.test.ts ---
 
     #[test]
-    fn 저장된_값이_off일_때만_꺼진_채로_불러온다() {
+    fn loads_disabled_only_when_stored_value_is_off() {
         let storage = MemoryStorage::new();
         storage.set("rev:notify", "off").unwrap();
         assert!(!NotifyStore::load(&storage).enabled());
@@ -93,7 +93,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장에_실패해도_상태는_바뀐다() {
+    fn state_changes_even_when_save_fails() {
         let mut store = NotifyStore::load(&FailingStorage);
         store.set_enabled(&FailingStorage, false);
         assert!(!store.enabled());

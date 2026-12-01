@@ -8,20 +8,20 @@ fn allows(robots: &str, request_target: &str) -> bool {
 }
 
 #[test]
-fn 빈_문서는_모든_경로를_허용한다() {
+fn empty_document_allows_every_path() {
     assert!(allows("", "/"));
     assert!(allows("", "/anything/at/all?q=1"));
 }
 
 #[test]
-fn 이름_그룹이_없으면_와일드카드_그룹이_적용된다() {
+fn wildcard_group_applies_when_no_named_group() {
     let robots = "User-agent: *\nDisallow: /private\n";
     assert!(!allows(robots, "/private"));
     assert!(allows(robots, "/public"));
 }
 
 #[test]
-fn 값_없는_disallow는_제약을_두지_않는다() {
+fn empty_disallow_imposes_no_restriction() {
     // RFC 9309 §2.2.2: 값이 비면 "전부 허용"이 정석이다.
     let robots = "User-agent: *\nDisallow:\n";
     assert!(allows(robots, "/"));
@@ -29,59 +29,59 @@ fn 값_없는_disallow는_제약을_두지_않는다() {
 }
 
 #[test]
-fn 루트_disallow는_모든_요청을_차단한다() {
+fn root_disallow_blocks_every_request() {
     let robots = "User-agent: *\nDisallow: /\n";
     assert!(!allows(robots, "/"));
     assert!(!allows(robots, "/deep/path?q=1"));
 }
 
 #[test]
-fn user_agent_줄_앞에_나온_규칙은_아무도_묶지_않는다() {
+fn rules_before_any_user_agent_line_bind_no_one() {
     let robots = "Disallow: /\nUser-agent: *\nAllow: /\n";
     assert!(allows(robots, "/orphaned-rule-must-not-apply"));
 }
 
 #[test]
-fn 주석_빈줄_bom을_허용한다() {
+fn accepts_comments_blank_lines_and_bom() {
     let robots = "\u{feff}# leading comment\r\n\r\nUser-agent: *   # trailing comment\r\nDisallow: /private   # why\r\n";
     assert!(!allows(robots, "/private"));
     assert!(allows(robots, "/public"));
 }
 
 #[test]
-fn 필드_이름은_대소문자를_가리지_않는다() {
+fn field_names_are_case_insensitive() {
     let robots = "USER-AGENT: *\nDISALLOW: /private\n";
     assert!(!allows(robots, "/private"));
 }
 
 #[test]
-fn 하이픈_없는_useragent_표기도_받아들인다() {
+fn accepts_useragent_spelling_without_hyphen() {
     let robots = "Useragent: *\nDisallow: /private\n";
     assert!(!allows(robots, "/private"));
 }
 
 #[test]
-fn 연속된_user_agent_줄은_한_그룹으로_묶는다() {
+fn consecutive_user_agent_lines_form_one_group() {
     let robots = "User-agent: alpha\nUser-agent: reverbot\nDisallow: /shared\n";
     assert!(!allows(robots, "/shared"));
 }
 
 #[test]
-fn 규칙_뒤의_user_agent_줄은_새_그룹을_연다() {
+fn user_agent_line_after_rules_opens_new_group() {
     let robots = "User-agent: reverbot\nDisallow: /mine\nUser-agent: other\nDisallow: /theirs\n";
     assert!(!allows(robots, "/mine"));
     assert!(allows(robots, "/theirs"));
 }
 
 #[test]
-fn 이름_그룹이_와일드카드_그룹을_이긴다() {
+fn named_group_beats_wildcard_group() {
     let robots = "User-agent: *\nDisallow: /\n\nUser-agent: reverbot\nDisallow: /private\n";
     assert!(allows(robots, "/public"));
     assert!(!allows(robots, "/private"));
 }
 
 #[test]
-fn 더_길게_매칭되는_user_agent가_이긴다() {
+fn longer_matching_user_agent_wins() {
     let robots = "User-agent: rever\nDisallow: /\n\nUser-agent: reverbot\nDisallow: /private\n";
     // reverbot이 더 구체적인 토큰이라 이쪽의 좁은 규칙이 적용된다.
     assert!(allows(robots, "/public"));
@@ -89,13 +89,13 @@ fn 더_길게_매칭되는_user_agent가_이긴다() {
 }
 
 #[test]
-fn user_agent_매칭은_대소문자를_가리지_않는다() {
+fn user_agent_matching_is_case_insensitive() {
     let robots = "User-agent: REVERBOT\nDisallow: /private\n";
     assert!(!allows(robots, "/private"));
 }
 
 #[test]
-fn product_토큰은_문자열_어디에_있어도_발견된다() {
+fn product_token_is_found_anywhere_in_string() {
     // compatible 방식 UA는 product 토큰을 중간에 박아 둔다.
     let robots = "User-agent: ExampleBot\nDisallow: /private\n";
     let agent = "Mozilla/5.0 (compatible; ExampleBot/1.0; +http://example.test/bot)";
@@ -104,7 +104,7 @@ fn product_토큰은_문자열_어디에_있어도_발견된다() {
 }
 
 #[test]
-fn 한_에이전트의_반복된_그룹은_병합된다() {
+fn repeated_groups_for_one_agent_are_merged() {
     let robots =
         "User-agent: reverbot\nDisallow: /first\n\nUser-agent: reverbot\nDisallow: /second\n";
     assert!(!allows(robots, "/first"));
@@ -113,20 +113,20 @@ fn 한_에이전트의_반복된_그룹은_병합된다() {
 }
 
 #[test]
-fn 알_수_없는_필드는_무시한다() {
+fn ignores_unknown_fields() {
     let robots = "Sitemap: https://example.test/sitemap.xml\nUser-agent: *\nCrawl-delay: 10\nHost: example.test\nDisallow: /private\n";
     assert!(!allows(robots, "/private"));
     assert!(allows(robots, "/public"));
 }
 
 #[test]
-fn 구분자_없는_줄은_버린다() {
+fn drops_lines_without_separator() {
     let robots = "User-agent: *\nthis line is nonsense\nDisallow: /private\n";
     assert!(!allows(robots, "/private"));
 }
 
 #[test]
-fn 접두사_패턴은_레퍼런스_예제를_따른다() {
+fn prefix_pattern_follows_reference_examples() {
     // 구글 robots.txt 규격의 /fish 사례들.
     let robots = "User-agent: *\nDisallow: /fish\n";
     for blocked in [
@@ -145,7 +145,7 @@ fn 접두사_패턴은_레퍼런스_예제를_따른다() {
 }
 
 #[test]
-fn 끝_슬래시_패턴은_그_디렉터리만_매칭한다() {
+fn trailing_slash_pattern_matches_only_that_directory() {
     let robots = "User-agent: *\nDisallow: /fish/\n";
     for blocked in ["/fish/", "/fish/?id=anything", "/fish/salmon.htm"] {
         assert!(!allows(robots, blocked), "{blocked} should be disallowed");
@@ -156,7 +156,7 @@ fn 끝_슬래시_패턴은_그_디렉터리만_매칭한다() {
 }
 
 #[test]
-fn 와일드카드는_임의_길이_문자열과_매칭된다() {
+fn wildcard_matches_string_of_any_length() {
     let robots = "User-agent: *\nDisallow: /*.php\n";
     for blocked in [
         "/index.php",
@@ -174,7 +174,7 @@ fn 와일드카드는_임의_길이_문자열과_매칭된다() {
 }
 
 #[test]
-fn 끝의_달러_기호는_패턴을_끝에_고정한다() {
+fn trailing_dollar_sign_anchors_pattern_to_end() {
     let robots = "User-agent: *\nDisallow: /*.php$\n";
     for blocked in ["/filename.php", "/folder/filename.php"] {
         assert!(!allows(robots, blocked), "{blocked} should be disallowed");
@@ -190,7 +190,7 @@ fn 끝의_달러_기호는_패턴을_끝에_고정한다() {
 }
 
 #[test]
-fn 와일드카드는_문자열_꼬리와_결합된다() {
+fn wildcard_combines_with_string_tail() {
     let robots = "User-agent: *\nDisallow: /fish*.php\n";
     for blocked in ["/fish.php", "/fishheads/catfish.php?parameters"] {
         assert!(!allows(robots, blocked), "{blocked} should be disallowed");
@@ -199,26 +199,26 @@ fn 와일드카드는_문자열_꼬리와_결합된다() {
 }
 
 #[test]
-fn 달러_단독_패턴은_사이트_루트만_매칭한다() {
+fn lone_dollar_pattern_matches_only_site_root() {
     let robots = "User-agent: *\nDisallow: /\nAllow: /$\n";
     assert!(allows(robots, "/"));
     assert!(!allows(robots, "/page.htm"));
 }
 
 #[test]
-fn 가장_긴_매칭_규칙이_이긴다() {
+fn longest_matching_rule_wins() {
     let robots = "User-agent: *\nAllow: /p\nDisallow: /\n";
     assert!(allows(robots, "/page"));
 }
 
 #[test]
-fn 길이가_같으면_allow가_이긴다() {
+fn allow_wins_when_lengths_are_equal() {
     let robots = "User-agent: *\nAllow: /folder\nDisallow: /folder\n";
     assert!(allows(robots, "/folder/page"));
 }
 
 #[test]
-fn 규칙_순서는_결과를_바꾸지_않는다() {
+fn rule_order_does_not_change_result() {
     let forward = "User-agent: *\nDisallow: /folder\nAllow: /folder\n";
     let reverse = "User-agent: *\nAllow: /folder\nDisallow: /folder\n";
     assert_eq!(
@@ -229,14 +229,14 @@ fn 규칙_순서는_결과를_바꾸지_않는다() {
 }
 
 #[test]
-fn 좁은_allow는_넓은_disallow를_다시_연다() {
+fn narrow_allow_reopens_broad_disallow() {
     let robots = "User-agent: *\nDisallow: /admin\nAllow: /admin/public\n";
     assert!(!allows(robots, "/admin/secret"));
     assert!(allows(robots, "/admin/public/page"));
 }
 
 #[test]
-fn 루트에서_시작하지_않는_패턴은_매칭되지_않는다() {
+fn pattern_not_starting_at_root_does_not_match() {
     // 요청 대상은 항상 /로 시작하므로 상대 경로 패턴은 무력하다.
     // 의도를 추측하지 않고 레퍼런스 구현을 따른다.
     let robots = "User-agent: *\nDisallow: private/\n";
@@ -244,33 +244,33 @@ fn 루트에서_시작하지_않는_패턴은_매칭되지_않는다() {
 }
 
 #[test]
-fn 쿼리_문자열도_매칭에_포함된다() {
+fn query_string_is_included_in_matching() {
     let robots = "User-agent: *\nDisallow: /*?session=\n";
     assert!(!allows(robots, "/page?session=abc"));
     assert!(allows(robots, "/page?other=abc"));
 }
 
 #[test]
-fn 퍼센트_인코딩_대소문자는_매칭을_바꾸지_않는다() {
+fn percent_encoding_case_does_not_change_matching() {
     let robots = "User-agent: *\nDisallow: /caf%c3%a9\n";
     assert!(!allows(robots, "/caf%C3%A9"));
     assert!(!allows(robots, "/caf%c3%a9"));
 }
 
 #[test]
-fn 미인코딩_패턴은_인코딩된_요청_대상과_매칭된다() {
+fn unencoded_pattern_matches_encoded_request_target() {
     let robots = "User-agent: *\nDisallow: /café\n";
     assert!(!allows(robots, "/caf%C3%A9"));
 }
 
 #[test]
-fn 홀로_있는_퍼센트_기호는_그대로_둔다() {
+fn leaves_lone_percent_sign_as_is() {
     let robots = "User-agent: *\nDisallow: /100%discount\n";
     assert!(!allows(robots, "/100%discount"));
 }
 
 #[test]
-fn http_상태가_정책을_고른다() {
+fn http_status_selects_policy() {
     let body = "User-agent: *\nDisallow: /\n";
 
     // 2xx는 규칙을 실어 온다.
@@ -296,19 +296,19 @@ fn http_상태가_정책을_고른다() {
 }
 
 #[test]
-fn 도달_불가능한_robots_파일은_전부_차단한다() {
+fn unreachable_robots_file_blocks_everything() {
     // RFC 9309 §2.3.1.4: 도달 불가능한 오리진의 침묵은 정지 신호다.
     assert!(!RobotsPolicy::unreachable().allows(AGENT, "/"));
 }
 
 #[test]
-fn allow_all과_disallow_all은_요청_대상을_보지_않는다() {
+fn allow_all_and_disallow_all_ignore_request_target() {
     assert!(RobotsPolicy::AllowAll.allows(AGENT, "/anything"));
     assert!(!RobotsPolicy::DisallowAll.allows(AGENT, "/anything"));
 }
 
 #[test]
-fn robots_url은_오리진에서_유도된다() {
+fn robots_url_is_derived_from_origin() {
     let target = Url::parse("https://example.test/deep/page.html?q=1#frag").expect("valid url");
     assert_eq!(
         robots_txt_url(&target).map(String::from).as_deref(),
@@ -317,7 +317,7 @@ fn robots_url은_오리진에서_유도된다() {
 }
 
 #[test]
-fn robots_url은_기본이_아닌_포트를_유지한다() {
+fn robots_url_keeps_non_default_port() {
     let target = Url::parse("http://example.test:8080/page").expect("valid url");
     assert_eq!(
         robots_txt_url(&target).map(String::from).as_deref(),
@@ -326,7 +326,7 @@ fn robots_url은_기본이_아닌_포트를_유지한다() {
 }
 
 #[test]
-fn robots_url은_자격증명을_버린다() {
+fn robots_url_drops_credentials() {
     let target = Url::parse("https://user:secret@example.test/page").expect("valid url");
     assert_eq!(
         robots_txt_url(&target).map(String::from).as_deref(),
@@ -335,7 +335,7 @@ fn robots_url은_자격증명을_버린다() {
 }
 
 #[test]
-fn http_외_스킴은_robots_정책이_없다() {
+fn non_http_schemes_have_no_robots_policy() {
     for raw in ["file:///tmp/page.html", "data:text/html,hi", "about:blank"] {
         let target = Url::parse(raw).expect("valid url");
         assert_eq!(robots_txt_url(&target), None, "{raw} should have no policy");
@@ -343,7 +343,7 @@ fn http_외_스킴은_robots_정책이_없다() {
 }
 
 #[test]
-fn 요청_대상은_쿼리는_담고_프래그먼트는_버린다() {
+fn request_target_keeps_query_and_drops_fragment() {
     let target = Url::parse("https://example.test/a/b?c=d#e").expect("valid url");
     assert_eq!(robots_request_target(&target), "/a/b?c=d");
 

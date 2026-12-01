@@ -27,7 +27,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 이름_있는_키는_w3c_이름으로_바꾸고_글자_키는_넘기지_않는다() {
+    fn maps_named_keys_to_w3c_names_and_leaves_character_keys_unmapped() {
         assert_eq!(w3c_key_name("enter"), Some("Enter"));
         assert_eq!(w3c_key_name("left"), Some("ArrowLeft"));
         assert_eq!(w3c_key_name("a"), None);

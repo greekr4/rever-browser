@@ -78,7 +78,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 길이와_자르기는_utf16_단위로_센다() {
+    fn length_and_slicing_count_utf16_units() {
         // "😀" is two UTF-16 units and four bytes; "가" is one unit and three bytes.
         assert_eq!(utf16_len("a😀가"), 4);
         assert_eq!(utf16_slice("abcdef", 1, 4), "bcd");
@@ -90,20 +90,20 @@ mod tests {
     }
 
     #[test]
-    fn 서로게이트_쌍_한가운데를_자르면_그_글자는_빠진다() {
+    fn cutting_inside_surrogate_pair_drops_that_char() {
         assert_eq!(utf16_slice("a😀b", 0, 2), "a");
         assert_eq!(utf16_slice("a😀b", 2, 4), "b");
         assert_eq!(utf16_slice("a😀b", 1, 3), "😀");
     }
 
     #[test]
-    fn 공백은_자바스크립트_기준이다() {
+    fn whitespace_follows_javascript_rules() {
         assert_eq!(js_trim("\u{feff} x\u{a0}\u{2028}"), "x");
         assert_eq!(js_trim("\u{85}x"), "\u{85}x");
     }
 
     #[test]
-    fn base64는_node처럼_너그럽게_푼다() {
+    fn decodes_base64_leniently_like_node() {
         // Expected values are what Buffer.from(text, 'base64') gives under node.
         assert_eq!(node_base64_decode("YWJj"), b"abc");
         assert_eq!(node_base64_decode("YQ=="), b"a");

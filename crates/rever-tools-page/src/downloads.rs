@@ -284,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn 겹치지_않으면_이름을_그대로_겹치면_번호를_붙인다() {
+    fn keeps_name_when_unique_and_adds_number_on_clash() {
         assert_eq!(unique_filename("a.zip", |_| false), "a.zip");
         let taken = ["a.zip", "a (1).zip"];
         assert_eq!(
@@ -299,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn content_disposition에서_파일명을_뽑고_경로_탈출을_막는다() {
+    fn extracts_filename_from_content_disposition_and_blocks_path_escape() {
         assert_eq!(
             download_filename("attachment; filename=\"report.zip\"", "http://x/d"),
             "report.zip"
@@ -321,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn 다운로드를_기록하고_파일로_저장하며_목록을_최신순으로_돌려준다() {
+    fn records_download_saves_it_to_file_and_lists_newest_first() {
         let state = temp();
         let a = state.record("http://x/a.zip", "a.zip", "application/zip", b"AAA", NOW);
         assert_eq!((a.id, a.total_bytes, a.state.as_str()), (1, 3, "completed"));
@@ -345,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn 대기는_끝난_다운로드를_한_번씩만_돌려주고_오래된_것은_거른다() {
+    fn wait_returns_each_finished_download_once_and_skips_old_ones() {
         let state = temp();
         state.record("http://x/a.zip", "a.zip", "application/zip", b"A", NOW);
         // Returned once, then not again.
@@ -358,7 +358,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 목록은_빈_상태를_ask_설정과_함께_돌려준다() {
+    async fn list_returns_empty_state_with_ask_setting() {
         let (_, ctx) = context(FakeBrowser::default());
         for (limit, issue) in [
             (json!(0), too_small("limit")),
@@ -382,7 +382,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 대기는_인자를_검사하고_없으면_시간_안에_없다고_답한다() {
+    async fn wait_validates_args_and_reports_none_within_timeout() {
         let (_, ctx) = context(FakeBrowser::default());
         for (timeout, issue) in [
             (json!(0), too_small("timeoutMs")),

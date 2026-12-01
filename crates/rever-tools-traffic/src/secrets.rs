@@ -60,7 +60,7 @@ mod tests {
     use crate::test_support::{call, call_json, put, request};
 
     #[tokio::test]
-    async fn 비밀이_없으면_훑은_개수만_알린다() {
+    async fn reports_only_scanned_count_when_no_secrets() {
         let ctx = ToolContext::for_tests();
         put(
             &ctx,
@@ -74,7 +74,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 본문과_민감한_헤더의_비밀을_가려서_요청별로_모은다() {
+    async fn masks_secrets_in_bodies_and_sensitive_headers_grouped_per_request() {
         let ctx = ToolContext::for_tests();
         put(
             &ctx,
@@ -114,7 +114,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host와_since로_훑을_범위를_좁힌다() {
+    async fn narrows_scan_range_by_host_and_since() {
         let ctx = ToolContext::for_tests();
         put(&ctx, request("1", "https://a.test/", "GET", "XHR"), 100);
         put(&ctx, request("2", "https://b.test/", "GET", "XHR"), 200);
@@ -132,7 +132,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 최근_200개까지만_훑는다() {
+    async fn scans_only_the_latest_200() {
         let ctx = ToolContext::for_tests();
         for n in 0..210_u64 {
             put(

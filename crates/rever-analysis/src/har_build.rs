@@ -42,14 +42,14 @@ mod tests {
     // ── cases of src/main/mcp/pure-helpers.test.ts ──────────────────────────
 
     #[test]
-    fn 레코드를_name_value_쌍으로_바꾸고_없는_헤더를_처리한다() {
+    fn converts_record_to_name_value_pairs_and_handles_missing_headers() {
         let h = Headers::from([("A".to_owned(), "1".to_owned())]);
         assert_eq!(pairs(&to_headers(Some(&h))), [("A", "1")]);
         assert_eq!(to_headers(None), []);
     }
 
     #[test]
-    fn cdp가_접은_반복_헤더를_별도의_har_항목으로_나눈다() {
+    fn splits_repeated_headers_folded_by_cdp_into_separate_har_entries() {
         let h = Headers::from([(
             "Set-Cookie".to_owned(),
             "a=1; HttpOnly\nb=2; Secure".to_owned(),
@@ -66,13 +66,13 @@ mod tests {
     // ── not in the TypeScript suite ─────────────────────────────────────────
 
     #[test]
-    fn 헤더가_없으면_빈_배열이다() {
+    fn no_headers_is_empty_array() {
         assert_eq!(to_headers(None), []);
         assert_eq!(to_headers(Some(&Headers::new())), []);
     }
 
     #[test]
-    fn 헤더_레코드를_name_value_배열로_바꾼다() {
+    fn converts_header_record_to_name_value_array() {
         let h = Headers::from([
             ("accept".to_owned(), "*/*".to_owned()),
             ("x-empty".to_owned(), String::new()),
@@ -84,7 +84,7 @@ mod tests {
     }
 
     #[test]
-    fn 줄바꿈으로_접힌_헤더는_줄마다_한_항목으로_나눈다() {
+    fn splits_newline_folded_header_into_one_entry_per_line() {
         let h = Headers::from([("set-cookie".to_owned(), "a=1; Path=/\nb=2\n".to_owned())]);
         assert_eq!(
             pairs(&to_headers(Some(&h))),
@@ -97,7 +97,7 @@ mod tests {
     }
 
     #[test]
-    fn har_필드_이름으로_직렬화한다() {
+    fn serializes_with_har_field_names() {
         let h = Headers::from([("a".to_owned(), "b".to_owned())]);
         assert_eq!(
             serde_json::to_string(&to_headers(Some(&h))).unwrap(),

@@ -135,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn 남은_조각이_있으면_다음_offset과_남은_글자_수를_알린다() {
+    fn reports_next_offset_and_chars_left_when_slices_remain() {
         let mut store = store();
         let result = tool_result_more(
             &mut store,
@@ -148,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn 마지막_조각에는_전체_길이를_적는다() {
+    fn last_slice_states_total_length() {
         let mut store = store();
         let result = tool_result_more(&mut store, &json!({ "resultId": "res_1", "offset": 8 }));
         assert_eq!(result, ok("89\n\n[end of result: 10 chars total]"));
@@ -159,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn limit을_생략하면_12000자씩_돌려준다() {
+    fn returns_12000_chars_at_a_time_when_limit_is_omitted() {
         let mut store = ResultStore::new();
         store.ok_budgeted("a".repeat(30_000), None);
         let result = tool_result_more(&mut store, &json!({ "resultId": "res_1", "offset": 0 }));
@@ -173,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn limit은_60000까지_받는다() {
+    fn limit_accepts_up_to_60000() {
         let mut store = ResultStore::new();
         store.ok_budgeted("a".repeat(70_000), None);
         let result = tool_result_more(
@@ -196,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn offset과_글자_수는_utf16_단위다() {
+    fn offset_and_char_count_are_utf16_units() {
         let mut store = ResultStore::new();
         store.ok_budgeted("가나😀다라", Some(1));
         let result = tool_result_more(
@@ -210,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_result_id는_다시_실행하라고_알린다() {
+    fn unknown_result_id_asks_to_rerun_the_tool() {
         let mut store = store();
         let result = tool_result_more(&mut store, &json!({ "resultId": "res_9", "offset": 0 }));
         assert_eq!(
@@ -222,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn 정수로_쓴_실수는_정수로_받는다() {
+    fn accepts_floats_written_as_integers_as_integers() {
         let mut store = store();
         let args =
             serde_json::from_str(r#"{"resultId":"res_1","offset":8.0,"limit":1e1}"#).unwrap();
@@ -233,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn 빠진_필수_인자는_sdk와_같은_글로_거절한다() {
+    fn rejects_missing_required_args_with_sdk_text() {
         let mut store = store();
         // Byte for byte what the TypeScript SDK returned for `{}` (zod 4).
         assert_eq!(
@@ -245,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn 인자가_객체가_아니면_거절한다() {
+    fn rejects_args_that_are_not_an_object() {
         let mut store = store();
         assert_eq!(
             issues(&tool_result_more(&mut store, &Value::Null)),
@@ -264,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn 타입이_틀린_인자는_받은_타입을_적어_거절한다() {
+    fn rejects_mistyped_args_naming_the_received_type() {
         let mut store = store();
         let result = tool_result_more(&mut store, &json!({ "resultId": [], "offset": {} }));
         assert_eq!(
@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn 소수는_정수가_아니라고만_거절하고_범위는_따지지_않는다() {
+    fn rejects_fraction_only_as_non_integer_without_range_check() {
         let mut store = store();
         let int_issue = |key: &str| {
             json!({
@@ -335,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn 범위를_벗어난_정수는_경계를_적어_거절한다() {
+    fn rejects_out_of_range_integer_naming_the_bound() {
         let mut store = store();
         let result = tool_result_more(&mut store, &json!({ "resultId": "res_1", "offset": -1 }));
         assert_eq!(
@@ -360,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn 안전한_정수_범위를_넘으면_그_오류와_범위_오류를_함께_낸다() {
+    fn beyond_safe_integer_range_reports_that_error_with_range_error() {
         let mut store = store();
         let too_big = json!({
             "code": "too_big", "maximum": 9_007_199_254_740_991_i64,
@@ -411,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn 검증에_걸린_호출은_저장소를_건드리지_않는다() {
+    fn refused_call_does_not_touch_store() {
         let mut store = ResultStore::new();
         store.ok_budgeted("ab", Some(1));
         store.ok_budgeted("cd", Some(1));
@@ -425,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn 정의는_이름과_설명과_스키마를_그대로_싣는다() {
+    fn def_carries_name_description_and_schema_as_is() {
         let def = ToolResultMore.def();
         assert_eq!(def.name, "tool_result_more");
         assert_eq!(
@@ -444,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn 도구는_컨텍스트의_저장소에서_읽는다() {
+    fn tool_reads_from_context_store() {
         let context = ToolContext::for_tests();
         context
             .state::<Mutex<ResultStore>>()

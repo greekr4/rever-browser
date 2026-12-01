@@ -126,9 +126,10 @@ fn icon_button(
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::resolve(self.theme_mode, window.appearance());
-        // Pages follow the app: a dark app asks them for their dark scheme.
-        self.engine
-            .set_dark(self.theme_mode.is_dark(window.appearance()));
+        // Pages follow the app (a dark app asks them for their dark scheme) unless the
+        // menu's page theme says otherwise.
+        let app_dark = self.theme_mode.is_dark(window.appearance());
+        self.engine.set_dark(self.page_theme.dark(app_dark));
         // The grid view of the spaces takes the whole window, as its own screen.
         if self.spaces_open {
             let root = div()
@@ -165,7 +166,7 @@ impl Render for Browser {
         self.panel_last = self.open_panel.or(self.panel_last);
         // A panel that is sliding shut is drawn until it is gone.
         let shown_panel = self.panel_last.filter(|_| panel_height > 0.0);
-        // The box App.tsx positions the bottom panel, the chip bar and the detail drawer in.
+        // The box App.tsx positions the bottom panel and the chip bar in.
         let page_box = div()
             .flex_1()
             .min_h_0()
@@ -185,8 +186,7 @@ impl Render for Browser {
                         .child(self.panel(panel, &theme, cx)),
                 )
             })
-            .child(self.chip_bar(&theme, cx))
-            .child(self.views.drawer.clone());
+            .child(self.chip_bar(&theme, cx));
         // The chat panel takes what the user gave it, as far as the window allows.
         let window_width: f32 = window.viewport_size().width.into();
         // A sidebar takes its width from what the page and the chat share.
@@ -232,13 +232,18 @@ impl Render for Browser {
             .right(px(chat_width))
             .flex()
             .flex_col()
-            // With everything in the sidebar only the bookmark bar stays over the page.
+            // With everything in the sidebar only the bookmark bar stays over the page;
+            // hidden, nothing sits between the sidebar and the page.
             .child(if layout == Layout::Sidebar {
-                div()
-                    .flex_none()
-                    .bg(theme.chrome_toolbar)
-                    .child(self.views.bookmark_bar.clone())
-                    .into_any_element()
+                if self.show_bookmarks {
+                    div()
+                        .flex_none()
+                        .bg(theme.chrome_toolbar)
+                        .child(self.views.bookmark_bar.clone())
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                }
             } else {
                 self.toolbar(&theme, cx).into_any_element()
             })
@@ -252,7 +257,7 @@ impl Render for Browser {
             // Clipped only while it slides: the handle that resizes the panel reaches
             // over its left edge, and clipped it was too thin to take hold of.
             .when(sliding_from.is_some(), |chat| chat.overflow_hidden())
-            .child(self.chat_panel(&theme, panel_width, cx));
+            .child(self.chat_panel(&theme, panel_width, window, cx));
         // The handle on the border between the page and the chat: folds the chat away,
         // and stays at the window's edge to bring it back.
         let folded = self.chat_collapsed;
@@ -329,7 +334,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 별_아이콘은_앱이_주고_나머지는_키트가_준다() {
+    fn app_provides_star_icons_and_kit_provides_the_rest() {
         let outline = Assets.load("icons/star.svg").unwrap().unwrap();
         assert!(String::from_utf8_lossy(&outline).contains("fill=\"none\""));
         let filled = Assets.load("icons/star-filled.svg").unwrap().unwrap();

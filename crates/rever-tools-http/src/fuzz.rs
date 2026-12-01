@@ -298,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn percentile는_nearest_rank() {
+    fn percentile_uses_nearest_rank() {
         let sorted = [10, 20, 30, 40, 50];
         assert_eq!(percentile(&sorted, 0.5), 30);
         // nearest-rank: floor((5-1)*0.95) = 3 → sorted[3], as the TS computes.
@@ -309,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn substitute는_모든_필드의_마커를_페이로드로_바꾼다() {
+    fn substitute_replaces_marker_with_payload_in_every_field() {
         let base = spec("http://x/?q=§§", &[("X-H", "a§§b")], Some("body=§§"));
         let out = substitute(&base, "§§", "PAY");
         assert_eq!(out.url, "http://x/?q=PAY");
@@ -318,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn contains_marker는_url_헤더_바디를_본다() {
+    fn contains_marker_checks_url_headers_and_body() {
         assert!(contains_marker(&spec("http://x/?q=§§", &[], None), "§§"));
         assert!(contains_marker(
             &spec("http://x/", &[("H", "§§")], None),
@@ -332,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn sha1_short는_12_hex() {
+    fn sha1_short_is_12_hex() {
         let h = sha1_short("abc");
         assert_eq!(h.len(), 12);
         // SHA-1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_mods는_body_null로_비우고_문자열로_세팅한다() {
+    fn parse_mods_clears_body_on_null_and_sets_it_from_string() {
         let m = parse_mods(&json!({ "body": serde_json::Value::Null })).unwrap();
         assert_eq!(m.body, Some(None));
         let m = parse_mods(&json!({ "body": "x", "method": "POST" })).unwrap();

@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn 다시_읽으면_저장소에_다른_쪽이_쓴_목록으로_바뀐다() {
+    fn reload_switches_to_list_another_side_wrote_to_storage() {
         let (storage, mut store) = store();
         store.upsert_at(workflow("a", "A"), 10).unwrap();
         // 에이전트의 매크로 도구가 같은 저장소에 쓴 것처럼.
@@ -133,13 +133,13 @@ mod tests {
     }
 
     #[test]
-    fn 처음에는_비어_있다() {
+    fn starts_empty() {
         let (_, store) = store();
         assert!(store.workflows().is_empty());
     }
 
     #[test]
-    fn 새_워크플로는_맨_앞에_들어가고_수정_시각이_지금으로_바뀐다() {
+    fn new_workflow_goes_first_and_updated_at_becomes_now() {
         let (_, mut store) = store();
         store.upsert_at(workflow("a", "A"), 10).unwrap();
         store.upsert_at(workflow("b", "B"), 20).unwrap();
@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_id로_다시_넣으면_바꿔_넣고_맨_앞으로_올린다() {
+    fn reinserting_same_id_replaces_and_moves_to_front() {
         let (_, mut store) = store();
         store.upsert_at(workflow("a", "A"), 10).unwrap();
         store.upsert_at(workflow("b", "B"), 20).unwrap();
@@ -161,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn 이백_개를_넘으면_가장_오래된_것부터_버린다() {
+    fn drops_oldest_first_beyond_two_hundred() {
         let (_, mut store) = store();
         for n in 0..=MAX_WORKFLOWS {
             store
@@ -174,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    fn id로_지우고_없는_id는_아무것도_지우지_않는다() {
+    fn removes_by_id_and_missing_id_removes_nothing() {
         let (_, mut store) = store();
         store.upsert_at(workflow("a", "A"), 10).unwrap();
         store.upsert_at(workflow("b", "B"), 20).unwrap();
@@ -185,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn rev_workflows_키에_persist_형식으로_저장한다() {
+    fn saves_in_persist_format_under_rev_workflows_key() {
         let (storage, mut store) = store();
         store.upsert_at(workflow("a", "A"), 10).unwrap();
         assert_eq!(
@@ -202,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_목록을_다시_읽는다() {
+    fn reads_saved_list_back() {
         let (storage, mut store) = store();
         store.upsert_at(workflow("a", "A"), 10).unwrap();
         store.upsert_at(workflow("b", "B"), 20).unwrap();
@@ -212,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_값과_다른_버전은_빈_목록이다() {
+    fn broken_value_or_other_version_gives_empty_list() {
         for raw in [
             "not json",
             "null",
@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn 버전이_없거나_숫자가_아니면_읽고_깨진_항목만_건너뛴다() {
+    fn missing_or_non_numeric_version_still_reads_skipping_only_broken_ones() {
         for raw in [
             r#"{"state":{"workflows":[{"id":"a"},5,{"id":"b","name":7},{"id":"c"}]}}"#,
             r#"{"state":{"workflows":[{"id":"a"},null,{"id":"c"}]},"version":"1"}"#,
@@ -255,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장에_실패해도_목록은_바뀌고_오류를_돌려준다() {
+    fn failed_save_still_changes_list_and_returns_error() {
         let mut store = WorkflowsStore::new(Rc::new(FullStorage));
         assert!(store.upsert_at(workflow("a", "A"), 10).is_err());
         assert_eq!(ids(&store), ["a"]);

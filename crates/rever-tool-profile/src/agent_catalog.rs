@@ -65,7 +65,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 카탈로그는_여섯_에이전트를_타입스크립트와_같은_순서와_json으로_싣는다() {
+    fn catalog_lists_six_agents_in_typescript_order_and_json() {
         assert_eq!(
             serde_json::to_value(AGENT_CATALOG).unwrap(),
             json!([
@@ -80,7 +80,7 @@ mod tests {
     }
 
     #[test]
-    fn id로_찾고_모르는_id와_대소문자가_다른_id는_none이다() {
+    fn finds_by_id_and_unknown_or_differently_cased_id_is_none() {
         assert_eq!(
             catalog_agent("claude-code").map(|a| (a.provider, a.command)),
             Some((AgentProvider::ClaudeCli, "claude"))
@@ -98,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn id는_겹치지_않고_api_제공자만_명령이_비어_있다() {
+    fn ids_are_unique_and_only_api_providers_have_empty_command() {
         let ids: HashSet<&str> = AGENT_CATALOG.iter().map(|a| a.id).collect();
         assert_eq!(ids.len(), AGENT_CATALOG.len());
         for a in AGENT_CATALOG {
@@ -108,7 +108,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_bins는_있을_때만_camel_case로_직렬화된다() {
+    fn fallback_bins_serializes_in_camel_case_only_when_present() {
         let with_forks = CatalogAgent {
             fallback_bins: Some(&["fork-a", "fork-b"]),
             ..agent("x", AgentProvider::Acp, "x-acp")

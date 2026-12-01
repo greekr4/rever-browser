@@ -888,7 +888,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 줄바꿈마다_줄_범위를_나누고_빈_글도_한_줄이다() {
+    fn splits_line_ranges_at_each_newline_and_empty_text_is_one_line() {
         assert_eq!(line_ranges(""), vec![0..0]);
         assert_eq!(line_ranges("abc"), vec![0..3]);
         assert_eq!(line_ranges("ab\n\ncd"), vec![0..2, 3..3, 4..6]);
@@ -897,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn 줄_끝의_오프셋은_그_줄에_속한다() {
+    fn offset_at_line_end_belongs_to_that_line() {
         let ranges = line_ranges("ab\n\ncd");
         assert_eq!(line_at(&ranges, 0), 0);
         assert_eq!(line_at(&ranges, 2), 0);
@@ -909,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn 보이는_줄_수는_줄_수만큼_늘다가_최대에서_멈춘다() {
+    fn visible_rows_grow_with_line_count_and_stop_at_max() {
         assert_eq!(visible_rows("", 6), 1);
         assert_eq!(visible_rows("a", 6), 1);
         assert_eq!(visible_rows("a\nb", 6), 2);
@@ -920,7 +920,7 @@ mod tests {
     }
 
     #[test]
-    fn 커서가_보이도록_필요한_만큼만_세로로_민다() {
+    fn scrolls_vertically_only_as_needed_to_show_cursor() {
         // 10줄 중 6줄이 보인다.
         assert_eq!(scroll_top_for(0, 3, 6, 10), 0);
         assert_eq!(scroll_top_for(0, 6, 6, 10), 1);
@@ -932,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn 위아래_이동은_같은_열을_유지하고_짧은_줄에서는_줄_끝에_선다() {
+    fn vertical_move_keeps_column_and_stops_at_end_of_short_line() {
         let text = "abcdef\nxy\n한글입니다";
         // "abcd|ef" 에서 아래로: "xy" 는 짧으므로 줄 끝.
         assert_eq!(vertical_target(text, 4, 1), 9);
@@ -945,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn 첫_줄에서_위로는_글의_처음_마지막_줄에서_아래로는_글의_끝이다() {
+    fn up_from_first_line_is_text_start_down_from_last_is_text_end() {
         let text = "abc\ndef";
         assert_eq!(vertical_target(text, 2, -1), 0);
         assert_eq!(vertical_target(text, 5, 1), 7);
@@ -958,7 +958,7 @@ mod tests {
         clippy::reversed_empty_ranges,
         reason = "a reversed range is the input under test"
     )]
-    fn 조합_중인_범위는_줄마다_앞_안_뒤로_나뉜다() {
+    fn marked_range_splits_each_line_into_before_inside_after() {
         // 줄 4..10, 조합 범위 6..8.
         assert_eq!(marked_split(&(4..10), Some(&(6..8))), [2, 2, 2]);
         assert_eq!(marked_split(&(4..10), None), [6, 0, 0]);
@@ -976,7 +976,7 @@ mod tests {
         clippy::reversed_empty_ranges,
         reason = "a reversed range is the input under test"
     )]
-    fn 조합_중인_한글을_지워도_선택_범위가_글자_밖으로_나가지_않는다() {
+    fn deleting_composing_hangul_keeps_selection_inside_text() {
         assert_eq!(marked_selection(0, "", Some(0..0)), 0..0);
         assert_eq!(marked_selection(0, "하", Some(1..1)), 3..3);
         assert_eq!(marked_selection(6, "한", Some(1..1)), 9..9);
@@ -1006,7 +1006,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 입력한_글자가_들어가고_shift_enter는_줄을_바꾼다(cx: &mut TestAppContext) {
+    fn typed_text_is_inserted_and_shift_enter_breaks_line(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         cx.simulate_input("ab");
         cx.simulate_keystrokes("shift-enter");
@@ -1017,7 +1017,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn enter는_줄을_바꾸지_않고_내용을_제출한다(cx: &mut TestAppContext) {
+    fn enter_submits_content_without_breaking_line(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         let submitted = Rc::new(RefCell::new(Vec::new()));
         let seen = submitted.clone();
@@ -1049,7 +1049,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn ctrl_alt_cmd와_함께_누른_enter도_제출한다(cx: &mut TestAppContext) {
+    fn enter_with_ctrl_alt_cmd_also_submits(cx: &mut TestAppContext) {
         // 원본의 조건은 `e.key === 'Enter' && !e.shiftKey` 뿐이다.
         let (area, cx) = open(cx);
         let submitted = submissions(&area, cx);
@@ -1064,7 +1064,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 조합_중의_enter는_제출하지_않는다(cx: &mut TestAppContext) {
+    fn enter_during_composition_does_not_submit(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         let submitted = submissions(&area, cx);
         area.update_in(cx, |area, window, cx| {
@@ -1083,9 +1083,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn crlf가_든_글은_고치기_전에는_그대로_고치면_lf로_제출된다(
-        cx: &mut TestAppContext,
-    ) {
+    fn crlf_text_submits_as_is_until_edited_then_as_lf(cx: &mut TestAppContext) {
         // textarea 는 CRLF·CR 을 LF 로 보여주지만, React 상태는 첫 입력 전까지 받은 문자열 그대로다.
         let (area, cx) = open(cx);
         let submitted = submissions(&area, cx);
@@ -1110,7 +1108,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 맨_앞의_backspace는_고친_것이_아니다(cx: &mut TestAppContext) {
+    fn backspace_at_start_is_not_an_edit(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "a\r\nb");
         cx.simulate_keystrokes("cmd-a left backspace");
@@ -1120,7 +1118,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 위아래_화살표는_줄_사이를_오간다(cx: &mut TestAppContext) {
+    fn up_down_arrows_move_between_lines(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "abcd\nxy");
         cx.simulate_keystrokes("up");
@@ -1136,7 +1134,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn shift와_화살표는_줄을_넘어_선택한다(cx: &mut TestAppContext) {
+    fn shift_arrow_selects_across_lines(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "ab\ncd");
         cx.simulate_keystrokes("shift-up");
@@ -1149,7 +1147,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn home과_end는_커서가_있는_줄_안에서_움직인다(cx: &mut TestAppContext) {
+    fn home_and_end_move_within_cursor_line(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "ab\ncd");
         cx.simulate_keystrokes("home");
@@ -1161,9 +1159,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 지우기는_줄바꿈과_여러_바이트_글자를_한_번에_지운다(
-        cx: &mut TestAppContext,
-    ) {
+    fn delete_removes_newline_or_multibyte_char_in_one_step(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "한😀\n");
         cx.simulate_keystrokes("backspace");
@@ -1178,9 +1174,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 붙여넣기는_줄바꿈을_유지하고_전체_선택_후_잘라내면_비워진다(
-        cx: &mut TestAppContext,
-    ) {
+    fn paste_keeps_newlines_and_select_all_then_cut_empties_field(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         cx.write_to_clipboard(ClipboardItem::new_string(
             "SEND\r\nid:1\n\nbody\rend".into(),
@@ -1200,7 +1194,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 여섯_줄을_넘으면_커서를_따라_세로로_민다(cx: &mut TestAppContext) {
+    fn scrolls_vertically_with_cursor_beyond_six_lines(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9");
         let view = |cx: &mut VisualTestContext| {
@@ -1215,7 +1209,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 누른_자리의_줄로_커서가_간다(cx: &mut TestAppContext) {
+    fn click_moves_cursor_to_clicked_line(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "abc\ndef");
         let (bounds, line_height) =
@@ -1240,7 +1234,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 한글_조합은_둘째_줄에서도_밑줄_범위를_지키며_확정된다(
+    fn hangul_composition_on_second_line_keeps_underline_range_and_commits(
         cx: &mut TestAppContext,
     ) {
         let (area, cx) = open(cx);
@@ -1279,9 +1273,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn ime가_낡은_범위를_보내도_글자_밖을_건드리지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn stale_ime_range_does_not_touch_outside_text(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "한글");
         area.update_in(cx, |area, window, cx| {
@@ -1296,7 +1288,7 @@ mod tests {
     }
 
     #[test]
-    fn 낡은_범위는_글자_경계_안으로_잘라낸다() {
+    fn stale_range_is_clamped_to_char_boundaries() {
         assert_eq!(clamp_range("", 0..3), 0..0);
         assert_eq!(clamp_range("한", 3..6), 3..3);
         assert_eq!(clamp_range("한글", 1..4), 0..3);

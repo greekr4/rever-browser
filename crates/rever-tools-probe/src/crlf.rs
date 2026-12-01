@@ -136,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn 마커는_url_헤더_바디_어디에_있어도_찾는다() {
+    fn finds_marker_anywhere_in_url_header_or_body() {
         assert!(has_marker(&spec("https://x.test/a?q=§", &[], None)));
         assert!(has_marker(&spec("https://x.test/a", &[("X-H", "§")], None)));
         assert!(has_marker(&spec("https://x.test/a", &[], Some("b=§"))));
@@ -148,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn 치환은_모든_필드의_마커를_페이로드로_바꾼다() {
+    fn substitution_replaces_markers_in_all_fields_with_payload() {
         let base = spec("https://x.test/a?q=§", &[("X-H", "pre§post")], Some("b=§"));
         let out = substitute(&base, "\r\nX-Injected: 1");
         assert_eq!(out.url, "https://x.test/a?q=\r\nX-Injected: 1");
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn 기본_페이로드_세트는_crlf_ts와_같다() {
+    fn default_payload_set_matches_crlf_ts() {
         assert_eq!(CRLF_PAYLOADS.len(), 6);
         assert_eq!(CRLF_PAYLOADS[0], "\r\nX-Injected: 1");
         assert_eq!(CRLF_PAYLOADS[3], "\r\n\r\n<script>alert(1)</script>");

@@ -248,7 +248,7 @@ mod tests {
     ];
 
     #[test]
-    fn 도구_정의는_타입스크립트가_등록하는_정의와_같다() {
+    fn tool_defs_match_the_typescript_registered_defs() {
         // The fixture is what debugger.ts and intercept.ts register, dumped with bun
         // through the MCP SDK's own zod → JSON Schema conversion (tools/list).
         let expected: Vec<Value> =
@@ -282,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn 도구는_서버가_등록하는_순서대로_17개_등록된다() {
+    fn registers_17_tools_in_server_registration_order() {
         let mut registry = ToolRegistry::default();
         register(&mut registry);
         let names: Vec<String> = registry.defs().into_iter().map(|def| def.name).collect();
@@ -293,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn pretty는_json_stringify의_두_칸_들여쓰기와_같은_모양이다() {
+    fn pretty_matches_json_stringify_two_space_indent() {
         // Expected strings are what JSON.stringify(v, null, 2) prints in bun.
         assert_eq!(
             pretty(&json!({ "paused": false })),
@@ -313,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn pretty는_수를_자바스크립트처럼_출력한다() {
+    fn pretty_prints_numbers_like_javascript() {
         // What bp_eval_in_frame answered in the TypeScript for this value (bun).
         let value = json!({
             "a": [1.0, 1e21, 1e16, 0.000001, 1.5e-7, -0.0, 1e300, 2.5, [], {}],
@@ -326,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn js_number는_number_to_string과_같은_글자를_낸다() {
+    fn js_number_gives_same_text_as_number_to_string() {
         // Expected strings are String(n) in Node for the same doubles.
         for (number, text) in [
             (1.0, "1"),
@@ -361,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn 객체의_정수_모양_키는_자바스크립트처럼_오름차순으로_앞에_온다() {
+    fn integer_like_object_keys_come_first_ascending_like_javascript() {
         // JSON.stringify(JSON.parse(text)) in Node for the same text.
         let value: Value = serde_json::from_str(
             r#"{"b":1,"2":"x","a":{"10":1,"9":2,"01":3,"-1":4,"4294967294":5,"4294967295":6,"1.5":7,"z":8},"1":"y"}"#,

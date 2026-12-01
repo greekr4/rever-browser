@@ -138,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn http_url을_등록가능도메인으로_접는다() {
+    fn folds_http_url_to_registrable_domain() {
         assert_eq!(
             origin_of(Some("https://api.careernote.io/v1/x")).as_deref(),
             Some("careernote.io")
@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn localhost는_포트를_유지해_앱별로_구분한다() {
+    fn localhost_keeps_port_to_tell_apps_apart() {
         assert_eq!(
             origin_of(Some("http://localhost:8080/my")).as_deref(),
             Some("localhost:8080")
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn 루프백_표기는_localhost_키로_접는다() {
+    fn folds_loopback_forms_into_localhost_key() {
         assert_eq!(
             origin_of(Some("http://127.0.0.1:1337/panel/search")).as_deref(),
             Some("localhost:1337")
@@ -174,14 +174,14 @@ mod tests {
     }
 
     #[test]
-    fn http가_아니거나_못_읽으면_none() {
+    fn non_http_or_unreadable_gives_none() {
         assert_eq!(origin_of(Some("about:blank")), None);
         assert_eq!(origin_of(Some("")), None);
         assert_eq!(origin_of(None), None);
     }
 
     #[test]
-    fn 루프백_ip_포트_스탬프를_localhost_포트로_바꾼다() {
+    fn rewrites_loopback_ip_port_stamp_to_localhost_port() {
         assert_eq!(
             canonical_origin_key(Some("127.0.0.1:1337")).as_deref(),
             Some("localhost:1337")
@@ -193,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn 루프백이_아닌_키와_none은_그대로_둔다() {
+    fn leaves_non_loopback_key_and_none_unchanged() {
         assert_eq!(
             canonical_origin_key(Some("example.com")).as_deref(),
             Some("example.com")
@@ -206,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn all이_true면_origin_없는_옛_발견까지_전부() {
+    fn all_true_returns_everything_including_old_findings_without_origin() {
         assert_eq!(
             ids(filter_by_origin(list(), Some("localhost"), true)),
             ["1", "2", "3"]
@@ -214,7 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn 스코프를_주면_그_사이트_것만_옛_발견과_다른_사이트는_뺀다() {
+    fn scope_keeps_only_that_site_dropping_old_and_other_site_findings() {
         assert_eq!(
             ids(filter_by_origin(list(), Some("localhost"), false)),
             ["1"]
@@ -222,12 +222,12 @@ mod tests {
     }
 
     #[test]
-    fn 스코프가_none이면_전부_반환한다() {
+    fn none_scope_returns_everything() {
         assert_eq!(ids(filter_by_origin(list(), None, false)), ["1", "2", "3"]);
     }
 
     #[test]
-    fn 명시적_site가_활성_탭보다_우선한다() {
+    fn explicit_site_wins_over_active_tab() {
         assert_eq!(
             resolve_export_scope(Some("http://localhost:1337/"), None, false),
             scoped("localhost:1337")
@@ -243,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn site가_없으면_활성_탭_url로_스코프를_잡는다() {
+    fn without_site_scopes_by_active_tab_url() {
         assert_eq!(
             resolve_export_scope(None, Some("https://api.careernote.io/v1/x"), false),
             scoped("careernote.io")
@@ -251,14 +251,14 @@ mod tests {
     }
 
     #[test]
-    fn 둘_다_없으면_전체_덤프_대신_안내_에러를_낸다() {
+    fn without_either_returns_guidance_error_instead_of_full_dump() {
         let r = resolve_export_scope(None, None, false);
         assert_eq!(r.scope, None);
         assert!(r.error.is_some_and(|e| e.contains("site")));
     }
 
     #[test]
-    fn all이_true면_에러_없이_전체_내보내기_허용() {
+    fn all_true_allows_full_export_without_error() {
         assert_eq!(
             resolve_export_scope(None, None, true),
             ExportScope::default()

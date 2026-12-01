@@ -262,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn 평문_트래버설_파일명과_서로_다른_마커를_만든다() {
+    fn builds_plain_and_traversal_filenames_with_distinct_markers() {
         let p = build_path_write_plan("zABCz");
         assert_eq!(p.fname1, "rpwf1zABCz");
         assert_eq!(p.fname2, "../rpwf2zABCz");
@@ -273,21 +273,21 @@ mod tests {
     }
 
     #[test]
-    fn 평문_보이고_트래버설_안_보이면_traversal_확정() {
+    fn traversal_confirmed_when_plain_visible_and_traversal_not() {
         let d = path_write_decision(true, false);
         assert!(d.confirmed);
         assert_eq!(d.kind, "traversal");
     }
 
     #[test]
-    fn 둘_다_보이면_저장은_되나_traversal_미확정() {
+    fn both_visible_means_stored_but_traversal_unconfirmed() {
         let d = path_write_decision(true, true);
         assert!(!d.confirmed);
         assert_eq!(d.kind, "stored-no-traversal");
     }
 
     #[test]
-    fn 평문도_안_보이면_inconclusive_되읽기_훅_없음() {
+    fn inconclusive_when_plain_not_visible_no_readback_hook() {
         let d = path_write_decision(false, false);
         assert!(!d.confirmed);
         assert_eq!(d.kind, "inconclusive");
@@ -297,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn 테스트_파라미터는_파일명_나머지_쿼리는_마커로_채운다_testimonial_get() {
+    fn fills_tested_param_with_filename_rest_with_marker_testimonial_get() {
         let (url, _) = place_markers(
             "http://localhost:1337/?customer=&testimonial=",
             None,
@@ -310,14 +310,14 @@ mod tests {
     }
 
     #[test]
-    fn 쿼리에_없던_테스트_파라미터는_추가한다() {
+    fn adds_tested_param_missing_from_query() {
         let (url, _) = place_markers("http://x/?a=1", None, "customer", "fn", "MARK");
         assert_eq!(query_get(&url, "a").as_deref(), Some("MARK"));
         assert_eq!(query_get(&url, "customer").as_deref(), Some("fn"));
     }
 
     #[test]
-    fn 폼_바디의_다른_필드도_마커로_채운다() {
+    fn fills_other_form_body_fields_with_marker() {
         let (_, body) = place_markers("http://x/", Some("name=&content="), "name", "../fn", "MARK");
         let body = body.unwrap();
         assert_eq!(body_get(&body, "name").as_deref(), Some("../fn"));

@@ -61,7 +61,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 모든_도구를_ts_서버와_같은_순서로_등록한다() {
+    fn registers_all_tools_in_same_order_as_ts_server() {
         let mut registry = ToolRegistry::default();
         register(&mut registry);
         let names: Vec<String> = registry.defs().into_iter().map(|def| def.name).collect();
@@ -95,7 +95,7 @@ mod tests {
     }
 
     #[test]
-    fn 스키마는_객체이고_required는_선언된_속성만_가리킨다() {
+    fn schema_is_object_and_required_points_only_to_declared_properties() {
         let mut registry = ToolRegistry::default();
         register(&mut registry);
         for def in registry.defs() {
@@ -119,7 +119,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 인자가_객체가_아니면_모든_도구가_던지지_않고_에러를_돌려준다() {
+    async fn every_tool_returns_error_without_throwing_on_non_object_args() {
         let mut registry = ToolRegistry::default();
         register(&mut registry);
         let ctx = ToolContext::for_tests();

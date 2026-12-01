@@ -39,6 +39,8 @@ actions!(
         Minimize,
         Hide,
         Quit,
+        ToggleMemory,
+        ToggleBookmarks,
     ]
 );
 
@@ -82,6 +84,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd--", ZoomOut, None),
         KeyBinding::new("cmd-0", ZoomReset, None),
         KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-shift-m", ToggleMemory, None),
+        KeyBinding::new("cmd-shift-b", ToggleBookmarks, None),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
@@ -180,6 +184,10 @@ impl Browser {
                 cx.listener(|this, _, _, _| this.engine.forward(this.active_id())),
             )
             .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
+            .on_action(cx.listener(|this, _: &ToggleMemory, _, cx| this.toggle_show_memory(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleBookmarks, _, cx| this.toggle_show_bookmarks(cx)),
+            )
             .on_action(cx.listener(|_, _: &Hide, _, cx| cx.hide()))
     }
 }
@@ -189,14 +197,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 숫자_단축키는_있는_탭만_고르고_9는_마지막_탭이다() {
+    fn number_shortcuts_pick_only_existing_tabs_and_9_is_last_tab() {
         assert_eq!(tab_index(1, 3), Some(0));
         assert_eq!(tab_index(3, 3), Some(2));
         assert_eq!(tab_index(4, 3), None);
     }
 
     #[test]
-    fn 다음_이전_탭은_양끝에서_돌아간다() {
+    fn next_and_previous_tab_wrap_around_at_both_ends() {
         assert_eq!(cycle(2, 3, true), 0);
         assert_eq!(cycle(0, 3, false), 2);
         assert_eq!(cycle(1, 3, true), 2);

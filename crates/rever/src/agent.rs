@@ -471,7 +471,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_서버는_하나도_붙이지_않는다() {
+    fn attaches_no_mcp_servers() {
         let args = cli_args(None);
         let at = args.iter().position(|arg| arg == "--mcp-config").unwrap();
         let config: Value = serde_json::from_str(&args[at + 1]).unwrap();
@@ -487,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn 고른_모델은_시작_인자와_전환_요청에_들어간다() {
+    fn chosen_model_goes_into_start_args_and_switch_request() {
         let args = cli_args(Some("claude-opus-5-5"));
         let at = args.iter().position(|arg| arg == "--model").unwrap();
         assert_eq!(args[at + 1], "claude-opus-5-5");
@@ -506,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn 툴_호출은_이름을_등록하고_입력과_출력_이벤트를_만든다() {
+    fn tool_call_registers_name_and_emits_input_and_output_events() {
         let mut names = std::collections::HashMap::new();
         let named = json!({
             "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "finding_add"
@@ -540,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn 등록_안_된_호출_식별자는_빈_이름으로_이벤트를_낸다() {
+    fn unregistered_call_id_emits_event_with_empty_name() {
         let mut names = std::collections::HashMap::new();
         let output = json!({
             "sessionUpdate": "tool_call_update", "toolCallId": "ghost", "rawOutput": "x"
@@ -552,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장소_뿌리의_revb_mjs를_실행파일_위에서_찾는다() {
+    fn finds_revb_mjs_at_repo_root_above_executable() {
         let dir = std::env::temp_dir().join(format!("rever-script-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let script = dir.join("bin/revb.mjs");
@@ -584,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn 에이전트_경로에_revb_심이_먼저_들어간다() {
+    fn revb_shim_comes_first_in_agent_path() {
         let dir = std::env::temp_dir().join(format!("rever-revb-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("scripts")).unwrap();
@@ -610,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn revb_한_번짜리_명령은_묻지_않고_허용한다() {
+    fn allows_single_revb_command_without_asking() {
         assert!(auto_allowed(&request(
             "Bash",
             json!({ "command": "revb call list_requests '{}'" })
@@ -622,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn 위험_도구와_앱_밖의_명령은_거절한다() {
+    fn rejects_risky_tools_and_commands_outside_app() {
         // 공격 트래픽을 보내는 도구, 안전하지 않은 메서드의 재전송.
         assert!(!auto_allowed(&request(
             "Bash",

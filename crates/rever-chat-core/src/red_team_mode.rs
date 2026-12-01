@@ -189,14 +189,14 @@ mod tests {
     // here owns a fresh RedTeamMode instead.
 
     #[test]
-    fn 비활성일_때는_어떤_호스트도_범위_밖이다() {
+    fn every_host_is_out_of_scope_when_inactive() {
         let mode = RedTeamMode::new();
         assert!(!mode.is_red_team_active());
         assert!(!mode.host_in_red_team_scope(Some("calc.assasup.com")));
     }
 
     #[test]
-    fn 스캔_대상과_같은_etld1_호스트만_범위_안이다() {
+    fn only_hosts_sharing_scan_target_etld1_are_in_scope() {
         let mut mode = RedTeamMode::new();
         mode.set_red_team_scan(true, Some("https://www.assasup.com/my"));
         assert!(mode.is_red_team_active());
@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn localhost는_포트까지_일치해야_범위_안이다_8080은_8090이_아니다() {
+    fn localhost_needs_matching_port_to_be_in_scope_8080_is_not_8090() {
         let mut mode = RedTeamMode::new();
         mode.set_red_team_scan(true, Some("http://localhost:8080/my"));
         assert!(mode.host_in_red_team_scope(Some("localhost:8080")));
@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn 루프백_표기는_localhost로_접는다_같은_앱이_다른_키로_갈라지지_않게() {
+    fn loopback_forms_fold_to_localhost_so_one_app_keeps_one_key() {
         assert_eq!(
             site_key("http://127.0.0.1:1337/panel/search"),
             "localhost:1337"
@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn scope_add로_들어온_api_호스트_다른_포트는_범위_안이_된다() {
+    fn scope_add_brings_api_host_on_other_port_into_scope() {
         let mut mode = RedTeamMode::new();
         mode.set_red_team_scan(true, Some("http://localhost:8080/my"));
         assert!(!mode.host_in_red_team_scope(Some("localhost:3000")));
@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn 중지하면_다시_범위_밖이다() {
+    fn stopping_puts_hosts_out_of_scope_again() {
         let mut mode = RedTeamMode::new();
         mode.set_red_team_scan(true, Some("https://assasup.com/"));
         mode.set_red_team_scan(false, None);
@@ -252,7 +252,7 @@ mod tests {
     // The cases below are not in the TypeScript test file.
 
     #[test]
-    fn site_key는_공개_도메인의_포트를_버리고_ip는_포트를_남긴다() {
+    fn site_key_drops_port_for_public_domain_and_keeps_it_for_ip() {
         assert_eq!(site_key("https://api.example.com:8443/x"), "example.com");
         assert_eq!(site_key("http://10.0.0.5:8080/"), "10.0.0.5:8080");
         assert_eq!(site_key("http://[2001:db8::1]:8080/"), "[2001:db8::1]:8080");
@@ -263,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn 포트_없는_범위_항목은_그_호스트의_모든_포트를_덮는다() {
+    fn portless_scope_entry_covers_every_port_of_host() {
         let mut mode = RedTeamMode::new();
         mode.set_red_team_scan(true, Some("http://localhost/"));
         assert!(mode.host_in_red_team_scope(Some("localhost:8080")));
@@ -272,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn scope_add는_스킴_없는_호스트도_받고_깨진_입력은_버린다() {
+    fn scope_add_accepts_schemeless_hosts_and_drops_broken_input() {
         let mut mode = RedTeamMode::new();
         mode.set_red_team_scan(true, None);
         mode.add_red_team_scope(&["api.example.com:8443", "localhost:3000", "", "http://"]);
@@ -286,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn is_loopback_host는_루프백_표기만_참이다() {
+    fn is_loopback_host_is_true_only_for_loopback_forms() {
         assert!(is_loopback_host("http://localhost:1337/"));
         assert!(is_loopback_host("http://app.LOCALHOST/"));
         assert!(is_loopback_host("http://127.9.9.9/"));
@@ -300,7 +300,7 @@ mod tests {
     // Checked against the TypeScript with bun: the `/^(.+):(\d+)$/` and scheme
     // regexes on inputs where a hand-written matcher could drift.
     #[test]
-    fn 호스트_키_정규식의_경계_입력을_타입스크립트와_같게_본다() {
+    fn host_key_regex_edge_inputs_match_typescript() {
         let in_scope = |entry: &str, host: &str| {
             let mut mode = RedTeamMode::new();
             mode.set_red_team_scan(true, None);

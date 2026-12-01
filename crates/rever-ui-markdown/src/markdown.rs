@@ -1449,7 +1449,10 @@ impl Painter {
                     .line_height(relative(CODE_LINE_HEIGHT))
                     .text_color(context.color)
                     .whitespace_nowrap()
-                    .child(self.raw_text(shown)),
+                    // The code keeps its own width so a long line scrolls instead of
+                    // running past the clipped edge.
+                    .flex()
+                    .child(div().flex_none().child(self.raw_text(shown))),
             )
             .child(CopyButton {
                 // `innerText` of the <pre>: the code with its final newline.
@@ -1685,13 +1688,13 @@ mod tests {
     }
 
     #[test]
-    fn 빈_문자열은_블록이_없다() {
+    fn empty_string_has_no_blocks() {
         assert_eq!(parse(""), vec![]);
         assert_eq!(parse("  \n\n "), vec![]);
     }
 
     #[test]
-    fn 문단은_빈_줄로_나뉘고_줄바꿈은_공백이_된다() {
+    fn paragraphs_split_on_blank_lines_and_newlines_become_spaces() {
         assert_eq!(
             parse("첫 줄\n둘째 줄\n\n다음 문단"),
             vec![
@@ -1702,12 +1705,12 @@ mod tests {
     }
 
     #[test]
-    fn 줄_끝_공백_두_칸은_강제_줄바꿈이다() {
+    fn two_trailing_spaces_are_a_hard_line_break() {
         assert_eq!(parse("a  \nb"), vec![Block::Paragraph(vec![plain("a\nb")])]);
     }
 
     #[test]
-    fn 굵게_기울임_취소선_인라인_코드를_구간으로_나눈다() {
+    fn splits_bold_italic_strike_and_inline_code_into_spans() {
         assert_eq!(
             parse("a **b** *c* ~~d~~ `e` ***f***"),
             vec![Block::Paragraph(vec![
@@ -1742,7 +1745,7 @@ mod tests {
     }
 
     #[test]
-    fn 링크는_주소를_담고_안쪽_강조를_유지한다() {
+    fn link_holds_url_and_keeps_inner_emphasis() {
         assert_eq!(
             parse("[문서 **보기**](https://example.com/a) 끝"),
             vec![Block::Paragraph(vec![
@@ -1757,7 +1760,7 @@ mod tests {
     }
 
     #[test]
-    fn 이미지는_대체_텍스트를_그림_주소로_잇는다() {
+    fn image_links_alt_text_to_image_url() {
         assert_eq!(
             parse("![그림](https://example.com/a.png)"),
             vec![Block::Paragraph(vec![link(
@@ -1768,7 +1771,7 @@ mod tests {
     }
 
     #[test]
-    fn 위험한_프로토콜의_링크는_주소가_비워진다() {
+    fn link_with_dangerous_protocol_gets_empty_url() {
         assert_eq!(
             parse("[x](javascript:alert(1))"),
             vec![Block::Paragraph(vec![link("x", "")])]
@@ -1785,7 +1788,7 @@ mod tests {
     }
 
     #[test]
-    fn 맨_주소는_자동으로_링크가_된다() {
+    fn bare_url_becomes_a_link_automatically() {
         assert_eq!(
             parse("보기: https://example.com/a_b?x=1. 그리고 (www.example.com)"),
             vec![Block::Paragraph(vec![
@@ -1799,7 +1802,7 @@ mod tests {
     }
 
     #[test]
-    fn 자동_링크는_단어_중간이나_주소가_없으면_만들지_않는다() {
+    fn no_autolink_mid_word_or_without_an_address() {
         assert_eq!(find_autolink("xhttps://example.com", None), None);
         assert_eq!(find_autolink("https:// 뒤가 없다", None), None);
         assert_eq!(find_autolink("www", None), None);
@@ -1829,7 +1832,7 @@ mod tests {
     }
 
     #[test]
-    fn 제목은_단계와_함께_나온다() {
+    fn headings_come_with_their_level() {
         assert_eq!(
             parse("# 하나\n## 둘\n###### 여섯"),
             vec![
@@ -1850,7 +1853,7 @@ mod tests {
     }
 
     #[test]
-    fn 코드_블록은_본문을_그대로_둔다() {
+    fn code_block_keeps_body_verbatim() {
         assert_eq!(
             parse("```rust\nfn main() {\n    let a = \"**x**\";\n}\n```"),
             vec![Block::Code(
@@ -1862,7 +1865,7 @@ mod tests {
     }
 
     #[test]
-    fn 닫히지_않은_코드_펜스는_끝까지_코드다() {
+    fn unclosed_code_fence_is_code_to_the_end() {
         assert_eq!(
             parse("앞\n\n```js\nconst a = 1"),
             vec![
@@ -1874,7 +1877,7 @@ mod tests {
     }
 
     #[test]
-    fn 스트리밍_중_잘린_입력은_어디서_끊겨도_패닉하지_않는다() {
+    fn truncated_streaming_input_never_panics_wherever_cut() {
         let sample = "# 제목\n\n문단 **굵게** `코드` [링크](https://a.b) ~~취소~~\n\n\
             - [ ] 할 일\n  1. 안쪽\n- [x] 끝\n\n> 인용\n> > 안쪽 인용\n\n\
             | a | b |\n|:-:|--:|\n| 1 | 2 |\n\n```rs\nlet x = 1;\n```\n\n---\n<div>html</div>\n";
@@ -1887,7 +1890,7 @@ mod tests {
     }
 
     #[test]
-    fn 촘촘한_목록의_항목은_문단_없이_글자만_담는다() {
+    fn tight_list_items_hold_text_without_paragraphs() {
         assert_eq!(
             parse("- 하나\n- 둘"),
             vec![Block::List {
@@ -1907,7 +1910,7 @@ mod tests {
     }
 
     #[test]
-    fn 느슨한_목록의_항목은_문단을_담는다() {
+    fn loose_list_items_hold_paragraphs() {
         assert_eq!(
             parse("- 하나\n\n- 둘"),
             vec![Block::List {
@@ -1927,7 +1930,7 @@ mod tests {
     }
 
     #[test]
-    fn 번호_목록은_시작_번호를_가지고_안쪽_목록을_품는다() {
+    fn ordered_list_has_start_number_and_nests_inner_list() {
         assert_eq!(
             parse("3. 셋\n   - 안쪽\n4. 넷"),
             vec![Block::List {
@@ -1956,7 +1959,7 @@ mod tests {
     }
 
     #[test]
-    fn 할_일_항목은_체크_여부를_가지고_안쪽_항목과_섞이지_않는다() {
+    fn task_items_carry_checked_state_without_mixing_with_inner_items() {
         let blocks = parse("- [ ] 바깥\n  - [x] 안쪽\n- 보통\n\n- [x] 느슨한 항목");
         let Some(Block::List { items, .. }) = blocks.first() else {
             panic!("목록이 아니다: {blocks:?}");
@@ -1973,7 +1976,7 @@ mod tests {
     }
 
     #[test]
-    fn 인용은_안의_블록을_품는다() {
+    fn quote_contains_inner_blocks() {
         assert_eq!(
             parse("> 인용\n>\n> - 항목"),
             vec![Block::Quote(vec![
@@ -1990,7 +1993,7 @@ mod tests {
     }
 
     #[test]
-    fn 표는_정렬과_머리와_행을_가진다() {
+    fn table_has_alignments_head_and_rows() {
         assert_eq!(
             parse("| 이름 | 값 | 비고 |\n|:--|:-:|--:|\n| a | `1` | |\n| b | 2 | **c** |"),
             vec![Block::Table {
@@ -2019,7 +2022,7 @@ mod tests {
     }
 
     #[test]
-    fn 구분선은_블록_하나다() {
+    fn horizontal_rule_is_a_single_block() {
         assert_eq!(
             parse("위\n\n---\n\n아래"),
             vec![
@@ -2031,7 +2034,7 @@ mod tests {
     }
 
     #[test]
-    fn 날_html은_실행되지_않고_글자로_보인다() {
+    fn raw_html_is_not_executed_and_shows_as_text() {
         assert_eq!(
             parse("<div onclick=\"x()\">\n안녕\n</div>"),
             vec![Block::Text(vec![plain(
@@ -2045,7 +2048,7 @@ mod tests {
     }
 
     #[test]
-    fn 지나치게_깊은_중첩은_평평하게_펴서_스택을_지킨다() {
+    fn overly_deep_nesting_is_flattened_to_protect_the_stack() {
         fn depth(blocks: &[Block]) -> usize {
             blocks
                 .iter()
@@ -2076,7 +2079,7 @@ mod tests {
     }
 
     #[test]
-    fn 구간_길이의_합은_본문_길이와_같다() {
+    fn span_lengths_sum_to_body_length() {
         // with_runs는 길이가 어긋나면 패닉하므로, 한글·이모지에서도 바이트 길이가 맞아야 한다.
         let blocks = parse("한글 **굵게** 😀 `코드` https://example.com/가 끝");
         let Some(Block::Paragraph(spans)) = blocks.first() else {
@@ -2088,7 +2091,7 @@ mod tests {
     }
 
     #[test]
-    fn 맞닿은_여백은_큰_쪽_하나만_남는다() {
+    fn adjacent_margins_collapse_to_the_larger_one() {
         let blocks = parse("문단\n\n# 제목\n\n문단\n\n- 항목\n\n마지막");
         let h1 = heading_font_px(1);
         assert_eq!(
@@ -2109,7 +2112,7 @@ mod tests {
     }
 
     #[test]
-    fn 마지막이_문단이_아니면_아래_여백이_남는다() {
+    fn bottom_margin_stays_when_last_block_is_not_a_paragraph() {
         let blocks = parse("문단\n\n```\ncode\n```");
         assert_eq!(
             spacing(&blocks),
@@ -2118,7 +2121,7 @@ mod tests {
     }
 
     #[test]
-    fn 목록_항목_사이는_li_여백이고_안쪽_목록의_아래_여백이_새어_나온다() {
+    fn list_items_use_li_margin_and_inner_list_bottom_margin_leaks_out() {
         let blocks = parse("- 하나\n- 둘\n  - 안쪽\n- 셋");
         let Some(Block::List { items, .. }) = blocks.first() else {
             panic!("목록이 아니다: {blocks:?}");
@@ -2130,7 +2133,7 @@ mod tests {
     }
 
     #[test]
-    fn 목록_표시는_번호이거나_깊이에_따른_점이다() {
+    fn list_marker_is_number_or_bullet_by_depth() {
         assert_eq!(list_marker(Some(3), 0, 0), "3.");
         assert_eq!(list_marker(Some(3), 2, 4), "5.");
         assert_eq!(list_marker(Some(u64::MAX), 2, 0), format!("{}.", u64::MAX));
@@ -2140,7 +2143,7 @@ mod tests {
     }
 
     #[test]
-    fn 제목_글자_크기는_css_배율을_따른다() {
+    fn heading_font_size_follows_css_scale() {
         assert_eq!(heading_font_px(1), 14.0 * 1.28);
         assert_eq!(heading_font_px(2), 14.0 * 1.16);
         assert_eq!(heading_font_px(3), 14.0 * 1.04);
@@ -2162,7 +2165,7 @@ mod tests {
     }
 
     #[test]
-    fn 자동_링크는_글자_바로_뒤가_아니면_어디서든_시작한다() {
+    fn autolink_starts_anywhere_except_right_after_a_letter() {
         assert_eq!(
             inline("\"https://example.com\" quoted"),
             vec![
@@ -2224,7 +2227,7 @@ mod tests {
     }
 
     #[test]
-    fn 자동_링크의_프로토콜과_www는_대소문자를_가리지_않는다() {
+    fn autolink_protocol_and_www_are_case_insensitive() {
         assert_eq!(
             inline("HTTPS://EXAMPLE.COM/A"),
             vec![link("HTTPS://EXAMPLE.COM/A", "HTTPS://EXAMPLE.COM/A")]
@@ -2240,7 +2243,7 @@ mod tests {
     }
 
     #[test]
-    fn 자동_링크의_도메인은_점이_없어도_되지만_끝_두_마디에_밑줄이_없어야_한다() {
+    fn autolink_domain_may_lack_dots_but_last_two_labels_have_no_underscore() {
         assert_eq!(
             inline("http://localhost:3000/api"),
             vec![link(
@@ -2279,7 +2282,7 @@ mod tests {
     }
 
     #[test]
-    fn 자동_링크_끝의_문장부호는_링크에서_빠진다() {
+    fn trailing_punctuation_is_left_out_of_autolink() {
         for (text, url, tail) in [
             ("https://example.com/a;", "https://example.com/a", ";"),
             ("https://example.com/a]", "https://example.com/a", "]"),
@@ -2327,7 +2330,7 @@ mod tests {
     }
 
     #[test]
-    fn 맨_이메일_주소는_mailto_링크가_된다() {
+    fn bare_email_address_becomes_mailto_link() {
         assert_eq!(
             inline("mail a.b+c@example.co.kr."),
             vec![
@@ -2374,7 +2377,7 @@ mod tests {
     }
 
     #[test]
-    fn 꺾쇠_이메일_자동_링크의_주소는_mailto다() {
+    fn angle_bracket_email_autolink_url_is_mailto() {
         assert_eq!(inline("<a@b.com>"), vec![link("a@b.com", "mailto:a@b.com")]);
         assert_eq!(
             inline("<mailto:a@b.com>"),
@@ -2383,7 +2386,7 @@ mod tests {
     }
 
     #[test]
-    fn 링크_안의_이미지는_링크의_주소를_따른다() {
+    fn image_inside_link_takes_the_link_url() {
         assert_eq!(
             inline("[![alt](https://img/x.png)](https://link.example)"),
             vec![link("alt", "https://link.example")]
@@ -2391,7 +2394,7 @@ mod tests {
     }
 
     #[test]
-    fn 링크_주소는_퍼센트_인코딩된_뒤_프로토콜을_검사한다() {
+    fn link_url_is_percent_encoded_before_protocol_check() {
         assert_eq!(
             normalize_uri("https://example.com/가"),
             "https://example.com/%EA%B0%80"
@@ -2424,7 +2427,7 @@ mod tests {
     }
 
     #[test]
-    fn 구두점_뒤에서_닫히는_굵게도_굵게로_보인다() {
+    fn bold_closing_after_punctuation_still_shows_bold() {
         let bold = |text: &str| Span {
             text: text.into(),
             bold: true,
@@ -2451,7 +2454,7 @@ mod tests {
     }
 
     #[test]
-    fn 이어진_공백은_브라우저처럼_하나로_줄인다() {
+    fn collapses_whitespace_runs_to_one_like_a_browser() {
         assert_eq!(inline("a   b  c"), vec![plain("a b c")]);
         assert_eq!(inline("Sentence.  Next"), vec![plain("Sentence. Next")]);
         assert_eq!(inline("a\tb"), vec![plain("a b")]);
@@ -2490,7 +2493,7 @@ mod tests {
     }
 
     #[test]
-    fn 각주는_번호_링크가_되고_본문_뒤에_목록으로_모인다() {
+    fn footnotes_become_numbered_links_gathered_in_list_after_body() {
         let note = |text: &str, back: Vec<Span>| ListItem {
             task: None,
             blocks: vec![Block::Paragraph([vec![plain(text)], back].concat())],
@@ -2530,7 +2533,7 @@ mod tests {
     }
 
     #[test]
-    fn 정의가_없는_각주_표시는_글자로_남고_참조가_없는_정의는_보이지_않는다() {
+    fn undefined_footnote_stays_text_and_unreferenced_definition_hides() {
         assert_eq!(parse("a[^1]"), vec![Block::Paragraph(vec![plain("a[^1]")])]);
         assert_eq!(parse("[^1]: unused"), vec![]);
         // 스트리밍 중: 정의가 도착하기 전까지는 글자다.
@@ -2544,7 +2547,7 @@ mod tests {
     }
 
     #[test]
-    fn 문단으로_끝나지_않는_각주는_되돌아가는_링크가_따로_붙는다() {
+    fn footnote_not_ending_in_paragraph_gets_separate_backlink() {
         let blocks = parse("a[^1]\n\n[^1]:\n    ```\n    code\n    ```");
         let Some(Block::List { items, .. }) = blocks.get(2) else {
             panic!("각주 목록이 없다: {blocks:?}");
@@ -2559,7 +2562,7 @@ mod tests {
     }
 
     #[test]
-    fn 코드의_탭은_여덟_칸_단위로_펴고_마지막_줄바꿈은_그리지_않는다() {
+    fn code_expands_tabs_to_8_columns_and_omits_final_newline() {
         assert_eq!(pre_text("\ta\n"), "        a");
         assert_eq!(pre_text("ab\tc\n\td"), "ab      c\n        d");
         assert_eq!(pre_text("12345678\tx"), "12345678        x");
@@ -2570,7 +2573,7 @@ mod tests {
     }
 
     #[test]
-    fn 자동_링크_검사는_어떤_조각에서도_패닉하지_않는다() {
+    fn autolink_scan_never_panics_on_any_slice() {
         let sample =
             "(www.a_b.c/d(e))&amp;] https://가.b/c?d=e&f;g <a@b.co.kr>. x@y.z- WWW.q.r:8/s";
         for start in 0..sample.len() {
@@ -2658,7 +2661,7 @@ mod selection_tests {
     }
 
     #[gpui::test]
-    fn 드래그하면_텍스트가_선택된다(cx: &mut TestAppContext) {
+    fn dragging_selects_text(cx: &mut TestAppContext) {
         let (owner, cx) = open(
             cx,
             "가나다라마바사 아자차카타파하\n\n둘째 문단의 글자들",
@@ -2700,7 +2703,7 @@ mod selection_tests {
     }
 
     #[gpui::test]
-    fn 줄이_바뀌어도_다음_줄_첫_글자부터_칠해진다(cx: &mut TestAppContext) {
+    fn wrapped_selection_paints_next_line_from_its_first_glyph(cx: &mut TestAppContext) {
         let text: &'static str = concat!(
             "가나다라마 바사아자차 카타파하가 나다라마바 ",
             "가나다라마 바사아자차 카타파하가 나다라마바 ",
@@ -2748,7 +2751,7 @@ mod selection_tests {
     }
 
     #[gpui::test]
-    fn 커서가_글자_중간을_지나면_그_글자도_선택된다(cx: &mut TestAppContext) {
+    fn glyph_is_selected_once_cursor_passes_its_middle(cx: &mut TestAppContext) {
         let text = "가나다라마바사";
         let (owner, cx) = open(cx, text, 600.0);
         let carets = crate::selection::carets(owner);
@@ -2763,7 +2766,7 @@ mod selection_tests {
     }
 
     #[gpui::test]
-    fn 왼쪽으로_드래그해도_누른_글자는_선택에_남는다(cx: &mut TestAppContext) {
+    fn pressed_glyph_stays_selected_when_dragging_left(cx: &mut TestAppContext) {
         let text = "가나다라마바사";
         let (owner, cx) = open(cx, text, 600.0);
         let carets = crate::selection::carets(owner);
@@ -2782,7 +2785,7 @@ mod selection_tests {
     }
 
     #[gpui::test]
-    fn 마크다운_블록_종류마다_드래그로_선택된다(cx: &mut TestAppContext) {
+    fn every_markdown_block_kind_is_drag_selectable(cx: &mut TestAppContext) {
         for (source, expected) in [
             ("# 제목 글자들", "제목 글자들"),
             ("- 항목의 글자들", "항목의 글자들"),
@@ -2807,7 +2810,7 @@ mod selection_tests {
     }
 
     #[gpui::test]
-    fn 긴_코드_줄의_하이라이트는_상자_안에서_끝난다(cx: &mut TestAppContext) {
+    fn long_code_line_highlight_ends_inside_the_box(cx: &mut TestAppContext) {
         const LONG: &str =
             "가나다라마바사아자차카타파하가나다라마바사아자차카타파하가나다라마바사아자차";
         let source: &'static str =

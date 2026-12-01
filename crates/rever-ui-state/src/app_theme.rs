@@ -80,7 +80,7 @@ mod tests {
     use crate::storage::MemoryStorage;
 
     #[test]
-    fn cycle은_system_light_dark_순서로_돈다() {
+    fn cycle_goes_system_light_dark() {
         let storage = MemoryStorage::new();
         let mut store = AppThemeStore::load(&storage);
         store.cycle(&storage).unwrap();
@@ -92,7 +92,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_값이_없으면_시스템을_따른다() {
+    fn follows_system_without_stored_value() {
         assert_eq!(
             AppThemeStore::load(&MemoryStorage::new()).mode(),
             ThemeMode::System
@@ -100,7 +100,7 @@ mod tests {
     }
 
     #[test]
-    fn 모드를_persist_형식으로_저장하고_다시_불러온다() {
+    fn saves_mode_in_persist_format_and_loads_back() {
         let storage = MemoryStorage::new();
         let mut store = AppThemeStore::load(&storage);
         store.set_mode(&storage, ThemeMode::System).unwrap();
@@ -114,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn 알_수_없는_저장값은_기본_테마로_둔다() {
+    fn unknown_stored_value_keeps_default_theme() {
         let storage = MemoryStorage::new();
         for raw in [
             r#"{"state":{"mode":"sepia"},"version":0}"#,
@@ -132,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn system_모드만_os_설정을_따른다() {
+    fn only_system_mode_follows_os_setting() {
         assert_eq!(resolve_theme(ThemeMode::System, true), ResolvedTheme::Dark);
         assert_eq!(
             resolve_theme(ThemeMode::System, false),

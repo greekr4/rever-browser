@@ -507,20 +507,20 @@ mod tests {
     }
 
     #[test]
-    fn 가져오는_동안에는_프로필_이름과_함께_진행_중임을_알린다() {
+    fn shows_progress_with_profile_name_while_importing() {
         assert_eq!(import_progress("태균"), "Importing 태균…");
         assert!(!is_warning(&import_progress("태균")));
     }
 
     #[test]
-    fn 성공하면_가져온_수와_전체_수를_보여준다() {
+    fn success_shows_imported_and_total_counts() {
         let message = import_message("태균", result(true, None));
         assert_eq!(message, "✓ 태균: imported 118/120 cookies");
         assert!(!is_warning(&message));
     }
 
     #[test]
-    fn 실패하면_경고_표시와_오류를_보여준다() {
+    fn failure_shows_warning_mark_and_error() {
         let message = import_message("태균", result(false, Some("Keychain access denied")));
         assert_eq!(message, "⚠ Keychain access denied");
         assert!(is_warning(&message));
@@ -533,14 +533,14 @@ mod tests {
     }
 
     #[test]
-    fn 호출이_실패하면_그_메시지를_경고로_보여준다() {
+    fn failed_call_shows_its_message_as_warning() {
         let message = import_message("태균", Err("profile already exists".to_owned()));
         assert_eq!(message, "⚠ profile already exists");
         assert!(is_warning(&message));
     }
 
     #[test]
-    fn 프로필_이름_뒤에_출처와_시크릿_표시를_붙인다() {
+    fn appends_source_and_incognito_tags_after_profile_name() {
         assert!(profile_tags(&profile(ProfileKind::Persistent, None)).is_empty());
         assert_eq!(
             profile_tags(&profile(ProfileKind::Persistent, Some("Chrome"))),
@@ -627,7 +627,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 만들어질_때_프로필과_브라우저를_읽어_온다(cx: &mut TestAppContext) {
+    fn loads_profiles_and_browsers_on_creation(cx: &mut TestAppContext) {
         let host = host();
         let store = cx.new({
             let host = host.clone();
@@ -645,9 +645,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 버튼을_누르면_버튼_아래에_오른쪽_끝을_맞춰_열린다(
-        cx: &mut TestAppContext,
-    ) {
+    fn button_click_opens_below_right_aligned(cx: &mut TestAppContext) {
         let host = host();
         let (menu, _, _, cx) = menu(&host, cx);
         click("profile-button", cx);
@@ -664,9 +662,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 프로필을_누르면_메뉴를_닫고_그_프로필로_탭을_연다(
-        cx: &mut TestAppContext,
-    ) {
+    fn clicking_profile_closes_menu_and_opens_tab_with_it(cx: &mut TestAppContext) {
         let host = host();
         let (menu, _, _, cx) = menu(&host, cx);
         click("profile-button", cx);
@@ -683,9 +679,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 삭제_버튼은_프로필을_지우고_메뉴는_열린_채로_둔다(
-        cx: &mut TestAppContext,
-    ) {
+    fn delete_button_removes_profile_and_keeps_menu_open(cx: &mut TestAppContext) {
         let host = host();
         let (menu, store, _, cx) = menu(&host, cx);
         click("profile-button", cx);
@@ -696,9 +690,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 영구_프로필을_만들면_입력한_이름으로_만들고_그_프로필로_탭을_연다(
-        cx: &mut TestAppContext,
-    ) {
+    fn creating_persistent_profile_uses_typed_name_and_opens_its_tab(cx: &mut TestAppContext) {
         let host = host();
         let (menu, store, _, cx) = menu(&host, cx);
         click("profile-button", cx);
@@ -725,7 +717,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 시크릿_프로필은_이름이_비어_있어도_만든다(cx: &mut TestAppContext) {
+    fn creates_incognito_profile_even_with_empty_name(cx: &mut TestAppContext) {
         let host = host();
         let (_, _, _, cx) = menu(&host, cx);
         click("profile-button", cx);
@@ -734,9 +726,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 이름_입력란을_누르면_자리표시_글자_위로도_입력할_수_있다(
-        cx: &mut TestAppContext,
-    ) {
+    fn name_field_accepts_typing_when_clicked_over_placeholder(cx: &mut TestAppContext) {
         let host = host();
         let (menu, _, _, cx) = menu(&host, cx);
         click("profile-button", cx);
@@ -752,7 +742,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 만들기에_실패하면_이름과_메뉴를_그대로_둔다(cx: &mut TestAppContext) {
+    fn failed_create_keeps_name_and_menu(cx: &mut TestAppContext) {
         let host = host();
         host.failing.borrow_mut().push("create_profile");
         let (menu, _, _, cx) = menu(&host, cx);
@@ -771,9 +761,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 브라우저를_누르면_그_프로필들이_펼쳐지고_다시_누르면_접힌다(
-        cx: &mut TestAppContext,
-    ) {
+    fn clicking_browser_expands_its_profiles_and_again_collapses(cx: &mut TestAppContext) {
         let host = host();
         let (menu, _, _, cx) = menu(&host, cx);
         click("profile-button", cx);
@@ -789,9 +777,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 브라우저_프로필을_누르면_가져오고_결과를_메뉴에_적는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn clicking_browser_profile_imports_and_shows_result_in_menu(cx: &mut TestAppContext) {
         let host = host();
         let (menu, _, _, cx) = menu(&host, cx);
         click("profile-button", cx);
@@ -815,7 +801,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 가져오기에_실패하면_경고를_적는다(cx: &mut TestAppContext) {
+    fn failed_import_shows_warning(cx: &mut TestAppContext) {
         let host = host();
         *host.import.borrow_mut() = Some(Err("Keychain access denied".to_owned()));
         let (menu, _, _, cx) = menu(&host, cx);
@@ -829,9 +815,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 바깥을_누르면_닫히고_그_클릭은_아래로_가지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn outside_click_closes_and_does_not_pass_through(cx: &mut TestAppContext) {
         let host = host();
         let (menu, _, presses, cx) = menu(&host, cx);
         click("profile-button", cx);
@@ -843,7 +827,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 열린_채로_버튼을_다시_누르면_닫힌다(cx: &mut TestAppContext) {
+    fn clicking_button_again_while_open_closes_it(cx: &mut TestAppContext) {
         let host = host();
         let (menu, _, _, cx) = menu(&host, cx);
         click("profile-button", cx);
@@ -852,7 +836,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 브라우저가_없으면_가져오기_구역이_없다(cx: &mut TestAppContext) {
+    fn no_browsers_means_no_import_section(cx: &mut TestAppContext) {
         let host = host();
         host.browsers.borrow_mut().clear();
         let (_, _, _, cx) = menu(&host, cx);

@@ -7500,14 +7500,18 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "cookie 0.18.2",
+ "core-foundation 0.10.0",
+ "core-video",
  "dpi",
  "euclid",
  "futures",
+ "gleam",
  "gpui",
  "http",
  "image",
  "libc",
  "objc",
+ "objc2-core-foundation",
  "percent-encoding",
  "regex",
  "reqwest",
@@ -7552,6 +7556,8 @@ dependencies = [
  "servo",
  "servo-base",
  "servo-net",
+ "stylo_static_prefs",
+ "surfman",
  "tokio",
  "url",
 ]
@@ -7940,10 +7946,12 @@ dependencies = [
 name = "rever-ui-console"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "gpui",
  "rever-core",
  "rever-formats",
+ "rever-tools-scripts",
  "rever-ui-kit",
  "serde",
  "serde_json",
@@ -9790,8 +9798,6 @@ dependencies = [
 [[package]]
 name = "servo-paint"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06e4bddf028b69849fe310dfcbdc2707d0eaef1cdc49e48adad60bdffdcc703c"
 dependencies = [
  "bitflags 2.13.2",
  "crossbeam-channel",
@@ -9827,8 +9833,6 @@ dependencies = [
 [[package]]
 name = "servo-paint-api"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "facd09d6c26721642286d9323f52aa06f2c70494a4b237e68866f131b06e33c1"
 dependencies = [
  "bitflags 2.13.2",
  "crossbeam-channel",

@@ -34,7 +34,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 로컬호스트는_http로_보정한다() {
+    fn completes_localhost_with_http() {
         assert_eq!(
             normalize_address("localhost:8080/my"),
             "http://localhost:8080/my"
@@ -48,7 +48,7 @@ mod tests {
     }
 
     #[test]
-    fn 일반_도메인은_https로_보정한다() {
+    fn completes_plain_domains_with_https() {
         assert_eq!(normalize_address("example.com"), "https://example.com");
         assert_eq!(
             normalize_address("naver.com/path"),
@@ -57,7 +57,7 @@ mod tests {
     }
 
     #[test]
-    fn 이미_scheme가_있으면_그대로_둔다() {
+    fn leaves_address_with_scheme_as_is() {
         assert_eq!(
             normalize_address("http://localhost:8080"),
             "http://localhost:8080"
@@ -74,7 +74,7 @@ mod tests {
     }
 
     #[test]
-    fn 공백은_다듬고_빈_입력은_빈_문자열() {
+    fn trims_whitespace_and_empty_input_is_empty_string() {
         assert_eq!(normalize_address("  example.com  "), "https://example.com");
         assert_eq!(normalize_address("   "), "");
     }
