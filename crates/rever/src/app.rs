@@ -1183,6 +1183,8 @@ pub(crate) struct Browser {
     pub panel_drawn: f32,
     /// The panel last open: it is still the one drawn while it slides shut.
     pub panel_last: Option<&'static str>,
+    /// The chip bar's overflow menu is open: the chips that did not fit are listed in it.
+    pub panel_overflow_open: bool,
 }
 
 impl Browser {
@@ -1739,6 +1741,7 @@ impl Browser {
             chat_drawn: 0.0,
             chat_slide: None,
             panel_slide: None,
+            panel_overflow_open: false,
             panel_drawn: 0.0,
             panel_last: None,
         }
@@ -2614,7 +2617,14 @@ impl Browser {
 
     pub fn toggle_panel(&mut self, panel: &'static str, cx: &mut Context<Self>) {
         let next = (self.open_panel != Some(panel)).then_some(panel);
+        self.panel_overflow_open = false;
         self.set_open_panel(next, cx);
+    }
+
+    /// Open or close the chip bar's overflow menu (the "»" at the right end).
+    pub(crate) fn set_panel_overflow(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.panel_overflow_open = open;
+        cx.notify();
     }
 
     /// Open, switch or close the bottom panel. Opening and closing slide; switching
@@ -4143,8 +4153,13 @@ fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
                 .hint(t(if notifications { "menu.on" } else { "menu.off" })),
             AppMenuItem::new(t("menu.memory"), act(Browser::toggle_show_memory))
                 .hint(t(if show_memory { "menu.on" } else { "menu.off" })),
-            AppMenuItem::new(t("menu.bookmarks"), act(Browser::toggle_show_bookmarks))
-                .hint(t(if show_bookmarks { "menu.on" } else { "menu.off" })),
+            AppMenuItem::new(t("menu.bookmarks"), act(Browser::toggle_show_bookmarks)).hint(t(
+                if show_bookmarks {
+                    "menu.on"
+                } else {
+                    "menu.off"
+                },
+            )),
             AppMenuItem::new(
                 t("menu.viewport"),
                 act_in(|this, window, cx| this.set_viewport(!this.mobile, window, cx)),
