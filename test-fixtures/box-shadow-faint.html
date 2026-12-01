@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>faint low-alpha box-shadow stays faint</title>
+<style>
+  body { background: #fff; margin: 0; padding: 24px; font: 16px/1.4 sans-serif; }
+  .menu { display: flex; flex-direction: column; gap: 4px; background: #fff; width: 320px; }
+  /* careernote's sidebar row shadow: alpha 0.03, 8px blur, no offset, no spread.
+     Chrome renders this as a barely-there glow; the row stays flat on the white menu. */
+  .row {
+    height: 40px; padding: 0 12px; display: flex; align-items: center;
+    background: #fff; border-radius: 8px;
+    box-shadow: 0px 0px 8px 0px rgba(108, 108, 108, 0.03);
+  }
+</style>
+<!-- Expected (as Chrome renders it): rows indistinguishable from the white menu, no visible
+     box, edge, or dark halo. A solid/hard-edged gray box per row = the box-shadow bug. -->
+<div class="menu">
+  <div class="row">마이 프로필</div>
+  <div class="row">활동 관리</div>
+  <div class="row">포트폴리오 만들기</div>
+</div>

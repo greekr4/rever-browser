@@ -1,6 +1,6 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/context.rs b/context.rs
---- a/context.rs	2026-11-30 10:04:22
-+++ b/context.rs	2026-11-30 10:04:22
+--- a/context.rs	2006-07-24 10:21:28
++++ b/context.rs	2026-12-01 18:51:28
 @@ -140,8 +140,19 @@
  
      /// The current animation timeline value used to properly initialize animating images.
@@ -94,9 +94,30 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          }
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/display_list/background.rs b/display_list/background.rs
---- a/display_list/background.rs	2026-11-30 10:04:22
-+++ b/display_list/background.rs	2026-11-30 10:04:22
-@@ -179,6 +179,46 @@
+--- a/display_list/background.rs	2006-07-24 10:21:28
++++ b/display_list/background.rs	2026-12-01 18:51:28
+@@ -41,6 +41,20 @@
+     &values[layer_index % values.len()]
+ }
+ 
++/// rever: whether the element clips its background to its own text (`background-clip: text`),
++/// the gradient-text idiom. This WebRender cannot clip a gradient to glyphs, so the box
++/// background is dropped and the glyphs are painted with a representative gradient color
++/// instead (see `build_background_for_painter` and `build_display_list_for_text_fragment`).
++/// shortcut: a fallback, not real per-glyph clipping; upgrade to a WebRender glyph mask.
++pub(super) fn is_text_clip(style: &ComputedValues) -> bool {
++    style
++        .get_background()
++        .background_clip
++        .0
++        .iter()
++        .any(|clip| *clip == Clip::Text)
++}
++
+ pub(super) struct BackgroundPainter<'a> {
+     pub style: &'a ComputedValues,
+     pub positioning_area_override: Option<units::LayoutRect>,
+@@ -179,6 +193,46 @@
      let common =
          painter.common_properties(fragment_builder, builder, state, layer_index, painting_area);
  
@@ -143,7 +164,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      // https://drafts.csswg.org/css-backgrounds/#background-size
      enum ContainOrCover {
          Contain,
-@@ -204,8 +244,7 @@
+@@ -204,8 +258,7 @@
          tile_size
      };
  
@@ -153,7 +174,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          Size::Contain => size_contain_or_cover(ContainOrCover::Contain),
          Size::Cover => size_contain_or_cover(ContainOrCover::Cover),
          Size::ExplicitSize { width, height } => {
-@@ -257,11 +296,11 @@
+@@ -257,11 +310,11 @@
          return None;
      }
  
@@ -167,7 +188,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          painting_area.min.x - positioning_area.min.x,
          painting_area.size().width,
          positioning_area.size().width,
-@@ -269,7 +308,7 @@
+@@ -269,7 +322,7 @@
      let result_y = layout_1d(
          &mut tile_size.height,
          repeat_y,
@@ -176,7 +197,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          painting_area.min.y - positioning_area.min.y,
          painting_area.size().height,
          positioning_area.size().height,
-@@ -279,15 +318,11 @@
+@@ -279,15 +332,11 @@
          Size2D::new(result_x.bounds_size, result_y.bounds_size),
      );
      let tile_spacing = units::LayoutSize::new(result_x.tile_spacing, result_y.tile_spacing);
@@ -193,20 +214,91 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      })
  }
  
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/display_list/gradient.rs b/display_list/gradient.rs
+--- a/display_list/gradient.rs	2006-07-24 10:21:28
++++ b/display_list/gradient.rs	2026-12-01 18:51:28
+@@ -8,7 +8,7 @@
+ use style::color::mix::{ColorInterpolationMethod, ColorMixItem, HueInterpolationMethod, mix_many};
+ use style::color::{AbsoluteColor, ColorSpace};
+ use style::properties::ComputedValues;
+-use style::values::computed::image::{EndingShape, Gradient, LineDirection};
++use style::values::computed::image::{EndingShape, Gradient, Image, LineDirection};
+ use style::values::computed::{Angle, AngleOrPercentage, Color, LengthPercentage, Position};
+ use style::values::generics::color::ColorMixFlags;
+ use style::values::generics::image::{
+@@ -82,6 +82,42 @@
+             builder,
+         ),
+     }
++}
++
++/// rever fallback for `background-clip: text` (see `background::is_text_clip`): a single solid
++/// color to paint the glyphs with, since this WebRender cannot clip a gradient to text. Returns
++/// the middle color stop of the element's first gradient background image, resolved to absolute.
++pub(super) fn text_clip_fallback_color(style: &ComputedValues) -> Option<AbsoluteColor> {
++    let gradient = style
++        .get_background()
++        .background_image
++        .0
++        .iter()
++        .find_map(|image| match image {
++            Image::Gradient(gradient) => Some(&**gradient),
++            _ => None,
++        })?;
++    // The three gradient kinds carry stop lists with different position types, so collect
++    // their colors through a generic helper rather than one match arm.
++    fn stop_colors<P>(
++        style: &ComputedValues,
++        items: &[GradientItem<Color, P>],
++    ) -> Vec<AbsoluteColor> {
++        items
++            .iter()
++            .filter_map(|item| match item {
++                GradientItem::SimpleColorStop(color) => Some(style.resolve_color(color)),
++                GradientItem::ComplexColorStop { color, .. } => Some(style.resolve_color(color)),
++                GradientItem::InterpolationHint(_) => None,
++            })
++            .collect()
++    }
++    let colors = match gradient {
++        Gradient::Linear { items, .. } => stop_colors(style, items),
++        Gradient::Radial { items, .. } => stop_colors(style, items),
++        Gradient::Conic { items, .. } => stop_colors(style, items),
++    };
++    colors.get(colors.len() / 2).copied()
+ }
+ 
+ /// <https://drafts.csswg.org/css-images-3/#linear-gradients>
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/display_list/mod.rs b/display_list/mod.rs
---- a/display_list/mod.rs	2026-11-30 10:04:22
-+++ b/display_list/mod.rs	2026-11-30 10:04:22
-@@ -1822,6 +1822,9 @@
+--- a/display_list/mod.rs	2006-07-24 10:21:28
++++ b/display_list/mod.rs	2026-12-01 18:51:28
+@@ -1187,7 +1187,7 @@
+         }
+ 
+         let parent_style = fragment.style();
+-        let color = parent_style.slow_clone_color();
++        let color = text_fill_color(&parent_style);
+         // Gecko gets the text bounding box based on the ink overflow bounds. Since
+         // we don't need to calculate this yet (as we do not implement `contain:
+         // paint`), we just need to make sure these boundaries are big enough to
+@@ -1822,6 +1822,16 @@
          state: &TraversalState,
          painter: &BackgroundPainter,
      ) {
 +        if self.build_masked_background(builder, state, painter) {
 +            return;
 +        }
++        // rever: `background-clip: text` clips the background to the element's glyphs. This
++        // WebRender cannot clip a gradient to text, so the box background is dropped here and
++        // the glyphs are painted with a representative gradient color in
++        // `build_display_list_for_text_fragment`.
++        if background::is_text_clip(painter.style) {
++            return;
++        }
          let b = painter.style.get_background();
          let background_color = painter.style.resolve_color(&b.background_color);
          if background_color.alpha > 0.0 {
-@@ -1846,6 +1849,122 @@
+@@ -1846,6 +1856,122 @@
          self.build_background_image(builder, state, painter);
      }
  
@@ -329,7 +421,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      fn build_backdrop_filter(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
          // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty
          // > ... unless the element it applies to is a document root element in
-@@ -2040,8 +2159,24 @@
+@@ -2040,8 +2166,24 @@
                  ResolvedImage::Image { image, size, url } => {
                      // FIXME: https://drafts.csswg.org/css-images-4/#the-image-resolution
                      let dppx = 1.0;
@@ -355,9 +447,52 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                      let layer =
                          background::layout_layer(self, painter, builder, state, index, intrinsic);
  
+@@ -2457,6 +2599,17 @@
+             );
+             let spread = box_shadow.spread.px();
+             let blur = box_shadow.base.blur.px();
++            // rever: WebRender 0.70 rasterizes a very low-alpha *blurred* outset shadow far
++            // darker than Chrome, so a page that stacks faint rows (careernote's side menu uses
++            // `box-shadow: 0 0 8px rgba(108,108,108,0.03)`) reads as a grid of boxes instead of
++            // flat rows. Such a shadow is imperceptible when rendered correctly, so skip it.
++            // Drop this once WebRender's low-alpha box-shadow blur is fixed (upgrade past 0.70).
++            if matches!(clip_mode, BoxShadowClipMode::Outset) &&
++                blur > 0.0 &&
++                style.resolve_color(&box_shadow.base.color).alpha < 0.05
++            {
++                continue;
++            }
+             let clip_rect = match clip_mode {
+                 // Inset shadows are always inside the rect.
+                 BoxShadowClipMode::Inset => rect,
+@@ -2499,6 +2652,24 @@
+             );
+         }
+     }
++}
++
++/// rever: the color glyphs are painted with. `-webkit-text-fill-color` overrides `color` for
++/// the fill (WebKit/Gecko compat; defaults to `currentColor`, so normal text is unaffected).
++/// With `background-clip: text` and a transparent fill (the gradient-text idiom), the gradient
++/// cannot be clipped to glyphs in this WebRender, so the glyphs take a representative color from
++/// the gradient instead of vanishing.
++fn text_fill_color(style: &ComputedValues) -> AbsoluteColor {
++    let fill = style.resolve_color(&style.get_inherited_text()._webkit_text_fill_color);
++    if fill.alpha > 0.0 {
++        return fill;
++    }
++    if background::is_text_clip(style) {
++        if let Some(gradient_color) = gradient::text_clip_fallback_color(style) {
++            return gradient_color;
++        }
++    }
++    fill
+ }
+ 
+ fn rgba(color: AbsoluteColor) -> wr::ColorF {
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/flexbox/layout.rs b/flexbox/layout.rs
---- a/flexbox/layout.rs	2026-11-30 10:04:22
-+++ b/flexbox/layout.rs	2026-11-30 10:04:22
+--- a/flexbox/layout.rs	2006-07-24 10:21:28
++++ b/flexbox/layout.rs	2026-12-01 18:51:28
 @@ -404,6 +404,8 @@
      min_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
      max_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
@@ -525,8 +660,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          }
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/formatting_contexts.rs b/formatting_contexts.rs
---- a/formatting_contexts.rs	2026-11-30 10:04:22
-+++ b/formatting_contexts.rs	2026-11-30 10:04:22
+--- a/formatting_contexts.rs	2006-07-24 10:21:28
++++ b/formatting_contexts.rs	2026-12-01 18:51:28
 @@ -27,7 +27,9 @@
      self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
      SizeConstraint,
@@ -623,8 +758,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
      pub(crate) fn attached_to_tree(&self, layout_box: WeakLayoutBox) {
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/fragment_tree/base_fragment.rs b/fragment_tree/base_fragment.rs
---- a/fragment_tree/base_fragment.rs	2026-11-30 10:04:22
-+++ b/fragment_tree/base_fragment.rs	2026-11-30 10:04:22
+--- a/fragment_tree/base_fragment.rs	2006-07-24 10:21:28
++++ b/fragment_tree/base_fragment.rs	2026-12-01 18:51:28
 @@ -15,7 +15,6 @@
  use script::layout_dom::ServoLayoutNode;
  use style::dom::OpaqueNode;
@@ -686,8 +821,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  }
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/layout_impl.rs b/layout_impl.rs
---- a/layout_impl.rs	2026-11-30 10:04:22
-+++ b/layout_impl.rs	2026-11-30 10:04:22
+--- a/layout_impl.rs	2006-07-24 10:21:28
++++ b/layout_impl.rs	2026-12-01 18:51:28
 @@ -208,6 +208,9 @@
      // image data, or an error if the image cache failed to load/decode the image.
      resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, CachedImageOrError>>>,
@@ -715,8 +850,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              pending_rasterization_images: Mutex::default(),
              pending_svg_elements_for_serialization: Mutex::default(),
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/replaced.rs b/replaced.rs
---- a/replaced.rs	2026-11-30 10:04:22
-+++ b/replaced.rs	2026-11-30 10:04:22
+--- a/replaced.rs	2006-07-24 10:21:28
++++ b/replaced.rs	2026-12-01 18:51:28
 @@ -19,6 +19,8 @@
  use servo_base::id::{BrowsingContextId, PipelineId};
  use servo_url::ServoUrl;
@@ -1008,8 +1143,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +    }
  }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/sizing.rs b/sizing.rs
---- a/sizing.rs	2026-11-30 10:04:22
-+++ b/sizing.rs	2026-11-30 10:04:22
+--- a/sizing.rs	2006-07-24 10:21:28
++++ b/sizing.rs	2026-12-01 18:51:28
 @@ -17,6 +17,7 @@
  };
  
@@ -1075,8 +1210,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
      // Regardless of their sizing properties, tables are always forced to be at least
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/style_ext.rs b/style_ext.rs
---- a/style_ext.rs	2026-11-30 10:04:22
-+++ b/style_ext.rs	2026-11-30 10:04:22
+--- a/style_ext.rs	2006-07-24 10:21:28
++++ b/style_ext.rs	2026-12-01 18:51:28
 @@ -759,6 +759,15 @@
              return true;
          }
@@ -1094,8 +1229,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          false
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/stylesheets/servo.css b/stylesheets/servo.css
---- a/stylesheets/servo.css	2026-11-30 10:04:22
-+++ b/stylesheets/servo.css	2026-11-30 10:04:22
+--- a/stylesheets/servo.css	2006-07-24 10:21:28
++++ b/stylesheets/servo.css	2026-12-01 18:51:28
 @@ -302,12 +302,12 @@
    display: inline-block;
    position: relative;
@@ -1124,8 +1259,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
    width: 14px;
  }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/table/layout.rs b/table/layout.rs
---- a/table/layout.rs	2026-11-30 10:04:22
-+++ b/table/layout.rs	2026-11-30 10:04:22
+--- a/table/layout.rs	2006-07-24 10:21:28
++++ b/table/layout.rs	2026-12-01 18:51:28
 @@ -1854,6 +1854,7 @@
              row_fragment_layout.fragments.reserve(self.table.size.width);
              for column_index in column_indices {
@@ -1203,8 +1338,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  }
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/traversal.rs b/traversal.rs
---- a/traversal.rs	2026-11-30 10:04:22
-+++ b/traversal.rs	2026-11-30 10:04:22
+--- a/traversal.rs	2006-07-24 10:21:28
++++ b/traversal.rs	2026-12-01 18:51:28
 @@ -90,6 +90,21 @@
      damage_from_environment: LayoutDamage,
      layout_roots: &mut Vec<LayoutRoot<'dom>>,
