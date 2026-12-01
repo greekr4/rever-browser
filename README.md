@@ -9,6 +9,8 @@
 
 [한국어](./README.ko.md)
 
+<img src="./docs/media/demo.gif" alt="You ask in the chat; the agent searches Wikipedia in the real tab, opens the results page, and explains the search APIs while the API Map and Repeater show the requests" width="860" />
+
 </div>
 
 > **Work in progress.** A Rust rewrite (GPUI + Servo) replaced the Electron app on 2026-11-19. It builds from source and has no installer yet; macOS only.

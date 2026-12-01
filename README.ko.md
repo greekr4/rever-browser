@@ -9,6 +9,8 @@
 
 [English](./README.md)
 
+<img src="./docs/media/demo.gif" alt="채팅으로 시키면 에이전트가 실제 탭에서 Wikipedia를 검색하고 결과 페이지를 연 뒤 검색 API를 설명합니다. API Map과 Repeater에 그 요청이 보입니다" width="860" />
+
 </div>
 
 > **개발 중입니다.** 2026-11-19에 Electron 앱을 Rust(GPUI + Servo) 재작성 버전으로 바꿨습니다. 지금은 소스에서 빌드해야 하고 설치 파일은 아직 없습니다. macOS만 지원합니다.
