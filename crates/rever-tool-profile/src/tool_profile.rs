@@ -583,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn 소스_register_tool_이름과_레지스트리_키가_같다() {
+    fn source_register_tool_names_match_registry_keys() {
         let source = source_tool_names();
         assert_eq!(
             sorted(
@@ -600,7 +600,7 @@ mod tests {
     // Not in the TypeScript tests: the counts above do not pin which bucket a
     // name is in, or the order `advertised_names` lists them in.
     #[test]
-    fn 레지스트리는_타입스크립트_원문과_이름_버킷_순서가_같다() {
+    fn registry_matches_typescript_source_names_buckets_and_order() {
         let source = fs::read_to_string(snapshot("tool-buckets.ts")).unwrap();
         let start = source.find("export const TOOL_BUCKETS").unwrap();
         let end = start + source[start..].find("\n}\n").unwrap();
@@ -649,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn browse_82_reverse_114_probe_50이고_예산_120을_넘지_않는다() {
+    fn browse_82_reverse_114_probe_50_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
         assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 82);
         assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 114);
@@ -660,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn 코어_도구는_세_프로파일에_모두_있고_레지스트리에_없는_이름은_빠진다() {
+    fn core_tools_in_all_three_profiles_and_unregistered_names_excluded() {
         assert!(is_advertised("browser_snapshot", ToolProfile::Browse));
         assert!(is_advertised("browser_snapshot", ToolProfile::Reverse));
         assert!(is_advertised("browser_snapshot", ToolProfile::Probe));
@@ -670,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn 코어를_뺀_browse와_reverse의_겹침은_20개_이름으로_고정된다() {
+    fn browse_reverse_overlap_excluding_core_is_fixed_at_20_names() {
         let overlap = TOOL_BUCKETS
             .iter()
             .filter(|(name, spec)| {
@@ -683,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn always_risky_tools_6개는_probe에만_있다() {
+    fn always_risky_tools_6_are_only_in_probe() {
         assert_eq!(ALWAYS_RISKY_TOOLS.len(), 6);
         for name in ALWAYS_RISKY_TOOLS {
             assert!(is_advertised(name, ToolProfile::Probe), "{name}");
@@ -693,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn 숨긴_15개는_hidden이고_어떤_프로파일에도_광고되지_않는다() {
+    fn hidden_15_tools_are_hidden_and_not_advertised_in_any_profile() {
         let hidden = TOOL_BUCKETS
             .iter()
             .filter(|(_, spec)| spec.is_hidden())
@@ -707,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn 항상_오류인_도구는_어느_프로파일에도_없다() {
+    fn always_failing_tools_are_in_no_profile() {
         for name in HIDDEN_BECAUSE_UNSUPPORTED {
             for profile in TOOL_PROFILES {
                 assert!(
@@ -719,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn 세_프로파일의_광고_합은_hidden을_제외한_전부다() {
+    fn advertised_union_of_three_profiles_is_everything_except_hidden() {
         let mut advertised: HashSet<&str> = HashSet::new();
         for profile in TOOL_PROFILES {
             advertised.extend(advertised_names(profile, []));
@@ -736,7 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn extras에서_hidden과_모르는_이름은_빼고_다른_프로파일에서_이미_호출된_이름은_붙인다() {
+    fn extras_drop_hidden_and_unknown_and_add_names_called_in_other_profile() {
         let names = advertised_names(
             ToolProfile::Browse,
             [
@@ -759,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn version이_1이고_profile이_세_값이면_그_프로파일을_반환한다() {
+    fn returns_profile_when_version_is_1_and_profile_is_one_of_three() {
         assert_eq!(
             read_tool_profile(r#"{"version":1,"profile":"browse"}"#),
             Some(ToolProfile::Browse)
@@ -775,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_json_다른_version_알_수_없는_profile은_none이다() {
+    fn broken_json_other_version_or_unknown_profile_is_none() {
         assert_eq!(read_tool_profile(""), None);
         assert_eq!(read_tool_profile("{"), None);
         assert_eq!(read_tool_profile("null"), None);
@@ -796,7 +796,7 @@ mod tests {
     // Not in the TypeScript tests: JSON.parse reads 1.0 as the number 1, and
     // scalars or arrays never carry a version.
     #[test]
-    fn version_1점0은_1로_읽고_객체가_아닌_json은_none이다() {
+    fn version_1_0_reads_as_1_and_non_object_json_is_none() {
         assert_eq!(
             read_tool_profile(r#"{"version":1.0,"profile":"browse"}"#),
             Some(ToolProfile::Browse)
@@ -820,7 +820,7 @@ mod tests {
 
     // Not in the TypeScript tests: bodies JSON.parse accepts (checked with bun).
     #[test]
-    fn 읽지_않는_필드의_값이_특이해도_프로파일을_읽고_반복된_키는_마지막_값을_쓴다() {
+    fn reads_profile_despite_odd_unread_fields_and_repeated_key_uses_last() {
         let deep = format!(
             r#"{{"version":1,"profile":"browse","n":{}{}}}"#,
             "[".repeat(200),
@@ -863,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn is_tool_profile은_세_문자열만_받는다() {
+    fn is_tool_profile_accepts_only_three_strings() {
         assert!(is_tool_profile(&Value::from("browse")));
         assert!(is_tool_profile(&Value::from("reverse")));
         assert!(is_tool_profile(&Value::from("probe")));
@@ -874,7 +874,7 @@ mod tests {
     }
 
     #[test]
-    fn 헤더는_full과_direct만_받고_없거나_나머지는_follow다() {
+    fn header_accepts_only_full_and_direct_else_follow() {
         assert_eq!(catalog_from_header(Some("follow")), CatalogKind::Follow);
         assert_eq!(catalog_from_header(Some("direct")), CatalogKind::Direct);
         assert_eq!(catalog_from_header(Some("full")), CatalogKind::Full);
@@ -887,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn 매_턴_한_줄은_프로파일_이름만_바뀐다() {
+    fn per_turn_line_differs_only_by_profile_name() {
         assert_eq!(
             tool_profile_turn_line(ToolProfile::Browse),
             "[tool-profile: browse] Tools outside this profile are not loaded. Call tool_profile_set to switch between browse and reverse. Probe is selected by the user."
@@ -897,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn 읽기_전환_probe_거부_문자열이_고정이다() {
+    fn read_switch_and_probe_rejection_strings_are_fixed() {
         assert_eq!(
             tool_profile_read_text(ToolProfile::Browse, 77),
             "profile=browse advertised=77. Switch with profile \"browse\" or \"reverse\". You cannot select probe; the user sets Tools → Access. bp_* is not in any profile."
@@ -914,7 +914,7 @@ mod tests {
 
     // Not in the TypeScript tests: the description is sent to the model verbatim.
     #[test]
-    fn tool_profile_set_설명은_다섯_줄이고_타입스크립트_원문과_같다() {
+    fn tool_profile_set_description_is_five_lines_matching_typescript() {
         let source = fs::read_to_string(snapshot("tool-profile-set-description.txt")).unwrap();
         assert_eq!(
             TOOL_PROFILE_SET_DESCRIPTION,
@@ -924,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn 예산을_넘으면_프로파일과_개수를_담은_오류를_낸다() {
+    fn over_budget_errors_with_profile_and_count() {
         assert_eq!(check_budget(ToolProfile::Reverse, 120), Ok(()));
         assert_eq!(
             check_budget(ToolProfile::Reverse, 121),
@@ -1015,7 +1015,7 @@ mod tests {
     }
 
     #[test]
-    fn 연결된_서버에서_토글이_여러_번이어도_list_changed는_한_번이다() {
+    fn connected_server_sends_list_changed_once_despite_many_toggles() {
         let mut h = Harness::new(true);
         h.add("browser_snapshot", true);
         h.add("grep_scripts", true);
@@ -1034,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn 비트가_그대로면_list_changed를_보내지_않는다() {
+    fn no_list_changed_when_bits_unchanged() {
         let mut h = Harness::new(true);
         h.add("browser_snapshot", true);
         h.add("grep_scripts", false);
@@ -1048,7 +1048,7 @@ mod tests {
     }
 
     #[test]
-    fn 연결_전에는_비트가_바뀌어도_list_changed를_보내지_않는다() {
+    fn no_list_changed_before_connection_even_when_bits_change() {
         let mut h = Harness::new(false);
         h.add("grep_scripts", true);
 
@@ -1059,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn follow만_도구를_끄고_full과_direct는_끄지_않는다() {
+    fn only_follow_disables_tools_not_full_or_direct() {
         assert!(catalog_disables_tools(CatalogKind::Follow));
         assert!(!catalog_disables_tools(CatalogKind::Full));
         assert!(!catalog_disables_tools(CatalogKind::Direct));
@@ -1067,7 +1067,7 @@ mod tests {
 
     // Not in the TypeScript tests: a disabled tool the profile wants is turned on.
     #[test]
-    fn 꺼져_있던_광고_대상_도구는_켜고_레지스트리에_없는_이름은_끈다() {
+    fn enables_disabled_advertised_tools_and_disables_unregistered_names() {
         let mut h = Harness::new(true);
         h.add("grep_scripts", false);
         h.add("not_a_tool", true);

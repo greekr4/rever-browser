@@ -91,48 +91,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn safeguard가_응답을_멈춘_노티스를_감지한다() {
+    fn detects_safeguard_stopped_response_notice() {
         assert!(detect_safeguard_notice(Some(
             "Fable 5.1's safeguards stopped the response above · continuing once with that noted"
         )));
     }
 
     #[test]
-    fn 모델_폴백_노티스를_감지한다() {
+    fn detects_model_fallback_notice() {
         assert!(detect_safeguard_notice(Some(
             "Model fallback: claude-fable-5-1 declined this request (cyber); retried with claude-opus-4-8."
         )));
     }
 
     #[test]
-    fn safeguards_flagged_this_message_노티스를_감지한다() {
+    fn detects_safeguards_flagged_this_message_notice() {
         assert!(detect_safeguard_notice(Some(
             "Opus 4.8's safeguards flagged this message."
         )));
     }
 
     #[test]
-    fn 노티스가_답변_본문에_섞여_있어도_감지한다() {
+    fn detects_notice_mixed_into_answer_body() {
         let mixed = "Sure, here is what I found.\n\nModel fallback: claude-fable-5-1 declined this request (cyber); retried with claude-opus-4-8.\n\nThe endpoint is /api/v2/search.";
         assert!(detect_safeguard_notice(Some(mixed)));
     }
 
     #[test]
-    fn 일반_답변은_감지하지_않는다() {
+    fn ignores_ordinary_answer() {
         assert!(!detect_safeguard_notice(Some(
             "The login endpoint is POST /api/auth with a bearer token."
         )));
     }
 
     #[test]
-    fn safeguard를_단순_언급한_문장은_감지하지_않는다() {
+    fn ignores_sentence_merely_mentioning_safeguard() {
         assert!(!detect_safeguard_notice(Some(
             "You could add a safeguard here to validate the input before sending."
         )));
     }
 
     #[test]
-    fn 빈_입력은_false() {
+    fn empty_input_is_false() {
         assert!(!detect_safeguard_notice(Some("")));
         // undefined and null both arrive as None.
         assert!(!detect_safeguard_notice(None));
@@ -142,7 +142,7 @@ mod tests {
     // details the hand-written matcher has to reproduce.
 
     #[test]
-    fn 단어_경계와_공백_규칙을_정규식과_같게_본다() {
+    fn word_boundary_and_whitespace_rules_match_regex() {
         assert!(detect_safeguard_notice(Some("SAFEGUARD\u{FEFF}Flagged.")));
         assert!(!detect_safeguard_notice(Some("safeguards stoppedx")));
         assert!(!detect_safeguard_notice(Some("safeguardsstopped")));
@@ -156,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn 간격_한도는_utf16_단위로_센다() {
+    fn gap_limit_counts_utf16_units() {
         let within = format!("model fallback {} declined this request", "a".repeat(118));
         let beyond = format!("model fallback {} declined this request", "a".repeat(119));
         assert!(detect_safeguard_notice(Some(&within)));
@@ -172,7 +172,7 @@ mod tests {
 
     // Checked against the TypeScript with bun.
     #[test]
-    fn 뒤쪽에서_다시_시작하는_일치와_아스키만_접는_대소문자를_본다() {
+    fn handles_matches_restarting_later_and_ascii_only_case_folding() {
         // "undeclined" has no boundary, but the bounded phrase after it is in reach.
         assert!(detect_safeguard_notice(Some(
             "model fallback: undeclined this request then it declined this request"

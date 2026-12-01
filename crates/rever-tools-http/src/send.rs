@@ -199,7 +199,7 @@ mod tests {
         clippy::await_holding_lock,
         reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
     )]
-    async fn 스코프_밖_url은_전송하지_않고_거절한다() {
+    async fn refuses_out_of_scope_url_without_sending() {
         let _serial = serial();
         rever_scope::scope::set_scope(&["allowed.test"]);
         let out = send(&spec("https://evil.test/x", "GET"), Duration::from_secs(1)).await;
@@ -213,7 +213,7 @@ mod tests {
         clippy::await_holding_lock,
         reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
     )]
-    async fn 펜스가_활성이면_변경_요청을_보내지_않고_204로_기록한다() {
+    async fn active_fence_records_mutating_request_as_204_without_sending() {
         let _serial = serial();
         rever_scope::fence::acquire_fence();
         // A non-loopback POST is a mutation the fence must hold.
@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn 헤더_조회는_대소문자를_무시한다() {
+    fn header_lookup_ignores_case() {
         let out = SendOutcome {
             headers: vec![("x-injected".to_owned(), "1".to_owned())],
             ..SendOutcome::default()

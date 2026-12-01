@@ -21,6 +21,7 @@ mod debug;
 mod engine;
 mod intercept;
 mod memory;
+mod page_settings;
 mod panels;
 mod permissions;
 mod profile_windows;

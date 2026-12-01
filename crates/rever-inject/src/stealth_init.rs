@@ -721,7 +721,7 @@ mod tests {
     };
 
     #[test]
-    fn 타입스크립트가_만드는_스크립트와_같다() {
+    fn matches_script_typescript_builds() {
         // bun runs on this machine, so its process.platform / process.arch
         // pick the same identity as the host build does here.
         let Some(expected) = crate::test_support::ts_string_export(
@@ -734,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn 다른_호스트에서도_타입스크립트가_만드는_스크립트와_같다() {
+    fn matches_typescript_script_on_other_hosts_too() {
         // Node's names on the left, `std::env::consts` names on the right.
         for (platform, node_arch, os, arch) in [
             ("darwin", "arm64", "macos", "aarch64"),
@@ -761,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn 타입스크립트의_버전_상수와_같다() {
+    fn matches_typescript_version_constants() {
         for (export, ours) in [
             ("SPOOFED_CHROME_VERSION", SPOOFED_CHROME_VERSION),
             ("SPOOFED_CHROME_MAJOR", SPOOFED_CHROME_MAJOR),
@@ -776,12 +776,12 @@ mod tests {
     }
 
     #[test]
-    fn 애플_실리콘_맥은_애플_gpu로_보인다() {
+    fn apple_silicon_mac_appears_as_apple_gpu() {
         assert_eq!(pick_webgl_identity("macos", "aarch64"), APPLE);
     }
 
     #[test]
-    fn 인텔_맥은_인텔_gpu로_보인다() {
+    fn intel_mac_appears_as_intel_gpu() {
         assert_eq!(
             pick_webgl_identity("macos", "x86_64"),
             WebGlIdentity {
@@ -792,7 +792,7 @@ mod tests {
     }
 
     #[test]
-    fn 윈도우는_아키텍처와_상관없이_angle_인텔이다() {
+    fn windows_is_angle_intel_regardless_of_architecture() {
         let expected = WebGlIdentity {
             vendor: "Google Inc. (Intel)",
             renderer: "ANGLE (Intel, Intel(R) UHD Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)",
@@ -802,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn 그_밖의_플랫폼은_mesa다() {
+    fn other_platforms_are_mesa() {
         let expected = WebGlIdentity {
             vendor: "Mesa/X.org",
             renderer: "Mesa Intel(R) UHD Graphics (TGL GT2)",
@@ -816,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn 메이저_버전은_전체_버전의_첫_마디다() {
+    fn major_version_is_first_segment_of_full_version() {
         assert_eq!(SPOOFED_CHROME_VERSION, "146.0.7680.188");
         assert_eq!(SPOOFED_CHROME_MAJOR, "146");
         assert_eq!(
@@ -826,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn 조립한_스크립트는_조각을_순서대로_이어_붙인_것이다() {
+    fn assembled_script_is_pieces_joined_in_order() {
         let script = stealth_init_script(APPLE);
         let pieces = [
             STEALTH_HEAD,
@@ -849,7 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn 끼워_넣는_값은_자바스크립트_문자열_리터럴이_된다() {
+    fn inserted_values_become_javascript_string_literals() {
         let script = stealth_init_script(APPLE);
         assert!(script.starts_with(
             "\n(() => {\n  const SPOOFED_VERSION = \"146.0.7680.188\"\n  const SPOOFED_MAJOR = \"146\"\n\n  // ── toString cloak ─"
@@ -860,7 +860,7 @@ mod tests {
     }
 
     #[test]
-    fn 따옴표와_역슬래시가_든_값도_스크립트를_깨지_않는다() {
+    fn values_with_quotes_and_backslashes_do_not_break_script() {
         let script = stealth_init_script(WebGlIdentity {
             vendor: "Acme \"GPU\" \\ Co.\n",
             renderer: "</script>'`${x}",
@@ -870,7 +870,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트용_스크립트는_호스트_gpu_정보로_만든다() {
+    fn host_script_is_built_from_host_gpu_info() {
         assert_eq!(
             *STEALTH_INIT_SCRIPT,
             stealth_init_script(host_webgl_identity())
@@ -882,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn 즉시_실행_함수_하나로_감싸져_있다() {
+    fn is_wrapped_in_one_iife() {
         assert!(STEALTH_INIT_SCRIPT.starts_with("\n(() => {\n"));
         assert!(STEALTH_INIT_SCRIPT.ends_with(
             "  } catch (e) {\n    // Never break the page; stealth is best-effort\n    console && console.debug && console.debug('[stealth]', e)\n  }\n})();\n"
@@ -890,7 +890,7 @@ mod tests {
     }
 
     #[test]
-    fn 템플릿_이스케이프가_풀린_자바스크립트다() {
+    fn is_javascript_with_template_escapes_resolved() {
         // One backslash each: the page's JavaScript reads \d, \. and \s as
         // regex escapes.
         assert!(STEALTH_TAIL.contains(
@@ -910,7 +910,7 @@ mod tests {
     }
 
     #[test]
-    fn 탐지기가_보는_신호를_모두_덮는다() {
+    fn covers_every_signal_detectors_check() {
         for piece in [
             "Object.defineProperty(Function.prototype, 'toString', {",
             "// 1. navigator.webdriver",
@@ -939,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn 위장_값과_한도_상수가_그대로다() {
+    fn spoofed_values_and_limit_constants_are_unchanged() {
         for piece in [
             "{ brand: 'Not.A/Brand', version: '99' }",
             "{ brand: 'Not.A/Brand', version: '99.0.0.0' }",

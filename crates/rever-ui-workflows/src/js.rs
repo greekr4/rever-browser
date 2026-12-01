@@ -138,14 +138,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn 공백_다듬기는_자바스크립트_trim과_같다() {
+    fn whitespace_trim_matches_javascript_trim() {
         assert_eq!(js_trim("\u{feff} a b \u{3000}\n"), "a b");
         // U+0085는 Rust에서만 공백이다.
         assert_eq!(js_trim("\u{85}a\u{85}"), "\u{85}a\u{85}");
     }
 
     #[test]
-    fn 참_거짓_판정은_자바스크립트와_같다() {
+    fn truthiness_matches_javascript() {
         for falsy in [json!(null), json!(false), json!(0), json!(0.0), json!("")] {
             assert!(!js_truthy(Some(&falsy)), "{falsy}");
         }
@@ -156,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자는_자바스크립트_tostring처럼_쓴다() {
+    fn numbers_are_written_like_javascript_tostring() {
         assert_eq!(js_number(0.0), "0");
         assert_eq!(js_number(-0.0), "0");
         assert_eq!(js_number(100.0), "100");
@@ -172,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn 값을_문자열로_바꾸는_규칙은_string_함수와_같다() {
+    fn value_to_string_rules_match_string_function() {
         assert_eq!(js_string(None), "undefined");
         assert_eq!(js_string(Some(&json!(null))), "null");
         assert_eq!(js_string(Some(&json!(true))), "true");
@@ -189,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn 들여쓴_json은_두_칸이고_정수인_실수는_소수점_없이_쓴다() {
+    fn pretty_json_uses_two_spaces_and_integral_floats_without_decimal_point() {
         assert_eq!(stringify_pretty(&json!({})), "{}");
         assert_eq!(
             stringify_pretty(&json!({ "url": "https://a.test", "n": 1.0 })),
@@ -206,7 +206,7 @@ mod tests {
 
     // Expected values below were read from the TypeScript run under bun.
     #[test]
-    fn 숫자의_경계값도_자바스크립트처럼_쓴다() {
+    fn number_edge_values_are_written_like_javascript() {
         assert_eq!(js_number(5e-324), "5e-324");
         assert_eq!(js_number(1.7976931348623157e308), "1.7976931348623157e+308");
         assert_eq!(js_number(1e20), "100000000000000000000");
@@ -220,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn 들여쓴_json은_빈_묶음과_큰_수와_음의_영을_stringify처럼_쓴다() {
+    fn pretty_json_writes_empty_containers_big_numbers_minus_zero_like_stringify() {
         let value: Value = serde_json::from_str(
             r#"{"a":[],"b":{},"c":[1,{"d":null}],"e":"é \"\\","f":1.0,"g":1e21,"h":-0,"i":[[]]}"#,
         )
@@ -240,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn 배열을_문자열로_바꾸면_안쪽_null은_비고_객체는_object다() {
+    fn array_to_string_empties_inner_nulls_and_shows_objects_as_object() {
         assert_eq!(
             js_string(Some(&json!([1, [2, null], { "a": 1 }, true]))),
             "1,2,,[object Object],true"
@@ -251,14 +251,14 @@ mod tests {
     }
 
     #[test]
-    fn 정수인_숫자는_정수로_저장한다() {
+    fn stores_integral_numbers_as_integers() {
         assert_eq!(number_value(100.0).to_string(), "100");
         assert_eq!(number_value(0.5).to_string(), "0.5");
         assert_eq!(number_value(f64::NAN), Value::Null);
     }
 
     #[test]
-    fn utf16_단위로_앞부분을_자른다() {
+    fn cuts_prefix_in_utf16_units() {
         assert_eq!(utf16_prefix("abc", 5), "abc");
         assert_eq!(utf16_prefix("abcd", 3), "abc");
         assert_eq!(utf16_prefix("가나다", 2), "가나");

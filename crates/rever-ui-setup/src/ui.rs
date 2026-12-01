@@ -496,7 +496,7 @@ pub(crate) fn brand_svg(agent: AcpAgentId, color: Rgba) -> Option<String> {
             fill(color),
             format!("<path d=\"{OPENAI_PATH}\"/>"),
         )),
-        AcpAgentId::Grok => Some(document(
+        AcpAgentId::Grok | AcpAgentId::GrokCli => Some(document(
             fill(color),
             format!("<path d=\"{GROK_PATH}\" fill-rule=\"evenodd\"/>"),
         )),
@@ -504,6 +504,15 @@ pub(crate) fn brand_svg(agent: AcpAgentId, color: Rgba) -> Option<String> {
             fill(color),
             format!("<path d=\"{GLM_PATH}\" fill-rule=\"evenodd\"/>"),
         )),
+        // No brand mark: the tile shows the agent's letter.
+        AcpAgentId::Deepseek
+        | AcpAgentId::Opencode
+        | AcpAgentId::Kimi
+        | AcpAgentId::Cursor
+        | AcpAgentId::Copilot
+        | AcpAgentId::Hermes
+        | AcpAgentId::Omp
+        | AcpAgentId::Antigravity => None,
     }
 }
 
@@ -788,7 +797,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn js_trim은_자바스크립트_공백만_잘라낸다() {
+    fn js_trim_strips_only_javascript_whitespace() {
         assert_eq!(js_trim("\u{FEFF} sk-ant \u{A0}\n"), "sk-ant");
         // NEL is whitespace for Rust's trim but not for JavaScript's.
         assert_eq!(js_trim("\u{85}a\u{85}"), "\u{85}a\u{85}");
@@ -796,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn 가린_입력란은_글자마다_점_하나를_그린다() {
+    fn masked_field_draws_one_dot_per_char() {
         assert_eq!(masked(""), "");
         assert_eq!(masked("sk-ant-1"), "••••••••");
         // Per character, not per byte or UTF-16 unit.
@@ -805,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn 천_단위마다_쉼표를_넣는다() {
+    fn inserts_comma_every_thousand() {
         // (n).toLocaleString('en-US')
         assert_eq!(group_thousands(0), "0");
         assert_eq!(group_thousands(999), "999");
@@ -815,7 +824,7 @@ mod tests {
     }
 
     #[test]
-    fn 토큰은_밝은_테마와_어두운_테마의_css_값이다() {
+    fn tokens_are_light_and_dark_theme_css_values() {
         let (light, dark) = (Tokens::light(), Tokens::dark());
         assert_eq!(light.surface, rgb(0xffffff));
         assert_eq!(dark.surface, rgb(0x1a1a1a));
@@ -828,11 +837,25 @@ mod tests {
     }
 
     #[test]
-    fn 모든_에이전트에_브랜드_마크가_있다() {
+    fn branded_agents_have_mark_and_the_rest_use_their_letter() {
         let ink = rgb(0x1b1d21);
+        let branded = [
+            AcpAgentId::Anthropic,
+            AcpAgentId::ClaudeCode,
+            AcpAgentId::Openai,
+            AcpAgentId::Codex,
+            AcpAgentId::Grok,
+            AcpAgentId::GrokCli,
+            AcpAgentId::Glm,
+        ];
         for agent in rever_ui_state::constants::ACP_AGENTS {
-            let svg = brand_svg(agent.id, ink).unwrap();
-            assert!(svg.starts_with("<svg") && svg.ends_with("</svg>"));
+            match brand_svg(agent.id, ink) {
+                Some(svg) => assert!(svg.starts_with("<svg") && svg.ends_with("</svg>")),
+                None => assert!(!branded.contains(&agent.id), "{:?}", agent.id),
+            }
+        }
+        for agent in branded {
+            assert!(brand_svg(agent, ink).is_some(), "{agent:?}");
         }
         // The Claude mark: twelve blades and the core, in its own color whatever the ink.
         let claude = brand_svg(AcpAgentId::ClaudeCode, ink).unwrap();
@@ -857,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn 날의_경로는_컴포넌트의_bladepath와_같다() {
+    fn blade_path_matches_component_bladepath() {
         // bladePath(9.7 + 1.2) and bladePath(9.7 - 1.3) in ProviderIcon.tsx (node).
         assert_eq!(
             blade_path(CLAUDE_BASE_LEN + 1.2),
@@ -895,7 +918,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 가린_입력란의_글자는_복사하거나_잘라낼_수_없다(cx: &mut TestAppContext) {
+    fn masked_field_text_cannot_be_copied_or_cut(cx: &mut TestAppContext) {
         cx.update(text_input::bind_keys);
         let (fields, cx) = cx.add_window_view(|_, cx| {
             let field = |text: &'static str, cx: &mut Context<Fields>| {

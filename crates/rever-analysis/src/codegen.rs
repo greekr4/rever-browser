@@ -493,7 +493,7 @@ mod tests {
     // ── buildRequestIR ──────────────────────────────────────────────────────
 
     #[test]
-    fn 쿠키_헤더를_분리하고_메서드를_대문자화한다() {
+    fn splits_out_cookie_header_and_uppercases_method() {
         let h = json_post_headers();
         let ir = build_request_ir(&json_post(&h));
         assert_eq!(ir.method, "POST");
@@ -506,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn content_type으로_body_type을_판별한다() {
+    fn determines_body_type_from_content_type() {
         let h = json_post_headers();
         assert_eq!(build_request_ir(&json_post(&h)).body_type, BodyType::Json);
         let form = headers(FORM);
@@ -519,7 +519,7 @@ mod tests {
     // ── generateCode masking ────────────────────────────────────────────────
 
     #[test]
-    fn 기본값으로_민감_헤더_쿠키를_마스킹한다() {
+    fn masks_sensitive_headers_and_cookies_by_default() {
         let h = json_post_headers();
         let py = generate_code(&json_post(&h), &opts(CodegenLang::Python));
         assert!(!py.contains("supersecrettoken1234567890"));
@@ -528,14 +528,14 @@ mod tests {
     }
 
     #[test]
-    fn mask_secrets가_false면_원문을_그대로_낸다() {
+    fn mask_secrets_false_outputs_raw_values() {
         let h = json_post_headers();
         let py = generate_code(&json_post(&h), &raw(CodegenLang::Python));
         assert!(py.contains("supersecrettoken1234567890"));
     }
 
     #[test]
-    fn url_쿼리의_토큰_파라미터를_마스킹한다() {
+    fn masks_token_params_in_url_query() {
         let c = generate_code(
             &CodegenInput {
                 method: "GET",
@@ -549,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn json_바디의_비밀번호_토큰_필드를_마스킹한다() {
+    fn masks_password_and_token_fields_in_json_body() {
         let h = headers(JSON);
         let py = generate_code(
             &post(
@@ -565,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn form_바디의_민감_필드를_마스킹한다() {
+    fn masks_sensitive_fields_in_form_body() {
         let h = headers(FORM);
         let c = generate_code(
             &post("https://x.io/login", &h, "user=me&passwd=formsecret999"),
@@ -576,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn 민감하지_않은_쿠키_헤더는_보존한다() {
+    fn keeps_non_sensitive_cookie_headers() {
         let h = json_post_headers();
         let py = generate_code(&json_post(&h), &opts(CodegenLang::Python));
         assert!(py.contains("dark")); // theme cookie not masked
@@ -585,7 +585,7 @@ mod tests {
     // ── generateCode languages ──────────────────────────────────────────────
 
     #[test]
-    fn python은_json_바디를_data로_보내고_form으로_보내지_않는다() {
+    fn python_sends_json_body_as_data_not_as_form() {
         let h = json_post_headers();
         let py = generate_code(&json_post(&h), &raw(CodegenLang::Python));
         assert!(py.contains("import requests"));
@@ -594,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn form_바디는_python_dict로_파싱한다() {
+    fn parses_form_body_into_python_dict() {
         let h = headers(FORM);
         let py = generate_code(
             &post("https://x.io/login", &h, "user=me&pw=secret"),
@@ -605,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn curl_출력() {
+    fn curl_output() {
         let h = json_post_headers();
         let c = generate_code(&json_post(&h), &raw(CodegenLang::Curl));
         assert!(c.contains("curl -X POST"));
@@ -615,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn curl은_캡처_값의_명령_치환과_백틱이_셸에서_실행되지_않게_작은따옴표로_감싼다() {
+    fn curl_single_quotes_values_so_command_substitution_and_backticks_never_run() {
         let h = headers(&[("x-note", "it's `whoami`")]);
         let c = generate_code(
             &post(
@@ -631,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn python은_문자열_안의_true를_파이썬_불리언으로_바꾸지_않는다() {
+    fn python_does_not_turn_true_inside_strings_into_python_booleans() {
         let h = headers(&[("x-note", "a: true, b: null")]);
         let py = generate_code(
             &CodegenInput {
@@ -646,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn typescript_출력() {
+    fn typescript_output() {
         let h = json_post_headers();
         let ts = generate_code(&json_post(&h), &raw(CodegenLang::Typescript));
         assert!(ts.contains("await fetch("));
@@ -658,7 +658,7 @@ mod tests {
     // ── not in the TypeScript suite: whole outputs, checked against the TypeScript ──
 
     #[test]
-    fn python_전체_출력이_타입스크립트와_같다() {
+    fn full_python_output_matches_typescript() {
         let h = json_post_headers();
         assert_eq!(
             generate_code(&json_post(&h), &opts(CodegenLang::Python)),
@@ -689,7 +689,7 @@ print(resp.status_code, resp.text[:500])"#
     }
 
     #[test]
-    fn curl_전체_출력이_타입스크립트와_같다() {
+    fn full_curl_output_matches_typescript() {
         let h = json_post_headers();
         assert_eq!(
             generate_code(&json_post(&h), &opts(CodegenLang::Curl)),
@@ -702,7 +702,7 @@ print(resp.status_code, resp.text[:500])"#
     }
 
     #[test]
-    fn typescript_전체_출력이_타입스크립트와_같다() {
+    fn full_typescript_output_matches_typescript() {
         let h = json_post_headers();
         assert_eq!(
             generate_code(&json_post(&h), &opts(CodegenLang::Typescript)),
@@ -744,7 +744,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
-    fn 헤더도_바디도_없는_요청은_get으로_낸다() {
+    fn request_without_headers_or_body_is_output_as_get() {
         let bare = CodegenInput {
             url: "https://x.io/",
             ..CodegenInput::default()
@@ -764,7 +764,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
-    fn ir은_camel_case_필드로_직렬화한다() {
+    fn ir_serializes_with_camel_case_fields() {
         let h = json_post_headers();
         assert_eq!(
             serde_json::to_string(&build_request_ir(&json_post(&h))).unwrap(),
@@ -778,7 +778,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
-    fn 쿠키는_자바스크립트_객체_순서로_담고_같은_이름은_덮어쓴다() {
+    fn cookies_follow_javascript_object_order_and_same_name_overwrites() {
         let h = headers(&[("cookie", "a=1; noeq; b = x=y ;a=2; 3=c; 1=d")]);
         let ir = build_request_ir(&CodegenInput {
             method: "GET",
@@ -793,7 +793,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
-    fn 같은_이름의_쿼리_파라미터는_하나로_합쳐_마지막_값을_마스킹한다() {
+    fn merges_same_named_query_params_and_masks_the_last_value() {
         let c = generate_code(
             &CodegenInput {
                 method: "GET",
@@ -809,7 +809,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
-    fn 마스킹할_것이_없는_url과_json_바디는_바이트_그대로_둔다() {
+    fn keeps_url_and_json_body_byte_for_byte_when_nothing_to_mask() {
         let h = headers(JSON);
         let c = generate_code(
             &post(
@@ -832,7 +832,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
-    fn 마스킹한_json_바디는_자바스크립트처럼_다시_직렬화한다() {
+    fn reserializes_masked_json_body_like_javascript() {
         let h = headers(JSON);
         let c = generate_code(
             &post(
@@ -848,7 +848,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
-    fn 마스킹한_json_바디의_숫자는_자바스크립트와_같은_글자로_쓴다() {
+    fn writes_numbers_in_masked_json_body_as_javascript_does() {
         // Expected text is the TypeScript's output for the same body.
         let h = headers(JSON);
         let c = generate_code(
@@ -868,7 +868,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
-    fn 마스킹한_form_바디는_uri_컴포넌트로_다시_인코딩한다() {
+    fn reencodes_masked_form_body_as_uri_components() {
         let h = headers(FORM);
         let c = generate_code(
             &post(
@@ -890,7 +890,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
-    fn form_바디의_python_dict는_디코딩한_값을_객체_순서로_담는다() {
+    fn python_dict_for_form_body_holds_decoded_values_in_object_order() {
         let h = headers(FORM);
         let py = generate_code(
             &post(
@@ -906,7 +906,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
-    fn 대문자가_아닌_메서드와_해석할_수_없는_url도_안전하게_낸다() {
+    fn safely_outputs_non_uppercase_method_and_unparsable_url() {
         let c = generate_code(
             &CodegenInput {
                 method: "m-search",
@@ -923,7 +923,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
-    fn 민감한_이름은_대소문자를_가리지_않고_찾는다() {
+    fn matches_sensitive_names_case_insensitively() {
         assert!(SENSITIVE_HEADER_RE.is_match("AUTHORIZATION"));
         assert!(SENSITIVE_HEADER_RE.is_match("x-csrf-token"));
         // Anchored: a header that merely contains a sensitive name is not masked.

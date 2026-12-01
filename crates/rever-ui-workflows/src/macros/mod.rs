@@ -85,7 +85,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_매크로를_만든다() {
+    fn creates_empty_macro() {
         let workflow = create();
         assert!(workflow.id.starts_with('w'));
         assert_eq!(workflow.kind, "macro");
@@ -95,7 +95,7 @@ mod tests {
     }
 
     #[test]
-    fn 종류의_이름과_동작_라벨() {
+    fn kind_name_and_action_label() {
         let kind = kind();
         assert_eq!(kind.id, "macro");
         assert_eq!(kind.label, "Macro");
@@ -103,7 +103,7 @@ mod tests {
     }
 
     #[test]
-    fn 목록에서_실행하면_풀린_단계를_돌려_달라고_한다() {
+    fn running_from_list_asks_to_run_resolved_steps() {
         let workflow = Workflow {
             data: json!({
                 "steps": [{ "id": "s1", "tool": "browser_navigate", "input": "{ \"url\": \"{{u}}\" }" }],
@@ -122,7 +122,7 @@ mod tests {
     }
 
     #[test]
-    fn 단계가_없거나_풀_수_없으면_실행하지_않고_오류다() {
+    fn errors_without_running_when_no_steps_or_unresolvable() {
         assert_eq!(action(&create()).err(), Some("No steps to run".to_owned()));
         let broken = Workflow {
             data: json!({ "steps": [{ "id": "s1", "tool": "t", "input": "{ nope" }], "vars": "" }),
@@ -143,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn 실패한_첫_단계를_한_줄로_알린다() {
+    fn reports_first_failed_step_in_one_line() {
         let results = [
             progress(0, StepStatus::Done, None),
             progress(1, StepStatus::Error, Some("element not found")),
@@ -156,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn 실패한_단계가_없으면_조용하다() {
+    fn stays_quiet_without_failed_steps() {
         assert_eq!(first_failure(&[]), Ok(()));
         assert_eq!(
             first_failure(&[

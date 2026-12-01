@@ -208,14 +208,14 @@ mod tests {
     }
 
     #[test]
-    fn full_카탈로그는_검사하지_않고_follow와_direct만_검사한다() {
+    fn checks_only_follow_and_direct_not_full_catalog() {
         assert!(!macro_run_needs_guard(CatalogKind::Full));
         assert!(macro_run_needs_guard(CatalogKind::Follow));
         assert!(macro_run_needs_guard(CatalogKind::Direct));
     }
 
     #[test]
-    fn 중첩_run_macro가_intruder_run이면_그_스텝을_거부하고_실행_경로를_열지_않는다() {
+    fn refuses_nested_run_macro_intruder_run_step_and_opens_no_run_path() {
         let steps = [step_with("run_macro", json!({ "id": "A" }))];
         let mut resolve = |id: &str| -> Result<Vec<MacroStep>, Infallible> {
             assert_eq!(id, "A");
@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn 안쪽이_browser_snapshot뿐이면_none이라_실행으로_진행한다() {
+    fn inner_only_browser_snapshot_is_none_so_run_proceeds() {
         let steps = [step_with("run_macro", json!({ "id": "A" }))];
         let mut resolve =
             |_: &str| -> Result<Vec<MacroStep>, Infallible> { Ok(vec![step("browser_snapshot")]) };
@@ -243,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn 메서드가_없거나_get_head가_아닌_replay는_거부하고_get은_통과한다() {
+    fn refuses_replay_without_method_or_non_get_head_and_passes_get() {
         assert_eq!(
             find(&[step("replay_request")], &[], None),
             forbidden(0, "replay_request")
@@ -278,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn 이름_일부만_겹치는_도구와_순환_없는_id는_각각_통과하거나_run_macro로_거부한다() {
+    fn partial_name_tool_passes_and_cyclic_or_missing_id_refused_as_run_macro() {
         assert_eq!(find(&[step("not_intruder_run_helper")], &[], None), None);
         assert_eq!(
             find(
@@ -295,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_writes와_쓰거나_알_수_없는_cli_run은_거부하고_읽기만_통과한다() {
+    fn refuses_cli_writes_and_write_or_unknown_cli_run_and_passes_only_reads() {
         let lookup = |_id: &str, command: &str| {
             Some(match command {
                 "get-echo" => CliEffect::Read,
@@ -364,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn lookup이_없으면_cli_run을_거부한다() {
+    fn refuses_cli_run_without_lookup() {
         assert_eq!(
             find(
                 &[step_with(
@@ -379,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn 중첩_매크로_안의_cli_writes도_거부한다() {
+    fn refuses_cli_writes_inside_nested_macro_too() {
         let mut resolve = |_: &str| -> Result<Vec<MacroStep>, Infallible> {
             Ok(vec![step_with("cli_writes", json!({ "id": "c1" }))])
         };
@@ -395,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve가_실패하면_screen_macro_run도_실패하고_실행으로_넘어가지_않는다() {
+    fn screen_macro_run_fails_on_resolve_failure_and_does_not_run() {
         let mut resolve =
             |_: &str| -> Result<Vec<MacroStep>, String> { Err("missing macro".to_owned()) };
         assert_eq!(
@@ -412,7 +412,7 @@ mod tests {
     // --- Not in the TypeScript tests. ---
 
     #[test]
-    fn 거부_문구는_스텝_번호와_도구_이름만_바뀐다() {
+    fn refusal_text_differs_only_by_step_number_and_tool_name() {
         assert_eq!(
             macro_run_refusal(3, "cli_run"),
             "run_macro refused step 3 (cli_run): agent-invoked macros cannot run ALWAYS_RISKY_TOOLS, a non-GET replay_request/repeater_send, cli_writes, or a non-read cli_run. Call that tool directly so ACP can prompt, or so an API model can run it once it is advertised. The Workflows panel is unchanged."
@@ -420,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn 거부되는_첫_스텝의_번호를_돌려주고_빈_id와_빈_command는_거부한다() {
+    fn returns_first_refused_step_index_and_refuses_empty_id_or_command() {
         let read = |_: &str, _: &str| Some(CliEffect::Read);
         let steps = [
             step("browser_snapshot"),
@@ -449,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn 한_번_거친_매크로를_안쪽에서_다시_부르면_순환으로_거부한다() {
+    fn refuses_as_cycle_when_inner_step_recalls_visited_macro() {
         let mut calls = Vec::new();
         let mut resolve = |id: &str| -> Result<Vec<MacroStep>, Infallible> {
             calls.push(id.to_owned());
@@ -472,7 +472,7 @@ mod tests {
 
     // The TypeScript has no depth limit: only a cycle or a forbidden step stops a chain.
     #[test]
-    fn 깊게_이어진_매크로_사슬도_끝까지_따라가_안쪽_도구를_찾는다() {
+    fn follows_deep_macro_chain_to_end_to_find_inner_tool() {
         const DEPTH: usize = 5_000;
         let mut calls = 0usize;
         let mut resolve = |id: &str| -> Result<Vec<MacroStep>, Infallible> {
@@ -499,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn 중첩_매크로가_끝나면_바깥_스텝을_이어서_검사하고_같은_매크로를_나란히_두_번_불러도_된다() {
+    fn resumes_outer_steps_after_nested_macro_and_allows_same_macro_twice() {
         let mut resolve = |id: &str| -> Result<Vec<MacroStep>, Infallible> {
             Ok(match id {
                 "A" => vec![
@@ -538,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn 스텝은_input이_없거나_null이어도_읽히고_없는_input은_쓰지_않는다() {
+    fn step_parses_with_missing_or_null_input_and_omits_missing_input() {
         let steps: Vec<MacroStep> = serde_json::from_value(json!([
             { "tool": "browser_snapshot" },
             { "tool": "cli_run", "input": null },

@@ -42,12 +42,12 @@ mod tests {
     use crate::storage::MemoryStorage;
 
     #[test]
-    fn 기본은_ip를_보여준다() {
+    fn shows_ip_by_default() {
         assert!(!IpVisibilityStore::load(&MemoryStorage::new()).hidden());
     }
 
     #[test]
-    fn toggle은_상태를_뒤집고_재시작_뒤에도_유지된다() {
+    fn toggle_flips_state_and_persists_across_restart() {
         let storage = MemoryStorage::new();
         let mut store = IpVisibilityStore::load(&storage);
         store.toggle(&storage).unwrap();
@@ -62,7 +62,7 @@ mod tests {
     }
 
     #[test]
-    fn 타입이_다른_저장값은_기본값으로_둔다() {
+    fn stored_value_of_wrong_type_keeps_default() {
         let storage = MemoryStorage::new();
         storage
             .set("rev:ip-hidden", r#"{"state":{"hidden":1},"version":0}"#)

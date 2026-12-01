@@ -562,14 +562,14 @@ mod tests {
     }
 
     #[test]
-    fn 앱_자신의_호출은_에이전트_표시_없이_들어온다() {
+    fn app_own_calls_arrive_without_agent_mark() {
         let (browser, mut queue) = handle();
         drop(browser.reload());
         assert!(matches!(queue.try_recv(), Ok(Command::Reload(_))));
     }
 
     #[tokio::test]
-    async fn 도구_호출_안에서_보낸_명령은_에이전트_표시를_단다() {
+    async fn commands_sent_inside_tool_call_carry_agent_mark() {
         let (browser, mut queue) = handle();
         rever_control_server::as_tool_call(async { drop(browser.reload()) }).await;
         let Ok(Command::ByAgent(inner)) = queue.try_recv() else {
@@ -579,7 +579,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 동기_식은_첫_응답을_그대로_돌려주고_던진_오류는_err이_된다() {
+    async fn sync_expression_returns_first_reply_as_is_and_throw_becomes_err() {
         let sync = scripted_pump(vec![Ok(json!({ "__sync": { "n": 7 } }))]).await;
         assert_eq!(
             evaluate_awaiting(sync, "1+1".to_owned()).await,
@@ -593,7 +593,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 프라미스는_슬롯_폴링으로_기다렸다가_json을_돌려준다() {
+    async fn promise_is_awaited_by_slot_polling_then_returns_json() {
         let browser = scripted_pump(vec![
             Ok(json!({ "__pending": true })),
             Ok(Value::Null), // first poll: the slot is still undefined
@@ -608,7 +608,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 프라미스가_거절되면_err_텍스트를_돌려준다() {
+    async fn returns_err_text_when_promise_rejects() {
         let browser = scripted_pump(vec![
             Ok(json!({ "__pending": true })),
             Ok(json!({ "err": "TypeError: x is not a function" })),
@@ -622,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn 스크립트_결과를_json으로_바꾼다() {
+    fn converts_script_result_to_json() {
         let object = JSValue::Object(HashMap::from([
             (
                 "b".to_owned(),
@@ -640,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn 글자_입력은_글자마다_누름과_뗌을_만든다() {
+    fn text_input_makes_press_and_release_per_character() {
         assert_eq!(
             input_events(
                 &Input::Text {
@@ -677,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn 휠은_방향을_뒤집고_기기_픽셀로_바꾼다() {
+    fn wheel_flips_direction_and_converts_to_device_pixels() {
         let events = input_events(
             &Input::Wheel {
                 x: 0.0,
@@ -694,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn 쿠키를_엔진_형식으로_바꿨다가_되돌리면_같다() {
+    fn cookie_round_trips_through_engine_format() {
         let cookie = Cookie {
             name: "sid".to_owned(),
             value: "abc".to_owned(),

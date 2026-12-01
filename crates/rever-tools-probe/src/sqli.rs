@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn 에러_페이로드와_불리언_산술_참거짓_쌍을_만든다() {
+    fn builds_error_payload_and_boolean_arithmetic_true_false_pair() {
         let cases = build_sqli_cases(101, 103, "zXYZz");
         assert_eq!(
             cases.iter().map(|c| c.context).collect::<Vec<_>>(),
@@ -280,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn db_드라이버_에러_시그니처에만_반응한다() {
+    fn matches_only_db_driver_error_signatures() {
         assert!(SQL_ERROR_RE.is_match(
             r#"{"error":{"type":"ProgrammingError","message":"You have an error in your SQL syntax"}}"#
         ));
@@ -291,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn 에러_응답에_sql_시그니처가_있으면_error_컨텍스트로_확정한다() {
+    fn confirms_error_context_when_error_reply_has_sql_signature() {
         let cases = build_sqli_cases(101, 103, "zXYZz");
         let (t, f) = (&cases[1], &cases[2]);
         let out = sqli_evaluated(&[
@@ -309,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn true_false_응답이_차등이면_boolean_컨텍스트로_확정한다() {
+    fn confirms_boolean_context_when_true_false_replies_differ() {
         let cases = build_sqli_cases(101, 103, "zXYZz");
         let (t, f) = (&cases[1], &cases[2]);
         let out = sqli_evaluated(&[
@@ -327,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn 페이로드가_리터럴로_반사되기만_하면_차등이_아니다_오탐_방지() {
+    fn literal_payload_reflection_alone_is_not_differential_no_false_positive() {
         let echo = |p: &str| format!("search echoed: {p}");
         let cases = build_sqli_cases(101, 103, "zXYZz");
         let (t, f) = (&cases[1], &cases[2]);
@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn html_이스케이프된_반사도_에코_변형_제거로_중립화된다() {
+    fn html_escaped_reflection_is_neutralized_by_echo_variant_removal() {
         let echo = |p: &str| format!("value: {}", p.replace('\'', "&#39;"));
         let cases = build_sqli_cases(101, 103, "zXYZz");
         let (t, f) = (&cases[1], &cases[2]);
@@ -353,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn 세_응답이_동일하면_음성() {
+    fn negative_when_three_replies_match() {
         let cases = build_sqli_cases(101, 103, "zXYZz");
         let (t, f) = (&cases[1], &cases[2]);
         let out = sqli_evaluated(&[

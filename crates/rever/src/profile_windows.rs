@@ -410,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn http_프록시는_엔진이_받는_주소로_바꾼다() {
+    fn converts_http_proxy_to_address_engine_accepts() {
         assert_eq!(
             proxy_uri(&proxy(ProxyScheme::Http, None, None)).unwrap(),
             "http://10.0.0.5:8080"
@@ -418,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn 사용자_이름과_비밀번호는_주소에_안전하게_넣고_다시_읽을_수_있다() {
+    fn puts_username_and_password_safely_in_address_and_reads_them_back() {
         let with_auth = proxy(ProxyScheme::Http, Some("me@corp"), Some("p:w/d"));
         let uri = proxy_uri(&with_auth).unwrap();
         assert_eq!(uri, "http://me%40corp:p%3Aw%2Fd@10.0.0.5:8080");
@@ -426,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn http가_아닌_프록시와_주소가_아닌_호스트는_거절한다() {
+    fn rejects_non_http_proxy_and_non_address_host() {
         assert!(proxy_uri(&proxy(ProxyScheme::Socks5, None, None)).is_err());
         assert!(proxy_uri(&proxy(ProxyScheme::Https, None, None)).is_err());
         let mut bad = proxy(ProxyScheme::Http, None, None);
@@ -435,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn 영구_프로필은_저장되어_다시_읽히고_시크릿_프로필은_저장되지_않는다() {
+    fn persistent_profile_is_saved_and_reloaded_but_incognito_is_not() {
         let base = scratch("profiles");
         let mut profiles = Profiles::load(&base);
         let work = profiles
@@ -458,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn 프로필을_지우면_목록과_데이터_폴더가_함께_없어진다() {
+    fn removing_profile_drops_list_entry_and_data_folder() {
         let base = scratch("remove");
         let mut profiles = Profiles::load(&base);
         let work = profiles
@@ -476,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn 창이_열려_있는_프로필은_지우지_않는다() {
+    fn does_not_remove_profile_with_open_window() {
         let base = scratch("busy");
         let mut profiles = Profiles::load(&base);
         let work = profiles
@@ -492,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn 주인_프로세스가_살아_있는_폴더만_열려_있다고_본다() {
+    fn folder_counts_as_open_only_while_owner_process_is_alive() {
         let folder = scratch("open");
         assert!(!is_open(&folder));
         std::fs::write(folder.join(OWNER_FILE), std::process::id().to_string()).unwrap();
@@ -503,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn 주인이_없는_임시_폴더만_치운다() {
+    fn sweeps_only_ownerless_ephemeral_folders() {
         let dir = scratch("sweep");
         let (stale, live, saved) = (
             ephemeral_folder(&dir, 1),
@@ -543,7 +543,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn 런처는_프록시를_바꿔_다시_띄우고_임시_폴더를_지운다() {
+    fn launcher_relaunches_with_new_proxy_and_removes_ephemeral_folder() {
         let dir = scratch("launcher");
         let log = dir.join("runs.log");
         let app = fake_app(&dir, &log);
@@ -568,7 +568,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn 런처는_영구_프로필의_폴더를_남기고_주인_표시만_지운다() {
+    fn launcher_keeps_persistent_profile_folder_and_removes_only_owner_mark() {
         let dir = scratch("keep");
         let log = dir.join("runs.log");
         std::fs::write(format!("{}.again", log.display()), "").unwrap();
@@ -590,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn 넘겨_둔_쿠키는_한_번만_그대로_읽힌다() {
+    fn handed_off_cookies_are_read_back_unchanged_only_once() {
         let folder = scratch("handoff");
         let cookie = Cookie {
             name: "sid".to_owned(),
@@ -610,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn 런처_밖에서_뜬_창은_프록시를_바꿔_다시_뜰_수_없다() {
+    fn window_launched_outside_launcher_cannot_restart_with_new_proxy() {
         let folder = scratch("norestart");
         assert!(restart_with_proxy(&folder, Some("http://a:1")).is_err());
         std::fs::write(folder.join(OWNER_FILE), std::process::id().to_string()).unwrap();

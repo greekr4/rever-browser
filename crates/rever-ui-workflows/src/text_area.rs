@@ -923,7 +923,7 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
 
     #[test]
-    fn 조합_중인_한글을_지워도_선택_범위가_글자_밖으로_나가지_않는다() {
+    fn deleting_composing_hangul_keeps_selection_inside_text() {
         assert_eq!(marked_selection(0, "", Some(0..0)), 0..0);
         assert_eq!(marked_selection(0, "하", Some(1..1)), 3..3);
         assert_eq!(marked_selection(6, "한", Some(1..1)), 9..9);
@@ -931,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn 낡은_범위는_글자_경계_안으로_잘라낸다() {
+    fn stale_range_is_clamped_to_char_boundaries() {
         assert_eq!(clamp_range("", 0..3), 0..0);
         assert_eq!(clamp_range("한", 3..6), 3..3);
         assert_eq!(clamp_range("한글", 1..4), 0..3);
@@ -979,7 +979,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 엔터는_줄을_바꾸고_입력은_커서_자리에_들어간다(cx: &mut TestAppContext) {
+    fn enter_breaks_line_and_input_goes_at_cursor(cx: &mut TestAppContext) {
         let (area, cx) = open("ab", cx);
         cx.simulate_keystrokes("enter");
         cx.simulate_input("c");
@@ -990,7 +990,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 위아래_키는_줄_사이를_오간다(cx: &mut TestAppContext) {
+    fn up_down_keys_move_between_lines(cx: &mut TestAppContext) {
         let (area, cx) = open("abc\ndef\nghi", cx);
         // 커서는 끝(둘째 줄 아래, "ghi" 뒤)에 있다.
         cx.simulate_keystrokes("up");
@@ -1006,7 +1006,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn home과_end는_지금_줄의_처음과_끝으로_간다(cx: &mut TestAppContext) {
+    fn home_and_end_go_to_start_and_end_of_current_line(cx: &mut TestAppContext) {
         let (area, cx) = open("abc\ndef", cx);
         cx.simulate_keystrokes("home");
         cx.simulate_input("<");
@@ -1016,7 +1016,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 지우기와_전체_선택이_여러_줄에_걸쳐_동작한다(cx: &mut TestAppContext) {
+    fn delete_and_select_all_work_across_lines(cx: &mut TestAppContext) {
         let (area, cx) = open("가\n나", cx);
         cx.simulate_keystrokes("backspace backspace");
         assert_eq!(text(&area, cx), "가");
@@ -1031,7 +1031,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 붙여넣기는_줄바꿈을_지킨다(cx: &mut TestAppContext) {
+    fn paste_keeps_newlines(cx: &mut TestAppContext) {
         let (area, cx) = open("", cx);
         cx.write_to_clipboard(ClipboardItem::new_string("a\r\nb\rc".into()));
         cx.simulate_keystrokes("cmd-v");
@@ -1045,7 +1045,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 긴_줄은_너비에_맞춰_접히고_높이가_늘어난다(cx: &mut TestAppContext) {
+    fn long_line_wraps_to_width_and_height_grows(cx: &mut TestAppContext) {
         let (area, cx) = open("one", cx);
         let rows_of = |area: &Entity<TextArea>, cx: &mut VisualTestContext| {
             area.read_with(cx, |area, _| {

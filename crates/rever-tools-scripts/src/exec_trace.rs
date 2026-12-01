@@ -248,7 +248,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 기록_중이_아니면_status는_모두_비어_있다() {
+    async fn status_is_all_empty_when_not_recording() {
         let ctx = ToolContext::for_tests();
         assert_eq!(
             call(&ctx, json!({ "action": "status" })).await,
@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status는_기록_중인_시간과_기다리는_결과를_알린다() {
+    async fn status_reports_recording_time_and_waiting_result() {
         let ctx = ToolContext::for_tests();
         let state = ctx.state::<ExecTraceState>();
         *state.trace.lock().unwrap() = Some(running(now_ms() - 1_500));
@@ -275,7 +275,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 시작하지_않고_stop하면_에러다() {
+    async fn stop_without_start_is_an_error() {
         let ctx = ToolContext::for_tests();
         assert_eq!(
             call(&ctx, json!({ "action": "stop" })).await,
@@ -287,7 +287,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start는_profiler가_없어_지원하지_않는다고_알린다() {
+    async fn start_reports_unsupported_without_profiler() {
         let ctx = ToolContext::for_tests();
         let state = ctx.state::<ExecTraceState>();
         *state.auto_stopped.lock().unwrap() = Some("old".into());
@@ -301,7 +301,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 이미_기록_중이면_start를_거절한다() {
+    async fn rejects_start_when_already_recording() {
         let ctx = ToolContext::for_tests();
         let state = ctx.state::<ExecTraceState>();
         *state.trace.lock().unwrap() = Some(running(1));
@@ -316,7 +316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop은_자동_종료된_결과를_한_번_돌려준다() {
+    async fn stop_returns_auto_stopped_result_once() {
         let ctx = ToolContext::for_tests();
         let state = ctx.state::<ExecTraceState>();
         *state.auto_stopped.lock().unwrap() = Some("{\n  \"windowMs\": 5\n}".into());
@@ -328,7 +328,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 큰_결과는_예산에_맞춰_자르고_이어_읽을_수_있게_둔다() {
+    async fn cuts_large_result_to_budget_and_keeps_rest_readable() {
         let ctx = ToolContext::for_tests();
         let state = ctx.state::<ExecTraceState>();
         *state.auto_stopped.lock().unwrap() = Some("x".repeat(12_001));
@@ -350,7 +350,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 기록_중에_stop하면_기록을_끝내고_지원하지_않는다고_알린다() {
+    async fn stop_while_recording_ends_trace_and_reports_unsupported() {
         let ctx = ToolContext::for_tests();
         let state = ctx.state::<ExecTraceState>();
         *state.trace.lock().unwrap() = Some(running(1));
@@ -362,7 +362,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 인자를_스키마대로_검사한다() {
+    async fn validates_args_against_schema() {
         let ctx = ToolContext::for_tests();
         for args in [
             json!({}),
@@ -480,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn 창_안의_함수와_요청을_묶어_보고한다() {
+    fn reports_functions_and_requests_in_window_together() {
         let out = report(&running(100), false);
         let keys: Vec<&str> = out
             .as_object()
@@ -528,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn 자동_종료는_note를_windowms_다음에_넣는다() {
+    fn auto_stop_puts_note_after_windowms() {
         let out = report(&running(100), true);
         let keys: Vec<&str> = out
             .as_object()
@@ -541,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn url_필터와_익명_스크립트_포함과_개수_제한을_따른다() {
+    fn follows_url_filter_anonymous_inclusion_and_limit() {
         let filtered = report(
             &Trace {
                 url_filter: Some("vendor".into()),
@@ -573,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn 스크립트_url은_레지스트리의_것을_먼저_쓴다() {
+    fn prefers_script_url_from_registry() {
         let (store, _) = sample();
         let mut registry = ScriptRegistry::new();
         registry.record_script(1, None, "7", "http://h/renamed.js");

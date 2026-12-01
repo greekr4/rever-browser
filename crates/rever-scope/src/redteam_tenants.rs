@@ -35,14 +35,14 @@ mod tests {
     use crate::isolated;
 
     #[test]
-    fn 저장한_쿠키를_돌려준다() {
+    fn returns_stored_cookie() {
         let _clean = isolated(clear_alt_session);
         set_alt_session(Some("ats_token=B; other=1"));
         assert_eq!(get_alt_session().as_deref(), Some("ats_token=B; other=1"));
     }
 
     #[test]
-    fn 공백이나_빈_값은_none으로_지운다() {
+    fn blank_or_empty_value_clears_to_none() {
         let _clean = isolated(clear_alt_session);
         set_alt_session(Some("ats_token=B"));
         set_alt_session(Some("   "));
@@ -50,7 +50,7 @@ mod tests {
     }
 
     #[test]
-    fn clear로_비운다() {
+    fn clear_empties_it() {
         let _clean = isolated(clear_alt_session);
         set_alt_session(Some("x=1"));
         clear_alt_session();

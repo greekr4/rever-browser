@@ -20,6 +20,18 @@ cargo build -p rever     # the app itself compiles
 
 Both must pass. If your change touches a browser tool (MCP tools, the engine tap, snapshot/click/type), see `docs/agent-testing.md` for how to exercise it against `test-fixtures/` — don't rely on unit tests alone for that surface.
 
+### Changing the Red Team scan
+
+`crates/scan-bench` is the workbench for the scan. It runs the app's scan on a fixture with planted weaknesses and scores what the scan found. Run it before and after a change and compare the two tables:
+
+```bash
+cargo run -p scan-bench -- list
+cargo run -p scan-bench -- run shop-demo --label before   # a real scan: it spends model tokens
+cargo run -p scan-bench -- run shop-demo --fake           # the pipeline only, no tokens
+```
+
+Each run writes `target/sb/<label>/result.json`. A planted weakness counts as found when a finding's text matches it (`crates/scan-bench/truth/<target>.json`).
+
 ## Commit messages
 
 `[TAG] Short description` (≤ ~50 chars), English only. Tags: `[FEAT]` `[MODIFY]` `[FIX]` `[REMOVE]` `[REFACTOR]` `[STYLE]` `[DOCS]` `[TEST]` `[CHORE]`.

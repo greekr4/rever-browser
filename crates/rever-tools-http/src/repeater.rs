@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn 금지_헤더를_판별한다() {
+    fn detects_forbidden_headers() {
         for h in [
             "Host",
             "cookie2",
@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn 금지_헤더는_표현식에서_빠지고_허용헤더는_들어간다() {
+    fn forbidden_headers_left_out_of_expression_and_allowed_headers_kept() {
         let expr = build_eval_expression(&spec(
             "GET",
             None,
@@ -257,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn get는_바디를_붙이지_않고_post는_붙인다() {
+    fn get_attaches_no_body_and_post_does() {
         let get = build_eval_expression(&spec("GET", Some("x=1"), &[]));
         assert!(!get.contains("init.body"));
         let post = build_eval_expression(&spec("POST", Some("x=1"), &[]));

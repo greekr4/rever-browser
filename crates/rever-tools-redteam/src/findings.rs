@@ -774,26 +774,39 @@ impl Tool for FindingExport {
             }
             let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
             let active = active_url(ctx).await;
-            let ExportScope { scope, error } =
-                resolve_export_scope(text(&args, "site"), active.as_deref(), all);
-            if let Some(error) = error.filter(|error| !error.is_empty()) {
-                return err(error);
+            match export_findings(ctx, text(&args, "site"), active.as_deref(), all) {
+                Ok(report) => ok(report),
+                Err(error) => err(error),
             }
-            let list = filter_by_origin(list_findings(ctx), scope.as_deref(), all);
-            let scope = scope.filter(|scope| !scope.is_empty());
-            if list.is_empty() {
-                return ok(match scope {
-                    Some(scope) => format!("No findings recorded yet for {scope}."),
-                    None => "No findings recorded yet.".to_owned(),
-                });
-            }
-            ok(render_markdown(
-                &list,
-                scope.as_deref().filter(|_| !all),
-                &RobotsNotes::from_traffic(ctx),
-            ))
         })
     }
+}
+
+/// The report of one site's findings, for whoever knows the site already (a scan
+/// knows its target) and so has no tab to ask. `Err` when nothing names the site.
+pub fn export_findings(
+    ctx: &ToolContext,
+    site: Option<&str>,
+    active: Option<&str>,
+    all: bool,
+) -> Result<String, String> {
+    let ExportScope { scope, error } = resolve_export_scope(site, active, all);
+    if let Some(error) = error.filter(|error| !error.is_empty()) {
+        return Err(error);
+    }
+    let list = filter_by_origin(list_findings(ctx), scope.as_deref(), all);
+    let scope = scope.filter(|scope| !scope.is_empty());
+    if list.is_empty() {
+        return Ok(match scope {
+            Some(scope) => format!("No findings recorded yet for {scope}."),
+            None => "No findings recorded yet.".to_owned(),
+        });
+    }
+    Ok(render_markdown(
+        &list,
+        scope.as_deref().filter(|_| !all),
+        &RobotsNotes::from_traffic(ctx),
+    ))
 }
 
 pub struct FindingRemove;
@@ -839,7 +852,7 @@ mod tests {
     // deterministically rather than left to the worker.
 
     #[test]
-    fn 이메일은_앞_2글자와_도메인만_남긴다_실제_유출값() {
+    fn email_keeps_only_first_2_chars_and_domain_real_leaked_values() {
         assert_eq!(
             mask_pii("email rnjstnfls00@naver.com here"),
             "email rn****@naver.com here"
@@ -848,20 +861,20 @@ mod tests {
     }
 
     #[test]
-    fn 한국_전화번호를_가린다_하이픈_무하이픈_지역번호() {
+    fn masks_korean_phone_numbers_hyphenated_unhyphenated_area_code() {
         assert_eq!(mask_pii("phone 010-1234-5678"), "phone 010-****-****");
         assert_eq!(mask_pii("01012345678"), "010-****-****");
         assert_eq!(mask_pii("02-123-4567"), "02-****-****");
     }
 
     #[test]
-    fn 이미_가려진_값은_다시_건드리지_않는다_멱등() {
+    fn leaves_already_masked_values_alone_idempotent() {
         let once = mask_pii("uo****@naver.com 010-****-****");
         assert_eq!(mask_pii(&once), once);
     }
 
     #[test]
-    fn 이메일이_아닌_평문_uuid_epoch는_그대로_둔다() {
+    fn leaves_non_email_plain_text_uuid_and_epoch_unchanged() {
         assert_eq!(
             mask_pii("GET /v1/ats/jobs/d5f67a7e-1 at 1794360739"),
             "GET /v1/ats/jobs/d5f67a7e-1 at 1794360739"
@@ -874,7 +887,7 @@ mod tests {
     // The TypeScript helper's defaults are vuln / medium / candidate.
 
     #[test]
-    fn 엔드포인트_인벤토리는_심각도와_무관하게_정찰_recon() {
+    fn endpoint_inventory_is_recon_regardless_of_severity() {
         assert_eq!(
             report_bucket("endpoint", "medium", "candidate"),
             ReportBucket::Recon
@@ -886,7 +899,7 @@ mod tests {
     }
 
     #[test]
-    fn info_심각도와_accepted_risk는_정찰로_내린다_헤드라인_오염_방지() {
+    fn info_severity_and_accepted_risk_go_to_recon_to_keep_headline_clean() {
         assert_eq!(
             report_bucket("auth", "info", "candidate"),
             ReportBucket::Recon
@@ -898,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn validated_보안_이슈만_confirmed() {
+    fn only_validated_security_issues_are_confirmed() {
         assert_eq!(
             report_bucket("vuln", "medium", "validated"),
             ReportBucket::Confirmed
@@ -910,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn 실증_안_된_보안_이슈는_candidate_실제_두_건_cookie_scope_headers가_여기로() {
+    fn unproven_security_issue_is_candidate_like_two_real_cookie_scope_headers() {
         assert_eq!(
             report_bucket("auth", "medium", "candidate"),
             ReportBucket::Candidate
@@ -924,7 +937,7 @@ mod tests {
     // --- not covered by the TypeScript tests ---
 
     #[test]
-    fn 마스킹의_경계는_자바스크립트_정규식과_같다() {
+    fn masking_boundaries_match_javascript_regex() {
         // Each expectation is what the TypeScript maskPii returned in bun.
         let cases = [
             ("", ""),
@@ -984,7 +997,7 @@ mod tests {
     /// tools over `fixtures/findings/store.json`; every expected text is that
     /// run's output.
     #[tokio::test]
-    async fn 타입스크립트_도구와_같은_순서로_호출하면_같은_출력을_낸다() {
+    async fn calls_in_typescript_tool_order_give_same_output() {
         let dir = seeded();
         let page = Arc::new(Page::new(None));
         let ctx = dir.ctx_on(page.clone());
@@ -1175,7 +1188,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 목록_필터는_함께_걸리고_빈_태그는_거르지_않는다() {
+    async fn list_filters_combine_and_empty_tag_does_not_filter() {
         // Each expectation is what the TypeScript tool listed for the same store.
         let dir = seeded();
         let ctx = dir.ctx(None);
@@ -1208,7 +1221,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 저장한_발견은_새_컨텍스트에서도_다시_읽힌다() {
+    async fn saved_finding_is_read_back_in_new_context() {
         let dir = TempDir::new();
         let ctx = dir.ctx(Some("https://app.example.com/login"));
         let args = json!({ "title": "Weak cookie", "body": "No HttpOnly", "category": "auth" });
@@ -1240,7 +1253,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 데이터_폴더가_없어도_저장할_때_만든다() {
+    async fn creates_missing_data_folder_on_save() {
         let dir = TempDir::new();
         let nested = dir.path().join("not").join("yet");
         let ctx = ToolContext::new(Arc::default(), Arc::new(Page::new(None)), nested.clone());
@@ -1251,7 +1264,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 같은_밀리초의_발견은_저장_순서를_유지하고_최신이_먼저다() {
+    async fn same_millisecond_findings_keep_store_order_and_newest_comes_first() {
         let dir = TempDir::new();
         let store = json!([
             { "id": "a", "title": "a", "createdAt": 5 },
@@ -1269,7 +1282,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 깨진_저장_파일은_빈_저장소로_읽고_패닉하지_않는다() {
+    async fn broken_store_file_reads_as_empty_store_without_panic() {
         for broken in ["{ not json", "{\"id\":\"x\"}", "\"text\"", "", "\u{feff}[]"] {
             let dir = TempDir::new();
             std::fs::write(dir.path().join(STORE_FILE), broken).unwrap();
@@ -1288,7 +1301,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 반쪽_서로게이트_이스케이프가_있는_저장소도_읽고_덮어쓰지_않는다() {
+    async fn reads_store_with_lone_surrogate_escapes_without_overwriting() {
         // What JSON.stringify writes for a string holding half a surrogate pair;
         // JSON.parse (the TypeScript) reads it back.
         let store = r#"[{"id":"a","title":"lone \ud800 x","severity":"low","body":"pair \ud83d\ude00 low \udc00 kept \\ud800 end \ud83d","createdAt":1}]"#;
@@ -1333,7 +1346,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모양이_이상한_항목도_읽고_보고서를_만든다() {
+    async fn reads_malformed_entries_and_builds_report() {
         let dir = TempDir::new();
         let store = json!([
             null,
@@ -1372,7 +1385,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validated는_증거가_둘_이상일_때만_유지된다() {
+    async fn validated_is_kept_only_with_two_or_more_evidence() {
         let dir = TempDir::new();
         let ctx = dir.ctx(None);
         let add = |extra: Value| {
@@ -1406,7 +1419,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn url을_넘기면_파인딩에_그대로_저장된다() {
+    async fn passed_url_is_stored_on_finding_as_is() {
         let dir = TempDir::new();
         let ctx = dir.ctx(None);
         let (_, text) = call(
@@ -1428,7 +1441,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 잘못된_인자는_저장소를_건드리기_전에_거부한다() {
+    async fn rejects_bad_arguments_before_touching_store() {
         let dir = TempDir::new();
         let ctx = dir.ctx(None);
         let (is_error, text) = call(&FindingAdd, &ctx, json!({ "title": "t" })).await;
@@ -1456,7 +1469,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 내보내기는_site가_탭보다_우선이고_all은_사이트_표시를_뺀다() {
+    async fn export_prefers_site_over_tab_and_all_drops_site_label() {
         let dir = seeded();
         let ctx = dir.ctx(Some("http://127.0.0.1:1337/x"));
         let site = json!({ "site": "https://www.shop.test/cart" });
@@ -1476,8 +1489,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn export_findings_for_a_site_needs_no_tab_and_refuses_to_guess_the_scope() {
+        let dir = seeded();
+        let ctx = dir.ctx(None);
+        let report =
+            export_findings(&ctx, Some("https://www.shop.test/cart"), None, false).unwrap();
+        assert!(
+            report.starts_with("# Reversing Session Findings\n\n_site: shop.test_\n\n"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn export_findings_without_a_site_or_a_tab_is_an_error() {
+        let ctx = seeded().ctx(None);
+        assert!(export_findings(&ctx, None, None, false).is_err());
+    }
+
+    #[test]
+    fn export_findings_for_a_site_without_findings_says_so() {
+        let ctx = TempDir::new().ctx(None);
+        assert_eq!(
+            export_findings(&ctx, Some("http://127.0.0.1:1/"), None, false),
+            // A loopback address reads as `localhost`, as everywhere a scope is shown.
+            Ok("No findings recorded yet for localhost:1.".to_owned())
+        );
+    }
+
     #[tokio::test]
-    async fn 동시에_들어온_같은_엔드포인트는_하나만_저장한다() {
+    async fn stores_concurrent_same_endpoint_only_once() {
         let dir = TempDir::new();
         let ctx = Arc::new(dir.ctx(Some("https://shop.test/")));
         let workers: Vec<_> = (0..8)
@@ -1502,7 +1543,7 @@ mod tests {
     }
 
     #[test]
-    fn 목록에_없는_심각도와_분류는_상세에서는_비우고_정찰_줄에서는_undefined로_쓴다() {
+    fn unknown_severity_and_category_blank_in_details_undefined_in_recon_line() {
         // What the TypeScript rendered for this store: Array.join drops the
         // undefined label, the template literal of the recon line spells it out.
         let odd = |id: &str, status: &str, created_at: u64| {
@@ -1533,7 +1574,7 @@ mod tests {
     }
 
     #[test]
-    fn 보고서의_중복_병합_문구는_단수와_복수를_구분한다() {
+    fn report_duplicate_merge_note_distinguishes_singular_and_plural() {
         let endpoint = |id: &str, created_at: u64| {
             Finding(
                 json!({
@@ -1559,7 +1600,7 @@ mod tests {
     }
 
     #[test]
-    fn robots_차단_경로_파인딩에는_비고가_붙는다() {
+    fn robots_disallowed_path_finding_gets_note() {
         let ctx = ToolContext::for_tests();
         let patch = rever_core::traffic::RequestPatch {
             request_id: "r1".to_owned(),
@@ -1608,7 +1649,7 @@ mod tests {
     }
 
     #[test]
-    fn 캡처_없으면_robots_비고도_없다() {
+    fn no_capture_means_no_robots_note() {
         // No captured robots.txt means no claim, even for /admin paths.
         let finding = Finding(
             json!({

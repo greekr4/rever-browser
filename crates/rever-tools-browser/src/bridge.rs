@@ -142,7 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn 등록된_도구를_이름과_설명과_스키마로_나열한다() {
+    fn lists_registered_tools_with_name_description_and_schema() {
         let tools = bridge().list_mcp_tools();
         assert_eq!(
             serde_json::to_value(&tools).unwrap(),
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn 설명이_없는_도구_정보는_설명_키_없이_직렬화한다() {
+    fn serializes_tool_info_without_description_key_when_absent() {
         let info = McpToolInfo {
             name: "x".to_owned(),
             description: None,
@@ -175,7 +175,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 결과의_텍스트_조각을_줄바꿈으로_이어_돌려준다() {
+    async fn returns_result_text_parts_joined_by_newlines() {
         let ctx = ToolContext::for_tests();
         let bridge = bridge();
         let result = bridge
@@ -191,7 +191,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 도구가_알린_오류는_is_error로_전한다() {
+    async fn passes_tool_reported_error_as_is_error() {
         let ctx = ToolContext::for_tests();
         let bridge = bridge();
         let failed = bridge.call_mcp_tool(&ctx, "fails", json!({})).await;
@@ -201,7 +201,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모르는_도구는_서버와_같은_글의_오류로_답한다() {
+    async fn unknown_tool_answers_with_same_error_text_as_server() {
         let ctx = ToolContext::for_tests();
         let missing = bridge().call_mcp_tool(&ctx, "nope", json!({})).await;
         assert_eq!(
@@ -214,7 +214,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 이_크레이트의_도구도_이름으로_부른다() {
+    async fn calls_this_crates_tools_by_name_too() {
         let mut registry = ToolRegistry::default();
         crate::register(&mut registry);
         let bridge = Bridge::new(Arc::new(registry));

@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 내장_프리셋_네_개를_순서대로_보여준다() {
+    async fn lists_four_built_in_presets_in_order() {
         let ctx = ToolContext::for_tests();
         assert_eq!(list(&ctx).await, listing(&built_ins()));
         // The tool has no input schema: any arguments are accepted.
@@ -363,7 +363,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 내장_프리셋의_id는_컨텍스트마다_새로_만들고_호출_사이에는_유지된다() {
+    async fn built_in_preset_ids_are_new_per_context_and_stable_across_calls() {
         let ctx = ToolContext::for_tests();
         let first = run(&HeaderPresetList, &ctx, json!({})).await.1;
         assert_eq!(run(&HeaderPresetList, &ctx, json!({})).await.1, first);
@@ -372,7 +372,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 저장한_프리셋은_목록_끝에_붙고_헤더_순서는_보낸_그대로다() {
+    async fn saved_preset_is_appended_and_keeps_header_order_as_sent() {
         let ctx = ToolContext::for_tests();
         let args = json!({ "name": "mine", "headers": { "X-B": "2", "X-A": "1" } });
         let saved = save(&ctx, args).await;
@@ -395,7 +395,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 숫자_모양의_헤더_이름은_자바스크립트처럼_숫자_순서로_앞에_온다() {
+    async fn numeric_header_names_come_first_in_numeric_order_like_javascript() {
         let ctx = ToolContext::for_tests();
         // What node listed after saving the same JSON text.
         let args = serde_json::from_str(
@@ -413,7 +413,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 같은_이름으로_저장하면_제자리에서_바뀌고_id가_새로_생긴다() {
+    async fn saving_same_name_replaces_in_place_with_new_id() {
         let ctx = ToolContext::for_tests();
         let args = json!({ "name": "mine", "headers": { "X-B": "2" } });
         let first = save(&ctx, args).await;
@@ -430,7 +430,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 빈_이름과_빈_url_pattern도_그대로_저장한다() {
+    async fn saves_empty_name_and_empty_url_pattern_as_is() {
         let ctx = ToolContext::for_tests();
         let args = json!({ "name": "", "headers": { "k": "v" }, "urlPattern": "" });
         assert!(
@@ -444,7 +444,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 저장_인자가_틀리면_검증_오류다() {
+    async fn invalid_save_args_are_validation_error() {
         let ctx = ToolContext::for_tests();
         let (failed, text) = run(&HeaderPresetSave, &ctx, json!({})).await;
         assert!(failed);
@@ -465,7 +465,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모르는_프리셋은_적용할_수_없다() {
+    async fn cannot_apply_unknown_preset() {
         let ctx = ToolContext::for_tests();
         assert_eq!(
             run(&HeaderPresetApply, &ctx, json!({ "name": "nope" })).await,
@@ -479,7 +479,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 적용은_요청_가로채기가_없어_지원하지_않는다고_알린다() {
+    async fn apply_reports_unsupported_without_request_interception() {
         let ctx = ToolContext::for_tests();
         assert_eq!(
             run(&HeaderPresetApply, &ctx, json!({ "name": "googlebot" })).await,
@@ -490,7 +490,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 이미_적용된_프리셋은_다시_적용하지_않는다() {
+    async fn does_not_reapply_already_active_preset() {
         let ctx = ToolContext::for_tests();
         activate(&ctx, "googlebot");
         assert_eq!(
@@ -503,7 +503,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 적용되지_않은_프리셋은_끌_수_없다() {
+    async fn cannot_disable_inactive_preset() {
         let ctx = ToolContext::for_tests();
         for name in ["nope", "googlebot"] {
             assert_eq!(
@@ -523,7 +523,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 적용된_프리셋을_다시_저장하면_새_프리셋은_꺼진_상태다() {
+    async fn resaving_active_preset_leaves_new_preset_inactive() {
         let ctx = ToolContext::for_tests();
         activate(&ctx, "googlebot");
         save(&ctx, json!({ "name": "googlebot", "headers": {} })).await;

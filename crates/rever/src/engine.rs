@@ -9,14 +9,27 @@ use dpi::PhysicalSize;
 use image::RgbaImage;
 use servo::{
     ConsoleLogLevel, CookieSource, CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize,
-    EmbedderControl, EventLoopWaker, InputEvent, JSValue, PrefValue, RenderingContext, Servo,
-    ServoBuilder, ServoDelegate, SoftwareRenderingContext, Theme, UserContentManager, UserScript,
-    WebDriverCommandMsg, WebDriverFrameId, WebDriverScriptCommand, WebResourceLoad, WebView,
-    WebViewBuilder, WebViewDelegate,
+    EmbedderControl, EventLoopWaker, InputEvent, JSValue, Notification, PermissionFeature,
+    PermissionRequest, PrefValue, RenderingContext, Servo, ServoBuilder, ServoDelegate,
+    SoftwareRenderingContext, Theme, UserContentManager, UserScript, WebDriverCommandMsg,
+    WebDriverFrameId, WebDriverScriptCommand, WebResourceLoad, WebView, WebViewBuilder,
+    WebViewDelegate,
 };
 use servo_base::generic_channel;
 use servo_base::id::BrowsingContextId;
 use url::Url;
+
+/// GL hands a frame over bottom row first: put the rows `stride` bytes long upright.
+fn flip_rows(pixels: &mut [u8], stride: usize) {
+    if stride == 0 {
+        return;
+    }
+    let rows = pixels.len() / stride;
+    for row in 0..rows / 2 {
+        let (top, bottom) = pixels.split_at_mut((rows - row - 1) * stride);
+        top[row * stride..(row + 1) * stride].swap_with_slice(&mut bottom[..stride]);
+    }
+}
 
 /// `REVER_DEBUGGING_SERVER=1` starts Servo's debugging server, for the breakpoint tools.
 const DEBUGGING_SERVER_ENV: &str = "REVER_DEBUGGING_SERVER";
@@ -47,6 +60,11 @@ pub enum EngineEvent {
     Console {
         level: String,
         message: String,
+    },
+    /// A page showed a notification (it was allowed to: see [`Engine::set_notifications`]).
+    Notification {
+        title: String,
+        body: String,
     },
 }
 
@@ -135,6 +153,7 @@ struct Delegate {
     opened: Rc<RefCell<Vec<Page>>>,
     controls: Controls,
     loads: LoadHook,
+    notifications: Rc<Cell<bool>>,
 }
 
 impl Delegate {
@@ -172,6 +191,7 @@ impl WebViewDelegate for Delegate {
                 opened: self.opened.clone(),
                 controls: self.controls.clone(),
                 loads: self.loads.clone(),
+                notifications: self.notifications.clone(),
             }))
             .build();
         self.opened.borrow_mut().push(Page {
@@ -180,6 +200,8 @@ impl WebViewDelegate for Delegate {
             context,
             scripts,
             hidden: Cell::new(false),
+            #[cfg(target_os = "macos")]
+            shown: Default::default(),
         });
         self.push(EngineEvent::Opened(id));
     }
@@ -211,6 +233,27 @@ impl WebViewDelegate for Delegate {
 
     fn notify_url_changed(&self, _: WebView, url: Url) {
         self.push(EngineEvent::Url(self.tab, url.into()));
+    }
+
+    // Only the notification permission is answered here; any other request is dropped,
+    // which denies it, as before.
+    fn request_permission(&self, _: WebView, request: PermissionRequest) {
+        if matches!(request.feature(), PermissionFeature::Notifications) {
+            if self.notifications.get() {
+                request.allow();
+            } else {
+                request.deny();
+            }
+        }
+    }
+
+    fn show_notification(&self, _: WebView, notification: Notification) {
+        if self.notifications.get() {
+            self.push(EngineEvent::Notification {
+                title: notification.title,
+                body: notification.body,
+            });
+        }
     }
 
     fn show_console_message(&self, _: WebView, level: ConsoleLogLevel, message: String) {
@@ -260,6 +303,26 @@ struct Page {
     scripts: Rc<UserContentManager>,
     /// Hidden from painting: Servo stops its animations and throttles its timers.
     hidden: Cell<bool>,
+    /// Frames handed to the window as they are, newest last. Kept until the window can
+    /// no longer be drawing them, then given back to the swap chain to draw in again.
+    #[cfg(target_os = "macos")]
+    shown: std::cell::RefCell<std::collections::VecDeque<surfman::Surface>>,
+}
+
+/// How many frames a page keeps for the window: the one shown, and the ones the GPU
+/// may still be drawing from. Given back sooner, the next frame is drawn into a picture
+/// that is on screen.
+#[cfg(target_os = "macos")]
+const SHOWN_FRAMES: usize = 3;
+
+#[cfg(target_os = "macos")]
+impl Drop for Page {
+    // A surfman surface panics when dropped: the swap chain destroys what it is given back.
+    fn drop(&mut self) {
+        for surface in self.shown.get_mut().drain(..) {
+            self.context.recycle_presented(surface);
+        }
+    }
 }
 
 pub struct Engine {
@@ -273,6 +336,8 @@ pub struct Engine {
     opened: Rc<RefCell<Vec<Page>>>,
     controls: Controls,
     loads: LoadHook,
+    /// Pages may show notifications (the menu's switch).
+    notifications: Rc<Cell<bool>>,
     /// What the engine called itself at start, to go back to from mobile mode.
     desktop_user_agent: String,
     /// Init scripts by the id they were handed out under: Servo removes one only
@@ -301,6 +366,9 @@ impl Engine {
         let _ = std::fs::create_dir_all(&profile_dir);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let proxy = crate::profile_windows::engine_proxy().unwrap_or_default();
+        // `mask-image` parses only with this on; icon sets (Wikipedia's among them) draw
+        // every icon as a colored box masked by an SVG, a black square without it.
+        stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
         let servo = ServoBuilder::default()
             // Where Servo reads and writes cookie_jar.json, so logins survive a restart.
             .opts(servo::Opts {
@@ -320,6 +388,9 @@ impl Engine {
                 // Variable fonts (one file for every weight, as next/font ships them):
                 // without this every weight is drawn at the font's default.
                 layout_css_font_variations_enabled: true,
+                // The Notification API, off in Servo by default. Whether a page may show
+                // one is the app's switch, which answers its permission request.
+                dom_notification_enabled: true,
                 // Servo keeps the last 20 documents of every tab alive for an instant
                 // "back", and as many ahead: a tab that had walked through news sites
                 // held 16GB. None is kept: going back loads the page again.
@@ -358,6 +429,7 @@ impl Engine {
             opened: Rc::default(),
             controls: Rc::default(),
             loads: Rc::default(),
+            notifications: Rc::default(),
             desktop_user_agent: servo::prefs::get().user_agent.clone(),
             init_scripts: Vec::new(),
             next_script: 1,
@@ -406,6 +478,7 @@ impl Engine {
                 opened: self.opened.clone(),
                 controls: self.controls.clone(),
                 loads: self.loads.clone(),
+                notifications: self.notifications.clone(),
             }))
             .build();
         webview.notify_theme_change(page_theme(self.dark));
@@ -415,6 +488,8 @@ impl Engine {
             context,
             scripts,
             hidden: Cell::new(false),
+            #[cfg(target_os = "macos")]
+            shown: Default::default(),
         });
         Ok(())
     }
@@ -541,6 +616,69 @@ impl Engine {
         image
     }
 
+    /// The tab's frame in the byte order GPUI paints (BGRA, in an `RgbaImage`). Read that
+    /// way from the GPU: the framebuffer is BGRA on macOS, so asking for RGBA made the
+    /// driver convert every pixel and the app convert it back. Those two were the top of
+    /// a profile taken while scrolling.
+    pub fn frame_bgra(&self, id: TabId) -> Option<RgbaImage> {
+        let page = self.page(id)?;
+        page.webview.paint();
+        let size = page.context.size();
+        page.context.make_current().ok()?;
+        // Binds the surface's framebuffer, which is what is read.
+        page.context.prepare_for_rendering();
+        let gl = page.context.gleam_gl_api();
+        // Servo's own readback does this for an OSMesa bug; kept to read the same way.
+        gl.bind_vertex_array(0);
+        let mut pixels = gl.read_pixels(
+            0,
+            0,
+            size.width as i32,
+            size.height as i32,
+            gleam::gl::BGRA,
+            gleam::gl::UNSIGNED_INT_8_8_8_8_REV,
+        );
+        page.context.present();
+        flip_rows(&mut pixels, size.width as usize * 4);
+        RgbaImage::from_raw(size.width, size.height, pixels)
+    }
+
+    /// The tab's next frame as the GPU drew it, for the window to draw without a copy:
+    /// reading it back and uploading it again took a third of the main thread on a page
+    /// that animates.
+    #[cfg(target_os = "macos")]
+    pub fn frame_surface(&self, id: TabId) -> Option<core_video::pixel_buffer::CVPixelBuffer> {
+        use core_foundation::base::TCFType as _;
+        let page = self.page(id)?;
+        page.webview.paint();
+        page.context.present();
+        let surface = page.context.take_presented()?;
+        let native = page.context.native_surface(&surface);
+        let mut buffer = std::ptr::null_mut();
+        // SAFETY: the IOSurface is retained by `native` for the call; the pixel buffer
+        // retains it from then on.
+        let status = unsafe {
+            core_video::pixel_buffer_io_surface::CVPixelBufferCreateWithIOSurface(
+                std::ptr::null(),
+                objc2_core_foundation::CFRetained::as_ptr(&native.0).as_ptr() as _,
+                std::ptr::null(),
+                &mut buffer,
+            )
+        };
+        let mut shown = page.shown.borrow_mut();
+        shown.push_back(surface);
+        while shown.len() > SHOWN_FRAMES {
+            if let Some(old) = shown.pop_front() {
+                page.context.recycle_presented(old);
+            }
+        }
+        (status == core_video::r#return::kCVReturnSuccess)
+            // SAFETY: a pixel buffer the call created, owned from here on.
+            .then(|| unsafe {
+                core_video::pixel_buffer::CVPixelBuffer::wrap_under_create_rule(buffer)
+            })
+    }
+
     /// The cookies sent to `url`, HTTP-only ones included.
     pub fn cookies(&self, url: Url) -> Vec<cookie::Cookie<'static>> {
         self.servo
@@ -589,6 +727,22 @@ impl Engine {
     /// Device pixels per CSS pixel.
     pub fn scale(&self) -> f32 {
         self.scale
+    }
+
+    /// Follow the window to a screen with a different backing scale factor. Updates the
+    /// HiDPI scale on every live page so Servo lays out and hit-tests at the screen's
+    /// real device-pixel ratio; without this a window opened on (or moved to) a screen
+    /// of a different scale laid out at the old ratio, so the page looked shrunk and
+    /// clicks landed off the pointer. New pages already open at [`Engine::scale`].
+    pub fn set_scale(&mut self, scale: f32) {
+        if self.scale == scale {
+            return;
+        }
+        self.scale = scale;
+        for page in &self.pages {
+            page.webview
+                .set_hidpi_scale_factor(euclid::Scale::new(scale));
+        }
     }
 
     pub fn size(&self, id: TabId) -> Option<PhysicalSize<u32>> {
@@ -652,6 +806,11 @@ impl Engine {
 
     /// Tell every page, and the ones opened later, whether the color scheme is dark, so
     /// `prefers-color-scheme` follows the app's theme as it follows the OS in Chrome.
+    /// Let pages ask for and show notifications, or not.
+    pub fn set_notifications(&self, on: bool) {
+        self.notifications.set(on);
+    }
+
     pub fn set_dark(&mut self, dark: bool) {
         if self.dark == dark {
             return;
@@ -830,7 +989,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 디버깅_서버는_요청할_때만_켠다() {
+    fn flips_upside_down_frame_row_by_row() {
+        // 한 줄에 2바이트씩 세 줄: GL은 아래 줄부터 준다.
+        let mut pixels = vec![5, 6, 3, 4, 1, 2];
+        flip_rows(&mut pixels, 2);
+        assert_eq!(pixels, [1, 2, 3, 4, 5, 6]);
+        let mut even = vec![3, 4, 1, 2];
+        flip_rows(&mut even, 2);
+        assert_eq!(even, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn debugging_server_starts_only_on_request() {
         assert!(!debugging_server_wanted(None));
         assert!(!debugging_server_wanted(Some("")));
         assert!(!debugging_server_wanted(Some("0")));
@@ -838,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn 프로필의_ua와_플랫폼_토큰은_서로_맞는다() {
+    fn profile_ua_and_platform_token_match() {
         // 테이블이 존재하는 이유가 이 정합성이다: UA 문자열 안의 플랫폼 토큰이
         // platform 필드(실제 크롬이 같은 UA에서 내는 navigator.platform)와 어긋나면
         // 지문 불일치가 탐지의 단서가 된다.
@@ -858,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn 프로필의_크롬_버전과_스킨은_정합한다() {
+    fn profile_chrome_version_and_skin_are_consistent() {
         // Chrome 버전 토큰은 하나뿐이어야 하고 Safari 토큰은 항상 마지막에 온다:
         // 실제 크롬 UA의 고정 형태다.
         for profile in USER_AGENT_PROFILES {

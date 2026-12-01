@@ -219,7 +219,7 @@ mod tests {
     // ── readClaudeLogin ──
 
     #[test]
-    fn 유효한_액세스_토큰이면_로그인으로_본다() {
+    fn valid_access_token_counts_as_logged_in() {
         assert_eq!(
             read_claude_login(&claude_blob(&[]), NOW),
             logged_in(Some("max"))
@@ -227,13 +227,13 @@ mod tests {
     }
 
     #[test]
-    fn 액세스_토큰이_만료돼도_리프레시_토큰이_살아있으면_로그인이다() {
+    fn logged_in_when_access_token_expired_but_refresh_token_alive() {
         let raw = claude_blob(&[("expiresAt", Some(json!(NOW - HOUR)))]);
         assert_eq!(read_claude_login(&raw, NOW), logged_in(Some("max")));
     }
 
     #[test]
-    fn 두_토큰이_모두_만료되면_로그인이_아니다() {
+    fn not_logged_in_when_both_tokens_expired() {
         let raw = claude_blob(&[
             ("expiresAt", Some(json!(NOW - HOUR))),
             ("refreshTokenExpiresAt", Some(json!(NOW - HOUR))),
@@ -242,31 +242,31 @@ mod tests {
     }
 
     #[test]
-    fn 만료_시각이_없으면_토큰_존재만으로_판단한다() {
+    fn without_expiry_judges_by_token_presence_alone() {
         let raw = claude_blob(&[("expiresAt", None), ("refreshTokenExpiresAt", None)]);
         assert!(read_claude_login(&raw, NOW).logged_in);
     }
 
     #[test]
-    fn subscription_type이_없으면_plan은_null이다() {
+    fn plan_is_null_without_subscription_type() {
         let raw = claude_blob(&[("subscriptionType", None)]);
         assert_eq!(read_claude_login(&raw, NOW), logged_in(None));
     }
 
     #[test]
-    fn 액세스_토큰이_비었으면_로그인이_아니다() {
+    fn not_logged_in_when_access_token_empty() {
         let raw = claude_blob(&[("accessToken", Some(json!("")))]);
         assert!(!read_claude_login(&raw, NOW).logged_in);
     }
 
     #[test]
-    fn claude_ai_oauth_키가_없으면_로그인이_아니다() {
+    fn not_logged_in_without_claude_ai_oauth_key() {
         let raw = json!({ "mcpOAuth": {} }).to_string();
         assert!(!read_claude_login(&raw, NOW).logged_in);
     }
 
     #[test]
-    fn claude_json이_깨졌으면_던지지_않고_로그인_아님으로_처리한다() {
+    fn broken_claude_json_is_not_logged_in_without_throwing() {
         assert_eq!(read_claude_login("not json", NOW), LoginInfo::NO_LOGIN);
         assert_eq!(read_claude_login("", NOW), LoginInfo::NO_LOGIN);
     }
@@ -274,7 +274,7 @@ mod tests {
     // ── readCodexLogin ──
 
     #[test]
-    fn chatgpt_토큰이_있으면_로그인이다() {
+    fn logged_in_with_chatgpt_tokens() {
         let raw = json!({
             "auth_mode": "chatgpt",
             "OPENAI_API_KEY": null,
@@ -285,27 +285,27 @@ mod tests {
     }
 
     #[test]
-    fn api_키만_있어도_로그인이다() {
+    fn api_key_alone_is_logged_in() {
         let raw = json!({ "OPENAI_API_KEY": "sk-x", "tokens": null }).to_string();
         assert_eq!(read_codex_login(&raw), logged_in(Some("api-key")));
     }
 
     #[test]
-    fn 토큰도_키도_없으면_로그인이_아니다() {
+    fn not_logged_in_without_tokens_or_key() {
         let raw =
             json!({ "auth_mode": "chatgpt", "OPENAI_API_KEY": null, "tokens": {} }).to_string();
         assert_eq!(read_codex_login(&raw), LoginInfo::NO_LOGIN);
     }
 
     #[test]
-    fn codex_json이_깨졌으면_던지지_않고_로그인_아님으로_처리한다() {
+    fn broken_codex_json_is_not_logged_in_without_throwing() {
         assert_eq!(read_codex_login("{{"), LoginInfo::NO_LOGIN);
     }
 
     // ── not covered by the TypeScript tests ──
 
     #[test]
-    fn 만료_시각과_같은_순간은_만료로_본다() {
+    fn instant_equal_to_expiry_counts_as_expired() {
         let raw = claude_blob(&[("expiresAt", Some(json!(NOW)))]);
         // Access token just expired, refresh token alive.
         assert!(read_claude_login(&raw, NOW).logged_in);
@@ -322,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn 액세스_토큰이_만료됐는데_리프레시_토큰이_없으면_로그인이_아니다() {
+    fn not_logged_in_when_access_token_expired_and_no_refresh_token() {
         let raw = claude_blob(&[
             ("expiresAt", Some(json!(NOW - HOUR))),
             ("refreshToken", None),
@@ -337,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn 타입이_맞지_않는_필드는_없는_것으로_본다() {
+    fn field_of_wrong_type_counts_as_missing() {
         // A numeric token is not a token; a string expiry is "no expiry".
         let raw = claude_blob(&[("accessToken", Some(json!(12345)))]);
         assert!(!read_claude_login(&raw, NOW).logged_in);
@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn 객체가_아닌_json도_던지지_않는다() {
+    fn non_object_json_does_not_throw() {
         for raw in [
             "null",
             "5",
@@ -377,13 +377,13 @@ mod tests {
     }
 
     #[test]
-    fn codex_토큰이_있는데_auth_mode가_없으면_plan은_null이다() {
+    fn plan_is_null_when_codex_tokens_exist_without_auth_mode() {
         let raw = json!({ "tokens": { "access_token": "at" }, "OPENAI_API_KEY": "sk-x" });
         assert_eq!(read_codex_login(&raw.to_string()), logged_in(None));
     }
 
     #[test]
-    fn 읽지_못한_자격_증명은_로그인_아님이다() {
+    fn unreadable_credentials_are_not_logged_in() {
         let codex = json!({ "OPENAI_API_KEY": "sk-x" }).to_string();
         let logins = logins_from_blobs(None, Some(&codex), NOW);
         assert_eq!(logins.claude_code, LoginInfo::NO_LOGIN);
@@ -402,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn 직렬화하면_타입스크립트와_같은_필드_이름을_쓴다() {
+    fn serializes_with_same_field_names_as_typescript() {
         let logins = logins_from_blobs(Some(&claude_blob(&[])), None, NOW);
         assert_eq!(
             serde_json::to_value(&logins).ok(),
@@ -418,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn 파일이_없으면_none이고_utf8이_아닌_바이트는_대체_문자로_읽는다() {
+    fn missing_file_is_none_and_non_utf8_bytes_read_as_replacement_char() {
         let dir = crate::test_support::TempDir::new("agent-login");
         assert_eq!(read_file_or_none(&dir.path().join("missing.json")), None);
         let file = dir.path().join("auth.json");

@@ -90,7 +90,7 @@ mod tests {
     // ── shellSafeSpawn ──
 
     #[test]
-    fn posix_실행은_그대로_둔다() {
+    fn leaves_posix_spawn_unchanged() {
         assert_eq!(
             shell_safe_spawn("claude", &["--setting-sources", ""], false),
             SpawnPlan {
@@ -102,7 +102,7 @@ mod tests {
     }
 
     #[test]
-    fn windows에서_빈_인자를_따옴표_쌍으로_남긴다() {
+    fn on_windows_keeps_empty_arg_as_quote_pair() {
         assert_eq!(quote_cmd_arg(""), "^\"^\"");
         assert_eq!(
             shell_safe_spawn(
@@ -120,7 +120,7 @@ mod tests {
     }
 
     #[test]
-    fn 포함된_따옴표와_끝의_백슬래시를_msvcrt_규칙대로_이스케이프한다() {
+    fn escapes_inner_quotes_and_trailing_backslash_per_msvcrt_rules() {
         assert_eq!(quote_cmd_arg("a\"b"), "^\"a\\^\"b^\"");
         assert_eq!(quote_cmd_arg("dir\\"), "^\"dir\\\\^\"");
     }
@@ -211,14 +211,14 @@ mod tests {
         }
 
         #[test]
-        fn exe에_모든_인자를_그대로_넘긴다() {
+        fn passes_all_args_unchanged_to_exe() {
             let fixture = Fixture::new("exe");
             let args = args();
             assert_eq!(run(fixture.echo.to_str().unwrap(), &args), args);
         }
 
         #[test]
-        fn npm식_cmd_shim을_거쳐도_모든_인자를_그대로_넘긴다() {
+        fn passes_all_args_unchanged_through_npm_style_cmd_shim() {
             let fixture = Fixture::new("shim");
             // Same shape as the shim npm writes for a global CLI.
             let shim = fixture.dir.join("echo argv.cmd");

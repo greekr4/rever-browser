@@ -29,14 +29,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 처음에는_대기_중인_초안이_없다() {
+    fn starts_with_no_pending_draft() {
         let mut draft = ChatDraft::new();
         assert_eq!(draft.pending(), None);
         assert_eq!(draft.consume(), None);
     }
 
     #[test]
-    fn consume은_초안을_한_번만_돌려준다() {
+    fn consume_returns_draft_only_once() {
         let mut draft = ChatDraft::new();
         draft.push("explain this request");
         assert_eq!(draft.pending(), Some("explain this request"));
@@ -45,7 +45,7 @@ mod tests {
     }
 
     #[test]
-    fn 다시_push하면_이전_초안을_덮어쓴다() {
+    fn push_again_overwrites_previous_draft() {
         let mut draft = ChatDraft::new();
         draft.push("first");
         draft.push("second");
@@ -53,7 +53,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_문자열_초안도_초안으로_돌려준다() {
+    fn returns_empty_string_draft_as_a_draft() {
         let mut draft = ChatDraft::new();
         draft.push("");
         assert_eq!(draft.consume().as_deref(), Some(""));

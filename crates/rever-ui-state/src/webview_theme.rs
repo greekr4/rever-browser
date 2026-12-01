@@ -111,7 +111,7 @@ mod tests {
     use crate::storage::MemoryStorage;
 
     #[test]
-    fn origin_from_url은_http와_https의_origin만_돌려준다() {
+    fn origin_from_url_returns_origin_only_for_http_and_https() {
         assert_eq!(
             origin_from_url("https://example.com/a/b?c=1#d").as_deref(),
             Some("https://example.com")
@@ -147,7 +147,7 @@ mod tests {
     }
 
     #[test]
-    fn origin_from_url은_다른_스킴과_잘못된_url에_none을_돌려준다() {
+    fn origin_from_url_returns_none_for_other_schemes_and_invalid_urls() {
         for url in [
             "about:blank",
             "file:///tmp/a.html",
@@ -162,19 +162,19 @@ mod tests {
     }
 
     #[test]
-    fn http로_시작하는_비표준_스킴은_불투명_origin_null이_된다() {
+    fn nonstandard_scheme_starting_with_http_gets_opaque_null_origin() {
         // new URL('httpx://foo').origin === 'null'
         assert_eq!(origin_from_url("httpx://foo").as_deref(), Some("null"));
     }
 
     #[test]
-    fn 설정이_없는_origin은_auto다() {
+    fn origin_without_setting_is_auto() {
         let store = WebviewThemeStore::load(&MemoryStorage::new());
         assert_eq!(store.get("https://a.test"), WebviewTheme::Auto);
     }
 
     #[test]
-    fn set은_origin별로_저장하고_auto는_항목을_지운다() {
+    fn set_saves_per_origin_and_auto_removes_the_entry() {
         let storage = MemoryStorage::new();
         let mut store = WebviewThemeStore::load(&storage);
         store
@@ -203,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn cycle은_auto_light_dark_순서로_돌고_새_테마를_돌려준다() {
+    fn cycle_goes_auto_light_dark_and_returns_new_theme() {
         let storage = MemoryStorage::new();
         let mut store = WebviewThemeStore::load(&storage);
         let origin = "https://a.test";
@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn 읽을_수_없는_저장_항목은_건너뛴다() {
+    fn skips_unreadable_saved_entries() {
         let storage = MemoryStorage::new();
         storage
             .set(
@@ -242,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn auto는_os가_아니라_앱_테마를_따른다() {
+    fn auto_follows_app_theme_not_os() {
         // App in light mode on a dark OS: the site stays light.
         assert_eq!(
             resolve_webview_theme(WebviewTheme::Auto, ThemeMode::Light, true),

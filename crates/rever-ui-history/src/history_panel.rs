@@ -705,7 +705,7 @@ mod tests {
     // ── filter_entries ──────────────────────────────────────────────────────
 
     #[test]
-    fn 검색어가_없으면_최근_방문부터_모두_보여준다() {
+    fn shows_all_entries_newest_visit_first_without_query() {
         let entries = [
             entry("a", "https://a.test/", "A", 10),
             entry("c", "https://c.test/", "C", 30),
@@ -717,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn 방문_시각이_같으면_원래_순서를_지킨다() {
+    fn keeps_original_order_for_equal_visit_times() {
         let entries = [
             entry("a", "u", "", 5),
             entry("b", "u", "", 5),
@@ -728,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn url이나_제목에_검색어가_있으면_대소문자_구분_없이_찾는다() {
+    fn matches_query_in_url_or_title_case_insensitively() {
         let entries = [
             entry("a", "https://GitHub.com/rust-lang", "Rust", 1),
             entry("b", "https://example.com/", "GitHub mirror", 2),
@@ -740,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn 검색어_앞뒤_공백은_무시한다() {
+    fn ignores_leading_and_trailing_query_whitespace() {
         let entries = [entry("a", "https://a.test/", "한글 제목", 1)];
         assert_eq!(ids(&filter_entries(&entries, "  한글  ")), ["a"]);
         // 가운데 공백은 검색어의 일부다.
@@ -748,14 +748,14 @@ mod tests {
     }
 
     #[test]
-    fn 맞는_항목이_없으면_빈_목록이다() {
+    fn empty_list_when_nothing_matches() {
         let entries = [entry("a", "https://a.test/", "A", 1)];
         assert!(filter_entries(&entries, "zzz").is_empty());
         assert!(filter_entries(&[], "a").is_empty());
     }
 
     #[test]
-    fn 공백_다듬기는_자바스크립트_trim과_같다() {
+    fn whitespace_trim_matches_javascript_trim() {
         // U+FEFF는 JS에서만 공백이고, U+0085는 Rust에서만 공백이다.
         assert_eq!(js_trim("\u{feff} a b \u{3000}\n"), "a b");
         assert_eq!(js_trim("\u{85}a\u{85}"), "\u{85}a\u{85}");
@@ -765,7 +765,7 @@ mod tests {
     // ── day_label, time_label ───────────────────────────────────────────────
 
     #[test]
-    fn 같은_날이면_today다() {
+    fn same_day_is_today() {
         let now = at(2026, 11, 13, 10, 0);
         assert_eq!(day_label(at(2026, 11, 13, 0, 0), now, &kst()), "Today");
         assert_eq!(day_label(at(2026, 11, 13, 23, 59), now, &kst()), "Today");
@@ -773,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn 하루_전_날짜면_yesterday다() {
+    fn previous_date_is_yesterday() {
         let now = at(2026, 11, 13, 10, 0);
         assert_eq!(
             day_label(at(2026, 11, 12, 23, 59), now, &kst()),
@@ -789,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn 그보다_오래되면_날짜를_쓴다() {
+    fn older_dates_are_written_as_the_date() {
         let now = at(2026, 11, 13, 10, 0);
         assert_eq!(
             day_label(at(2026, 11, 11, 15, 0), now, &kst()),
@@ -799,14 +799,14 @@ mod tests {
     }
 
     #[test]
-    fn 날짜는_utc_기준이라_현지_날짜와_하루_다를_수_있다() {
+    fn date_is_utc_so_it_may_differ_from_local_date_by_a_day() {
         // toISOString은 UTC다: 서울 11일 08:00은 UTC로 10일 23:00.
         let now = at(2026, 11, 13, 10, 0);
         assert_eq!(day_label(at(2026, 11, 11, 8, 0), now, &kst()), "2026-11-10");
     }
 
     #[test]
-    fn today와_yesterday는_현지_달력으로_가린다() {
+    fn today_and_yesterday_are_decided_by_local_calendar() {
         // 서울 13일 00:30은 UTC로 12일이지만 현지로는 오늘이다.
         let now = at(2026, 11, 13, 0, 45);
         assert_eq!(day_label(at(2026, 11, 13, 0, 30), now, &kst()), "Today");
@@ -820,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn 미래의_날짜는_날짜로_쓴다() {
+    fn future_dates_are_written_as_the_date() {
         let now = at(2026, 11, 13, 10, 0);
         assert_eq!(
             day_label(at(2026, 11, 14, 12, 0), now, &kst()),
@@ -829,19 +829,19 @@ mod tests {
     }
 
     #[test]
-    fn 만_년_이후는_toisostring처럼_열_글자만_남는다() {
+    fn years_from_10000_keep_ten_chars_like_toisostring() {
         // new Date(253402300800000).toISOString().slice(0, 10) === "+010000-01"
         assert_eq!(day_label(253_402_300_800_000, 0, &Utc), "+010000-01");
     }
 
     #[test]
-    fn 표현할_수_없는_시각은_invalid_date로_쓴다() {
+    fn unrepresentable_time_is_written_as_invalid_date() {
         assert_eq!(day_label(u64::MAX, 0, &Utc), "Invalid Date");
         assert_eq!(time_label(u64::MAX, &Utc), "Inval");
     }
 
     #[test]
-    fn 시각은_현지_24시간제_시분이다() {
+    fn time_is_local_24_hour_hours_and_minutes() {
         assert_eq!(time_label(at(2026, 11, 13, 9, 5), &kst()), "09:05");
         assert_eq!(time_label(at(2026, 11, 13, 23, 59), &kst()), "23:59");
         // 같은 순간을 UTC로 보면 9시간 이르다.
@@ -851,7 +851,7 @@ mod tests {
     // ── group_by_day ────────────────────────────────────────────────────────
 
     #[test]
-    fn 날짜_라벨이_같은_이웃끼리_묶는다() {
+    fn groups_neighbours_with_same_date_label() {
         let now = at(2026, 11, 13, 10, 0);
         let entries = [
             entry("old", "u", "", at(2026, 11, 10, 12, 0)),
@@ -883,14 +883,14 @@ mod tests {
     }
 
     #[test]
-    fn 항목이_없으면_묶음도_없다() {
+    fn no_groups_without_entries() {
         assert!(group_by_day(&[], 0, &Utc).is_empty());
     }
 
     // ── hostname, title, favicon ────────────────────────────────────────────
 
     #[test]
-    fn 호스트_이름을_뽑고_url이_아니면_그대로_돌려준다() {
+    fn extracts_hostname_and_returns_non_url_as_is() {
         assert_eq!(
             hostname_of("https://www.example.com:8443/a?b#c"),
             "www.example.com"
@@ -905,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트가_없는_url의_호스트_이름은_빈_문자열이다() {
+    fn hostname_of_url_without_host_is_empty_string() {
         // new URL('about:blank').hostname === ''
         assert_eq!(hostname_of("about:blank"), "");
         assert_eq!(hostname_of("file:///tmp/a.html"), "");
@@ -913,7 +913,7 @@ mod tests {
     }
 
     #[test]
-    fn 제목이_없으면_호스트_이름을_보여준다() {
+    fn shows_hostname_without_title() {
         assert_eq!(
             display_title(&entry("a", "https://a.test/x", "제목", 1)),
             "제목"
@@ -927,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn 파비콘은_호스트가_있을_때만_요청한다() {
+    fn requests_favicon_only_when_there_is_a_host() {
         assert_eq!(
             favicon_host("https://github.com/x"),
             Some("github.com".to_string())
@@ -938,7 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_파비콘은_폴더_안의_호스트_이름_파일이다() {
+    fn saved_favicon_is_hostname_file_inside_folder() {
         let dir = Path::new("/data/favicons");
         assert_eq!(
             favicon_file_in(dir, "github.com"),
@@ -951,7 +951,7 @@ mod tests {
     }
 
     #[test]
-    fn 파비콘_주소는_구글_s2에_호스트와_크기_32를_넘긴다() {
+    fn favicon_url_passes_host_and_size_32_to_google_s2() {
         assert_eq!(
             favicon_url("github.com"),
             "https://www.google.com/s2/favicons?domain=github.com&sz=32"
@@ -959,7 +959,7 @@ mod tests {
     }
 
     #[test]
-    fn 한_줄_자리의_줄바꿈은_공백으로_바꾼다() {
+    fn turns_newlines_into_spaces_in_single_line_slots() {
         assert_eq!(single_line("a\nb\r\nc"), "a b  c");
         assert_eq!(single_line("plain"), "plain");
     }
@@ -967,14 +967,14 @@ mod tests {
     // ── count, empty ────────────────────────────────────────────────────────
 
     #[test]
-    fn 개수_라벨은_숫자와_entries다() {
+    fn count_label_is_number_and_entries() {
         assert_eq!(count_label(0), "0 entries");
         assert_eq!(count_label(1), "1 entries");
         assert_eq!(count_label(1000), "1000 entries");
     }
 
     #[test]
-    fn 빈_목록_문구는_기록이_없을_때와_검색_결과가_없을_때가_다르다() {
+    fn empty_message_differs_for_no_history_and_no_matches() {
         assert_eq!(
             empty_message(0, 0),
             Some("No history yet — navigate somewhere to start.")
@@ -986,7 +986,7 @@ mod tests {
     // ── rows on screen ──────────────────────────────────────────────────────
 
     #[test]
-    fn 묶음을_헤더와_항목의_한_줄_목록으로_편다() {
+    fn flattens_groups_into_one_list_of_headers_and_entries() {
         let (a, b, c) = (
             entry("a", "u", "", 3),
             entry("b", "u", "", 2),
@@ -1029,7 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn 짧은_목록은_모든_줄을_그린다() {
+    fn short_list_draws_all_rows() {
         let entries = many(3);
         let rows = long_list(&entries);
         assert_eq!(
@@ -1043,7 +1043,7 @@ mod tests {
     }
 
     #[test]
-    fn 긴_목록은_화면_근처의_줄만_그리고_나머지는_여백으로_둔다() {
+    fn long_list_draws_only_rows_near_view_and_pads_the_rest() {
         let entries = many(100);
         let rows = long_list(&entries);
         let total = HEADER_HEIGHT + 100.0 * ROW_HEIGHT;
@@ -1060,7 +1060,7 @@ mod tests {
     }
 
     #[test]
-    fn 맨_위에서는_위_여백이_없고_맨_아래에서는_아래_여백이_없다() {
+    fn no_top_pad_at_the_top_and_no_bottom_pad_at_the_bottom() {
         let entries = many(100);
         let rows = long_list(&entries);
         let top = visible_rows(&rows, 0.0, 400.0);
@@ -1075,7 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_목록이나_범위_밖_스크롤에서는_그릴_줄이_없다() {
+    fn no_rows_to_draw_for_empty_list_or_out_of_range_scroll() {
         assert_eq!(
             visible_rows(&[], 0.0, 400.0),
             VisibleRows {
@@ -1092,7 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn 스크롤_위치는_내용_범위_안으로_맞춘다() {
+    fn clamps_scroll_position_to_content_range() {
         assert_eq!(clamp_scroll(50.0, 1000.0, 400.0), 50.0);
         assert_eq!(clamp_scroll(900.0, 1000.0, 400.0), 600.0);
         assert_eq!(clamp_scroll(-5.0, 1000.0, 400.0), 0.0);
@@ -1101,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn 맨_위_묶음의_헤더가_고정된다() {
+    fn top_group_header_is_pinned() {
         // 높이: 헤더 0..21, 항목 21..67, 67..113, 헤더 113..134, 항목 134..180
         let (a, b, c) = (
             entry("a", "u", "", 3),
@@ -1135,7 +1135,7 @@ mod tests {
     }
 
     #[test]
-    fn 다음_묶음이_올라오면_고정된_헤더가_밀려_올라간다() {
+    fn next_group_pushes_pinned_header_up() {
         let (a, b, c) = (
             entry("a", "u", "", 3),
             entry("b", "u", "", 2),
@@ -1163,7 +1163,7 @@ mod tests {
     }
 
     #[test]
-    fn 줄_높이는_크롬이_그리는_것과_같다() {
+    fn row_heights_match_what_chrome_draws() {
         // 헤드리스 Chrome에서 잰 값: 헤더 21px, 항목 46px.
         assert_eq!(Row::Header("Today").height(), 21.0);
         assert_eq!(
@@ -1179,7 +1179,7 @@ mod tests {
     }
 
     #[test]
-    fn 보여줄_제목이_없는_항목은_한_줄만큼_낮다() {
+    fn entry_without_title_to_show_is_one_line_shorter() {
         // 제목도 호스트도 없으면 빈 제목 <div>가 줄을 차지하지 않는다: Chrome에서 30px.
         let blank = entry("a", "about:blank", "", 2);
         let empty = entry("b", "", "", 1);
@@ -1202,7 +1202,7 @@ mod tests {
     }
 
     #[test]
-    fn 줄이_없으면_고정할_헤더도_없다() {
+    fn no_header_to_pin_without_rows() {
         assert_eq!(sticky_header(&[], 0.0), None);
     }
 }
@@ -1256,7 +1256,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 항목을_누르면_그_url을_열어_달라고_알린다(cx: &mut TestAppContext) {
+    fn clicking_entry_requests_opening_its_url(cx: &mut TestAppContext) {
         let (_, panel, cx) = open(&["https://a.test/", "https://b.test/"], cx);
         let mut opened = cx.events::<OpenUrl, _>(&panel);
         // Row 0 is the "Today" header; rows 1 and 2 are the entries, newest first.
@@ -1274,9 +1274,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 스크롤하면_고정된_헤더가_밑에_깔린_항목의_클릭을_막는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn after_scroll_pinned_header_blocks_clicks_on_entry_beneath(cx: &mut TestAppContext) {
         let urls: Vec<String> = (0..60).map(|n| format!("https://a.test/{n}")).collect();
         let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
         let (_, panel, cx) = open(&urls, cx);
@@ -1307,7 +1305,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 긴_기록도_화면_근처의_줄만_그린다(cx: &mut TestAppContext) {
+    fn long_history_draws_only_rows_near_view(cx: &mut TestAppContext) {
         let urls: Vec<String> = (0..1000).map(|n| format!("https://a.test/{n}")).collect();
         let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
         let (_, _, cx) = open(&urls, cx);
@@ -1317,7 +1315,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 줄의_크기는_정해_둔_높이와_같다(cx: &mut TestAppContext) {
+    fn row_size_matches_set_height(cx: &mut TestAppContext) {
         // The windowing and the pinned header are computed from these two heights.
         let (_, _, cx) = open(&["https://a.test/", "https://b.test/"], cx);
         let first = cx.debug_bounds("history-row-1").unwrap();
@@ -1329,7 +1327,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 제목_줄이_없는_항목은_화면에서도_30px다(cx: &mut TestAppContext) {
+    fn entry_without_title_line_is_30px_on_screen_too(cx: &mut TestAppContext) {
         let mut store = HistoryStore::new(Box::new(MemoryStorage::default()));
         let now = now_ms();
         for (age, url) in [
@@ -1358,7 +1356,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 검색어를_입력하면_맞는_항목만_남는다(cx: &mut TestAppContext) {
+    fn typing_query_leaves_only_matching_entries(cx: &mut TestAppContext) {
         let (_, panel, cx) = open(&["https://a.test/", "https://b.test/"], cx);
         let mut opened = cx.events::<OpenUrl, _>(&panel);
         click("history-filter", cx);
@@ -1378,7 +1376,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn clear는_확인을_받은_뒤에만_기록을_비운다(cx: &mut TestAppContext) {
+    fn clear_empties_history_only_after_confirmation(cx: &mut TestAppContext) {
         let (store, panel, cx) = open(&["https://a.test/", "https://b.test/"], cx);
         let mut opened = cx.events::<OpenUrl, _>(&panel);
         click("history-clear", cx);
@@ -1402,14 +1400,14 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 기록이_없으면_clear는_묻지도_않는다(cx: &mut TestAppContext) {
+    fn clear_does_not_even_ask_without_history(cx: &mut TestAppContext) {
         let (_, _, cx) = open(&[], cx);
         click("history-clear", cx);
         assert!(!cx.has_pending_prompt());
     }
 
     #[gpui::test]
-    fn 기록이_바뀌면_목록을_다시_그린다(cx: &mut TestAppContext) {
+    fn redraws_list_when_history_changes(cx: &mut TestAppContext) {
         let (store, _, cx) = open(&["https://a.test/"], cx);
         assert!(cx.debug_bounds("history-row-2").is_none());
         store.update(cx, |store, cx| {

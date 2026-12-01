@@ -70,7 +70,7 @@ pub fn mark(agent_id: &str) -> Mark {
             path: OPENAI_PATH,
             even_odd: false,
         },
-        "grok" => Mark::Mono {
+        "grok" | "grok-cli" => Mark::Mono {
             path: GROK_PATH,
             even_odd: true,
         },
@@ -149,7 +149,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 날의_경로는_컴포넌트가_만드는_문자열과_같다() {
+    fn blade_path_matches_component_string() {
         // bladePath(9.7 + 1.2) and bladePath(9.7 - 1.3) in the TypeScript (node).
         assert_eq!(
             blade_path(9.7 + 1.2),
@@ -164,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn 클로드_표시는_길고_짧은_날_열두_개와_가운데_원이다() {
+    fn claude_mark_is_twelve_long_and_short_blades_and_center_circle() {
         let svg = claude_spark_svg(16.0);
         assert_eq!(svg.matches("<path ").count(), 12);
         assert_eq!(svg.matches(&blade_path(9.7 + 1.2)).count(), 6);
@@ -185,13 +185,13 @@ mod tests {
     }
 
     #[test]
-    fn 클로드_색은_빨강과_파랑을_바꿔_적는다() {
+    fn claude_color_is_written_with_red_and_blue_swapped() {
         // #d97757 with red and blue exchanged.
         assert!(claude_spark_svg(12.0).contains("fill=\"#5777d9\" fill-opacity=\"1\""));
     }
 
     #[test]
-    fn 에이전트마다_제_표시를_고른다() {
+    fn picks_each_agents_own_mark() {
         assert_eq!(mark("claude-code"), Mark::Claude);
         assert_eq!(mark("anthropic"), Mark::Claude);
         let openai = Mark::Mono {
@@ -217,14 +217,14 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_에이전트는_글자로_대신한다() {
+    fn unknown_agent_falls_back_to_letter() {
         assert_eq!(mark("gemini"), Mark::Letter);
         assert_eq!(mark(""), Mark::Letter);
         assert_eq!(mark("Claude-Code"), Mark::Letter);
     }
 
     #[test]
-    fn 단색_표시는_주어진_색으로_칠하고_grok과_glm만_evenodd다() {
+    fn mono_mark_uses_given_color_and_only_grok_and_glm_are_evenodd() {
         let grok = mono_svg(GROK_PATH, true, 12.0, rgb(0x102030));
         assert!(grok.contains("fill=\"#302010\""));
         assert!(grok.contains(" fill-rule=\"evenodd\"/>"));
@@ -235,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn 반투명한_색은_fill_opacity로_옮긴다() {
+    fn translucent_color_moves_to_fill_opacity() {
         let half = Rgba {
             r: 1.0,
             g: 0.0,
@@ -248,13 +248,13 @@ mod tests {
     }
 
     #[test]
-    fn 글자_크기는_아이콘_크기의_70퍼센트다() {
+    fn letter_size_is_70_percent_of_icon_size() {
         assert!((letter_size(16.0) - 11.2).abs() < 1e-4);
         assert!((letter_size(14.0) - 9.8).abs() < 1e-4);
     }
 
     #[test]
-    fn 경로_데이터는_컴포넌트의_것_그대로다() {
+    fn path_data_is_the_components_verbatim() {
         assert!(GROK_PATH.starts_with("M9.27 15.29l7.978-5.897"));
         assert!(GROK_PATH.ends_with("1.925l7.62-6.815"));
         assert_eq!(GROK_PATH.len(), 556);

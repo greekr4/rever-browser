@@ -82,7 +82,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 모든_도구를_서버와_같은_순서로_등록한다() {
+    fn registers_all_tools_in_same_order_as_server() {
         let mut registry = ToolRegistry::default();
         register(&mut registry);
         let names: Vec<String> = registry.defs().into_iter().map(|def| def.name).collect();
@@ -110,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    fn 모든_입력_스키마는_객체이고_required는_정의된_속성만_가리킨다() {
+    fn every_input_schema_is_object_and_required_names_only_defined_properties() {
         let mut registry = ToolRegistry::default();
         register(&mut registry);
         for def in registry.defs() {

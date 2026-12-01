@@ -15,8 +15,10 @@ use crate::memory::{megabytes, page_bytes};
 
 /// Height of the strip; `main.rs` centers the traffic lights in it.
 pub(crate) const STRIP_HEIGHT: f32 = 40.0;
-/// Room the three traffic lights take at the left end.
-const TRAFFIC_LIGHTS_WIDTH: f32 = 78.0;
+/// Room the three traffic lights take at the left end, before the first tab. The lights
+/// start at x=14 (main.rs) and span ~54px at the native 20px pitch, so the green button
+/// ends near 68px; 90 leaves a ~22px gap after it, the clear space Chrome and Safari keep.
+const TRAFFIC_LIGHTS_WIDTH: f32 = 90.0;
 
 /// Width of the sidebar the tabs are listed in.
 pub(crate) const SIDEBAR_WIDTH: f32 = 240.0;
@@ -239,7 +241,9 @@ impl Browser {
                 Some(favicon) => img(favicon).size(px(16.0)).flex_none().into_any_element(),
                 None => icon("globe", 16.0, dim).into_any_element(),
             })
-            .child(div().flex_1().min_w_0().truncate().child(label))
+            // Right padding keeps the ellipsis off the tab's edge and the close
+            // button, so a long title fades out with clear space instead of a hard cut.
+            .child(div().flex_1().min_w_0().pr(px(8.0)).truncate().child(label))
             // The agent's mark: a tool is driving this tab.
             .when(self.agent_on(tab), |tab| {
                 tab.child(

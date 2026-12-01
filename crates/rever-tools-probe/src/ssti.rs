@@ -206,7 +206,7 @@ mod tests {
     use crate::common::form_slot_to_marker;
 
     #[test]
-    fn 엔진별_페이로드를_만들고_기대결과는_산술곱을_nonce로_감싼다() {
+    fn builds_payload_per_engine_expecting_nonce_wrapped_product() {
         let cases = build_ssti_cases(101, 103, "zABCz");
         let prod = 101 * 103; // 10403
         assert!(cases.len() >= 6);
@@ -223,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn 계산결과가_응답에_있으면_confirmed_리터럴만_있으면_아니다() {
+    fn confirmed_when_result_in_reply_not_when_only_literal() {
         let cases = build_ssti_cases(101, 103, "zABCz");
         let generic = &cases[0];
         // 엔진이 평가한 경우: nonce + 10403 + nonce 가 응답에 나타난다
@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn velocity_페이로드는_set과_nonce로_감싼_참조를_쓴다() {
+    fn velocity_payload_uses_set_and_nonce_wrapped_reference() {
         let cases = build_ssti_cases(101, 103, "zABCz");
         let velocity = cases.iter().find(|c| c.engine == "velocity").unwrap();
         assert!(velocity.payload.contains("#set($q=101*103)"));
@@ -248,7 +248,7 @@ mod tests {
     // formSlotToMarker lives in common.rs; its cases are mirrored here per the
     // TS ssti_probe.test.ts `describe('formSlotToMarker')`.
     #[test]
-    fn 기존_폼_필드_값을_마커로_바꾼다() {
+    fn replaces_existing_form_field_value_with_marker() {
         assert_eq!(form_slot_to_marker("text=hello+world", "text"), "text=§");
         assert_eq!(
             form_slot_to_marker("a=1&text=%7B%7B7%2A7%7D%7D&b=2", "text"),
@@ -257,18 +257,18 @@ mod tests {
     }
 
     #[test]
-    fn 필드가_없으면_추가한다() {
+    fn adds_missing_field() {
         assert_eq!(form_slot_to_marker("", "text"), "text=§");
         assert_eq!(form_slot_to_marker("a=1", "text"), "a=1&text=§");
     }
 
     #[test]
-    fn 파라미터명의_정규식_특수문자는_이스케이프된다() {
+    fn escapes_regex_special_chars_in_param_name() {
         assert_eq!(form_slot_to_marker("q.x=1", "q.x"), "q.x=§");
     }
 
     #[test]
-    fn 빈_형제_필드는_더미_값으로_채운다() {
+    fn fills_empty_sibling_fields_with_dummy_value() {
         assert_eq!(
             form_slot_to_marker("username=&password=", "username"),
             "username=§&password=reverprobe"

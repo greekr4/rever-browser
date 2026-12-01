@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn 연산자_true_false_쌍과_에러_브레이커를_만든다() {
+    fn builds_operator_true_false_pair_and_error_breaker() {
         let cases = build_nosqli_cases("zXYZz");
         assert_eq!(
             cases.iter().map(|c| c.context).collect::<Vec<_>>(),
@@ -283,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn inject_kv는_폼_쿼리의_대상_파라미터를_연산자_절로_바꾼다() {
+    fn inject_kv_replaces_target_form_param_with_operator_clause() {
         assert_eq!(
             inject_kv("username=rtuser&password=x", "username", "username[$ne]=zz"),
             "username[$ne]=zz&password=x"
@@ -291,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn inject_kv는_기존_연산자_표기도_교체한다() {
+    fn inject_kv_also_replaces_existing_operator_notation() {
         assert_eq!(
             inject_kv("username[$eq]=a&password=x", "username", "username[$ne]=zz"),
             "username[$ne]=zz&password=x"
@@ -299,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn inject_kv는_없으면_뒤에_덧붙인다() {
+    fn inject_kv_appends_when_missing() {
         assert_eq!(
             inject_kv("password=x", "username", "username[$ne]=zz"),
             "password=x&username[$ne]=zz"
@@ -307,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn inject_kv는_접두사가_같은_다른_파라미터는_건드리지_않는다() {
+    fn inject_kv_leaves_other_params_sharing_prefix_untouched() {
         assert_eq!(
             inject_kv("user=a&username=b", "user", "user[$ne]=zz"),
             "user[$ne]=zz&username=b"
@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn inject_json은_대상_키를_연산자_객체로_세팅한다() {
+    fn inject_json_sets_target_key_to_operator_object() {
         let out = inject_json(
             "{\"username\":\"a\",\"password\":\"b\"}",
             "username",
@@ -329,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn inject_json은_스칼라_브레이커도_세팅한다() {
+    fn inject_json_also_sets_scalar_breaker() {
         let out = inject_json("{\"username\":\"a\"}", "username", json!("zz'\"//")).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&out).unwrap(),
@@ -338,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn nosql_error_re는_mongo_neo4j_드라이버_에러에만_반응한다() {
+    fn nosql_error_re_matches_only_mongo_neo4j_driver_errors() {
         assert!(NOSQL_ERROR_RE.is_match("Neo.ClientError.Statement.SyntaxError"));
         assert!(NOSQL_ERROR_RE.is_match("MongoServerError: unknown operator: $where"));
         assert!(NOSQL_ERROR_RE.is_match("Invalid Cypher query near RETURN"));
@@ -348,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn 에러_응답에_드라이버_시그니처가_있으면_error로_확정한다() {
+    fn confirms_error_when_error_reply_has_driver_signature() {
         let out = nosqli_evaluated(&[
             reply("op-true", "zz", "same", 200),
             reply("op-false", "zz", "same", 200),
@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn 연산자_true_false_응답이_차등이면_operator로_확정한다() {
+    fn confirms_operator_when_operator_true_false_replies_differ() {
         let out = nosqli_evaluated(&[
             reply("op-true", "zz", "Welcome admin dashboard", 302),
             reply("op-false", "zz", "Invalid user or password", 200),
@@ -385,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn nonce_반사만_다르면_차등이_아니다_오탐_방지() {
+    fn nonce_reflection_only_difference_is_not_differential_no_false_positive() {
         let out = nosqli_evaluated(&[
             reply("op-true", "zz", "you searched for zz", 200),
             reply("op-false", "zz", "you searched for zz", 200),
@@ -395,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn bcrypt_로그인처럼_세_응답이_동일하면_음성() {
+    fn negative_when_three_replies_match_like_bcrypt_login() {
         let out = nosqli_evaluated(&[
             reply("op-true", "zz", "Invalid user or password", 200),
             reply("op-false", "zz", "Invalid user or password", 200),

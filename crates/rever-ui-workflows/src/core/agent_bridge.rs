@@ -632,7 +632,7 @@ mod tests {
     // ── tab:open, scan:launch ───────────────────────────────────────────────
 
     #[test]
-    fn 탭_열기는_배경_탭으로_연다() {
+    fn tab_open_opens_background_tab() {
         let host = FakeHost::new();
         assert_eq!(
             host.request("tab:open", json!({ "url": "https://a.test/" })),
@@ -642,14 +642,14 @@ mod tests {
     }
 
     #[test]
-    fn url이_없으면_undefined라는_글자를_연다() {
+    fn opens_literal_undefined_without_url() {
         let host = FakeHost::new();
         host.request("tab:open", Value::Null).unwrap();
         assert_eq!(host.calls(), ["add_tab undefined false"]);
     }
 
     #[test]
-    fn 스캔_실행은_확인_단계에서_멈춘다() {
+    fn scan_launch_stops_at_confirm_step() {
         let host = FakeHost::new();
         assert_eq!(
             host.request(
@@ -671,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_강도는_읽기_전용이고_숫자가_아닌_페이지_수는_넘기지_않는다() {
+    fn unknown_intensity_is_readonly_and_non_numeric_pages_not_passed() {
         let host = FakeHost::new();
         host.request(
             "scan:launch",
@@ -690,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn 자동_시작은_새_탭만_남기고_웹뷰가_붙으면_스캔을_시작한다() {
+    fn autostart_keeps_only_new_tab_and_starts_scan_when_webview_attaches() {
         let host = FakeHost::new();
         // 두 번 기다린 뒤(400ms) 붙는다.
         host.attach_at.set(Some(1_400));
@@ -717,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn 웹뷰가_붙지_않아도_십_초_뒤에는_스캔을_시작한다() {
+    fn starts_scan_after_ten_seconds_even_without_webview() {
         let host = FakeHost::new();
         host.request("scan:launch", json!({ "url": "u", "autostart": 1 }))
             .unwrap();
@@ -727,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn 자동_시작이_거짓_값이면_확인_단계로_간다() {
+    fn falsy_autostart_goes_to_confirm_step() {
         for autostart in [json!(false), json!(0), json!(""), json!(null)] {
             let host = FakeHost::new();
             let reply = host
@@ -740,7 +740,7 @@ mod tests {
     // ── macro:* ─────────────────────────────────────────────────────────────
 
     #[test]
-    fn 매크로를_만들면_저장하고_상세를_돌려준다() {
+    fn creating_macro_stores_it_and_returns_details() {
         let host = FakeHost::new();
         let created = host
             .request(
@@ -787,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn 이름과_설명과_단계가_없어도_매크로를_만든다() {
+    fn creates_macro_without_name_description_or_steps() {
         let host = FakeHost::new();
         let created = host.request("macro:create", json!({})).unwrap();
         assert_eq!(created["name"], "Untitled macro");
@@ -799,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn 단계_목록이_배열이_아니면_오류다() {
+    fn errors_when_steps_is_not_an_array() {
         let host = FakeHost::new();
         assert_eq!(
             host.request("macro:create", json!({ "steps": "click" })),
@@ -813,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn 매크로_목록은_매크로만_요약한다() {
+    fn macro_list_summarizes_only_macros() {
         let host = FakeHost::new();
         let id = create_macro(&host, json!({ "name": "A", "steps": [{ "tool": "t" }] }));
         host.request(
@@ -834,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn 없는_매크로를_찾으면_오류다() {
+    fn looking_up_missing_macro_is_error() {
         let host = FakeHost::new();
         for op in [
             "macro:get",
@@ -857,7 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_입력은_원문_그대로_에이전트에게_보여준다() {
+    fn shows_broken_input_to_agent_verbatim() {
         let host = FakeHost::new();
         let id = create_macro(&host, json!({ "steps": [{ "tool": "t" }] }));
         host.with_workflows(|store| {
@@ -877,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn 매크로_수정은_준_필드만_바꾼다() {
+    fn macro_update_changes_only_given_fields() {
         let host = FakeHost::new();
         let id = create_macro(
             &host,
@@ -909,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn 단계를_위치로_지운다() {
+    fn removes_steps_by_position() {
         let host = FakeHost::new();
         let id = create_macro(
             &host,
@@ -934,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn 매크로를_풀어_실행할_단계로_돌려준다() {
+    fn resolves_macro_into_runnable_steps() {
         let host = FakeHost::new();
         let id = create_macro(
             &host,
@@ -966,7 +966,7 @@ mod tests {
     }
 
     #[test]
-    fn 단계가_없는_매크로는_풀_수_없다() {
+    fn macro_without_steps_cannot_be_resolved() {
         let host = FakeHost::new();
         let id = create_macro(&host, json!({ "name": "Empty" }));
         assert_eq!(
@@ -976,7 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn 매크로를_지운다() {
+    fn deletes_macro() {
         let host = FakeHost::new();
         let id = create_macro(&host, json!({}));
         assert_eq!(
@@ -989,7 +989,7 @@ mod tests {
     // ── cli:* ───────────────────────────────────────────────────────────────
 
     #[test]
-    fn cli를_저장하면_쓰기를_끈_채로_요약을_돌려준다() {
+    fn saving_cli_returns_summary_with_writes_off() {
         let host = FakeHost::new();
         let saved = host
             .request(
@@ -1021,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn 명령이_없는_cli는_저장하지_않는다() {
+    fn does_not_save_cli_without_commands() {
         let host = FakeHost::new();
         for payload in [
             json!({}),
@@ -1037,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_id로_저장하면_이름과_만든_시각을_지킨다() {
+    fn saving_with_same_id_keeps_name_and_created_at() {
         let host = FakeHost::new();
         let saved = host
             .request(
@@ -1062,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn cli를_id로_가져온다() {
+    fn gets_cli_by_id() {
         let host = FakeHost::new();
         let saved = host
             .request(
@@ -1086,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn 쓰기_허용은_true일_때만_켠다() {
+    fn enables_writes_only_when_true() {
         let host = FakeHost::new();
         let saved = host
             .request(
@@ -1108,7 +1108,7 @@ mod tests {
     }
 
     #[test]
-    fn 추출_규칙을_명령에_붙인다() {
+    fn attaches_extract_rule_to_command() {
         let host = FakeHost::new();
         let saved = host
             .request(
@@ -1156,7 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn 명령의_효과를_알려주고_모르는_명령은_unknown이다() {
+    fn reports_command_effect_and_unknown_for_unknown_command() {
         let host = FakeHost::new();
         let saved = host
             .request(
@@ -1183,7 +1183,7 @@ mod tests {
     /// workflow's id is written as, and the answer (or `ERR` and the thrown message).
     /// The requests build on each other, so they are replayed in order.
     #[test]
-    fn 타입스크립트가_답한_요청을_순서대로_똑같이_답한다() {
+    fn answers_requests_in_order_exactly_as_typescript_did() {
         let host = FakeHost::new();
         // (placeholder, the id this run gave)
         let mut ids: Vec<(String, String)> = Vec::new();
@@ -1224,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_요청은_오류다() {
+    fn unknown_request_is_error() {
         let host = FakeHost::new();
         assert_eq!(
             host.request("macro:explode", json!({})),
@@ -1233,7 +1233,7 @@ mod tests {
     }
 
     #[test]
-    fn 객체가_아닌_요청_본문은_빈_객체로_본다() {
+    fn treats_non_object_request_body_as_empty_object() {
         let host = FakeHost::new();
         assert_eq!(host.request("macro:list", json!("text")), Ok(json!([])));
         assert_eq!(host.request("macro:list", json!([1, 2])), Ok(json!([])));

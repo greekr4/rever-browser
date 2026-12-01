@@ -85,7 +85,7 @@ mod tests {
     // ── pickClaudeCli ──
 
     #[test]
-    fn 디렉터리_순서대로_첫_번째_실행_가능한_claude를_고른다() {
+    fn picks_first_executable_claude_in_directory_order() {
         let exists = |p: &str| p == "/home/u/.local/bin/claude" || p == "/usr/local/bin/claude";
         assert_eq!(
             pick_claude_cli(
@@ -99,12 +99,12 @@ mod tests {
     }
 
     #[test]
-    fn 없으면_none을_돌려준다() {
+    fn returns_none_when_missing() {
         assert_eq!(pick_claude_cli(&["/a", "/b"], |_| false, false), None);
     }
 
     #[test]
-    fn 빈_디렉터리_항목은_건너뛴다() {
+    fn skips_empty_directory_entries() {
         let seen = RefCell::new(Vec::new());
         pick_claude_cli(
             &["", "/a"],
@@ -118,7 +118,7 @@ mod tests {
     }
 
     #[test]
-    fn windows에서는_exe_cmd_변형도_찾는다() {
+    fn on_windows_also_finds_exe_and_cmd_variants() {
         let exists = |p: &str| p.ends_with("claude.cmd");
         let found = pick_claude_cli(&["C:\\npm"], exists, true);
         assert!(found.is_some_and(|path| path.ends_with("claude.cmd")));
@@ -127,7 +127,7 @@ mod tests {
     // ── not covered by the TypeScript tests ──
 
     #[test]
-    fn windows에서는_exe_cmd_확장자_없음_순서로_본다() {
+    fn on_windows_checks_exe_then_cmd_then_no_extension() {
         let seen = RefCell::new(Vec::new());
         let found = pick_claude_cli(
             &["C:\\npm"],
@@ -149,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn path를_먼저_보고_추가_디렉터리를_나중에_본다() {
+    fn checks_path_first_and_extra_directories_after() {
         let extra = ["/usr/local/bin".to_owned()];
         let everywhere = |_: &str| true;
         assert_eq!(
@@ -173,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn 한_번_찾은_결과를_다시_찾지_않는다() {
+    fn does_not_search_again_after_finding_once() {
         let calls = Cell::new(0);
         let resolve = || {
             calls.set(calls.get() + 1);
@@ -187,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn 못_찾은_결과도_기억한다() {
+    fn remembers_not_found_result_too() {
         let calls = Cell::new(0);
         let resolve = || {
             calls.set(calls.get() + 1);

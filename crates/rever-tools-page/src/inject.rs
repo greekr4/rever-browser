@@ -354,7 +354,7 @@ mod tests {
     ]"#;
 
     #[test]
-    fn 호스트_글롭은_별표만_와일드카드로_본다() {
+    fn host_glob_treats_only_asterisk_as_wildcard() {
         assert!(host_matches("*.example.com", "api.example.com"));
         assert!(host_matches("*.example.com", "a.b.example.com"));
         assert!(!host_matches("*.example.com", "example.com"));
@@ -371,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn 글롭의_물음표는_타입스크립트처럼_앞_글자를_선택으로_만든다() {
+    fn glob_question_mark_makes_previous_char_optional_like_typescript() {
         // `?` was not escaped there, so it stayed a regex quantifier.
         assert!(host_matches("ab?.test", "a.test"));
         assert!(host_matches("ab?.test", "ab.test"));
@@ -379,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn 글롭은_노드에서_돌린_타입스크립트와_같은_답을_낸다() {
+    fn glob_gives_same_answers_as_typescript_run_in_node() {
         // Answers of the TypeScript `hostMatches` under node; `None` is where it threw
         // "Nothing to repeat", which matches nothing here.
         for (glob, host, expected) in [
@@ -420,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트는_자바스크립트의_url_host와_같다() {
+    fn host_equals_javascript_url_host() {
         assert_eq!(host_of("https://API.Example.com/x?y#z"), "api.example.com");
         assert_eq!(host_of("http://localhost:8777/a.html"), "localhost:8777");
         // A default port is not part of the host.
@@ -456,7 +456,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 스니펫을_저장하고_호스트가_맞으면_바로_등록한다() {
+    async fn saves_snippet_and_registers_it_at_once_when_host_matches() {
         let (browser, ctx) = context(on_page("https://api.example.com/x"));
         let args = json!({ "name": "hook", "hostGlob": "*.example.com", "code": "window.x = 1" });
         let text = call(&InjectAdd, &ctx, args).await.unwrap();
@@ -498,7 +498,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 호스트가_다르거나_꺼져_있거나_페이지가_없으면_저장만_한다() {
+    async fn only_saves_when_host_differs_or_disabled_or_no_page() {
         for (browser, enabled) in [
             (on_page("https://other.test/"), true),
             (on_page("https://api.example.com/"), false),
@@ -519,7 +519,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 바로_등록이_실패해도_스니펫은_저장된다() {
+    async fn snippet_is_saved_even_when_immediate_registration_fails() {
         let (_, ctx) = context(FakeBrowser {
             fail_init_scripts: true,
             ..on_page("https://api.example.com/")
@@ -533,7 +533,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 스니펫을_추가할_때_잘못된_인자를_거절한다() {
+    async fn rejects_invalid_arguments_when_adding_snippet() {
         let (_, ctx) = context(FakeBrowser::default());
         for (args, key, expected, received) in [
             (
@@ -571,7 +571,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 목록은_코드를_빼고_돌려준다() {
+    async fn list_returns_snippets_without_code() {
         let (_, ctx) = context(FakeBrowser::default());
         assert_eq!(
             call(&InjectList, &ctx, json!({})).await,
@@ -595,7 +595,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 깨진_스니펫_파일은_빈_목록으로_본다() {
+    async fn broken_snippet_file_counts_as_empty_list() {
         let (_, ctx) = context(FakeBrowser::default());
         for broken in ["{not json", "{}", "[1, 2]"] {
             seed(&ctx, broken);
@@ -618,7 +618,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 스니펫을_지우고_모르는_id는_오류로_알린다() {
+    async fn removes_snippet_and_reports_unknown_id_as_error() {
         let (browser, ctx) = context(FakeBrowser::default());
         seed(&ctx, THREE);
         assert_eq!(
@@ -644,7 +644,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 스니펫을_켜고_끈다() {
+    async fn enables_and_disables_snippet() {
         let (browser, ctx) = context(on_page("https://api.example.com/"));
         seed(&ctx, THREE);
         assert_eq!(
@@ -672,7 +672,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 코드를_지금_실행하고_값을_json으로_돌려준다() {
+    async fn runs_code_now_and_returns_value_as_json() {
         let (browser, ctx) = context(FakeBrowser::answering([
             Ok(json!({ "a": [1, "x"] })),
             Ok(json!("text")),
@@ -698,7 +698,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 붙을_때_켜져_있고_호스트가_맞는_스니펫만_등록한다() {
+    async fn on_attach_registers_only_enabled_snippets_with_matching_host() {
         let (browser, ctx) = context(on_page("https://api.example.com/"));
         seed(&ctx, THREE);
         load_and_apply_injections(&ctx).await;
@@ -722,7 +722,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 붙을_때_등록이_실패해도_나머지_스니펫을_계속_시도한다() {
+    async fn keeps_trying_other_snippets_when_registration_fails_on_attach() {
         let (browser, ctx) = context(FakeBrowser {
             fail_init_scripts: true,
             ..on_page("https://x.test/")

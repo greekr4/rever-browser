@@ -1,16 +1,16 @@
 //! The chat panel on the right: the conversation and the composer.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, ClipboardItem, Context, DragMoveEvent,
-    MouseButton, MouseDownEvent, Transformation, div, percentage, prelude::*, px, svg,
+    MouseButton, MouseDownEvent, Transformation, Window, div, percentage, prelude::*, px, svg,
 };
 use rever_ui_kit::theme::Theme;
 use rever_ui_markdown::{markdown, plain};
 
 use super::{icon, icon_button};
-use crate::app::{Browser, ChatLine, link_target, shows_end};
+use crate::app::{Browser, ChatLine, Reveal, link_target, reveal_step, shows_end};
 
 /// The chat panel's width until the user drags its edge.
 pub(crate) const CHAT_WIDTH: f32 = 420.0;
@@ -63,13 +63,71 @@ fn elapsed_label(seconds: u64) -> String {
 }
 
 impl Browser {
+    /// How much of reply `index` to draw. The newest reply of a running turn grows at a
+    /// steady pace (and keeps going after the turn ends until it is whole); every other
+    /// line is drawn whole.
+    fn revealed<'a>(
+        &self,
+        index: usize,
+        text: &'a str,
+        follow: bool,
+        window: &mut Window,
+    ) -> &'a str {
+        let mut reveal = self.chat_reveal.get();
+        let newest = index + 1 == self.chat.len();
+        if !newest || (!self.agent_busy && reveal.line != index) {
+            return text;
+        }
+        let now = Instant::now();
+        if reveal.line != index {
+            reveal = Reveal::start(index, now);
+        }
+        let total = text.chars().count();
+        reveal = reveal_step(reveal, total, now);
+        self.chat_reveal.set(reveal);
+        let chars = reveal.chars;
+        if chars < total {
+            window.request_animation_frame();
+            if follow {
+                self.chat_scroll.scroll_to_bottom();
+            }
+        }
+        text.char_indices()
+            .nth(chars)
+            .map_or(text, |(at, _)| &text[..at])
+    }
+
     pub(super) fn chat_panel(
         &self,
         theme: &Theme,
         width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.lang;
+        // The open request is a second tab next to the conversation.
+        let has_request = self.views.drawer.read(cx).content().is_some();
+        let show_request = has_request && self.request_in_front;
+        let tab = move |id: &'static str, active: bool| {
+            div()
+                .id(id)
+                .h(px(32.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .rounded_t(px(8.0))
+                .text_size(px(12.0))
+                .cursor_pointer()
+                .map(|tab| {
+                    if active {
+                        tab.bg(theme.surface_3)
+                    } else {
+                        tab.text_color(theme.text_dim)
+                            .hover(|style| style.bg(theme.chrome_hover))
+                    }
+                })
+        };
         // The chip names what happens now: tools run on their own, or each one asks.
         let approve_key = if self.permissions.borrow().acp_auto_approve() {
             "chat.perm.auto"
@@ -217,7 +275,7 @@ impl Browser {
                         .items_start()
                         .gap(px(2.0))
                         .child(
-                            markdown(&line.text, theme)
+                            markdown(self.revealed(index, &line.text, at_end, window), theme)
                                 .id(("chat-message", index))
                                 .lang(lang)
                                 .selectable(true)
@@ -235,7 +293,7 @@ impl Browser {
             }
             index += 1;
         }
-        div()
+        let panel = div()
             .relative()
             .w(px(width))
             .h_full()
@@ -282,18 +340,24 @@ impl Browser {
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
-                        div()
-                            .h(px(32.0))
-                            .px(px(12.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .rounded_t(px(8.0))
-                            .bg(theme.surface_3)
-                            .text_size(px(12.0))
+                        tab("chat-tab", !show_request)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.request_in_front = false;
+                                cx.notify();
+                            }))
                             .child(self.chat_agent_name())
                             .child(icon("close", 10.0, theme.text_dim)),
                     )
+                    .when(has_request, |tabs| {
+                        tabs.child(
+                            tab("chat-request-tab", show_request)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.request_in_front = true;
+                                    cx.notify();
+                                }))
+                                .child(lang.t("drawer.request")),
+                        )
+                    })
                     .child(div().pb(px(2.0)).child(icon_button(
                         "chat-new-tab",
                         "plus",
@@ -319,7 +383,18 @@ impl Browser {
                             )),
                         ),
                     ),
-            )
+            );
+        if show_request {
+            return panel.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.views.drawer.clone()),
+            );
+        }
+        panel
             .child(
                 div()
                     .h(px(36.0))
@@ -540,7 +615,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 채팅_패널은_창이_허락하는_만큼만_넓어진다() {
+    fn chat_panel_widens_only_as_far_as_window_allows() {
         // 넓은 창: 사용자가 정한 너비 그대로.
         assert_eq!(chat_panel_width(1440.0, 420.0, false, false), 420.0);
         assert_eq!(chat_panel_width(1440.0, 700.0, false, false), 700.0);
@@ -552,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn 미끄러지는_너비는_처음에_빠르고_끝에서_멈춘다() {
+    fn sliding_width_starts_fast_and_stops_at_end() {
         assert_eq!(slide_width(420.0, 0.0, 0.0), 420.0);
         assert_eq!(slide_width(420.0, 0.0, 1.0), 0.0);
         // 절반 시간에 이미 절반을 넘게 갔다.
@@ -563,13 +638,13 @@ mod tests {
     }
 
     #[test]
-    fn 접으면_너비가_없고_펼치면_창_전체다() {
+    fn collapsed_has_no_width_and_expanded_fills_window() {
         assert_eq!(chat_panel_width(1440.0, 420.0, true, false), 0.0);
         assert_eq!(chat_panel_width(1440.0, 420.0, false, true), 1440.0);
     }
 
     #[test]
-    fn 작업_시간은_초로_쓰다가_1분부터_분과_초로_쓴다() {
+    fn elapsed_time_shows_seconds_then_minutes_and_seconds_from_1_minute() {
         assert_eq!(elapsed_label(0), "0s");
         assert_eq!(elapsed_label(59), "59s");
         assert_eq!(elapsed_label(60), "1m 0s");

@@ -114,7 +114,7 @@ mod tests {
     const SELECTOR_CHECK: &str = "(() => { const el = document.querySelector(\"#list li\"); return !!el && el.getClientRects().length > 0; })()";
 
     #[tokio::test(start_paused = true)]
-    async fn 조건이_없으면_페이지에_묻지_않고_거절한다() {
+    async fn rejects_without_asking_page_when_no_condition() {
         let (browser, ctx) = context(FakeBrowser::new());
         for args in [
             json!({}),
@@ -130,7 +130,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 선택자가_보이면_바로_준비됐다고_답한다() {
+    async fn answers_ready_at_once_when_selector_visible() {
         let (browser, ctx) = context(FakeBrowser::answering([Ok(json!(true))]));
         assert_eq!(
             call(&BrowserWaitFor, &ctx, json!({ "selector": "#list li" })).await,
@@ -140,7 +140,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 선택자와_글자를_함께_주면_둘_다_성립해야_한다() {
+    async fn selector_and_text_together_must_both_hold() {
         let (browser, ctx) = context(FakeBrowser::answering([
             Ok(json!(false)),
             Ok(json!(false)),
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 시간_안에_성립하지_않으면_시간_초과를_알린다() {
+    async fn reports_timeout_when_condition_not_met_in_time() {
         let (browser, ctx) = context(FakeBrowser::new());
         let args = json!({ "text": "never", "timeoutMs": 600 });
         assert_eq!(
@@ -174,7 +174,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 기본_제한_시간은_8초다() {
+    async fn default_timeout_is_8_seconds() {
         let (browser, ctx) = context(FakeBrowser::new());
         let text = call(&BrowserWaitFor, &ctx, json!({ "text": "never" }))
             .await
@@ -184,7 +184,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 페이지_오류는_기다림을_멈추고_오류로_알린다() {
+    async fn page_error_stops_waiting_and_reports_error() {
         let (_, ctx) = context(FakeBrowser::answering([
             Ok(json!(false)),
             Err("SyntaxError: '[' is not a valid selector".to_owned()),
@@ -196,7 +196,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn 참으로_볼_수_있는_값이면_성립한_것이다() {
+    async fn truthy_value_counts_as_met() {
         let (_, ctx) = context(FakeBrowser::answering([Ok(json!(0)), Ok(json!("yes"))]));
         let text = call(&BrowserWaitFor, &ctx, json!({ "text": "x" }))
             .await

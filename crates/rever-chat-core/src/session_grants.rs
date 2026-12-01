@@ -69,7 +69,7 @@ mod tests {
     // here owns a fresh SessionGrants instead.
 
     #[test]
-    fn 허용한_툴은_같은_세션의_다음_호출에서_grant가_있다() {
+    fn granted_tool_has_grant_on_next_call_in_same_session() {
         let mut grants = SessionGrants::new();
         grants.grant_session(
             &req(
@@ -90,7 +90,7 @@ mod tests {
     }
 
     #[test]
-    fn 다른_세션이나_다른_툴에는_번지지_않는다() {
+    fn grant_does_not_spread_to_other_session_or_tool() {
         let mut grants = SessionGrants::new();
         grants.grant_session(
             &req("s1", "mcp__rever-traffic__repeater_send", None),
@@ -107,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn 게이트_대상이_아닌_툴은_grant를_저장하지_않는다() {
+    fn ungated_tool_stores_no_grant() {
         let mut grants = SessionGrants::new();
         grants.grant_session(
             &req("s1", "mcp__rever-traffic__list_requests", None),
@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_session_grants로_모두_초기화된다() {
+    fn clear_session_grants_resets_everything() {
         let mut grants = SessionGrants::new();
         grants.grant_session(
             &req("s1", "mcp__rever-traffic__burst_send", None),

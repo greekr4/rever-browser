@@ -639,13 +639,13 @@ mod tests {
     const IDS: [&str; 4] = ["t1", "t2", "t3", "t4"];
 
     #[test]
-    fn 모두_들어가면_넘치는_탭이_없다() {
+    fn no_tab_overflows_when_all_fit() {
         let w = widths(&[("t1", 120.0), ("t2", 120.0), ("t3", 120.0), ("t4", 120.0)]);
         assert!(overflow_ids(IDS, "t1", &w, 600.0).is_empty());
     }
 
     #[test]
-    fn 더하기_버튼_자리_36px는_탭이_쓰지_못한다() {
+    fn tabs_cannot_use_the_36px_plus_button_space() {
         let w = widths(&[("t1", 120.0), ("t2", 120.0), ("t3", 120.0), ("t4", 120.0)]);
         // 480 of tabs fit 516 exactly (`<=`), not 515.
         assert!(overflow_ids(IDS, "t1", &w, 516.0).is_empty());
@@ -653,7 +653,7 @@ mod tests {
     }
 
     #[test]
-    fn 활성_탭은_맨_뒤에_있어도_항상_보인다() {
+    fn active_tab_is_always_visible_even_when_last() {
         let w = widths(&[("t1", 120.0), ("t2", 120.0), ("t3", 120.0), ("t4", 120.0)]);
         // Room for two tabs: the active one and the first.
         assert_eq!(overflow_ids(IDS, "t4", &w, 290.0), ["t2", "t3"]);
@@ -662,14 +662,14 @@ mod tests {
     }
 
     #[test]
-    fn 넓은_탭이_넘쳐도_뒤의_좁은_탭은_들어갈_수_있다() {
+    fn narrow_later_tab_can_fit_even_when_wide_tab_overflows() {
         let w = widths(&[("t1", 120.0), ("t2", 240.0), ("t3", 120.0), ("t4", 240.0)]);
         // 264 available: t1 (active) + t3 fit, the two wide ones do not.
         assert_eq!(overflow_ids(IDS, "t1", &w, 300.0), ["t2", "t4"]);
     }
 
     #[test]
-    fn 아직_재지_않은_탭은_140px로_친다() {
+    fn unmeasured_tab_counts_as_140px() {
         let w = widths(&[("t1", 120.0)]);
         // 120 + 140 + 140 = 400 fits 436; the fourth does not.
         assert_eq!(overflow_ids(IDS, "t1", &w, 436.0), ["t4"]);
@@ -677,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn 활성_id가_비면_자리를_잡지_않고_목록에_없어도_잡는다() {
+    fn empty_active_id_reserves_nothing_but_unlisted_one_still_does() {
         let w = widths(&[("t1", 120.0), ("t2", 120.0), ("t3", 120.0), ("t4", 120.0)]);
         assert_eq!(overflow_ids(IDS, "", &w, 396.0), ["t4"]);
         // A stale active id still reserves the unmeasured 140.
@@ -685,12 +685,12 @@ mod tests {
     }
 
     #[test]
-    fn 탭이_없으면_넘치는_것도_없다() {
+    fn no_tabs_means_no_overflow() {
         assert!(overflow_ids([], "t1", &HashMap::new(), 0.0).is_empty());
     }
 
     #[test]
-    fn 잰_너비는_정수로_기록하고_닫힌_탭만_지운다() {
+    fn records_measured_widths_as_integers_and_drops_only_closed_tabs() {
         let mut w = widths(&[("t1", 120.0), ("t2", 200.0), ("gone", 150.0)]);
         // t2 is in the overflow menu now (not measured): its last width is kept.
         record_widths(
@@ -702,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn 기본_프로필과_프로필_없는_탭에는_라벨이_없다() {
+    fn default_profile_and_profileless_tabs_have_no_label() {
         let profiles = [TabProfile {
             id: "p1".into(),
             name: "Work".into(),
@@ -713,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn 프로필_이름을_라벨로_쓰고_모르는_프로필은_profile이다() {
+    fn uses_profile_name_as_label_and_unknown_profile_is_profile() {
         let profiles = [
             TabProfile {
                 id: "p1".into(),
@@ -734,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn persist로_시작하지_않는_파티션만_격리_탭이다() {
+    fn only_partitions_not_starting_with_persist_are_isolated_tabs() {
         assert!(!is_ephemeral(None));
         assert!(!is_ephemeral(Some("")));
         assert!(!is_ephemeral(Some("persist:profile-p1")));
@@ -743,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn 점의_툴팁은_프록시가_켜져_있을_때만_주소를_보인다() {
+    fn dot_tooltip_shows_address_only_when_proxy_is_enabled() {
         let mut proxy = ProxyConfig {
             enabled: true,
             scheme: ProxyScheme::Socks5,
@@ -763,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn 탭_너비는_내용에_맞추되_120과_240_사이다() {
+    fn tab_width_fits_content_between_120_and_240() {
         // 12 + 60 + 8 + 18 + 8 = 106: under the minimum.
         assert_eq!(tab_width(60.0, None, false, true), 120.0);
         assert_eq!(tab_width(100.0, None, false, true), 146.0);
@@ -777,14 +777,14 @@ mod tests {
     }
 
     #[test]
-    fn 프로필_라벨은_패딩을_더해_80px까지다() {
+    fn profile_label_adds_padding_up_to_80px() {
         assert_eq!(label_width(24.0), 34.0);
         assert_eq!(label_width(70.0), 80.0);
         assert_eq!(label_width(300.0), 80.0);
     }
 
     #[test]
-    fn 메뉴_너비는_가장_긴_제목에_맞추되_220과_320_사이다() {
+    fn menu_width_fits_longest_title_between_220_and_320() {
         assert_eq!(menu_width(50.0, true), 220.0);
         // 250 + 16 of padding + 4 + 20 for the close button.
         assert_eq!(menu_width(250.0, true), 290.0);
@@ -794,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn 제목이_없으면_주소를_보인다() {
+    fn shows_url_when_title_is_empty() {
         let mut t = tab("t1");
         assert_eq!(tab_label(&t), "Tab t1");
         t.title.clear();
@@ -932,7 +932,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 탭은_34px_높이에_최소_120px이고_아래에_붙는다(cx: &mut TestAppContext) {
+    fn tab_is_34px_tall_at_least_120px_wide_and_bottom_aligned(cx: &mut TestAppContext) {
         let (f, cx) = bar(2, "t1", 800.0, cx);
         assert!(f.overflow(cx).is_empty());
         let first = cx.debug_bounds("tab-t1").unwrap();
@@ -949,7 +949,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 긴_제목의_탭은_240px에서_멈춘다(cx: &mut TestAppContext) {
+    fn long_title_tab_stops_at_240px(cx: &mut TestAppContext) {
         let (f, cx) = bar(2, "t1", 800.0, cx);
         f.set(cx, |props| {
             props.tabs[0].title = "A very long page title ".repeat(8)
@@ -959,9 +959,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 좁으면_들어가지_않는_탭이_메뉴로_가고_활성_탭은_남는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn tabs_that_do_not_fit_go_to_menu_when_narrow_and_active_tab_stays(cx: &mut TestAppContext) {
         // 464 available at first: the active t5 plus t1 and t2; the chip then takes a
         // little more, which still leaves room for those three.
         let (f, cx) = bar(5, "t5", 500.0, cx);
@@ -982,14 +980,14 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 활성_탭이_바뀌면_넘치는_탭을_다시_고른다(cx: &mut TestAppContext) {
+    fn repicks_overflow_tabs_when_active_tab_changes(cx: &mut TestAppContext) {
         let (f, cx) = bar(5, "t5", 500.0, cx);
         f.set(cx, |props| props.active_id = "t3".into());
         assert_eq!(f.overflow(cx), ["t4", "t5"]);
     }
 
     #[gpui::test]
-    fn 탭을_닫아_자리가_나면_메뉴에서_돌아온다(cx: &mut TestAppContext) {
+    fn tab_returns_from_menu_when_closing_a_tab_frees_space(cx: &mut TestAppContext) {
         let (f, cx) = bar(4, "t1", 500.0, cx);
         assert_eq!(f.overflow(cx), ["t4"]);
         f.set(cx, |props| {
@@ -1000,9 +998,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 탭을_누르면_선택을_닫기_버튼을_누르면_닫기만_알린다(
-        cx: &mut TestAppContext,
-    ) {
+    fn tab_click_emits_select_and_close_button_emits_only_close(cx: &mut TestAppContext) {
         let (f, cx) = bar(2, "t1", 800.0, cx);
         click("tab-t2", cx);
         assert_eq!(f.events(), [select("t2")]);
@@ -1018,14 +1014,14 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 탭이_하나뿐이면_닫기_버튼이_없다(cx: &mut TestAppContext) {
+    fn single_tab_has_no_close_button(cx: &mut TestAppContext) {
         let (_, cx) = bar(1, "t1", 800.0, cx);
         assert!(cx.debug_bounds("tab-t1").is_some());
         assert!(cx.debug_bounds("tab-close-t1").is_none());
     }
 
     #[gpui::test]
-    fn 가운데_버튼_클릭은_탭을_닫는다(cx: &mut TestAppContext) {
+    fn middle_click_closes_tab(cx: &mut TestAppContext) {
         let (f, cx) = bar(3, "t1", 800.0, cx);
         let at = center("tab-t2", cx);
         cx.simulate_mouse_down(at, MouseButton::Middle, Modifiers::none());
@@ -1034,7 +1030,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 가운데_버튼을_다른_탭에서_떼면_닫지_않는다(cx: &mut TestAppContext) {
+    fn middle_button_released_on_another_tab_does_not_close(cx: &mut TestAppContext) {
         let (f, cx) = bar(3, "t1", 800.0, cx);
         let (second, third) = (center("tab-t2", cx), center("tab-t3", cx));
         cx.simulate_mouse_down(second, MouseButton::Middle, Modifiers::none());
@@ -1056,7 +1052,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 더하기_버튼은_구글로_새_탭을_연다(cx: &mut TestAppContext) {
+    fn plus_button_opens_new_tab_to_google(cx: &mut TestAppContext) {
         let (f, cx) = bar(1, "t1", 800.0, cx);
         click("new-tab", cx);
         assert_eq!(
@@ -1066,9 +1062,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 넘침_버튼은_그_아래에_오른쪽을_맞춰_메뉴를_연다(
-        cx: &mut TestAppContext,
-    ) {
+    fn overflow_button_opens_menu_below_it_right_aligned(cx: &mut TestAppContext) {
         let (f, cx) = bar(5, "t5", 500.0, cx);
         assert!(cx.debug_bounds("tab-menu").is_none());
         click("tab-overflow", cx);
@@ -1089,9 +1083,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 메뉴에서_탭을_고르면_메뉴가_닫히고_선택을_알린다(
-        cx: &mut TestAppContext,
-    ) {
+    fn picking_tab_in_menu_closes_menu_and_emits_select(cx: &mut TestAppContext) {
         let (f, cx) = bar(5, "t5", 500.0, cx);
         click("tab-overflow", cx);
         click("tab-menu-item-t4", cx);
@@ -1100,7 +1092,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 메뉴의_닫기는_탭만_닫고_메뉴는_열어_둔다(cx: &mut TestAppContext) {
+    fn menu_close_closes_only_the_tab_and_keeps_menu_open(cx: &mut TestAppContext) {
         let (f, cx) = bar(5, "t5", 500.0, cx);
         click("tab-overflow", cx);
         click("tab-menu-close-t3", cx);
@@ -1109,9 +1101,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 메뉴_바깥을_누르면_닫히고_그_클릭은_아래로_가지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn click_outside_menu_closes_it_and_does_not_pass_through(cx: &mut TestAppContext) {
         let (f, cx) = bar(5, "t5", 500.0, cx);
         click("tab-overflow", cx);
         let elsewhere = point(px(40.0), px(400.0));
@@ -1125,9 +1115,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 열린_메뉴_위에서_탭이나_넘침_버튼을_눌러도_닫히기만_한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn clicking_tab_or_overflow_button_with_menu_open_only_closes_it(cx: &mut TestAppContext) {
         let (f, cx) = bar(5, "t5", 500.0, cx);
         click("tab-overflow", cx);
         click("tab-t1", cx);
@@ -1139,7 +1127,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 한_탭뿐인_메뉴에는_닫기_버튼이_없다(cx: &mut TestAppContext) {
+    fn menu_with_single_tab_has_no_close_button(cx: &mut TestAppContext) {
         // Too narrow even for the single (inactive) tab next to the stale active id.
         let (f, cx) = bar(1, "gone", 200.0, cx);
         assert_eq!(f.overflow(cx), ["t1"]);
@@ -1149,7 +1137,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 격리_탭과_프로필_탭은_점과_라벨을_단다(cx: &mut TestAppContext) {
+    fn isolated_and_profile_tabs_get_dot_and_label(cx: &mut TestAppContext) {
         let (f, cx) = bar(3, "t1", 800.0, cx);
         f.set(cx, |props| {
             props.tabs[1].partition = Some("proxy-t2".into());

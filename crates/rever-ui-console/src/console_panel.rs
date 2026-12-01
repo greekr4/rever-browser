@@ -455,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn 종류마다_정해진_색을_쓰고_모르는_종류는_본문색이다() {
+    fn each_kind_uses_its_color_and_unknown_kind_uses_text_color() {
         let (theme, tokens) = (Theme::dark(), StatusTokens::dark());
         let color = |kind| type_color(kind, &theme, &tokens);
         assert!(color("error") == theme.status_error);
@@ -471,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn 명령과_결과는_화살표로_나머지는_종류_이름으로_표시한다() {
+    fn shows_command_and_result_as_arrows_and_others_by_kind_name() {
         assert_eq!(type_label("command"), "›");
         assert_eq!(type_label("result"), "‹");
         assert_eq!(type_label("error"), "error");
@@ -480,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn 새로_온_항목만_뒤에_붙인다() {
+    fn appends_only_new_entries() {
         let mut store = TrafficStore::default();
         let mut log = ConsoleLog::default();
         assert_eq!(log.poll(&store), 0);
@@ -494,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn 이미_읽은_밀리초에_뒤늦게_온_항목도_한_번씩_보인다() {
+    fn late_entries_in_already_read_millisecond_show_once_each() {
         // 원본의 lastTs = 마지막 ts + 1 은 이런 항목을 버린다. 원본은 1초마다 읽어서 드물지만,
         // 항목이 올 때마다 읽으면 연달아 찍힌 두 줄 중 뒤의 것이 늘 빠진다.
         let mut store = TrafficStore::default();
@@ -513,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_밀리초의_똑같은_줄도_개수만큼_보인다() {
+    fn identical_lines_in_same_millisecond_show_as_many_times_as_logged() {
         let mut store = TrafficStore::default();
         let mut log = ConsoleLog::default();
         for _ in 0..3 {
@@ -525,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn 명령과_같은_밀리초에_나온_결과도_보인다() {
+    fn shows_result_from_same_millisecond_as_command() {
         let mut store = TrafficStore::default();
         let mut log = ConsoleLog::default();
         store.append_console(entry(20, "command", "run()"));
@@ -538,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn 한_번에_최근_200개까지만_가져온다() {
+    fn fetches_at_most_latest_200_at_once() {
         let mut store = TrafficStore::default();
         let mut log = ConsoleLog::default();
         for i in 0..250 {
@@ -553,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn 꼭_200개면_하나도_잘리지_않는다() {
+    fn exactly_200_entries_are_not_cut() {
         let mut store = TrafficStore::default();
         let mut log = ConsoleLog::default();
         for i in 0..POLL_LIMIT as u64 {
@@ -567,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장소가_오래된_항목을_버려도_패널은_본_것을_유지한다() {
+    fn panel_keeps_seen_entries_when_store_drops_old_ones() {
         let mut store = TrafficStore::default();
         let mut log = ConsoleLog::default();
         store.append_console(entry(1, "log", "first"));
@@ -584,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn 지우면_패널과_저장소가_비고_처음부터_다시_읽는다() {
+    fn clear_empties_panel_and_store_and_reads_from_start() {
         let mut store = TrafficStore::default();
         let mut log = ConsoleLog::default();
         store.append_console(entry(50, "log", "old"));
@@ -600,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn 입력은_앞뒤_공백을_떼고_비어_있으면_실행하지_않는다() {
+    fn trims_input_and_does_not_run_when_empty() {
         assert_eq!(prepare_command("  1 + 1 \n"), Some("1 + 1".into()));
         assert_eq!(prepare_command("a\n  b"), Some("a\n  b".into()));
         assert_eq!(prepare_command(""), None);
@@ -608,7 +608,7 @@ mod tests {
     }
 
     #[test]
-    fn 공백_판정은_자바스크립트의_trim을_따른다() {
+    fn whitespace_check_follows_javascript_trim() {
         // U+FEFF 는 JS 에서 공백이고, U+0085 는 아니다. Rust 의 trim 은 반대다.
         assert_eq!(prepare_command("\u{feff}x\u{feff}"), Some("x".into()));
         assert_eq!(prepare_command("\u{85}"), Some("\u{85}".into()));
@@ -616,14 +616,14 @@ mod tests {
     }
 
     #[test]
-    fn 기록이_없으면_위아래_키를_가로채지_않는다() {
+    fn does_not_capture_up_down_keys_without_history() {
         let mut history = CommandHistory::default();
         assert_eq!(history.step(true), None);
         assert_eq!(history.step(false), None);
     }
 
     #[test]
-    fn 위_키는_최근_명령부터_거슬러_올라가_첫_명령에서_멈춘다() {
+    fn up_key_walks_back_from_latest_command_and_stops_at_first() {
         let mut history = CommandHistory::default();
         for expression in ["a", "b", "c"] {
             history.push(expression.into());
@@ -635,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn 아래_키는_다음_명령으로_가고_끝을_지나면_입력을_비운다() {
+    fn down_key_goes_to_next_command_and_clears_input_past_end() {
         let mut history = CommandHistory::default();
         for expression in ["a", "b", "c"] {
             history.push(expression.into());
@@ -652,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn 명령을_실행하면_기록_위치가_처음으로_돌아간다() {
+    fn running_command_resets_history_position() {
         let mut history = CommandHistory::default();
         history.push("a".into());
         history.push("b".into());
@@ -663,7 +663,7 @@ mod tests {
     }
 
     #[test]
-    fn 명령은_command_결과는_result_실패는_error_로_남긴다() {
+    fn logs_command_as_command_result_as_result_failure_as_error() {
         assert_eq!(command_entry("1+1", 7), entry(7, "command", "1+1"));
         let reply: EvalReply = serde_json::from_value(
             json!({ "result": { "type": "number", "value": 2, "description": "2" } }),
@@ -681,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn 항목은_원본과_같은_필드_이름으로_직렬화된다() {
+    fn entry_serializes_with_original_field_names() {
         assert_eq!(
             serde_json::to_value(command_entry("x", 1)).unwrap(),
             json!({ "ts": 1, "type": "command", "text": "x" })
@@ -750,9 +750,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 엔터는_명령을_기록하고_평가를_요청한_뒤_입력을_비운다(
-        cx: &mut TestAppContext,
-    ) {
+    fn enter_logs_command_requests_eval_then_clears_input(cx: &mut TestAppContext) {
         let mut t = open(cx);
         t.cx.simulate_input("ab");
         assert_eq!(t.input(), "ab");
@@ -765,7 +763,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 평가_결과와_실패가_명령_뒤에_붙는다(cx: &mut TestAppContext) {
+    fn eval_result_and_failure_follow_command(cx: &mut TestAppContext) {
         let mut t = open(cx);
         t.cx.simulate_input("a");
         t.cx.simulate_keystrokes("enter");
@@ -794,7 +792,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 같은_밀리초에_잇달아_실행한_명령도_모두_보인다(cx: &mut TestAppContext) {
+    fn shows_all_commands_run_back_to_back_in_same_millisecond(cx: &mut TestAppContext) {
         let mut t = open(cx);
         for text in ["a", "b", "c", "d", "e"] {
             t.cx.simulate_input(text);
@@ -806,7 +804,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 조합키와_함께_누른_위아래_키도_기록을_걷는다(cx: &mut TestAppContext) {
+    fn up_down_keys_with_modifiers_also_walk_history(cx: &mut TestAppContext) {
         // 원본의 onKeyDown 은 화살표 키에서 조합키를 보지 않는다.
         let mut t = open(cx);
         t.cx.simulate_input("a");
@@ -824,7 +822,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 공백뿐인_입력에서_엔터는_아무것도_하지_않는다(cx: &mut TestAppContext) {
+    fn enter_on_whitespace_only_input_does_nothing(cx: &mut TestAppContext) {
         let mut t = open(cx);
         t.cx.simulate_keystrokes("space enter");
         assert_eq!(t.input(), " ");
@@ -835,7 +833,7 @@ mod tests {
     // The test platform types "\n" itself when nothing handles Shift+Enter, so this shows
     // that the line break is not doubled and nothing runs, not which side inserted it.
     #[gpui::test]
-    fn 시프트_엔터는_실행하지_않고_줄을_한_번_바꾼다(cx: &mut TestAppContext) {
+    fn shift_enter_inserts_one_newline_without_running(cx: &mut TestAppContext) {
         let mut t = open(cx);
         t.cx.simulate_input("a");
         t.cx.simulate_keystrokes("shift-enter");
@@ -847,9 +845,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 시프트만_아니면_다른_조합키와_함께_누른_엔터도_실행한다(
-        cx: &mut TestAppContext,
-    ) {
+    fn enter_with_any_modifier_but_shift_also_runs(cx: &mut TestAppContext) {
         let mut t = open(cx);
         t.cx.simulate_input("a");
         t.cx.simulate_keystrokes("cmd-enter");
@@ -862,7 +858,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 위아래_키로_실행한_명령을_다시_불러온다(cx: &mut TestAppContext) {
+    fn up_down_keys_recall_run_commands(cx: &mut TestAppContext) {
         let mut t = open(cx);
         t.cx.simulate_input("a");
         t.cx.simulate_keystrokes("enter");
@@ -880,9 +876,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 여러_줄_입력에서는_위_키가_기록_대신_커서를_옮긴다(
-        cx: &mut TestAppContext,
-    ) {
+    fn up_key_moves_cursor_instead_of_history_in_multiline_input(cx: &mut TestAppContext) {
         let mut t = open(cx);
         t.cx.simulate_input("x");
         t.cx.simulate_keystrokes("enter");
@@ -897,9 +891,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 기록이_없으면_위아래_키는_커서를_처음과_끝으로_보낸다(
-        cx: &mut TestAppContext,
-    ) {
+    fn up_down_keys_move_cursor_to_start_and_end_without_history(cx: &mut TestAppContext) {
         let mut t = open(cx);
         t.cx.simulate_input("ab");
         t.cx.simulate_keystrokes("up");
@@ -911,9 +903,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 새_항목은_refresh_때_목록에_붙고_지우면_모두_사라진다(
-        cx: &mut TestAppContext,
-    ) {
+    fn new_entries_join_list_on_refresh_and_clear_removes_all(cx: &mut TestAppContext) {
         let mut t = open(cx);
         for (ts, text) in [(1, "one"), (2, "two\nlines"), (3, "three")] {
             t.store
@@ -935,9 +925,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 입력을_채우면_여섯_줄까지만_보여도_내용은_그대로다(
-        cx: &mut TestAppContext,
-    ) {
+    fn filled_input_shows_up_to_six_lines_but_keeps_full_text(cx: &mut TestAppContext) {
         let mut t = open(cx);
         let text = "1\n2\n3\n4\n5\n6\n7\n8";
         t.panel.update(t.cx, |panel, cx| panel.set_input(text, cx));

@@ -306,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn 훅은_ts의_것과_같은_자바스크립트다() {
+    fn hook_is_the_same_javascript_as_the_ts_one() {
         assert!(
             HOOK.starts_with("(() => {\n  if (window.__revCrypto) return 'already-installed';")
         );
@@ -321,7 +321,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start는_새_문서용_스크립트를_등록하고_현재_페이지에도_훅을_넣는다() {
+    async fn start_registers_new_document_script_and_hooks_current_page_too() {
         let (ctx, browser) = context(FakeBrowser::default());
         assert_eq!(
             call(CryptoTraceStart, &ctx).await,
@@ -345,7 +345,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 브라우저가_지원하지_않으면_start는_에러를_돌려준다() {
+    async fn start_returns_error_when_browser_lacks_support() {
         let ctx = ToolContext::for_tests();
         assert_eq!(
             call(CryptoTraceStart, &ctx).await,
@@ -362,7 +362,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list는_버퍼의_기록과_개수를_돌려준다() {
+    async fn list_returns_buffered_records_and_count() {
         let (ctx, browser) = context(FakeBrowser::default());
         assert_eq!(
             call(CryptoTraceList, &ctx).await,
@@ -396,7 +396,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list는_페이지가_바꿔_놓은_버퍼도_자바스크립트처럼_읽는다() {
+    async fn list_reads_page_altered_buffer_like_javascript() {
         let (ctx, browser) = context(FakeBrowser::default());
         let list_with = |raw: Value| {
             let (ctx, browser) = (&ctx, &browser);
@@ -438,7 +438,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop은_등록한_스크립트를_지우고_버퍼를_비운다() {
+    async fn stop_removes_registered_script_and_clears_buffer() {
         let (ctx, browser) = context(FakeBrowser::default());
         call(CryptoTraceStart, &ctx).await;
         browser.calls.lock().unwrap().clear();
@@ -461,7 +461,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop은_스크립트_제거가_실패해도_버퍼를_비운다() {
+    async fn stop_clears_buffer_even_when_script_removal_fails() {
         let (ctx, browser) = context(FakeBrowser {
             fail_remove: true,
             ..FakeBrowser::default()
@@ -481,7 +481,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 페이지_평가가_실패하면_그_메시지를_돌려준다() {
+    async fn returns_the_message_when_page_evaluation_fails() {
         let (ctx, browser) = context(FakeBrowser {
             fail_evaluate: true,
             ..FakeBrowser::default()

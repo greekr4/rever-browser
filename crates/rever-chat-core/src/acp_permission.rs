@@ -440,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn stop한_세션의_대기_중_권한_요청을_cancelled로_응답하고_큐에서_뺀다() {
+    fn stopped_session_pending_requests_get_cancelled_and_leave_queue() {
         let mut f = Fixture::new();
         let (_, pending) = f.request(risky_req("s1"));
         assert!(f.store.has_pending_permission("s1"));
@@ -452,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn 다른_세션의_요청은_건드리지_않는다() {
+    fn leaves_other_session_requests_alone() {
         let mut f = Fixture::new();
         let (_, other) = f.request(risky_req("s2"));
         f.store.cancel_pending_permissions("s1");
@@ -462,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn red_team_범위_내_호스트의_위험_probe를_자동승인한다() {
+    fn red_team_auto_approves_risky_probe_on_in_scope_host() {
         let mut f = Fixture::new();
         f.red_team
             .set_red_team_scan(true, Some("http://localhost:8080/my"));
@@ -476,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn red_team_host를_못_뽑는_replay_request도_자동승인한다_서버_scope가_막음() {
+    fn red_team_auto_approves_hostless_replay_request_server_scope_blocks() {
         let mut f = Fixture::new();
         f.red_team
             .set_red_team_scan(true, Some("http://localhost:8080/my"));
@@ -489,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn red_team_범위_밖_포트_8090은_자동승인하지_않고_프롬프트한다() {
+    fn red_team_prompts_for_out_of_scope_port_8090_instead_of_auto_approve() {
         let mut f = Fixture::new();
         f.red_team
             .set_red_team_scan(true, Some("http://localhost:8080/my"));
@@ -503,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn red_team_scope_add된_api_호스트_3000의_replay는_자동승인한다() {
+    fn red_team_auto_approves_replay_to_api_host_3000_added_via_scope_add() {
         let mut f = Fixture::new();
         f.red_team
             .set_red_team_scan(true, Some("http://localhost:8080/my"));
@@ -517,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn red_team_셸_http_curl는_red_team이어도_프롬프트한다() {
+    fn red_team_still_prompts_for_shell_http_curl() {
         let mut f = Fixture::new();
         f.red_team
             .set_red_team_scan(true, Some("http://localhost:8080/my"));
@@ -548,12 +548,12 @@ mod tests {
     }
 
     #[test]
-    fn 저장소는_자동_승인이_켜진_채로_시작한다() {
+    fn store_starts_with_auto_approve_on() {
         assert!(PermissionStore::new(TsRiskyTools, |_| {}).acp_auto_approve());
     }
 
     #[test]
-    fn 자동_승인이_켜지면_위험_도구도_묻지_않고_허용하고_감사에는_위험으로_남긴다() {
+    fn auto_approve_allows_risky_tools_unasked_and_audits_them_as_risky() {
         let mut f = Fixture::new();
         f.store.set_acp_auto_approve(true);
         let (id, r) = f.request(risky_req("s1"));
@@ -569,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn 위험하지_않은_툴은_자동승인_설정에_따라_바로_허용하거나_큐에_넣는다() {
+    fn safe_tool_is_allowed_or_queued_per_auto_approve_setting() {
         let mut f = Fixture::new();
         f.store.set_acp_auto_approve(true);
         let (id, r) = f.request(full_req("s1", "Read", json!({ "file_path": "/a" })));
@@ -601,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn 시간이_지나면_거절로_응답하고_이미_답한_요청의_만료는_무시한다() {
+    fn timeout_rejects_and_ignores_expiry_of_answered_request() {
         let mut f = Fixture::new();
         let (first, a) = f.request(risky_req("s1"));
         let (second, b) = f.request(risky_req("s1"));
@@ -633,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn 사용자_응답은_큐의_맨_앞_요청에만_적용된다() {
+    fn user_answer_applies_only_to_front_of_queue() {
         let mut f = Fixture::new();
         // An empty queue ignores every answer.
         f.store.reject_current_permission();
@@ -670,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn 세션_허용은_대기_중인_같은_툴_호출과_이후_호출을_함께_푼다() {
+    fn session_grant_releases_pending_and_later_calls_of_same_tool() {
         let mut f = Fixture::new();
         let (_, first) = f.request(risky_req("s1"));
         let (_, same_tool) = f.request(risky_req("s1"));
@@ -719,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn 거절한_응답은_세션_허용을_남기지_않는다() {
+    fn rejection_leaves_no_session_grant() {
         let mut f = Fixture::new();
         f.request(risky_req("s1"));
         f.store.respond_to_permission(
@@ -749,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn 취소는_거절로_감사_기록을_남기고_응답_json은_acp_모양이다() {
+    fn cancel_audits_as_reject_and_response_json_is_acp_shaped() {
         let mut f = Fixture::new();
         f.request(risky_req("s1"));
         f.store.cancel_pending_permissions("s1");

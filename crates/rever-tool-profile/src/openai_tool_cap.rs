@@ -123,14 +123,14 @@ mod tests {
     }
 
     #[test]
-    fn 한도_이하의_목록은_그대로_둔다() {
+    fn leaves_list_within_limit_unchanged() {
         let r = cap(&numbered("t", OPENAI_MAX_TOOLS));
         assert_eq!(r.tools.len(), OPENAI_MAX_TOOLS);
         assert_eq!(r.dropped, Vec::<String>::new());
     }
 
     #[test]
-    fn 거부_목록을_순서대로_필요한_만큼만_먼저_버린다_141개에서_128개() {
+    fn drops_denylist_first_in_order_only_as_needed_141_to_128() {
         let mut names = owned(&OPENAI_DROP_ORDER);
         names.extend(numbered("keep", 129));
         assert_eq!(names.len(), 141);
@@ -143,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn 목록에_없는_거부_이름은_무시한다() {
+    fn ignores_denylist_names_not_in_list() {
         // 129 tools, only one denylist name present -> that one drops, list fits.
         let mut names = owned(&["bp_add"]);
         names.extend(numbered("keep", 128));
@@ -153,14 +153,14 @@ mod tests {
     }
 
     #[test]
-    fn 거부_목록이_바닥나면_꼬리에서_자른다() {
+    fn cuts_from_tail_once_denylist_runs_out() {
         let r = cap(&numbered("x", 130));
         assert_eq!(r.tools.len(), 128);
         assert_eq!(r.dropped, ["x128", "x129"]);
     }
 
     #[test]
-    fn 꼬리의_core_도구는_남기고_그_앞의_비core를_자른다() {
+    fn keeps_core_tool_at_tail_and_cuts_non_core_before_it() {
         let mut names = numbered("x", 128);
         names.push("browser_snapshot".to_owned());
         let r = cap(&names);
@@ -170,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn reverse에_browse_전용_33개를_더한_146개에서_list_endpoints와_등록_순_꼬리를_자른다() {
+    fn reverse_plus_33_browse_only_146_cuts_list_endpoints_and_registered_tail() {
         let order = registration_order();
         assert_eq!(order.len(), 177);
         let browse_only: Vec<&str> = advertised_names(ToolProfile::Browse, [])
@@ -237,7 +237,7 @@ mod tests {
     // --- Not in the TypeScript tests. ---
 
     #[test]
-    fn core만으로_한도를_넘으면_아무것도_자르지_않는다() {
+    fn cuts_nothing_when_core_alone_exceeds_limit() {
         let core: Vec<String> = (0..130).map(|_| "browser_snapshot".to_owned()).collect();
         let r = cap(&core);
         assert_eq!(r.tools.len(), 130);
@@ -245,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_이름이_여러_번_잘려도_dropped에는_한_번만_적는다() {
+    fn name_cut_many_times_appears_once_in_dropped() {
         let mut names = numbered("x", 127);
         names.extend(owned(&["dup", "dup", "dup"]));
         let r = cap(&names);
@@ -256,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn 결과는_tools와_dropped_필드로_직렬화된다() {
+    fn result_serializes_with_tools_and_dropped_fields() {
         let r = cap(&owned(&["a"]));
         assert_eq!(
             serde_json::to_value(&r).unwrap(),

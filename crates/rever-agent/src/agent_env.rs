@@ -127,19 +127,19 @@ mod tests {
     // ── agentEnv ──
 
     #[test]
-    fn claude_계열_에이전트는_기본_모델을_claude_opus_4_8로_고정한다() {
+    fn claude_agents_pin_default_model_to_claude_opus_4_8() {
         let env = env_for("claude-agent-acp", &[]);
         assert_eq!(get(&env, "ANTHROPIC_MODEL"), Some("claude-opus-4-8"));
     }
 
     #[test]
-    fn claude_계열이_아니면_모델을_고정하지_않는다() {
+    fn non_claude_agents_do_not_pin_model() {
         let env = env_for("/usr/local/bin/codex-acp", &[]);
         assert_eq!(get(&env, "ANTHROPIC_MODEL"), None);
     }
 
     #[test]
-    fn claudecode와_claude_code_세션_마커는_제거한다() {
+    fn removes_claudecode_and_claude_code_session_markers() {
         let env = env_for(
             "claude-agent-acp",
             &[("CLAUDECODE", "1"), ("CLAUDE_CODE_SOMETHING", "1")],
@@ -151,7 +151,7 @@ mod tests {
     // ── not covered by the TypeScript tests ──
 
     #[test]
-    fn 실제_프로세스_환경에서도_같은_규칙이_적용된다() {
+    fn same_rules_apply_in_real_process_environment() {
         let finder = ClaudeCliFinder::new();
         let env = agent_env("claude-agent-acp", &finder);
         assert_eq!(get(&env, "ANTHROPIC_MODEL"), Some("claude-opus-4-8"));
@@ -160,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn 상속된_모델_설정은_claude가_아닌_에이전트에_그대로_남는다() {
+    fn inherited_model_setting_stays_for_non_claude_agent() {
         let env = env_for("codex-acp", &[("ANTHROPIC_MODEL", "claude-x")]);
         assert_eq!(get(&env, "ANTHROPIC_MODEL"), Some("claude-x"));
         let env = env_for("/opt/claude/bin/agent", &[("ANTHROPIC_MODEL", "claude-x")]);
@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_executable은_세션_마커가_아니라서_남긴다() {
+    fn keeps_claude_code_executable_since_it_is_not_a_session_marker() {
         let env = agent_env_from(
             "codex-acp",
             base(&[("CLAUDE_CODE_EXECUTABLE", "/mine/claude")]),
@@ -180,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_executable이_없거나_비었으면_찾은_cli를_넣는다() {
+    fn sets_found_cli_when_claude_code_executable_missing_or_empty() {
         let found = || Some("/found/claude".to_owned());
         let env = agent_env_from("codex-acp", base(&[]), false, &[], found);
         assert_eq!(get(&env, "CLAUDE_CODE_EXECUTABLE"), Some("/found/claude"));
@@ -194,14 +194,14 @@ mod tests {
     }
 
     #[test]
-    fn posix에서는_대소문자가_다른_이름을_세션_마커로_보지_않는다() {
+    fn on_posix_names_with_different_case_are_not_session_markers() {
         let env = env_for("codex-acp", &[("ClaudeCode", "1"), ("claude_code_x", "1")]);
         assert_eq!(get(&env, "ClaudeCode"), Some("1"));
         assert_eq!(get(&env, "claude_code_x"), Some("1"));
     }
 
     #[test]
-    fn windows에서는_대소문자_변형_세션_마커도_제거한다() {
+    fn on_windows_removes_case_variant_session_markers_too() {
         let inherited = base(&[
             ("ClaudeCode", "1"),
             ("Claude_Code_Entrypoint", "cli"),
@@ -214,7 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn 에이전트_디렉터리와_추가_디렉터리를_path_앞에_중복_없이_붙인다() {
+    fn prepends_agent_and_extra_dirs_to_path_without_duplicates() {
         let extra = ["/opt/homebrew/bin".to_owned(), "/usr/bin".to_owned()];
         let inherited = base(&[("PATH", "/usr/bin::/bin:/nvm/bin:/bin")]);
         let env = agent_env_from("/nvm/bin/codex-acp", inherited, false, &extra, || None);
@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn 상대_경로_명령은_path에_디렉터리를_더하지_않는다() {
+    fn relative_path_command_adds_no_dir_to_path() {
         let extra = ["/usr/local/bin".to_owned()];
         let env = agent_env_from("bin/codex-acp", base(&[]), false, &extra, || None);
         assert_eq!(get(&env, "PATH"), Some("/usr/local/bin:/usr/bin:/bin"));
@@ -234,14 +234,14 @@ mod tests {
     }
 
     #[test]
-    fn path가_없어도_추가_디렉터리만으로_path를_만든다() {
+    fn builds_path_from_extra_dirs_alone_without_path() {
         let extra = ["/usr/local/bin".to_owned()];
         let env = agent_env_from("/a/agent", Vec::new(), false, &extra, || None);
         assert_eq!(get(&env, "PATH"), Some("/a:/usr/local/bin"));
     }
 
     #[test]
-    fn windows_path는_세미콜론으로_잇고_이름이_다른_path는_건드리지_않는다() {
+    fn windows_path_joins_with_semicolons_and_leaves_other_named_path_alone() {
         let extra = ["C:\\Program Files\\nodejs".to_owned()];
         let inherited = vec![("Path".to_owned(), "C:\\Windows".to_owned())];
         let env = agent_env_from("C:\\npm\\codex-acp.cmd", inherited, true, &extra, || None);

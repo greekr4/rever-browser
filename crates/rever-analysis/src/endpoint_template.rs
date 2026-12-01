@@ -40,13 +40,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 숫자_세그먼트를_id로_바꾼다() {
+    fn replaces_numeric_segments_with_id() {
         assert_eq!(template_path("/users/12/orders"), "/users/:id/orders");
         assert_eq!(template_path("/users/12/orders/0"), "/users/:id/orders/:id");
     }
 
     #[test]
-    fn 열여섯_자_이상의_hex_세그먼트를_id로_바꾼다() {
+    fn replaces_hex_segments_of_16_or_more_chars_with_id() {
         assert_eq!(template_path("/f/0123456789abcdef"), "/f/:id");
         assert_eq!(template_path("/f/0123456789ABCDEF00"), "/f/:id");
         // 15 hex characters is one short.
@@ -55,7 +55,7 @@ mod tests {
     }
 
     #[test]
-    fn uuid처럼_시작하는_세그먼트를_id로_바꾼다() {
+    fn replaces_segments_starting_like_uuid_with_id() {
         assert_eq!(
             template_path("/o/9F8A1b2c-3d4e-5f60-7182-93a4b5c6d7e8/x"),
             "/o/:id/x"
@@ -66,7 +66,7 @@ mod tests {
     }
 
     #[test]
-    fn 빈_세그먼트와_일반_세그먼트는_그대로_둔다() {
+    fn keeps_empty_and_plain_segments_as_is() {
         assert_eq!(template_path(""), "");
         assert_eq!(template_path("/"), "/");
         assert_eq!(template_path("//a//"), "//a//");
@@ -75,7 +75,7 @@ mod tests {
     }
 
     #[test]
-    fn 아스키가_아닌_숫자는_id로_보지_않는다() {
+    fn does_not_treat_non_ascii_digits_as_id() {
         // JavaScript's \d is [0-9]; Arabic-Indic digits stay as they are.
         assert_eq!(template_path("/a/١٢٣"), "/a/١٢٣");
     }

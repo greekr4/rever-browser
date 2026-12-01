@@ -47,7 +47,7 @@ mod tests {
     use crate::storage::MemoryStorage;
 
     #[test]
-    fn 기본은_embedded다() {
+    fn defaults_to_embedded() {
         assert_eq!(
             BrowserModeStore::load(&MemoryStorage::new()).mode(),
             BrowserMode::Embedded
@@ -55,7 +55,7 @@ mod tests {
     }
 
     #[test]
-    fn 모드를_persist_형식으로_저장하고_다시_불러온다() {
+    fn saves_mode_in_persist_format_and_loads_back() {
         let storage = MemoryStorage::new();
         let mut store = BrowserModeStore::load(&storage);
         store.set_mode(&storage, BrowserMode::External).unwrap();
@@ -75,7 +75,7 @@ mod tests {
     }
 
     #[test]
-    fn 알_수_없는_모드는_기본값으로_둔다() {
+    fn unknown_mode_keeps_default() {
         let storage = MemoryStorage::new();
         storage
             .set(

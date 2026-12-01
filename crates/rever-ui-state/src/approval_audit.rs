@@ -120,7 +120,7 @@ mod tests {
     }
 
     #[test]
-    fn 처음에는_기록이_없다() {
+    fn starts_with_no_entries() {
         assert!(
             ApprovalAuditStore::load(&MemoryStorage::new())
                 .entries()
@@ -129,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn add는_최신_항목을_맨_앞에_넣는다() {
+    fn add_puts_newest_entry_first() {
         let storage = MemoryStorage::new();
         let mut store = ApprovalAuditStore::load(&storage);
         store.add(&storage, entry("a")).unwrap();
@@ -139,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn 기록은_200개까지만_남기고_오래된_것부터_버린다() {
+    fn keeps_only_200_entries_dropping_oldest_first() {
         let storage = MemoryStorage::new();
         let mut store = ApprovalAuditStore::load(&storage);
         for i in 0..205 {
@@ -152,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn persist_형식으로_저장하고_다시_불러온다() {
+    fn saves_in_persist_format_and_loads_back() {
         let storage = MemoryStorage::new();
         let mut store = ApprovalAuditStore::load(&storage);
         store
@@ -175,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn clear는_기록과_저장본을_비운다() {
+    fn clear_empties_entries_and_saved_copy() {
         let storage = MemoryStorage::new();
         let mut store = ApprovalAuditStore::load(&storage);
         store.add(&storage, entry("a")).unwrap();
@@ -188,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn record는_시각과_난수로_id를_만들어_넣는다() {
+    fn record_builds_id_from_time_and_random_and_adds_entry() {
         let storage = MemoryStorage::new();
         let mut store = ApprovalAuditStore::load(&storage);
         store
@@ -221,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn 형식이_맞지_않는_저장_항목은_버리고_나머지는_불러온다() {
+    fn drops_malformed_saved_entries_and_loads_the_rest() {
         let storage = MemoryStorage::new();
         storage
             .set(

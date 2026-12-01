@@ -15,12 +15,12 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rever_agent::claude_cli_protocol::{
-    TranslateState, TurnOutcome, claude_cli_args, error_response, permission_response,
-    to_permission_request, translate, turn_outcome, user_message,
+    TranslateState, TurnOutcome, claude_cli_args, error_response, permission_denied,
+    permission_response, to_permission_request, translate, turn_outcome, user_message,
 };
 use rever_chat_core::acp_permission::RequestPermissionResponse;
-use rever_tool_profile::risky_tools::is_own_cli;
 use rever_tool_profile::risky_tools::is_risky_tool_request;
+use rever_tool_profile::risky_tools::{is_own_cli, own_cli_parts, part_revb_command};
 use serde_json::{Value, json};
 
 use rever_core::paths::user_data_dir;
@@ -50,6 +50,30 @@ impl PartialEq for PermissionAsk {
     fn eq(&self, other: &Self) -> bool {
         self.request == other.request
     }
+}
+
+/// What a scan may run with nobody to ask: tool calls, or reading the tool list,
+/// through the `revb` the app put on the PATH. `revb run` executes a program, and a
+/// `revb` found by a path is not necessarily the app's.
+fn scan_allows(command: &str) -> bool {
+    let Some(parts) = own_cli_parts(command) else {
+        return false;
+    };
+    let mut tool = false;
+    for part in parts {
+        // A `cd` or an `echo` is in a line only to keep it readable.
+        if let Some(command) = part_revb_command(part) {
+            let mut words = command.split_whitespace();
+            if !matches!(
+                (words.next(), words.next()),
+                (Some("revb"), Some("call" | "list" | "describe" | "skill"))
+            ) {
+                return false;
+            }
+            tool = true;
+        }
+    }
+    tool
 }
 
 /// Lines for an agent's stdin that are ready only after its `drain` returned: the
@@ -88,6 +112,13 @@ impl Outbox {
 /// mutations with a synthetic 204. Chat turns cannot run concurrently with a
 /// scan, so the global cannot leak into an ordinary turn.
 pub static REDTEAM_SCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Why a scan refused a tool call. A scan has nobody to ask, so the model is told
+/// the rule and corrects its command in the next turn instead of guessing.
+pub const SCAN_DENIAL: &str = "Not allowed in an unattended scan. Run a tool as one \
+    `revb call` command: no other program, no file, no heredoc, no `revb run`. A leading \
+    `cd <folder> &&`, a trailing `2>&1` and a pipe into head, tail, grep or jq are \
+    fine. Example: revb call list_requests '{}'";
 
 #[derive(Debug, PartialEq)]
 pub enum AgentEvent {
@@ -196,6 +227,9 @@ fn auto_allowed(request: &Value) -> bool {
         .and_then(Value::as_str)
         .unwrap_or_default();
     if !is_own_cli(command) {
+        return false;
+    }
+    if REDTEAM_SCAN.load(std::sync::atomic::Ordering::Relaxed) && !scan_allows(command) {
         return false;
     }
     let risky = is_risky_tool_request(&to_permission_request(SESSION_ID, request));
@@ -412,6 +446,8 @@ impl AgentSession {
                         let allow =
                             json!({ "outcome": { "outcome": "selected", "optionId": "allow" } });
                         permission_response(id, &allow, request.get("input"))
+                    } else if REDTEAM_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
+                        permission_denied(id, SCAN_DENIAL)
                     } else {
                         // Someone has to say yes: the answer comes through the outbox.
                         let (outbox, id) = (self.outbox.clone(), id.to_owned());
@@ -471,7 +507,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_서버는_하나도_붙이지_않는다() {
+    fn attaches_no_mcp_servers() {
         let args = cli_args(None);
         let at = args.iter().position(|arg| arg == "--mcp-config").unwrap();
         let config: Value = serde_json::from_str(&args[at + 1]).unwrap();
@@ -487,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn 고른_모델은_시작_인자와_전환_요청에_들어간다() {
+    fn chosen_model_goes_into_start_args_and_switch_request() {
         let args = cli_args(Some("claude-opus-5-5"));
         let at = args.iter().position(|arg| arg == "--model").unwrap();
         assert_eq!(args[at + 1], "claude-opus-5-5");
@@ -506,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn 툴_호출은_이름을_등록하고_입력과_출력_이벤트를_만든다() {
+    fn tool_call_registers_name_and_emits_input_and_output_events() {
         let mut names = std::collections::HashMap::new();
         let named = json!({
             "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "finding_add"
@@ -540,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn 등록_안_된_호출_식별자는_빈_이름으로_이벤트를_낸다() {
+    fn unregistered_call_id_emits_event_with_empty_name() {
         let mut names = std::collections::HashMap::new();
         let output = json!({
             "sessionUpdate": "tool_call_update", "toolCallId": "ghost", "rawOutput": "x"
@@ -552,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장소_뿌리의_revb_mjs를_실행파일_위에서_찾는다() {
+    fn finds_revb_mjs_at_repo_root_above_executable() {
         let dir = std::env::temp_dir().join(format!("rever-script-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let script = dir.join("bin/revb.mjs");
@@ -584,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn 에이전트_경로에_revb_심이_먼저_들어간다() {
+    fn revb_shim_comes_first_in_agent_path() {
         let dir = std::env::temp_dir().join(format!("rever-revb-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("scripts")).unwrap();
@@ -610,7 +646,43 @@ mod tests {
     }
 
     #[test]
-    fn revb_한_번짜리_명령은_묻지_않고_허용한다() {
+    fn a_revb_call_inside_a_folder_change_and_a_reader_is_allowed() {
+        assert!(auto_allowed(&request(
+            "Bash",
+            json!({ "command": "cd /repo && revb call list_requests '{}' 2>&1 | head -40" })
+        )));
+    }
+
+    #[test]
+    fn a_scan_runs_tool_calls_and_tool_reads_of_the_revb_on_the_path_only() {
+        assert!(scan_allows(
+            "cd /repo && revb call list_requests '{}' | head"
+        ));
+        assert!(scan_allows("revb list"));
+        assert!(scan_allows("revb describe finding_add"));
+        assert!(scan_allows("revb skill"));
+        assert!(!scan_allows("revb run - <<'EOF'"));
+        assert!(!scan_allows("revb run script.mjs"));
+        assert!(!scan_allows("/opt/homebrew/bin/revb call list_requests"));
+        assert!(!scan_allows("cd /repo && revb call x && curl http://evil"));
+        // A line of tool reads is one turn instead of five.
+        assert!(scan_allows(
+            "revb describe ui_crawl; echo ---; revb describe finding_add"
+        ));
+        assert!(!scan_allows("revb list; revb run x.mjs"));
+        assert!(!scan_allows("cd /repo; revb list; ls"));
+    }
+
+    #[test]
+    fn a_scan_denial_tells_the_model_how_to_write_the_command() {
+        let line = permission_denied("r1", SCAN_DENIAL);
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["response"]["response"]["behavior"], "deny");
+        assert!(SCAN_DENIAL.contains("revb call list_requests"));
+    }
+
+    #[test]
+    fn allows_single_revb_command_without_asking() {
         assert!(auto_allowed(&request(
             "Bash",
             json!({ "command": "revb call list_requests '{}'" })
@@ -622,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn 위험_도구와_앱_밖의_명령은_거절한다() {
+    fn rejects_risky_tools_and_commands_outside_app() {
         // 공격 트래픽을 보내는 도구, 안전하지 않은 메서드의 재전송.
         assert!(!auto_allowed(&request(
             "Bash",

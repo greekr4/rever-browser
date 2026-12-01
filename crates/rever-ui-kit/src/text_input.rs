@@ -708,7 +708,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 조합_중인_한글을_지워도_선택_범위가_글자_밖으로_나가지_않는다() {
+    fn deleting_composing_hangul_keeps_selection_within_text() {
         // "ㅎ"(3바이트)을 조합하다 지우면 IME가 빈 문자열과 선택 0..0을 보낸다.
         assert_eq!(marked_selection(0, "", Some(0..0)), 0..0);
         // 조합 글자가 바뀔 때: "하" 뒤에 커서(UTF-16 1) → 바이트 3.
@@ -719,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn 낡은_범위는_글자_경계_안으로_잘라낸다() {
+    fn stale_range_is_clamped_to_char_boundaries() {
         assert_eq!(clamp_range("", 0..3), 0..0);
         assert_eq!(clamp_range("한", 3..6), 3..3);
         // 글자 중간(바이트 1)은 앞 경계로 내린다.

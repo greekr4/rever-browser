@@ -130,12 +130,12 @@ mod tests {
     }
 
     #[test]
-    fn 처음에는_browse다() {
+    fn starts_as_browse() {
         assert_eq!(ToolProfileStore::default().profile(), ToolProfileId::Browse);
     }
 
     #[test]
-    fn 메인_프로세스의_프로파일로_시작한다() {
+    fn starts_with_main_process_profile() {
         let host = FakeHost::new(json!("reverse"), false);
         assert_eq!(
             ToolProfileStore::load(&host).profile(),
@@ -144,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn 프로파일이_아닌_값은_무시한다() {
+    fn ignores_values_that_are_not_profiles() {
         for junk in [
             json!("Browse"),
             json!("probe "),
@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn 바꾸면_호스트에_알리고_새_프로파일을_보여준다() {
+    fn changing_notifies_host_and_shows_new_profile() {
         let host = FakeHost::new(json!("browse"), false);
         let mut store = ToolProfileStore::load(&host);
         assert_eq!(store.set_profile(&host, ToolProfileId::Probe), Ok(()));
@@ -177,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트가_실패하면_이전_프로파일로_되돌리고_오류를_돌려준다() {
+    fn host_failure_reverts_to_previous_profile_and_returns_error() {
         let host = FakeHost::new(json!("reverse"), true);
         let mut store = ToolProfileStore::load(&host);
         assert_eq!(
@@ -188,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn 응답을_기다리는_동안에는_새_프로파일이_보인다() {
+    fn new_profile_shows_while_awaiting_reply() {
         let mut store = ToolProfileStore::default();
         let pending = store.begin_set(ToolProfileId::Reverse);
         assert_eq!(store.profile(), ToolProfileId::Reverse);
@@ -197,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn 기다리는_사이에_프로파일이_또_바뀌었으면_실패해도_되돌리지_않는다() {
+    fn failure_does_not_revert_if_profile_changed_again_while_waiting() {
         let mut store = ToolProfileStore::default();
         let pending = store.begin_set(ToolProfileId::Reverse);
         // The main process announced another profile before the failure came back.
@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_프로파일로_바꾸다_실패하면_그대로다() {
+    fn failed_change_to_same_profile_leaves_it_unchanged() {
         let host = FakeHost::new(json!("probe"), true);
         let mut store = ToolProfileStore::load(&host);
         assert!(store.set_profile(&host, ToolProfileId::Probe).is_err());

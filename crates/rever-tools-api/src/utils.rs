@@ -319,7 +319,7 @@ mod tests {
     // --- ported from utils.test.ts ---
 
     #[test]
-    fn 대소문자가_달라도_override가_원본_헤더를_실제로_제거한다() {
+    fn override_really_removes_original_header_despite_case_difference() {
         let h = merge_replay_headers(
             Some(&headers(&[
                 ("authorization", "Bearer real"),
@@ -332,13 +332,13 @@ mod tests {
     }
 
     #[test]
-    fn override가_없으면_페이지_쿠키를_자동_주입한다() {
+    fn auto_injects_page_cookie_without_override() {
         let h = merge_replay_headers(Some(&headers(&[("accept", "*/*")])), "sid=1", None);
         assert_eq!(h.get("cookie").map(String::as_str), Some("sid=1"));
     }
 
     #[test]
-    fn 명시적_cookie_override가_자동_주입_쿠키를_이긴다_인증_제거_재생() {
+    fn explicit_cookie_override_beats_injected_cookie_auth_stripped_replay() {
         let h = merge_replay_headers(
             Some(&headers(&[("cookie", "old=1")])),
             "sid=1",
@@ -348,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn 일반_override는_값을_교체한다() {
+    fn plain_override_replaces_the_value() {
         let h = merge_replay_headers(
             Some(&headers(&[("x-token", "a")])),
             "",
@@ -360,14 +360,14 @@ mod tests {
     // --- not covered by the TypeScript tests ---
 
     #[test]
-    fn 캡처_헤더가_없어도_쿠키와_override만으로_병합한다() {
+    fn merges_cookie_and_overrides_alone_without_captured_headers() {
         let h = merge_replay_headers(None, "sid=1", Some(&headers(&[("X-A", "1")])));
         assert_eq!(h, headers(&[("cookie", "sid=1"), ("x-a", "1")]));
         assert!(merge_replay_headers(None, "", None).is_empty());
     }
 
     #[test]
-    fn 캡처된_헤더_이름도_소문자로_바꾸고_빈_값은_버린다() {
+    fn lowercases_captured_header_names_and_drops_empty_values() {
         let h = merge_replay_headers(
             Some(&headers(&[("Content-Type", "text/plain"), ("X-Empty", "")])),
             "",
@@ -377,26 +377,26 @@ mod tests {
     }
 
     #[test]
-    fn 캡처된_쿠키는_페이지_쿠키로_덮어쓴다() {
+    fn page_cookie_overwrites_captured_cookie() {
         let h = merge_replay_headers(Some(&headers(&[("Cookie", "old=1")])), "sid=1", None);
         assert_eq!(h, headers(&[("cookie", "sid=1")]));
     }
 
     #[test]
-    fn 페이지_쿠키가_없으면_캡처된_쿠키를_그대로_둔다() {
+    fn keeps_captured_cookie_when_there_is_no_page_cookie() {
         let h = merge_replay_headers(Some(&headers(&[("Cookie", "old=1")])), "", None);
         assert_eq!(h, headers(&[("cookie", "old=1")]));
     }
 
     #[test]
-    fn 헤더_이름은_자바스크립트_to_lower_case와_같게_소문자로_바꾼다() {
+    fn lowercases_header_names_like_javascript_to_lower_case() {
         // Values checked against bun: final sigma and dotted capital I.
         let h = merge_replay_headers(Some(&headers(&[("X-ΑΣ", "1"), ("İ", "2")])), "", None);
         assert_eq!(h, headers(&[("x-ας", "1"), ("i\u{307}", "2")]));
     }
 
     #[test]
-    fn ok는_is_error_키_없이_텍스트만_직렬화한다() {
+    fn ok_serializes_only_text_without_is_error_key() {
         assert_eq!(
             serde_json::to_value(ok("hi")).ok(),
             Some(json!({ "content": [{ "type": "text", "text": "hi" }] }))
@@ -404,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn err는_is_error_true와_텍스트를_직렬화한다() {
+    fn err_serializes_is_error_true_and_text() {
         assert_eq!(
             serde_json::to_value(err("boom")).ok(),
             Some(json!({ "isError": true, "content": [{ "type": "text", "text": "boom" }] }))
@@ -412,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn error_message는_에러의_메시지만_돌려준다() {
+    fn error_message_returns_only_the_error_message() {
         let e = std::io::Error::other("disk gone");
         assert_eq!(error_message(&e), "disk gone");
         assert_eq!(error_message("plain"), "plain");
@@ -420,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn 예산_이하의_텍스트는_자르지_않는다() {
+    fn does_not_cut_text_within_budget() {
         let text = "a".repeat(DEFAULT_MAX_CHARS);
         let b = budget_text(&text, None);
         assert_eq!(b.head, text);
@@ -429,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn 예산을_넘으면_마지막_줄바꿈에서_자른다() {
+    fn cuts_at_last_newline_when_over_budget() {
         let b = budget_text("aaaaaaa\nbbbbbbbb", Some(10));
         assert_eq!(b.head, "aaaaaaa");
         assert!(b.truncated);
@@ -437,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn 줄바꿈이_예산의_절반_이하에_있으면_그대로_자른다() {
+    fn hard_cuts_when_newline_is_at_or_below_half_the_budget() {
         // lastNl == 5 is not > 10 * 0.5, so the hard slice wins.
         let b = budget_text("aaaaa\nbbbbbbbbbb", Some(10));
         assert_eq!(b.head, "aaaaa\nbbbb");
@@ -449,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn 홀수_예산에서도_절반_기준은_자바스크립트의_실수_비교와_같다() {
+    fn half_budget_rule_matches_javascript_float_compare_on_odd_budget() {
         // 6 > 11 * 0.5 snaps to the newline; 5 > 5.5 does not.
         let b = budget_text("aaaaaa\nbbbbbbbbbb", Some(11));
         assert_eq!(b.head, "aaaaaa");
@@ -461,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn 맨_앞의_줄바꿈에서는_자르지_않는다() {
+    fn does_not_cut_at_a_leading_newline() {
         let b = budget_text("\naaaaaaaaaaaa", Some(1));
         assert_eq!(b.head, "\n");
         assert!(b.truncated);
@@ -469,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn 줄바꿈이_없으면_예산_길이에서_자른다() {
+    fn cuts_at_budget_length_without_newline() {
         let b = budget_text("aaaaaaaaaaaaaaaaaaaa", Some(10));
         assert_eq!(b.head, "aaaaaaaaaa");
         assert!(b.truncated);
@@ -477,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn 예산이_0이면_빈_머리를_돌려준다() {
+    fn budget_0_returns_empty_head() {
         let b = budget_text("abc", Some(0));
         assert_eq!(b.head, "");
         assert!(b.truncated);
@@ -486,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn 길이는_바이트가_아니라_utf16_단위로_센다() {
+    fn counts_length_in_utf16_units_not_bytes() {
         // 4 Hangul syllables: 12 bytes, 4 UTF-16 units.
         let b = budget_text("가나다라", Some(4));
         assert!(!b.truncated);
@@ -503,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn 서로게이트_쌍_한가운데서는_자르지_않고_한_단위_앞에서_자른다() {
+    fn cuts_one_unit_early_instead_of_inside_surrogate_pair() {
         let b = budget_text("ab😀cd", Some(3));
         assert_eq!(b.head, "ab");
         assert!(b.truncated);
@@ -511,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn 예산_안의_결과는_저장하지_않고_그대로_돌려준다() {
+    fn returns_result_within_budget_as_is_without_storing() {
         let mut store = ResultStore::new();
         let result = store.ok_budgeted("small", None);
         assert_eq!(result, ok("small"));
@@ -520,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn 예산을_넘는_결과는_저장하고_이어_읽을_꼬리말을_붙인다() {
+    fn stores_over_budget_result_and_appends_continuation_footer() {
         let mut store = ResultStore::new();
         let text = "a".repeat(20);
         let result = store.ok_budgeted(text.clone(), Some(10));
@@ -547,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn 기본_예산은_12000자다() {
+    fn default_budget_is_12000_chars() {
         let mut store = ResultStore::new();
         let result = store.ok_budgeted("a".repeat(12_001), None);
         assert!(text_of(&result).ends_with(
@@ -557,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn 줄바꿈에서_자른_결과는_꼬리말_offset부터_빠짐없이_이어진다() {
+    fn result_cut_at_newline_continues_without_gap_from_footer_offset() {
         let mut store = ResultStore::new();
         let text = "가나다라마바사\n😀아자차카타파하";
         let result = store.ok_budgeted(text, Some(10));
@@ -570,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn 결과_id는_순서대로_증가한다() {
+    fn result_ids_increase_in_order() {
         let mut store = ResultStore::new();
         store.ok_budgeted("a".repeat(5), Some(1));
         let result = store.ok_budgeted("b".repeat(5), Some(1));
@@ -579,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn full이_true면_큰_본문을_예산에_맞춰_돌려준다() {
+    fn full_true_returns_large_body_fitted_to_budget() {
         let mut store = ResultStore::new();
         let big = "a".repeat(12_001);
         let result = store.ok_full_or_summary(big, || json!({ "k": 1 }), Some(true));
@@ -597,14 +597,14 @@ mod tests {
     }
 
     #[test]
-    fn full을_지정하지_않으면_예산에_맞는_본문은_그대로_돌려준다() {
+    fn without_full_returns_body_within_budget_as_is() {
         let mut store = ResultStore::new();
         let result = store.ok_full_or_summary("small", || json!({ "k": 1 }), None);
         assert_eq!(result.ok(), Some(ok("small")));
     }
 
     #[test]
-    fn full을_지정하지_않고_본문이_크면_요약을_돌려준다() {
+    fn without_full_returns_summary_for_large_body() {
         let mut store = ResultStore::new();
         let big = "a".repeat(12_001);
         let result = store.ok_full_or_summary(big, || json!({ "k": 1, "list": [1, 2] }), None);
@@ -616,14 +616,14 @@ mod tests {
     }
 
     #[test]
-    fn full이_false면_작은_본문이어도_요약을_돌려준다() {
+    fn full_false_returns_summary_even_for_small_body() {
         let mut store = ResultStore::new();
         let result = store.ok_full_or_summary("small", || json!({ "k": 1 }), Some(false));
         assert_eq!(result.ok(), Some(ok("{\n  \"k\": 1\n}")));
     }
 
     #[test]
-    fn 요약은_json_stringify의_두_칸_들여쓰기와_같은_모양이다() {
+    fn summary_matches_json_stringify_two_space_indent() {
         // Expected strings are what JSON.stringify(v, null, 2) prints in bun.
         let mut store = ResultStore::new();
         let result = store.ok_full_or_summary("small", || json!({}), Some(false));
@@ -640,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn 조각은_camel_case_키로_직렬화하고_끝에서는_next_offset이_null이다() {
+    fn slice_serializes_camel_case_keys_with_null_next_offset_at_end() {
         let mut store = ResultStore::new();
         store.ok_budgeted("0123456789", Some(1));
         let page = store.get_result_slice("res_1", 8, Some(4));
@@ -662,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn 요약을_직렬화할_수_없으면_에러를_돌려준다() {
+    fn returns_error_when_summary_cannot_be_serialized() {
         // JSON object keys must be strings; a tuple key cannot be one.
         let mut store = ResultStore::new();
         let result =
@@ -671,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_id는_none을_돌려준다() {
+    fn unknown_id_returns_none() {
         let mut store = ResultStore::new();
         assert_eq!(store.get_result_slice("res_1", 0, None), None);
         store.ok_budgeted("a".repeat(5), Some(1));
@@ -680,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn limit만큼씩_끝까지_이어_읽는다() {
+    fn reads_on_to_the_end_limit_at_a_time() {
         let mut store = ResultStore::new();
         store.ok_budgeted("0123456789", Some(1));
 
@@ -714,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn 끝을_넘는_offset은_전체_길이로_맞춘다() {
+    fn clamps_offset_past_the_end_to_total_length() {
         let mut store = ResultStore::new();
         store.ok_budgeted("0123456789", Some(1));
         assert_eq!(
@@ -731,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn limit이_0이어도_한_글자는_돌려준다() {
+    fn returns_one_char_even_when_limit_is_0() {
         let mut store = ResultStore::new();
         store.ok_budgeted("0123456789", Some(1));
         let page = store.get_result_slice("res_1", 2, Some(0));
@@ -740,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn 조각의_offset과_길이도_utf16_단위다() {
+    fn slice_offset_and_length_are_in_utf16_units() {
         let mut store = ResultStore::new();
         store.ok_budgeted("가나😀다라", Some(1));
         let page = store.get_result_slice("res_1", 2, Some(3));
@@ -758,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn 서로게이트_쌍_한가운데의_offset과_끝은_글자_경계로_옮긴다() {
+    fn moves_offset_and_end_inside_surrogate_pair_to_char_boundary() {
         let mut store = ResultStore::new();
         store.ok_budgeted("a😀b😀c", Some(1));
 
@@ -784,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn 결과가_50개를_넘으면_가장_오래된_것부터_버린다() {
+    fn drops_oldest_results_first_beyond_50() {
         let mut store = ResultStore::new();
         for _ in 0..MAX_STORED_RESULTS {
             store.ok_budgeted("ab", Some(1));
@@ -800,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn 읽은_결과는_최근_것으로_갱신되어_늦게_버려진다() {
+    fn read_result_is_refreshed_as_recent_and_evicted_later() {
         let mut store = ResultStore::new();
         for _ in 0..MAX_STORED_RESULTS {
             store.ok_budgeted("ab", Some(1));
@@ -815,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_글자_수가_상한을_넘으면_오래된_것부터_버린다() {
+    fn drops_oldest_first_when_stored_chars_exceed_cap() {
         let mut store = ResultStore::new();
         let chunk = "a".repeat(MAX_STORED_CHARS / 2);
         store.ok_budgeted(chunk.clone(), None);
@@ -830,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn 상한보다_큰_결과도_방금_저장한_것은_남긴다() {
+    fn keeps_just_stored_result_even_if_larger_than_cap() {
         let mut store = ResultStore::new();
         store.ok_budgeted("a".repeat(12_001), None);
         store.ok_budgeted("a".repeat(MAX_STORED_CHARS + 1), None);
@@ -845,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn 이미지_데이터_url_하나로만_된_블록을_이미지로_읽는다() {
+    fn reads_block_of_a_single_image_data_url_as_image() {
         let result = ok_image("image/png", "iVBORw0KGgo=");
         assert_eq!(text_of(&result), "data:image/png;base64,iVBORw0KGgo=");
         assert_eq!(

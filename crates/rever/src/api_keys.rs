@@ -17,6 +17,7 @@ pub enum ApiProvider {
     Openai,
     Grok,
     Glm,
+    Deepseek,
 }
 
 impl ApiProvider {
@@ -26,6 +27,7 @@ impl ApiProvider {
             Self::Openai => "openai",
             Self::Grok => "grok",
             Self::Glm => "glm",
+            Self::Deepseek => "deepseek",
         }
     }
 
@@ -35,6 +37,7 @@ impl ApiProvider {
             Self::Openai => "OPENAI_API_KEY",
             Self::Grok => "XAI_API_KEY",
             Self::Glm => "GLM_API_KEY",
+            Self::Deepseek => "DEEPSEEK_API_KEY",
         }
     }
 }
@@ -123,7 +126,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 키는_키체인_도구의_입력으로_넘길_한_줄이_된다() {
+    fn key_becomes_one_line_input_for_keychain_tool() {
         assert_eq!(
             save_command(ApiProvider::Openai, "sk-proj_Ab-12").as_deref(),
             Some(
@@ -133,7 +136,18 @@ mod tests {
     }
 
     #[test]
-    fn 줄을_깨뜨릴_수_있는_글자가_든_키는_받지_않는다() {
+    fn deepseek_key_is_saved_under_its_own_account() {
+        assert_eq!(
+            save_command(ApiProvider::Deepseek, "sk-0123abcd").as_deref(),
+            Some(
+                "add-generic-password -U -s \"rever-browser API key\" -a deepseek -w sk-0123abcd\n"
+            )
+        );
+        assert_eq!(ApiProvider::Deepseek.env_var(), "DEEPSEEK_API_KEY");
+    }
+
+    #[test]
+    fn rejects_key_with_characters_that_could_break_line() {
         for key in ["", "sk a", "sk\"a", "sk'a", "sk\\a", "sk\na", "키"] {
             assert_eq!(save_command(ApiProvider::Glm, key), None, "{key:?}");
         }
@@ -146,7 +160,7 @@ mod keychain {
 
     /// Touches the real login keychain, so it only runs with `REVER_KEYCHAIN_TEST=1`.
     #[test]
-    fn 저장한_키를_다시_읽고_빈_값으로_지운다() {
+    fn reads_back_saved_key_and_clears_it_with_empty_value() {
         if std::env::var("REVER_KEYCHAIN_TEST").is_err() {
             return;
         }

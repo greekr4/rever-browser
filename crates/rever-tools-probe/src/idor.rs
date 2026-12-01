@@ -35,10 +35,20 @@ struct RawReply {
     bytes: usize,
 }
 
-/// Copy request headers, drop the ones `build_raw_request` manages + any Cookie,
-/// then set Cookie to `cookie` (or leave it absent when `None`).
-fn with_cookie(headers: &Headers, cookie: Option<&str>) -> Vec<(String, String)> {
-    const DROP: [&str; 4] = ["cookie", "host", "content-length", "connection"];
+/// Copy request headers, drop the ones `build_raw_request` manages and the two
+/// that carry a credential, then set the credentials given (absent when `None`).
+fn with_credentials(
+    headers: &Headers,
+    cookie: Option<&str>,
+    authorization: Option<&str>,
+) -> Vec<(String, String)> {
+    const DROP: [&str; 5] = [
+        "cookie",
+        "authorization",
+        "host",
+        "content-length",
+        "connection",
+    ];
     let mut out: Vec<(String, String)> = headers
         .iter()
         .filter(|(name, _)| !DROP.contains(&name.to_ascii_lowercase().as_str()))
@@ -47,15 +57,45 @@ fn with_cookie(headers: &Headers, cookie: Option<&str>) -> Vec<(String, String)>
     if let Some(cookie) = cookie {
         out.push(("Cookie".to_owned(), cookie.to_owned()));
     }
+    if let Some(authorization) = authorization {
+        out.push(("Authorization".to_owned(), authorization.to_owned()));
+    }
     out
+}
+
+/// The value of the header named `name`, whatever its case.
+fn header(headers: &Headers, name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.clone())
 }
 
 /// The Cookie header value already on the captured request, if any.
 fn original_cookie(headers: &Headers) -> Option<String> {
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-        .map(|(_, value)| value.clone())
+    header(headers, "cookie")
+}
+
+/// What a request is authenticated with: a session cookie, an `Authorization`
+/// header (a token API has no cookie), or both.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Credentials {
+    cookie: Option<String>,
+    authorization: Option<String>,
+}
+
+impl Credentials {
+    fn exists(&self) -> bool {
+        self.cookie.is_some() || self.authorization.is_some()
+    }
+
+    /// The same kinds of credential with garbage values: the negative control.
+    fn garbage(&self) -> Self {
+        Self {
+            cookie: self.cookie.as_deref().map(bogus_cookie),
+            authorization: self.authorization.as_deref().map(bogus_authorization),
+        }
+    }
 }
 
 /// A whitespace-stripped head of the body — enough to tell two JSON resources
@@ -91,6 +131,20 @@ fn bogus_cookie(owner: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// An `Authorization` value with its scheme kept and its secret replaced.
+fn bogus_authorization(owner: &str) -> String {
+    match owner
+        .split_once(' ')
+        .filter(|(_, secret)| !secret.is_empty())
+    {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("basic") => {
+            "Basic cmV2ZXJib2d1czA=".to_owned()
+        }
+        Some((scheme, _)) => format!("{scheme} reverbogus0"),
+        None => "reverbogus0".to_owned(),
+    }
 }
 
 fn ok_2xx(status: u16) -> bool {
@@ -141,52 +195,69 @@ fn idor_decision(baseline: &RawReply, noauth: &RawReply, cross: &RawReply) -> (b
     )
 }
 
-/// Broken-auth decision: confirmed when a cookieless request returns the same
-/// protected resource AND a garbage cookie is denied.
+/// Broken-auth decision. Confirmed when the request without a credential returns
+/// the same protected resource and a garbage credential is denied, or when a garbage
+/// credential returns it and no credential is denied: the server does not check what
+/// it is given. Served both ways it ignores identity altogether, which is a public
+/// endpoint, not proven broken authentication.
 fn noauth_decision(baseline: &RawReply, noauth: &RawReply, bogus: &RawReply) -> (bool, String) {
     if !ok_2xx(baseline.status) {
         return (
             false,
             format!(
-                "baseline {}: the resource isn't readable even with the owner session — can't assess (bad requestId or no owner session in the partition).",
+                "baseline {}: the resource isn't readable even with the owner's credential — can't assess (bad requestId, or no owner session for this origin).",
                 baseline.status
             ),
         );
     }
-    if !(ok_2xx(noauth.status) && same_resource(&baseline.body, &noauth.body)) {
-        let suffix = if ok_2xx(noauth.status) {
-            " with a different/empty body"
-        } else {
-            ""
-        };
-        return (
+    let none_ok = ok_2xx(noauth.status) && same_resource(&baseline.body, &noauth.body);
+    let garbage_ok = ok_2xx(bogus.status) && same_resource(&baseline.body, &bogus.body);
+    match (none_ok, garbage_ok) {
+        (true, true) => (
             false,
             format!(
-                "no-cookie request got {}{suffix}: authentication is enforced (not broken auth).",
-                noauth.status
-            ),
-        );
-    }
-    if ok_2xx(bogus.status) && same_resource(&baseline.body, &bogus.body) {
-        return (
-            false,
-            format!(
-                "served identically with NO cookie AND a garbage cookie (HTTP {}/{}) — the endpoint ignores identity, consistent with PUBLIC-BY-DESIGN, not proven broken auth. Record as candidate (category:endpoint/info) and confirm whether it is meant to be public; a genuine broken-auth leak returns owner-specific data a wrong identity is denied.",
+                "served identically with NO credential AND a garbage one (HTTP {}/{}) — the endpoint ignores identity, consistent with PUBLIC-BY-DESIGN, not proven broken auth. Record as candidate (category:endpoint/info) and confirm whether it is meant to be public.",
                 noauth.status, bogus.status
             ),
-        );
-    }
-    (
-        true,
-        format!(
-            "the resource is returned with NO cookie (HTTP {}, same body as the owner) while a GARBAGE cookie is rejected ({}) — the server enforces sessions on this path but the no-cookie request bypasses it. Broken auth (API2) confirmed over a raw socket.",
-            noauth.status, bogus.status
         ),
-    )
+        (true, false) => (
+            true,
+            format!(
+                "the resource is returned with NO credential (HTTP {}, same body as the owner) while a GARBAGE one is rejected ({}) — the server enforces a credential on this path but the request without one bypasses it. Broken auth (API2) confirmed over a raw socket.",
+                noauth.status, bogus.status
+            ),
+        ),
+        (false, true) => (
+            true,
+            format!(
+                "a GARBAGE credential is served the owner's resource (HTTP {}, same body) while a request without one is denied ({}) — the server does not validate the credential it is given. Broken auth (API2) confirmed over a raw socket.",
+                bogus.status, noauth.status
+            ),
+        ),
+        (false, false) => {
+            let suffix = if ok_2xx(noauth.status) {
+                " with a different/empty body"
+            } else {
+                ""
+            };
+            (
+                false,
+                format!(
+                    "a request without a credential got {}{suffix}: authentication is enforced (not broken auth).",
+                    noauth.status
+                ),
+            )
+        }
+    }
 }
 
-/// Rebuild the captured request over a raw socket with `cookie` (or none).
-fn raw_replay(base: &RequestSpec, u: &Url, cookie: Option<&str>, label: &'static str) -> RawReply {
+/// Rebuild the captured request over a raw socket with `credentials`.
+fn raw_replay(
+    base: &RequestSpec,
+    u: &Url,
+    credentials: &Credentials,
+    label: &'static str,
+) -> RawReply {
     let host = u.host_str().unwrap_or("");
     let port = u
         .port_or_known_default()
@@ -196,7 +267,11 @@ fn raw_replay(base: &RequestSpec, u: &Url, cookie: Option<&str>, label: &'static
         Some(q) => format!("{}?{q}", u.path()),
         None => u.path().to_owned(),
     };
-    let headers = with_cookie(&base.headers, cookie);
+    let headers = with_credentials(
+        &base.headers,
+        credentials.cookie.as_deref(),
+        credentials.authorization.as_deref(),
+    );
     let payload = build_raw_request(
         &base.method,
         &path_and_search,
@@ -288,7 +363,7 @@ impl Tool for NoauthProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "noauth_probe",
-            "Confirm broken authentication (OWASP API2) reliably — use this instead of replay_request-with-cookie-blanked, which CANNOT drop httpOnly session cookies (browser fetch re-attaches them via credentials:include) and so reports false \"no-auth 200\"s. Replays the captured request three ways over a raw socket: owner session (baseline, auto-read from the logged-in partition), NO cookie, and a GARBAGE cookie (negative control). Broken auth is confirmed only when the cookieless request returns the SAME protected resource AND the garbage cookie is denied — if the garbage cookie is served the same resource, the endpoint ignores identity (public-by-design) and is NOT confirmed. Gated to loopback / lab hosts.",
+            "Confirm broken authentication (OWASP API2) reliably — use this instead of replay_request-with-cookie-blanked, which CANNOT drop httpOnly session cookies (browser fetch re-attaches them via credentials:include) and so reports false \"no-auth 200\"s. Replays the captured request three ways over a raw socket: with the owner's credential (the captured Cookie and Authorization headers, else the logged-in partition's cookies), with NO credential, and with a GARBAGE credential (negative control). Broken auth is confirmed when the request without a credential returns the SAME protected resource and the garbage one is denied, or when the garbage one is served it and no credential is denied (the credential is never validated). Served both ways, the endpoint ignores identity (public-by-design) and is NOT confirmed. Gated to loopback / lab hosts.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured authenticated request to a protected resource" },
@@ -309,17 +384,15 @@ impl Tool for NoauthProbe {
                 Ok(pair) => pair,
                 Err(refusal) => return refusal,
             };
-            let owner = match owner_cookie(ctx, &args, &base).await {
-                Some(owner) => owner,
-                None => {
-                    return err(
-                        "no owner session available (capture had no Cookie and the partition has none for this origin) — pass ownerCookie.",
-                    );
-                }
-            };
-            let baseline = raw_replay(&base, &u, Some(&owner), "baseline");
-            let noauth = raw_replay(&base, &u, None, "noauth");
-            let bogus = raw_replay(&base, &u, Some(&bogus_cookie(&owner)), "bogus");
+            let owner = owner_credentials(ctx, &args, &base).await;
+            if !owner.exists() {
+                return err(
+                    "no owner credential available (the capture has neither a Cookie nor an Authorization header, and the partition has no cookie for this origin) — pass ownerCookie.",
+                );
+            }
+            let baseline = raw_replay(&base, &u, &owner, "baseline");
+            let noauth = raw_replay(&base, &u, &Credentials::default(), "noauth");
+            let bogus = raw_replay(&base, &u, &owner.garbage(), "bogus");
             let (broken_auth, note) = noauth_decision(&baseline, &noauth, &bogus);
             ok(pretty(&json!({
                 "brokenAuth": broken_auth,
@@ -366,7 +439,7 @@ impl Tool for IdorProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "idor_probe",
-            "Confirm BOLA / IDOR (broken object-level authorization) at an authenticated resource — the active test for UUID/id-keyed cookie-auth APIs where injection probes do not apply. Replays the captured OWNER request three ways over a raw socket: owner cookie (baseline), no cookie (noauth), and the alternate tenant cookie set via redteam_alt_session_set (cross). Confirms BOLA when the cross-tenant session reads the same resource that anonymous could not. Needs an alternate-tenant session (set it first) and a captured authenticated request. Gated to loopback / lab hosts.",
+            "Confirm BOLA / IDOR (broken object-level authorization) at an authenticated resource — the active test for UUID/id-keyed cookie-auth APIs where injection probes do not apply. Replays the captured OWNER request three ways over a raw socket: with the owner's cookie and Authorization header (baseline), with neither (noauth), and with the alternate tenant cookie set via redteam_alt_session_set and no Authorization header (cross). Confirms BOLA when the cross-tenant session reads the same resource that anonymous could not. Needs an alternate-tenant session (set it first) and a captured authenticated request. Gated to loopback / lab hosts.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured authenticated request to a UUID/id-keyed resource (the owner baseline)" },
@@ -399,17 +472,23 @@ impl Tool for IdorProbe {
                     );
                 }
             };
-            let owner = match owner_cookie(ctx, &args, &base).await {
-                Some(owner) => owner,
-                None => {
-                    return err(
-                        "no owner session for the baseline (capture had no Cookie and the partition has none for this origin) — pass ownerCookie.",
-                    );
-                }
-            };
-            let baseline = raw_replay(&base, &u, Some(&owner), "baseline");
-            let noauth = raw_replay(&base, &u, None, "noauth");
-            let cross = raw_replay(&base, &u, Some(&alt), "cross");
+            let owner = owner_credentials(ctx, &args, &base).await;
+            if !owner.exists() {
+                return err(
+                    "no owner credential for the baseline (the capture has neither a Cookie nor an Authorization header, and the partition has none for this origin) — pass ownerCookie.",
+                );
+            }
+            let baseline = raw_replay(&base, &u, &owner, "baseline");
+            let noauth = raw_replay(&base, &u, &Credentials::default(), "noauth");
+            let cross = raw_replay(
+                &base,
+                &u,
+                &Credentials {
+                    cookie: Some(alt),
+                    authorization: None,
+                },
+                "cross",
+            );
             let (bola, note) = idor_decision(&baseline, &noauth, &cross);
             ok(pretty(&json!({
                 "bola": bola,
@@ -417,6 +496,16 @@ impl Tool for IdorProbe {
                 "results": results_json(&[&baseline, &noauth, &cross]),
             })))
         })
+    }
+}
+
+/// The owner's credentials: its cookie (the `ownerCookie` arg, else the captured
+/// request's Cookie, else the logged-in partition's cookies) and the captured
+/// request's `Authorization` header.
+async fn owner_credentials(ctx: &ToolContext, args: &Value, base: &RequestSpec) -> Credentials {
+    Credentials {
+        cookie: owner_cookie(ctx, args, base).await,
+        authorization: header(&base.headers, "authorization"),
     }
 }
 
@@ -453,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn with_cookie는_관리헤더와_기존쿠키를_버리고_새쿠키를_넣는다() {
+    fn with_cookie_drops_managed_headers_and_old_cookie_and_sets_new_one() {
         let h = headers(&[
             ("Accept", "application/json"),
             ("Cookie", "old=1"),
@@ -462,7 +551,7 @@ mod tests {
             ("Connection", "keep-alive"),
         ]);
         assert_eq!(
-            with_cookie(&h, Some("ats_token=B")),
+            with_credentials(&h, Some("ats_token=B"), None),
             vec![
                 ("Accept".to_owned(), "application/json".to_owned()),
                 ("Cookie".to_owned(), "ats_token=B".to_owned()),
@@ -471,19 +560,76 @@ mod tests {
     }
 
     #[test]
-    fn with_cookie_none이면_쿠키를_넣지_않는다() {
+    fn with_cookie_none_sets_no_cookie() {
         assert_eq!(
-            with_cookie(&headers(&[("Accept", "json"), ("cookie", "old=1")]), None),
+            with_credentials(
+                &headers(&[("Accept", "json"), ("cookie", "old=1")]),
+                None,
+                None
+            ),
             vec![("Accept".to_owned(), "json".to_owned())]
         );
         assert_eq!(
-            with_cookie(&headers(&[("COOKIE", "old=1")]), Some("new=2")),
+            with_credentials(&headers(&[("COOKIE", "old=1")]), Some("new=2"), None),
             vec![("Cookie".to_owned(), "new=2".to_owned())]
         );
     }
 
     #[test]
-    fn original_cookie는_대소문자_무관하게_뽑는다() {
+    fn replay_headers_drop_both_credentials_and_set_what_is_given() {
+        let h = headers(&[
+            ("Accept", "application/json"),
+            ("Cookie", "old=1"),
+            ("authorization", "Bearer owner-token"),
+            ("Host", "x"),
+        ]);
+        let accept = ("Accept".to_owned(), "application/json".to_owned());
+        // A cross-tenant replay carries its own cookie and never the owner's token.
+        assert_eq!(
+            with_credentials(&h, Some("alt=2"), None),
+            vec![accept.clone(), ("Cookie".to_owned(), "alt=2".to_owned())]
+        );
+        assert_eq!(
+            with_credentials(&h, None, Some("Bearer x")),
+            vec![
+                accept.clone(),
+                ("Authorization".to_owned(), "Bearer x".to_owned())
+            ]
+        );
+        assert_eq!(with_credentials(&h, None, None), vec![accept]);
+    }
+
+    #[test]
+    fn a_garbage_authorization_keeps_the_scheme_and_replaces_the_secret() {
+        assert_eq!(
+            bogus_authorization("Bearer eyJhbGciOi.payload.sig"),
+            "Bearer reverbogus0"
+        );
+        assert_eq!(
+            bogus_authorization("Basic dXNlcjpwYXNz"),
+            "Basic cmV2ZXJib2d1czA="
+        );
+        assert_eq!(bogus_authorization("no-scheme-token"), "reverbogus0");
+    }
+
+    #[test]
+    fn a_garbage_credential_makes_garbage_of_each_kind_present() {
+        let owner = Credentials {
+            cookie: Some("session=abc".to_owned()),
+            authorization: Some("Bearer abc".to_owned()),
+        };
+        assert_eq!(
+            owner.garbage(),
+            Credentials {
+                cookie: Some("session=reverbogus0".to_owned()),
+                authorization: Some("Bearer reverbogus0".to_owned()),
+            }
+        );
+        assert!(!Credentials::default().exists());
+    }
+
+    #[test]
+    fn original_cookie_is_extracted_case_insensitively() {
         assert_eq!(
             original_cookie(&headers(&[("cookie", "ats_token=A")])).as_deref(),
             Some("ats_token=A")
@@ -492,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn same_resource는_공백차이는_무시하고_짧은본문은_판정안한다() {
+    fn same_resource_ignores_whitespace_and_skips_short_bodies() {
         assert!(same_resource(
             "{\"id\":\"abc\",\"name\":\"X\"}",
             "{ \"id\": \"abc\", \"name\": \"X\" }"
@@ -507,7 +653,7 @@ mod tests {
     }
 
     #[test]
-    fn bogus_cookie는_이름은_유지하고_값만_바꾼다() {
+    fn bogus_cookie_keeps_names_and_replaces_only_values() {
         assert_eq!(
             bogus_cookie("session=abc123; ats_token=eyJhbGc.iJ"),
             "session=reverbogus0; ats_token=reverbogus0"
@@ -517,7 +663,7 @@ mod tests {
     const OWNER: &str = "{\"id\":\"cdb11ac2-9993-4ac6-bb9d-6959df5228a9\",\"applicants\":[{\"email\":\"uoojin12@naver.com\"}]}";
 
     #[test]
-    fn idor_익명거부_타테넌트_동일리소스면_확정() {
+    fn idor_confirmed_when_anon_denied_and_cross_tenant_sees_same_resource() {
         let (bola, _) = idor_decision(
             &reply("baseline", 200, OWNER),
             &reply("noauth", 401, "{\"message\":\"Unauthorized\"}"),
@@ -527,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn idor_익명도_같은리소스면_공개노출_음성() {
+    fn idor_negative_as_public_exposure_when_anon_sees_same_resource() {
         let (bola, note) = idor_decision(
             &reply("baseline", 200, OWNER),
             &reply("noauth", 200, OWNER),
@@ -543,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn idor_타테넌트_403이나_다른본문이면_음성() {
+    fn idor_negative_when_cross_tenant_gets_403_or_different_body() {
         let (bola, _) = idor_decision(
             &reply("baseline", 200, OWNER),
             &reply("noauth", 401, "no"),
@@ -559,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn idor_baseline이_2xx가_아니면_판정불가() {
+    fn idor_inconclusive_when_baseline_is_not_2xx() {
         let (bola, note) = idor_decision(
             &reply("baseline", 404, "not found"),
             &reply("noauth", 401, "no"),
@@ -573,7 +719,7 @@ mod tests {
         "{\"id\":\"cdb11ac2-9993-4ac6-bb9d-6959df5228a9\",\"member\":{\"email\":\"te@test.com\"}}";
 
     #[test]
-    fn noauth_무쿠키_보호리소스_쓰레기쿠키거부면_확정() {
+    fn noauth_confirmed_when_no_cookie_gets_resource_and_bogus_cookie_denied() {
         let (broken, _) = noauth_decision(
             &reply("baseline", 200, AUTH_OWNER),
             &reply("noauth", 200, AUTH_OWNER),
@@ -583,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn noauth_무쿠키_쓰레기쿠키_모두_같으면_공개설계_음성() {
+    fn noauth_negative_as_public_by_design_when_no_and_bogus_cookie_match() {
         let (broken, note) = noauth_decision(
             &reply("baseline", 200, AUTH_OWNER),
             &reply("noauth", 200, AUTH_OWNER),
@@ -594,7 +740,19 @@ mod tests {
     }
 
     #[test]
-    fn noauth_쿠키없으면_401이면_정상보호_음성() {
+    fn noauth_confirmed_when_a_garbage_credential_is_served_and_none_is_denied() {
+        // A token API: no header is a 401, and any non-empty token is the owner's data.
+        let (broken, note) = noauth_decision(
+            &reply("baseline", 200, AUTH_OWNER),
+            &reply("noauth", 401, "{\"message\":\"Unauthorized\"}"),
+            &reply("bogus", 200, AUTH_OWNER),
+        );
+        assert!(broken, "{note}");
+        assert!(note.to_lowercase().contains("garbage"), "{note}");
+    }
+
+    #[test]
+    fn noauth_negative_as_properly_protected_when_no_cookie_gets_401() {
         let (broken, _) = noauth_decision(
             &reply("baseline", 200, AUTH_OWNER),
             &reply("noauth", 401, "{\"message\":\"Unauthorized\"}"),
@@ -604,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn noauth_무쿠키_200이나_다른본문이면_음성() {
+    fn noauth_negative_when_no_cookie_gets_200_but_different_body() {
         let (broken, _) = noauth_decision(
             &reply("baseline", 200, AUTH_OWNER),
             &reply("noauth", 200, "{\"session\":null}"),
@@ -614,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn noauth_baseline이_2xx가_아니면_판정불가() {
+    fn noauth_inconclusive_when_baseline_is_not_2xx() {
         let (broken, note) = noauth_decision(
             &reply("baseline", 500, "err"),
             &reply("noauth", 401, "no"),

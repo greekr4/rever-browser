@@ -178,7 +178,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ref와_selector_중_정확히_하나를_요구한다() {
+    async fn requires_exactly_one_of_ref_or_selector() {
         let expected = (true, "pass exactly one of ref or selector".to_owned());
         assert_eq!(call(json!({})).await, expected);
         assert_eq!(
@@ -190,7 +190,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 대상을_정하면_리스너_조회를_지원하지_않는다고_알린다() {
+    async fn reports_listener_lookup_unsupported_once_target_is_given() {
         let expected = (true, unsupported("DOMDebugger.getEventListeners"));
         assert_eq!(call(json!({ "ref": "r12" })).await, expected);
         assert_eq!(
@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 인자를_스키마대로_검사한다() {
+    async fn validates_args_against_schema() {
         for args in [
             json!({ "ref": 12 }),
             json!({ "selector": ["#a"] }),
@@ -286,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn 리스너를_위치와_소스와_함께_보고한다() {
+    fn reports_listeners_with_location_and_source() {
         let (store, registry, chain) = fixture();
         let text = listeners_report(&store, &registry, 1, None, &chain, None, 1_500).unwrap();
         let out: Value = serde_json::from_str(&text).unwrap();
@@ -336,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn 이벤트_종류로_거르고_소스_길이를_제한한다() {
+    fn filters_by_event_type_and_caps_source_length() {
         let (store, registry, chain) = fixture();
         let text =
             listeners_report(&store, &registry, 1, None, &chain, Some(&["click"]), 10).unwrap();
@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn 스크립트_url은_세션별로_찾고_요소가_없으면_null이다() {
+    fn looks_up_script_url_per_session_and_element_is_null_when_absent() {
         let (store, registry, chain) = fixture();
         let text =
             listeners_report(&store, &registry, 1, Some("frame"), &chain, None, 1_500).unwrap();

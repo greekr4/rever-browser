@@ -562,7 +562,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 자리표시자를_값으로_채운다() {
+    fn fills_placeholders_with_values() {
         assert_eq!(fill("Matched {count}", &[("count", "3")]), "Matched 3");
         assert_eq!(
             fill(
@@ -577,7 +577,7 @@ mod tests {
 
     // Expected values read from String.prototype.replaceAll under bun.
     #[test]
-    fn 값에_든_달러_패턴은_replaceall처럼_펼친다() {
+    fn dollar_patterns_in_values_expand_like_replaceall() {
         assert_eq!(
             fill("x {selector} y", &[("selector", "$& $$ $` $1 $<a> $")]),
             "x {selector} $ x  $1 $<a> $ y"
@@ -594,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn 일반_흐름의_글자는_공백과_줄바꿈을_한_칸으로_줄인다() {
+    fn normal_flow_text_collapses_spaces_and_newlines_to_one() {
         assert_eq!(html_text("  a \n\n b\t c  "), "a b c");
         // 줄바꿈 없는 공백(U+00A0)은 줄이지 않는다.
         assert_eq!(html_text("a\u{a0}\u{a0}b"), "a\u{a0}\u{a0}b");
@@ -602,12 +602,12 @@ mod tests {
     }
 
     #[test]
-    fn 한_줄_자리의_줄바꿈은_공백이_된다() {
+    fn newlines_in_single_line_slot_become_spaces() {
         assert_eq!(single_line("a\nb\r\nc"), "a b  c");
     }
 
     #[test]
-    fn 고른_값의_라벨을_보여주고_없는_값은_그대로_보여준다() {
+    fn shows_label_of_picked_value_and_unknown_value_as_is() {
         let options = vec![
             SelectOption::new("__ai_prompt", "__ai_prompt — ask the AI"),
             SelectOption::plain("browser_click"),

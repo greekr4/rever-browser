@@ -51,7 +51,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 턴_한_줄은_프로파일_이름만_바뀐다() {
+    fn turn_line_differs_only_by_profile_name() {
         assert_eq!(
             tool_profile_turn_line(ToolProfileId::Browse),
             "[tool-profile: browse] Tools outside this profile are not loaded. Call tool_profile_set to switch between browse and reverse. Probe is selected by the user."
@@ -63,7 +63,7 @@ mod tests {
     }
 
     #[test]
-    fn 프로파일_id는_소문자_문자열로_직렬화되고_대소문자를_구분해_읽는다() {
+    fn profile_id_serializes_as_lowercase_and_parses_case_sensitively() {
         for profile in [
             ToolProfileId::Browse,
             ToolProfileId::Reverse,

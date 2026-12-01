@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn 알림은_최대_세_개까지만_보인다() {
+    fn shows_at_most_three_notices() {
         let mut queue = PageEventQueue::default();
         let keys: Vec<u64> = (0..5)
             .map(|id| queue.push(download(id, "completed")))
@@ -300,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn 시간이_지난_알림만_지운다() {
+    fn removes_only_expired_notice() {
         let mut queue = PageEventQueue::default();
         let first = queue.push(download(1, "completed"));
         let second = queue.push(dialog("Leave?", true));
@@ -311,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn 이미_밀려난_알림의_만료는_아무것도_지우지_않는다() {
+    fn expiry_of_already_evicted_notice_removes_nothing() {
         let mut queue = PageEventQueue::default();
         let first = queue.push(download(1, "completed"));
         for id in 2..=4 {
@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn 키는_지워진_뒤에도_다시_쓰이지_않는다() {
+    fn keys_are_not_reused_after_removal() {
         let mut queue = PageEventQueue::default();
         let first = queue.push(download(1, "completed"));
         queue.expire(first);
@@ -331,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn 끝난_다운로드는_파일_이름과_폴더_열기_버튼을_준다() {
+    fn finished_download_gives_filename_and_open_folder_button() {
         assert_eq!(
             toast_content(Lang::En, &download(7, "completed")),
             ("Downloaded report.pdf".to_owned(), Some(7))
@@ -343,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn 실패한_다운로드는_상태를_알리고_버튼이_없다() {
+    fn failed_download_reports_state_without_button() {
         assert_eq!(
             toast_content(Lang::En, &download(7, "cancelled")),
             ("Download cancelled: report.pdf".to_owned(), None)
@@ -355,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn 대화상자_알림은_종류와_응답과_메시지를_담는다() {
+    fn dialog_notice_holds_type_answer_and_message() {
         assert_eq!(
             toast_content(Lang::En, &dialog("Leave site?", true)).0,
             "Page confirm answered OK for the agent: Leave site?"
@@ -374,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn 메시지는_80자까지는_그대로_81자부터_자르고_말줄임표를_붙인다() {
+    fn message_kept_up_to_80_chars_and_cut_with_ellipsis_from_81() {
         let exactly = "a".repeat(80);
         assert_eq!(clip_message(&exactly), exactly);
         assert_eq!(clip_message(&"a".repeat(81)), format!("{exactly}…"));
@@ -382,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn 길이는_utf16_단위로_센다() {
+    fn length_counts_utf16_units() {
         // Hangul is one UTF-16 unit but three UTF-8 bytes: 80 of them are not cut.
         let hangul = "가".repeat(80);
         assert_eq!(clip_message(&hangul), hangul);
@@ -393,14 +393,14 @@ mod tests {
     }
 
     #[test]
-    fn 경계에_걸친_문자는_반쪽을_남기지_않는다() {
+    fn char_across_boundary_leaves_no_half() {
         // 79 units, then an emoji covering units 80 and 81.
         let message = format!("{}😀b", "a".repeat(79));
         assert_eq!(clip_message(&message), format!("{}…", "a".repeat(79)));
     }
 
     #[test]
-    fn 이벤트는_메인_프로세스가_보내는_json_그대로_읽고_쓴다() {
+    fn event_reads_and_writes_json_exactly_as_main_process_sends() {
         let json = r#"{"kind":"download","download":{"id":3,"filename":"a.zip","state":"completed","savePath":"/tmp/a.zip"}}"#;
         let event: PageEvent = serde_json::from_str(json).unwrap();
         assert_eq!(
@@ -430,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn 다운로드_이벤트는_기록의_나머지_필드가_딸려_와도_읽힌다() {
+    fn download_event_parses_with_rest_of_record_fields_attached() {
         // downloads.ts sends the whole record (`{ ...rec }`), not only the four fields
         // the notice uses.
         let json = r#"{"kind":"download","download":{"id":12,"url":"https://example.com/a.zip","filename":"a.zip","mime":"application/zip","totalBytes":2048,"receivedBytes":2048,"state":"interrupted","savePath":"","startedAt":1760000000000,"endedAt":1760000001500}}"#;
@@ -442,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn 파일_이름과_메시지의_달러_기호는_타입스크립트처럼_풀린다() {
+    fn dollar_signs_in_filename_and_message_expand_like_typescript() {
         // `t()` fills with `replaceAll`, which reads `$$` as one `$` and `$&` as the
         // placeholder it is replacing.
         let event = PageEvent::Download {
@@ -461,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_종류나_빠진_필드는_오류로_돌려준다() {
+    fn unknown_kind_or_missing_field_returns_error() {
         assert!(serde_json::from_str::<PageEvent>(r#"{"kind":"beep"}"#).is_err());
         assert!(serde_json::from_str::<PageEvent>(r#"{"kind":"dialog","type":"alert"}"#).is_err());
         assert!(serde_json::from_str::<PageEvent>("[]").is_err());
@@ -522,7 +522,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 알림은_6초_뒤에_스스로_사라진다(cx: &mut TestAppContext) {
+    fn notice_disappears_by_itself_after_6_seconds(cx: &mut TestAppContext) {
         let (toast, _, cx) = toast(cx);
         assert!(cx.debug_bounds("page-event-toast-1").is_none());
         push(download(1, "completed"), &toast, cx);
@@ -534,7 +534,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 알림마다_제_시간에_사라진다(cx: &mut TestAppContext) {
+    fn each_notice_disappears_on_its_own_time(cx: &mut TestAppContext) {
         let (toast, _, cx) = toast(cx);
         push(download(1, "completed"), &toast, cx);
         wait(4000, cx);
@@ -548,7 +548,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 네_번째_알림이_오면_가장_오래된_것이_밀려난다(cx: &mut TestAppContext) {
+    fn fourth_notice_pushes_out_oldest(cx: &mut TestAppContext) {
         let (toast, _, cx) = toast(cx);
         for id in 1..=4 {
             push(download(id, "completed"), &toast, cx);
@@ -561,9 +561,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 알림은_창_오른쪽에서_16_떨어져_놓이고_420보다_넓어지지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn notice_sits_16_from_window_right_and_is_at_most_420_wide(cx: &mut TestAppContext) {
         let (toast, _, cx) = toast(cx);
         push(
             PageEvent::Dialog {
@@ -581,7 +579,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 폴더에서_보기를_누르면_그_다운로드를_알린다(cx: &mut TestAppContext) {
+    fn clicking_show_in_folder_reports_that_download(cx: &mut TestAppContext) {
         let (toast, revealed, cx) = toast(cx);
         push(download(7, "completed"), &toast, cx);
         let button = cx.debug_bounds("page-event-reveal-1").unwrap().center();
@@ -593,9 +591,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 끝나지_않은_다운로드와_대화상자_알림에는_버튼이_없다(
-        cx: &mut TestAppContext,
-    ) {
+    fn unfinished_download_and_dialog_notices_have_no_button(cx: &mut TestAppContext) {
         let (toast, _, cx) = toast(cx);
         push(download(7, "interrupted"), &toast, cx);
         push(

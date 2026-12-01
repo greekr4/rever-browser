@@ -831,21 +831,21 @@ mod tests {
     }
 
     #[test]
-    fn 도구는_사각형_색은_첫_번째가_기본이다() {
+    fn default_tool_is_rect_and_default_color_is_the_first() {
         assert_eq!(Tool::default(), Tool::Rect);
         assert_eq!(COLORS[0], "#ef4444");
         assert_eq!(COLORS.len(), 6);
     }
 
     #[test]
-    fn base64_png_데이터_url을_이미지로_푼다() {
+    fn decodes_base64_png_data_url_to_image() {
         let image = decode_data_url(&data_url(4, 3, [10, 20, 30, 255])).unwrap();
         assert_eq!(image.dimensions(), (4, 3));
         assert_eq!(pixel(&image, 3, 2), [10, 20, 30, 255]);
     }
 
     #[test]
-    fn 줄바꿈이_섞이거나_패딩이_빠진_base64도_읽는다() {
+    fn reads_base64_with_line_breaks_or_missing_padding() {
         let url = data_url(1, 1, WHITE);
         let (head, data) = url.split_once(',').unwrap();
         let folded = format!("{head},{}\n{}", &data[..10], &data[10..]);
@@ -856,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn 이미지가_아닌_url은_none이다() {
+    fn non_image_url_is_none() {
         for url in [
             "",
             "data",
@@ -875,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn 선_굵기는_너비_320px마다_1이고_최소_2다() {
+    fn line_width_is_1_per_320px_of_width_with_min_2() {
         assert_eq!(line_width(0), 2.0);
         assert_eq!(line_width(320), 2.0);
         assert_eq!(line_width(799), 2.0);
@@ -887,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn 화면_좌표를_캔버스_픽셀로_바꾼다() {
+    fn converts_screen_coords_to_canvas_pixels() {
         // A 1600×1000 canvas shown at half size, 100px in and 50px down.
         let rect = (100.0, 50.0, 800.0, 500.0);
         assert_eq!(
@@ -906,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn 누르면_도구에_맞는_도형이_그_자리에서_시작한다() {
+    fn press_starts_the_tools_shape_at_that_point() {
         let p = at(10.0, 20.0);
         assert_eq!(
             begin_shape(Tool::Rect, "#ef4444", p),
@@ -938,7 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn 끌면_사각형은_크기가_화살표는_끝점이_펜은_점이_늘어난다() {
+    fn drag_grows_rect_size_arrow_end_and_pen_points() {
         let mut rect = begin_shape(Tool::Rect, "#ef4444", at(10.0, 20.0));
         extend_shape(&mut rect, at(4.0, 50.0));
         // Dragging up or left gives a negative size.
@@ -960,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn 끌지_않은_사각형과_펜은_버리고_화살표는_남긴다() {
+    fn drops_undragged_rect_and_pen_but_keeps_arrow() {
         let rect = |w: f32, h: f32| Shape::Rect {
             color: "#ef4444",
             x: 0.0,
@@ -983,7 +983,7 @@ mod tests {
     }
 
     #[test]
-    fn 사각형은_네_변_펜은_점_사이의_선이다() {
+    fn rect_is_four_sides_and_pen_is_lines_between_points() {
         let rect = Shape::Rect {
             color: "#ef4444",
             x: 10.0,
@@ -1016,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn 화살촉은_선_굵기의_네_배_길이로_30도씩_벌어진다() {
+    fn arrowhead_is_four_line_widths_long_spread_30_degrees() {
         let arrow = Shape::Arrow {
             color: "#ef4444",
             x1: 10.0,
@@ -1036,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn 색은_여섯_자리_16진수만_읽는다() {
+    fn color_reads_only_six_digit_hex() {
         assert_eq!(parse_color("#ef4444"), Some([0xef, 0x44, 0x44]));
         assert_eq!(parse_color("#FFFFFF"), Some([255, 255, 255]));
         for bad in ["", "#", "ef4444", "#fff", "#gggggg", "#ef44445", "#한글"] {
@@ -1046,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn 사각형은_테두리만_칠한다() {
+    fn rect_paints_only_its_outline() {
         let mut canvas = white(100, 80);
         let rect = Shape::Rect {
             color: "#ef4444",
@@ -1071,7 +1071,7 @@ mod tests {
     }
 
     #[test]
-    fn 거꾸로_끈_사각형도_같은_자리에_그린다() {
+    fn rect_dragged_backward_draws_in_the_same_place() {
         let (mut forward, mut backward) = (white(100, 80), white(100, 80));
         let rect = |x: f32, y: f32, w: f32, h: f32| Shape::Rect {
             color: "#3b82f6",
@@ -1086,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn 겹치는_이음매를_두_번_칠하지_않는다() {
+    fn does_not_paint_overlapping_joins_twice() {
         // The corner pixel is covered by two sides; its colour is the plain stroke colour.
         let mut canvas = white(60, 60);
         let pen = Shape::Pen {
@@ -1102,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn 길이가_0인_화살표는_화살촉만_남는다() {
+    fn length_0_arrow_leaves_only_the_arrowhead() {
         let mut canvas = white(60, 60);
         let click = begin_shape(Tool::Arrow, "#ef4444", at(30.0, 30.0));
         draw_shape(&mut canvas, &click, 2.0);
@@ -1113,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn 움직이지_않은_펜은_점도_남기지_않는다() {
+    fn unmoved_pen_leaves_not_even_a_dot() {
         let mut canvas = white(20, 20);
         let pen = Shape::Pen {
             color: "#ef4444",
@@ -1124,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn 캔버스_밖이나_숫자가_아닌_좌표로도_죽지_않는다() {
+    fn does_not_crash_on_offcanvas_or_non_numeric_coords() {
         let mut canvas = white(20, 20);
         for (x2, y2) in [
             (1e30, -1e30),
@@ -1156,7 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn 모르는_색의_도형은_그리지_않는다() {
+    fn does_not_draw_shape_with_unknown_color() {
         let mut canvas = white(20, 20);
         let rect = Shape::Rect {
             color: "red",
@@ -1170,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn 투명한_바탕에_그린_선은_불투명해진다() {
+    fn line_drawn_on_transparent_background_becomes_opaque() {
         let mut canvas = RgbaImage::new(20, 20);
         let pen = Shape::Pen {
             color: "#ef4444",
@@ -1182,7 +1182,7 @@ mod tests {
     }
 
     #[test]
-    fn 캔버스는_이미지_위에_도형을_순서대로_그리고_그리는_중인_것을_맨_위에_둔다() {
+    fn canvas_draws_shapes_in_order_over_image_with_draft_on_top() {
         let image = white(40, 40);
         let line = |color: &'static str| Shape::Pen {
             color,
@@ -1199,7 +1199,7 @@ mod tests {
     }
 
     #[test]
-    fn 이미지가_없으면_빈_300x150_캔버스다() {
+    fn canvas_is_empty_300x150_without_image() {
         let shape = Shape::Rect {
             color: "#ef4444",
             x: 10.0,
@@ -1212,7 +1212,7 @@ mod tests {
     }
 
     #[test]
-    fn png로_저장한_캔버스는_다시_읽으면_같다() {
+    fn canvas_saved_as_png_reads_back_the_same() {
         let mut canvas = white(30, 20);
         canvas.put_pixel(3, 4, Rgba([1, 2, 3, 128]));
         let png = encode_png(&canvas).unwrap();
@@ -1221,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn 작은_캔버스는_제_크기로_큰_것은_비율을_지켜_줄여_보인다() {
+    fn shows_small_canvas_at_own_size_and_shrinks_large_keeping_ratio() {
         let viewport = (1000.0, 800.0);
         assert_eq!(fit_size((320, 200), viewport), (320.0, 200.0));
         // Too wide: 90vw = 900.
@@ -1235,7 +1235,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장_파일_이름은_밀리초_시각을_담는다() {
+    fn save_file_name_holds_millisecond_timestamp() {
         assert_eq!(
             file_name(1_700_000_000_000),
             "rever-markup-1700000000000.png"
@@ -1343,7 +1343,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 창을_덮고_도구_막대와_캔버스를_가운데에_둔다(cx: &mut TestAppContext) {
+    fn covers_window_and_centers_toolbar_and_canvas(cx: &mut TestAppContext) {
         let (_, cx) = small(cx);
         let backdrop = cx.debug_bounds("markup-backdrop").unwrap();
         assert_eq!(backdrop.origin, point(px(0.0), px(0.0)));
@@ -1375,9 +1375,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 큰_캡처는_창의_90퍼센트_78퍼센트_안으로_줄여_보인다(
-        cx: &mut TestAppContext,
-    ) {
+    fn large_capture_shrinks_to_fit_90_and_78_percent_of_window(cx: &mut TestAppContext) {
         let (f, cx) = open(data_url(1800, 400, WHITE), cx);
         let canvas = cx.debug_bounds("markup-canvas").unwrap();
         assert_eq!(canvas.size, size(px(900.0), px(200.0)));
@@ -1397,7 +1395,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 끌면_사각형이_그려지고_캔버스에_남는다(cx: &mut TestAppContext) {
+    fn dragging_draws_rect_that_stays_on_canvas(cx: &mut TestAppContext) {
         let (f, cx) = small(cx);
         drag((80.0, 50.0), (160.0, 100.0), cx);
         let shapes = f.shapes(cx);
@@ -1413,9 +1411,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 그리는_중에는_포인터가_캔버스를_벗어나도_따라간다(
-        cx: &mut TestAppContext,
-    ) {
+    fn drawing_follows_pointer_even_outside_canvas(cx: &mut TestAppContext) {
         let (f, cx) = small(cx);
         let canvas = cx.debug_bounds("markup-canvas").unwrap();
         let start = point(canvas.left() + px(80.0), canvas.top() + px(50.0));
@@ -1442,9 +1438,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 다음_프레임이_그려지기_전에_버튼을_떼도_그리기가_끝난다(
-        cx: &mut TestAppContext,
-    ) {
+    fn drawing_ends_even_if_released_before_next_frame_draws(cx: &mut TestAppContext) {
         let (f, cx) = small(cx);
         let canvas = cx.debug_bounds("markup-canvas").unwrap();
         let at = point(canvas.left() + px(80.0), canvas.top() + px(50.0));
@@ -1468,9 +1462,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 새_캡처가_오면_그린_도형은_두고_이미지만_바꾼다(
-        cx: &mut TestAppContext,
-    ) {
+    fn new_capture_replaces_only_image_keeping_drawn_shapes(cx: &mut TestAppContext) {
         let (f, cx) = small(cx);
         click("markup-pen", cx);
         drag((80.0, 50.0), (160.0, 50.0), cx);
@@ -1501,9 +1493,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 끌지_않은_클릭은_사각형과_펜을_남기지_않고_화살표는_남긴다(
-        cx: &mut TestAppContext,
-    ) {
+    fn undragged_click_leaves_no_rect_or_pen_but_leaves_arrow(cx: &mut TestAppContext) {
         let (f, cx) = small(cx);
         drag((80.0, 50.0), (82.0, 52.0), cx);
         assert!(f.shapes(cx).is_empty());
@@ -1525,7 +1515,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 도구와_색을_고르면_다음_도형에_쓰인다(cx: &mut TestAppContext) {
+    fn chosen_tool_and_color_apply_to_next_shape(cx: &mut TestAppContext) {
         let (f, cx) = small(cx);
         assert_eq!(
             f.editor.read_with(cx, |e, _| (e.tool(), e.color())),
@@ -1566,9 +1556,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 실행_취소는_마지막_도형을_지우기는_전부를_지운다(
-        cx: &mut TestAppContext,
-    ) {
+    fn undo_removes_last_shape_and_clear_removes_all(cx: &mut TestAppContext) {
         let (f, cx) = small(cx);
         // Nothing drawn: both buttons are disabled.
         click("markup-undo", cx);
@@ -1588,9 +1576,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 복사는_캔버스를_png로_클립보드에_넣고_잠시_복사됨을_보인다(
-        cx: &mut TestAppContext,
-    ) {
+    fn copy_puts_canvas_png_on_clipboard_and_briefly_shows_copied(cx: &mut TestAppContext) {
         let (f, cx) = small(cx);
         drag((80.0, 50.0), (160.0, 100.0), cx);
         click("markup-copy", cx);
@@ -1615,7 +1601,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 저장은_파일_이름과_png를_호스트에_넘긴다(cx: &mut TestAppContext) {
+    fn save_passes_file_name_and_png_to_host(cx: &mut TestAppContext) {
         let (f, cx) = small(cx);
         drag((80.0, 50.0), (160.0, 100.0), cx);
         click("markup-save", cx);
@@ -1635,7 +1621,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 닫기_버튼과_배경_클릭은_닫기를_알린다(cx: &mut TestAppContext) {
+    fn close_button_and_backdrop_click_emit_close(cx: &mut TestAppContext) {
         let (f, cx) = small(cx);
         click("markup-close", cx);
         assert_eq!(f.events.take(), [MarkupEvent::Close]);
@@ -1654,7 +1640,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 읽지_못한_이미지는_빈_캔버스로_남는다(cx: &mut TestAppContext) {
+    fn unreadable_image_stays_an_empty_canvas(cx: &mut TestAppContext) {
         let (f, cx) = open("data:image/png;base64,aGVsbG8=".into(), cx);
         let canvas = cx.debug_bounds("markup-canvas").unwrap();
         assert_eq!(canvas.size, size(px(300.0), px(150.0)));

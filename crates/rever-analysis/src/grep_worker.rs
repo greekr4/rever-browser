@@ -133,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn 모든_매치를_순서대로_모은다() {
+    fn collects_all_matches_in_order() {
         let found = run("abcTOKENdefTOKENghi", "TOKEN", 10);
         assert_eq!(texts(&found), ["TOKEN", "TOKEN"]);
         assert_eq!(found[0].index, 3);
@@ -141,13 +141,13 @@ mod tests {
     }
 
     #[test]
-    fn max에서_수집을_멈춘다() {
+    fn stops_collecting_at_max() {
         assert_eq!(run("a a a a a", "a", 3).len(), 3);
         assert_eq!(run("a a a", "a", 0).len(), 0);
     }
 
     #[test]
-    fn 빈_매치는_건너뛰고_한_글자씩_전진한다() {
+    fn skips_empty_matches_advancing_one_char() {
         // /x*/g matches the empty string at every other position.
         assert_eq!(texts(&run("abxxcx", "x*", 10)), ["xx", "x"]);
         assert_eq!(run("가나다", "x*", 10), []);
@@ -155,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn index는_utf16_단위이고_byte_index는_바이트다() {
+    fn index_is_utf16_units_and_byte_index_is_bytes() {
         // "가" is one UTF-16 unit and three bytes, "😀" two units and four bytes.
         let found = run("가😀TOKEN나TOKEN", "TOKEN", 10);
         assert_eq!(
@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn 직전_문맥을_보는_패턴도_위치를_옮겨가며_맞게_찾는다() {
+    fn patterns_reading_preceding_context_match_correctly_as_position_moves() {
         // \b after the first match must still see the preceding character.
         assert_eq!(
             texts(&run("useA useB xuseC", r"\buse[A-Z]", 10)),
@@ -177,13 +177,13 @@ mod tests {
     }
 
     #[test]
-    fn 취소_플래그가_서면_더_찾지_않는다() {
+    fn stops_searching_once_cancel_flag_is_set() {
         let regex = Regex::new("a").unwrap();
         assert_eq!(exec_regex("a a a", &regex, 10, &AtomicBool::new(true)), []);
     }
 
     #[test]
-    fn 타임아웃_오류_메시지에_제한_시간을_담는다() {
+    fn timeout_error_message_includes_time_limit() {
         assert_eq!(
             GrepTimeoutError { ms: 5000 }.to_string(),
             "pattern timed out after 5000ms (possible catastrophic backtracking)"

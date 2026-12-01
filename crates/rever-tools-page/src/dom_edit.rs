@@ -159,7 +159,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 속성을_설정하고_인자는_문자열_리터럴로_넣는다() {
+    async fn sets_attribute_passing_args_as_string_literals() {
         let (browser, ctx) = context(found());
         let args =
             json!({ "selector": "a[href=\"x\"]", "attr": "data-k", "value": "1\n';alert(1)//" });
@@ -181,7 +181,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 맞는_요소가_없으면_오류로_알린다() {
+    async fn reports_error_when_no_element_matches() {
         let (_, ctx) = context(not_found());
         let args = json!({ "selector": "#x", "attr": "a", "value": "v" });
         assert_eq!(
@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 인라인_스타일을_설정한다() {
+    async fn sets_inline_style() {
         let (browser, ctx) = context(found());
         let args = json!({ "selector": ".box", "property": "left", "value": "10px" });
         assert_eq!(
@@ -216,7 +216,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 텍스트를_설정한다() {
+    async fn sets_text() {
         let (browser, ctx) = context(found());
         assert_eq!(
             call(
@@ -231,7 +231,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 맞는_요소를_모두_지우고_개수를_알린다() {
+    async fn removes_all_matching_elements_and_reports_count() {
         let (browser, ctx) = context(FakeBrowser::answering([Ok(json!(3))]));
         assert_eq!(
             call(&DomRemove, &ctx, json!({ "selector": ".ad" })).await,
@@ -248,7 +248,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 페이지에서_난_오류는_오류_결과가_된다() {
+    async fn page_error_becomes_error_result() {
         let (_, ctx) = context(FakeBrowser::answering([Err(
             "SyntaxError: bad selector".to_owned()
         )]));
@@ -259,7 +259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 빠지거나_문자열이_아닌_인자는_페이지에_닿기_전에_거절한다() {
+    async fn rejects_missing_or_non_string_args_before_reaching_page() {
         let (browser, ctx) = context(FakeBrowser::default());
         assert_eq!(
             call(&DomSetAttr, &ctx, json!({ "selector": "a", "attr": "b" })).await,

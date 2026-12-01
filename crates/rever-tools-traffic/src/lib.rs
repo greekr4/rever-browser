@@ -216,7 +216,7 @@ mod tests {
     use super::register;
 
     #[test]
-    fn 스무_개의_도구를_겹치지_않는_이름으로_등록한다() {
+    fn registers_twenty_tools_with_distinct_names() {
         let mut registry = ToolRegistry::default();
         register(&mut registry);
         let defs = registry.defs();

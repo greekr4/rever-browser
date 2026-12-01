@@ -96,7 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn 메모리_저장소는_넣은_값을_키로_돌려준다() {
+    fn memory_storage_returns_stored_value_by_key() {
         let mut storage = MemoryStorage::default();
         assert_eq!(storage.get("k"), None);
         storage.set("k", "v1");
@@ -105,7 +105,7 @@ mod tests {
     }
 
     #[test]
-    fn 저장할_때_state와_version_0으로_감싼다() {
+    fn wraps_in_state_and_version_0_when_saving() {
         let mut storage = MemoryStorage::default();
         save_state(&mut storage, "k", json!({ "entries": [] }));
         assert_eq!(
@@ -115,13 +115,13 @@ mod tests {
     }
 
     #[test]
-    fn 저장된_state를_그대로_읽는다() {
+    fn reads_saved_state_as_is() {
         let storage = storage_with("k", r#"{"state":{"a":1},"version":0}"#);
         assert_eq!(load_state(&storage, "k"), Some(json!({ "a": 1 })));
     }
 
     #[test]
-    fn 키가_없거나_json이_깨졌으면_읽지_않는다() {
+    fn does_not_read_missing_key_or_broken_json() {
         assert_eq!(load_state(&MemoryStorage::default(), "k"), None);
         assert_eq!(load_state(&storage_with("k", "{not json"), "k"), None);
         assert_eq!(load_state(&storage_with("k", "null"), "k"), None);
@@ -129,13 +129,13 @@ mod tests {
     }
 
     #[test]
-    fn 목록에서_깨진_항목만_건너뛴다() {
+    fn skips_only_broken_items_in_list() {
         let state = json!({ "items": [1, "x", 2, null, 3] });
         assert_eq!(decode_list::<u32>(Some(state), "items"), vec![1, 2, 3]);
     }
 
     #[test]
-    fn 목록이_아니거나_없으면_빈_목록이다() {
+    fn empty_list_when_not_a_list_or_missing() {
         assert!(decode_list::<u32>(None, "items").is_empty());
         assert!(decode_list::<u32>(Some(json!("text")), "items").is_empty());
         assert!(decode_list::<u32>(Some(json!({ "items": null })), "items").is_empty());
@@ -143,13 +143,13 @@ mod tests {
     }
 
     #[test]
-    fn 버전이_다른_숫자면_읽지_않는다() {
+    fn does_not_read_other_numeric_version() {
         let storage = storage_with("k", r#"{"state":{"a":1},"version":1}"#);
         assert_eq!(load_state(&storage, "k"), None);
     }
 
     #[test]
-    fn 버전이_없거나_숫자가_아니면_읽는다() {
+    fn reads_when_version_is_missing_or_not_a_number() {
         let storage = storage_with("k", r#"{"state":{"a":1}}"#);
         assert_eq!(load_state(&storage, "k"), Some(json!({ "a": 1 })));
         let storage = storage_with("k", r#"{"state":{"a":1},"version":"1"}"#);

@@ -77,6 +77,15 @@ const DEFAULT_WORDLIST: &[&str] = &[
     "administrator/",
     "wp-admin/",
     "phpmyadmin/",
+    // Admin and internal API routes: no page links to them
+    "api/admin",
+    "api/admin/report",
+    "api/admin/users",
+    "api/admin/stats",
+    "api/v1/admin",
+    "admin/report",
+    "admin/stats",
+    "api/internal",
     // Sourcemap leaks
     "main.js.map",
     "app.js.map",
@@ -314,7 +323,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 베이스라인과_다른_상태는_흥미롭다() {
+    fn status_different_from_baseline_is_interesting() {
         // With a baseline, anything different is interesting (authed 400, proxy 403).
         assert!(is_interesting_status(403, 404));
         assert!(is_interesting_status(400, 404));
@@ -323,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn 베이스라인이_없으면_2xx_3xx만_흥미롭다() {
+    fn without_baseline_only_2xx_3xx_are_interesting() {
         assert!(is_interesting_status(200, 0));
         assert!(is_interesting_status(304, 0));
         assert!(!is_interesting_status(301, 0));
@@ -333,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn 기본_워드리스트와_lfi_템플릿() {
+    fn default_wordlist_and_lfi_templates() {
         assert!(DEFAULT_WORDLIST.contains(&".git/HEAD"));
         assert!(DEFAULT_WORDLIST.contains(&".env"));
         assert_eq!(LFI_TEMPLATES.len(), 6);

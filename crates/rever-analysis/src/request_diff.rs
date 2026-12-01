@@ -196,7 +196,7 @@ mod tests {
     // ── cases of src/main/mcp/pure-helpers.test.ts ──────────────────────────
 
     #[test]
-    fn 쿼리_문자열을_파싱하고_해석할_수_없으면_빈_객체를_돌려준다() {
+    fn parses_query_string_and_returns_empty_object_when_unparsable() {
         assert_eq!(
             parse_query("https://a.com/x?a=1&b=2"),
             obj(json!({"a": "1", "b": "2"}))
@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn 추가_삭제_변경된_키를_분류한다() {
+    fn classifies_added_removed_and_changed_keys() {
         let changes = diff_objects(
             "q",
             &obj(json!({"a": 1, "b": 2})),
@@ -223,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn 두_요청을_쿼리_소문자_헤더_json_본문에_걸쳐_비교한다() {
+    fn compares_two_requests_across_query_lowercase_headers_and_json_body() {
         let a = request(
             "https://a.com/x?p=1",
             &[("X-Token", "a")],
@@ -248,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn 가장_흔한_호스트와_경로_접두사를_먼저_둔다() {
+    fn puts_most_common_host_and_path_prefix_first() {
         let bases = compute_api_base(
             &[
                 "https://api.x.com/v1/users/1",
@@ -269,7 +269,7 @@ mod tests {
     // ── not in the TypeScript suite ─────────────────────────────────────────
 
     #[test]
-    fn 쿼리를_이름별로_파싱하고_반복된_이름은_마지막_값을_쓴다() {
+    fn parses_query_by_name_and_repeated_names_use_last_value() {
         // Numeric names first: the TypeScript builds a JavaScript object.
         let q = parse_query("https://a.io/x?b=1&a=2&b=3&sp=a+b%20c&10=x&2=y");
         assert_eq!(
@@ -279,13 +279,13 @@ mod tests {
     }
 
     #[test]
-    fn 해석할_수_없는_url의_쿼리는_비어_있다() {
+    fn query_of_unparsable_url_is_empty() {
         assert!(parse_query("not a url").is_empty());
         assert!(parse_query("https://a.io/x").is_empty());
     }
 
     #[test]
-    fn 추가_삭제_변경을_키_순서대로_낸다() {
+    fn emits_added_removed_changed_in_key_order() {
         let changes = diff_objects(
             "query",
             &obj(json!({"same": "1", "gone": "x", "page": "1"})),
@@ -302,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn 중첩_값은_json_문자열로_비교한다() {
+    fn compares_nested_values_as_json_strings() {
         let a = try_parse_json_object(Some(r#"{"n":1.0,"o":{"x":1,"y":2},"l":[1,2]}"#)).unwrap();
         let same = try_parse_json_object(Some(r#"{"n":1,"o":{"x":1,"y":2},"l":[1,2]}"#)).unwrap();
         assert_eq!(diff_objects("body", &a, &same), []);
@@ -317,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn double로_같은_큰_정수는_변경으로_보지_않는다() {
+    fn large_integers_equal_as_doubles_are_not_changes() {
         // JavaScript holds both ids as the same double; a real difference shows
         // as the rounded values it would print.
         let body = |text: &str| request("https://a.io/", &[], Some(text));
@@ -335,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn null_값도_추가로_보고하고_직렬화에_남긴다() {
+    fn reports_null_values_as_added_and_keeps_them_in_serialization() {
         let changes = diff_objects("body", &Map::new(), &obj(json!({"a": null})));
         assert_eq!(
             summary(&changes),
@@ -344,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn json_객체와_배열만_객체로_파싱한다() {
+    fn parses_only_json_objects_and_arrays_as_objects() {
         assert_eq!(try_parse_json_object(None), None);
         assert_eq!(try_parse_json_object(Some("")), None);
         assert_eq!(try_parse_json_object(Some("{oops")), None);
@@ -363,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn 두_요청의_쿼리_헤더_본문_차이를_한_목록으로_낸다() {
+    fn emits_query_header_and_body_diffs_of_two_requests_as_one_list() {
         let a = request(
             "https://a.io/x?page=1",
             &[("Accept", "*/*"), ("X-Token", "t1")],
@@ -387,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn json이_아닌_본문은_통째로_비교한다() {
+    fn compares_non_json_bodies_whole() {
         let a = request("https://a.io/", &[], Some("a=1"));
         let b = request("https://a.io/", &[], Some("a=2"));
         assert_eq!(
@@ -405,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn json_배열_본문은_인덱스별로_비교한다() {
+    fn compares_json_array_bodies_by_index() {
         let a = request("https://a.io/", &[], Some("[5,6]"));
         let b = request("https://a.io/", &[], Some("[5,7,8]"));
         assert_eq!(
@@ -418,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn 호스트와_앞_두_경로_세그먼트로_api_베이스를_센다() {
+    fn counts_api_bases_by_host_and_first_two_path_segments() {
         let urls = [
             "https://api.a.io/v1/users/1",
             "https://api.a.io/v1/users/2?x=1",

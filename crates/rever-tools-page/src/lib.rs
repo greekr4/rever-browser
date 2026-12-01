@@ -520,7 +520,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 도구_정의는_타입스크립트가_등록하는_정의와_같다() {
+    fn tool_definitions_match_those_typescript_registers() {
         // The fixture is what the TypeScript files register, dumped with bun through
         // the MCP SDK's own zod → JSON Schema conversion.
         let expected: Vec<Value> =
@@ -547,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn 도구는_서버가_등록하는_순서대로_등록된다() {
+    fn tools_register_in_server_registration_order() {
         let mut registry = ToolRegistry::default();
         register(&mut registry);
         let names: Vec<String> = registry.defs().into_iter().map(|def| def.name).collect();
@@ -557,7 +557,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 인자가_아예_없으면_스키마가_있는_도구만_거절한다() {
+    async fn missing_arguments_rejected_only_for_tools_with_schema() {
         use crate::test_support::{FakeBrowser, call, context, rejected};
 
         let (_, ctx) = context(FakeBrowser::default());
@@ -592,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn js_str은_자바스크립트_문자열_리터럴을_만든다() {
+    fn js_str_builds_javascript_string_literal() {
         assert_eq!(js_str("a\"b\\c\n</x>한"), r#""a\"b\\c\n</x>한""#);
     }
 }

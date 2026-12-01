@@ -320,7 +320,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 쿠키를_주어진_url에_설정한다() {
+    async fn sets_cookie_on_given_url() {
         let (browser, ctx) = context(FakeBrowser::default());
         let args = json!({
             "name": "sid", "value": "abc", "url": "https://a.test/", "domain": ".a.test",
@@ -348,7 +348,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn url이_없으면_현재_페이지의_origin에_설정한다() {
+    async fn without_url_sets_cookie_on_current_page_origin() {
         let (browser, ctx) = context(FakeBrowser::answering([Ok(json!("https://b.test"))]));
         assert!(
             call(&CookieSet, &ctx, json!({ "name": "k", "value": "" }))
@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 쿠키_설정의_잘못된_인자를_거절한다() {
+    async fn rejects_invalid_cookie_set_arguments() {
         let (browser, ctx) = context(FakeBrowser::default());
         for (args, key, expected, received) in [
             (json!({ "value": "v" }), "name", "string", "undefined"),
@@ -418,7 +418,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 쿠키_설정은_모든_문제를_스키마_순서로_한꺼번에_알린다() {
+    async fn cookie_set_reports_all_issues_at_once_in_schema_order() {
         let (_, ctx) = context(FakeBrowser::default());
         let args = json!({ "expires": "soon", "secure": 1, "url": null, "sameSite": 5 });
         // The text the TypeScript server answers to the same call.
@@ -449,7 +449,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 엔진이_쿠키를_거절하면_오류_결과가_된다() {
+    async fn engine_cookie_rejection_becomes_error_result() {
         let (_, ctx) = context(FakeBrowser {
             cookie_error: Some("invalid cookie".to_owned()),
             ..FakeBrowser::default()
@@ -475,7 +475,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 쿠키를_url이나_도메인으로_지운다() {
+    async fn deletes_cookie_by_url_or_domain() {
         let (browser, ctx) = context(FakeBrowser::default());
         assert_eq!(
             call(
@@ -515,7 +515,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn url도_도메인도_없으면_쿠키를_지우지_않는다() {
+    async fn does_not_delete_cookie_without_url_or_domain() {
         let (browser, ctx) = context(FakeBrowser::default());
         // An empty string counted as "not given" in the TypeScript.
         for args in [
@@ -535,7 +535,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 쿠키_목록을_프로토콜_모양으로_돌려주고_겹치는_쿠키는_한_번만_싣는다() {
+    async fn lists_cookies_in_protocol_shape_including_duplicates_once() {
         let (browser, ctx) = context(FakeBrowser {
             cookies: vec![
                 cookie("sid", Some(1_700_000_000.0), Some("Lax")),
@@ -582,7 +582,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn url이_없거나_비면_현재_origin의_쿠키를_나열한다() {
+    async fn lists_current_origin_cookies_when_urls_missing_or_empty() {
         for args in [json!({}), json!({ "urls": [] })] {
             let (browser, ctx) = context(FakeBrowser::answering([Ok(json!("https://b.test"))]));
             assert_eq!(call(&CookieList, &ctx, args).await, Ok("[]".to_owned()));
@@ -594,7 +594,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn url_목록은_문자열_500개까지만_받는다() {
+    async fn url_list_accepts_at_most_500_strings() {
         let (_, ctx) = context(FakeBrowser::default());
         assert!(
             call(&CookieList, &ctx, json!({ "urls": vec!["u"; 500] }))
@@ -631,14 +631,14 @@ mod tests {
     }
 
     #[test]
-    fn 만료_시각은_자바스크립트처럼_출력한다() {
+    fn prints_expiry_like_javascript() {
         assert_eq!(js_number(1_700_000_000.0).to_string(), "1700000000");
         assert_eq!(js_number(1_700_000_000.5).to_string(), "1700000000.5");
         assert_eq!(js_number(f64::NAN), Value::Null);
     }
 
     #[test]
-    fn 저장소_도구_여덟_개를_등록한다() {
+    fn registers_eight_storage_tools() {
         let mut registry = ToolRegistry::default();
         register(&mut registry);
         let names: Vec<String> = registry.defs().into_iter().map(|def| def.name).collect();
@@ -661,7 +661,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 저장소_전체를_페이지가_만든_json_그대로_돌려준다() {
+    async fn returns_whole_storage_as_page_built_json_unchanged() {
         let (browser, ctx) = context(FakeBrowser::answering([Ok(json!("{\"a\":\"1\"}"))]));
         assert_eq!(
             call(&StorageTool(Kind::Local, Op::Get), &ctx, json!({})).await,
@@ -685,7 +685,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 키를_설정하고_지우고_전체를_비운다() {
+    async fn sets_and_deletes_keys_and_clears_everything() {
         let (browser, ctx) = context(FakeBrowser::default());
         let args = json!({ "key": "to\"ken", "value": "a\nb" });
         assert_eq!(
@@ -716,7 +716,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 저장소_도구의_오류와_잘못된_인자() {
+    async fn storage_tool_errors_and_invalid_arguments() {
         let (_, ctx) = context(FakeBrowser::answering([Err("SecurityError".to_owned())]));
         assert_eq!(
             call(&StorageTool(Kind::Local, Op::Clear), &ctx, json!({})).await,

@@ -247,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn 등록하지_않은_탭은_공유_세션을_쓴다() {
+    fn unregistered_tab_uses_shared_session() {
         let mut parts = TabPartitions::new(Path::new("/nowhere"));
         parts.register_tab_partition("t2", "rever-proxy-1");
         assert_eq!(parts.partition_for_tab("t1"), SHARED_PARTITION);
@@ -258,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn 프로필_id는_시각과_난수를_36진수로_붙인다() {
+    fn profile_id_joins_time_and_random_in_base_36() {
         assert_eq!(base36(0), "0");
         assert_eq!(base36(35), "z");
         assert_eq!(base36(36), "10");
@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn 영구_프로필은_파일에_남고_다시_읽으면_만든_순서로_나온다() {
+    fn persistent_profiles_stay_in_file_and_reload_in_creation_order() {
         let dir = temp("persist");
         let mut parts = TabPartitions::new(&dir);
         let work = parts.create_profile("  Work ", ProfileKind::Persistent, Some("Chrome"), NOW, 1);
@@ -306,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn 프로필을_지우면_파일에서도_빠지고_기본_프로필은_지울_수_없다() {
+    fn deleting_profile_removes_it_from_file_and_default_cannot_be_deleted() {
         let dir = temp("delete");
         let mut parts = TabPartitions::new(&dir);
         let work = parts.create_profile("Work", ProfileKind::Persistent, None, NOW, 1);
@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn 깨진_파일은_빈_목록으로_읽는다() {
+    fn reads_broken_file_as_empty_list() {
         let dir = temp("broken");
         for text in ["not json", "{\"id\":\"x\"}", "[{\"name\":\"no id\"}, 3]"] {
             fs::write(dir.join("browser-profiles.json"), text).unwrap();
@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn 프로필은_camel_case_json으로_오간다() {
+    fn profiles_round_trip_as_camel_case_json() {
         let mut parts = TabPartitions::new(&temp("json"));
         let profile = parts.create_profile("Work", ProfileKind::Incognito, None, 0, 0);
         assert_eq!(

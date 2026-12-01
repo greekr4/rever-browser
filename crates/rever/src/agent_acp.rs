@@ -1,5 +1,5 @@
 //! Port of `src/main/acp-session.ts`: a chat session with an agent that speaks the
-//! Agent Client Protocol over stdio (Codex, through `codex-acp`).
+//! Agent Client Protocol over stdio (Codex through `codex-acp`, and the other ACP CLIs).
 //!
 //! JSON-RPC 2.0, one message per line. Nothing here blocks: the handshake
 //! (`initialize`, then `session/new`) advances as the answers arrive in
@@ -252,19 +252,24 @@ impl AcpState {
 }
 
 impl AcpSession {
-    /// Start `command` (the agent's ACP binary) and begin the handshake. `wake` is
-    /// called from a reader thread whenever [`AcpSession::drain`] has something new.
+    /// Start `command args…` (the agent's ACP binary) with `env` on top of the app's
+    /// environment, and begin the handshake. `wake` is called from a reader thread
+    /// whenever [`AcpSession::drain`] has something new.
     pub fn spawn(
         command: &str,
+        args: &[String],
+        env: &[(&str, &str)],
         cwd: &Path,
         model: Option<&str>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(cwd).map_err(|error| format!("{}: {error}", cwd.display()))?;
         let mut child = Command::new(command)
+            .args(args)
             .current_dir(cwd)
             .env_clear()
             .envs(agent_env(command, &ClaudeCliFinder::new()))
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -394,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn 초기화_응답_뒤에_mcp_서버_없는_세션을_연다() {
+    fn opens_session_without_mcp_servers_after_init_response() {
         let mut state = state();
         let (out, events) = state.handle(&json!({ "jsonrpc": "2.0", "id": 1, "result": {} }));
         assert!(events.is_empty());
@@ -404,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn 세션이_열리기_전에_보낸_말은_열린_뒤에_나간다() {
+    fn message_sent_before_session_opens_goes_out_after_it_opens() {
         let mut state = state();
         state.waiting_prompt = Some("안녕".into());
         state.model = Some("gpt-6".into());
@@ -433,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn 글_조각과_도구_호출을_대화_이벤트로_바꾼다() {
+    fn converts_text_chunks_and_tool_calls_to_chat_events() {
         let mut state = state();
         let update = |update: Value| json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "s1", "update": update } });
         let text = update(
@@ -462,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn 권한_요청에는_허용을_고르고_모르는_요청은_거절한다() {
+    fn picks_allow_for_permission_request_and_rejects_unknown_requests() {
         let mut state = state();
         let ask = json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
             "toolCall": { "title": "list_requests" },
@@ -493,14 +498,14 @@ mod tests {
     }
 
     #[test]
-    fn 위험한_도구의_권한_요청은_바로_답하지_않고_사용자에게_넘긴다() {
+    fn hands_risky_tool_permission_request_to_user_instead_of_answering() {
         let (out, events) = state().handle(&risky_ask());
         assert!(out.is_empty(), "answered at once: {out:?}");
         assert!(matches!(events.as_slice(), [AgentEvent::Permission(_)]));
     }
 
     #[test]
-    fn 사용자의_답은_요청의_id를_달고_에이전트에게_돌아간다() {
+    fn user_answer_returns_to_agent_with_request_id() {
         let mut state = state();
         let (_, mut events) = state.handle(&risky_ask());
         let Some(AgentEvent::Permission(ask)) = events.pop() else {
@@ -522,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn 프롬프트가_오류로_끝나면_이유를_붙여_실패로_알린다() {
+    fn reports_failure_with_reason_when_prompt_ends_in_error() {
         let mut state = state();
         let prompt = state.prompt("s1", "hi");
         let failed = json!({ "jsonrpc": "2.0", "id": prompt["id"], "error": {

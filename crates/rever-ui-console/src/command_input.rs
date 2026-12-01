@@ -811,7 +811,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 줄_수만큼_커지되_여섯_줄을_넘지_않는다() {
+    fn grows_with_line_count_up_to_six_lines() {
         assert_eq!(rows(""), 1);
         assert_eq!(rows("a"), 1);
         assert_eq!(rows("a\nb"), 2);
@@ -821,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn 줄_범위는_줄바꿈을_빼고_빈_줄도_센다() {
+    fn line_ranges_exclude_newlines_and_count_empty_lines() {
         assert_eq!(line_ranges(""), vec![0..0]);
         assert_eq!(line_ranges("ab\n\ncd"), vec![0..2, 3..3, 4..6]);
         assert_eq!(line_ranges("ab\n"), vec![0..2, 3..3]);
@@ -835,7 +835,7 @@ mod tests {
     }
 
     #[test]
-    fn 위아래_키는_같은_열의_이웃_줄로_옮긴다() {
+    fn up_down_keys_move_to_same_column_of_adjacent_line() {
         let text = "abcd\nxy\n한글입력";
         // "abcd"의 3열 → 짧은 줄에서는 줄 끝.
         assert_eq!(move_vertical(text, 3, false), 7);
@@ -846,7 +846,7 @@ mod tests {
     }
 
     #[test]
-    fn 첫_줄에서_위는_맨_앞_마지막_줄에서_아래는_맨_끝이다() {
+    fn up_on_first_line_goes_to_start_and_down_on_last_line_to_end() {
         assert_eq!(move_vertical("abc", 2, true), 0);
         assert_eq!(move_vertical("abc", 1, false), 3);
         assert_eq!(move_vertical("ab\ncd", 1, true), 0);
@@ -856,14 +856,14 @@ mod tests {
     }
 
     #[test]
-    fn 글자_중간이나_범위_밖_위치로도_죽지_않는다() {
+    fn does_not_crash_on_mid_char_or_out_of_range_position() {
         assert_eq!(move_vertical("한\n글", 1, false), 4);
         assert_eq!(move_vertical("ab", 99, true), 0);
         assert_eq!(move_vertical("ab", 99, false), 2);
     }
 
     #[test]
-    fn 커서가_보이도록_첫_줄을_옮긴다() {
+    fn moves_top_line_to_keep_cursor_visible() {
         assert_eq!(top_line_for(0, 3, 6, 10), 0);
         assert_eq!(top_line_for(0, 6, 6, 10), 1);
         assert_eq!(top_line_for(4, 2, 6, 10), 2);
@@ -874,7 +874,7 @@ mod tests {
     }
 
     #[test]
-    fn 조합_중인_한글을_지워도_선택_범위가_글자_밖으로_나가지_않는다() {
+    fn deleting_composing_hangul_keeps_selection_within_chars() {
         assert_eq!(marked_selection(0, "", Some(0..0)), 0..0);
         assert_eq!(marked_selection(0, "하", Some(1..1)), 3..3);
         assert_eq!(marked_selection(6, "한", Some(1..1)), 9..9);
@@ -882,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn 낡은_범위는_글자_경계_안으로_잘라낸다() {
+    fn clamps_stale_range_to_char_boundaries() {
         assert_eq!(clamp_range("", 0..3), 0..0);
         assert_eq!(clamp_range("한", 3..6), 3..3);
         assert_eq!(clamp_range("한글", 1..4), 0..3);

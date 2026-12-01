@@ -972,7 +972,7 @@ mod tests {
     }
 
     #[test]
-    fn 목록_끝에_노드를_붙인다() {
+    fn appends_node_at_end_of_list() {
         let mut nodes = tree();
         assert!(add_node(&mut nodes, &[], tool("z")));
         assert_eq!(shape(&nodes), "a i(b c|j(|d)) z");
@@ -986,7 +986,7 @@ mod tests {
     }
 
     #[test]
-    fn 없는_목록에는_붙이지_않는다() {
+    fn does_not_append_to_missing_list() {
         let mut nodes = tree();
         // 도구 노드에는 가지가 없고, 범위를 벗어난 위치에도 없다.
         assert!(!add_node(&mut nodes, &[(0, Branch::Then)], tool("z")));
@@ -1000,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn 노드를_지우면_그_아래_가지도_사라진다() {
+    fn removing_node_also_removes_branches_below_it() {
         let mut nodes = tree();
         assert!(remove_node(&mut nodes, &[(1, Branch::Then)], 0));
         assert_eq!(shape(&nodes), "a i(c|j(|d))");
@@ -1012,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    fn 같은_목록_안에서_위아래로_옮긴다() {
+    fn moves_up_and_down_within_same_list() {
         let mut nodes = tree();
         assert!(move_node(&mut nodes, &[], 0, 1));
         assert_eq!(shape(&nodes), "i(b c|j(|d)) a");
@@ -1021,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn 끝에서는_더_옮기지_않는다() {
+    fn does_not_move_past_the_ends() {
         let mut nodes = tree();
         assert!(!move_node(&mut nodes, &[], 0, -1));
         assert!(!move_node(&mut nodes, &[], 1, 1));
@@ -1031,7 +1031,7 @@ mod tests {
     }
 
     #[test]
-    fn id로_깊은_곳의_노드를_찾는다() {
+    fn finds_deeply_nested_node_by_id() {
         let mut nodes = tree();
         assert_eq!(
             find_mut(&mut nodes, "d").map(|node| node.id().to_owned()),
@@ -1048,7 +1048,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_노드의_기본값() {
+    fn new_node_defaults() {
         let tools = [McpToolInfo {
             name: "browser_navigate".into(),
             ..Default::default()
@@ -1095,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn 진행_줄은_상태마다_다르다() {
+    fn progress_line_differs_by_status() {
         assert_eq!(progress_line(&progress(PipeStatus::Running)), "● running…");
         assert_eq!(progress_line(&progress(PipeStatus::Done)), "✓ done");
         assert_eq!(progress_line(&progress(PipeStatus::Error)), "✕ failed");
@@ -1114,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn 고른_가지를_알린다() {
+    fn reports_taken_branch() {
         let taken = PipeProgress {
             taken: Some(BranchTaken::Else),
             ..progress(PipeStatus::Branch)
@@ -1129,7 +1129,7 @@ mod tests {
     }
 
     #[test]
-    fn 목록의_열쇠는_경로다() {
+    fn list_key_is_path() {
         assert_eq!(path_key(&[]), "root");
         assert_eq!(path_key(&[(0, Branch::Then), (2, Branch::Else)]), "0t-2e");
     }
@@ -1205,9 +1205,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 도구_목록이_오기_전에는_노드_목록을_보여주지_않는다(
-        cx: &mut TestAppContext,
-    ) {
+    fn hides_node_list_until_tool_list_arrives(cx: &mut TestAppContext) {
         let host = Rc::new(FakeHost::default());
         let (_, _, cx) = open(&host, json!({ "nodes": [tool_node("n1")], "vars": "" }), cx);
         assert!(!shown(cx, "pipe-node-n1"));
@@ -1216,7 +1214,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 뿌리와_가지에_노드를_더한다(cx: &mut TestAppContext) {
+    fn adds_nodes_to_root_and_branches(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let (editor, changes, cx) = open(&host, json!({ "nodes": [], "vars": "" }), cx);
         click(cx, "pipe-add-tool-root");
@@ -1252,7 +1250,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 노드를_제_목록_안에서_옮기고_지운다(cx: &mut TestAppContext) {
+    fn moves_and_removes_nodes_within_their_own_list(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let nodes = json!([
             tool_node("a"),
@@ -1286,7 +1284,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 도구와_입력과_조건과_변수를_고친다(cx: &mut TestAppContext) {
+    fn edits_tool_input_condition_and_variables(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let nodes = json!([tool_node("n1"), if_node("n2", json!([]), json!([]))]);
         let (_, changes, cx) = open(&host, json!({ "nodes": nodes, "vars": "" }), cx);
@@ -1329,7 +1327,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn always_조건의_노드는_값_칸을_그리지_않는다(cx: &mut TestAppContext) {
+    fn always_condition_node_draws_no_value_field(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let always = json!({
             "id": "n1",
@@ -1353,9 +1351,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 실행하면_풀린_나무를_보내고_노드마다_진행을_보여준다(
-        cx: &mut TestAppContext,
-    ) {
+    fn run_sends_resolved_tree_and_shows_progress_per_node(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let progress = |id: &str, status, taken| PipeProgress {
             node_id: id.into(),
@@ -1424,7 +1420,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 풀_수_없거나_빈_파이프라인은_실행하지_않는다(cx: &mut TestAppContext) {
+    fn does_not_run_unresolvable_or_empty_pipeline(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         let (editor, _, cx) = open(&host, json!({ "nodes": [], "vars": "" }), cx);
         let error = |cx: &mut VisualTestContext| editor.read_with(cx, |e, _| e.run_error.clone());
@@ -1450,7 +1446,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 실행_중에는_멈춤_단추가_실행을_취소한다(cx: &mut TestAppContext) {
+    fn stop_button_cancels_run_while_running(cx: &mut TestAppContext) {
         let host = Rc::new(host());
         host.hold.set(true);
         let (editor, _, cx) = open(&host, json!({ "nodes": [tool_node("n1")], "vars": "" }), cx);

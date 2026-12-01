@@ -134,7 +134,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 모든_도구를_서버와_같은_순서로_등록한다() {
+    fn registers_every_tool_in_server_order() {
         let mut registry = ToolRegistry::default();
         register(&mut registry);
         let names: Vec<String> = registry.defs().into_iter().map(|def| def.name).collect();
@@ -156,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn 이름과_설명과_스키마는_타입스크립트가_등록한_것과_같다() {
+    fn names_descriptions_and_schemas_match_typescript_registration() {
         // The fixture is what the TypeScript registered: the description as
         // written, the schema as the MCP SDK derives it from the zod shape.
         let mut registry = ToolRegistry::default();
@@ -176,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn 모든_입력_스키마는_객체이고_required는_정의된_속성만_가리킨다() {
+    fn every_input_schema_is_object_and_required_names_only_defined_props() {
         let mut registry = ToolRegistry::default();
         register(&mut registry);
         for def in registry.defs() {

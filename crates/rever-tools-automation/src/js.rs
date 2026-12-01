@@ -335,7 +335,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 숫자는_자바스크립트처럼_출력한다() {
+    fn prints_numbers_like_javascript() {
         // Expected strings are what String(n) gives in bun.
         assert_eq!(js_number(5.0), "5");
         assert_eq!(js_number(-0.0), "0");
@@ -352,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn json은_json_stringify와_같은_모양으로_출력한다() {
+    fn json_prints_in_same_shape_as_json_stringify() {
         // Expected strings are what JSON.stringify prints in bun.
         let value = json!({ "a": [1, 2.0, { "b": "한\"\n" }], "e": [], "o": {}, "n": null });
         assert_eq!(
@@ -368,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열_변환과_참거짓은_자바스크립트_규칙을_따른다() {
+    fn string_conversion_and_truthiness_follow_javascript_rules() {
         assert_eq!(js_string(&json!("a")), "a");
         assert_eq!(js_string(&json!(5.0)), "5");
         assert_eq!(js_string(&json!(true)), "true");
@@ -381,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn 공백과_길이는_자바스크립트_기준이다() {
+    fn whitespace_and_length_follow_javascript() {
         assert_eq!(js_trim("\u{feff} x\u{a0}\u{2028}"), "x");
         assert_eq!(js_trim("\u{85}x"), "\u{85}x");
         assert_eq!(utf16_prefix("가나다", 2), "가나");
@@ -391,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn 정규식은_자바스크립트가_읽는_대로_읽는다() {
+    fn reads_regex_the_way_javascript_does() {
         // Each row is what `new RegExp(pattern).test(text)` answers under bun
         // (false too when the constructor throws).
         let cases: &[(&str, &str, bool)] = &[
@@ -479,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn 배열_인덱스는_정규형_숫자_이름뿐이다() {
+    fn array_index_is_only_canonical_numeric_name() {
         assert_eq!(array_index("0"), Some(0));
         assert_eq!(array_index("12"), Some(12));
         for not_index in ["01", "+1", "-1", "1.0", "", " 1", "1e0"] {
@@ -488,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn 새_id는_접두어와_시각과_무작위_꼬리로_이뤄진다() {
+    fn new_id_is_prefix_time_and_random_tail() {
         let id = new_id('w', 6);
         assert!(id.starts_with('w'));
         assert!(id.len() > 7);

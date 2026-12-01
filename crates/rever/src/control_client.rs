@@ -91,7 +91,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 도구_결과는_글_블록만_이어_붙이고_오류_여부를_함께_준다() {
+    fn tool_result_joins_only_text_blocks_and_reports_error_flag() {
         let result = json!({ "content": [
             { "type": "text", "text": "첫 줄" },
             { "type": "image", "data": "..." },

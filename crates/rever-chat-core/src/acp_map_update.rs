@@ -310,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn 연속되는_thought_델타는_하나의_reasoning_부품으로_합친다() {
+    fn consecutive_thought_deltas_merge_into_one_reasoning_part() {
         let mut state = new_turn_state();
         let first = map_update(&thought("먼저 "), "text-1", &mut state, None);
         let second = map_update(&thought("카탈로그를"), "text-1", &mut state, None);
@@ -322,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn thought_뒤_tool_call이_오면_열려_있던_reasoning_부품을_닫는다() {
+    fn tool_call_after_thought_closes_open_reasoning_part() {
         let mut state = new_turn_state();
         map_update(&thought("생각 중"), "text-1", &mut state, None);
         let chunks = map_update(&tool_call(), "text-1", &mut state, None);
@@ -335,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_call_뒤_새_thought는_새_run_id로_부품을_연다() {
+    fn new_thought_after_tool_call_opens_part_with_new_run_id() {
         let mut state = new_turn_state();
         map_update(&thought("첫 생각"), "text-1", &mut state, None);
         map_update(&tool_call(), "text-1", &mut state, None);
@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn end_open_reasoning은_열려_있는_부품만_닫는다() {
+    fn end_open_reasoning_closes_only_open_part() {
         let mut state = new_turn_state();
         assert_eq!(end_open_reasoning("text-1", &mut state), []);
 
@@ -378,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn 텍스트_청크는_text_start를_한_번만_열고_빈_텍스트는_버린다() {
+    fn text_chunks_open_text_start_once_and_drop_empty_text() {
         let mut state = new_turn_state();
         assert_eq!(map_update(&message(""), "t", &mut state, None), []);
         assert!(!state.text_started);
@@ -396,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn 텍스트_청크는_열린_reasoning을_닫고_텍스트가_아닌_콘텐츠는_닫기만_한다() {
+    fn text_chunk_closes_open_reasoning_and_non_text_content_only_closes() {
         let mut state = new_turn_state();
         map_update(&thought("생각"), "t", &mut state, None);
         let image = json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "image", "data": "x" } });
@@ -408,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn 세이프가드_노티스_청크는_앞뒤_빈_줄로_떼어_낸다() {
+    fn safeguard_notice_chunk_is_set_apart_with_blank_lines() {
         let mut state = new_turn_state();
         let chunks = map_update(
             &message("\u{FEFF} Opus 4.8's safeguards flagged this message.\n"),
@@ -426,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn pulse_같은_알림은_아무것도_내지_않고_열린_reasoning도_닫지_않는다() {
+    fn pulse_like_notices_emit_nothing_and_keep_reasoning_open() {
         let mut state = new_turn_state();
         map_update(&thought("생각"), "t", &mut state, None);
         for update in [
@@ -441,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_call은_입력이_truthy일_때만_tool_input_available을_낸다() {
+    fn tool_call_emits_tool_input_available_only_for_truthy_input() {
         let mut state = new_turn_state();
         let mut seen = HashSet::new();
         assert_eq!(
@@ -481,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn 처음_보는_tool_call_update는_시작_청크를_만들고_본_적_있으면_입력만_갱신한다() {
+    fn unseen_tool_call_update_emits_start_and_seen_one_updates_input_only() {
         let mut state = new_turn_state();
         let mut seen = HashSet::new();
         let update = json!({
@@ -526,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn 완료와_실패는_출력_청크로_바꾼다() {
+    fn completion_and_failure_become_output_chunks() {
         let mut state = new_turn_state();
         let mut seen = HashSet::from(["tc1".to_string()]);
         let content = json!([
@@ -577,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn text_from_content는_텍스트_부품이_없으면_none이다() {
+    fn text_from_content_is_none_without_text_part() {
         assert_eq!(text_from_content(None), None);
         assert_eq!(text_from_content(Some(&json!([]))), None);
         assert_eq!(text_from_content(Some(&json!("text"))), None);
@@ -598,7 +598,7 @@ mod tests {
     // Checked against the TypeScript with bun: `??` keeps a falsy raw output, a
     // failed call ignores the raw output, and an empty title stays in the chunk.
     #[test]
-    fn 거짓_같은_출력과_빈_제목_빈_생각도_타입스크립트와_같게_낸다() {
+    fn falsy_output_empty_title_and_empty_thought_match_typescript() {
         let mut state = new_turn_state();
         let mut seen = HashSet::from(["a".to_string()]);
         let mut run =

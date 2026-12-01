@@ -557,25 +557,25 @@ mod tests {
     }
 
     #[test]
-    fn 왼쪽으로_드래그하면_누른_글자의_끝이_고정점이다() {
+    fn dragging_left_anchors_at_end_of_pressed_char() {
         assert_eq!(anchor(&active(hit(0, 0))), hit(0, 12));
     }
 
     #[test]
-    fn 오른쪽으로_드래그하면_누른_글자의_시작이_고정점이다() {
+    fn dragging_right_anchors_at_start_of_pressed_char() {
         assert_eq!(anchor(&active(hit(0, 30))), hit(0, 9));
         assert_eq!(anchor(&active(hit(1, 0))), hit(0, 9));
     }
 
     #[test]
-    fn p32_거리는_피타고라스를_따른다() {
+    fn p32_distance_follows_pythagoras() {
         let a = P32 { x: 0.0, y: 0.0 };
         let b = P32 { x: 3.0, y: 4.0 };
         assert_eq!(a.distance(b), 5.0);
     }
 
     #[test]
-    fn 다음_문자_경계는_유니코드를_건너뛴다() {
+    fn next_char_boundary_skips_over_unicode() {
         let text = "a한b";
         // '한' is three bytes: boundaries at 0, 1, 4, 5.
         assert_eq!(next_boundary(text, 0, 5), 1);

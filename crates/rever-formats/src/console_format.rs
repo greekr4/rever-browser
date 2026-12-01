@@ -183,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn 문자열은_따옴표로_감싼다() {
+    fn wraps_strings_in_quotes() {
         assert_eq!(
             format(json!({ "result": { "type": "string", "value": "zz" } })),
             EvalOutput {
@@ -194,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn undefined와_null을_그대로_보여준다() {
+    fn shows_undefined_and_null_as_is() {
         assert_eq!(
             format(json!({ "result": { "type": "undefined" } })).text,
             "undefined"
@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn 숫자와_nan_같은_직렬화_불가_값을_보여준다() {
+    fn shows_numbers_and_unserializable_values_like_nan() {
         assert_eq!(
             format(json!({ "result": { "type": "number", "value": 3, "description": "3" } })).text,
             "3"
@@ -222,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn 객체_미리보기를_키_값_형태로_만든다() {
+    fn builds_object_preview_as_key_value_pairs() {
         let r = format(json!({
             "result": {
                 "type": "object",
@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn 배열_미리보기를_값_목록_형태로_만든다() {
+    fn builds_array_preview_as_value_list() {
         let r = format(json!({
             "result": {
                 "type": "object",
@@ -262,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn 예외는_에러로_표시하고_스택_설명을_쓴다() {
+    fn marks_exceptions_as_errors_and_writes_stack_description() {
         let r = format(json!({
             "result": { "type": "object", "subtype": "error" },
             "exceptionDetails": {
@@ -286,7 +286,7 @@ mod tests {
     // Not in the TypeScript suite: the value-less paths lean on JavaScript's String().
 
     #[test]
-    fn 설명이_없는_원시값은_자바스크립트_string처럼_보여준다() {
+    fn shows_primitives_without_description_like_javascript_string() {
         assert_eq!(
             format(json!({ "result": { "type": "boolean", "value": true } })).text,
             "true"

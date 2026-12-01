@@ -1,0 +1,42 @@
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/rendering_context.rs b/rendering_context.rs
+--- a/rendering_context.rs	2026-11-27 10:01:41
++++ b/rendering_context.rs	2026-11-27 10:01:41
+@@ -19,7 +19,7 @@
+ use log::{debug, trace, warn};
+ use raw_window_handle::{DisplayHandle, WindowHandle};
+ pub use surfman::Error;
+-use surfman::chains::{PreserveBuffer, SwapChain};
++use surfman::chains::{PreserveBuffer, SwapChain, SwapChainAPI};
+ use surfman::{
+     Adapter, Connection, Context, ContextAttributeFlags, ContextAttributes, Device, GLApi,
+     GLVersion, NativeWidget, Surface, SurfaceAccess, SurfaceInfo, SurfaceTexture, SurfaceType,
+@@ -316,6 +316,29 @@
+             surfman_rendering_info,
+             swap_chain,
+         })
++    }
++
++    /// rever patch: the frame [`RenderingContext::present`] handed over last, for an
++    /// embedder that shows it as it is instead of reading it back. The surface is the
++    /// embedder's until [`SoftwareRenderingContext::recycle_presented`] gives it back,
++    /// and it must be given back: dropping a surfman surface panics.
++    pub fn take_presented(&self) -> Option<Surface> {
++        self.swap_chain.take_pending_surface()
++    }
++
++    /// rever patch: give back a surface [`SoftwareRenderingContext::take_presented`]
++    /// handed out, for the swap chain to draw the next frames in (or destroy).
++    pub fn recycle_presented(&self, surface: Surface) {
++        self.swap_chain.recycle_surface(surface);
++    }
++
++    /// rever patch: the IOSurface behind a surface, retained.
++    #[cfg(target_os = "macos")]
++    pub fn native_surface(&self, surface: &Surface) -> surfman::cgl::surface::NativeSurface {
++        self.surfman_rendering_info
++            .device
++            .borrow()
++            .native_surface(surface)
+     }
+ }
+ 

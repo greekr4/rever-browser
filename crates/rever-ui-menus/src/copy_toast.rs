@@ -273,7 +273,7 @@ mod tests {
     };
 
     #[test]
-    fn 페이지_좌표를_창_좌표로_옮긴다() {
+    fn converts_page_coordinates_to_window_coordinates() {
         assert_eq!(
             copied_box(Some(PICKED), Some(PAGE)),
             Some(CopiedBox {
@@ -286,17 +286,17 @@ mod tests {
     }
 
     #[test]
-    fn rect가_없으면_테두리를_그리지_않는다() {
+    fn draws_no_outline_without_rect() {
         assert_eq!(copied_box(None, Some(PAGE)), None);
     }
 
     #[test]
-    fn 보이는_웹뷰가_없으면_테두리를_그리지_않는다() {
+    fn draws_no_outline_without_visible_webview() {
         assert_eq!(copied_box(Some(PICKED), None), None);
     }
 
     #[test]
-    fn 크기가_0인_웹뷰는_보이지_않는_것으로_친다() {
+    fn webview_of_size_0_counts_as_not_visible() {
         let flat = Rect {
             height: 0.0,
             ..PAGE
@@ -309,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn 복사하면_확인이_뜨고_애니메이션이_끝나면_사라진다() {
+    fn copy_shows_confirmation_that_goes_when_animation_ends() {
         let mut state = CopyState::default();
         assert_eq!(state.copied(), None);
         let key = state.show(None);
@@ -319,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn 새로_복사하면_앞선_확인의_종료는_무시한다() {
+    fn new_copy_ignores_end_of_previous_confirmation() {
         let mut state = CopyState::default();
         let first = state.show(None);
         let second = state.show(copied_box(Some(PICKED), Some(PAGE)));
@@ -331,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn 페이로드는_rect가_null이어도_읽힌다() {
+    fn payload_parses_even_when_rect_is_null() {
         let with_rect: ElementCopied = serde_json::from_str(
             r##"{"rect":{"x":1,"y":2.5,"width":30,"height":4},"selector":"#a","ref":"r3"}"##,
         )
@@ -355,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn 애니메이션_시간은_css와_같다() {
+    fn animation_durations_match_css() {
         // The view clears on the toast's end, the longer of the two.
         assert_eq!(BOX_MS, 1300);
         assert_eq!(TOAST_MS, 1600);
@@ -401,7 +401,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 복사_전에는_아무것도_그리지_않는다(cx: &mut TestAppContext) {
+    fn draws_nothing_before_copy(cx: &mut TestAppContext) {
         let (toast, cx) = toast(cx);
         assert!(!showing(&toast, cx));
         assert!(cx.debug_bounds("copy-clip-toast").is_none());
@@ -409,7 +409,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 고른_요소의_자리에_테두리를_그린다(cx: &mut TestAppContext) {
+    fn draws_outline_at_picked_element_position(cx: &mut TestAppContext) {
         let (toast, cx) = toast(cx);
         let picked = Rect {
             x: 30.0,
@@ -425,7 +425,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn rect가_없으면_아래_토스트만_띄운다(cx: &mut TestAppContext) {
+    fn shows_only_bottom_toast_without_rect(cx: &mut TestAppContext) {
         let (toast, cx) = toast(cx);
         copy(None, &toast, cx);
         assert!(cx.debug_bounds("copy-box").is_none());
@@ -436,7 +436,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 토스트_애니메이션이_끝나는_1600ms에_사라진다(cx: &mut TestAppContext) {
+    fn disappears_at_1600ms_when_toast_animation_ends(cx: &mut TestAppContext) {
         let (toast, cx) = toast(cx);
         copy(None, &toast, cx);
         assert!(cx.debug_bounds("copy-clip-toast").is_some());
@@ -447,7 +447,7 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn 다시_복사하면_그때부터_새로_1600ms를_센다(cx: &mut TestAppContext) {
+    fn copying_again_restarts_1600ms_count_from_then(cx: &mut TestAppContext) {
         let (toast, cx) = toast(cx);
         copy(None, &toast, cx);
         wait(1000, cx);

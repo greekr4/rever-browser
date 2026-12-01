@@ -108,7 +108,7 @@ mod tests {
     use crate::test_support::{Echo, context, registry_with};
 
     #[tokio::test]
-    async fn 레지스트리가_연결되지_않았으면_호출이_실패한다() {
+    async fn call_fails_when_registry_is_not_connected() {
         let ctx = context();
         let error = call_mcp_tool(&ctx, "echo", json!({})).await.unwrap_err();
         assert_eq!(error, "the tool registry is not connected to workflows yet");
@@ -116,7 +116,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 모르는_도구는_sdk와_같은_문구의_에러_결과가_된다() {
+    async fn unknown_tool_gives_error_result_with_sdk_wording() {
         let ctx = context();
         registry_with(&ctx, |registry| registry.register(Echo("echo")));
         let outcome = call_mcp_tool(&ctx, "nope", json!({})).await.unwrap();
@@ -125,7 +125,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 전체_카탈로그에_없는_tool_profile_set은_목록에도_호출에도_없다() {
+    async fn tool_profile_set_outside_full_catalog_is_neither_listed_nor_callable() {
         let ctx = context();
         registry_with(&ctx, |registry| {
             registry.register(Echo("echo"));
@@ -142,7 +142,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 도구_결과의_텍스트와_에러_여부를_돌려준다() {
+    async fn returns_tool_result_text_and_error_flag() {
         let ctx = context();
         registry_with(&ctx, |registry| registry.register(Echo("echo")));
         let outcome = call_mcp_tool(&ctx, "echo", json!({ "a": 1 }))
@@ -157,7 +157,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 표시가_없는_호출은_follow이고_워크플로의_호출은_full이다() {
+    async fn unmarked_call_is_follow_and_workflow_call_is_full() {
         assert_eq!(call_catalog(), CatalogKind::Follow);
         let seen = with_catalog(CatalogKind::Direct, async { call_catalog() }).await;
         assert_eq!(seen, CatalogKind::Direct);
