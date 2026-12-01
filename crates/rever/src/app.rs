@@ -1123,6 +1123,8 @@ pub(crate) struct Browser {
     frames: u32,
     /// Whether the memory/FPS readout is shown (the menu's "Show memory and FPS").
     pub show_memory: bool,
+    /// Whether the bookmark bar is shown (the menu's "Show bookmarks bar"); on by default.
+    pub show_bookmarks: bool,
     /// A sampler task is running; keeps a second one from starting on a quick re-toggle.
     memory_sampling: bool,
     /// Servo's latest memory report, for the card a hovered tab shows.
@@ -1355,6 +1357,12 @@ impl Browser {
         if show_memory {
             Self::spawn_memory_sampling(cx);
         }
+        let show_bookmarks = crate::page_settings::show_bookmarks_on(
+            stores
+                .storage
+                .get(crate::page_settings::SHOW_BOOKMARKS_KEY)
+                .as_deref(),
+        );
         // REVER_THEME wins over the saved choice, for previews and captures.
         let theme_mode = if std::env::var("REVER_THEME").is_ok_and(|mode| !mode.is_empty()) {
             ThemeMode::from_env()
@@ -1637,6 +1645,7 @@ impl Browser {
             fps: 0,
             frames: 0,
             show_memory,
+            show_bookmarks,
             memory_sampling: show_memory,
             page_memory: Vec::new(),
             page_memory_asked: None,
@@ -2708,6 +2717,17 @@ impl Browser {
             eprintln!("rever: {key} was not saved: {error}");
         }
         self.start_memory_sampling(cx);
+        cx.notify();
+    }
+
+    /// Show or hide the bookmark bar (menu item and Cmd+Shift+B). It is shown by default.
+    pub(crate) fn toggle_show_bookmarks(&mut self, cx: &mut Context<Self>) {
+        self.show_bookmarks = !self.show_bookmarks;
+        let key = crate::page_settings::SHOW_BOOKMARKS_KEY;
+        let value = if self.show_bookmarks { "on" } else { "off" };
+        if let Err(error) = self.stores.storage.set(key, value) {
+            eprintln!("rever: {key} was not saved: {error}");
+        }
         cx.notify();
     }
 
@@ -4079,6 +4099,9 @@ fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
     let show_memory = browser
         .read_with(cx, |this, _| this.show_memory)
         .unwrap_or(false);
+    let show_bookmarks = browser
+        .read_with(cx, |this, _| this.show_bookmarks)
+        .unwrap_or(true);
     // An action that needs the window (to lay the page out or open a tab).
     let act_in = |action: fn(&mut Browser, &mut Window, &mut Context<Browser>)| {
         let browser = browser.clone();
@@ -4120,6 +4143,8 @@ fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
                 .hint(t(if notifications { "menu.on" } else { "menu.off" })),
             AppMenuItem::new(t("menu.memory"), act(Browser::toggle_show_memory))
                 .hint(t(if show_memory { "menu.on" } else { "menu.off" })),
+            AppMenuItem::new(t("menu.bookmarks"), act(Browser::toggle_show_bookmarks))
+                .hint(t(if show_bookmarks { "menu.on" } else { "menu.off" })),
             AppMenuItem::new(
                 t("menu.viewport"),
                 act_in(|this, window, cx| this.set_viewport(!this.mobile, window, cx)),

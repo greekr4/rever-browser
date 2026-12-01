@@ -232,13 +232,18 @@ impl Render for Browser {
             .right(px(chat_width))
             .flex()
             .flex_col()
-            // With everything in the sidebar only the bookmark bar stays over the page.
+            // With everything in the sidebar only the bookmark bar stays over the page;
+            // hidden, nothing sits between the sidebar and the page.
             .child(if layout == Layout::Sidebar {
-                div()
-                    .flex_none()
-                    .bg(theme.chrome_toolbar)
-                    .child(self.views.bookmark_bar.clone())
-                    .into_any_element()
+                if self.show_bookmarks {
+                    div()
+                        .flex_none()
+                        .bg(theme.chrome_toolbar)
+                        .child(self.views.bookmark_bar.clone())
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                }
             } else {
                 self.toolbar(&theme, cx).into_any_element()
             })

@@ -337,6 +337,7 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("markup.undo", "Undo", "실행 취소"),
     ("md.copied", "Copied", "복사됨"),
     ("md.copy", "Copy", "복사"),
+    ("menu.bookmarks", "Show bookmarks bar", "북마크 바 표시"),
     ("menu.browserMode", "Browser mode", "브라우저 모드"),
     ("menu.layout", "Layout", "레이아웃"),
     ("menu.layout.side", "Tabs on the side", "탭을 옆에"),

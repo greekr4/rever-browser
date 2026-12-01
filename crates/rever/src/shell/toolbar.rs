@@ -29,7 +29,10 @@ impl Browser {
             .border_b_1()
             .border_color(theme.border)
             .child(row)
-            .child(self.views.bookmark_bar.clone())
+            // Hidden from the menu, the toolbar then sits directly on the page.
+            .when(self.show_bookmarks, |toolbar| {
+                toolbar.child(self.views.bookmark_bar.clone())
+            })
     }
 
     /// Which profile or proxy window this is; nothing in the app's first window.

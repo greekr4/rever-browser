@@ -58,10 +58,16 @@ impl PageTheme {
 pub(crate) const PAGE_THEME_KEY: &str = "rever.pageTheme";
 pub(crate) const NOTIFICATIONS_KEY: &str = "rever.notifications";
 pub(crate) const SHOW_MEMORY_KEY: &str = "rever.showMemory";
+pub(crate) const SHOW_BOOKMARKS_KEY: &str = "rever.showBookmarks";
 
 /// The memory and frame-rate readout stays hidden until the user turns it on.
 pub(crate) fn show_memory_on(stored: Option<&str>) -> bool {
     stored == Some("on")
+}
+
+/// The bookmark bar is shown by default; it stays shown unless the user turned it off.
+pub(crate) fn show_bookmarks_on(stored: Option<&str>) -> bool {
+    stored != Some("off")
 }
 
 /// Pages may show notifications only once the user turned them on: a tool for
@@ -166,6 +172,13 @@ mod tests {
         assert!(!show_memory_on(None));
         assert!(!show_memory_on(Some("off")));
         assert!(show_memory_on(Some("on")));
+    }
+
+    #[test]
+    fn bookmarks_bar_is_shown_by_default_and_hidden_only_when_saved_as_off() {
+        assert!(show_bookmarks_on(None));
+        assert!(show_bookmarks_on(Some("on")));
+        assert!(!show_bookmarks_on(Some("off")));
     }
 
     #[test]
