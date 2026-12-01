@@ -1,6 +1,24 @@
-diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/document/document.rs b/dom/document/document.rs
---- a/dom/document/document.rs	2026-11-27 13:26:02
-+++ b/dom/document/document.rs	2026-11-27 13:26:03
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/document/animation_manager.rs b/dom/document/animation_manager.rs
+--- a/dom/document/animation_manager.rs	2026-12-01 15:32:29
++++ b/dom/document/animation_manager.rs	2026-12-01 15:32:30
+@@ -518,9 +518,11 @@
+     fn unroot_unused_nodes(&self, sets: &style::FxHashMap<AnimationSetKey, ElementAnimationSet>) {
+         let pending_events = self.pending_events.borrow();
+         let nodes: style::FxHashSet<OpaqueNode> = sets.keys().map(|key| key.node).collect();
+-        self.rooted_animation_nodes.borrow_mut().retain(|node, _| {
+-            nodes.contains(&node.0) || pending_events.iter().any(|event| event.node == node.0)
+-        });
++        let pending_nodes: style::FxHashSet<OpaqueNode> =
++            pending_events.iter().map(|event| event.node).collect();
++        self.rooted_animation_nodes
++            .borrow_mut()
++            .retain(|node, _| nodes.contains(&node.0) || pending_nodes.contains(&node.0));
+     }
+ 
+     fn add_transition_event(
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/document/document.rs b/dom/document/document.rs
+--- a/dom/document/document.rs	2026-12-01 15:32:29
++++ b/dom/document/document.rs	2026-12-01 15:32:30
 @@ -590,6 +590,8 @@
      fired_unload: Cell<bool>,
      /// List of responsive images
@@ -80,9 +98,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              navigation_timing: Default::default(),
              resource_fetch_timing: RefCell::new(None),
              completely_loaded: Cell::new(false),
-diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/html/document_metadata/htmlstyleelement.rs b/dom/html/document_metadata/htmlstyleelement.rs
---- a/dom/html/document_metadata/htmlstyleelement.rs	2026-11-27 13:26:02
-+++ b/dom/html/document_metadata/htmlstyleelement.rs	2026-11-27 13:26:03
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/html/document_metadata/htmlstyleelement.rs b/dom/html/document_metadata/htmlstyleelement.rs
+--- a/dom/html/document_metadata/htmlstyleelement.rs	2026-12-01 15:32:29
++++ b/dom/html/document_metadata/htmlstyleelement.rs	2026-12-01 15:32:30
 @@ -27,6 +27,7 @@
  use crate::dom::csp::{CspReporting, InlineCheckType};
  use crate::dom::css::cssstylesheet::CSSStyleSheet;
@@ -125,9 +143,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              let _ = self
                  .stylesheetcontents_cache_key
                  .safe_borrow_mut(no_gc)
-diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/html/embedded_content/htmlimageelement.rs b/dom/html/embedded_content/htmlimageelement.rs
---- a/dom/html/embedded_content/htmlimageelement.rs	2026-11-27 13:26:02
-+++ b/dom/html/embedded_content/htmlimageelement.rs	2026-11-27 13:26:03
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/html/embedded_content/htmlimageelement.rs b/dom/html/embedded_content/htmlimageelement.rs
+--- a/dom/html/embedded_content/htmlimageelement.rs	2026-12-01 15:32:29
++++ b/dom/html/embedded_content/htmlimageelement.rs	2026-12-01 15:32:30
 @@ -132,9 +132,30 @@
      line_number: u64,
      image_request: Cell<ImageRequestPhase>,
@@ -194,9 +212,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              // <https://html.spec.whatwg.org/multipage/#reacting-to-dom-mutations>
              // > The element's src, srcset, width, or sizes attributes are set, changed, or
              // > removed.
-diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/serviceworker/notification.rs b/dom/serviceworker/notification.rs
---- a/dom/serviceworker/notification.rs	2026-11-27 13:26:02
-+++ b/dom/serviceworker/notification.rs	2026-11-27 13:26:03
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/serviceworker/notification.rs b/dom/serviceworker/notification.rs
+--- a/dom/serviceworker/notification.rs	2026-12-01 15:32:29
++++ b/dom/serviceworker/notification.rs	2026-12-01 15:32:30
 @@ -881,6 +881,12 @@
              }
          }
@@ -210,9 +228,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          for (request, resource_type) in pending_requests {
              self.fetch_and_show_when_ready(request, resource_type);
          }
-diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/window/location.rs b/dom/window/location.rs
---- a/dom/window/location.rs	2026-11-27 13:26:02
-+++ b/dom/window/location.rs	2026-11-27 13:26:03
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/window/location.rs b/dom/window/location.rs
+--- a/dom/window/location.rs	2026-12-01 15:32:29
++++ b/dom/window/location.rs	2026-12-01 15:32:30
 @@ -625,8 +625,11 @@
          }
          // Step 3. Assert: this's relevant Document's ancestor origins list is not null.
@@ -228,9 +246,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +        }))
      }
  }
-diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/event_loop/script_thread.rs b/event_loop/script_thread.rs
---- a/event_loop/script_thread.rs	2026-11-27 13:26:02
-+++ b/event_loop/script_thread.rs	2026-11-27 13:26:02
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/event_loop/script_thread.rs b/event_loop/script_thread.rs
+--- a/event_loop/script_thread.rs	2026-12-01 15:32:28
++++ b/event_loop/script_thread.rs	2026-12-01 15:32:29
 @@ -1251,6 +1251,9 @@
              // TODO(stevennovaryo): The time attribute should be relative to the time origin of the global object
              document.update_intersection_observer_steps(cx, CrossProcessInstant::now());
