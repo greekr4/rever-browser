@@ -4,8 +4,8 @@
 //! store; the × that appears on a hovered chip removes the bookmark.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Empty, Entity, EventEmitter, Rgba, SharedString, TextRun,
-    Window, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, Entity, EventEmitter, Rgba, SharedString, TextRun, Window,
+    div, prelude::*, px,
 };
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
@@ -104,7 +104,28 @@ impl Render for BookmarkBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bookmarks = self.store.read(cx).bookmarks();
         if bookmarks.is_empty() {
-            return Empty.into_any_element();
+            // On by default and empty, the bar must still be a visible strip: a blank
+            // `Empty` has no height, so toggling it (Cmd+Shift+B) would look like nothing
+            // happened. A faint hint keeps the same height as a bar of chips and shows
+            // where bookmarks will go, as Chrome's empty bar does.
+            let theme = Theme::resolve(self.theme_mode, window.appearance());
+            return div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .px(px(8.0))
+                .pb(px(4.0))
+                .child(
+                    div()
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(theme.text_dim)
+                        .child(self.lang.t("bookmark.empty")),
+                )
+                .into_any_element();
         }
         let theme = Theme::resolve(self.theme_mode, window.appearance());
         let local = LocalTokens::resolve(self.theme_mode, window.appearance());

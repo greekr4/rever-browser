@@ -56,6 +56,13 @@ fn acp_launch<'a>(def: &AcpAgentDef, model: Option<&'a str>) -> (Vec<String>, Op
             args.extend(["--model".to_owned(), model.to_owned()]);
             (args, None)
         }
+        // codex-acp does not honour `session/set_model`, so the chosen model is
+        // ignored and Codex falls back to ~/.codex/config.toml. Ride it in at launch
+        // as a config override instead, the way the Codex CLI itself takes it.
+        (AcpAgentId::Codex, Some(model)) => {
+            args.extend(["-c".to_owned(), format!("model={model}")]);
+            (args, None)
+        }
         _ => (args, model),
     }
 }
@@ -288,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn only_omp_takes_chosen_model_at_launch() {
+    fn omp_and_codex_take_the_chosen_model_at_launch() {
         assert_eq!(
             acp_launch(def(AcpAgentId::Omp), Some("anthropic/claude-opus-5-5")),
             (
@@ -296,18 +303,24 @@ mod tests {
                 None
             )
         );
+        // Codex takes it as a config override, since codex-acp ignores session/set_model.
+        assert_eq!(
+            acp_launch(def(AcpAgentId::Codex), Some("gpt-6-luna")),
+            (to_strings(&["-c", "model=gpt-6-luna"]), None)
+        );
         assert_eq!(
             acp_launch(def(AcpAgentId::Kimi), Some("kimi-k3")),
             (to_strings(&["acp"]), Some("kimi-k3"))
         );
-        // The catalog's `default` row means the CLI's own model, for OMP as for the rest.
+        // The catalog's `default` row means the CLI's own model, for OMP and Codex as
+        // for the rest: nothing rides in, the CLI picks its configured default.
         assert_eq!(
             acp_launch(def(AcpAgentId::Omp), Some("default")),
             (to_strings(&["acp"]), None)
         );
         assert_eq!(
-            acp_launch(def(AcpAgentId::Codex), Some("gpt-5")),
-            (Vec::new(), Some("gpt-5"))
+            acp_launch(def(AcpAgentId::Codex), Some("default")),
+            (Vec::new(), None)
         );
     }
 

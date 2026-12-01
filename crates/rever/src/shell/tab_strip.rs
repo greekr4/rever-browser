@@ -4,7 +4,7 @@
 
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, FontWeight, MouseButton, MouseDownEvent, SharedString,
-    Window, div, img, prelude::*, px,
+    TextRun, Window, div, img, prelude::*, px,
 };
 use rever_ui_kit::theme::Theme;
 
@@ -23,6 +23,33 @@ const TRAFFIC_LIGHTS_WIDTH: f32 = 90.0;
 /// Width of the sidebar the tabs are listed in.
 pub(crate) const SIDEBAR_WIDTH: f32 = 240.0;
 
+/// The widest a tab grows on the strip; a longer title is cut with an ellipsis.
+const TAB_MAX_WIDTH: f32 = 240.0;
+
+/// The room a title gets inside a tab: the tab's width less the favicon, the gaps, the
+/// close button and the padding around them. GPUI shapes a line once, at the width of
+/// its first measurement, so it ellipsizes a title only inside a box of a *set* width
+/// (see `bookmark_bar::title_width`); a `max-width` or a flex child alone clips it bare.
+fn tab_title_budget(side: bool, closable: bool) -> f32 {
+    // Capped on the strip; the sidebar's inner width (its 8px padding on each side) beside it.
+    let tab_width = if side {
+        SIDEBAR_WIDTH - 16.0
+    } else {
+        TAB_MAX_WIDTH
+    };
+    // The close button rides in a 18px circle after an 8px gap, only when a tab can close.
+    let close = if closable { 8.0 + 18.0 } else { 0.0 };
+    // tab padding (12 left, 8 right) + favicon (16) + the 8px gap after it + the close column.
+    tab_width - (12.0 + 8.0 + 16.0 + 8.0 + close)
+}
+
+/// The explicit box width a title needs to end in an ellipsis, or `None` when it already
+/// fits and the tab may shrink to it.
+fn tab_title_width(natural: f32, side: bool, closable: bool) -> Option<f32> {
+    let budget = tab_title_budget(side, closable);
+    (natural > budget).then_some(budget)
+}
+
 impl Browser {
     pub(super) fn tab_strip(
         &self,
@@ -39,7 +66,7 @@ impl Browser {
         let tabs: Vec<_> = self
             .space_tabs()
             .into_iter()
-            .map(|index| self.tab(index, false, theme, cx))
+            .map(|index| self.tab(index, false, theme, window, cx))
             .collect();
         div()
             .h(px(STRIP_HEIGHT))
@@ -80,7 +107,7 @@ impl Browser {
         let tabs: Vec<_> = self
             .space_tabs()
             .into_iter()
-            .map(|index| self.tab(index, true, theme, cx))
+            .map(|index| self.tab(index, true, theme, window, cx))
             .collect();
         let (hover, dim) = (theme.chrome_hover, theme.text_dim);
         let new_tab = div()
@@ -181,7 +208,14 @@ impl Browser {
     }
 
     /// One tab: `side` draws it as a row of the sidebar, otherwise as a tab of the strip.
-    fn tab(&self, index: usize, side: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn tab(
+        &self,
+        index: usize,
+        side: bool,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tab = &self.tabs[index];
         let active = index == self.active;
         let closable = self.tabs.len() > 1;
@@ -191,6 +225,22 @@ impl Browser {
             self.lang.t("tab.new").into()
         } else {
             tab.title.clone()
+        };
+        // A title wider than its room is drawn in a box of a set width so GPUI ends it
+        // with an ellipsis; one that fits keeps its natural width and the tab shrinks to it.
+        let title_width = {
+            let run = TextRun {
+                len: label.len(),
+                font: window.text_style().font(),
+                color: theme.text.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = window
+                .text_system()
+                .shape_line(label.clone(), px(12.0), &[run], None);
+            tab_title_width(f32::from(line.width), side, closable)
         };
         div()
             .id(("tab", index))
@@ -243,7 +293,17 @@ impl Browser {
             })
             // Right padding keeps the ellipsis off the tab's edge and the close
             // button, so a long title fades out with clear space instead of a hard cut.
-            .child(div().flex_1().min_w_0().pr(px(8.0)).truncate().child(label))
+            .child(match title_width {
+                // A long title is drawn in a box of a set width so GPUI cuts it with an
+                // ellipsis. The width goes one level below the flex item: a flex item is
+                // measured at its content size first, ignoring its own width, which would
+                // shape the title full-length and clip it bare (see bookmark_bar).
+                Some(width) => div().flex_none().child(
+                    div().w(px(width)).pr(px(8.0)).truncate().child(label),
+                ),
+                // A title that fits grows to fill the tab; there is nothing to cut.
+                None => div().flex_1().min_w_0().pr(px(8.0)).truncate().child(label),
+            })
             // The agent's mark: a tool is driving this tab.
             .when(self.agent_on(tab), |tab| {
                 tab.child(
@@ -350,5 +410,33 @@ impl Render for TabCard {
                     megabytes(bytes)
                 ))
         }))
+    }
+}
+
+#[cfg(test)]
+mod title_width_tests {
+    use super::{SIDEBAR_WIDTH, TAB_MAX_WIDTH, tab_title_budget, tab_title_width};
+
+    #[test]
+    fn a_title_that_fits_keeps_its_natural_width() {
+        // Narrower than the budget: no set width, the tab shrinks to the title.
+        assert_eq!(tab_title_width(40.0, false, true), None);
+        assert_eq!(tab_title_width(40.0, true, true), None);
+    }
+
+    #[test]
+    fn a_long_title_is_boxed_to_the_budget_so_it_ends_in_an_ellipsis() {
+        let budget = tab_title_budget(false, true);
+        assert_eq!(tab_title_width(10_000.0, false, true), Some(budget));
+        // The box leaves the title clear of the tab edge and the close button.
+        assert!(budget > 0.0 && budget < TAB_MAX_WIDTH);
+    }
+
+    #[test]
+    fn a_closable_tab_leaves_the_title_less_room_than_a_lone_tab() {
+        assert!(tab_title_budget(false, true) < tab_title_budget(false, false));
+        // The sidebar's narrower tab gives the title less room than the strip's.
+        assert!(tab_title_budget(true, true) < tab_title_budget(false, true));
+        assert_eq!(tab_title_budget(true, true), (SIDEBAR_WIDTH - 16.0) - 70.0);
     }
 }
