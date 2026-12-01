@@ -25,6 +25,7 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("apimap.moreHosts", "{n}+ hosts", "호스트 {n}+"),
     ("apimap.view.flow", "Flow", "흐름"),
     ("apimap.view.tree", "Tree", "트리"),
+    ("bookmark.empty", "Bookmarks you add show up here", "추가한 북마크가 여기에 표시됩니다"),
     ("bookmark.remove", "Remove bookmark", "북마크 삭제"),
     ("botcheck.amiunique.desc", "Uniqueness score", "고유성 점수"),
     (

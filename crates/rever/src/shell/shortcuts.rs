@@ -193,6 +193,55 @@ impl Browser {
 }
 
 #[cfg(test)]
+mod binding_tests {
+    use super::*;
+    use gpui::{FocusHandle, TestAppContext, div};
+
+    /// A root that records the view-toggle actions it receives, so a test can
+    /// check a keystroke reaches the handler the way the shell wires it up.
+    struct Probe {
+        focus: FocusHandle,
+        memory: bool,
+        bookmarks: bool,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .track_focus(&self.focus)
+                .on_action(cx.listener(|this, _: &ToggleMemory, _, _| this.memory = !this.memory))
+                .on_action(
+                    cx.listener(|this, _: &ToggleBookmarks, _, _| this.bookmarks = !this.bookmarks),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn cmd_shift_b_toggles_bookmarks_like_cmd_shift_m_toggles_memory(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus);
+            Probe {
+                focus,
+                memory: false,
+                bookmarks: false,
+            }
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("cmd-shift-m");
+        cx.simulate_keystrokes("cmd-shift-b");
+        cx.run_until_parked();
+
+        probe.read_with(cx, |probe, _| {
+            assert!(probe.memory, "Cmd+Shift+M did not reach ToggleMemory");
+            assert!(probe.bookmarks, "Cmd+Shift+B did not reach ToggleBookmarks");
+        });
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

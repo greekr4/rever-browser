@@ -97,3 +97,4 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros"] }
+gpui = { workspace = true, features = ["test-support"] }
