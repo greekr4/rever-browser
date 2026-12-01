@@ -725,6 +725,22 @@ impl Engine {
         self.scale
     }
 
+    /// Follow the window to a screen with a different backing scale factor. Updates the
+    /// HiDPI scale on every live page so Servo lays out and hit-tests at the screen's
+    /// real device-pixel ratio; without this a window opened on (or moved to) a screen
+    /// of a different scale laid out at the old ratio, so the page looked shrunk and
+    /// clicks landed off the pointer. New pages already open at [`Engine::scale`].
+    pub fn set_scale(&mut self, scale: f32) {
+        if self.scale == scale {
+            return;
+        }
+        self.scale = scale;
+        for page in &self.pages {
+            page.webview
+                .set_hidpi_scale_factor(euclid::Scale::new(scale));
+        }
+    }
+
     pub fn size(&self, id: TabId) -> Option<PhysicalSize<u32>> {
         self.page(id).map(|page| page.context.size())
     }

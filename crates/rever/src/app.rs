@@ -2205,6 +2205,10 @@ impl Browser {
     pub fn fit_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let bounds = page_area(self.page_bounds.get(), self.mobile);
         let scale = window.scale_factor();
+        // Keep Servo's device-pixel ratio and the surface size in step with the screen
+        // the window is on, so moving between a 1x and a 2x screen re-lays-out instead
+        // of leaving the page shrunk and clicks offset.
+        self.engine.set_scale(scale);
         let device = |length: Pixels| (f32::from(length) * scale).round().max(1.0) as u32;
         let size = PhysicalSize::new(device(bounds.size.width), device(bounds.size.height));
         if self.engine.size(self.active_id()) != Some(size) {

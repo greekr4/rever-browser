@@ -27,13 +27,17 @@ impl Browser {
     pub(super) fn page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let frame = self.tabs[self.active].frame.clone();
         let bounds_cell = self.page_bounds.clone();
+        // The scale the engine laid out at. Compared against the window's live scale so a
+        // move to a screen with a different backing factor re-fits the page (the logical
+        // bounds do not change across that move, so a bounds check alone misses it).
+        let laid_out_scale = self.engine.scale();
         let this = cx.entity();
         let (input, focus) = (cx.entity(), self.page_focus.clone());
         let mobile = self.mobile;
         let painted = canvas(
             move |bounds, window, _| {
                 // The engine is resized after this frame: entities cannot be updated mid-paint.
-                if bounds_cell.get() != bounds {
+                if bounds_cell.get() != bounds || window.scale_factor() != laid_out_scale {
                     bounds_cell.set(bounds);
                     window.on_next_frame(move |window, cx| {
                         this.update(cx, |this, cx| this.fit_page(window, cx));
@@ -413,15 +417,12 @@ impl Browser {
 
     /// Where the pointer is on the page, in device pixels. A `Page` point is in CSS
     /// pixels, which Servo scales by the page zoom: with the page zoomed out every
-    /// click landed off by the zoom factor.
+    /// click landed off by the zoom factor. The scale follows the window to whichever
+    /// screen it is on ([`Engine::set_scale`]), so a 1x and a 2x screen both hit right.
     fn page_point(&self, position: Point<Pixels>) -> WebViewPoint {
         let origin = page_area(self.page_bounds.get(), self.mobile).origin;
-        // The page's own device pixels per CSS pixel, fixed when the engine started.
-        let scale = self.engine.scale();
-        WebViewPoint::Device(Point2D::new(
-            f32::from(position.x - origin.x) * scale,
-            f32::from(position.y - origin.y) * scale,
-        ))
+        let (x, y) = device_offset(position, origin, self.engine.scale());
+        WebViewPoint::Device(Point2D::new(x, y))
     }
 
     fn on_mouse_down(
@@ -761,6 +762,15 @@ fn page_button(button: MouseButton) -> servo::MouseButton {
     }
 }
 
+/// Pointer offset from the page origin, in Servo device pixels. `position` and `origin`
+/// are window (CSS) pixels; `scale` is the current screen's device pixels per CSS pixel.
+fn device_offset(position: Point<Pixels>, origin: Point<Pixels>, scale: f32) -> (f32, f32) {
+    (
+        f32::from(position.x - origin.x) * scale,
+        f32::from(position.y - origin.y) * scale,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,6 +788,18 @@ mod tests {
         assert_eq!(open("mailto:a@a.test"), None);
         assert_eq!(open("not a link"), None);
         assert_eq!(link_to_open(None), None);
+    }
+
+    #[test]
+    fn pointer_offset_converts_to_device_pixels_per_scale() {
+        let pos = Point::new(px(130.0), px(90.0));
+        let origin = Point::new(px(30.0), px(40.0));
+        // 1x screen: device pixels equal the CSS-pixel offset from the page origin.
+        assert_eq!(device_offset(pos, origin, 1.0), (100.0, 50.0));
+        // 2x screen: the same offset is twice as many device pixels.
+        assert_eq!(device_offset(pos, origin, 2.0), (200.0, 100.0));
+        // A fractional backing scale is carried through unrounded.
+        assert_eq!(device_offset(pos, origin, 1.5), (150.0, 75.0));
     }
 
     #[test]
