@@ -9,10 +9,6 @@
 
 [한국어](./README.ko.md)
 
-<a href="./docs/media/hero.mp4"><img src="./docs/media/hero.gif" alt="You ask in the chat panel, the agent opens the Perth article and drives the real browser, then the API Map shows the summary request it called and the chat answers what it returns" width="860" /></a>
-
-*You type in the chat. The agent opens the page, drives the real browser tab, and reads the traffic it captured. The chat answers what the page's summary API returns, and the API Map shows that request. (Click the demo for the full-quality [MP4](./docs/media/hero.mp4).)*
-
 </div>
 
 > **Work in progress.** A Rust rewrite (GPUI + Servo) replaced the Electron app on 2026-11-19. It builds from source and has no installer yet; macOS only.
