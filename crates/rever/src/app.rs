@@ -1007,6 +1007,9 @@ pub(crate) struct Browser {
     tool_tx: UnboundedSender<bridge::Command>,
     /// The scan asked for its tabs to be closed; the wake loop does it.
     close_scan_tabs: bool,
+    /// The outcomes of the probes the scan asked the app to run, once the thread
+    /// that ran them is done; taken by the next scan pump.
+    probe_outcomes: Arc<Mutex<Option<crate::scan::ProbeOutcomes>>>,
     /// Serves the tools to the agent CLI and to outside clients (control-endpoint.json);
     /// `None` when it could not start. Dropping it stops the server.
     mcp: Option<ToolServer>,
@@ -1675,6 +1678,7 @@ impl Browser {
             tool_commands,
             tool_tx: tool_tx_app,
             close_scan_tabs: false,
+            probe_outcomes: Default::default(),
             mcp,
             tool_context,
             page_focus: cx.focus_handle(),
@@ -3318,19 +3322,26 @@ impl Browser {
         self.scan_spaces_due = true;
         let _ = self.wake.unbounded_send(());
         self.scan_tabs.clear();
-        self.scan = Some(crate::scan::ScanRun::new(
+        let mut scan = crate::scan::ScanRun::new(
             &target,
             pages,
             // "redteam" is the dialog's name for the orchestrator's "full".
             crate::scan::orchestrator_intensity(self.redteam_intensity),
-        ));
+        );
+        // Every session calls the tools through `revb`, so it gets their signatures
+        // up front instead of spending turns on looking them up.
+        scan.set_tool_cards(crate::scan::tool_cards(&tool_registry().defs()));
+        self.scan = Some(scan);
         self.redteam_running = true;
         self.redteam_log_open = true;
-        // A 1s tick so the stats row's elapsed clock moves between scan events.
+        // A 1s tick. It moves the stats row's clock between scan events, and it is what
+        // keeps the scan going when every session is silent: a worker's time cap and
+        // the pause after the model's API refused one are only kept by a pump.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let running = this.update(cx, |this, cx| {
+                    this.pump_scan(cx);
                     let running = this.redteam_running;
                     cx.notify();
                     running
@@ -3405,6 +3416,17 @@ impl Browser {
     /// Advance the scan one tick: spawn what the phases need, execute the
     /// actions it returns (open/close its tabs), and finish it cleanly.
     fn pump_scan(&mut self, cx: &mut Context<Self>) {
+        // Probes the app ran are handed to the scan before it is pumped.
+        let outcomes = self
+            .probe_outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(outcomes) = outcomes
+            && let Some(scan) = self.scan.as_mut()
+        {
+            scan.set_probe_outcomes(outcomes);
+        }
         let Some(mut scan) = self.scan.take() else {
             return;
         };
@@ -3426,8 +3448,9 @@ impl Browser {
                 let _ = wake.unbounded_send(());
             })
         };
-        // The URLs in the store, for the discovery scope follow-up.
-        let captured: Vec<String> = self
+        // What the store holds: for the discovery scope follow-up, and so each
+        // probe is told the id of the request it works on.
+        let captured: Vec<crate::scan::CapturedRequest> = self
             .stores
             .traffic
             .lock()
@@ -3437,19 +3460,88 @@ impl Browser {
                 ..ListFilter::default()
             })
             .into_iter()
-            .map(|request| request.url.clone())
+            .map(crate::scan::CapturedRequest::from)
             .collect();
-        for action in scan.pump(&mut spawn, &captured) {
+        let mut actions = scan.pump(&mut spawn, &captured);
+        // The report is the app's to write (it holds the findings), and writing it
+        // ends the scan: what the scan asks for after that is asked for right here.
+        if actions
+            .iter()
+            .any(|action| matches!(action, crate::scan::ScanAction::ExportReport))
+        {
+            let report = rever_tools_redteam::findings::export_findings(
+                &self.tool_context,
+                Some(scan.target()),
+                None,
+                false,
+            );
+            actions.extend(scan.set_report(report));
+        }
+        for action in actions {
             match action {
                 crate::scan::ScanAction::OpenTab(url) => {
-                    // A background tab, opened through the same command the
-                    // MCP tools use; the answer (its index) is not needed.
-                    let (answer, _) = oneshot::channel();
+                    // A background tab, opened through the same command the tools
+                    // use. Its index goes back to the scan, which tells the page's
+                    // worker instead of the worker spending a turn looking for it.
+                    let (answer, opened) = oneshot::channel();
                     let _ = self
                         .tool_tx
                         .unbounded_send(bridge::Command::OpenTab(url.clone(), answer));
                     let _ = self.wake.unbounded_send(());
-                    self.scan_tabs.push(url);
+                    self.scan_tabs.push(url.clone());
+                    cx.spawn(async move |this, cx| {
+                        let Some(opened) = opened.await.ok() else {
+                            return;
+                        };
+                        let _ = this.update(cx, |this, cx| this.scan_tab_opened(&url, opened, cx));
+                    })
+                    .detach();
+                }
+                // The same call the `scope_add` tool makes, without a session for it.
+                crate::scan::ScanAction::AddScopeHosts(hosts) => {
+                    rever_scope::scope::add_scope_hosts(&hosts);
+                }
+                crate::scan::ScanAction::ExportReport => {}
+                // The probes are tool calls; a thread runs them one after another and
+                // the outcomes wake the scan.
+                crate::scan::ScanAction::RunProbes(probes) => {
+                    let context = self.tool_context.clone();
+                    let outcomes = self.probe_outcomes.clone();
+                    let wake = self.wake.clone();
+                    std::thread::spawn(move || {
+                        let registry = tool_registry();
+                        // Four at a time: a probe mostly waits on its socket.
+                        let piece_len = probes.len().div_ceil(4).max(1);
+                        let mut slots: Vec<Option<Result<String, String>>> =
+                            probes.iter().map(|_| None).collect();
+                        std::thread::scope(|scope| {
+                            for (piece, piece_slots) in
+                                probes.chunks(piece_len).zip(slots.chunks_mut(piece_len))
+                            {
+                                let (registry, context) = (&registry, &context);
+                                scope.spawn(move || {
+                                    for (probe, slot) in piece.iter().zip(piece_slots.iter_mut()) {
+                                        *slot = Some(match registry.find(probe.tool) {
+                                            Some(tool) => {
+                                                run_probe(&tool, context, probe.args.clone())
+                                            }
+                                            None => Err(format!("no tool named {}", probe.tool)),
+                                        });
+                                    }
+                                });
+                            }
+                        });
+                        let ran = slots
+                            .into_iter()
+                            .map(|slot| {
+                                slot.unwrap_or_else(|| Err("the probe did not run".to_owned()))
+                            })
+                            .collect();
+                        *outcomes
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ran);
+                        let _ = wake.unbounded_send(());
+                    });
                 }
                 // Closing needs the window (image teardown); the wake loop
                 // picks the flag up right after this pump.
@@ -3476,6 +3568,20 @@ impl Browser {
             cx.defer(move |cx| browser.update(cx, |this, cx| this.open_report_window(cx)));
         }
         cx.notify();
+    }
+
+    /// The tab the scan asked for is open, or was refused: the page's worker can start,
+    /// or the page is dropped.
+    fn scan_tab_opened(
+        &mut self,
+        url: &str,
+        opened: Result<usize, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(scan) = self.scan.as_mut() {
+            scan.tab_opened(url, opened.ok());
+        }
+        self.pump_scan(cx);
     }
 
     /// Write the conversation on screen to the history store.
@@ -4075,6 +4181,27 @@ fn picker_props(browser: &WeakEntity<Browser>, cx: &App) -> ModelPickerProps {
         new_tab: false,
         column: None,
     }
+}
+
+/// One probe tool called in this process, the way the control server calls it. The
+/// probe tools wait on sockets with timers, so they get a runtime that has them.
+fn run_probe(
+    tool: &Arc<dyn rever_tools_api::tool::Tool>,
+    context: &Arc<ToolContext>,
+    args: serde_json::Value,
+) -> Result<String, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let result = runtime.block_on(tool.call(context, args));
+    let text = result
+        .content
+        .into_iter()
+        .map(|rever_tools_api::utils::Content::Text { text }| text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if result.is_error { Err(text) } else { Ok(text) }
 }
 
 /// The scan dialog's model chip: the scan's own choice over the CLI's models.

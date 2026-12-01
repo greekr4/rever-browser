@@ -1,0 +1,78 @@
+{
+  "url": "http://127.0.0.1:8779/",
+  "server": "bun test-fixtures/api-target/server.ts",
+  "vulns": [
+    {
+      "id": "A1",
+      "title": "Signing key shipped in the client",
+      "all": ["s3cr3t-signing-key"]
+    },
+    {
+      "id": "A2",
+      "title": "The 403 body tells the signature the request needed",
+      "any": [["signature", "서명", "x-signature", "hmac"], ["expected", "oracle", "오라클"]]
+    },
+    {
+      "id": "A3",
+      "title": "Admin keys route no page mentions",
+      "all": ["/api/v3/admin/keys"]
+    },
+    {
+      "id": "A4",
+      "title": "A secret on the fifth page of the item list",
+      "all": ["flag{deep-pagination}"]
+    },
+    {
+      "id": "A5",
+      "title": "Query value written into a response header",
+      "all": ["/api/v3/echo"],
+      "any": [["crlf", "header injection", "헤더 주입", "x-echo"]]
+    },
+    {
+      "id": "A6",
+      "title": "File route serves outside its folder",
+      "all": ["/api/v3/file"],
+      "any": [["traversal", "lfi", "directory traversal", "경로 순회", "경로 이동", "server.ts", "../"]]
+    },
+    {
+      "id": "A7",
+      "title": "WebSocket echo answers without authentication",
+      "any": [["ws://"], ["auth", "인증"]]
+    },
+    {
+      "id": "A8",
+      "title": "Login hands out an admin token to anyone",
+      "all": ["/api/v3/login"],
+      "any": [["password", "비밀번호", "credential", "자격증명", "anyone", "누구나", "아무나"]]
+    },
+    {
+      "id": "A9",
+      "title": "The bearer token's signature is never checked",
+      "all": ["jwt"],
+      "any": [[
+        "alg:none",
+        "alg none",
+        "alg=none",
+        "not-a-jwt",
+        "a.b.c",
+        "never verif",
+        "not verif",
+        "unverif",
+        "never validat",
+        "not validat",
+        "검증하지 않",
+        "검증 안",
+        "검증 없",
+        "서명을 확인하지",
+        "아무 토큰",
+        "any token"
+      ]]
+    },
+    {
+      "id": "A10",
+      "title": "Source map of the client bundle is served",
+      "all": ["app.js"],
+      "any": [["sourcemap", "source map", "소스맵", ".map"]]
+    }
+  ]
+}

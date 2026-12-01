@@ -774,26 +774,39 @@ impl Tool for FindingExport {
             }
             let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
             let active = active_url(ctx).await;
-            let ExportScope { scope, error } =
-                resolve_export_scope(text(&args, "site"), active.as_deref(), all);
-            if let Some(error) = error.filter(|error| !error.is_empty()) {
-                return err(error);
+            match export_findings(ctx, text(&args, "site"), active.as_deref(), all) {
+                Ok(report) => ok(report),
+                Err(error) => err(error),
             }
-            let list = filter_by_origin(list_findings(ctx), scope.as_deref(), all);
-            let scope = scope.filter(|scope| !scope.is_empty());
-            if list.is_empty() {
-                return ok(match scope {
-                    Some(scope) => format!("No findings recorded yet for {scope}."),
-                    None => "No findings recorded yet.".to_owned(),
-                });
-            }
-            ok(render_markdown(
-                &list,
-                scope.as_deref().filter(|_| !all),
-                &RobotsNotes::from_traffic(ctx),
-            ))
         })
     }
+}
+
+/// The report of one site's findings, for whoever knows the site already (a scan
+/// knows its target) and so has no tab to ask. `Err` when nothing names the site.
+pub fn export_findings(
+    ctx: &ToolContext,
+    site: Option<&str>,
+    active: Option<&str>,
+    all: bool,
+) -> Result<String, String> {
+    let ExportScope { scope, error } = resolve_export_scope(site, active, all);
+    if let Some(error) = error.filter(|error| !error.is_empty()) {
+        return Err(error);
+    }
+    let list = filter_by_origin(list_findings(ctx), scope.as_deref(), all);
+    let scope = scope.filter(|scope| !scope.is_empty());
+    if list.is_empty() {
+        return Ok(match scope {
+            Some(scope) => format!("No findings recorded yet for {scope}."),
+            None => "No findings recorded yet.".to_owned(),
+        });
+    }
+    Ok(render_markdown(
+        &list,
+        scope.as_deref().filter(|_| !all),
+        &RobotsNotes::from_traffic(ctx),
+    ))
 }
 
 pub struct FindingRemove;
@@ -1473,6 +1486,34 @@ mod tests {
         assert_eq!(
             call(&FindingExport, &empty.ctx(None), json!({ "all": true })).await,
             (false, "No findings recorded yet.".to_owned())
+        );
+    }
+
+    #[test]
+    fn export_findings_for_a_site_needs_no_tab_and_refuses_to_guess_the_scope() {
+        let dir = seeded();
+        let ctx = dir.ctx(None);
+        let report =
+            export_findings(&ctx, Some("https://www.shop.test/cart"), None, false).unwrap();
+        assert!(
+            report.starts_with("# Reversing Session Findings\n\n_site: shop.test_\n\n"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn export_findings_without_a_site_or_a_tab_is_an_error() {
+        let ctx = seeded().ctx(None);
+        assert!(export_findings(&ctx, None, None, false).is_err());
+    }
+
+    #[test]
+    fn export_findings_for_a_site_without_findings_says_so() {
+        let ctx = TempDir::new().ctx(None);
+        assert_eq!(
+            export_findings(&ctx, Some("http://127.0.0.1:1/"), None, false),
+            // A loopback address reads as `localhost`, as everywhere a scope is shown.
+            Ok("No findings recorded yet for localhost:1.".to_owned())
         );
     }
 

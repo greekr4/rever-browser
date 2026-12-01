@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { extractMarkdown, fetchRest, flagsToArgs, format, parsePage, parseTruncated, toValue, userDataDir } from './revb.mjs'
+import { SocketClient, extractMarkdown, fetchRest, flagsToArgs, format, parsePage, parseTruncated, toValue, userDataDir } from './revb.mjs'
 
 describe('extractMarkdown', () => {
   it('마커 뒤의 마크다운만 잘라 돌려준다', () => {
@@ -62,6 +62,41 @@ describe('절단 페이징', () => {
 
   it('절단되지 않은 결과는 그대로 돌려준다', async () => {
     expect(await fetchRest('short', async () => '')).toBe('short')
+  })
+})
+
+describe('SocketClient.call', () => {
+  const footer = (shown, total, id) =>
+    `\n\n[truncated: showing ${shown} of ${total} chars. Call tool_result_more with resultId="${id}", offset=${shown} for the rest.]`
+  // The server answers a call with `{ ok, result }`; the text is inside `result`.
+  const reply = (text) => ({ ok: true, result: { content: [{ type: 'text', text }] } })
+
+  const clientAnswering = (answer) => {
+    const client = Object.create(SocketClient.prototype)
+    client.request = answer
+    return client
+  }
+
+  it('reads_the_rest_of_a_long_result_from_the_reply_result', async () => {
+    const full = '{"items":[1,2,3,4,5]}'
+    const asked = []
+    const client = clientAnswering(async (tool, args) => {
+      asked.push(tool)
+      if (tool === 'get_request') return reply(full.slice(0, 5) + footer(5, full.length, 'res_1'))
+      expect(args).toEqual({ resultId: 'res_1', offset: 5, limit: 60_000 })
+      return reply(full.slice(5) + '\n\n[end of result: 20 chars total]')
+    })
+    expect(await client.call('get_request', {})).toEqual({ items: [1, 2, 3, 4, 5] })
+    expect(asked).toEqual(['get_request', 'tool_result_more'])
+  })
+
+  it('raises_the_servers_reason_when_the_next_page_is_refused', async () => {
+    const client = clientAnswering(async (tool) =>
+      tool === 'tool_result_more'
+        ? { ok: false, error: 'unknown or expired resultId: res_1' }
+        : reply('abc' + footer(3, 10, 'res_1'))
+    )
+    await expect(client.call('get_request', {})).rejects.toThrow('unknown or expired resultId: res_1')
   })
 })
 
