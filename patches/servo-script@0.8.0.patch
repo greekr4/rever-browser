@@ -1,6 +1,6 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/document/animation_manager.rs b/dom/document/animation_manager.rs
---- a/dom/document/animation_manager.rs	2026-12-01 15:32:29
-+++ b/dom/document/animation_manager.rs	2026-12-01 15:32:30
+--- a/dom/document/animation_manager.rs	2026-12-01 15:32:33
++++ b/dom/document/animation_manager.rs	2026-12-01 15:32:35
 @@ -518,9 +518,11 @@
      fn unroot_unused_nodes(&self, sets: &style::FxHashMap<AnimationSetKey, ElementAnimationSet>) {
          let pending_events = self.pending_events.borrow();
@@ -17,8 +17,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
      fn add_transition_event(
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/document/document.rs b/dom/document/document.rs
---- a/dom/document/document.rs	2026-12-01 15:32:29
-+++ b/dom/document/document.rs	2026-12-01 15:32:30
+--- a/dom/document/document.rs	2026-12-01 15:32:33
++++ b/dom/document/document.rs	2026-12-01 15:32:35
 @@ -590,6 +590,8 @@
      fired_unload: Cell<bool>,
      /// List of responsive images
@@ -99,8 +99,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              resource_fetch_timing: RefCell::new(None),
              completely_loaded: Cell::new(false),
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/html/document_metadata/htmlstyleelement.rs b/dom/html/document_metadata/htmlstyleelement.rs
---- a/dom/html/document_metadata/htmlstyleelement.rs	2026-12-01 15:32:29
-+++ b/dom/html/document_metadata/htmlstyleelement.rs	2026-12-01 15:32:30
+--- a/dom/html/document_metadata/htmlstyleelement.rs	2026-12-01 15:32:33
++++ b/dom/html/document_metadata/htmlstyleelement.rs	2026-12-01 15:32:35
 @@ -27,6 +27,7 @@
  use crate::dom::csp::{CspReporting, InlineCheckType};
  use crate::dom::css::cssstylesheet::CSSStyleSheet;
@@ -144,8 +144,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                  .stylesheetcontents_cache_key
                  .safe_borrow_mut(no_gc)
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/html/embedded_content/htmlimageelement.rs b/dom/html/embedded_content/htmlimageelement.rs
---- a/dom/html/embedded_content/htmlimageelement.rs	2026-12-01 15:32:29
-+++ b/dom/html/embedded_content/htmlimageelement.rs	2026-12-01 15:32:30
+--- a/dom/html/embedded_content/htmlimageelement.rs	2026-12-01 15:32:33
++++ b/dom/html/embedded_content/htmlimageelement.rs	2026-12-01 15:32:35
 @@ -132,9 +132,30 @@
      line_number: u64,
      image_request: Cell<ImageRequestPhase>,
@@ -213,8 +213,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              // > The element's src, srcset, width, or sizes attributes are set, changed, or
              // > removed.
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/serviceworker/notification.rs b/dom/serviceworker/notification.rs
---- a/dom/serviceworker/notification.rs	2026-12-01 15:32:29
-+++ b/dom/serviceworker/notification.rs	2026-12-01 15:32:30
+--- a/dom/serviceworker/notification.rs	2026-12-01 15:32:33
++++ b/dom/serviceworker/notification.rs	2026-12-01 15:32:35
 @@ -881,6 +881,12 @@
              }
          }
@@ -228,9 +228,374 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          for (request, resource_type) in pending_requests {
              self.fetch_and_show_when_ready(request, resource_type);
          }
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/webgl/vertexarrayobject.rs b/dom/webgl/vertexarrayobject.rs
+--- a/dom/webgl/vertexarrayobject.rs	2026-12-01 15:32:33
++++ b/dom/webgl/vertexarrayobject.rs	2026-12-01 15:32:35
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::cell::Cell;
++use std::cell::{Cell, RefCell};
+ 
+ use script_bindings::cell::{DomRefCell, Ref};
+ use script_bindings::weakref::WeakRef;
+@@ -19,58 +19,37 @@
+ #[derive(JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ pub(crate) struct VertexArrayObject {
+-    context: WeakRef<WebGLRenderingContext>,
+-    #[no_trace]
+-    id: Option<WebGLVertexArrayId>,
+     ever_bound: Cell<bool>,
+-    is_deleted: Cell<bool>,
+     vertex_attribs: DomRefCell<Box<[VertexAttribData]>>,
+     element_array_buffer: MutNullableDom<WebGLBuffer>,
++    droppable: RefCell<DroppableVertexArrayObject>,
+ }
+ 
+ impl VertexArrayObject {
+     pub(crate) fn new(context: &WebGLRenderingContext, id: Option<WebGLVertexArrayId>) -> Self {
+         let max_vertex_attribs = context.limits().max_vertex_attribs as usize;
+         Self {
+-            context: WeakRef::new(context),
+-            id,
+             ever_bound: Default::default(),
+-            is_deleted: Default::default(),
+             vertex_attribs: DomRefCell::new(vec![Default::default(); max_vertex_attribs].into()),
+             element_array_buffer: Default::default(),
++            droppable: RefCell::new(DroppableVertexArrayObject::new(
++                context,
++                id,
++                max_vertex_attribs,
++            )),
+         }
+     }
+ 
+     pub(crate) fn id(&self) -> Option<WebGLVertexArrayId> {
+-        self.id
++        self.droppable.borrow().id
+     }
+ 
+     pub(crate) fn is_deleted(&self) -> bool {
+-        self.is_deleted.get()
++        self.droppable.borrow().is_deleted
+     }
+ 
+     pub(crate) fn delete(&self, operation_fallibility: Operation) {
+-        assert!(self.id.is_some());
+-        if self.is_deleted.get() {
+-            return;
+-        }
+-        self.is_deleted.set(true);
+-
+-        if let Some(context) = self.context.root() {
+-            context.send_with_fallibility(
+-                WebGLCommand::DeleteVertexArray(self.id.unwrap()),
+-                operation_fallibility,
+-            );
+-        }
+-
+-        for attrib_data in &**self.vertex_attribs.borrow() {
+-            if let Some(buffer) = attrib_data.buffer() {
+-                buffer.decrement_attached_counter(operation_fallibility);
+-            }
+-        }
+-        if let Some(buffer) = self.element_array_buffer.get() {
+-            buffer.decrement_attached_counter(operation_fallibility);
+-        }
++        self.droppable.borrow_mut().delete(operation_fallibility);
+     }
+ 
+     pub(crate) fn ever_bound(&self) -> bool {
+@@ -85,6 +64,23 @@
+         &self.element_array_buffer
+     }
+ 
++    pub(crate) fn bind_element_array_buffer(
++        &self,
++        context: &WebGLRenderingContext,
++        buffer: Option<&WebGLBuffer>,
++    ) {
++        context.bind_buffer_maybe(
++            &self.element_array_buffer,
++            constants::ELEMENT_ARRAY_BUFFER,
++            buffer,
++        );
++        // The binding may have been rejected, so mirror what the slot now holds.
++        self.droppable.borrow_mut().element_array_buffer = self
++            .element_array_buffer
++            .get()
++            .map(|buffer| WeakRef::new(&*buffer));
++    }
++
+     pub(crate) fn get_vertex_attrib(&self, index: u32) -> Option<Ref<'_, VertexAttribData>> {
+         Ref::filter_map(self.vertex_attribs.borrow(), |attribs| {
+             attribs.get(index as usize)
+@@ -116,7 +112,7 @@
+             return Err(WebGLError::InvalidValue);
+         }
+ 
+-        let Some(context) = self.context.root() else {
++        let Some(context) = self.droppable.borrow().context.root() else {
+             return Err(WebGLError::ContextLost);
+         };
+ 
+@@ -166,6 +162,9 @@
+             old.decrement_attached_counter(Operation::Infallible);
+         }
+ 
++        self.droppable.borrow_mut().vertex_attribs[index as usize] = DroppableVertexAttribData {
++            buffer: buffer.as_deref().map(WeakRef::new),
++        };
+         *data = VertexAttribData {
+             enabled_as_array: data.enabled_as_array,
+             size: size as u8,
+@@ -190,7 +189,13 @@
+     }
+ 
+     pub(crate) fn unbind_buffer(&self, buffer: &WebGLBuffer) {
+-        for attrib in &mut **self.vertex_attribs.borrow_mut() {
++        let mut droppable = self.droppable.borrow_mut();
++        for (attrib, droppable_attrib) in self
++            .vertex_attribs
++            .borrow_mut()
++            .iter_mut()
++            .zip(droppable.vertex_attribs.iter_mut())
++        {
+             if let Some(b) = attrib.buffer() {
+                 if b.id() != buffer.id() {
+                     continue;
+@@ -198,6 +203,7 @@
+                 b.decrement_attached_counter(Operation::Infallible);
+             }
+             attrib.buffer = None;
++            droppable_attrib.buffer = None;
+         }
+         if self
+             .element_array_buffer
+@@ -206,6 +212,7 @@
+         {
+             buffer.decrement_attached_counter(Operation::Infallible);
+             self.element_array_buffer.set(None);
++            droppable.element_array_buffer = None;
+         }
+     }
+ 
+@@ -260,14 +267,6 @@
+     }
+ }
+ 
+-impl Drop for VertexArrayObject {
+-    fn drop(&mut self) {
+-        if self.id.is_some() {
+-            self.delete(Operation::Fallible);
+-        }
+-    }
+-}
+-
+ /// How a `vertexAttrib*Pointer` call delivers attribute values to the shader.
+ #[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
+ pub(crate) enum VertexAttribPointerKind {
+@@ -285,6 +284,78 @@
+     pub(crate) fn is_integer(self) -> bool {
+         matches!(self, Self::Integer)
+     }
++}
++
++/// The part of a [`VertexArrayObject`] needed to release its resources on drop.
++///
++/// Buffers are held weakly because they may already have been collected by the
++/// time this is dropped. `VertexArrayObject` holds the traced references that
++/// keep them alive, and must keep these fields in sync with its own.
++#[derive(JSTraceable, MallocSizeOf)]
++struct DroppableVertexArrayObject {
++    context: WeakRef<WebGLRenderingContext>,
++    #[no_trace]
++    id: Option<WebGLVertexArrayId>,
++    is_deleted: bool,
++    /// Parallel to `VertexArrayObject::vertex_attribs`.
++    vertex_attribs: Box<[DroppableVertexAttribData]>,
++    element_array_buffer: Option<WeakRef<WebGLBuffer>>,
++}
++
++impl DroppableVertexArrayObject {
++    fn new(
++        context: &WebGLRenderingContext,
++        id: Option<WebGLVertexArrayId>,
++        max_vertex_attribs: usize,
++    ) -> Self {
++        Self {
++            context: WeakRef::new(context),
++            id,
++            is_deleted: false,
++            vertex_attribs: (0..max_vertex_attribs)
++                .map(|_| Default::default())
++                .collect(),
++            element_array_buffer: None,
++        }
++    }
++
++    fn delete(&mut self, operation_fallibility: Operation) {
++        assert!(self.id.is_some());
++        if self.is_deleted {
++            return;
++        }
++        self.is_deleted = true;
++
++        if let Some(context) = self.context.root() {
++            context.send_with_fallibility(
++                WebGLCommand::DeleteVertexArray(self.id.unwrap()),
++                operation_fallibility,
++            );
++        }
++
++        for attrib_data in &self.vertex_attribs {
++            if let Some(buffer) = attrib_data.buffer.as_ref().and_then(WeakRef::root) {
++                buffer.decrement_attached_counter(operation_fallibility);
++            }
++        }
++        if let Some(buffer) = self.element_array_buffer.as_ref().and_then(WeakRef::root) {
++            buffer.decrement_attached_counter(operation_fallibility);
++        }
++    }
++}
++
++impl Drop for DroppableVertexArrayObject {
++    fn drop(&mut self) {
++        if self.id.is_some() {
++            self.delete(Operation::Fallible);
++        }
++    }
++}
++
++/// The part of a [`VertexAttribData`] needed to release its buffer on drop.
++#[derive(Default, JSTraceable, MallocSizeOf)]
++struct DroppableVertexAttribData {
++    buffer: Option<WeakRef<WebGLBuffer>>,
+ }
+ 
+ #[derive(Clone, JSTraceable, MallocSizeOf)]
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/webgl/webgl2renderingcontext.rs b/dom/webgl/webgl2renderingcontext.rs
+--- a/dom/webgl/webgl2renderingcontext.rs	2026-12-01 15:32:33
++++ b/dom/webgl/webgl2renderingcontext.rs	2026-12-01 15:32:35
+@@ -1396,7 +1396,6 @@
+ 
+     /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.2>
+     fn BindBuffer(&self, cx: &mut JSContext, target: u32, buffer: Option<&WebGLBuffer>) {
+-        let current_vao;
+         let slot = match target {
+             constants::COPY_READ_BUFFER => &self.bound_copy_read_buffer,
+             constants::COPY_WRITE_BUFFER => &self.bound_copy_write_buffer,
+@@ -1405,8 +1404,9 @@
+             constants::TRANSFORM_FEEDBACK_BUFFER => &self.bound_transform_feedback_buffer,
+             constants::UNIFORM_BUFFER => &self.bound_uniform_buffer,
+             constants::ELEMENT_ARRAY_BUFFER => {
+-                current_vao = self.current_vao(cx);
+-                current_vao.element_array_buffer()
++                return self
++                    .current_vao(cx)
++                    .bind_element_array_buffer(&self.base, buffer);
+             },
+             _ => return self.base.BindBuffer(cx, target, buffer),
+         };
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/webgl/webglbuffer.rs b/dom/webgl/webglbuffer.rs
+--- a/dom/webgl/webglbuffer.rs	2026-12-01 15:32:33
++++ b/dom/webgl/webglbuffer.rs	2026-12-01 15:32:35
+@@ -4,10 +4,11 @@
+ 
+ // https://www.khronos.org/registry/webgl/specs/latest/1.0/webgl.idl
+ use std::cell::Cell;
++use std::rc::Rc;
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+-use script_bindings::reflector::{DomObject, reflect_dom_object};
++use script_bindings::reflector::{DomObject, reflect_weak_referenceable_dom_object};
+ use script_bindings::weakref::WeakRef;
+ use servo_base::generic_channel;
+ use servo_canvas_traits::webgl::{
+@@ -16,11 +17,11 @@
+ 
+ use crate::dom::bindings::codegen::Bindings::WebGL2RenderingContextBinding::WebGL2RenderingContextConstants;
+ use crate::dom::bindings::codegen::Bindings::WebGLRenderingContextBinding::WebGLRenderingContextConstants;
+-use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::webgl::webglobject::WebGLObject;
+ use crate::dom::webgl::webglrenderingcontext::{Operation, WebGLRenderingContext};
++use crate::script_bindings::inheritance::Castable;
+ 
+ fn target_is_copy_buffer(target: u32) -> bool {
+     target == WebGL2RenderingContextConstants::COPY_READ_BUFFER ||
+@@ -153,9 +154,9 @@
+         context: &WebGLRenderingContext,
+         id: WebGLBufferId,
+     ) -> DomRoot<Self> {
+-        reflect_dom_object(
++        reflect_weak_referenceable_dom_object(
+             cx,
+-            Box::new(WebGLBuffer::new_inherited(context, id)),
++            Rc::new(WebGLBuffer::new_inherited(context, id)),
+             &*context.global(),
+         )
+     }
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/webgl/webglrenderingcontext.rs b/dom/webgl/webglrenderingcontext.rs
+--- a/dom/webgl/webglrenderingcontext.rs	2026-12-01 15:32:33
++++ b/dom/webgl/webglrenderingcontext.rs	2026-12-01 15:32:35
+@@ -2821,12 +2821,10 @@
+ 
+     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.5>
+     fn BindBuffer(&self, cx: &mut JSContext, target: u32, buffer: Option<&WebGLBuffer>) {
+-        let current_vao;
+         let slot = match target {
+             constants::ARRAY_BUFFER => &self.bound_buffer_array,
+             constants::ELEMENT_ARRAY_BUFFER => {
+-                current_vao = self.current_vao(cx);
+-                current_vao.element_array_buffer()
++                return self.current_vao(cx).bind_element_array_buffer(self, buffer);
+             },
+             _ => return self.webgl_error(InvalidEnum),
+         };
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/webgl/webglvertexarrayobject.rs b/dom/webgl/webglvertexarrayobject.rs
+--- a/dom/webgl/webglvertexarrayobject.rs	2026-12-01 15:32:33
++++ b/dom/webgl/webglvertexarrayobject.rs	2026-12-01 15:32:35
+@@ -67,6 +67,14 @@
+         self.array_object.element_array_buffer()
+     }
+ 
++    pub(crate) fn bind_element_array_buffer(
++        &self,
++        context: &WebGLRenderingContext,
++        buffer: Option<&WebGLBuffer>,
++    ) {
++        self.array_object.bind_element_array_buffer(context, buffer);
++    }
++
+     pub(crate) fn get_vertex_attrib(&self, index: u32) -> Option<Ref<'_, VertexAttribData>> {
+         self.array_object.get_vertex_attrib(index)
+     }
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/webgl/webglvertexarrayobjectoes.rs b/dom/webgl/webglvertexarrayobjectoes.rs
+--- a/dom/webgl/webglvertexarrayobjectoes.rs	2026-12-01 15:32:33
++++ b/dom/webgl/webglvertexarrayobjectoes.rs	2026-12-01 15:32:35
+@@ -67,6 +67,14 @@
+         self.array_object.element_array_buffer()
+     }
+ 
++    pub(crate) fn bind_element_array_buffer(
++        &self,
++        context: &WebGLRenderingContext,
++        buffer: Option<&WebGLBuffer>,
++    ) {
++        self.array_object.bind_element_array_buffer(context, buffer);
++    }
++
+     pub(crate) fn get_vertex_attrib(&self, index: u32) -> Option<Ref<'_, VertexAttribData>> {
+         self.array_object.get_vertex_attrib(index)
+     }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/window/location.rs b/dom/window/location.rs
---- a/dom/window/location.rs	2026-12-01 15:32:29
-+++ b/dom/window/location.rs	2026-12-01 15:32:30
+--- a/dom/window/location.rs	2026-12-01 15:32:34
++++ b/dom/window/location.rs	2026-12-01 15:32:36
 @@ -625,8 +625,11 @@
          }
          // Step 3. Assert: this's relevant Document's ancestor origins list is not null.
@@ -247,8 +612,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
  }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/event_loop/script_thread.rs b/event_loop/script_thread.rs
---- a/event_loop/script_thread.rs	2026-12-01 15:32:28
-+++ b/event_loop/script_thread.rs	2026-12-01 15:32:29
+--- a/event_loop/script_thread.rs	2026-12-01 15:32:32
++++ b/event_loop/script_thread.rs	2026-12-01 15:32:34
 @@ -1251,6 +1251,9 @@
              // TODO(stevennovaryo): The time attribute should be relative to the time origin of the global object
              document.update_intersection_observer_steps(cx, CrossProcessInstant::now());

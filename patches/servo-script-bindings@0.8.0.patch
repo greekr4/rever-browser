@@ -1,6 +1,20 @@
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/codegen/Bindings.conf b/codegen/Bindings.conf
+--- a/codegen/Bindings.conf	2026-12-01 15:27:41
++++ b/codegen/Bindings.conf	2026-12-01 15:27:41
+@@ -1301,6 +1301,10 @@
+     'cx': ['GetCueAsHTML'],
+ },
+ 
++'WebGLBuffer': {
++    'weakReferenceable': True,
++},
++
+ 'WebGLRenderingContext': {
+     'no_gc': [
+         'CompressedTexImage2D',
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/conversions.rs b/conversions.rs
---- a/conversions.rs	2026-11-24 14:49:31
-+++ b/conversions.rs	2026-11-24 14:31:37
+--- a/conversions.rs	2026-12-01 15:27:40
++++ b/conversions.rs	2026-12-01 15:27:41
 @@ -10,9 +10,12 @@
  };
  use js::error::throw_type_error;
