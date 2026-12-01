@@ -122,9 +122,13 @@ impl Browser {
         }
     }
 
-    /// Hooks every shortcut to the window's root element.
+    /// Hooks every shortcut to the window's root element. The root tracks focus so that
+    /// when nothing else holds it (see the fallback in `render`) the shortcuts still
+    /// reach these handlers: an action dispatches along the focused node's path, and a
+    /// focused root puts them on it.
     pub(super) fn shortcut_handlers(&self, root: Div, cx: &mut Context<Self>) -> Div {
-        root.on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
+        root.track_focus(&self.root_focus)
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
             .on_action(
                 cx.listener(|this, _: &ToggleSpaces, window, cx| this.toggle_spaces(window, cx)),
             )
@@ -238,6 +242,77 @@ mod binding_tests {
             assert!(probe.memory, "Cmd+Shift+M did not reach ToggleMemory");
             assert!(probe.bookmarks, "Cmd+Shift+B did not reach ToggleBookmarks");
         });
+    }
+
+    /// Mirrors the shell: the root tracks focus and carries the toggle handler, a focused
+    /// page child eats keys with `stop_propagation`, an address child stands in for a text
+    /// input, and the root is focused as a fallback when nothing else holds focus.
+    struct Shell {
+        root_focus: FocusHandle,
+        page_focus: FocusHandle,
+        address_focus: FocusHandle,
+        bookmarks: bool,
+    }
+
+    impl Render for Shell {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if window.focused(cx).is_none() {
+                window.focus(&self.root_focus);
+            }
+            let page = div()
+                .track_focus(&self.page_focus)
+                .on_key_down(cx.listener(|_, _: &gpui::KeyDownEvent, _, cx| cx.stop_propagation()));
+            let address = div().track_focus(&self.address_focus);
+            div()
+                .track_focus(&self.root_focus)
+                .on_action(cx.listener(|this, _: &ToggleBookmarks, _, cx| {
+                    this.bookmarks = !this.bookmarks;
+                    cx.notify();
+                }))
+                .child(page)
+                .child(address)
+        }
+    }
+
+    /// Dispatch the real Cmd+Shift+B keystroke with focus on `where_focus` ("page",
+    /// "address", or "none") and return whether the toggle fired.
+    fn toggles_from(cx: &mut TestAppContext, where_focus: &str) -> bool {
+        cx.update(bind_keys);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (root_focus, page_focus, address_focus) =
+                (cx.focus_handle(), cx.focus_handle(), cx.focus_handle());
+            match where_focus {
+                "page" => window.focus(&page_focus),
+                "address" => window.focus(&address_focus),
+                _ => window.blur(),
+            }
+            Shell {
+                root_focus,
+                page_focus,
+                address_focus,
+                bookmarks: false,
+            }
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-shift-b");
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| shell.bookmarks)
+    }
+
+    #[gpui::test]
+    fn cmd_shift_b_toggles_from_the_page(cx: &mut TestAppContext) {
+        assert!(toggles_from(cx, "page"));
+    }
+
+    #[gpui::test]
+    fn cmd_shift_b_toggles_from_a_text_input(cx: &mut TestAppContext) {
+        assert!(toggles_from(cx, "address"));
+    }
+
+    #[gpui::test]
+    fn cmd_shift_b_toggles_when_nothing_holds_focus(cx: &mut TestAppContext) {
+        // The render fallback focuses the root so the shortcut still reaches it.
+        assert!(toggles_from(cx, "none"));
     }
 }
 
