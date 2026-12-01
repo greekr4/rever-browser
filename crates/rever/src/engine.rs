@@ -310,6 +310,10 @@ impl Engine {
             // Off by default in Servo; React sites call it on load and fail without it.
             .preferences(servo::Preferences {
                 dom_intersection_observer_enabled: true,
+                // WebGL2 is off by default in Servo. CanvasKit/Skia sites (inkpad.kr)
+                // ask for `getContext('webgl2')` and get null without it; WebGL1 is
+                // already on once the `webgl` feature is compiled (see rever Cargo.toml).
+                dom_webgl2_enabled: true,
                 // GitHub spreads `adoptedStyleSheets` of every root it styles; without the
                 // property that throws, and its components never get their data.
                 dom_adoptedstylesheet_enabled: true,

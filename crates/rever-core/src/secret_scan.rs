@@ -71,8 +71,18 @@ pub static SECRET_PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
 pub fn is_sensitive_field(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     [
-        "pin", "pincode", "otp", "otpcode", "password", "passwd", "secret",
-        "apikey", "api_key", "token", "refreshtoken", "accesstoken",
+        "pin",
+        "pincode",
+        "otp",
+        "otpcode",
+        "password",
+        "passwd",
+        "secret",
+        "apikey",
+        "api_key",
+        "token",
+        "refreshtoken",
+        "accesstoken",
     ]
     .iter()
     .any(|name| key.contains(name))
@@ -441,9 +451,7 @@ mod tests {
                     "request-body",
                     "\"pas…er2\" (27 chars)"
                 ),
-                hit(
-                    "field:password", "request-body", "hunt…ter2 (14 chars)"
-                ),
+                hit("field:password", "request-body", "hunt…ter2 (14 chars)"),
                 hit("header:cookie", "request-header", "sid=…mnop (20 chars)"),
             ]
         );
