@@ -369,6 +369,12 @@ impl Engine {
         // `mask-image` parses only with this on; icon sets (Wikipedia's among them) draw
         // every icon as a colored box masked by an SVG, a black square without it.
         stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
+        // `background-clip: text` with `-webkit-text-fill-color: transparent` is the
+        // gradient-text idiom (hero headings on careernote.io and most landing pages).
+        // Both parse only with these on; without them the gradient paints as a solid box
+        // behind black text. See servo-layout's `background::is_text_clip`.
+        stylo_static_prefs::set_pref!("layout.css.background-clip.text.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.webkit-text-fill-color.enabled", true);
         let servo = ServoBuilder::default()
             // Where Servo reads and writes cookie_jar.json, so logins survive a restart.
             .opts(servo::Opts {

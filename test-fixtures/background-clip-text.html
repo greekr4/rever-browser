@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>background-clip: text (gradient text)</title>
+<style>
+  body { background: #fff; font: 700 48px/1.3 sans-serif; margin: 24px; }
+  .clip {
+    background: linear-gradient(90deg, #ff3d7f, #3d7fff);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+  /* The older `color: transparent` spelling, same expected result. */
+  .clip-color {
+    background: linear-gradient(90deg, #ff3d7f, #3d7fff);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  /* An explicit opaque fill wins over the gradient fallback. */
+  .clip-fill {
+    background: linear-gradient(90deg, #ff3d7f, #3d7fff);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: #0a0;
+  }
+</style>
+<!-- Expected: no gradient RECTANGLE behind any line. Real glyph clipping is not available
+     in this WebRender, so each clipped line is painted in one solid color taken from the
+     gradient's middle stop (a purple), except .clip-fill which stays green (#0a0). -->
+<p class="clip">1분만에 AI로 완성해보세요!</p>
+<p class="clip-color">gradient text via color: transparent</p>
+<p class="clip-fill">opaque fill wins</p>
