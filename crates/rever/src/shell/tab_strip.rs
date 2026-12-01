@@ -298,9 +298,9 @@ impl Browser {
                 // ellipsis. The width goes one level below the flex item: a flex item is
                 // measured at its content size first, ignoring its own width, which would
                 // shape the title full-length and clip it bare (see bookmark_bar).
-                Some(width) => div().flex_none().child(
-                    div().w(px(width)).pr(px(8.0)).truncate().child(label),
-                ),
+                Some(width) => div()
+                    .flex_none()
+                    .child(div().w(px(width)).pr(px(8.0)).truncate().child(label)),
                 // A title that fits grows to fill the tab; there is nothing to cut.
                 None => div().flex_1().min_w_0().pr(px(8.0)).truncate().child(label),
             })
