@@ -188,6 +188,15 @@ fn panel_column(
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::resolve(self.theme_mode, window.appearance());
+        // Keep the window shortcuts (Cmd+Shift+B and friends) alive even when nothing
+        // holds focus: an action is dispatched along the focused node's path, so with no
+        // focus it never reaches the root. Focusing the root whenever focus is otherwise
+        // empty puts the handlers back on the path; it sets only the window's internal
+        // focus (never OS focus) and gives way to the page or an input the moment one of
+        // them takes focus.
+        if window.focused(cx).is_none() {
+            window.focus(&self.root_focus);
+        }
         // Pages follow the app (a dark app asks them for their dark scheme) unless the
         // menu's page theme says otherwise.
         let app_dark = self.theme_mode.is_dark(window.appearance());

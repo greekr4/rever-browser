@@ -1016,6 +1016,9 @@ pub(crate) struct Browser {
     /// The tools' shared context — the scan clears this site's findings through it.
     tool_context: Arc<ToolContext>,
     pub page_focus: FocusHandle,
+    /// Focused as a fallback when nothing else is, so the window shortcuts (which hang
+    /// off the root) still reach their handlers when no page or input holds focus.
+    pub root_focus: FocusHandle,
     pub lang: Lang,
     pub theme_mode: ThemeMode,
     pub layout: Layout,
@@ -1691,6 +1694,7 @@ impl Browser {
             mcp,
             tool_context,
             page_focus: cx.focus_handle(),
+            root_focus: cx.focus_handle(),
             lang,
             theme_mode,
             layout,

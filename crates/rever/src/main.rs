@@ -33,8 +33,8 @@ mod workflow_agents;
 
 use app::{Browser, Launch, PANEL_GROUPS};
 use gpui::{
-    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px,
-    size,
+    App, Application, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, point,
+    prelude::*, px, size,
 };
 use rever_core::address::normalize_address;
 use rever_ui_kit::text_input;
@@ -99,6 +99,27 @@ fn main() {
         .run(move |cx: &mut App| {
             text_input::bind_keys(cx);
             shell::shortcuts::bind_keys(cx);
+            // A native menu bar so the view toggles have real macOS key equivalents:
+            // AppKit matches those before the key reaches the focused view, so Cmd+Shift+B
+            // toggles the bookmark bar even when the key would otherwise be swallowed
+            // before GPUI dispatches it. The equivalents are taken from the keymap bound
+            // just above, so this must run after `bind_keys`.
+            cx.set_menus(vec![
+                Menu {
+                    name: "Rever".into(),
+                    items: vec![
+                        MenuItem::action("Hide Rever", shell::shortcuts::Hide),
+                        MenuItem::action("Quit Rever", shell::shortcuts::Quit),
+                    ],
+                },
+                Menu {
+                    name: "View".into(),
+                    items: vec![
+                        MenuItem::action("Show Bookmarks Bar", shell::shortcuts::ToggleBookmarks),
+                        MenuItem::action("Show Memory and FPS", shell::shortcuts::ToggleMemory),
+                    ],
+                },
+            ]);
             // There is one window: closing it (the red button) ends the app, and Cmd+Q
             // ends it wherever the focus is, even when nothing has it.
             cx.on_window_closed(|cx| {
