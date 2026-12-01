@@ -1211,6 +1211,8 @@ pub struct ScanRun {
     /// Per endpoint the machine probed: the checks that fired in it (empty when none
     /// did). A model probe of that endpoint is asked for the rest.
     probe_fired: std::collections::HashMap<String, Vec<&'static str>>,
+    /// The machine is running the probes and the hidden-path sweep still has to start.
+    sweep_pending: bool,
     pub report: String,
     pub log: Vec<ScanLine>,
     /// One tile per opened tab: what its worker is doing (the tab grid).
@@ -1257,6 +1259,7 @@ impl ScanRun {
             probe_notes: Default::default(),
             probe_checks: Vec::new(),
             probe_fired: Default::default(),
+            sweep_pending: false,
             report: String::new(),
             log: Vec::new(),
             tabs: Vec::new(),
@@ -1523,6 +1526,7 @@ impl ScanRun {
                 "중지 요청 — 수집된 것으로 보고서를 만든다",
                 None,
             );
+            self.trace("stop requested: the report is written from what was found");
             self.start_report();
             return actions;
         }
@@ -1657,6 +1661,11 @@ impl ScanRun {
             }
             Phase::Probing => {}
             Phase::ProbeWorkers => {
+                // The sweep waits while the machine runs its probes; it starts once.
+                if self.sweep_pending {
+                    self.sweep_pending = false;
+                    self.start_path_sweep(spawn);
+                }
                 self.pump_pool(spawn, captured);
                 if self.pool.is_empty() && self.queue.is_empty() {
                     if self.intensity == "full" && self.aggressive {
@@ -1961,12 +1970,12 @@ impl ScanRun {
                 .collect();
             self.probe_checks = all.iter().map(|probe| probe.check).collect();
             self.phase = Phase::Probing;
+            self.sweep_pending = true;
             self.trace(format!("probes to run: {}", all.len()));
             actions.push(ScanAction::RunProbes(all));
             return;
         }
         self.queue = endpoints.into_iter().map(Job::new).collect();
-        self.start_probe_workers(spawn);
         self.start_probe_workers(spawn);
     }
 
@@ -1974,7 +1983,12 @@ impl ScanRun {
     fn start_probe_workers(&mut self, spawn: &mut Spawner) {
         self.phase = Phase::ProbeWorkers;
         self.trace("phase probe");
-        // Hidden-path sweep, redteam only: one deterministic worker.
+        self.start_path_sweep(spawn);
+    }
+
+    /// The hidden-path sweep, redteam only: one deterministic worker.
+    fn start_path_sweep(&mut self, spawn: &mut Spawner) {
+        self.sweep_pending = false;
         if self.intensity == "full" {
             let origin = url::Url::parse(&self.target)
                 .map(|parsed| parsed.origin().ascii_serialization())
@@ -2395,6 +2409,82 @@ mod tests {
         assert_eq!(
             checklist_keeping("POST", "http://a.test/form?file=a.pdf", |_| true),
             checklist_for("POST", "http://a.test/form?file=a.pdf")
+        );
+    }
+
+    type Asked = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+    type Recorder = Box<dyn FnMut(&str) -> Result<AgentSession, String>>;
+
+    /// A spawner that records what it is asked for and starts nothing.
+    fn asking() -> (Asked, Recorder) {
+        let asked: Asked = std::rc::Rc::default();
+        let asked_again = asked.clone();
+        let spawn = move |prompt: &str| {
+            asked_again.borrow_mut().push(prompt.to_owned());
+            Err(String::from("no CLI in a test"))
+        };
+        (asked, Box::new(spawn))
+    }
+
+    #[test]
+    fn the_hidden_path_sweep_starts_once_whichever_way_ran_the_probes() {
+        let url = "http://127.0.0.1:8780/";
+        // A model runs every probe (off loopback): the sweep starts with them, once.
+        let mut scan = ScanRun::new(url, 4, "full");
+        scan.aggressive = false;
+        scan.phase = Phase::Workers;
+        let (asked, mut spawn) = asking();
+        scan.queue.push_back(Job::new(format!("GET {url}x")));
+        scan.start_probe_workers(&mut spawn);
+        assert_eq!(
+            asked
+                .borrow()
+                .iter()
+                .filter(|prompt| prompt.starts_with("path_probe("))
+                .count(),
+            1,
+            "{:?}",
+            asked.borrow()
+        );
+        // The queued model probe starts with the next pump, after the sweep.
+        scan.pump(&mut spawn, &[]);
+        let asked = asked.borrow();
+        assert_eq!(asked.len(), 2, "the sweep and the one model probe");
+        assert!(asked[1].starts_with("Red Team 단일 엔드포인트"));
+
+        // The machine runs them: the sweep waits for the outcomes, then starts once.
+        let mut scan = ScanRun::new(url, 4, "full");
+        scan.phase = Phase::Workers;
+        scan.aggressive = true;
+        let (asked, mut spawn) = asking();
+        let actions = scan.pump(&mut spawn, &[]);
+        assert!(
+            matches!(actions[..], [ScanAction::RunProbes(_)]),
+            "{actions:?}"
+        );
+        assert!(
+            asked.borrow().is_empty(),
+            "nothing starts while the machine runs"
+        );
+        scan.set_probe_outcomes(Vec::new());
+        scan.pump(&mut spawn, &[]);
+        assert!(
+            asked.borrow()[0].starts_with("path_probe("),
+            "the sweep is the first thing to start: {:?}",
+            asked.borrow()
+        );
+        // With no model probe queued the scan goes straight on to its next phase,
+        // so that is the second prompt; the sweep never starts twice.
+        scan.pump(&mut spawn, &[]);
+        assert_eq!(
+            asked
+                .borrow()
+                .iter()
+                .filter(|prompt| prompt.starts_with("path_probe("))
+                .count(),
+            1,
+            "{:?}",
+            asked.borrow()
         );
     }
 
