@@ -182,6 +182,15 @@ fn without_cache_busters(url: &str) -> String {
 /// What the probes the app ran came to, one per probe.
 pub type ProbeOutcomes = Vec<Result<String, String>>;
 
+/// One endpoint's part of the list of probes the app runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProbePlan {
+    endpoint: String,
+    indices: Vec<usize>,
+    /// It has a check the machine cannot run, so it gets a model probe anyway.
+    judged: bool,
+}
+
 /// One probe the scan runs as it is: a tool, what it is given, and the check and
 /// severity the checklist names for it.
 #[derive(Clone, Debug, PartialEq)]
@@ -215,8 +224,8 @@ fn body_params(body: &str) -> Vec<String> {
 }
 
 /// The probes a machine can run for one endpoint, each once: the checks whose tool
-/// takes a captured request and a parameter and says yes or no. Reflection, path
-/// and SSRF checks need a staged marker or judgement and stay with a model session.
+/// takes a captured request and a parameter and says yes or no. A file path, a URL
+/// and a stored write need judgement and stay with a model session.
 pub fn probes_for(
     endpoint: &str,
     method: &str,
@@ -262,6 +271,8 @@ pub fn probes_for(
         .unwrap_or_default();
     for param in query {
         for (tool, check) in [
+            ("payload_probe", "xss"),
+            ("crlf_test", "crlf"),
             ("sqli_probe", "sqli"),
             ("nosqli_probe", "nosqli"),
             ("cmd_probe", "cmdi"),
@@ -271,6 +282,8 @@ pub fn probes_for(
     }
     for param in form {
         for (tool, check) in [
+            ("payload_probe", "xss"),
+            ("crlf_test", "crlf"),
             ("ssti_probe", "ssti"),
             ("sqli_probe", "sqli"),
             ("nosqli_probe", "nosqli"),
@@ -732,7 +745,7 @@ fn has_id_param(url: &str) -> bool {
 
 /// Which active checks apply to one endpoint, by the cheap URL heuristics of
 /// the TypeScript `classify`.
-pub fn checklist_for(method: &str, url: &str) -> String {
+fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
     let params = query_pairs(url);
     let names: Vec<&str> = params.iter().map(|(k, _)| k.as_str()).collect();
     let body_method = matches!(
@@ -772,6 +785,47 @@ pub fn checklist_for(method: &str, url: &str) -> String {
     {
         push(&mut picked, "lfi");
     }
+    picked
+}
+
+/// The checks the scan runs on the machine for an endpoint: each is a tool that
+/// takes a captured request and a parameter and answers yes or no.
+const MACHINE_CHECKS: [&str; 8] = [
+    "broken_auth",
+    "idor",
+    "xss",
+    "ssti",
+    "cmdi",
+    "sqli",
+    "nosqli",
+    "crlf",
+];
+
+/// Whether an endpoint has a check that needs judgement (a file path, a URL or a
+/// stored write): it gets a model probe whatever the machine probes said.
+fn needs_model_probe(method: &str, url: &str) -> bool {
+    checks_for(method, url)
+        .iter()
+        .any(|check| !MACHINE_CHECKS.contains(&check.id))
+}
+
+pub fn checklist_for(method: &str, url: &str) -> String {
+    render_checklist(checks_for(method, url))
+}
+
+/// The checklist cut down to the checks `keep` lets through: after the machine ran
+/// its probes, a model probe is asked for the checks it could not run and for those
+/// that fired.
+fn checklist_keeping(method: &str, url: &str, keep: impl Fn(&VulnCheck) -> bool) -> String {
+    render_checklist(
+        checks_for(method, url)
+            .into_iter()
+            .filter(|c| keep(c))
+            .collect(),
+    )
+}
+
+fn render_checklist(picked: Vec<&VulnCheck>) -> String {
     if picked.is_empty() {
         return String::new();
     }
@@ -1146,11 +1200,19 @@ pub struct ScanRun {
     tool_cards: String,
     /// Each page's tab index in `browser_tabs`, once the app opened the tab.
     tab_of: std::collections::HashMap<String, usize>,
-    /// For each endpoint waiting for its probes, their indices in the list the app
-    /// was given.
-    probe_plan: Vec<(String, Vec<usize>)>,
+    /// For each endpoint waiting for its probes: where its probes are in the list
+    /// the app was given, and whether it has a check that needs a model whatever
+    /// they say.
+    probe_plan: Vec<ProbePlan>,
     /// What the machine-run probes found, per endpoint told to a model probe.
     probe_notes: std::collections::HashMap<String, String>,
+    /// The check behind each probe the app was given, in the same order.
+    probe_checks: Vec<&'static str>,
+    /// Per endpoint the machine probed: the checks that fired in it (empty when none
+    /// did). A model probe of that endpoint is asked for the rest.
+    probe_fired: std::collections::HashMap<String, Vec<&'static str>>,
+    /// The machine is running the probes and the hidden-path sweep still has to start.
+    sweep_pending: bool,
     pub report: String,
     pub log: Vec<ScanLine>,
     /// One tile per opened tab: what its worker is doing (the tab grid).
@@ -1195,6 +1257,9 @@ impl ScanRun {
             tab_of: Default::default(),
             probe_plan: Vec::new(),
             probe_notes: Default::default(),
+            probe_checks: Vec::new(),
+            probe_fired: Default::default(),
+            sweep_pending: false,
             report: String::new(),
             log: Vec::new(),
             tabs: Vec::new(),
@@ -1278,33 +1343,46 @@ impl ScanRun {
         let mut told = 0;
         let mut refused = 0;
         let mut first_refusal: Option<String> = None;
-        for (endpoint, indices) in std::mem::take(&mut self.probe_plan) {
+        for ProbePlan {
+            endpoint,
+            indices,
+            judged,
+        } in std::mem::take(&mut self.probe_plan)
+        {
             for outcome in indices.iter().filter_map(|at| outcomes.get(*at)) {
                 if let Err(reason) = outcome {
                     refused += 1;
                     first_refusal.get_or_insert_with(|| reason.chars().take(160).collect());
                 }
             }
-            let notes: Vec<String> = indices
-                .iter()
-                .filter_map(|at| outcomes.get(*at))
-                .filter_map(|outcome| match outcome {
-                    Ok(result) if probe_fired(result) == Some(true) => Some(result.clone()),
-                    _ => None,
-                })
-                .collect();
-            if notes.is_empty() {
+            let mut notes: Vec<String> = Vec::new();
+            let mut checks_fired: Vec<&'static str> = Vec::new();
+            for &at in &indices {
+                let Some(Ok(result)) = outcomes.get(at) else {
+                    continue;
+                };
+                if probe_fired(result) == Some(true) {
+                    notes.push(result.clone());
+                    checks_fired.extend(self.probe_checks.get(at).copied());
+                }
+            }
+            // A check the machine cannot run gets its model probe whatever the
+            // machine found; skipping it would quietly drop it from the scan.
+            if notes.is_empty() && !judged {
                 continue;
             }
-            fired += notes.len();
-            told += 1;
-            self.probe_notes.insert(
-                endpoint.clone(),
-                format!(
-                    "아래 프로브는 이미 실행했고 각각 격발했다. 다시 실행하지 말고 이 결과를 근거로 확정하고 바로 finding_add 로 기록한다(더 필요한 적응 재시도만 한다).\n{}",
-                    notes.join("\n")
-                ),
-            );
+            self.probe_fired.insert(endpoint.clone(), checks_fired);
+            if !notes.is_empty() {
+                fired += notes.len();
+                told += 1;
+                self.probe_notes.insert(
+                    endpoint.clone(),
+                    format!(
+                        "아래 프로브는 이미 실행했고 각각 격발했다. 다시 실행하지 말고 이 결과를 근거로 확정하고 바로 finding_add 로 기록한다(더 필요한 적응 재시도만 한다).\n{}",
+                        notes.join("\n")
+                    ),
+                );
+            }
             self.queue.push_back(Job::new(endpoint));
         }
         let first = first_refusal
@@ -1448,6 +1526,7 @@ impl ScanRun {
                 "중지 요청 — 수집된 것으로 보고서를 만든다",
                 None,
             );
+            self.trace("stop requested: the report is written from what was found");
             self.start_report();
             return actions;
         }
@@ -1582,6 +1661,11 @@ impl ScanRun {
             }
             Phase::Probing => {}
             Phase::ProbeWorkers => {
+                // The sweep waits while the machine runs its probes; it starts once.
+                if self.sweep_pending {
+                    self.sweep_pending = false;
+                    self.start_path_sweep(spawn);
+                }
                 self.pump_pool(spawn, captured);
                 if self.pool.is_empty() && self.queue.is_empty() {
                     if self.intensity == "full" && self.aggressive {
@@ -1706,8 +1790,14 @@ impl ScanRun {
             });
             let (prompt, label) = if self.phase == Phase::ProbeWorkers {
                 let (method, rest) = url.split_once(' ').unwrap_or(("GET", url.as_str()));
+                // After the machine ran its probes, the model is asked for what is left.
                 let checklist = if self.intensity == "full" {
-                    checklist_for(method, rest)
+                    match self.probe_fired.get(url) {
+                        Some(fired) => checklist_keeping(method, rest, |check| {
+                            !MACHINE_CHECKS.contains(&check.id) || fired.contains(&check.id)
+                        }),
+                        None => checklist_for(method, rest),
+                    }
                 } else {
                     String::new()
                 };
@@ -1871,16 +1961,21 @@ impl ScanRun {
                         .and_then(|request| request.body.as_deref());
                     let from = all.len();
                     all.extend(probes_for(endpoint, method, url, id, body));
-                    (endpoint.clone(), (from..all.len()).collect())
+                    ProbePlan {
+                        endpoint: endpoint.clone(),
+                        indices: (from..all.len()).collect(),
+                        judged: needs_model_probe(method, url),
+                    }
                 })
                 .collect();
+            self.probe_checks = all.iter().map(|probe| probe.check).collect();
             self.phase = Phase::Probing;
+            self.sweep_pending = true;
             self.trace(format!("probes to run: {}", all.len()));
             actions.push(ScanAction::RunProbes(all));
             return;
         }
         self.queue = endpoints.into_iter().map(Job::new).collect();
-        self.start_probe_workers(spawn);
         self.start_probe_workers(spawn);
     }
 
@@ -1888,7 +1983,12 @@ impl ScanRun {
     fn start_probe_workers(&mut self, spawn: &mut Spawner) {
         self.phase = Phase::ProbeWorkers;
         self.trace("phase probe");
-        // Hidden-path sweep, redteam only: one deterministic worker.
+        self.start_path_sweep(spawn);
+    }
+
+    /// The hidden-path sweep, redteam only: one deterministic worker.
+    fn start_path_sweep(&mut self, spawn: &mut Spawner) {
+        self.sweep_pending = false;
         if self.intensity == "full" {
             let origin = url::Url::parse(&self.target)
                 .map(|parsed| parsed.origin().ascii_serialization())
@@ -2137,26 +2237,25 @@ mod tests {
             "r1",
             None,
         );
-        let tools: Vec<&str> = get.iter().map(|probe| probe.tool).collect();
         // No body, so nothing to inject a template into; a cache-busting name is no parameter.
         assert_eq!(
-            tools,
+            get.iter().map(|probe| probe.tool).collect::<Vec<_>>(),
             [
                 "noauth_probe",
+                "payload_probe",
+                "crlf_test",
                 "sqli_probe",
                 "nosqli_probe",
                 "cmd_probe",
+                "payload_probe",
+                "crlf_test",
                 "sqli_probe",
                 "nosqli_probe",
                 "cmd_probe",
             ]
         );
-        assert_eq!(
-            get[4].args,
-            serde_json::json!({ "requestId": "r1", "param": "q" })
-        );
-        assert_eq!(get[4].check, "sqli");
-        assert_eq!(get[4].severity, "critical");
+        assert_eq!(get[7].args, json!({ "requestId": "r1", "param": "q" }));
+        assert_eq!((get[7].check, get[7].severity), ("crlf", "medium"));
         // A write with a JSON body: its keys are parameters, and templates go in a body.
         let post = probes_for(
             "POST http://a.test/api/login",
@@ -2165,15 +2264,18 @@ mod tests {
             "r2",
             Some(r#"{"username":"a","password":"b"}"#),
         );
-        let checks: Vec<&str> = post.iter().map(|probe| probe.check).collect();
         assert_eq!(
-            checks,
+            post.iter().map(|probe| probe.check).collect::<Vec<_>>(),
             [
                 "broken_auth",
+                "xss",
+                "crlf",
                 "ssti",
                 "sqli",
                 "nosqli",
                 "cmdi",
+                "xss",
+                "crlf",
                 "ssti",
                 "sqli",
                 "nosqli",
@@ -2189,10 +2291,7 @@ mod tests {
             Some("note=hi&status=open"),
         );
         assert!(form.iter().any(|probe| probe.tool == "idor_probe"));
-        assert_eq!(
-            form[2].args,
-            serde_json::json!({ "requestId": "r3", "param": "note" })
-        );
+        assert_eq!(form[3].args, json!({ "requestId": "r3", "param": "note" }));
         assert_eq!(
             body_params(
                 "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx\r\n--b--"
@@ -2221,9 +2320,14 @@ mod tests {
     #[test]
     fn an_endpoint_where_a_probe_fired_gets_a_model_probe_and_the_others_none() {
         let mut scan = ScanRun::new("http://a.test/", 4, "full");
+        let plan = |endpoint: &str, indices: Vec<usize>| ProbePlan {
+            endpoint: endpoint.to_owned(),
+            indices,
+            judged: false,
+        };
         scan.probe_plan = vec![
-            ("GET http://a.test/a".to_owned(), vec![0, 1]),
-            ("GET http://a.test/b".to_owned(), vec![2, 3]),
+            plan("GET http://a.test/a", vec![0, 1]),
+            plan("GET http://a.test/b", vec![2, 3]),
         ];
         let outcomes = vec![
             Ok(r#"{"brokenAuth": false}"#.to_owned()),
@@ -2241,6 +2345,147 @@ mod tests {
         let before = queued(&scan);
         scan.set_probe_outcomes(vec![Ok(r#"{"brokenAuth": true}"#.to_owned())]);
         assert_eq!(queued(&scan), before);
+    }
+
+    #[test]
+    fn an_endpoint_with_a_judged_check_gets_a_model_probe_even_when_nothing_fired() {
+        assert!(!needs_model_probe("GET", "http://a.test/api/orders?id=1"));
+        // A file path, a URL to fetch and a stored write (any request with a body) are judged.
+        assert!(needs_model_probe("POST", "http://a.test/api/login"));
+        assert!(needs_model_probe(
+            "GET",
+            "http://a.test/download?file=manual.pdf"
+        ));
+        assert!(needs_model_probe(
+            "GET",
+            "http://a.test/fetch?url=http://x.test"
+        ));
+        assert!(needs_model_probe("POST", "http://a.test/form?a=1&b=2"));
+
+        let mut scan = ScanRun::new("http://a.test/", 4, "full");
+        scan.probe_plan = vec![ProbePlan {
+            endpoint: "GET http://a.test/download?file=manual.pdf".to_owned(),
+            indices: vec![0, 1],
+            judged: true,
+        }];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![
+            Ok(r#"{"brokenAuth": false}"#.to_owned()),
+            Err("no tool named lfi_probe".to_owned()),
+        ]);
+        assert_eq!(
+            queued(&scan),
+            [("GET http://a.test/download?file=manual.pdf".to_owned(), 0)]
+        );
+        assert!(
+            scan.probe_notes.is_empty(),
+            "nothing fired, so there is nothing to tell"
+        );
+        assert_eq!(
+            scan.probe_fired["GET http://a.test/download?file=manual.pdf"],
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn a_model_probe_after_machine_probes_is_asked_for_what_is_left() {
+        let keep = |fired: &[&'static str]| {
+            checklist_keeping("POST", "http://a.test/form?file=a.pdf&q=1", |check| {
+                !MACHINE_CHECKS.contains(&check.id) || fired.contains(&check.id)
+            })
+        };
+        // Nothing fired: only the checks the machine cannot run.
+        let none = keep(&[]);
+        assert!(
+            none.contains("tags:[\"pathwrite\"]") && none.contains("tags:[\"lfi\"]"),
+            "{none}"
+        );
+        assert!(!none.contains("ssti") && !none.contains("broken_auth") && !none.contains("sqli"));
+        // What fired comes back, to be confirmed and recorded from the result.
+        let some = keep(&["sqli"]);
+        assert!(some.contains("tags:[\"sqli\"]") && some.contains("tags:[\"lfi\"]"));
+        assert!(!some.contains("ssti"));
+        // With every check kept it is the whole checklist.
+        assert_eq!(
+            checklist_keeping("POST", "http://a.test/form?file=a.pdf", |_| true),
+            checklist_for("POST", "http://a.test/form?file=a.pdf")
+        );
+    }
+
+    type Asked = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+    type Recorder = Box<dyn FnMut(&str) -> Result<AgentSession, String>>;
+
+    /// A spawner that records what it is asked for and starts nothing.
+    fn asking() -> (Asked, Recorder) {
+        let asked: Asked = std::rc::Rc::default();
+        let asked_again = asked.clone();
+        let spawn = move |prompt: &str| {
+            asked_again.borrow_mut().push(prompt.to_owned());
+            Err(String::from("no CLI in a test"))
+        };
+        (asked, Box::new(spawn))
+    }
+
+    #[test]
+    fn the_hidden_path_sweep_starts_once_whichever_way_ran_the_probes() {
+        let url = "http://127.0.0.1:8780/";
+        // A model runs every probe (off loopback): the sweep starts with them, once.
+        let mut scan = ScanRun::new(url, 4, "full");
+        scan.aggressive = false;
+        scan.phase = Phase::Workers;
+        let (asked, mut spawn) = asking();
+        scan.queue.push_back(Job::new(format!("GET {url}x")));
+        scan.start_probe_workers(&mut spawn);
+        assert_eq!(
+            asked
+                .borrow()
+                .iter()
+                .filter(|prompt| prompt.starts_with("path_probe("))
+                .count(),
+            1,
+            "{:?}",
+            asked.borrow()
+        );
+        // The queued model probe starts with the next pump, after the sweep.
+        scan.pump(&mut spawn, &[]);
+        let asked = asked.borrow();
+        assert_eq!(asked.len(), 2, "the sweep and the one model probe");
+        assert!(asked[1].starts_with("Red Team 단일 엔드포인트"));
+
+        // The machine runs them: the sweep waits for the outcomes, then starts once.
+        let mut scan = ScanRun::new(url, 4, "full");
+        scan.phase = Phase::Workers;
+        scan.aggressive = true;
+        let (asked, mut spawn) = asking();
+        let actions = scan.pump(&mut spawn, &[]);
+        assert!(
+            matches!(actions[..], [ScanAction::RunProbes(_)]),
+            "{actions:?}"
+        );
+        assert!(
+            asked.borrow().is_empty(),
+            "nothing starts while the machine runs"
+        );
+        scan.set_probe_outcomes(Vec::new());
+        scan.pump(&mut spawn, &[]);
+        assert!(
+            asked.borrow()[0].starts_with("path_probe("),
+            "the sweep is the first thing to start: {:?}",
+            asked.borrow()
+        );
+        // With no model probe queued the scan goes straight on to its next phase,
+        // so that is the second prompt; the sweep never starts twice.
+        scan.pump(&mut spawn, &[]);
+        assert_eq!(
+            asked
+                .borrow()
+                .iter()
+                .filter(|prompt| prompt.starts_with("path_probe("))
+                .count(),
+            1,
+            "{:?}",
+            asked.borrow()
+        );
     }
 
     #[test]

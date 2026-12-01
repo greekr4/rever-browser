@@ -13,7 +13,7 @@ use rever_tools_http::{build_request_spec, restore_marker, send};
 use serde_json::{Value, json};
 
 use crate::args::{strings, text, validate};
-use crate::common::{apply_payload, encode_uri_component, has_marker};
+use crate::common::{apply_payload, encode_uri_component, has_marker, mark_param};
 use crate::{pretty, schema};
 
 /// The default XSS payload set, verbatim from payload_probe.ts.
@@ -111,7 +111,11 @@ impl Tool for PayloadProbe {
             "Fire reflection / stored-XSS probes at a request slot (marker `§`) and inspect the response body for raw, HTML-escaped, and URL-encoded reflections. Reports the lexical context where the payload landed.",
             schema(
                 json!({
-                    "requestId": { "type": "string", "description": "Base requestId with § marker" },
+                    "requestId": { "type": "string", "description": "Base requestId with § marker, or with the parameter named by `param`" },
+                    "param": {
+                        "type": "string",
+                        "description": "Mark this query parameter or form field yourself; then the request needs no staged § marker"
+                    },
                     "payloads": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -132,15 +136,24 @@ impl Tool for PayloadProbe {
 
             // Lock the store only long enough to build the spec; the sends below
             // must not hold it.
-            let base = {
+            let mut base = {
                 let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
                 match build_request_spec(&store, Some(&request_id), None) {
                     Ok(spec) => restore_marker(spec),
                     Err(error) => return err(error),
                 }
             };
+            if let Some(param) = text(&args, "param")
+                && !mark_param(&mut base.url, &mut base.body, param)
+            {
+                return err(format!(
+                    "param {param} is neither a query parameter nor a form field of the request"
+                ));
+            }
             if !has_marker(&base) {
-                return err("marker § not found in request");
+                return err(
+                    "marker § not found in request: pass param (the query parameter or form field to test) or stage a request with a § marker first",
+                );
             }
 
             let list = strings(&args, "payloads")

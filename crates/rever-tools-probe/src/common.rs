@@ -106,6 +106,36 @@ pub fn apply_payload(base: &RequestSpec, payload: &str, form_body: bool) -> Requ
     }
 }
 
+/// Mark the slot `param` names when the request has it: a query parameter of the
+/// URL, or else a field of a form body. `false` when it has neither, so a caller
+/// that names a parameter the request does not carry hears that instead of sending
+/// a request with a new one.
+pub fn mark_param(url: &mut String, body: &mut Option<String>, param: &str) -> bool {
+    let carries = |pairs: &str| {
+        pairs
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .any(|pair| pair.split('=').next() == Some(param))
+    };
+    let query = url
+        .split_once('?')
+        .map(|(_, query)| query)
+        .and_then(|query| query.split('#').next())
+        .unwrap_or_default();
+    if carries(query) {
+        *url = url_slot_to_marker(url, param);
+        return true;
+    }
+    if body.as_deref().is_some_and(carries) {
+        *body = Some(form_slot_to_marker(
+            body.as_deref().unwrap_or_default(),
+            param,
+        ));
+        return true;
+    }
+    false
+}
+
 /// Rewrite one query param of a URL to the `§` marker; append it if absent.
 pub fn url_slot_to_marker(url: &str, param: &str) -> String {
     let encoded = encode_uri_component(param);
@@ -228,6 +258,33 @@ mod tests {
             url_slot_to_marker("http://x/?a=1&fmt=1", "fmt"),
             "http://x/?a=1&fmt=§"
         );
+    }
+
+    #[test]
+    fn a_query_parameter_is_marked_before_a_form_field_of_the_same_name() {
+        let mut url = "https://x.test/a?q=1&id=2".to_owned();
+        let mut body = Some("id=9&other=x".to_owned());
+        assert!(mark_param(&mut url, &mut body, "id"));
+        assert_eq!(url, "https://x.test/a?q=1&id=§");
+        assert_eq!(body.as_deref(), Some("id=9&other=x"));
+
+        let mut url = "https://x.test/a".to_owned();
+        let mut body = Some("id=9".to_owned());
+        assert!(mark_param(&mut url, &mut body, "id"));
+        assert_eq!(url, "https://x.test/a");
+        assert_eq!(body.as_deref(), Some("id=§"));
+
+        // A parameter the request does not carry is refused, and nothing is appended.
+        let mut url = "https://x.test/a?q=1".to_owned();
+        let mut body = Some("id=9".to_owned());
+        assert!(!mark_param(&mut url, &mut body, "user"));
+        assert_eq!(url, "https://x.test/a?q=1");
+        assert_eq!(body.as_deref(), Some("id=9"));
+        assert!(!mark_param(
+            &mut "https://x.test/a".to_owned(),
+            &mut None,
+            "q"
+        ));
     }
 
     #[test]
