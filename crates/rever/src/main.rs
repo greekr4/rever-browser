@@ -131,7 +131,17 @@ fn main() {
             cx.on_action(|_: &shell::shortcuts::Quit, cx| cx.quit());
             #[cfg(target_os = "macos")]
             set_dock_icon();
-            let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+            // A --self-check run reads pixels from the engine surface, not the window, so
+            // put its window far offscreen to keep it off the screen of whoever is at the
+            // machine. A normal run centres as usual.
+            let bounds = if launch.self_check.is_some() {
+                Bounds {
+                    origin: point(px(-10000.0), px(-10000.0)),
+                    size: size(px(1440.0), px(900.0)),
+                }
+            } else {
+                Bounds::centered(None, size(px(1440.0), px(900.0)), cx)
+            };
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),

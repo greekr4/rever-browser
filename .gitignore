@@ -46,3 +46,6 @@ test-image/
 # Rust workspace build output
 /target
 /vendor
+
+# rever-compat screenshot output
+compat/out/

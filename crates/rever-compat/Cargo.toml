@@ -1,0 +1,10 @@
+[package]
+name = "rever-compat"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Screenshots each site in rever and headless Chrome at a fixed viewport and ranks the sites by how differently rever renders them"
+
+[dependencies]
+# Already in the workspace graph; the only dependency this tool needs.
+image = { version = "0.25", default-features = false, features = ["png"] }
