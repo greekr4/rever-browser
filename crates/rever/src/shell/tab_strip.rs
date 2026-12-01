@@ -15,8 +15,10 @@ use crate::memory::{megabytes, page_bytes};
 
 /// Height of the strip; `main.rs` centers the traffic lights in it.
 pub(crate) const STRIP_HEIGHT: f32 = 40.0;
-/// Room the three traffic lights take at the left end.
-const TRAFFIC_LIGHTS_WIDTH: f32 = 78.0;
+/// Room the three traffic lights take at the left end, before the first tab. The lights
+/// start at x=14 (main.rs) and span ~54px at the native 20px pitch, so the green button
+/// ends near 68px; 82 leaves a ~14px gap after it, as Chrome and Safari do.
+const TRAFFIC_LIGHTS_WIDTH: f32 = 82.0;
 
 /// Width of the sidebar the tabs are listed in.
 pub(crate) const SIDEBAR_WIDTH: f32 = 240.0;
