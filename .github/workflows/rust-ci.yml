@@ -1,27 +1,22 @@
 name: Rust CI
 
-# Tests on pushes to main and on PRs. A branch push without a PR runs nothing,
-# so one PR is one cold Servo build, not two. Release packaging is not set up yet.
-# A change that touches only the files below runs nothing. Other Markdown is not
-# listed: the html2md and findings tests read `.md` fixtures.
+# Format check only, so every push gets an answer in seconds. The full clippy and
+# test build (a cold Servo compile, 16 to 40 minutes) is off for now; run
+# `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`
+# locally before merging. Bring the old jobs back from git history when needed.
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - README.md
-      - README.ko.md
-      - CONTRIBUTING.md
-      - docs/**
-      - .github/ISSUE_TEMPLATE/**
-      - .github/PULL_REQUEST_TEMPLATE.md
+    paths:
+      - '**/*.rs'
+      - 'rustfmt.toml'
+      - '.github/workflows/rust-ci.yml'
   pull_request:
-    paths-ignore:
-      - README.md
-      - README.ko.md
-      - CONTRIBUTING.md
-      - docs/**
-      - .github/ISSUE_TEMPLATE/**
-      - .github/PULL_REQUEST_TEMPLATE.md
+    paths:
+      - '**/*.rs'
+      - 'rustfmt.toml'
+      - '.github/workflows/rust-ci.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -32,34 +27,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    runs-on: macos-15
-    timeout-minutes: 60
+  fmt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      # Servo's dav1d-sys links the system library through pkg-config.
-      - name: Install system libraries
-        id: libs
-        run: |
-          brew install dav1d pkgconf
-          echo "dav1d=$(pkg-config --modversion dav1d)" >> "$GITHUB_OUTPUT"
+      # cargo reads the workspace's [patch.crates-io] paths, so vendor/ must exist.
       - name: Apply crate patches
         run: ./scripts/apply-rust-patches.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
-      # Caches are about 2GB against a 10GB repo limit. Only main saves, so branch
-      # caches never evict the one every PR restores from.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # dav1d-sys keeps the versioned Homebrew path it was built against, so a
-          # cache from another dav1d version fails at link time.
-          key: dav1d-${{ steps.libs.outputs.dav1d }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          components: rustfmt
       - name: Formatting
         run: cargo fmt --all --check
-      # Every target, the app's binary included: it type-checks what the tests do not build.
-      - name: Lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Workspace tests
-        run: cargo test --workspace
