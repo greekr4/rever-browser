@@ -2,59 +2,59 @@
 
 <img src="./docs/media/logo.png" alt="rever-browser" width="720" />
 
-### A browser your coding agent drives to reverse-engineer web APIs.
+### A browser for reverse-engineering web APIs with your coding agent
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![Rust CI](https://github.com/greekr4/rever-browser/actions/workflows/rust-ci.yml/badge.svg)](./.github/workflows/rust-ci.yml)
 
 [한국어](./README.ko.md)
 
-<img src="./docs/media/demo.gif" alt="You ask in the chat; the agent searches Wikipedia in the real tab, opens the results page, and explains the search APIs while the API Map and Repeater show the requests" width="860" />
+<img src="./docs/media/demo.gif" alt="You ask in the chat. The agent searches Wikipedia in the real tab, opens the results page and explains the search APIs. The API Map and Repeater show the requests." width="860" />
 
 </div>
 
-> **Work in progress.** A Rust rewrite (GPUI + Servo) replaced the Electron app on 2026-11-19. It builds from source and has no installer yet; macOS only.
+> **Work in progress.** On November 19, 2026 a Rust rewrite (GPUI and Servo) replaced the Electron app. There is no installer yet, so you build it from source. macOS only.
 
 ## What it does
 
-A desktop browser written in Rust: a [GPUI](https://github.com/zed-industries/gpui) shell around the [Servo](https://servo.org) engine. You browse the target in a real tab, and an agent works on the traffic it makes, in the tab you are already looking at.
+rever is a desktop browser written in Rust. A [GPUI](https://github.com/zed-industries/gpui) window hosts the [Servo](https://servo.org) engine. You browse a site in a normal tab, and the agent works on the requests that tab makes.
 
-- **You and the agent share one browser.** You watch every step in the real tab.
-- **Live capture.** A tap in the engine's network stack records every request and WebSocket frame.
-- **Reads the traffic.** Lists and diffs requests, and shows every endpoint the site called as an API Map.
-- **Digs into the code.** Greps and deobfuscates JavaScript bundles, recovers source maps, decompiles WASM, and hooks Web Crypto to catch keys and signatures as they are used.
-- **Replays and tampers.** Resends a captured request through the tab's own cookies and TLS and mutates it until it works standalone.
-- **Automates.** Freezes a working sequence into a macro, or exports a request to a CLI command or a Python client.
-- **Red Team mode.** Points at a target, registers and logs in, scans the pages in parallel, and writes a findings report, with a fence that keeps state-changing requests off anything but loopback and lab targets you name.
-- **Profiles.** Isolated cookie jars, with logged-in sessions imported from Chrome, Edge, Brave, Arc, Firefox, or Safari.
+- **One shared browser.** You see every step the agent takes in the real tab.
+- **Live capture.** The engine's network layer records every request and WebSocket message.
+- **API Map.** List and compare requests. Every endpoint the site calls shows up on one map.
+- **Code analysis.** Search and deobfuscate JavaScript bundles. Recover source maps and decompile WASM. Hook Web Crypto to catch keys and signatures as they are used.
+- **Replay and edit.** Resend a captured request with the tab's own cookies and TLS, and change it until it works on its own.
+- **Automation.** Save a working flow as a macro, or export a request as a CLI command or Python code.
+- **Red Team mode.** Pick a target and it signs up, logs in, checks pages in parallel and writes a findings report. Requests that change data only go to your own machine and the lab targets you list.
+- **Profiles.** Each profile keeps its own cookies. You can import logged-in sessions from Chromium browsers, Firefox and Safari.
 
 ## Quick start
 
-Paste this into Claude Code (or any coding agent with a shell):
+Paste this into Claude Code or any coding agent that can run a shell:
 
 ```text
 Clone https://github.com/greekr4/rever-browser, run ./scripts/apply-rust-patches.sh,
 then cargo run -p rever -- https://example.com and tell me when the window is up.
 ```
 
-Or by hand (macOS, stable Rust):
+To do it yourself (macOS, stable Rust):
 
 ```bash
 git clone https://github.com/greekr4/rever-browser && cd rever-browser
-./scripts/apply-rust-patches.sh   # fetch and patch the vendored Servo crates (first run)
+./scripts/apply-rust-patches.sh   # download and patch the Servo crates (first run only)
 cargo run -p rever -- <url>       # the first build compiles Servo and takes a while
 ```
 
-You also need `claude` (Claude Code) on your PATH for the built-in agent. `webcrack` is optional and enables JavaScript deobfuscation.
+The built-in agent needs `claude` (Claude Code) on your PATH. Install `webcrack` if you want JavaScript deobfuscation.
 
 ## Status
 
-Work in progress. macOS only, built from source; there is no installer yet. The Electron app this replaced lives in the git history. Bug reports and PRs are welcome; see [CONTRIBUTING.md](./CONTRIBUTING.md).
+Still in progress. macOS only, built from source, no installer yet. The old Electron app is in the git history. Bug reports and PRs are welcome. See [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ## License
 
-[MIT](./LICENSE). See [NOTICE](./NOTICE) for attribution.
+[MIT](./LICENSE). Attribution is in [NOTICE](./NOTICE).
 
 ## Responsible use
 
-rever-browser is for **authorized** security research, API debugging, and interoperability work: systems you own or have explicit permission to test. Probing an API you are not authorized to touch may violate a site's terms and the law. You are responsible for how you use it.
+Use rever-browser only for **authorized** security research, API debugging and integration work, on systems you own or have permission to test. Probing APIs without permission can break a site's terms and the law. You are responsible for how you use it.

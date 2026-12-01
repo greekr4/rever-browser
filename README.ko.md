@@ -2,7 +2,7 @@
 
 <img src="./docs/media/logo.png" alt="rever-browser" width="720" />
 
-### 코딩 에이전트가 직접 모는, 웹 API 리버스 엔지니어링 브라우저.
+### 코딩 에이전트와 함께하는 웹 API 리버스 엔지니어링 브라우저
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![Rust CI](https://github.com/greekr4/rever-browser/actions/workflows/rust-ci.yml/badge.svg)](./.github/workflows/rust-ci.yml)
@@ -13,48 +13,48 @@
 
 </div>
 
-> **개발 중입니다.** 2026-11-19에 Electron 앱을 Rust(GPUI + Servo) 재작성 버전으로 바꿨습니다. 지금은 소스에서 빌드해야 하고 설치 파일은 아직 없습니다. macOS만 지원합니다.
+> **개발 중입니다.** 2026년 11월 19일에 Electron 앱을 Rust(GPUI와 Servo)로 새로 만든 버전으로 바꿨습니다. 아직 설치 파일이 없어서 소스에서 빌드해야 합니다. macOS만 지원합니다.
 
-## 무엇을 하나
+## 할 수 있는 일
 
-Rust로 만든 데스크톱 브라우저입니다. [GPUI](https://github.com/zed-industries/gpui) 셸이 [Servo](https://servo.org) 엔진을 감쌉니다. 대상 사이트를 실제 탭에서 브라우징하면, 에이전트가 지금 보고 있는 그 탭에서 발생한 트래픽을 다룹니다.
+Rust로 만든 데스크톱 브라우저입니다. [GPUI](https://github.com/zed-industries/gpui)로 만든 창 안에서 [Servo](https://servo.org) 엔진이 페이지를 그립니다. 사용자가 탭에서 사이트를 둘러보면 에이전트는 같은 탭에서 오간 요청을 분석합니다.
 
-- **사용자와 에이전트가 브라우저 하나를 같이 씁니다.** 모든 단계를 실제 탭에서 봅니다.
-- **실시간 캡처.** 엔진 네트워크 스택 안의 탭(tap)이 모든 요청과 WebSocket 프레임을 기록합니다.
-- **트래픽을 읽습니다.** 요청을 나열하고 비교하며, 사이트가 호출한 모든 엔드포인트를 API Map으로 보여줍니다.
-- **코드를 파고듭니다.** JavaScript 번들을 grep하고 난독화를 풀고, 소스맵을 복원하고, WASM을 디컴파일하고, Web Crypto를 후킹해 키와 서명이 쓰이는 순간 잡아냅니다.
-- **재전송하고 변조합니다.** 캡처한 요청을 탭 자체의 쿠키와 TLS로 다시 보내고, 독립 실행될 때까지 변조합니다.
-- **자동화합니다.** 동작하는 시퀀스를 매크로로 동결하거나, 요청을 CLI 명령이나 Python 클라이언트로 내보냅니다.
-- **Red Team 모드.** 대상을 지정하면 계정을 만들어 로그인하고, 페이지들을 병렬로 스캔해 발견 리포트를 씁니다. 상태를 바꾸는 요청은 루프백과 직접 지정한 랩 대상 외에는 나가지 않도록 펜스가 막습니다.
-- **프로필.** 격리된 쿠키 저장소를 쓰며, Chrome, Edge, Brave, Arc, Firefox, Safari에서 로그인 세션을 가져옵니다.
+- **브라우저 하나를 같이 씁니다.** 에이전트가 하는 일을 실제 탭에서 그대로 볼 수 있습니다.
+- **요청을 바로 기록합니다.** 엔진의 네트워크 계층에서 모든 요청과 WebSocket 메시지를 남깁니다.
+- **API를 한눈에 봅니다.** 요청 목록을 보고 서로 비교할 수 있습니다. 사이트가 부른 엔드포인트는 API Map에 모입니다.
+- **코드를 봅니다.** JavaScript 번들을 검색하고 난독화를 풉니다. 소스맵을 되살리고 WASM을 디컴파일합니다. Web Crypto를 후킹해서 키와 서명이 쓰이는 순간을 잡습니다.
+- **요청을 다시 보내 봅니다.** 기록한 요청을 그 탭의 쿠키와 TLS 그대로 다시 보냅니다. 값을 바꿔 가며 따로 떼어 써도 되는 형태로 만듭니다.
+- **자동화합니다.** 잘 되는 흐름을 매크로로 저장합니다. 요청 하나를 CLI 명령이나 Python 코드로 내보낼 수도 있습니다.
+- **Red Team 모드.** 대상을 정하면 가입과 로그인을 하고 여러 페이지를 동시에 점검한 뒤 결과 보고서를 씁니다. 데이터를 바꾸는 요청은 내 컴퓨터와 직접 지정한 실습 대상에만 보냅니다.
+- **프로필.** 프로필마다 쿠키를 따로 둡니다. Chrome 계열 브라우저와 Firefox와 Safari에서 로그인 상태를 가져올 수 있습니다.
 
 ## 빠른 시작
 
-Claude Code(또는 셸을 쓰는 아무 코딩 에이전트)에 아래를 붙여 넣으세요.
+Claude Code나 셸을 쓸 수 있는 코딩 에이전트에 아래 내용을 붙여 넣으세요.
 
 ```text
 Clone https://github.com/greekr4/rever-browser, run ./scripts/apply-rust-patches.sh,
 then cargo run -p rever -- https://example.com and tell me when the window is up.
 ```
 
-직접 할 경우(macOS, stable Rust):
+직접 하려면 아래를 실행합니다. macOS와 stable Rust가 필요합니다.
 
 ```bash
 git clone https://github.com/greekr4/rever-browser && cd rever-browser
-./scripts/apply-rust-patches.sh   # 벤더링된 Servo 크레이트를 받아 패치 (첫 실행)
+./scripts/apply-rust-patches.sh   # 패치한 Servo 크레이트를 받습니다 (처음 한 번)
 cargo run -p rever -- <url>       # 첫 빌드는 Servo를 컴파일해서 오래 걸립니다
 ```
 
-내장 에이전트를 쓰려면 PATH에 `claude`(Claude Code)가 있어야 합니다. `webcrack`은 선택이며 JavaScript 난독화 해제 툴을 켭니다.
+내장 에이전트를 쓰려면 PATH에 `claude`(Claude Code)가 있어야 합니다. JavaScript 난독화 해제를 쓰려면 `webcrack`도 설치하세요.
 
-## 상태
+## 진행 상황
 
-개발 중입니다. macOS만, 소스 빌드만 지원하며 설치 파일은 아직 없습니다. 이 버전이 대체한 Electron 앱은 git 히스토리에 남아 있습니다. 버그 리포트와 PR을 환영합니다. [CONTRIBUTING.md](./CONTRIBUTING.md)를 보세요.
+아직 개발 중입니다. macOS에서 소스로 빌드해야 하고 설치 파일은 없습니다. 예전 Electron 앱은 git 기록에 남아 있습니다. 버그 제보와 PR은 언제든 받습니다. 자세한 내용은 [CONTRIBUTING.md](./CONTRIBUTING.md)를 보세요.
 
 ## 라이선스
 
-[MIT](./LICENSE). 어트리뷰션은 [NOTICE](./NOTICE)를 보세요.
+[MIT](./LICENSE). 출처 표기는 [NOTICE](./NOTICE)에 있습니다.
 
-## 책임 있는 사용
+## 사용할 때 주의할 점
 
-rever-browser는 **인가된** 보안 연구와 API 디버깅, 상호운용성 작업을 위한 도구입니다. 소유했거나 테스트 허가를 받은 시스템에만 쓰세요. 인가받지 않은 API를 프로빙하는 것은 사이트 약관과 법을 위반할 수 있습니다. 사용 책임은 본인에게 있습니다.
+rever-browser는 **허가받은** 보안 연구와 API 디버깅과 서비스 연동 작업에 쓰는 도구입니다. 직접 운영하거나 테스트 허락을 받은 시스템에만 쓰세요. 허락 없이 남의 API를 두드려 보면 이용 약관이나 법을 어길 수 있습니다. 사용에 대한 책임은 쓰는 사람에게 있습니다.
