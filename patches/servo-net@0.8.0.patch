@@ -1,7 +1,16 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/connector.rs b/connector.rs
---- a/connector.rs	2026-11-26 15:07:41
-+++ b/connector.rs	2026-11-26 15:07:42
-@@ -656,6 +656,25 @@
+--- a/connector.rs	2026-12-01 15:27:34
++++ b/connector.rs	2026-12-01 15:27:35
+@@ -42,6 +42,8 @@
+ /// ALPN identifier for HTTP/2 (RFC 7540 §3.1).
+ pub const ALPN_H2: &str = "h2";
+ 
++const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
++
+ #[derive(Clone)]
+ pub struct ServoHttpConnector {
+     inner: HyperHttpConnector,
+@@ -656,6 +658,25 @@
      }
  }
  
@@ -27,9 +36,18 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
  
  pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+@@ -668,6 +689,8 @@
+ 
+     Client::builder(TokioExecutor {})
+         .http1_title_case_headers(true)
++        // The default 16 KiB size is insufficient for certain sites like YouTube
++        .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
+         // This is necessary to allow hyper to perform various background tasks for HTTP/2.
+         .timer(TokioTimer::new())
+         // This is necessary for hyper to reap unused idle keep-alive connections.
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/http_loader.rs b/http_loader.rs
---- a/http_loader.rs	2026-11-26 15:07:41
-+++ b/http_loader.rs	2026-11-26 15:07:42
+--- a/http_loader.rs	2026-12-01 15:27:34
++++ b/http_loader.rs	2026-12-01 15:27:35
 @@ -648,6 +648,8 @@
          Ok(request) => request,
          Err(error) => return Err(NetworkError::HttpError(error.to_string())),
@@ -144,8 +162,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                  #[cfg(feature = "devtools")]
                  send_response_values_to_devtools(
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/image_cache.rs b/image_cache.rs
---- a/image_cache.rs	2026-11-26 15:07:41
-+++ b/image_cache.rs	2026-11-26 15:07:42
+--- a/image_cache.rs	2026-12-01 15:27:34
++++ b/image_cache.rs	2026-12-01 15:27:35
 @@ -93,6 +93,35 @@
          .map_err(|_| "Not a valid SVG document")
  }
@@ -257,8 +275,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                  tinyskia_requested_size.width(),
                  tinyskia_requested_size.height(),
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/lib.rs b/lib.rs
---- a/lib.rs	2026-11-26 15:07:41
-+++ b/lib.rs	2026-11-26 15:07:41
+--- a/lib.rs	2026-12-01 15:27:34
++++ b/lib.rs	2026-12-01 15:27:34
 @@ -23,6 +23,7 @@
  pub mod request_interceptor;
  pub mod resource_thread;
@@ -269,7 +287,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  mod websocket_loader;
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/tap.rs b/tap.rs
 --- a/tap.rs	1970-01-01 09:00:00
-+++ b/tap.rs	2026-11-26 15:07:42
++++ b/tap.rs	2026-12-01 15:27:35
 @@ -0,0 +1,95 @@
 +/* rever patch (not upstream): hand request and response bodies to the embedder
 + * in-process. The network threads live in the embedder's process, so a
@@ -367,8 +385,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +    }
 +}
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/websocket_loader.rs b/websocket_loader.rs
---- a/websocket_loader.rs	2026-11-26 15:07:41
-+++ b/websocket_loader.rs	2026-11-26 15:07:42
+--- a/websocket_loader.rs	2026-12-01 15:27:34
++++ b/websocket_loader.rs	2026-12-01 15:27:35
 @@ -28,7 +28,6 @@
  use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
  use servo_base::generic_channel::CallbackSetter;
