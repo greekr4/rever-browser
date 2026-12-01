@@ -1,6 +1,6 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/context.rs b/context.rs
 --- a/context.rs	2006-07-24 10:21:28
-+++ b/context.rs	2026-12-01 18:50:59
++++ b/context.rs	2026-12-01 18:51:28
 @@ -140,8 +140,19 @@
  
      /// The current animation timeline value used to properly initialize animating images.
@@ -95,7 +95,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/display_list/background.rs b/display_list/background.rs
 --- a/display_list/background.rs	2006-07-24 10:21:28
-+++ b/display_list/background.rs	2026-12-01 18:50:59
++++ b/display_list/background.rs	2026-12-01 18:51:28
 @@ -41,6 +41,20 @@
      &values[layer_index % values.len()]
  }
@@ -216,7 +216,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/display_list/gradient.rs b/display_list/gradient.rs
 --- a/display_list/gradient.rs	2006-07-24 10:21:28
-+++ b/display_list/gradient.rs	2026-12-01 18:50:59
++++ b/display_list/gradient.rs	2026-12-01 18:51:28
 @@ -8,7 +8,7 @@
  use style::color::mix::{ColorInterpolationMethod, ColorMixItem, HueInterpolationMethod, mix_many};
  use style::color::{AbsoluteColor, ColorSpace};
@@ -271,7 +271,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  /// <https://drafts.csswg.org/css-images-3/#linear-gradients>
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/display_list/mod.rs b/display_list/mod.rs
 --- a/display_list/mod.rs	2006-07-24 10:21:28
-+++ b/display_list/mod.rs	2026-12-01 18:50:59
++++ b/display_list/mod.rs	2026-12-01 18:51:28
 @@ -1187,7 +1187,7 @@
          }
  
@@ -447,7 +447,25 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                      let layer =
                          background::layout_layer(self, painter, builder, state, index, intrinsic);
  
-@@ -2499,6 +2641,24 @@
+@@ -2457,6 +2599,17 @@
+             );
+             let spread = box_shadow.spread.px();
+             let blur = box_shadow.base.blur.px();
++            // rever: WebRender 0.70 rasterizes a very low-alpha *blurred* outset shadow far
++            // darker than Chrome, so a page that stacks faint rows (careernote's side menu uses
++            // `box-shadow: 0 0 8px rgba(108,108,108,0.03)`) reads as a grid of boxes instead of
++            // flat rows. Such a shadow is imperceptible when rendered correctly, so skip it.
++            // Drop this once WebRender's low-alpha box-shadow blur is fixed (upgrade past 0.70).
++            if matches!(clip_mode, BoxShadowClipMode::Outset) &&
++                blur > 0.0 &&
++                style.resolve_color(&box_shadow.base.color).alpha < 0.05
++            {
++                continue;
++            }
+             let clip_rect = match clip_mode {
+                 // Inset shadows are always inside the rect.
+                 BoxShadowClipMode::Inset => rect,
+@@ -2499,6 +2652,24 @@
              );
          }
      }
@@ -474,7 +492,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  fn rgba(color: AbsoluteColor) -> wr::ColorF {
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/flexbox/layout.rs b/flexbox/layout.rs
 --- a/flexbox/layout.rs	2006-07-24 10:21:28
-+++ b/flexbox/layout.rs	2026-12-01 18:50:59
++++ b/flexbox/layout.rs	2026-12-01 18:51:28
 @@ -404,6 +404,8 @@
      min_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
      max_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
@@ -643,7 +661,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/formatting_contexts.rs b/formatting_contexts.rs
 --- a/formatting_contexts.rs	2006-07-24 10:21:28
-+++ b/formatting_contexts.rs	2026-12-01 18:50:59
++++ b/formatting_contexts.rs	2026-12-01 18:51:28
 @@ -27,7 +27,9 @@
      self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
      SizeConstraint,
@@ -741,7 +759,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      pub(crate) fn attached_to_tree(&self, layout_box: WeakLayoutBox) {
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/fragment_tree/base_fragment.rs b/fragment_tree/base_fragment.rs
 --- a/fragment_tree/base_fragment.rs	2006-07-24 10:21:28
-+++ b/fragment_tree/base_fragment.rs	2026-12-01 18:50:59
++++ b/fragment_tree/base_fragment.rs	2026-12-01 18:51:28
 @@ -15,7 +15,6 @@
  use script::layout_dom::ServoLayoutNode;
  use style::dom::OpaqueNode;
@@ -804,7 +822,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/layout_impl.rs b/layout_impl.rs
 --- a/layout_impl.rs	2006-07-24 10:21:28
-+++ b/layout_impl.rs	2026-12-01 18:50:59
++++ b/layout_impl.rs	2026-12-01 18:51:28
 @@ -208,6 +208,9 @@
      // image data, or an error if the image cache failed to load/decode the image.
      resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, CachedImageOrError>>>,
@@ -833,7 +851,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              pending_svg_elements_for_serialization: Mutex::default(),
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/replaced.rs b/replaced.rs
 --- a/replaced.rs	2006-07-24 10:21:28
-+++ b/replaced.rs	2026-12-01 18:50:59
++++ b/replaced.rs	2026-12-01 18:51:28
 @@ -19,6 +19,8 @@
  use servo_base::id::{BrowsingContextId, PipelineId};
  use servo_url::ServoUrl;
@@ -1126,7 +1144,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/sizing.rs b/sizing.rs
 --- a/sizing.rs	2006-07-24 10:21:28
-+++ b/sizing.rs	2026-12-01 18:50:59
++++ b/sizing.rs	2026-12-01 18:51:28
 @@ -17,6 +17,7 @@
  };
  
@@ -1193,7 +1211,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      // Regardless of their sizing properties, tables are always forced to be at least
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/style_ext.rs b/style_ext.rs
 --- a/style_ext.rs	2006-07-24 10:21:28
-+++ b/style_ext.rs	2026-12-01 18:50:59
++++ b/style_ext.rs	2026-12-01 18:51:28
 @@ -759,6 +759,15 @@
              return true;
          }
@@ -1212,7 +1230,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/stylesheets/servo.css b/stylesheets/servo.css
 --- a/stylesheets/servo.css	2006-07-24 10:21:28
-+++ b/stylesheets/servo.css	2026-12-01 18:50:59
++++ b/stylesheets/servo.css	2026-12-01 18:51:28
 @@ -302,12 +302,12 @@
    display: inline-block;
    position: relative;
@@ -1242,7 +1260,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/table/layout.rs b/table/layout.rs
 --- a/table/layout.rs	2006-07-24 10:21:28
-+++ b/table/layout.rs	2026-12-01 18:50:59
++++ b/table/layout.rs	2026-12-01 18:51:28
 @@ -1854,6 +1854,7 @@
              row_fragment_layout.fragments.reserve(self.table.size.width);
              for column_index in column_indices {
@@ -1321,7 +1339,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/traversal.rs b/traversal.rs
 --- a/traversal.rs	2006-07-24 10:21:28
-+++ b/traversal.rs	2026-12-01 18:50:59
++++ b/traversal.rs	2026-12-01 18:51:28
 @@ -90,6 +90,21 @@
      damage_from_environment: LayoutDamage,
      layout_roots: &mut Vec<LayoutRoot<'dom>>,
