@@ -1,6 +1,6 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/document/animation_manager.rs b/dom/document/animation_manager.rs
---- a/dom/document/animation_manager.rs	2026-12-01 15:32:33
-+++ b/dom/document/animation_manager.rs	2026-12-01 15:32:35
+--- a/dom/document/animation_manager.rs	2026-12-01 15:32:40
++++ b/dom/document/animation_manager.rs	2026-12-01 15:32:41
 @@ -518,9 +518,11 @@
      fn unroot_unused_nodes(&self, sets: &style::FxHashMap<AnimationSetKey, ElementAnimationSet>) {
          let pending_events = self.pending_events.borrow();
@@ -17,8 +17,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
      fn add_transition_event(
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/document/document.rs b/dom/document/document.rs
---- a/dom/document/document.rs	2026-12-01 15:32:33
-+++ b/dom/document/document.rs	2026-12-01 15:32:35
+--- a/dom/document/document.rs	2026-12-01 15:32:40
++++ b/dom/document/document.rs	2026-12-01 15:32:41
 @@ -590,6 +590,8 @@
      fired_unload: Cell<bool>,
      /// List of responsive images
@@ -98,9 +98,216 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              navigation_timing: Default::default(),
              resource_fetch_timing: RefCell::new(None),
              completely_loaded: Cell::new(false),
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/document/document_event_handler.rs b/dom/document/document_event_handler.rs
+--- a/dom/document/document_event_handler.rs	2026-12-01 15:32:40
++++ b/dom/document/document_event_handler.rs	2026-12-01 15:32:41
+@@ -188,30 +188,37 @@
+     }
+ }
+ 
+-/// The [`DocumentEventHandler`] is a structure responsible for handling input events for
+-/// the [`crate::Document`] and storing data related to event handling. It exists to
+-/// decrease the size of the [`crate::Document`] structure.
+-#[derive(JSTraceable, MallocSizeOf)]
+-#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+-pub(crate) struct DocumentEventHandler {
+-    /// The [`Window`] element for this [`DocumentEventHandler`].
+-    window: Dom<Window>,
++#[derive(Default, JSTraceable, MallocSizeOf)]
++struct PendingInputEvents {
+     /// Pending input events, to be handled at the next rendering opportunity.
+     #[no_trace]
+-    pending_input_events: DomRefCell<Vec<ConstellationInputEvent>>,
++    pending_input_events: Vec<ConstellationInputEvent>,
+     /// The index of the last mouse move event in the pending input events queue.
+-    mouse_move_event_index: DomRefCell<Option<usize>>,
++    mouse_move_event_index: Option<usize>,
+     /// The [`InputEventId`]s of mousemove events that have been coalesced.
+     #[no_trace]
+-    coalesced_mouse_move_event_ids: DomRefCell<Vec<InputEventId>>,
++    coalesced_mouse_move_event_ids: Vec<InputEventId>,
+     /// The index of the last wheel event in the pending input events queue.
+     /// This is non-standard behaviour.
+     /// According to <https://www.w3.org/TR/pointerevents/#dfn-coalesced-events>,
+     /// we should only coalesce `pointermove` events.
+-    wheel_event_index: DomRefCell<Option<usize>>,
++    wheel_event_index: Option<usize>,
+     /// The [`InputEventId`]s of wheel events that have been coalesced.
+     #[no_trace]
+-    coalesced_wheel_event_ids: DomRefCell<Vec<InputEventId>>,
++    coalesced_wheel_event_ids: Vec<InputEventId>,
++}
++
++/// The [`DocumentEventHandler`] is a structure responsible for handling input events for
++/// the [`crate::Document`] and storing data related to event handling. It exists to
++/// decrease the size of the [`crate::Document`] structure.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct DocumentEventHandler {
++    /// The [`Window`] element for this [`DocumentEventHandler`].
++    window: Dom<Window>,
++    /// Input events waiting for the next "update the rendering", with the state used to
++    /// coalesce them.
++    pending_input_state: DomRefCell<PendingInputEvents>,
+     /// State that is stored to track and count clicks per-mouse button.
+     button_click_state: DomRefCell<MouseClickTracker>,
+     /// The current button state of the mouse. This is used to ensure that
+@@ -262,11 +269,7 @@
+     pub(crate) fn new(window: &Window) -> Self {
+         Self {
+             window: Dom::from_ref(window),
+-            pending_input_events: Default::default(),
+-            mouse_move_event_index: Default::default(),
+-            coalesced_mouse_move_event_ids: Default::default(),
+-            wheel_event_index: Default::default(),
+-            coalesced_wheel_event_ids: Default::default(),
++            pending_input_state: Default::default(),
+             button_click_state: Default::default(),
+             mouse_button_state: Cell::new(MouseButtons::empty()),
+             current_hover_target: Default::default(),
+@@ -288,36 +291,33 @@
+ 
+     /// Note a pending input event, to be processed at the next `update_the_rendering` task.
+     pub(crate) fn note_pending_input_event(&self, event: ConstellationInputEvent) {
+-        let mut pending_input_events = self.pending_input_events.borrow_mut();
++        let pending = &mut *self.pending_input_state.borrow_mut();
+         if matches!(event.event.event, InputEvent::MouseMove(..)) {
+             // First try to replace any existing mouse move event.
+-            if let Some(mouse_move_event) = self
+-                .mouse_move_event_index
+-                .borrow()
+-                .and_then(|index| pending_input_events.get_mut(index))
++            if let Some(index) = pending.mouse_move_event_index &&
++                let Some(mouse_move_event) = pending.pending_input_events.get_mut(index)
+             {
+-                self.coalesced_mouse_move_event_ids
+-                    .borrow_mut()
++                pending
++                    .coalesced_mouse_move_event_ids
+                     .push(mouse_move_event.event.id);
+                 *mouse_move_event = event;
+                 return;
+             }
+ 
+-            *self.mouse_move_event_index.borrow_mut() = Some(pending_input_events.len());
++            pending.mouse_move_event_index = Some(pending.pending_input_events.len());
+         }
+ 
+         if let InputEvent::Wheel(ref new_wheel_event) = event.event.event {
+             // Coalesce with any existing pending wheel event by summing deltas.
+-            if let Some(existing_constellation_wheel_event) = self
+-                .wheel_event_index
+-                .borrow()
+-                .and_then(|index| pending_input_events.get_mut(index)) &&
++            if let Some(index) = pending.wheel_event_index &&
++                let Some(existing_constellation_wheel_event) =
++                    pending.pending_input_events.get_mut(index) &&
+                 let InputEvent::Wheel(ref mut existing_wheel_event) =
+                     existing_constellation_wheel_event.event.event &&
+                 existing_wheel_event.delta.mode == new_wheel_event.delta.mode
+             {
+-                self.coalesced_wheel_event_ids
+-                    .borrow_mut()
++                pending
++                    .coalesced_wheel_event_ids
+                     .push(existing_constellation_wheel_event.event.id);
+                 existing_wheel_event.delta.x += new_wheel_event.delta.x;
+                 existing_wheel_event.delta.y += new_wheel_event.delta.y;
+@@ -327,16 +327,20 @@
+                 return;
+             }
+ 
+-            *self.wheel_event_index.borrow_mut() = Some(pending_input_events.len());
++            pending.wheel_event_index = Some(pending.pending_input_events.len());
+         }
+ 
+-        pending_input_events.push(event);
++        pending.pending_input_events.push(event);
+     }
+ 
+     /// Whether or not this [`Document`] has any pending input events to be processed during
+     /// "update the rendering."
+     pub(crate) fn has_pending_input_events(&self) -> bool {
+-        !self.pending_input_events.borrow().is_empty()
++        !self
++            .pending_input_state
++            .borrow()
++            .pending_input_events
++            .is_empty()
+     }
+ 
+     pub(crate) fn alternate_action_keyboard_modifier_active(&self) -> bool {
+@@ -354,26 +358,54 @@
+         }
+     }
+ 
++    fn take_pending_input_events(&self, no_gc: &NoGC) -> PendingInputEvents {
++        mem::take(&mut *self.pending_input_state.safe_borrow_mut(no_gc))
++    }
++
++    /// Clear pending input events that will never be dispatched and notify the embedder.
++    pub(crate) fn clear_pending_events_and_notify_embedder(&self, no_gc: &NoGC) {
++        let PendingInputEvents {
++            pending_input_events,
++            coalesced_mouse_move_event_ids,
++            coalesced_wheel_event_ids,
++            ..
++        } = self.take_pending_input_events(no_gc);
++
++        let outcomes: Vec<_> = pending_input_events
++            .into_iter()
++            .map(|event| event.event.id)
++            .chain(coalesced_mouse_move_event_ids)
++            .chain(coalesced_wheel_event_ids)
++            .map(|id| InputEventOutcome {
++                id,
++                result: InputEventResult::DispatchFailed,
++            })
++            .collect();
++
++        if outcomes.is_empty() {
++            return;
++        }
++        self.window
++            .send_to_embedder(EmbedderMsg::InputEventsHandled(
++                self.window.webview_id(),
++                outcomes,
++            ));
++    }
++
+     pub(crate) fn handle_pending_input_events(&self, cx: &mut JSContext) {
+         debug_assert!(
+-            !self.pending_input_events.borrow().is_empty(),
++            self.has_pending_input_events(),
+             "handle_pending_input_events called with no events"
+         );
+         let mut realm = enter_auto_realm(cx, &*self.window);
+         let cx = &mut realm.current_realm();
+ 
+-        // Reset the mouse and wheel event indices.
+-        *self.mouse_move_event_index.safe_borrow_mut(cx.no_gc()) = None;
+-        *self.wheel_event_index.safe_borrow_mut(cx.no_gc()) = None;
+-        let pending_input_events =
+-            mem::take(&mut *self.pending_input_events.safe_borrow_mut(cx.no_gc()));
+-        let mut coalesced_mouse_move_event_ids = mem::take(
+-            &mut *self
+-                .coalesced_mouse_move_event_ids
+-                .safe_borrow_mut(cx.no_gc()),
+-        );
+-        let mut coalesced_wheel_event_ids =
+-            mem::take(&mut *self.coalesced_wheel_event_ids.safe_borrow_mut(cx.no_gc()));
++        let PendingInputEvents {
++            pending_input_events,
++            mut coalesced_mouse_move_event_ids,
++            mut coalesced_wheel_event_ids,
++            ..
++        } = self.take_pending_input_events(cx.no_gc());
+ 
+         let mut input_event_outcomes = Vec::with_capacity(
+             pending_input_events.len() +
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/html/document_metadata/htmlstyleelement.rs b/dom/html/document_metadata/htmlstyleelement.rs
---- a/dom/html/document_metadata/htmlstyleelement.rs	2026-12-01 15:32:33
-+++ b/dom/html/document_metadata/htmlstyleelement.rs	2026-12-01 15:32:35
+--- a/dom/html/document_metadata/htmlstyleelement.rs	2026-12-01 15:32:40
++++ b/dom/html/document_metadata/htmlstyleelement.rs	2026-12-01 15:32:41
 @@ -27,6 +27,7 @@
  use crate::dom::csp::{CspReporting, InlineCheckType};
  use crate::dom::css::cssstylesheet::CSSStyleSheet;
@@ -144,8 +351,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                  .stylesheetcontents_cache_key
                  .safe_borrow_mut(no_gc)
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/html/embedded_content/htmlimageelement.rs b/dom/html/embedded_content/htmlimageelement.rs
---- a/dom/html/embedded_content/htmlimageelement.rs	2026-12-01 15:32:33
-+++ b/dom/html/embedded_content/htmlimageelement.rs	2026-12-01 15:32:35
+--- a/dom/html/embedded_content/htmlimageelement.rs	2026-12-01 15:32:40
++++ b/dom/html/embedded_content/htmlimageelement.rs	2026-12-01 15:32:41
 @@ -132,9 +132,30 @@
      line_number: u64,
      image_request: Cell<ImageRequestPhase>,
@@ -213,8 +420,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              // > The element's src, srcset, width, or sizes attributes are set, changed, or
              // > removed.
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/serviceworker/notification.rs b/dom/serviceworker/notification.rs
---- a/dom/serviceworker/notification.rs	2026-12-01 15:32:33
-+++ b/dom/serviceworker/notification.rs	2026-12-01 15:32:35
+--- a/dom/serviceworker/notification.rs	2026-12-01 15:32:40
++++ b/dom/serviceworker/notification.rs	2026-12-01 15:32:41
 @@ -881,6 +881,12 @@
              }
          }
@@ -229,8 +436,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              self.fetch_and_show_when_ready(request, resource_type);
          }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/webgl/vertexarrayobject.rs b/dom/webgl/vertexarrayobject.rs
---- a/dom/webgl/vertexarrayobject.rs	2026-12-01 15:32:33
-+++ b/dom/webgl/vertexarrayobject.rs	2026-12-01 15:32:35
+--- a/dom/webgl/vertexarrayobject.rs	2026-12-01 15:32:40
++++ b/dom/webgl/vertexarrayobject.rs	2026-12-01 15:32:41
 @@ -2,7 +2,7 @@
   * License, v. 2.0. If a copy of the MPL was not distributed with this
   * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -477,8 +684,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
  #[derive(Clone, JSTraceable, MallocSizeOf)]
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/webgl/webgl2renderingcontext.rs b/dom/webgl/webgl2renderingcontext.rs
---- a/dom/webgl/webgl2renderingcontext.rs	2026-12-01 15:32:33
-+++ b/dom/webgl/webgl2renderingcontext.rs	2026-12-01 15:32:35
+--- a/dom/webgl/webgl2renderingcontext.rs	2026-12-01 15:32:40
++++ b/dom/webgl/webgl2renderingcontext.rs	2026-12-01 15:32:41
 @@ -1396,7 +1396,6 @@
  
      /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.2>
@@ -500,8 +707,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              _ => return self.base.BindBuffer(cx, target, buffer),
          };
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/webgl/webglbuffer.rs b/dom/webgl/webglbuffer.rs
---- a/dom/webgl/webglbuffer.rs	2026-12-01 15:32:33
-+++ b/dom/webgl/webglbuffer.rs	2026-12-01 15:32:35
+--- a/dom/webgl/webglbuffer.rs	2026-12-01 15:32:40
++++ b/dom/webgl/webglbuffer.rs	2026-12-01 15:32:41
 @@ -4,10 +4,11 @@
  
  // https://www.khronos.org/registry/webgl/specs/latest/1.0/webgl.idl
@@ -541,8 +748,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          )
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/webgl/webglrenderingcontext.rs b/dom/webgl/webglrenderingcontext.rs
---- a/dom/webgl/webglrenderingcontext.rs	2026-12-01 15:32:33
-+++ b/dom/webgl/webglrenderingcontext.rs	2026-12-01 15:32:35
+--- a/dom/webgl/webglrenderingcontext.rs	2026-12-01 15:32:40
++++ b/dom/webgl/webglrenderingcontext.rs	2026-12-01 15:32:41
 @@ -2821,12 +2821,10 @@
  
      /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.5>
@@ -558,8 +765,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              _ => return self.webgl_error(InvalidEnum),
          };
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/webgl/webglvertexarrayobject.rs b/dom/webgl/webglvertexarrayobject.rs
---- a/dom/webgl/webglvertexarrayobject.rs	2026-12-01 15:32:33
-+++ b/dom/webgl/webglvertexarrayobject.rs	2026-12-01 15:32:35
+--- a/dom/webgl/webglvertexarrayobject.rs	2026-12-01 15:32:40
++++ b/dom/webgl/webglvertexarrayobject.rs	2026-12-01 15:32:41
 @@ -67,6 +67,14 @@
          self.array_object.element_array_buffer()
      }
@@ -576,8 +783,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          self.array_object.get_vertex_attrib(index)
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/webgl/webglvertexarrayobjectoes.rs b/dom/webgl/webglvertexarrayobjectoes.rs
---- a/dom/webgl/webglvertexarrayobjectoes.rs	2026-12-01 15:32:33
-+++ b/dom/webgl/webglvertexarrayobjectoes.rs	2026-12-01 15:32:35
+--- a/dom/webgl/webglvertexarrayobjectoes.rs	2026-12-01 15:32:40
++++ b/dom/webgl/webglvertexarrayobjectoes.rs	2026-12-01 15:32:41
 @@ -67,6 +67,14 @@
          self.array_object.element_array_buffer()
      }
@@ -594,8 +801,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          self.array_object.get_vertex_attrib(index)
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/window/location.rs b/dom/window/location.rs
---- a/dom/window/location.rs	2026-12-01 15:32:34
-+++ b/dom/window/location.rs	2026-12-01 15:32:36
+--- a/dom/window/location.rs	2026-12-01 15:32:40
++++ b/dom/window/location.rs	2026-12-01 15:32:41
 @@ -625,8 +625,11 @@
          }
          // Step 3. Assert: this's relevant Document's ancestor origins list is not null.
@@ -612,15 +819,27 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
  }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/event_loop/script_thread.rs b/event_loop/script_thread.rs
---- a/event_loop/script_thread.rs	2026-12-01 15:32:32
-+++ b/event_loop/script_thread.rs	2026-12-01 15:32:34
-@@ -1251,6 +1251,9 @@
+--- a/event_loop/script_thread.rs	2026-12-01 15:32:39
++++ b/event_loop/script_thread.rs	2026-12-01 15:32:41
+@@ -1136,6 +1136,11 @@
+             };
+ 
+             if !document.is_fully_active() {
++                if !document.is_active() {
++                    document
++                        .event_handler()
++                        .clear_pending_events_and_notify_embedder(cx.no_gc());
++                }
+                 continue;
+             }
+ 
+@@ -1250,6 +1255,9 @@
+             // > doc's relevant global object as the timestamp. [INTERSECTIONOBSERVER]
              // TODO(stevennovaryo): The time attribute should be relative to the time origin of the global object
              document.update_intersection_observer_steps(cx, CrossProcessInstant::now());
- 
++
 +            // rever: lazy images are observed the same way, at the same point.
 +            document.load_lazy_images_near_viewport(cx);
-+
+ 
              // See <https://github.com/whatwg/html/issues/12704>.
              // Unspecified, but necessary: Any of the previous callbacks may have put the
-             // document into a render-blocked state. If that's the case, then abort the
