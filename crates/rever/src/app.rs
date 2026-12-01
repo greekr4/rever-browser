@@ -1016,6 +1016,9 @@ pub(crate) struct Browser {
     /// The tools' shared context — the scan clears this site's findings through it.
     tool_context: Arc<ToolContext>,
     pub page_focus: FocusHandle,
+    /// Focused as a fallback when nothing else is, so the window shortcuts (which hang
+    /// off the root) still reach their handlers when no page or input holds focus.
+    pub root_focus: FocusHandle,
     pub lang: Lang,
     pub theme_mode: ThemeMode,
     pub layout: Layout,
@@ -1041,6 +1044,9 @@ pub(crate) struct Browser {
     waiting_shots: Vec<WaitingShot>,
     /// Height of the open bottom chip panel; the user drags its top edge.
     pub panel_height: f32,
+    /// Docked (takes height from the page, the old split) or, by default, floating over
+    /// the page's lower edge so opening it never resizes the webview.
+    pub panel_docked: bool,
     /// While the panel's top edge is dragged: (pointer y at start, height at start).
     pub panel_drag: Option<(f32, f32)>,
     /// The Red Team scan dialog (a movable popup) is open.
@@ -1368,6 +1374,12 @@ impl Browser {
                 .get(crate::page_settings::SHOW_BOOKMARKS_KEY)
                 .as_deref(),
         );
+        let panel_docked = crate::page_settings::panel_docked_on(
+            stores
+                .storage
+                .get(crate::page_settings::PANEL_DOCK_KEY)
+                .as_deref(),
+        );
         // REVER_THEME wins over the saved choice, for previews and captures.
         let theme_mode = if std::env::var("REVER_THEME").is_ok_and(|mode| !mode.is_empty()) {
             ThemeMode::from_env()
@@ -1682,6 +1694,7 @@ impl Browser {
             mcp,
             tool_context,
             page_focus: cx.focus_handle(),
+            root_focus: cx.focus_handle(),
             lang,
             theme_mode,
             layout,
@@ -1697,6 +1710,7 @@ impl Browser {
             waiting_shots: Vec::new(),
             wheel_wake_due: false,
             panel_height: 320.0,
+            panel_docked,
             panel_drag: None,
             redteam_open: false,
             redteam_intensity: "readonly",
@@ -2739,6 +2753,18 @@ impl Browser {
         self.show_bookmarks = !self.show_bookmarks;
         let key = crate::page_settings::SHOW_BOOKMARKS_KEY;
         let value = if self.show_bookmarks { "on" } else { "off" };
+        if let Err(error) = self.stores.storage.set(key, value) {
+            eprintln!("rever: {key} was not saved: {error}");
+        }
+        cx.notify();
+    }
+
+    /// Float the bottom panel over the page (default) or dock it so it takes height
+    /// from the page. Switching never changes the webview in overlay mode.
+    pub(crate) fn toggle_panel_dock(&mut self, cx: &mut Context<Self>) {
+        self.panel_docked = !self.panel_docked;
+        let key = crate::page_settings::PANEL_DOCK_KEY;
+        let value = if self.panel_docked { "on" } else { "off" };
         if let Err(error) = self.stores.storage.set(key, value) {
             eprintln!("rever: {key} was not saved: {error}");
         }
@@ -4239,6 +4265,9 @@ fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
     let show_bookmarks = browser
         .read_with(cx, |this, _| this.show_bookmarks)
         .unwrap_or(true);
+    let panel_docked = browser
+        .read_with(cx, |this, _| this.panel_docked)
+        .unwrap_or(false);
     // An action that needs the window (to lay the page out or open a tab).
     let act_in = |action: fn(&mut Browser, &mut Window, &mut Context<Browser>)| {
         let browser = browser.clone();
@@ -4285,6 +4314,13 @@ fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
                     "menu.on"
                 } else {
                     "menu.off"
+                },
+            )),
+            AppMenuItem::new(t("menu.panelDock"), act(Browser::toggle_panel_dock)).hint(t(
+                if panel_docked {
+                    "menu.panelDock.docked"
+                } else {
+                    "menu.panelDock.overlay"
                 },
             )),
             AppMenuItem::new(

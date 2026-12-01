@@ -46,24 +46,30 @@ fn binary_path(command: &str) -> Option<String> {
     detect_agents(&[probe]).into_iter().next()?.resolved_path
 }
 
-/// An ACP CLI's argv after the binary, and the model to set over ACP once the session
-/// exists. OMP alone takes the model at launch; `default` keeps the CLI's own model.
-fn acp_launch<'a>(def: &AcpAgentDef, model: Option<&'a str>) -> (Vec<String>, Option<&'a str>) {
+/// An ACP CLI's argv after the binary, the model to set over ACP once the session
+/// exists, and any environment on top of `def.env`. OMP takes the model at launch as
+/// `--model`; Codex takes it as a `CODEX_CONFIG` session-config override; the rest set
+/// it over ACP. `default` keeps the CLI's own model.
+fn acp_launch(
+    def: &AcpAgentDef,
+    model: Option<&str>,
+) -> (Vec<String>, Option<String>, Vec<(&'static str, String)>) {
     let model = model.filter(|model| *model != "default");
     let mut args: Vec<String> = def.args.iter().map(|arg| (*arg).to_owned()).collect();
     match (def.id, model) {
         (AcpAgentId::Omp, Some(model)) => {
             args.extend(["--model".to_owned(), model.to_owned()]);
-            (args, None)
+            (args, None, Vec::new())
         }
-        // codex-acp does not honour `session/set_model`, so the chosen model is
-        // ignored and Codex falls back to ~/.codex/config.toml. Ride it in at launch
-        // as a config override instead, the way the Codex CLI itself takes it.
+        // codex-acp applies the Codex session config from `CODEX_CONFIG`, so the chosen
+        // model rides in there as the bare id the picker stores. Its `session/set_model`
+        // wants `modelId[effort]` and errors on a bare id, and it ignores a `-c model=`
+        // arg, so without this the session keeps the ~/.codex/config.toml default.
         (AcpAgentId::Codex, Some(model)) => {
-            args.extend(["-c".to_owned(), format!("model={model}")]);
-            (args, None)
+            let config = serde_json::json!({ "model": model }).to_string();
+            (args, None, vec![("CODEX_CONFIG", config)])
         }
-        _ => (args, model),
+        (_, model) => (args, model.map(str::to_owned), Vec::new()),
     }
 }
 
@@ -113,9 +119,16 @@ pub fn spawn_agent(
         | AcpAgentId::GrokCli => {
             let def = def(agent);
             let command = binary_path(def.command).unwrap_or_else(|| def.command.to_owned());
-            let (args, model) = acp_launch(def, model);
+            let (args, acp_model, extra_env) = acp_launch(def, model);
+            let mut env: Vec<(&str, &str)> = def.env.to_vec();
+            env.extend(extra_env.iter().map(|(key, value)| (*key, value.as_str())));
             return Ok(Box::new(AcpSession::spawn(
-                &command, &args, def.env, cwd, model, wake,
+                &command,
+                &args,
+                &env,
+                cwd,
+                acp_model.as_deref(),
+                wake,
             )?));
         }
         AcpAgentId::Anthropic => (ApiConfig::ANTHROPIC, || api_key(ApiProvider::Anthropic)),
@@ -290,7 +303,11 @@ mod tests {
             let def = def(id);
             assert_eq!(def.command, command, "{id:?}");
             assert_eq!(def.env, env, "{id:?}");
-            assert_eq!(acp_launch(def, None), (to_strings(args), None), "{id:?}");
+            assert_eq!(
+                acp_launch(def, None),
+                (to_strings(args), None, Vec::new()),
+                "{id:?}"
+            );
         }
     }
 
@@ -300,28 +317,48 @@ mod tests {
             acp_launch(def(AcpAgentId::Omp), Some("anthropic/claude-opus-5-5")),
             (
                 to_strings(&["acp", "--model", "anthropic/claude-opus-5-5"]),
-                None
+                None,
+                Vec::new(),
             )
         );
-        // Codex takes it as a config override, since codex-acp ignores session/set_model.
+        // Codex takes the model through CODEX_CONFIG (merged into the Codex session
+        // config), since codex-acp ignores a `-c model=` arg and its session/set_model
+        // rejects the bare id the picker stores. No arg, no ACP model.
         assert_eq!(
             acp_launch(def(AcpAgentId::Codex), Some("gpt-6-luna")),
-            (to_strings(&["-c", "model=gpt-6-luna"]), None)
+            (
+                Vec::new(),
+                None,
+                vec![("CODEX_CONFIG", r#"{"model":"gpt-6-luna"}"#.to_owned())],
+            )
         );
         assert_eq!(
             acp_launch(def(AcpAgentId::Kimi), Some("kimi-k3")),
-            (to_strings(&["acp"]), Some("kimi-k3"))
+            (to_strings(&["acp"]), Some("kimi-k3".to_owned()), Vec::new())
         );
         // The catalog's `default` row means the CLI's own model, for OMP and Codex as
         // for the rest: nothing rides in, the CLI picks its configured default.
         assert_eq!(
             acp_launch(def(AcpAgentId::Omp), Some("default")),
-            (to_strings(&["acp"]), None)
+            (to_strings(&["acp"]), None, Vec::new())
         );
         assert_eq!(
             acp_launch(def(AcpAgentId::Codex), Some("default")),
-            (Vec::new(), None)
+            (Vec::new(), None, Vec::new())
         );
+    }
+
+    #[test]
+    fn codex_config_env_is_valid_json_carrying_the_chosen_model() {
+        // The form the adapter honours: a live `initialize` + `session/new` with this
+        // env set returns the chosen model as the session's currentModelId (verified
+        // against @agentclientprotocol/codex-acp 1.0.2).
+        let (_, acp_model, env) = acp_launch(def(AcpAgentId::Codex), Some("gpt-5.6-terra"));
+        assert_eq!(acp_model, None);
+        let (key, value) = env.first().expect("Codex rides the model in via env");
+        assert_eq!(*key, "CODEX_CONFIG");
+        let parsed: serde_json::Value = serde_json::from_str(value).expect("valid JSON");
+        assert_eq!(parsed["model"], "gpt-5.6-terra");
     }
 
     fn to_strings(args: &[&str]) -> Vec<String> {
