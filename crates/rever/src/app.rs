@@ -1349,6 +1349,8 @@ pub(crate) struct Browser {
     /// The Sequencer tool, when open.
     pub sequencer: Option<crate::shell::sequencer::Sequencer>,
     pub sequencer_run: u64,
+    /// The Collaborator (local OOB listener) tool, when open.
+    pub collaborator: Option<crate::shell::collaborator::Collaborator>,
     /// A field that a just-opened overlay wants focused on the next render (the
     /// place that has the window). Taken and focused once.
     pub pending_focus: Option<FocusHandle>,
@@ -1614,7 +1616,34 @@ impl Browser {
                     });
                     settle(700).await;
                     report_shot(&dir, &format!("sequencer-{suffix}.png"));
-                    let _ = this.update(cx, |this, cx| this.close_sequencer(cx));
+                    // Collaborator: listening, with a couple of recorded hits.
+                    let _ = this.update(cx, |this, cx| {
+                        this.close_sequencer(cx);
+                        this.open_collaborator(cx);
+                        if let Some(collab) = this.collaborator.as_mut() {
+                            let token = collab.token().to_owned();
+                            collab.seed_for_shot(
+                                "127.0.0.1:9191",
+                                vec![
+                                    crate::shell::collaborator::Hit {
+                                        ts_ms: 37_200_000,
+                                        method: "GET".into(),
+                                        path: format!("/{token}/ping"),
+                                        source: "127.0.0.1:54233".into(),
+                                    },
+                                    crate::shell::collaborator::Hit {
+                                        ts_ms: 37_205_000,
+                                        method: "POST".into(),
+                                        path: format!("/{token}/webhook"),
+                                        source: "127.0.0.1:54240".into(),
+                                    },
+                                ],
+                            );
+                        }
+                    });
+                    settle(700).await;
+                    report_shot(&dir, &format!("collaborator-{suffix}.png"));
+                    let _ = this.update(cx, |this, cx| this.close_collaborator(cx));
                 }
                 // The tab strip with many tabs open: they shrink to share the strip.
                 let _ = this.update(cx, |this, cx| {
@@ -2108,6 +2137,7 @@ impl Browser {
             intruder_run: 0,
             sequencer: None,
             sequencer_run: 0,
+            collaborator: None,
             strip_titlebar_armed: false,
             pending_focus: None,
             panel_drawn: 0.0,
@@ -3231,6 +3261,7 @@ impl Browser {
             OpenComparer => self.open_comparer(cx),
             OpenIntruder => self.open_intruder(cx),
             OpenSequencer => self.open_sequencer(cx),
+            OpenCollaborator => self.open_collaborator(cx),
             ToggleScopeFilter => self.toggle_scope_filter(cx),
             OpenRedteam => self.open_redteam(cx),
         }
@@ -3830,6 +3861,66 @@ impl Browser {
             });
         })
         .detach();
+    }
+
+    /// Open the Collaborator (local OOB listener) tool.
+    pub(crate) fn open_collaborator(&mut self, cx: &mut Context<Self>) {
+        use crate::shell::collaborator::Collaborator;
+        let port = cx.new(|cx| TextInput::new("", cx));
+        port.update(cx, |i, cx| i.set_text("9191", cx));
+        cx.observe(&port, |_, _, cx| cx.notify()).detach();
+        self.collaborator = Some(Collaborator::new(port));
+        cx.notify();
+    }
+
+    pub(crate) fn close_collaborator(&mut self, cx: &mut Context<Self>) {
+        if let Some(collab) = self.collaborator.as_mut() {
+            collab.stop();
+        }
+        self.collaborator = None;
+        cx.notify();
+    }
+
+    /// Start or stop the local Collaborator listener.
+    pub(crate) fn toggle_collaborator(&mut self, cx: &mut Context<Self>) {
+        let Some(collab) = self.collaborator.as_mut() else {
+            return;
+        };
+        if collab.listening() {
+            collab.stop();
+        } else {
+            let port = collab
+                .port
+                .read(cx)
+                .text()
+                .trim()
+                .parse::<u16>()
+                .unwrap_or(0);
+            // Repaint once a second while listening so new hits appear.
+            let handle = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(900))
+                        .await;
+                    let alive = handle
+                        .update(cx, |this, cx| {
+                            let on = this.collaborator.as_ref().is_some_and(|c| c.listening());
+                            if on {
+                                cx.notify();
+                            }
+                            on
+                        })
+                        .unwrap_or(false);
+                    if !alive {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            collab.start(port);
+        }
+        cx.notify();
     }
 
     /// Flip the Traffic panel's "in-scope only" filter and bring the panel up.

@@ -4,6 +4,7 @@
 
 mod chat;
 mod chip_bar;
+pub(crate) mod collaborator;
 pub(crate) mod comparer;
 pub(crate) mod decoder;
 pub(crate) mod intruder;
@@ -406,7 +407,8 @@ impl Render for Browser {
             .children(self.match_replace_overlay(&theme, cx))
             .children(self.comparer_overlay(&theme, cx))
             .children(self.intruder_overlay(&theme, cx))
-            .children(self.sequencer_overlay(&theme, cx));
+            .children(self.sequencer_overlay(&theme, cx))
+            .children(self.collaborator_overlay(&theme, cx));
         self.shortcut_handlers(root, cx)
     }
 }
