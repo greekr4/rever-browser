@@ -13,7 +13,7 @@
 
 </div>
 
-> **Work in progress.** On November 19, 2026 a Rust rewrite (GPUI and Servo) replaced the Electron app. There is no installer yet, so you build it from source. macOS only.
+> **macOS only (Apple Silicon).** On November 19, 2026 a Rust rewrite (GPUI and Servo) replaced the Electron app. Download the signed app below, or build it from source.
 
 ## What it does
 
@@ -27,6 +27,16 @@ rever is a desktop browser written in Rust. A [GPUI](https://github.com/zed-indu
 - **Automation.** Save a working flow as a macro, or export a request as a CLI command or Python code.
 - **Red Team mode.** Pick a target and it signs up, logs in, checks pages in parallel and writes a findings report. Requests that change data only go to your own machine and the lab targets you list.
 - **Profiles.** Each profile keeps its own cookies. You can import logged-in sessions from Chromium browsers, Firefox and Safari.
+
+## Install (macOS)
+
+Download `rever-browser-0.3.0-arm64.dmg` from the [v0.3.0 release](https://github.com/greekr4/rever-browser/releases/tag/v0.3.0), open it and drag the app to Applications. Apple Silicon only.
+
+The app is signed with a Developer ID but not notarized yet. On the first launch, right-click the app and choose **Open**, then confirm the dialog. After that it opens normally.
+
+The built-in agent needs `claude` (Claude Code) on your PATH. Install `webcrack` if you want JavaScript deobfuscation.
+
+Prefer to build it yourself? See the quick start below.
 
 ## Quick start
 
@@ -49,7 +59,7 @@ The built-in agent needs `claude` (Claude Code) on your PATH. Install `webcrack`
 
 ## Status
 
-Still in progress. macOS only, built from source, no installer yet. The old Electron app is in the git history. Bug reports and PRs are welcome. See [CONTRIBUTING.md](./CONTRIBUTING.md).
+macOS only (Apple Silicon). The old Electron app is in the git history. Bug reports and PRs are welcome. See [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ## License
 

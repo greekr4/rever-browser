@@ -7496,7 +7496,7 @@ dependencies = [
 
 [[package]]
 name = "rever"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "cookie 0.18.2",
