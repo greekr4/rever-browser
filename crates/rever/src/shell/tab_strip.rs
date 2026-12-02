@@ -25,6 +25,58 @@ pub(crate) const SIDEBAR_WIDTH: f32 = 240.0;
 
 /// The widest a tab grows on the strip; a longer title is cut with an ellipsis.
 const TAB_MAX_WIDTH: f32 = 240.0;
+/// The narrowest a strip tab shrinks to: room for the favicon and the close
+/// button with their padding, the title dropped. Below this the strip scrolls.
+const TAB_MIN_WIDTH: f32 = 44.0;
+/// Below this width a strip tab hides its title and shows the favicon only.
+const TAB_TITLE_MIN: f32 = 72.0;
+/// The active tab keeps at least this width while the others shrink, so it stays
+/// readable, as long as there is room for the rest at their minimum.
+const ACTIVE_MIN_WIDTH: f32 = 120.0;
+/// Room the "+" new-tab button and the spaces button each take at the strip ends,
+/// kept clear when the tabs are sized so they do not push those off the strip.
+const STRIP_END_ROOM: f32 = 40.0;
+
+/// How wide each of `n` strip tabs is drawn so they share `available` px, and
+/// whether the strip must scroll because even the minimum did not fit. Every tab
+/// is clamped to `[TAB_MIN_WIDTH, TAB_MAX_WIDTH]`; when they have shrunk below a
+/// comfortable width the active tab (at `active`) keeps `ACTIVE_MIN_WIDTH` while
+/// the rest take what is left, never under the minimum. Chrome's tab strip.
+fn strip_tab_widths(n: usize, available: f32, active: usize) -> (Vec<f32>, bool) {
+    if n == 0 {
+        return (Vec::new(), false);
+    }
+    let n_f = n as f32;
+    let share = available / n_f;
+    // Plenty of room: cap at the maximum, the empty strip holds the rest.
+    if share >= TAB_MAX_WIDTH {
+        return (vec![TAB_MAX_WIDTH; n], false);
+    }
+    // Not even the minimum fits for all: every tab at the minimum, the strip scrolls.
+    if share < TAB_MIN_WIDTH {
+        return (vec![TAB_MIN_WIDTH; n], true);
+    }
+    // One tab, or still comfortable: share the width equally.
+    if n == 1 || share >= ACTIVE_MIN_WIDTH {
+        return (vec![share; n], false);
+    }
+    // Shrunk below comfort: widen the active tab, split the rest among the others.
+    let active_w = ACTIVE_MIN_WIDTH
+        .min(available - (n_f - 1.0) * TAB_MIN_WIDTH)
+        .max(share);
+    let rest = ((available - active_w) / (n_f - 1.0)).max(TAB_MIN_WIDTH);
+    let widths = (0..n)
+        .map(|index| if index == active { active_w } else { rest })
+        .collect();
+    (widths, false)
+}
+
+/// The room on the strip the tabs share: the window width less the traffic-light
+/// inset, the right padding, the two end buttons and the gaps between tabs.
+fn strip_available(window_width: f32, left: f32, n: usize) -> f32 {
+    let gaps = n.saturating_sub(1) as f32 * 2.0;
+    (window_width - left - 8.0 - STRIP_END_ROOM * 2.0 - gaps).max(0.0)
+}
 
 /// The room a title gets inside a tab: the tab's width less the favicon, the gaps, the
 /// close button and the padding around them. GPUI shapes a line once, at the width of
@@ -37,6 +89,12 @@ fn tab_title_budget(side: bool, closable: bool) -> f32 {
     } else {
         TAB_MAX_WIDTH
     };
+    tab_title_budget_for(tab_width, closable)
+}
+
+/// The title room inside a tab of a given width: the width less the favicon, the
+/// gaps, the close button and the padding around them.
+fn tab_title_budget_for(tab_width: f32, closable: bool) -> f32 {
     // The close button rides in a 18px circle after an 8px gap, only when a tab can close.
     let close = if closable { 8.0 + 18.0 } else { 0.0 };
     // tab padding (12 left, 8 right) + favicon (16) + the 8px gap after it + the close column.
@@ -47,6 +105,12 @@ fn tab_title_budget(side: bool, closable: bool) -> f32 {
 /// fits and the tab may shrink to it.
 fn tab_title_width(natural: f32, side: bool, closable: bool) -> Option<f32> {
     let budget = tab_title_budget(side, closable);
+    (natural > budget).then_some(budget)
+}
+
+/// As [`tab_title_width`] but for a strip tab of an explicit computed width.
+fn tab_title_width_for(natural: f32, tab_width: f32, closable: bool) -> Option<f32> {
+    let budget = tab_title_budget_for(tab_width, closable);
     (natural > budget).then_some(budget)
 }
 
@@ -63,31 +127,57 @@ impl Browser {
         } else {
             TRAFFIC_LIGHTS_WIDTH
         };
-        let tabs: Vec<_> = self
-            .space_tabs()
+        let order = self.space_tabs();
+        // The active tab's position within this space, for the width split.
+        let active_pos = order
+            .iter()
+            .position(|&index| index == self.active)
+            .unwrap_or(0);
+        let window_width: f32 = window.viewport_size().width.into();
+        let available = strip_available(window_width, left, order.len());
+        let (widths, scroll) = strip_tab_widths(order.len(), available, active_pos);
+        let tabs: Vec<_> = order
             .into_iter()
-            .map(|index| self.tab(index, false, theme, window, cx))
+            .zip(widths)
+            .map(|(index, width)| self.tab(index, Some(width), theme, window, cx))
             .collect();
         div()
             .h(px(STRIP_HEIGHT))
             .flex()
             .flex_none()
             .items_end()
-            .gap(px(2.0))
             .pl(px(left))
             .pr(px(8.0))
             .bg(theme.chrome_frame)
-            // The tabs of the space that is shown.
-            .children(tabs)
-            .child(div().pb(px(3.0)).pl(px(4.0)).child(
-                icon_button("new-tab", "plus", 28.0, theme).on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.new_tab(window, cx)),
-                ),
-            ))
-            // The empty rest of the strip: a double click zooms the window, as a title bar's does.
-            .child(title_bar_room("tab-strip-empty"))
-            // The way to the grid view of the spaces.
-            .child(div().pb(px(3.0)).child(self.spaces_button(theme, cx)))
+            // The tabs share the strip: they shrink to fit, and only scroll here
+            // when even the minimum width did not. The "+" button rides with them.
+            .child(
+                div()
+                    .id("tab-strip-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_end()
+                    .gap(px(2.0))
+                    .when(scroll, |row| row.overflow_x_scroll())
+                    .children(tabs)
+                    .child(div().pb(px(3.0)).pl(px(4.0)).flex_none().child(
+                        icon_button("new-tab", "plus", 28.0, theme).on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.new_tab(window, cx)
+                            }),
+                        ),
+                    ))
+                    // The empty rest of the strip: a double click zooms the window.
+                    .child(title_bar_room("tab-strip-empty")),
+            )
+            // The way to the grid view of the spaces, always at the right end.
+            .child(
+                div()
+                    .pb(px(3.0))
+                    .flex_none()
+                    .child(self.spaces_button(theme, cx)),
+            )
     }
 
     /// The sidebar of the two layouts that list the tabs at the side. In
@@ -107,7 +197,7 @@ impl Browser {
         let tabs: Vec<_> = self
             .space_tabs()
             .into_iter()
-            .map(|index| self.tab(index, true, theme, window, cx))
+            .map(|index| self.tab(index, None, theme, window, cx))
             .collect();
         let (hover, dim) = (theme.chrome_hover, theme.text_dim);
         let new_tab = div()
@@ -207,15 +297,17 @@ impl Browser {
         )
     }
 
-    /// One tab: `side` draws it as a row of the sidebar, otherwise as a tab of the strip.
+    /// One tab. `strip_width` is `Some(w)` for a tab of the top strip, drawn at
+    /// that computed width; `None` draws it as a row of the sidebar.
     fn tab(
         &self,
         index: usize,
-        side: bool,
+        strip_width: Option<f32>,
         theme: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let side = strip_width.is_none();
         let tab = &self.tabs[index];
         let active = index == self.active;
         let closable = self.tabs.len() > 1;
@@ -226,9 +318,12 @@ impl Browser {
         } else {
             tab.title.clone()
         };
+        // Below a width a strip tab hides its title and shows the favicon only;
+        // the active one keeps its title (it is widened to stay readable).
+        let show_title = strip_width.is_none_or(|width| width >= TAB_TITLE_MIN || active);
         // A title wider than its room is drawn in a box of a set width so GPUI ends it
         // with an ellipsis; one that fits keeps its natural width and the tab shrinks to it.
-        let title_width = {
+        let title_width = show_title.then(|| {
             let run = TextRun {
                 len: label.len(),
                 font: window.text_style().font(),
@@ -240,8 +335,15 @@ impl Browser {
             let line = window
                 .text_system()
                 .shape_line(label.clone(), px(12.0), &[run], None);
-            tab_title_width(f32::from(line.width), side, closable)
-        };
+            let natural = f32::from(line.width);
+            match strip_width {
+                Some(width) => tab_title_width_for(natural, width, closable),
+                None => tab_title_width(natural, side, closable),
+            }
+        });
+        // The close button shows on the sidebar and on wide strip tabs; on a
+        // narrow favicon-only tab it shows on the active tab only.
+        let show_close = closable && (show_title || active);
         div()
             .id(("tab", index))
             // A sleeping tab is drawn faint: its page loads again when it is picked.
@@ -256,8 +358,8 @@ impl Browser {
             .text_size(px(12.0))
             .cursor_pointer()
             .when(side, |tab| tab.rounded(px(8.0)))
-            .when(!side, |tab| {
-                tab.min_w(px(120.0)).max_w(px(240.0)).rounded_t(px(8.0))
+            .when_some(strip_width, |tab, width| {
+                tab.w(px(width)).rounded_t(px(8.0))
             })
             .when(active, |tab| {
                 tab.bg(theme.chrome_toolbar).text_color(theme.text)
@@ -291,18 +393,21 @@ impl Browser {
                 Some(favicon) => img(favicon).size(px(16.0)).flex_none().into_any_element(),
                 None => icon("globe", 16.0, dim).into_any_element(),
             })
+            // The title, unless the tab is too narrow and shows its favicon only.
             // Right padding keeps the ellipsis off the tab's edge and the close
             // button, so a long title fades out with clear space instead of a hard cut.
-            .child(match title_width {
-                // A long title is drawn in a box of a set width so GPUI cuts it with an
-                // ellipsis. The width goes one level below the flex item: a flex item is
-                // measured at its content size first, ignoring its own width, which would
-                // shape the title full-length and clip it bare (see bookmark_bar).
-                Some(width) => div()
-                    .flex_none()
-                    .child(div().w(px(width)).pr(px(8.0)).truncate().child(label)),
-                // A title that fits grows to fill the tab; there is nothing to cut.
-                None => div().flex_1().min_w_0().pr(px(8.0)).truncate().child(label),
+            .when_some(title_width, move |tab, inner| {
+                tab.child(match inner {
+                    // A long title is drawn in a box of a set width so GPUI cuts it with an
+                    // ellipsis. The width goes one level below the flex item: a flex item is
+                    // measured at its content size first, ignoring its own width, which would
+                    // shape the title full-length and clip it bare (see bookmark_bar).
+                    Some(width) => div()
+                        .flex_none()
+                        .child(div().w(px(width)).pr(px(8.0)).truncate().child(label)),
+                    // A title that fits grows to fill the tab; there is nothing to cut.
+                    None => div().flex_1().min_w_0().pr(px(8.0)).truncate().child(label),
+                })
             })
             // The agent's mark: a tool is driving this tab.
             .when(self.agent_on(tab), |tab| {
@@ -314,7 +419,7 @@ impl Browser {
                         .bg(theme.accent),
                 )
             })
-            .when(closable, |tab| {
+            .when(show_close, |tab| {
                 tab.child(
                     div()
                         .id(("tab-close", index))
@@ -438,5 +543,58 @@ mod title_width_tests {
         // The sidebar's narrower tab gives the title less room than the strip's.
         assert!(tab_title_budget(true, true) < tab_title_budget(false, true));
         assert_eq!(tab_title_budget(true, true), (SIDEBAR_WIDTH - 16.0) - 70.0);
+    }
+}
+
+#[cfg(test)]
+mod strip_width_tests {
+    use super::{ACTIVE_MIN_WIDTH, TAB_MAX_WIDTH, TAB_MIN_WIDTH, strip_tab_widths};
+
+    #[test]
+    fn plenty_of_room_caps_each_tab_at_the_maximum_without_scrolling() {
+        let (widths, scroll) = strip_tab_widths(10, 4000.0, 0);
+        assert_eq!(widths, vec![TAB_MAX_WIDTH; 10]);
+        assert!(!scroll);
+    }
+
+    #[test]
+    fn tabs_shrink_to_share_the_width_and_never_below_the_minimum() {
+        let (widths, scroll) = strip_tab_widths(10, 1000.0, 0);
+        assert!(!scroll);
+        assert_eq!(widths.len(), 10);
+        // Every tab is within bounds and the total fits the available width.
+        assert!(
+            widths
+                .iter()
+                .all(|&w| (TAB_MIN_WIDTH..=TAB_MAX_WIDTH).contains(&w))
+        );
+        let total: f32 = widths.iter().sum();
+        assert!(total <= 1000.0 + 0.5, "tabs must fit the available width");
+    }
+
+    #[test]
+    fn the_active_tab_stays_wider_when_tabs_have_shrunk_below_comfort() {
+        // 1000px over 10 tabs is ~100px each, below the comfortable width.
+        let (widths, _) = strip_tab_widths(10, 1000.0, 3);
+        assert!(widths[3] >= ACTIVE_MIN_WIDTH);
+        assert!(
+            widths[3] > widths[0],
+            "the active tab must be wider than the rest"
+        );
+    }
+
+    #[test]
+    fn below_the_minimum_every_tab_is_minimum_and_the_strip_scrolls() {
+        let (widths, scroll) = strip_tab_widths(10, 300.0, 0);
+        assert_eq!(widths, vec![TAB_MIN_WIDTH; 10]);
+        assert!(scroll);
+    }
+
+    #[test]
+    fn no_tabs_or_a_lone_tab_are_handled() {
+        assert_eq!(strip_tab_widths(0, 1000.0, 0), (Vec::new(), false));
+        let (widths, scroll) = strip_tab_widths(1, 1000.0, 0);
+        assert_eq!(widths, vec![TAB_MAX_WIDTH]);
+        assert!(!scroll);
     }
 }
