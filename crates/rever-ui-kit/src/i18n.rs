@@ -14,6 +14,7 @@ pub enum Lang {
 // Kept in key order: `Lang::t` finds a key by binary search.
 /// Strings the Rust app added: the Electron dictionaries (`locales.rs`) never had them.
 const PORT_STRINGS: &[(&str, &str, &str)] = &[
+    ("apimap.hideStatic", "Hide static", "정적 숨기기"),
     ("chat.tools.ran", "Ran {n} tools", "도구 {n}개 실행함"),
     (
         "chat.tools.running",

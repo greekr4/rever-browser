@@ -1030,6 +1030,33 @@ fn ui_shot_requests() -> Vec<rever_core::traffic::StoredRequest> {
     ]
 }
 
+/// Live XHR/Fetch traffic for the `--ui-shot` API Map: real endpoints plus the
+/// `_next/data/*.json` data noise the "정적 숨기기" toggle hides.
+fn ui_shot_apimap_requests() -> Vec<RequestPatch> {
+    let fetch = |id: &str, method: &str, url: &str| RequestPatch {
+        request_id: id.to_owned(),
+        url: Some(url.to_owned()),
+        method: Some(method.to_owned()),
+        resource_type: Some("Fetch".to_owned()),
+        status: Some(200),
+        ..RequestPatch::default()
+    };
+    vec![
+        fetch("am1", "GET", "https://api.shop.test/v1/products"),
+        fetch("am2", "GET", "https://api.shop.test/v1/products/42"),
+        fetch("am3", "POST", "https://api.shop.test/v1/cart"),
+        fetch("am4", "GET", "https://api.shop.test/v1/user/profile"),
+        // The framework data-json noise that floods a real site's map.
+        fetch("am5", "GET", "https://shop.test/_next/data/B1/index.json"),
+        fetch(
+            "am6",
+            "GET",
+            "https://shop.test/_next/data/B1/products.json",
+        ),
+        fetch("am7", "GET", "https://shop.test/_next/data/B1/cart.json"),
+    ]
+}
+
 /// A sample rule set for the `--ui-shot` Match & Replace editor.
 fn ui_shot_match_replace_rules() -> Vec<rever_scope::match_replace::MatchReplaceRule> {
     use rever_scope::match_replace::{MatchKind, MatchReplaceRule};
@@ -1537,6 +1564,39 @@ impl Browser {
                     });
                     settle(800).await;
                     report_shot(&dir, &format!("tab-strip-{suffix}.png"));
+                }
+                // The API Map "정적 숨기기" toggle: seed live XHR traffic (real
+                // endpoints plus _next/data/*.json noise), then show it off and on.
+                let _ = this.update(cx, |this, _| {
+                    let mut store = this
+                        .stores
+                        .traffic
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (at, patch) in ui_shot_apimap_requests().into_iter().enumerate() {
+                        store.upsert(patch, 1000 + at as u64);
+                    }
+                });
+                for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+                    // Off: the map is flooded with the .json data noise.
+                    let _ = this.update(cx, |this, cx| {
+                        this.theme_mode = mode;
+                        this.rebuild_views(cx);
+                        this.set_open_panel(Some("apimap"), cx);
+                        this.views
+                            .apimap
+                            .update(cx, |panel, cx| panel.set_hide_static(false, cx));
+                    });
+                    settle(900).await;
+                    report_shot(&dir, &format!("apimap-off-{suffix}.png"));
+                    // On: only the real endpoints remain.
+                    let _ = this.update(cx, |this, cx| {
+                        this.views
+                            .apimap
+                            .update(cx, |panel, cx| panel.set_hide_static(true, cx));
+                    });
+                    settle(900).await;
+                    report_shot(&dir, &format!("apimap-on-{suffix}.png"));
                 }
                 let _ = this.update(cx, |_, cx| cx.quit());
             })

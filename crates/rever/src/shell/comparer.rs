@@ -355,7 +355,11 @@ mod tests {
         let request = |url: &str, token: &str, body: &str| StoredRequest {
             url: url.into(),
             method: "POST".into(),
-            request_headers: Some([("X-Token".to_owned(), token.to_owned())].into_iter().collect()),
+            request_headers: Some(
+                [("X-Token".to_owned(), token.to_owned())]
+                    .into_iter()
+                    .collect(),
+            ),
             request_post_data: Some(body.into()),
             ..StoredRequest::default()
         };

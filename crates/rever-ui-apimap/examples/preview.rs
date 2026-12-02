@@ -124,7 +124,7 @@ impl Preview {
             .unwrap_or_default();
         let panel = cx.new(|cx| {
             let store = Arc::new(Mutex::new(store));
-            let mut panel = ApiMapPanel::new(store, view, lang, theme_mode, cx);
+            let mut panel = ApiMapPanel::new(store, view, false, lang, theme_mode, cx);
             if let Some(domain) = env("REVER_PREVIEW_DOMAIN") {
                 panel.select_domain(&domain, cx);
             }

@@ -1476,6 +1476,8 @@ pub enum ApiMapEvent {
     OpenRequest(String),
     /// The user switched the view; the host keeps it for next time.
     ViewChanged(MapView),
+    /// The user toggled "hide static"; the host keeps it for next time.
+    HideStaticChanged(bool),
 }
 
 /// One call on its way across the map.
@@ -1497,6 +1499,9 @@ pub struct ApiMapPanel {
     view: MapView,
     /// Tree nodes the user opened (true) or folded (false), by node key.
     overrides: HashMap<String, bool>,
+    /// Hide static-asset and data-json endpoints (`_next/data/*.json` and the
+    /// like), so only real API endpoints show. Off by default.
+    hide_static: bool,
     /// The host a Flow "N+" row opened: only its endpoints show, every one of them.
     flow_host: Option<String>,
     /// Key of the Flow node under the pointer.
@@ -1517,6 +1522,7 @@ impl ApiMapPanel {
     pub fn new(
         store: Arc<Mutex<TrafficStore>>,
         view: MapView,
+        hide_static: bool,
         lang: Lang,
         theme_mode: ThemeMode,
         cx: &mut Context<Self>,
@@ -1527,6 +1533,7 @@ impl ApiMapPanel {
             endpoints: Vec::new(),
             picked: None,
             view,
+            hide_static,
             overrides: HashMap::new(),
             flow_host: None,
             hover: None,
@@ -1554,11 +1561,36 @@ impl ApiMapPanel {
         };
         let arrivals = self.map.apply(&store);
         drop(store);
-        self.endpoints = self.map.sorted();
+        self.endpoints = self.sorted_endpoints();
         if std::mem::replace(&mut self.primed, true) {
             self.launch(arrivals);
         }
         cx.notify();
+    }
+
+    /// The map's endpoints, most-called first, with the static/data-asset ones
+    /// dropped while "hide static" is on so only real API endpoints show.
+    fn sorted_endpoints(&self) -> Vec<ApiEndpoint> {
+        let mut endpoints = self.map.sorted();
+        if self.hide_static {
+            endpoints.retain(|endpoint| !rever_core::traffic::is_noise_asset(&endpoint.path));
+        }
+        endpoints
+    }
+
+    /// Flip "hide static", tell the host to remember it, and rebuild the map.
+    pub fn toggle_hide_static(&mut self, cx: &mut Context<Self>) {
+        self.set_hide_static(!self.hide_static, cx);
+    }
+
+    /// Set "hide static" to `on`, remembering and rebuilding only on a change.
+    pub fn set_hide_static(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.hide_static == on {
+            return;
+        }
+        self.hide_static = on;
+        cx.emit(ApiMapEvent::HideStaticChanged(on));
+        self.refresh(cx);
     }
 
     /// Start a pulse or particle for each new call on the site shown.
@@ -1778,6 +1810,32 @@ impl ApiMapPanel {
         select.child(deferred(menu).with_priority(1))
     }
 
+    /// The "정적 숨기기" toggle: hides static/data-asset endpoints when on.
+    fn hide_static_toggle(&self, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self.hide_static;
+        let (hover, text) = (t.theme.chrome_hover, t.theme.text);
+        div()
+            .id("apimap-hide-static")
+            .debug_selector(|| "apimap-hide-static".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(19.0))
+            .px(px(8.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(t.theme.border_2)
+            .cursor_pointer()
+            .when(on, |button| button.bg(t.theme.surface_3).text_color(text))
+            .when(!on, |button| {
+                button
+                    .text_color(t.theme.text_dim)
+                    .hover(move |style| style.bg(hover).text_color(text))
+            })
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_hide_static(cx)))
+            .child(self.lang.t("apimap.hideStatic"))
+    }
+
     /// The Tree and Flow buttons at the toolbar's right.
     fn view_toggle(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let button = |view: MapView, label: &'static str| {
@@ -1924,6 +1982,7 @@ impl Render for ApiMapPanel {
                         .opacity(0.6)
                         .children(legend),
                 )
+                .child(self.hide_static_toggle(&t, cx))
                 .child(self.view_toggle(&t, cx));
 
         let scene = Scene {
@@ -2585,7 +2644,7 @@ mod view_tests {
     ) -> (Entity<ApiMapPanel>, &'a mut VisualTestContext) {
         let store = store.clone();
         let (panel, cx) = cx.add_window_view(move |_, cx| {
-            ApiMapPanel::new(store, view, Lang::En, ThemeMode::Light, cx)
+            ApiMapPanel::new(store, view, false, Lang::En, ThemeMode::Light, cx)
         });
         cx.run_until_parked();
         (panel, cx)

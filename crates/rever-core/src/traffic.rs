@@ -661,6 +661,26 @@ pub fn skips_body(mime: &str) -> bool {
         || mime.contains("x-font")
 }
 
+/// The file extensions that mark a request as asset or data noise rather than a
+/// real API call: static assets plus the data JSON a framework (Next.js
+/// `_next/data/*.json`) ships. The API Map's "정적 숨기기" toggle and the Traffic
+/// panel's "hide static" both hide these so the real endpoints stand out.
+pub const NOISE_ASSET_EXTENSIONS: &[&str] = &[
+    ".js", ".css", ".map", ".json", ".woff", ".woff2", ".ttf", ".otf", ".png", ".jpg", ".jpeg",
+    ".gif", ".svg", ".ico", ".webp", ".avif", ".mp4",
+];
+
+/// Whether a URL or bare path points at static-asset or data noise: its path
+/// (query and fragment dropped) ends in one of [`NOISE_ASSET_EXTENSIONS`].
+pub fn is_noise_asset(url: &str) -> bool {
+    // Only the path decides; a query or fragment can hold anything.
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let lower = path.to_ascii_lowercase();
+    NOISE_ASSET_EXTENSIONS
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 /// How a response body is stored: text bodies as-is, everything else base64 (cut to
 /// [`MAX_BINARY_BODY_BYTES`] first). Returns the stored string and whether it is base64.
 pub fn encode_body(body: Vec<u8>, mime: &str) -> (String, bool) {
@@ -695,6 +715,31 @@ pub fn host_of(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn noise_assets_are_detected_by_path_extension_only() {
+        // Static assets and framework data json are noise.
+        for url in [
+            "https://x.com/_next/static/chunks/main.js",
+            "https://x.com/app.css",
+            "https://x.com/_next/data/build/home.json",
+            "https://x.com/fonts/inter.woff2",
+            "https://x.com/img/logo.svg?v=2",
+            "https://x.com/hero.png#frag",
+            "/_next/static/chunk.map",
+        ] {
+            assert!(is_noise_asset(url), "{url} should be noise");
+        }
+        // Real API calls are not.
+        for url in [
+            "https://api.x.com/v1/users",
+            "https://x.com/graphql",
+            "https://x.com/api/login?next=/home.json",
+            "https://x.com/users/42",
+        ] {
+            assert!(!is_noise_asset(url), "{url} should not be noise");
+        }
+    }
 
     fn request(id: &str, url: &str, method: &str) -> RequestPatch {
         RequestPatch {
