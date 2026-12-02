@@ -29,6 +29,8 @@ pub(crate) enum PaletteAction {
     OpenComparer,
     /// Open the 대량 전송 (Intruder) tool.
     OpenIntruder,
+    /// Open the Sequencer tool.
+    OpenSequencer,
     /// Flip the Traffic panel's "in-scope only" filter.
     ToggleScopeFilter,
     /// Open the Red Team scan dialog.
@@ -78,6 +80,11 @@ pub(crate) fn tool_items(lang: Lang) -> Vec<PaletteItem> {
             action: PaletteAction::OpenIntruder,
             label: lang.t("cmd.intruder").to_owned(),
             keywords: "intruder fuzz bulk payload position 대량 전송 공격",
+        },
+        PaletteItem {
+            action: PaletteAction::OpenSequencer,
+            label: lang.t("cmd.sequencer").to_owned(),
+            keywords: "sequencer token randomness entropy 토큰 난수 엔트로피",
         },
     ]
 }
@@ -241,8 +248,8 @@ mod tests {
     fn every_panel_and_the_tools_get_a_palette_entry() {
         let items = all_items(Lang::En);
         let panels = all_panels().count();
-        // One row per panel plus the five tools, scope-filter and red team.
-        assert_eq!(items.len(), panels + 7);
+        // One row per panel plus the six tools, scope-filter and red team.
+        assert_eq!(items.len(), panels + 8);
         assert!(items.iter().any(|i| i.action == PaletteAction::OpenDecoder));
         assert!(items.iter().any(|i| i.action == PaletteAction::OpenScope));
         assert!(
@@ -256,7 +263,7 @@ mod tests {
                 .any(|i| i.action == PaletteAction::OpenComparer)
         );
         // The "+" tools menu and the palette draw from the same tool list.
-        assert_eq!(tool_items(Lang::En).len(), 5);
+        assert_eq!(tool_items(Lang::En).len(), 6);
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub(crate) mod palette;
 mod redteam;
 pub(crate) mod report;
 pub(crate) mod scope_editor;
+pub(crate) mod sequencer;
 pub(crate) mod shortcuts;
 mod spaces;
 mod tab_strip;
@@ -404,7 +405,8 @@ impl Render for Browser {
             .children(self.scope_editor_overlay(&theme, cx))
             .children(self.match_replace_overlay(&theme, cx))
             .children(self.comparer_overlay(&theme, cx))
-            .children(self.intruder_overlay(&theme, cx));
+            .children(self.intruder_overlay(&theme, cx))
+            .children(self.sequencer_overlay(&theme, cx));
         self.shortcut_handlers(root, cx)
     }
 }

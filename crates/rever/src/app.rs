@@ -1346,6 +1346,9 @@ pub(crate) struct Browser {
     /// A monotonically rising id; a running Intruder stops when it no longer
     /// matches (the Stop button or a re-run bumps it).
     pub intruder_run: u64,
+    /// The Sequencer tool, when open.
+    pub sequencer: Option<crate::shell::sequencer::Sequencer>,
+    pub sequencer_run: u64,
     /// A field that a just-opened overlay wants focused on the next render (the
     /// place that has the window). Taken and focused once.
     pub pending_focus: Option<FocusHandle>,
@@ -1595,7 +1598,23 @@ impl Browser {
                     });
                     settle(700).await;
                     report_shot(&dir, &format!("intruder-{suffix}.png"));
-                    let _ = this.update(cx, |this, cx| this.close_intruder(cx));
+                    // Sequencer: a sequential token set so the verdict reads "high".
+                    let _ = this.update(cx, |this, cx| {
+                        this.close_intruder(cx);
+                        this.open_sequencer(cx);
+                        if let Some(seq) = this.sequencer.as_ref() {
+                            seq.tokens.update(cx, |area, cx| {
+                                let list: String = (1000..1016)
+                                    .map(|n| format!("sess_{n}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                area.set_text(list, cx)
+                            });
+                        }
+                    });
+                    settle(700).await;
+                    report_shot(&dir, &format!("sequencer-{suffix}.png"));
+                    let _ = this.update(cx, |this, cx| this.close_sequencer(cx));
                 }
                 // The tab strip with many tabs open: they shrink to share the strip.
                 let _ = this.update(cx, |this, cx| {
@@ -2087,6 +2106,8 @@ impl Browser {
             comparer: None,
             intruder: None,
             intruder_run: 0,
+            sequencer: None,
+            sequencer_run: 0,
             strip_titlebar_armed: false,
             pending_focus: None,
             panel_drawn: 0.0,
@@ -3209,6 +3230,7 @@ impl Browser {
             OpenMatchReplace => self.open_match_replace(cx),
             OpenComparer => self.open_comparer(cx),
             OpenIntruder => self.open_intruder(cx),
+            OpenSequencer => self.open_sequencer(cx),
             ToggleScopeFilter => self.toggle_scope_filter(cx),
             OpenRedteam => self.open_redteam(cx),
         }
@@ -3661,6 +3683,148 @@ impl Browser {
                     && let Some(it) = this.intruder.as_mut()
                 {
                     it.running = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Open the Sequencer tool.
+    pub(crate) fn open_sequencer(&mut self, cx: &mut Context<Self>) {
+        use crate::shell::sequencer::Sequencer;
+        let tokens = cx.new(|cx| {
+            rever_ui_repeater::text_area::TextArea::new("paste tokens, one per line", cx)
+        });
+        let field = cx.new(|cx| TextInput::new("token", cx));
+        let count = cx.new(|cx| TextInput::new("", cx));
+        count.update(cx, |i, cx| i.set_text("50", cx));
+        cx.observe(&tokens, |_, _, cx| cx.notify()).detach();
+        cx.observe(&field, |_, _, cx| cx.notify()).detach();
+        cx.observe(&count, |_, _, cx| cx.notify()).detach();
+        self.sequencer = Some(Sequencer {
+            tokens,
+            selected: None,
+            field,
+            count,
+            collecting: false,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_sequencer(&mut self, cx: &mut Context<Self>) {
+        self.sequencer_run += 1;
+        self.sequencer = None;
+        cx.notify();
+    }
+
+    pub(crate) fn sequencer_pick(&mut self, request_id: String, cx: &mut Context<Self>) {
+        if let Some(seq) = self.sequencer.as_mut() {
+            seq.selected = if seq.selected.as_deref() == Some(request_id.as_str()) {
+                None
+            } else {
+                Some(request_id)
+            };
+            cx.notify();
+        }
+    }
+
+    /// Replay the chosen request N times, pull the field from each response, and
+    /// append the tokens — gated by the mass-send fence, via the Repeater path.
+    pub(crate) fn run_sequencer_collect(&mut self, cx: &mut Context<Self>) {
+        use crate::shell::intruder::{parse_editable, raw_from_stored};
+        use crate::shell::sequencer::extract_token;
+        let Some(seq) = self.sequencer.as_ref() else {
+            return;
+        };
+        if seq.collecting {
+            return;
+        }
+        let Some(request_id) = seq.selected.clone() else {
+            return;
+        };
+        let field = seq.field.read(cx).text().to_owned();
+        let n = seq
+            .count
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(50)
+            .clamp(1, 200);
+        let stored = self
+            .stores
+            .traffic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&request_id)
+            .map(raw_from_stored);
+        let Some(raw) = stored else {
+            return;
+        };
+        let Ok(spec) = parse_editable(&raw) else {
+            return;
+        };
+        if let Some(block) = rever_scope::fence::active_send_block(&spec.url) {
+            // Show the refusal in the tokens area so the fence is visible.
+            if let Some(seq) = self.sequencer.as_ref() {
+                seq.tokens.update(cx, |area, cx| {
+                    area.set_text(format!("# {block}"), cx);
+                });
+            }
+            cx.notify();
+            return;
+        }
+
+        self.sequencer_run += 1;
+        let run_id = self.sequencer_run;
+        let tokens_entity = self.sequencer.as_ref().map(|s| s.tokens.clone());
+        if let Some(seq) = self.sequencer.as_mut() {
+            seq.collecting = true;
+        }
+        cx.notify();
+
+        let replay = std::sync::Arc::new(crate::panels::PageReplay {
+            browser: self.storage_browser.clone(),
+        });
+        let Some(tokens_entity) = tokens_entity else {
+            return;
+        };
+
+        cx.spawn(async move |this, cx| {
+            for _ in 0..n {
+                let live = this
+                    .update(cx, |this, _| this.sequencer_run == run_id)
+                    .unwrap_or(false);
+                if !live {
+                    break;
+                }
+                let spec = spec.clone();
+                let replay = replay.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { replay.send(spec) })
+                    .await;
+                let token = match result {
+                    Ok(resp) => extract_token(&resp.body, &field),
+                    Err(_) => None,
+                };
+                if let Some(token) = token {
+                    let _ = tokens_entity.update(cx, |area, cx| {
+                        let mut text = area.text().to_owned();
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                        text.push_str(&token);
+                        area.set_text(text, cx);
+                    });
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.sequencer_run == run_id
+                    && let Some(seq) = this.sequencer.as_mut()
+                {
+                    seq.collecting = false;
                     cx.notify();
                 }
             });
