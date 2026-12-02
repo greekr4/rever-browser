@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>images clipped to rounded corners</title>
+<style>
+  body { background: #fff; margin: 24px; display: flex; gap: 24px; }
+  /* (a) rounded clip from the parent: border-radius + overflow:hidden. */
+  .parent-clip { width: 60px; height: 60px; border-radius: 50%; overflow: hidden; }
+  .parent-clip img { display: block; width: 60px; height: 60px; }
+  /* (b) rounded clip from the image's own border-radius (replaced content). */
+  .self-clip { display: block; width: 60px; height: 60px; border-radius: 50%; }
+</style>
+<!-- Expected: both red squares render as circles, like Chrome. The reported naver bug was a
+     shortcut icon <img> staying a square because its rounded clip was not applied to the
+     replaced image content. -->
+<span class="parent-clip"><img alt="a"
+  src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='60'%20height='60'%3E%3Crect%20width='60'%20height='60'%20fill='%23e11d48'/%3E%3C/svg%3E"></span>
+<img class="self-clip" alt="b"
+  src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='60'%20height='60'%3E%3Crect%20width='60'%20height='60'%20fill='%232563eb'/%3E%3C/svg%3E">
