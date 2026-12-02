@@ -84,33 +84,21 @@ pub(crate) const DEFAULT_URL: &str = "https://github.com/greekr4/rever-browser";
 /// What the "+" button opens, as in TabBar.tsx.
 const NEW_TAB_URL: &str = "https://www.google.com";
 
-/// The bottom panels, split into a few named sections (Capture / Analyze /
-/// Attack). The chip bar shows [`DEFAULT_VISIBLE`] as tabs and folds the rest
-/// into the "»" overflow menu, listed under these section headings, so the strip
-/// stays short however many tools the panel grows. The flat-strip setting
-/// ([`crate::page_settings::FLAT_STRIP_KEY`]) falls back to the old width-driven
-/// flat row instead.
-pub(crate) const PANEL_SECTIONS: &[(&str, &[&str])] = &[
-    (
-        "section.capture",
-        &["traffic", "apimap", "websocket", "wasm"],
-    ),
-    (
-        "section.analyze",
-        &["console", "exceptions", "storage", "history"],
-    ),
-    ("section.attack", &["repeater", "wsrepeater", "workflows"]),
+/// The bottom panels, in display order, split into the groups the chip bar draws
+/// a thin rule between. All of them show as tabs; the rest fold into the "»"
+/// overflow menu only when the window is too narrow to hold them.
+pub(crate) const PANEL_GROUPS: &[&[&str]] = &[
+    &["traffic", "apimap", "websocket", "wasm"],
+    &["console", "exceptions"],
+    &["repeater", "wsrepeater", "storage"],
+    &["history", "workflows"],
 ];
 
-/// The watch panels shown as tabs by default; every other panel is reached from
-/// the overflow menu or the command palette. Order is the order they appear in.
-pub(crate) const DEFAULT_VISIBLE: &[&str] = &["traffic", "apimap", "console"];
-
-/// Every panel name, in section order.
+/// Every panel name, in group order.
 pub(crate) fn all_panels() -> impl Iterator<Item = &'static str> {
-    PANEL_SECTIONS
+    PANEL_GROUPS
         .iter()
-        .flat_map(|(_, panels)| panels.iter().copied())
+        .flat_map(|panels| panels.iter().copied())
 }
 
 pub(crate) fn panel_title_key(panel: &str) -> &'static str {
@@ -1227,8 +1215,8 @@ pub(crate) struct Browser {
     pub panel_last: Option<&'static str>,
     /// The chip bar's overflow menu is open: the chips that did not fit are listed in it.
     pub panel_overflow_open: bool,
-    /// The chip bar uses the old flat strip rather than the grouped sections.
-    pub flat_strip: bool,
+    /// The chip bar's "+" tools menu (Decoder, Scope, …) is open.
+    pub tools_menu_open: bool,
     /// The command palette (Cmd+K), when open.
     pub palette: Option<crate::shell::palette::Palette>,
     /// The Decoder popover, when open.
@@ -1406,19 +1394,24 @@ impl Browser {
                 // Let the first frame paint before touching anything.
                 settle(1800).await;
                 for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
-                    // The grouped chip bar with a watch panel open.
+                    // (a) The chip bar: the original panel tabs plus the new "+" button.
                     let _ = this.update(cx, |this, cx| {
                         this.theme_mode = mode;
                         this.spaces_open = false;
-                        this.panel_overflow_open = true;
+                        this.panel_overflow_open = false;
+                        this.tools_menu_open = false;
                         this.rebuild_views(cx);
                         this.set_open_panel(Some("traffic"), cx);
                     });
                     settle(1000).await;
-                    report_shot(&dir, &format!("panel-{suffix}.png"));
+                    report_shot(&dir, &format!("bar-{suffix}.png"));
+                    // (b) The "+" tools menu open, listing only the tools.
+                    let _ = this.update(cx, |this, cx| this.set_tools_menu(true, cx));
+                    settle(800).await;
+                    report_shot(&dir, &format!("tools-menu-{suffix}.png"));
                     // The command palette.
                     let _ = this.update(cx, |this, cx| {
-                        this.panel_overflow_open = false;
+                        this.set_tools_menu(false, cx);
                         this.open_palette(cx);
                     });
                     settle(800).await;
@@ -1476,12 +1469,6 @@ impl Browser {
             stores
                 .storage
                 .get(crate::page_settings::PANEL_DOCK_KEY)
-                .as_deref(),
-        );
-        let flat_strip = crate::page_settings::flat_strip_on(
-            stores
-                .storage
-                .get(crate::page_settings::FLAT_STRIP_KEY)
                 .as_deref(),
         );
         // Load the one shared target scope and feed both consumers: the glob
@@ -1872,7 +1859,7 @@ impl Browser {
             chat_slide: None,
             panel_slide: None,
             panel_overflow_open: false,
-            flat_strip,
+            tools_menu_open: false,
             palette: None,
             decoder: None,
             scope_editor: None,
@@ -2887,14 +2874,9 @@ impl Browser {
         cx.notify();
     }
 
-    /// Switch the chip bar between grouped sections and the old flat strip.
-    pub(crate) fn toggle_flat_strip(&mut self, cx: &mut Context<Self>) {
-        self.flat_strip = !self.flat_strip;
-        let key = crate::page_settings::FLAT_STRIP_KEY;
-        let value = if self.flat_strip { "on" } else { "off" };
-        if let Err(error) = self.stores.storage.set(key, value) {
-            eprintln!("rever: {key} was not saved: {error}");
-        }
+    /// Open or close the chip bar's "+" tools menu.
+    pub(crate) fn set_tools_menu(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.tools_menu_open = open;
         cx.notify();
     }
 
@@ -2975,7 +2957,6 @@ impl Browser {
             OpenDecoder => self.open_decoder(cx),
             OpenScope => self.open_scope_editor(cx),
             ToggleScopeFilter => self.toggle_scope_filter(cx),
-            ToggleFlatStrip => self.toggle_flat_strip(cx),
             OpenRedteam => self.open_redteam(cx),
         }
     }

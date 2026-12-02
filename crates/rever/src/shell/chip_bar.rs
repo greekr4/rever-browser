@@ -8,7 +8,8 @@ use gpui::{
 use rever_ui_kit::theme::Theme;
 
 use super::icon;
-use crate::app::{Browser, DEFAULT_VISIBLE, PANEL_SECTIONS, all_panels, panel_title_key};
+use crate::app::{Browser, PANEL_GROUPS, panel_title_key};
+use crate::shell::palette::tool_items;
 
 /// Marker for the panel's top-edge resize drag.
 struct PanelDrag;
@@ -193,6 +194,35 @@ impl Browser {
     }
 
     pub(super) fn chip_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        // One flat list of (panel, group) so the width split can run across groups.
+        let flat: Vec<(&'static str, usize)> = PANEL_GROUPS
+            .iter()
+            .enumerate()
+            .flat_map(|(group, panels)| panels.iter().map(move |&panel| (panel, group)))
+            .collect();
+        let widths: Vec<f32> = flat
+            .iter()
+            .map(|(panel, _)| {
+                chip_width_estimate(
+                    self.lang.t(panel_title_key(panel)),
+                    self.panel_count(panel, cx),
+                )
+            })
+            .collect();
+        // The chip bar is as wide as the page column above it.
+        let page_width = f32::from(self.page_bounds.get().size.width);
+        let fit = head_fit(page_width, &widths);
+        let mut visible: Vec<usize> = (0..fit).collect();
+        let mut overflow: Vec<usize> = (fit..flat.len()).collect();
+        // Keep the open panel in the bar even when it would otherwise overflow.
+        if let Some(open) = self.open_panel
+            && let Some(index) = flat.iter().position(|(panel, _)| *panel == open)
+            && overflow.contains(&index)
+        {
+            overflow.retain(|other| *other != index);
+            visible.push(index);
+        }
+
         let mut bar = div()
             .h(px(40.0))
             .px(px(8.0))
@@ -203,14 +233,11 @@ impl Browser {
             .bg(theme.bg_bar)
             .border_t_1()
             .border_color(theme.border);
-
-        // Which chips sit in the bar, and which fold into the "»" menu.
-        let (visible, hidden, grouped) = self.chip_split(cx);
-        let mut last_section: Option<usize> = None;
-        for &panel in &visible {
-            // In flat mode a thin rule separates one section from the next.
-            let section = section_of(panel);
-            if last_section.is_some_and(|last| last != section) {
+        let mut last_group: Option<usize> = None;
+        for &index in &visible {
+            let (panel, group) = flat[index];
+            // The thin rule between groups, as long as both sides are shown.
+            if last_group.is_some_and(|last| last != group) {
                 bar = bar.child(
                     div()
                         .w(px(1.0))
@@ -220,12 +247,15 @@ impl Browser {
                         .bg(theme.border_2),
                 );
             }
-            last_section = Some(section);
+            last_group = Some(group);
             bar = bar.child(self.panel_chip(panel, theme, cx));
         }
-        if !hidden.is_empty() {
-            bar = bar.child(self.chip_overflow(hidden, grouped, theme, cx));
+        if !overflow.is_empty() {
+            let hidden: Vec<&'static str> = overflow.iter().map(|&index| flat[index].0).collect();
+            bar = bar.child(self.chip_overflow(hidden, theme, cx));
         }
+        // The visible "+" that surfaces the on-demand tools (Decoder, Scope, …).
+        bar = bar.child(self.chip_more(theme, cx));
 
         let hover = theme.chrome_hover;
         bar.child(div().flex_1()).child(
@@ -251,55 +281,11 @@ impl Browser {
         )
     }
 
-    /// Which panels sit in the bar and which fold into the overflow menu, plus
-    /// whether the menu groups them by section. Grouped mode (the default) shows
-    /// a small fixed set and folds the rest, so the strip stays short however
-    /// wide the window is; flat mode falls back to the old width-driven split.
-    fn chip_split(&self, cx: &mut Context<Self>) -> (Vec<&'static str>, Vec<&'static str>, bool) {
-        if self.flat_strip {
-            let order: Vec<&'static str> = all_panels().collect();
-            let widths: Vec<f32> = order
-                .iter()
-                .map(|panel| {
-                    chip_width_estimate(
-                        self.lang.t(panel_title_key(panel)),
-                        self.panel_count(panel, cx),
-                    )
-                })
-                .collect();
-            let page_width = f32::from(self.page_bounds.get().size.width);
-            let fit = head_fit(page_width, &widths);
-            let mut visible: Vec<&'static str> = order[..fit].to_vec();
-            let mut hidden: Vec<&'static str> = order[fit..].to_vec();
-            // Keep the open panel in the bar even when it would otherwise overflow.
-            if let Some(open) = self.open_panel
-                && let Some(at) = hidden.iter().position(|panel| *panel == open)
-            {
-                hidden.remove(at);
-                visible.push(open);
-            }
-            return (visible, hidden, false);
-        }
-        // Grouped mode: the default-visible watch panels, plus the open panel.
-        let mut visible: Vec<&'static str> = DEFAULT_VISIBLE.to_vec();
-        if let Some(open) = self.open_panel
-            && !visible.contains(&open)
-        {
-            visible.push(open);
-        }
-        let hidden: Vec<&'static str> = all_panels()
-            .filter(|panel| !visible.contains(panel))
-            .collect();
-        (visible, hidden, true)
-    }
-
-    /// The "»" button and, when it is open, the menu of the panels not in the
-    /// bar, so every panel stays reachable. `grouped` lists them under their
-    /// section headings; otherwise it is one flat list (the narrow-window split).
+    /// The "»" button and, when it is open, the menu of the chips that did not fit,
+    /// so every panel stays reachable however narrow the window gets.
     fn chip_overflow(
         &self,
         hidden: Vec<&'static str>,
-        grouped: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -352,55 +338,104 @@ impl Browser {
                     this.set_panel_overflow(false, cx);
                 }
                 cx.stop_propagation();
-            }));
-        let menu = if grouped {
-            // One block per section: a heading, then that section's hidden chips.
-            let mut menu = menu;
-            for &(label_key, panels) in PANEL_SECTIONS {
-                let in_section: Vec<&'static str> = panels
-                    .iter()
-                    .copied()
-                    .filter(|panel| hidden.contains(panel))
-                    .collect();
-                if in_section.is_empty() {
-                    continue;
-                }
-                menu = menu
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .pt(px(6.0))
-                            .pb(px(2.0))
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_dim)
-                            // label_key is &&str from the const; t wants &'static str.
-                            .child(self.lang.t(label_key)),
-                    )
-                    .children(
-                        in_section
-                            .into_iter()
-                            .map(|panel| self.panel_chip(panel, theme, cx)),
-                    );
-            }
-            menu
-        } else {
-            menu.children(
+            }))
+            .children(
                 hidden
                     .into_iter()
                     .map(|panel| self.panel_chip(panel, theme, cx)),
-            )
-        };
+            );
         wrap.child(gpui::deferred(menu).with_priority(1))
     }
-}
 
-/// The index of the section a panel belongs to, for the dividers in flat mode.
-fn section_of(panel: &str) -> usize {
-    PANEL_SECTIONS
-        .iter()
-        .position(|(_, panels)| panels.contains(&panel))
-        .unwrap_or(0)
+    /// The visible "+ 더보기" button and, when open, the menu of on-demand tools
+    /// under a "도구" heading. The tools come from the palette's [`tool_items`], so
+    /// the "+" menu and Cmd+K list the same set and a future Burp tool added there
+    /// (대량 전송, 치환 규칙, Sequencer) shows up here too.
+    fn chip_more(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.tools_menu_open;
+        let hover = theme.chrome_hover;
+        let color = if open { theme.text } else { theme.text_dim };
+        let button = div()
+            .id("chip-more")
+            .h(px(28.0))
+            .px(px(10.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.0))
+            .rounded(px(14.0))
+            .text_size(px(12.0))
+            .text_color(color)
+            .cursor_pointer()
+            .when(open, |button| button.bg(theme.surface_3))
+            .hover(move |style| style.bg(hover))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.set_tools_menu(!this.tools_menu_open, cx)
+            }))
+            .child(div().text_size(px(15.0)).child("+"))
+            .child(self.lang.t("cmd.more"));
+        let wrap = div().relative().flex().flex_none().child(button);
+        if !open {
+            return wrap;
+        }
+        let rows = tool_items(self.lang)
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let action = item.action;
+                div()
+                    .id(("tool-row", index))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_tools_menu(false, cx);
+                        this.run_palette(action, cx);
+                    }))
+                    .child(item.label)
+            });
+        let menu = div()
+            .id("chip-more-menu")
+            .absolute()
+            // Opens upward: the bar sits at the window's bottom edge.
+            .bottom(gpui::relative(1.0))
+            .mb(px(6.0))
+            .left_0()
+            .min_w(px(180.0))
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .rounded(px(8.0))
+            .bg(theme.bg)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_md()
+            .occlude()
+            // A click outside closes the menu and goes no further, as the app menu does.
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if event.button == MouseButton::Left {
+                    this.set_tools_menu(false, cx);
+                }
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(4.0))
+                    .pb(px(2.0))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_dim)
+                    .child(self.lang.t("section.tools")),
+            )
+            .children(rows);
+        wrap.child(gpui::deferred(menu).with_priority(1))
+    }
 }
 
 /// Room a chip needs, over-estimated so a borderline one is moved to the overflow
@@ -422,11 +457,13 @@ fn chip_width_estimate(label: &str, count: usize) -> f32 {
 
 /// How many leading chips fit before the bar needs the overflow menu. All of them
 /// when they fit or the width is not known yet; otherwise as many as leave room for
-/// the "»" button and the Red Team button at the right end.
+/// the "»" button, the always-visible "+" tools button, and the Red Team button.
 fn head_fit(page_width: f32, widths: &[f32]) -> usize {
-    // 8px padding each side; the Red Team button and the "»" button at the right end.
+    // 8px padding each side; the Red Team button, the "+" tools button, and the
+    // "»" overflow button share the rest of the right end.
     const BAR_PADDING: f32 = 16.0;
     const RED_TEAM: f32 = 130.0;
+    const MORE_BUTTON: f32 = 72.0;
     const OVERFLOW_BUTTON: f32 = 32.0;
     // 2px gap plus slack for the group rules, counted against every chip.
     const PER_CHIP: f32 = 15.0;
@@ -435,10 +472,10 @@ fn head_fit(page_width: f32, widths: &[f32]) -> usize {
         return widths.len();
     }
     let total: f32 = widths.iter().map(|width| width + PER_CHIP).sum();
-    if total <= page_width - BAR_PADDING - RED_TEAM {
+    if total <= page_width - BAR_PADDING - RED_TEAM - MORE_BUTTON {
         return widths.len();
     }
-    let room = page_width - BAR_PADDING - RED_TEAM - OVERFLOW_BUTTON;
+    let room = page_width - BAR_PADDING - RED_TEAM - MORE_BUTTON - OVERFLOW_BUTTON;
     let mut used = 0.0;
     let mut fit = 0;
     for width in widths {
@@ -475,8 +512,8 @@ mod tests {
         let widths = vec![80.0; 11];
         let fit = head_fit(600.0, &widths);
         assert!(fit > 0 && fit < 11, "expected a partial fit, got {fit}");
-        // Every chip that fits, plus the "»" and Red Team buttons, stays within the bar.
-        let used = fit as f32 * (80.0 + 15.0) + 16.0 + 130.0 + 32.0;
+        // Every chip that fits, plus the "»", "+" and Red Team buttons, stays within the bar.
+        let used = fit as f32 * (80.0 + 15.0) + 16.0 + 130.0 + 72.0 + 32.0;
         assert!(
             used <= 600.0 + 95.0,
             "the fitted chips must not overflow the bar"

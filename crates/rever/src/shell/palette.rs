@@ -25,8 +25,6 @@ pub(crate) enum PaletteAction {
     OpenScope,
     /// Flip the Traffic panel's "in-scope only" filter.
     ToggleScopeFilter,
-    /// Switch the chip bar between grouped sections and the flat strip.
-    ToggleFlatStrip,
     /// Open the Red Team scan dialog.
     OpenRedteam,
 }
@@ -45,6 +43,24 @@ pub(crate) struct PaletteItem {
     keywords: &'static str,
 }
 
+/// The on-demand tools (Decoder, Scope, and future Burp-style tools) that are not
+/// panels. The chip bar's "+" menu and the Cmd+K palette both list these, so a new
+/// tool added here shows up in both places at once.
+pub(crate) fn tool_items(lang: Lang) -> Vec<PaletteItem> {
+    vec![
+        PaletteItem {
+            action: PaletteAction::OpenDecoder,
+            label: lang.t("cmd.decoder").to_owned(),
+            keywords: "decode base64 url hex jwt decoder",
+        },
+        PaletteItem {
+            action: PaletteAction::OpenScope,
+            label: lang.t("cmd.scope").to_owned(),
+            keywords: "scope target include exclude host",
+        },
+    ]
+}
+
 /// Every palette entry, in display order, before the query narrows them.
 pub(crate) fn all_items(lang: Lang) -> Vec<PaletteItem> {
     let open = lang.t("palette.open");
@@ -55,25 +71,11 @@ pub(crate) fn all_items(lang: Lang) -> Vec<PaletteItem> {
             keywords: panel,
         })
         .collect();
-    items.push(PaletteItem {
-        action: PaletteAction::OpenDecoder,
-        label: lang.t("cmd.decoder").to_owned(),
-        keywords: "decode base64 url hex jwt decoder",
-    });
-    items.push(PaletteItem {
-        action: PaletteAction::OpenScope,
-        label: lang.t("cmd.scope").to_owned(),
-        keywords: "scope target include exclude host",
-    });
+    items.extend(tool_items(lang));
     items.push(PaletteItem {
         action: PaletteAction::ToggleScopeFilter,
         label: lang.t("cmd.scopeFilter").to_owned(),
         keywords: "scope filter traffic in-scope",
-    });
-    items.push(PaletteItem {
-        action: PaletteAction::ToggleFlatStrip,
-        label: lang.t("cmd.flatStrip").to_owned(),
-        keywords: "flat strip tabs layout chip bar",
     });
     items.push(PaletteItem {
         action: PaletteAction::OpenRedteam,
@@ -212,10 +214,12 @@ mod tests {
     fn every_panel_and_the_tools_get_a_palette_entry() {
         let items = all_items(Lang::En);
         let panels = all_panels().count();
-        // One row per panel plus decoder, scope, scope-filter, flat-strip, red team.
-        assert_eq!(items.len(), panels + 5);
+        // One row per panel plus decoder, scope, scope-filter, red team.
+        assert_eq!(items.len(), panels + 4);
         assert!(items.iter().any(|i| i.action == PaletteAction::OpenDecoder));
         assert!(items.iter().any(|i| i.action == PaletteAction::OpenScope));
+        // The "+" tools menu and the palette draw from the same tool list.
+        assert_eq!(tool_items(Lang::En).len(), 2);
     }
 
     #[test]

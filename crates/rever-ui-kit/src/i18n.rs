@@ -22,7 +22,7 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("chat.working", "Working…", "작업 중…"),
     ("cmd.decoder", "Decoder", "디코더"),
-    ("cmd.flatStrip", "Toggle flat tab strip", "평면 탭 바 전환"),
+    ("cmd.more", "More", "더보기"),
     ("cmd.scope", "Edit scope", "스코프 편집"),
     (
         "cmd.scopeFilter",
@@ -68,6 +68,7 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ("section.analyze", "Analyze", "분석"),
     ("section.attack", "Attack", "공격"),
     ("section.capture", "Capture", "수집"),
+    ("section.tools", "Tools", "도구"),
     ("spaces.agent", "Agent working", "에이전트 작업 중"),
     ("spaces.count", "{n} Spaces", "스페이스 {n}개"),
     ("spaces.stop", "Stop", "중지"),
