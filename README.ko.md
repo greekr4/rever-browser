@@ -13,7 +13,7 @@
 
 </div>
 
-> **개발 중입니다.** 2026년 11월 19일에 Electron 앱을 Rust(GPUI와 Servo)로 새로 만든 버전으로 바꿨습니다. 아직 설치 파일이 없어서 소스에서 빌드해야 합니다. macOS만 지원합니다.
+> **macOS 전용(Apple Silicon)입니다.** 2026년 11월 19일에 Electron 앱을 Rust(GPUI와 Servo)로 새로 만든 버전으로 바꿨습니다. 아래에서 서명된 앱을 받거나 소스에서 빌드하면 됩니다.
 
 ## 할 수 있는 일
 
@@ -27,6 +27,16 @@ Rust로 만든 데스크톱 브라우저입니다. [GPUI](https://github.com/zed
 - **자동화합니다.** 잘 되는 흐름을 매크로로 저장합니다. 요청 하나를 CLI 명령이나 Python 코드로 내보낼 수도 있습니다.
 - **Red Team 모드.** 대상을 정하면 가입과 로그인을 하고 여러 페이지를 동시에 점검한 뒤 결과 보고서를 씁니다. 데이터를 바꾸는 요청은 내 컴퓨터와 직접 지정한 실습 대상에만 보냅니다.
 - **프로필.** 프로필마다 쿠키를 따로 둡니다. Chrome 계열 브라우저와 Firefox와 Safari에서 로그인 상태를 가져올 수 있습니다.
+
+## 설치 (macOS)
+
+[v0.3.0 릴리스](https://github.com/greekr4/rever-browser/releases/tag/v0.3.0)에서 `rever-browser-0.3.0-arm64.dmg`를 받아 열고 앱을 Applications로 끌어다 놓으세요. Apple Silicon만 지원합니다.
+
+Developer ID로 서명했지만 아직 공증(notarize)은 받지 않았습니다. 처음 실행할 때는 앱을 오른쪽 클릭해서 **열기**를 고르고 뜨는 창에서 다시 확인하세요. 그다음부터는 그냥 열립니다.
+
+내장 에이전트를 쓰려면 PATH에 `claude`(Claude Code)가 있어야 합니다. JavaScript 난독화 해제를 쓰려면 `webcrack`도 설치하세요.
+
+직접 빌드하고 싶으면 아래 빠른 시작을 보세요.
 
 ## 빠른 시작
 
@@ -49,7 +59,7 @@ cargo run -p rever -- <url>       # 첫 빌드는 Servo를 컴파일해서 오�
 
 ## 진행 상황
 
-아직 개발 중입니다. macOS에서 소스로 빌드해야 하고 설치 파일은 없습니다. 예전 Electron 앱은 git 기록에 남아 있습니다. 버그 제보와 PR은 언제든 받습니다. 자세한 내용은 [CONTRIBUTING.md](./CONTRIBUTING.md)를 보세요.
+macOS 전용(Apple Silicon)입니다. 예전 Electron 앱은 git 기록에 남아 있습니다. 버그 제보와 PR은 언제든 받습니다. 자세한 내용은 [CONTRIBUTING.md](./CONTRIBUTING.md)를 보세요.
 
 ## 라이선스
 
