@@ -11,6 +11,21 @@ cargo run -p rever -- <url>       # build and launch the app
 
 See `CLAUDE.md` for the architecture overview (crates, engine tap, MCP server layout) before touching `crates/rever/` or the `crates/rever-tools-*` crates.
 
+### Faster local builds (optional)
+
+The debug build compiles vendored Servo once and relinks a ~250 MB `rever` binary on every change, so link time dominates the common "touch one line, rebuild" loop.
+
+- **Linker:** on macOS this is already handled. Xcode 16+/Command Line Tools ship Apple's modern `ld` (reports `PROJECT:ld-1230.x` or newer) as the default linker, and it links the binary in parallel. No config needed; there is nothing to install. On older toolchains, update Command Line Tools rather than wiring up a third-party linker.
+- **sccache (recommended):** caches compiled crates (including all of Servo) and reuses them across worktrees and branches, so a clean build after `cargo clean` or in a fresh worktree is a cache hit instead of a from-scratch Servo compile.
+
+  ```bash
+  brew install sccache                 # one time
+  export RUSTC_WRAPPER=sccache         # add to your shell profile to keep it on
+  sccache --show-stats                 # confirm cache hits
+  ```
+
+  It is opt-in on purpose: nothing in the repo requires it, so a machine without `sccache` and CI are unaffected. sccache's cache is global (`~/Library/Caches/Mozilla.sccache`), which is what makes the cross-worktree reuse work.
+
 ## Before opening a PR
 
 ```bash
