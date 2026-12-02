@@ -993,6 +993,64 @@ fn report_shot(dir: &str, name: &str) {
     }
 }
 
+/// Two captured requests the `--ui-shot` Comparer diffs: same endpoint, a
+/// different language, token, body flag and an extra field, so every kind of
+/// change shows.
+fn ui_shot_requests() -> Vec<rever_core::traffic::StoredRequest> {
+    use rever_core::traffic::StoredRequest;
+    let headers = |token: &str| {
+        Some(
+            [
+                ("Accept".to_owned(), "*/*".to_owned()),
+                ("X-Token".to_owned(), token.to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    };
+    vec![
+        StoredRequest {
+            request_id: "cmp-a".to_owned(),
+            method: "POST".to_owned(),
+            url: "https://api.example.com/v1/login?lang=en".to_owned(),
+            status: Some(200),
+            request_headers: headers("aaa111"),
+            request_post_data: Some(r#"{"user":"kim","remember":false}"#.to_owned()),
+            ..StoredRequest::default()
+        },
+        StoredRequest {
+            request_id: "cmp-b".to_owned(),
+            method: "POST".to_owned(),
+            url: "https://api.example.com/v1/login?lang=ko&ref=ad".to_owned(),
+            status: Some(200),
+            request_headers: headers("bbb222"),
+            request_post_data: Some(r#"{"user":"kim","remember":true,"otp":"9"}"#.to_owned()),
+            ..StoredRequest::default()
+        },
+    ]
+}
+
+/// A sample rule set for the `--ui-shot` Match & Replace editor.
+fn ui_shot_match_replace_rules() -> Vec<rever_scope::match_replace::MatchReplaceRule> {
+    use rever_scope::match_replace::{MatchKind, MatchReplaceRule};
+    vec![
+        MatchReplaceRule {
+            enabled: true,
+            kind: MatchKind::Header,
+            pattern: "X-Debug".to_owned(),
+            replacement: "1".to_owned(),
+            url_filter: "api.example.com".to_owned(),
+        },
+        MatchReplaceRule {
+            enabled: false,
+            kind: MatchKind::Url,
+            pattern: "//stage.example.com".to_owned(),
+            replacement: "//prod.example.com".to_owned(),
+            url_filter: String::new(),
+        },
+    ]
+}
+
 pub(crate) struct Browser {
     pub engine: Engine,
     pub tabs: Vec<Tab>,
@@ -1223,6 +1281,10 @@ pub(crate) struct Browser {
     pub decoder: Option<crate::shell::decoder::Decoder>,
     /// The Scope editor popover, when open.
     pub scope_editor: Option<crate::shell::scope_editor::ScopeEditor>,
+    /// The Match & Replace editor popover, when open.
+    pub match_replace: Option<crate::shell::match_replace::MatchReplaceEditor>,
+    /// The Comparer popover, when open.
+    pub comparer: Option<crate::shell::comparer::Comparer>,
     /// A field that a just-opened overlay wants focused on the next render (the
     /// place that has the window). Taken and focused once.
     pub pending_focus: Option<FocusHandle>,
@@ -1393,8 +1455,18 @@ impl Browser {
                 let settle = |ms| executor.timer(Duration::from_millis(ms));
                 // Let the first frame paint before touching anything.
                 settle(1800).await;
+                // Seed two captured requests for the Comparer and a sample rule for
+                // the Match & Replace editor, once, so both shots have content.
+                let _ = this.update(cx, |this, _| {
+                    this.stores
+                        .traffic
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .import_requests(ui_shot_requests());
+                    rever_scope::match_replace::set_rules(ui_shot_match_replace_rules());
+                });
                 for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
-                    // (a) The chip bar: the original panel tabs plus the new "+" button.
+                    // (a) The chip bar with the "+ 더보기" button.
                     let _ = this.update(cx, |this, cx| {
                         this.theme_mode = mode;
                         this.spaces_open = false;
@@ -1405,7 +1477,7 @@ impl Browser {
                     });
                     settle(1000).await;
                     report_shot(&dir, &format!("bar-{suffix}.png"));
-                    // (b) The "+ 더보기" menu open, listing both panels and tools.
+                    // (b) The "+ 더보기" menu: tools only now (the panels are gone).
                     let _ = this.update(cx, |this, cx| this.set_tools_menu(true, cx));
                     settle(800).await;
                     report_shot(&dir, &format!("tools-menu-{suffix}.png"));
@@ -1429,7 +1501,36 @@ impl Browser {
                     });
                     settle(800).await;
                     report_shot(&dir, &format!("decoder-{suffix}.png"));
-                    let _ = this.update(cx, |this, cx| this.close_decoder(cx));
+                    // The Match & Replace editor, filled with the sample rules.
+                    let _ = this.update(cx, |this, cx| {
+                        this.close_decoder(cx);
+                        this.open_match_replace(cx);
+                    });
+                    settle(800).await;
+                    report_shot(&dir, &format!("match-replace-{suffix}.png"));
+                    // The Comparer, with the two seeded requests picked so the diff shows.
+                    let _ = this.update(cx, |this, cx| {
+                        this.close_match_replace(cx);
+                        this.open_comparer(cx);
+                        this.comparer_pick("cmp-a".to_owned(), cx);
+                        this.comparer_pick("cmp-b".to_owned(), cx);
+                    });
+                    settle(800).await;
+                    report_shot(&dir, &format!("comparer-{suffix}.png"));
+                    let _ = this.update(cx, |this, cx| this.close_comparer(cx));
+                }
+                // The tab strip with many tabs open: they shrink to share the strip.
+                let _ = this.update(cx, |this, cx| {
+                    this.add_ui_shot_tabs();
+                    cx.notify();
+                });
+                for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+                    let _ = this.update(cx, |this, cx| {
+                        this.theme_mode = mode;
+                        this.rebuild_views(cx);
+                    });
+                    settle(800).await;
+                    report_shot(&dir, &format!("tab-strip-{suffix}.png"));
                 }
                 let _ = this.update(cx, |_, cx| cx.quit());
             })
@@ -1479,6 +1580,13 @@ impl Browser {
             && let Ok(rules) = serde_json::from_str::<rever_scope::scope_rules::ScopeRules>(&stored)
         {
             Self::apply_scope(rules);
+        }
+        // The Match & Replace rules the network editor and the Repeater read.
+        if let Some(stored) = stores.storage.get(crate::page_settings::MATCH_REPLACE_KEY)
+            && let Ok(rules) =
+                serde_json::from_str::<Vec<rever_scope::match_replace::MatchReplaceRule>>(&stored)
+        {
+            rever_scope::match_replace::set_rules(rules);
         }
         // REVER_THEME wins over the saved choice, for previews and captures.
         let theme_mode = if std::env::var("REVER_THEME").is_ok_and(|mode| !mode.is_empty()) {
@@ -1864,6 +1972,8 @@ impl Browser {
             palette: None,
             decoder: None,
             scope_editor: None,
+            match_replace: None,
+            comparer: None,
             pending_focus: None,
             panel_drawn: 0.0,
             panel_last: None,
@@ -2368,6 +2478,31 @@ impl Browser {
         };
         self.engine.load(self.active_id(), url);
         cx.notify();
+    }
+
+    /// Fill the current space with sample tabs so `--ui-shot` can capture the
+    /// shrink-to-fit strip. The tabs carry no engine page (none is loaded in a
+    /// shot); only their titles and favicons are drawn.
+    fn add_ui_shot_tabs(&mut self) {
+        let titles = [
+            "example.com",
+            "Hacker News",
+            "GitHub: rever-browser pull requests",
+            "docs.rs — gpui",
+            "Servo",
+            "Rust Playground",
+            "api.example.com/v1/login",
+            "Stack Overflow — flexbox shrink",
+            "crates.io",
+        ];
+        for (offset, title) in titles.iter().enumerate() {
+            self.tabs.push(Tab::new(
+                TabId(9000 + offset as u32),
+                self.space,
+                String::new(),
+                (*title).into(),
+            ));
+        }
     }
 
     /// A panel or a menu asked for this page: show it in the address bar and load it in
@@ -2957,6 +3092,8 @@ impl Browser {
             OpenPanel(panel) => self.set_open_panel(Some(panel), cx),
             OpenDecoder => self.open_decoder(cx),
             OpenScope => self.open_scope_editor(cx),
+            OpenMatchReplace => self.open_match_replace(cx),
+            OpenComparer => self.open_comparer(cx),
             ToggleScopeFilter => self.toggle_scope_filter(cx),
             OpenRedteam => self.open_redteam(cx),
         }
@@ -3036,6 +3173,110 @@ impl Browser {
     fn apply_scope(rules: rever_scope::scope_rules::ScopeRules) {
         rever_scope::scope::set_scope(&rules.include_hosts());
         rever_scope::scope_rules::set_rules(rules);
+    }
+
+    /// Open the Match & Replace editor, filled with the current rules (one empty
+    /// Header row when there are none, so the panel is never blank).
+    pub(crate) fn open_match_replace(&mut self, cx: &mut Context<Self>) {
+        use crate::shell::match_replace::{MatchReplaceEditor, RuleRow};
+        let stored = rever_scope::match_replace::get_rules();
+        let rows: Vec<RuleRow> = if stored.is_empty() {
+            vec![RuleRow::empty(cx)]
+        } else {
+            stored
+                .iter()
+                .map(|rule| RuleRow::from_rule(rule, cx))
+                .collect()
+        };
+        self.match_replace = Some(MatchReplaceEditor { rows });
+        cx.notify();
+    }
+
+    pub(crate) fn close_match_replace(&mut self, cx: &mut Context<Self>) {
+        self.match_replace = None;
+        cx.notify();
+    }
+
+    pub(crate) fn add_match_replace_rule(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.match_replace.as_mut() {
+            editor
+                .rows
+                .push(crate::shell::match_replace::RuleRow::empty(cx));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn delete_match_replace_rule(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(editor) = self.match_replace.as_mut()
+            && index < editor.rows.len()
+        {
+            editor.rows.remove(index);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_match_replace_enabled(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(editor) = self.match_replace.as_mut()
+            && let Some(row) = editor.rows.get_mut(index)
+        {
+            row.enabled = !row.enabled;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_match_replace_kind(
+        &mut self,
+        index: usize,
+        kind: rever_scope::match_replace::MatchKind,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.match_replace.as_mut()
+            && let Some(row) = editor.rows.get_mut(index)
+        {
+            row.kind = kind;
+            cx.notify();
+        }
+    }
+
+    /// Save the Match & Replace rules: persist them and feed the shared store the
+    /// network editor and the Repeater read.
+    pub(crate) fn save_match_replace(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.match_replace.as_ref() else {
+            return;
+        };
+        let rules = editor.to_rules(cx);
+        match serde_json::to_string(&rules) {
+            Ok(json) => {
+                let key = crate::page_settings::MATCH_REPLACE_KEY;
+                if let Err(error) = self.stores.storage.set(key, &json) {
+                    eprintln!("rever: {key} was not saved: {error}");
+                }
+            }
+            Err(error) => eprintln!("rever: match & replace was not saved: {error}"),
+        }
+        rever_scope::match_replace::set_rules(rules);
+        self.match_replace = None;
+        cx.notify();
+    }
+
+    /// Open the Comparer with nothing picked yet.
+    pub(crate) fn open_comparer(&mut self, cx: &mut Context<Self>) {
+        self.comparer = Some(crate::shell::comparer::Comparer::default());
+        cx.notify();
+    }
+
+    pub(crate) fn close_comparer(&mut self, cx: &mut Context<Self>) {
+        self.comparer = None;
+        cx.notify();
+    }
+
+    /// Pick (or unpick) a captured request for the Comparer. It holds up to two;
+    /// a third pick replaces the older of the two.
+    pub(crate) fn comparer_pick(&mut self, request_id: String, cx: &mut Context<Self>) {
+        if let Some(comparer) = self.comparer.as_mut() {
+            comparer.pick(request_id);
+            cx.notify();
+        }
     }
 
     /// Flip the Traffic panel's "in-scope only" filter and bring the panel up.

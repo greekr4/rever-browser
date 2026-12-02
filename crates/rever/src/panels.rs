@@ -531,7 +531,9 @@ struct RepeaterBridge {
 impl RepeaterSender for RepeaterBridge {
     fn send_raw(&self, spec: RepeaterRequestSpec) -> Result<RepeaterResponse, String> {
         let request = rever_tools_http::RequestSpec {
-            url: spec.url,
+            // Match & Replace Url rules rewrite the replayed target here, where the
+            // app sets the URL itself; header rules ride the shared network editor.
+            url: rever_scope::match_replace::rewrite_url(&spec.url),
             method: spec.method,
             headers: spec.headers.entries().iter().cloned().collect(),
             body: spec.body,

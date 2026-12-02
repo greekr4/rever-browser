@@ -22,7 +22,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use rever_core::traffic::{self, RequestPatch};
-use rever_scope::{fence, ip_guard, scope};
+use rever_scope::{fence, ip_guard, match_replace, scope};
 use rever_tools_api::tool::{BoxFuture, unsupported};
 use rever_tools_debug::intercept::{
     ContinueRequest, FulfillRequest, InterceptEngine, InterceptRule, InterceptState, Mode,
@@ -85,6 +85,7 @@ pub fn install_editors(state: Arc<InterceptState>, edits: Arc<NetEdits>) {
     let (request_edits, held) = (edits.clone(), edits);
     net::tap::set_network_editors(net::tap::NetworkEditors {
         request: Box::new(move |url, method, headers| {
+            // A one-shot edit the agent queued for this exact request, if any.
             let mut waiting = locked(&request_edits.requests);
             let found = waiting
                 .iter()
@@ -92,6 +93,9 @@ pub fn install_editors(state: Arc<InterceptState>, edits: Arc<NetEdits>) {
             if let Some(at) = found {
                 set_headers(headers, &waiting.remove(at).2);
             }
+            // The user's standing Match & Replace header rules, applied to every
+            // outgoing request (live page loads and the Repeater's replays alike).
+            set_headers(headers, &match_replace::header_edits(url.as_str()));
         }),
         response_headers: Box::new(move |url, headers| match for_headers(url.as_str()) {
             None => false,

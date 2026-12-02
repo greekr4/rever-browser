@@ -4,7 +4,9 @@
 
 mod chat;
 mod chip_bar;
+pub(crate) mod comparer;
 pub(crate) mod decoder;
+pub(crate) mod match_replace;
 mod page;
 pub(crate) mod palette;
 mod redteam;
@@ -398,7 +400,9 @@ impl Render for Browser {
             // The command palette and the two on-demand tools it opens, over all.
             .children(self.palette_overlay(&theme, cx))
             .children(self.decoder_overlay(&theme, cx))
-            .children(self.scope_editor_overlay(&theme, cx));
+            .children(self.scope_editor_overlay(&theme, cx))
+            .children(self.match_replace_overlay(&theme, cx))
+            .children(self.comparer_overlay(&theme, cx));
         self.shortcut_handlers(root, cx)
     }
 }

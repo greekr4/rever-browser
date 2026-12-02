@@ -62,6 +62,8 @@ pub(crate) const SHOW_BOOKMARKS_KEY: &str = "rever.showBookmarks";
 pub(crate) const PANEL_DOCK_KEY: &str = "rever.panelDock";
 /// The shared target scope, as JSON of `rever_scope::scope_rules::ScopeRules`.
 pub(crate) const SCOPE_KEY: &str = "rever.scope";
+/// The Match & Replace rules, as JSON of `Vec<rever_scope::match_replace::MatchReplaceRule>`.
+pub(crate) const MATCH_REPLACE_KEY: &str = "rever.matchReplace";
 
 /// The memory and frame-rate readout stays hidden until the user turns it on.
 pub(crate) fn show_memory_on(stored: Option<&str>) -> bool {

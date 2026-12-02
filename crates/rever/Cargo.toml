@@ -7,6 +7,7 @@ description = "rever: an AI-agent browser for reverse-engineering web APIs (Rust
 
 [dependencies]
 rever-core = { path = "../rever-core" }
+rever-analysis = { path = "../rever-analysis" }
 # The capture-not-send fence the request hook enforces.
 rever-scope = { path = "../rever-scope" }
 rever-agent = { path = "../rever-agent" }

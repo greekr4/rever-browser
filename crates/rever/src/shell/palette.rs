@@ -23,6 +23,10 @@ pub(crate) enum PaletteAction {
     OpenDecoder,
     /// Open the Scope editor popover.
     OpenScope,
+    /// Open the Match & Replace editor popover.
+    OpenMatchReplace,
+    /// Open the Comparer popover.
+    OpenComparer,
     /// Flip the Traffic panel's "in-scope only" filter.
     ToggleScopeFilter,
     /// Open the Red Team scan dialog.
@@ -57,6 +61,16 @@ pub(crate) fn tool_items(lang: Lang) -> Vec<PaletteItem> {
             action: PaletteAction::OpenScope,
             label: lang.t("cmd.scope").to_owned(),
             keywords: "scope target include exclude host",
+        },
+        PaletteItem {
+            action: PaletteAction::OpenMatchReplace,
+            label: lang.t("cmd.matchReplace").to_owned(),
+            keywords: "match replace rewrite header url request rule 치환",
+        },
+        PaletteItem {
+            action: PaletteAction::OpenComparer,
+            label: lang.t("cmd.comparer").to_owned(),
+            keywords: "compare diff comparer request response 비교",
         },
     ]
 }
@@ -220,12 +234,22 @@ mod tests {
     fn every_panel_and_the_tools_get_a_palette_entry() {
         let items = all_items(Lang::En);
         let panels = all_panels().count();
-        // One row per panel plus decoder, scope, scope-filter, red team.
-        assert_eq!(items.len(), panels + 4);
+        // One row per panel plus the four tools, scope-filter and red team.
+        assert_eq!(items.len(), panels + 6);
         assert!(items.iter().any(|i| i.action == PaletteAction::OpenDecoder));
         assert!(items.iter().any(|i| i.action == PaletteAction::OpenScope));
+        assert!(
+            items
+                .iter()
+                .any(|i| i.action == PaletteAction::OpenMatchReplace)
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.action == PaletteAction::OpenComparer)
+        );
         // The "+" tools menu and the palette draw from the same tool list.
-        assert_eq!(tool_items(Lang::En).len(), 2);
+        assert_eq!(tool_items(Lang::En).len(), 4);
     }
 
     #[test]

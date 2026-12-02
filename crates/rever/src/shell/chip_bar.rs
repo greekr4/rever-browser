@@ -9,7 +9,7 @@ use rever_ui_kit::theme::Theme;
 
 use super::icon;
 use crate::app::{Browser, PANEL_GROUPS, panel_title_key};
-use crate::shell::palette::{PaletteAction, panel_items, tool_items};
+use crate::shell::palette::tool_items;
 
 /// Marker for the panel's top-edge resize drag.
 struct PanelDrag;
@@ -347,11 +347,11 @@ impl Browser {
         wrap.child(gpui::deferred(menu).with_priority(1))
     }
 
-    /// The visible "+ 더보기" button and, when open, a menu in two groups: "패널"
-    /// (every panel, so one hidden behind the "»" overflow is still reachable) and
-    /// "도구" (the on-demand tools). Both come from the palette ([`panel_items`],
-    /// [`tool_items`]), so the "+" menu and Cmd+K list the same sets and a future
-    /// Burp tool (대량 전송, 치환 규칙, Sequencer) shows up in both at once.
+    /// The visible "+ 더보기" button and, when open, the "도구" group: the
+    /// on-demand tools (Decoder, Scope, Match & Replace, Comparer). It holds tools
+    /// only — the panels are reached by their bottom tabs and the "»" overflow.
+    /// The rows come from the palette ([`tool_items`]), so the "+" menu and Cmd+K
+    /// list the same tools and a new one shows up in both at once.
     fn chip_more(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.tools_menu_open;
         let hover = theme.chrome_hover;
@@ -379,7 +379,7 @@ impl Browser {
         if !open {
             return wrap;
         }
-        // A group heading row ("패널" / "도구").
+        // The single "도구" group heading.
         let heading = |key: &'static str| {
             div()
                 .px(px(8.0))
@@ -390,40 +390,6 @@ impl Browser {
                 .text_color(theme.text_dim)
                 .child(self.lang.t(key))
         };
-        // The panels: icon and name, opens or focuses the panel.
-        let panel_rows: Vec<AnyElement> = panel_items(self.lang)
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, item)| {
-                let PaletteAction::OpenPanel(panel) = item.action else {
-                    return None;
-                };
-                let open_now = self.open_panel == Some(panel);
-                let icon_color = if open_now { theme.text } else { theme.text_dim };
-                Some(
-                    div()
-                        .id(("more-panel", index))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .text_size(px(12.0))
-                        .text_color(theme.text)
-                        .cursor_pointer()
-                        .when(open_now, |row| row.bg(theme.surface_3))
-                        .hover(move |style| style.bg(hover))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.set_tools_menu(false, cx);
-                            this.run_palette(PaletteAction::OpenPanel(panel), cx);
-                        }))
-                        .child(icon(panel, 14.0, icon_color))
-                        .child(self.lang.t(panel_title_key(panel)))
-                        .into_any_element(),
-                )
-            })
-            .collect();
         let tool_rows: Vec<AnyElement> = tool_items(self.lang)
             .into_iter()
             .enumerate()
@@ -471,8 +437,6 @@ impl Browser {
                 }
                 cx.stop_propagation();
             }))
-            .child(heading("section.panels"))
-            .children(panel_rows)
             .child(heading("section.tools"))
             .children(tool_rows);
         wrap.child(gpui::deferred(menu).with_priority(1))

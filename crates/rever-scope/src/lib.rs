@@ -8,6 +8,7 @@ pub mod fence;
 pub mod findings_dedupe;
 pub mod findings_scope;
 pub mod ip_guard;
+pub mod match_replace;
 pub mod redteam_tenants;
 pub mod scope;
 pub mod scope_rules;

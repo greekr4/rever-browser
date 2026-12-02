@@ -7517,6 +7517,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rever-agent",
+ "rever-analysis",
  "rever-chat-core",
  "rever-cli-spec",
  "rever-control-server",
