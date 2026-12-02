@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>empty focused input does not select its placeholder</title>
+<style>
+  body { background: #fff; margin: 24px; }
+  input { font: 400 20px/1.5 sans-serif; width: 360px; padding: 8px 12px; }
+</style>
+<!-- Expected: the placeholder shows as plain grey text with only a thin caret, like Chrome.
+     Before the fix, an autofocused empty input painted a selection highlight over the whole
+     placeholder, because the empty value's `None..None` selection range was applied to the
+     (non-empty) placeholder text. -->
+<input type="text" autofocus placeholder="검색어를 입력해 주세요.">

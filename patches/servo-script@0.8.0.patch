@@ -419,6 +419,73 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              // <https://html.spec.whatwg.org/multipage/#reacting-to-dom-mutations>
              // > The element's src, srcset, width, or sizes attributes are set, changed, or
              // > removed.
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/html/form_controls/input_type/text_input_widget.rs b/dom/html/form_controls/input_type/text_input_widget.rs
+--- a/dom/html/form_controls/input_type/text_input_widget.rs	2006-07-24 10:21:28
++++ b/dom/html/form_controls/input_type/text_input_widget.rs	2026-12-02 09:52:54
+@@ -67,7 +67,10 @@
+             updated |= character_data.set_text_run_selection(new_range);
+         }
+         if let Some(character_data) = shadow_tree.placeholder_character_data_if_exists() {
+-            updated |= character_data.set_text_run_selection(new_range);
++            // rever: the placeholder is decorative and must never render a selection. The
++            // control's offsets are relative to its value, so an empty input's `None..None`
++            // range would otherwise select the whole placeholder. Always clear it instead.
++            updated |= character_data.set_text_run_selection(None);
+         }
+         updated
+     }
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/node/layout_dom.rs b/dom/node/layout_dom.rs
+--- a/dom/node/layout_dom.rs	2006-07-24 10:21:28
++++ b/dom/node/layout_dom.rs	2026-12-02 09:52:47
+@@ -221,13 +221,19 @@
+         )
+     }
+ 
++    /// rever: whether this element serves as the placeholder container of a single line text
++    /// input that is implemented as an UA widget.
++    pub(crate) fn is_single_line_text_inner_placeholder(&self) -> bool {
++        matches!(
++            self.implemented_pseudo_element(),
++            Some(PseudoElement::Placeholder)
++        )
++    }
++
+     /// Whether this element serve as a container of any text inside a text input
+     /// that is implemented as an UA widget.
+     pub(crate) fn is_text_container_of_single_line_input(&self) -> bool {
+-        let is_single_line_text_inner_placeholder = matches!(
+-            self.implemented_pseudo_element(),
+-            Some(PseudoElement::Placeholder)
+-        );
++        let is_single_line_text_inner_placeholder = self.is_single_line_text_inner_placeholder();
+         // Currently `::placeholder` is only implemented for single line text input element.
+         debug_assert!(
+             !is_single_line_text_inner_placeholder ||
+@@ -251,11 +257,22 @@
+     pub(crate) fn selection_for_text_node(&self) -> Option<RangeAny<Utf32CodeUnits>> {
+         if let Some(shadow_root) = self.containing_shadow_root_for_layout() {
+             let host = shadow_root.get_host_for_layout();
++            // rever: the control's selection offsets are relative to its value, so they are only
++            // meaningful for the inner editor. The placeholder is decorative text: applying the
++            // selection to it would, for an empty input, turn the `None..None` ("whole value")
++            // range into a select-all highlight over the (non-empty) placeholder.
++            let is_placeholder = self
++                .parent_node_ref()
++                .is_some_and(|parent| parent.is_single_line_text_inner_placeholder());
+             if let Some(input) = host.downcast::<HTMLInputElement>() {
+-                return input.selection_for_layout();
++                return (!is_placeholder)
++                    .then(|| input.selection_for_layout())
++                    .flatten();
+             }
+             if let Some(textarea) = host.downcast::<HTMLTextAreaElement>() {
+-                return textarea.selection_for_layout();
++                return (!is_placeholder)
++                    .then(|| textarea.selection_for_layout())
++                    .flatten();
+             }
+         }
+ 
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/serviceworker/notification.rs b/dom/serviceworker/notification.rs
 --- a/dom/serviceworker/notification.rs	2026-12-01 15:32:40
 +++ b/dom/serviceworker/notification.rs	2026-12-01 15:32:41

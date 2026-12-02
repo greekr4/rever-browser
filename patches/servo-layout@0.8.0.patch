@@ -490,6 +490,68 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  }
  
  fn rgba(color: AbsoluteColor) -> wr::ColorF {
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/display_list/stacking_context.rs b/display_list/stacking_context.rs
+--- a/display_list/stacking_context.rs	2006-07-24 10:21:28
++++ b/display_list/stacking_context.rs	2026-12-02 09:52:29
+@@ -931,6 +931,14 @@
+                 established_scroll_frame = true;
+                 self.set_generated_scroll_tree_node_id(new_scroll_node_id);
+             }
++        } else if let Some(clip_id) = self.build_replaced_content_clip_if_necessary(
++            stacking_context_tree,
++            new_scroll_node_id,
++            new_clip_id,
++            &containing_block.rect,
++        ) {
++            new_clip_id = clip_id;
++            self.set_generated_clip_id(new_clip_id);
+         }
+ 
+         let new_perspective_node = self.build_perspective_frame_if_necessary(
+@@ -1056,6 +1064,43 @@
+         Some(stacking_context_tree.clip_store.add(
+             BorderRadius::zero(),
+             clip_rect,
++            parent_scroll_node_id,
++            parent_clip_id,
++        ))
++    }
++
++    /// rever: the content of a replaced element (e.g. an `<img>`) is always clipped to its
++    /// content box, and `border-radius` rounds that clip. Other browsers render such an image
++    /// with rounded corners even without `overflow: hidden`, but WebRender would otherwise paint
++    /// the image as a full rectangle. When the element does not already establish an overflow
++    /// clip, generate a rounded content-edge clip so the replaced content inherits it.
++    fn build_replaced_content_clip_if_necessary(
++        &self,
++        stacking_context_tree: &mut StackingContextTree,
++        parent_scroll_node_id: ScrollTreeNodeId,
++        parent_clip_id: ClipId,
++        containing_block_rect: &PhysicalRect<Au>,
++    ) -> Option<ClipId> {
++        if !self.is_replaced() {
++            return None;
++        }
++
++        let builder = BuilderForBoxFragment::new(self, containing_block_rect.origin);
++        let radii = offset_radii(
++            builder.border_radius(),
++            -(self.border + self.padding).to_webrender(),
++        );
++        if radii.is_zero() {
++            return None;
++        }
++
++        let content_rect = self
++            .content_rect()
++            .translate(containing_block_rect.origin.to_vector())
++            .to_webrender();
++        Some(stacking_context_tree.clip_store.add(
++            radii,
++            content_rect,
+             parent_scroll_node_id,
+             parent_clip_id,
+         ))
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/flexbox/layout.rs b/flexbox/layout.rs
 --- a/flexbox/layout.rs	2006-07-24 10:21:28
 +++ b/flexbox/layout.rs	2026-12-01 18:51:28
@@ -659,6 +721,27 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              depends_on_block_constraints,
          }
      }
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/flow/construct.rs b/flow/construct.rs
+--- a/flow/construct.rs	2006-07-24 10:21:28
++++ b/flow/construct.rs	2026-12-02 09:52:04
+@@ -408,6 +408,17 @@
+                         self.handle_inline_level_element(info, inside, contents, box_slot)
+                     },
+                     DisplayOutside::Block => {
++                        // rever: an HTML `<br>` only forces a line break. When an author gives it
++                        // a non-inline display (e.g. Tailwind's `sm:block`), other browsers still
++                        // render a single line break, but constructing a block box here makes its
++                        // `::before { content: "\A" }` paint an extra empty line box. Keep the
++                        // forced break inline so the rendering matches (computed `display` is read
++                        // from style and stays `block`, as in Chrome).
++                        if info.node.is_html_br_element() {
++                            return self.handle_inline_level_element(
++                                info, inside, contents, box_slot,
++                            );
++                        }
+                         let box_style = info.style.get_box();
+                         // Floats and abspos cause blockification, so they only happen in this case.
+                         // https://drafts.csswg.org/css2/visuren.html#dis-pos-flo
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/formatting_contexts.rs b/formatting_contexts.rs
 --- a/formatting_contexts.rs	2006-07-24 10:21:28
 +++ b/formatting_contexts.rs	2026-12-01 18:51:28
