@@ -21,6 +21,29 @@ pub fn format_connection_error(msg: &str) -> String {
     msg.to_string()
 }
 
+/// When a codex turn failed because the chosen model is not in the ChatGPT account's
+/// accessible catalog, the model id named in the error (empty if it could not be read).
+/// `None` for any other failure. The picker should then drop that model and fall back to
+/// an accessible one. Codex reports this as `code: model_not_found` /
+/// `subreason: model_not_in_accessible_catalog`, with a message like
+/// "The 'gpt-6-luna' model is not supported when using Codex with a ChatGPT account."
+pub fn inaccessible_model(msg: &str) -> Option<String> {
+    let lower = msg.to_ascii_lowercase();
+    let detected = lower.contains("model_not_in_accessible_catalog")
+        || lower.contains("not supported when using codex")
+        || (lower.contains("model_not_found") && lower.contains("accessible"));
+    if !detected {
+        return None;
+    }
+    // The id is the first single-quoted token: "The 'gpt-6-luna' model is not supported".
+    let id = msg
+        .split_once('\'')
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .map(|(id, _)| id.to_owned())
+        .unwrap_or_default();
+    Some(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -40,6 +63,25 @@ mod tests {
     #[test]
     fn other_messages_are_returned_as_is() {
         assert_eq!(format_connection_error("boom"), "boom");
+    }
+
+    #[test]
+    fn inaccessible_model_is_detected_and_its_id_read() {
+        let err = r#"{"error":{"message":"The 'gpt-6-luna' model is not supported when using Codex with a ChatGPT account.","code":"model_not_found","subreason":"model_not_in_accessible_catalog"}}"#;
+        assert_eq!(inaccessible_model(err), Some("gpt-6-luna".to_owned()));
+        // Detected even when only the subreason survives, with no readable id.
+        assert_eq!(
+            inaccessible_model("turn failed: model_not_in_accessible_catalog"),
+            Some(String::new())
+        );
+    }
+
+    #[test]
+    fn inaccessible_model_ignores_unrelated_failures() {
+        assert_eq!(inaccessible_model("API Error: Rate limit reached"), None);
+        assert_eq!(inaccessible_model("the agent exited (1)"), None);
+        // model_not_found alone (a plain typo'd id) is not the accessible-catalog case.
+        assert_eq!(inaccessible_model("model_not_found: 'gpt-9'"), None);
     }
 
     // Not in the TypeScript test file: the timeout branch and the branch order.

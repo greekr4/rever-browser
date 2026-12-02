@@ -71,26 +71,32 @@ pub fn claude_models_from_init(init: &Value) -> Vec<CatalogEntry> {
         .collect()
 }
 
-/// `codex app-server` model/list result page → catalog rows (hidden models dropped, default first).
-pub fn codex_models_from_list(result: &Value) -> Vec<CatalogEntry> {
-    let mut data: Vec<&Value> = array_field(result, "data")
-        .iter()
-        .filter(|m| str_field(m, "id").is_some() && !is_true(m, "hidden"))
-        .collect();
-    // Stable, like Array.prototype.sort: the rest keep the order the CLI listed them in.
-    data.sort_by_key(|m| !is_true(m, "isDefault"));
-    data.into_iter()
-        .filter_map(|m| {
-            let id = str_field(m, "id")?;
-            Some(CatalogEntry {
-                model_id: id.to_owned(),
-                name: str_field(m, "displayName").unwrap_or(id).to_owned(),
-                description: str_field(m, "description").map(str::to_owned),
-                effort_levels: None,
-                supports_fast_mode: None,
-            })
+/// codex-acp `session/new` result → catalog rows, the account default first.
+///
+/// `codex app-server model/list` lists the whole model catalog, including models a
+/// ChatGPT account cannot run (they only fail at turn time with
+/// `model_not_in_accessible_catalog`). The ACP session instead reports exactly the
+/// models the authenticated account can use, so that is what the picker shows.
+pub fn codex_models_from_session(result: &Value) -> Vec<CatalogEntry> {
+    let state = crate::acp_models::model_state_from_session(result);
+    let mut rows: Vec<CatalogEntry> = state
+        .available_models
+        .into_iter()
+        .map(|m| CatalogEntry {
+            model_id: m.model_id,
+            name: m.name,
+            description: m.description,
+            effort_levels: None,
+            supports_fast_mode: None,
         })
-        .collect()
+        .collect();
+    // The account default heads the list, like model/list put `isDefault` first.
+    if let Some(current) = state.current_model_id
+        && let Some(index) = rows.iter().position(|row| row.model_id == current)
+    {
+        rows[..=index].rotate_right(1);
+    }
+    rows
 }
 
 /// Reject a cache file whose shape we don't recognise instead of trusting it.
@@ -160,25 +166,56 @@ mod tests {
         assert_eq!(claude_models_from_init(&json!({})), []);
     }
 
-    // ── codexModelsFromList ──
+    // ── codexModelsFromSession ──
 
+    // The account default heads the list, and a model the ChatGPT account cannot run
+    // (gpt-6-luna here) never appears: the session reports only accessible models.
     #[test]
-    fn drops_hidden_models_and_puts_default_first() {
+    fn session_models_are_the_accessible_set_with_the_default_first() {
         let res = json!({
-            "data": [
-                { "id": "gpt-6-sol", "displayName": "GPT-6-Sol", "description": "b", "hidden": false, "isDefault": false },
-                { "id": "gpt-old", "displayName": "Old", "hidden": true },
-                { "id": "gpt-6.1-sol", "displayName": "GPT-6.1-Sol", "description": "a", "hidden": false, "isDefault": true }
-            ],
-            "nextCursor": null
+            "sessionId": "s1",
+            "configOptions": [{
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gpt-5.6-terra",
+                "options": [
+                    { "value": "gpt-5.4", "name": "gpt-5.4", "description": "Everyday coding." },
+                    { "value": "gpt-5.6-terra", "name": "gpt-5.6-terra", "description": null },
+                    { "value": "gpt-5.2", "name": "gpt-5.2", "description": null }
+                ]
+            }]
         });
-        let models = codex_models_from_list(&res);
+        let models = codex_models_from_session(&res);
         let ids: Vec<&str> = models.iter().map(|m| m.model_id.as_str()).collect();
-        assert_eq!(ids, ["gpt-6.1-sol", "gpt-6-sol"]);
+        assert_eq!(ids, ["gpt-5.6-terra", "gpt-5.4", "gpt-5.2"]);
+        assert!(!ids.contains(&"gpt-6-luna"));
         assert_eq!(
-            serde_json::to_value(&models[0]).unwrap(),
-            json!({ "modelId": "gpt-6.1-sol", "name": "GPT-6.1-Sol", "description": "a" })
+            serde_json::to_value(&models[1]).unwrap(),
+            json!({ "modelId": "gpt-5.4", "name": "gpt-5.4", "description": "Everyday coding." })
         );
+    }
+
+    // Older agents expose the list under `models`; a result with neither is empty, which
+    // the probe treats as a failed refresh that keeps the previous catalog.
+    #[test]
+    fn session_models_read_the_legacy_models_field_and_tolerate_an_empty_result() {
+        let res = json!({
+            "models": {
+                "availableModels": [
+                    { "modelId": "gpt-5", "name": "GPT-5" },
+                    { "modelId": "gpt-5-codex", "name": "GPT-5 Codex" }
+                ],
+                "currentModelId": "gpt-5-codex"
+            }
+        });
+        let ids: Vec<String> = codex_models_from_session(&res)
+            .into_iter()
+            .map(|m| m.model_id)
+            .collect();
+        assert_eq!(ids, ["gpt-5-codex", "gpt-5"]);
+        assert!(codex_models_from_session(&json!({ "sessionId": "s" })).is_empty());
     }
 
     // ── parseCatalogFile ──

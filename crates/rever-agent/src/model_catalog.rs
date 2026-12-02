@@ -25,7 +25,7 @@ use crate::agent_env::{AgentEnv, agent_env};
 use crate::claude_cli::ClaudeCliFinder;
 use crate::grok_login::to_iso_string;
 use crate::model_catalog_parse::{
-    AgentCatalog, CatalogEntry, CatalogFile, claude_models_from_init, codex_models_from_list,
+    AgentCatalog, CatalogEntry, CatalogFile, claude_models_from_init, codex_models_from_session,
     parse_catalog_file,
 };
 use crate::win_shell::{SpawnPlan, shell_safe_spawn};
@@ -165,58 +165,51 @@ fn probe_claude(cli: &str, env: &AgentEnv, timeout: Duration) -> Result<Vec<Cata
     )
 }
 
+/// The models a ChatGPT (or API-key) account can actually run, read from codex-acp's
+/// `session/new` over ACP. `codex app-server model/list` lists the whole catalog
+/// instead, including models the account cannot use, so it is not used here. No prompt
+/// is sent, so this costs no tokens.
 fn probe_codex(
     cli: &str,
     env: &AgentEnv,
     app_version: &str,
+    cwd: &Path,
     timeout: Duration,
 ) -> Result<Vec<CatalogEntry>, String> {
     let init = json!({
+        "jsonrpc": "2.0",
         "id": 1,
         "method": "initialize",
         "params": {
-            "clientInfo": { "name": "rever-browser", "title": null, "version": app_version },
-            "capabilities": null,
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": { "name": "rever-browser", "version": app_version },
         },
     });
-    let mut rows = Vec::new();
-    converse(
-        cli,
-        &["app-server"],
-        env,
-        &format!("{init}\n"),
-        timeout,
-        |msg, send| {
-            if let Some(error) = msg.get("error").filter(|e| !e.is_null() && **e != false) {
-                let detail = error
-                    .get("message")
-                    .filter(|m| !m.is_null())
-                    .unwrap_or(error);
-                return Err(format!("codex app-server: {}", js_text(detail)));
-            }
-            let Some(id) = msg["id"].as_f64() else {
-                return Ok(None);
-            };
-            if id == 1.0 {
-                send(json!({ "method": "initialized" }));
-                send(json!({ "id": 2, "method": "model/list", "params": {} }));
-                return Ok(None);
-            }
-            if id < 2.0 {
-                return Ok(None);
-            }
-            rows.extend(codex_models_from_list(&msg["result"]));
-            // shortcut: stops after 5 pages; the list is a handful of models today.
-            match msg["result"]["nextCursor"].as_str() {
-                Some(next) if !next.is_empty() && id < 6.0 => {
-                    send(json!({ // An integer on the wire: `3`, not `3.0`.
-                    "id": id as u64 + 1, "method": "model/list", "params": { "cursor": next } }));
-                    Ok(None)
-                }
-                _ => Ok(Some(std::mem::take(&mut rows))),
-            }
-        },
-    )
+    converse(cli, &[], env, &format!("{init}\n"), timeout, |msg, send| {
+        if let Some(error) = msg.get("error").filter(|e| !e.is_null() && **e != false) {
+            let detail = error
+                .get("message")
+                .filter(|m| !m.is_null())
+                .unwrap_or(error);
+            return Err(format!("codex-acp: {}", js_text(detail)));
+        }
+        // Notifications (session/update) carry no id and are ignored.
+        let Some(id) = msg["id"].as_f64() else {
+            return Ok(None);
+        };
+        if id == 1.0 {
+            send(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": { "cwd": cwd, "mcpServers": [] },
+            }));
+            return Ok(None);
+        }
+        if id < 2.0 {
+            return Ok(None);
+        }
+        Ok(Some(codex_models_from_session(&msg["result"])))
+    })
 }
 
 /// The model lists on disk, and the probes that refresh them.
@@ -266,14 +259,22 @@ impl ModelCatalog {
             }
             _ => {
                 let found = detect_agents(&[AgentProbe {
-                    command: "codex".to_owned(),
+                    command: "codex-acp".to_owned(),
                     fallback_bins: None,
                 }]);
                 let cli = found
                     .first()
                     .and_then(|found| found.resolved_path.as_deref())
-                    .ok_or("codex CLI not found")?;
-                probe_codex(cli, &agent_env(cli, claude_cli), app_version, PROBE_TIMEOUT)
+                    .ok_or("codex-acp not found")?;
+                // The probe opens an ACP session (no prompt); it needs a working dir.
+                let cwd = self.cache_file.parent().unwrap_or(Path::new("."));
+                probe_codex(
+                    cli,
+                    &agent_env(cli, claude_cli),
+                    app_version,
+                    cwd,
+                    PROBE_TIMEOUT,
+                )
             }
         };
         if !PROBED_AGENTS.contains(&agent_id) {
@@ -406,28 +407,24 @@ echo '{"type":"control_response","response":{"request_id":"rever-models","subtyp
     }
 
     #[test]
-    fn codex_collects_pages_by_following_cursor() {
+    fn codex_reads_the_accessible_models_from_the_acp_session() {
         let dir = TempDir::new("models-codex");
         let cli = script(
             &dir,
-            "codex",
-            r#"[ "$1" = app-server ] || exit 9
-read init
+            "codex-acp",
+            r#"read init
 case "$init" in *'"version":"1.2.3"'*) ;; *) exit 8 ;; esac
-echo '{"id":1,"result":{}}'
-read initialized
-read first
-echo '{"method":"note"}'
-echo '{"id":2,"result":{"data":[{"id":"b"},{"id":"a","isDefault":true},{"id":"h","hidden":true}],"nextCursor":"c2"}}'
-read second
-case "$second" in *'"id":3,'*'"cursor":"c2"'*) ;; *) exit 7 ;; esac
-echo '{"id":3,"result":{"data":[{"id":"z","displayName":"Zed"}]}}'
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read new
+case "$new" in *'"method":"session/new"'*'"cwd"'*) ;; *) exit 7 ;; esac
+echo '{"jsonrpc":"2.0","method":"session/update","params":{}}'
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gpt-5.6-terra","options":[{"value":"gpt-5.4","name":"gpt-5.4"},{"value":"gpt-5.6-terra","name":"gpt-5.6-terra"}]}]}}'
 sleep 5"#,
         );
-        let models = probe_codex(&cli, &env(), "1.2.3", QUICK).unwrap();
+        let cwd = dir.path();
+        let models = probe_codex(&cli, &env(), "1.2.3", cwd, QUICK).unwrap();
         let ids: Vec<&str> = models.iter().map(|m| m.model_id.as_str()).collect();
-        assert_eq!(ids, ["a", "b", "z"]);
-        assert_eq!(models[2].name, "Zed");
+        assert_eq!(ids, ["gpt-5.6-terra", "gpt-5.4"]);
     }
 
     #[test]
@@ -435,13 +432,13 @@ sleep 5"#,
         let dir = TempDir::new("models-codex-error");
         let cli = script(
             &dir,
-            "codex",
+            "codex-acp",
             r#"read init
-echo '{"id":1,"error":{"code":-1,"message":"bad client"}}'"#,
+echo '{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"not signed in"}}'"#,
         );
         assert_eq!(
-            probe_codex(&cli, &env(), "1", QUICK),
-            Err("codex app-server: bad client".to_owned())
+            probe_codex(&cli, &env(), "1", dir.path(), QUICK),
+            Err("codex-acp: not signed in".to_owned())
         );
     }
 

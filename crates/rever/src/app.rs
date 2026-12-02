@@ -22,6 +22,7 @@ use net::tap::NetworkTapEvent;
 use rever_agent::claude_cli::ClaudeCliFinder;
 use rever_agent::model_catalog::ModelCatalog;
 use rever_chat_core::acp_permission::{ACP_PERMISSION_TIMEOUT_MS, ApproveOptions, PermissionStore};
+use rever_chat_core::format_error::inaccessible_model;
 use rever_chat_core::red_team_mode::RedTeamMode;
 use rever_control_server::ToolServer;
 use rever_core::address::normalize_address;
@@ -2995,6 +2996,28 @@ impl Browser {
         });
     }
 
+    /// A codex model the account cannot run: drop it from the picker and forget it as the
+    /// chosen model so the next turn opens a session on the account's default, then say so
+    /// in the chat instead of showing the raw error.
+    fn drop_inaccessible_model(&mut self, model_id: &str) {
+        if !model_id.is_empty() {
+            self.model_store
+                .borrow_mut()
+                .mark_unavailable(AcpAgentId::Codex, model_id);
+        }
+        self.chat_model = None;
+        for key in [MODEL_STORAGE_KEY, MODEL_NAME_STORAGE_KEY] {
+            let _ = self.stores.storage.remove(key);
+        }
+        self.chat.push(ChatLine {
+            from_user: false,
+            text: "⚠ 이 모델은 현재 계정에서 쓸 수 없습니다. 계정 기본 모델로 전환합니다."
+                .to_owned(),
+            failed: true,
+            tool: None,
+        });
+    }
+
     /// Start the CLI if needed and hand it the prompt.
     fn start_turn(&mut self, text: &str) -> Result<(), String> {
         self.start_agent_turn(text)?;
@@ -4114,7 +4137,13 @@ impl Browser {
                 AgentEvent::Failed(error) => {
                     // A failure outside a turn (the CLI exiting after a finished one) is not shown.
                     if self.agent_busy {
-                        self.turn_failed(&error);
+                        if self.chat_agent == AcpAgentId::Codex
+                            && let Some(model) = inaccessible_model(&error)
+                        {
+                            self.drop_inaccessible_model(&model);
+                        } else {
+                            self.turn_failed(&error);
+                        }
                         turn_ended = true;
                     }
                     self.agent_busy = false;

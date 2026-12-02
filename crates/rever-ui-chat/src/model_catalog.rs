@@ -117,6 +117,24 @@ impl ModelCatalogStore {
         true
     }
 
+    /// Drop a model from an agent's live list after a turn proved the account cannot run
+    /// it (codex reports `model_not_in_accessible_catalog` only at turn time). If this
+    /// empties the live list, the agent falls back to the hardcoded catalog. Returns
+    /// whether anything changed.
+    pub fn mark_unavailable(&mut self, agent_id: AcpAgentId, model_id: &str) -> bool {
+        let Some(slot) = self.live.iter().position(|(id, _)| *id == agent_id) else {
+            return false;
+        };
+        let models = &mut self.live[slot].1;
+        let before = models.len();
+        models.retain(|m| m.model_id != model_id);
+        let changed = models.len() != before;
+        if models.is_empty() {
+            self.live.remove(slot);
+        }
+        changed
+    }
+
     /// An agent's models: the live CLI list when we have one, else the hardcoded fallback.
     pub fn agent_models(&self, agent_id: AcpAgentId) -> Vec<LiveModel> {
         match self.live.iter().find(|(id, _)| *id == agent_id) {
@@ -300,6 +318,43 @@ mod tests {
         );
         assert_eq!(all[fallback_rows].agent_id, AcpAgentId::Codex);
         assert_eq!(all[fallback_rows + 2].agent_id, AcpAgentId::ClaudeCode);
+    }
+
+    #[test]
+    fn mark_unavailable_drops_an_inaccessible_model_from_the_live_list() {
+        let mut store = ModelCatalogStore::new();
+        store.put(
+            "codex",
+            Some(&catalog(json!([
+                { "modelId": "gpt-6-luna", "name": "GPT-6-Luna" },
+                { "modelId": "gpt-5.6-terra", "name": "GPT-5.6-Terra" }
+            ]))),
+        );
+        assert!(store.mark_unavailable(AcpAgentId::Codex, "gpt-6-luna"));
+        assert_eq!(
+            names(&store.agent_models(AcpAgentId::Codex)),
+            ["GPT-5.6-Terra"]
+        );
+        // A model that is not listed, or an agent with no live list, changes nothing.
+        assert!(!store.mark_unavailable(AcpAgentId::Codex, "gpt-6-luna"));
+        assert!(!store.mark_unavailable(AcpAgentId::ClaudeCode, "opus"));
+    }
+
+    #[test]
+    fn mark_unavailable_emptying_the_live_list_restores_the_fallback_catalog() {
+        let mut store = ModelCatalogStore::new();
+        store.put(
+            "codex",
+            Some(&catalog(
+                json!([{ "modelId": "gpt-6-luna", "name": "GPT-6-Luna" }]),
+            )),
+        );
+        assert!(store.mark_unavailable(AcpAgentId::Codex, "gpt-6-luna"));
+        // The agent has no live list again, so the hardcoded catalog shows.
+        assert_eq!(
+            names(&store.agent_models(AcpAgentId::Codex)),
+            ["GPT-5 Codex", "GPT-5"]
+        );
     }
 
     #[test]
