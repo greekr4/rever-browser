@@ -24,6 +24,7 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ("chat.working", "Working…", "작업 중…"),
     ("cmd.comparer", "Compare", "비교"),
     ("cmd.decoder", "Decoder", "디코더"),
+    ("cmd.intruder", "Bulk send (Intruder)", "대량 전송"),
     ("cmd.matchReplace", "Match & Replace", "치환 규칙"),
     ("cmd.more", "More", "더보기"),
     ("cmd.scope", "Edit scope", "스코프 편집"),
@@ -67,6 +68,27 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ("dev.fps", "FPS", "FPS"),
     ("dev.memory", "Memory", "메모리"),
     ("dev.memory.peak", "Peak", "최고"),
+    ("intr.colLength", "Length", "길이"),
+    ("intr.colPayload", "Payload", "페이로드"),
+    ("intr.colStatus", "Status", "상태"),
+    ("intr.colTime", "Time(ms)", "시간(ms)"),
+    ("intr.concurrency", "Concurrency", "동시"),
+    ("intr.delay", "Delay(ms)", "지연(ms)"),
+    ("intr.from", "From", "시작"),
+    (
+        "intr.markHint",
+        "Wrap the varied position in § … § (e.g. user=§admin§)",
+        "변경할 위치를 § … § 로 감싸세요 (예: user=§admin§)",
+    ),
+    ("intr.modeList", "List", "목록"),
+    ("intr.modeRange", "Range", "범위"),
+    ("intr.payloads", "Payloads", "페이로드"),
+    ("intr.request", "Request", "요청"),
+    ("intr.run", "Send", "전송"),
+    ("intr.step", "Step", "증분"),
+    ("intr.stop", "Stop", "중지"),
+    ("intr.title", "Bulk send (Intruder)", "대량 전송"),
+    ("intr.to", "To", "끝"),
     ("mr.add", "Add rule", "규칙 추가"),
     ("mr.header", "Header", "헤더"),
     (
@@ -116,6 +138,7 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ("spaces.tabs", "{n} tabs", "탭 {n}개"),
     ("spaces.takeOver", "Take over", "넘겨받기"),
     ("traffic.inScopeOnly", "in-scope only", "스코프 내만"),
+    ("traffic.sendToIntruder", "Bulk send", "대량 전송"),
 ];
 
 impl Lang {

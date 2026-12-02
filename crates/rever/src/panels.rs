@@ -184,6 +184,9 @@ impl Views {
             match event {
                 TrafficListEvent::PushDraft(text) => this.push_draft(text, cx),
                 TrafficListEvent::SendToRepeater(id) => this.load_repeater(id, cx),
+                TrafficListEvent::SendToIntruder(id) => {
+                    this.open_intruder_with(Some(id.clone()), cx)
+                }
             }
             cx.notify();
         })
@@ -543,12 +546,37 @@ struct RepeaterBridge {
 impl RepeaterSender for RepeaterBridge {
     fn send_raw(&self, spec: RepeaterRequestSpec) -> Result<RepeaterResponse, String> {
         let request = rever_tools_http::RequestSpec {
-            // Match & Replace Url rules rewrite the replayed target here, where the
-            // app sets the URL itself; header rules ride the shared network editor.
-            url: rever_scope::match_replace::rewrite_url(&spec.url),
+            url: spec.url,
             method: spec.method,
             headers: spec.headers.entries().iter().cloned().collect(),
             body: spec.body,
+        };
+        PageReplay {
+            browser: self.browser.clone(),
+        }
+        .send(request)
+    }
+}
+
+/// Replays one request through the active tab's `fetch` (the Repeater's send
+/// path), so it carries the page's cookies/TLS. Shared by the Repeater panel and
+/// the Intruder (대량 전송) / Sequencer tools; `send` blocks, so callers run it off
+/// the main thread. It does NOT check scope or the mass-send fence — the Intruder
+/// gates each target with `rever_scope::fence::active_send_block` before calling.
+pub(crate) struct PageReplay {
+    pub(crate) browser: Arc<dyn rever_tools_api::tool::Browser>,
+}
+
+impl PageReplay {
+    pub(crate) fn send(
+        &self,
+        spec: rever_tools_http::RequestSpec,
+    ) -> Result<RepeaterResponse, String> {
+        let request = rever_tools_http::RequestSpec {
+            // Match & Replace URL rules rewrite the replayed target here, where the
+            // app sets the URL itself; header rules ride the shared network editor.
+            url: rever_scope::match_replace::rewrite_url(&spec.url),
+            ..spec
         };
         let expression = rever_tools_http::repeater::build_eval_expression(&request);
         let value = block_on_timers(self.browser.evaluate(&expression))?;

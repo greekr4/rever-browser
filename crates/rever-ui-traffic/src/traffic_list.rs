@@ -185,6 +185,8 @@ pub enum TrafficListEvent {
     PushDraft(String),
     /// Load this request into the repeater ("↻R").
     SendToRepeater(String),
+    /// Load this request into the 대량 전송 (Intruder) tool.
+    SendToIntruder(String),
 }
 
 pub struct TrafficList {
@@ -519,14 +521,16 @@ impl TrafficList {
             .child(
                 div()
                     .id(("traffic-repeat-cell", index))
-                    .w(px(46.0))
+                    .w(px(84.0))
                     .h_full()
                     .flex()
                     .flex_none()
                     .items_center()
+                    .gap(px(2.0))
                     .px(px(4.0))
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
+                    .child({
+                        let id = id.clone();
                         ghost_button(("traffic-repeat", index), "↻R", t)
                             .px(px(5.0))
                             .py(px(0.0))
@@ -535,6 +539,17 @@ impl TrafficList {
                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
                                 cx.emit(TrafficListEvent::SendToRepeater(id.clone()));
+                            }))
+                    })
+                    .child(
+                        ghost_button(("traffic-intruder", index), "⚔", t)
+                            .px(px(5.0))
+                            .py(px(0.0))
+                            .text_size(px(11.0))
+                            .tooltip(tooltip(self.lang.t("traffic.sendToIntruder"), t))
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(TrafficListEvent::SendToIntruder(id.clone()));
                             })),
                     ),
             )

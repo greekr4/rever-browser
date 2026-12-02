@@ -158,6 +158,28 @@ pub fn fence_reason(method: &str, url: &str) -> Option<FenceReason> {
     None
 }
 
+/// The mass-send gate for the Intruder (대량 전송) and Sequencer tools. Unlike the
+/// crawl fence above (which holds state-changing requests during a scan), this is
+/// an always-on allowlist for tools that fire many crafted requests: a send may
+/// leave only for a loopback host, a marked lab target, or a host inside an
+/// ACTIVE scope. With no scope set, only loopback/lab pass, so a payload flood
+/// never reaches an arbitrary public host. Returns a block message when refused,
+/// `None` when the target is allowed.
+pub fn active_send_block(url: &str) -> Option<String> {
+    use crate::scope::{get_scope, scope_block_for_url};
+    if is_loopback_host(url) || is_lab_host(url) {
+        return None;
+    }
+    if !get_scope().enabled {
+        return Some(format!(
+            "Refusing to send to {url}: no active scope. This tool only reaches loopback, a lab target, or a host inside an active scope. Set a scope (스코프 편집) or mark a lab target first."
+        ));
+    }
+    // Scope is active: the shared membership check decides (and names the scope
+    // in its message when the host is outside it).
+    scope_block_for_url(Some(url))
+}
+
 pub fn record_fence_block(method: &str, url: &str, reason: FenceReason) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -189,6 +211,7 @@ mod tests {
             release_fence();
         }
         clear_lab_hosts();
+        crate::scope::clear_scope();
     }
 
     #[test]
@@ -305,6 +328,31 @@ mod tests {
         assert!(is_fence_active()); // one holder still left
         release_fence();
         assert!(!is_fence_active());
+    }
+
+    #[test]
+    fn active_send_allows_loopback_and_lab_but_blocks_public_without_scope() {
+        let _clean = isolated(reset);
+        crate::scope::clear_scope();
+        // Loopback and lab targets always pass.
+        assert_eq!(active_send_block("http://localhost:8080/x"), None);
+        set_lab_hosts(&["https://staging.example.com/"]);
+        assert_eq!(active_send_block("https://staging.example.com/api"), None);
+        // A public host on another domain with no scope set is refused (no flood).
+        let block = active_send_block("https://other-public.test/x").expect("blocked");
+        assert!(block.contains("no active scope"));
+        clear_lab_hosts();
+    }
+
+    #[test]
+    fn active_send_honors_an_active_scope() {
+        let _clean = isolated(reset);
+        crate::scope::set_scope(&["example.com"]);
+        // In-scope host passes; out-of-scope host is refused.
+        assert_eq!(active_send_block("https://api.example.com/x"), None);
+        let block = active_send_block("https://evil.test/x").expect("blocked");
+        assert!(block.contains("Out of scope"));
+        crate::scope::clear_scope();
     }
 
     #[test]

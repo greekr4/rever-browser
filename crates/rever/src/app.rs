@@ -1078,6 +1078,29 @@ fn ui_shot_match_replace_rules() -> Vec<rever_scope::match_replace::MatchReplace
     ]
 }
 
+/// Sample Intruder results for the `--ui-shot` preview: a run where one payload
+/// ("' OR 1=1--") lands on a different status and length than the rest — the
+/// outlier the table highlights.
+fn ui_shot_intruder_rows() -> Vec<crate::shell::intruder::IntruderRow> {
+    use crate::shell::intruder::IntruderRow;
+    let row = |payload: &str, status: u16, length: usize, ms: u64| IntruderRow {
+        payload: payload.to_owned(),
+        status,
+        length,
+        ms,
+        error: None,
+        applied: String::new(),
+    };
+    vec![
+        row("admin", 401, 134, 41),
+        row("root", 401, 134, 38),
+        row("test", 401, 134, 45),
+        row("' OR 1=1--", 200, 1875, 52),
+        row("guest", 401, 134, 39),
+        row("administrator", 401, 134, 43),
+    ]
+}
+
 pub(crate) struct Browser {
     pub engine: Engine,
     pub tabs: Vec<Tab>,
@@ -1318,6 +1341,11 @@ pub(crate) struct Browser {
     pub match_replace: Option<crate::shell::match_replace::MatchReplaceEditor>,
     /// The Comparer popover, when open.
     pub comparer: Option<crate::shell::comparer::Comparer>,
+    /// The 대량 전송 (Intruder) tool, when open.
+    pub intruder: Option<crate::shell::intruder::Intruder>,
+    /// A monotonically rising id; a running Intruder stops when it no longer
+    /// matches (the Stop button or a re-run bumps it).
+    pub intruder_run: u64,
     /// A field that a just-opened overlay wants focused on the next render (the
     /// place that has the window). Taken and focused once.
     pub pending_focus: Option<FocusHandle>,
@@ -1550,7 +1578,24 @@ impl Browser {
                     });
                     settle(800).await;
                     report_shot(&dir, &format!("comparer-{suffix}.png"));
-                    let _ = this.update(cx, |this, cx| this.close_comparer(cx));
+                    // 대량 전송 (Intruder): a marked request and a results table with an
+                    // outlier row highlighted.
+                    let _ = this.update(cx, |this, cx| {
+                        this.close_comparer(cx);
+                        this.open_intruder_with(Some("cmp-a".to_owned()), cx);
+                        if let Some(it) = this.intruder.as_mut() {
+                            it.request.update(cx, |area, cx| {
+                                area.set_text(
+                                    "POST http://localhost:3000/login\nContent-Type: application/json\n\n{\"user\":\"§admin§\",\"pw\":\"x\"}",
+                                    cx,
+                                )
+                            });
+                            it.results = ui_shot_intruder_rows();
+                        }
+                    });
+                    settle(700).await;
+                    report_shot(&dir, &format!("intruder-{suffix}.png"));
+                    let _ = this.update(cx, |this, cx| this.close_intruder(cx));
                 }
                 // The tab strip with many tabs open: they shrink to share the strip.
                 let _ = this.update(cx, |this, cx| {
@@ -2040,6 +2085,8 @@ impl Browser {
             scope_editor: None,
             match_replace: None,
             comparer: None,
+            intruder: None,
+            intruder_run: 0,
             strip_titlebar_armed: false,
             pending_focus: None,
             panel_drawn: 0.0,
@@ -3161,6 +3208,7 @@ impl Browser {
             OpenScope => self.open_scope_editor(cx),
             OpenMatchReplace => self.open_match_replace(cx),
             OpenComparer => self.open_comparer(cx),
+            OpenIntruder => self.open_intruder(cx),
             ToggleScopeFilter => self.toggle_scope_filter(cx),
             OpenRedteam => self.open_redteam(cx),
         }
@@ -3344,6 +3392,280 @@ impl Browser {
             comparer.pick(request_id);
             cx.notify();
         }
+    }
+
+    /// Open the 대량 전송 (Intruder) tool, optionally seeded from a captured request.
+    pub(crate) fn open_intruder(&mut self, cx: &mut Context<Self>) {
+        self.open_intruder_with(None, cx);
+    }
+
+    /// Open the Intruder loaded with `request_id`'s captured request (from the
+    /// Traffic row action), or empty when `None`.
+    pub(crate) fn open_intruder_with(
+        &mut self,
+        request_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::shell::intruder::{Intruder, PayloadMode, SortBy};
+        let seed = request_id.as_ref().and_then(|id| {
+            self.stores
+                .traffic
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(id)
+                .map(crate::shell::intruder::raw_from_stored)
+        });
+        let request = cx.new(|cx| {
+            rever_ui_repeater::text_area::TextArea::new("METHOD URL\nHeader: value\n\nbody", cx)
+        });
+        if let Some(text) = seed {
+            request.update(cx, |area, cx| area.set_text(text, cx));
+        }
+        let payloads =
+            cx.new(|cx| rever_ui_repeater::text_area::TextArea::new("admin\nroot\ntest", cx));
+        let field = |value: &str, cx: &mut Context<Self>| {
+            let value = value.to_owned();
+            let input = cx.new(|cx| TextInput::new("", cx));
+            input.update(cx, move |i, cx| i.set_text(value, cx));
+            cx.observe(&input, |_, _, cx| cx.notify()).detach();
+            input
+        };
+        cx.observe(&request, |_, _, cx| cx.notify()).detach();
+        cx.observe(&payloads, |_, _, cx| cx.notify()).detach();
+        self.intruder = Some(Intruder {
+            request,
+            payloads,
+            mode: PayloadMode::List,
+            range_from: field("1", cx),
+            range_to: field("100", cx),
+            range_step: field("1", cx),
+            concurrency: field("5", cx),
+            delay_ms: field("0", cx),
+            results: Vec::new(),
+            running: false,
+            sort: SortBy::Order,
+            sort_asc: true,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_intruder(&mut self, cx: &mut Context<Self>) {
+        self.intruder_run += 1; // stop any in-flight run
+        self.intruder = None;
+        cx.notify();
+    }
+
+    pub(crate) fn set_intruder_mode(
+        &mut self,
+        mode: crate::shell::intruder::PayloadMode,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(it) = self.intruder.as_mut() {
+            it.mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn sort_intruder(
+        &mut self,
+        by: crate::shell::intruder::SortBy,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(it) = self.intruder.as_mut() {
+            if it.sort == by {
+                it.sort_asc = !it.sort_asc;
+            } else {
+                it.sort = by;
+                it.sort_asc = true;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn stop_intruder(&mut self, cx: &mut Context<Self>) {
+        self.intruder_run += 1;
+        if let Some(it) = self.intruder.as_mut() {
+            it.running = false;
+        }
+        cx.notify();
+    }
+
+    /// Load a result row's applied request into the Repeater for manual replay.
+    pub(crate) fn intruder_open_repeater(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(applied) = self
+            .intruder
+            .as_ref()
+            .and_then(|it| it.results.get(index))
+            .map(|row| row.applied.clone())
+        else {
+            return;
+        };
+        let Ok(spec) = crate::shell::intruder::parse_editable(&applied) else {
+            return;
+        };
+        let repeater_spec = rever_ui_repeater::RepeaterRequestSpec {
+            url: spec.url,
+            method: spec.method,
+            headers: spec.headers.into_iter().collect(),
+            body: spec.body,
+        };
+        self.views.repeater_store.update(cx, |store, cx| {
+            store.set_active(repeater_spec);
+            cx.notify();
+        });
+        self.set_open_panel(Some("repeater"), cx);
+    }
+
+    /// Fire one request per payload through the Repeater's page-`fetch` path, with
+    /// a concurrency cap and optional delay, gating every target with the mass-send
+    /// fence. Results stream into the table as sends complete.
+    pub(crate) fn run_intruder(&mut self, cx: &mut Context<Self>) {
+        use crate::shell::intruder::{
+            IntruderRow, PayloadMode, apply_payload, expand_list, expand_range, has_marker,
+            parse_editable,
+        };
+        let Some(it) = self.intruder.as_ref() else {
+            return;
+        };
+        let template = it.request.read(cx).text().to_owned();
+        if !has_marker(&template) {
+            return; // the hint tells the user to mark a position first
+        }
+        let payloads = match it.mode {
+            PayloadMode::List => expand_list(it.payloads.read(cx).text()),
+            PayloadMode::Range => {
+                let parse = |e: &Entity<TextInput>| e.read(cx).text().trim().parse::<i64>().ok();
+                expand_range(
+                    parse(&it.range_from).unwrap_or(0),
+                    parse(&it.range_to).unwrap_or(0),
+                    parse(&it.range_step).unwrap_or(1),
+                )
+            }
+        };
+        if payloads.is_empty() {
+            return;
+        }
+        let concurrency = it
+            .concurrency
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(5)
+            .clamp(1, 20);
+        let delay_ms = it
+            .delay_ms
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+            .min(60_000);
+
+        self.intruder_run += 1;
+        let run_id = self.intruder_run;
+        if let Some(it) = self.intruder.as_mut() {
+            it.running = true;
+            it.results = Vec::new();
+        }
+        cx.notify();
+
+        let replay = std::sync::Arc::new(crate::panels::PageReplay {
+            browser: self.storage_browser.clone(),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let delay = std::time::Duration::from_millis(delay_ms);
+            let mut first = true;
+            for chunk in payloads.chunks(concurrency) {
+                // Stopped or closed: give up the run.
+                let live = this
+                    .update(cx, |this, _| this.intruder_run == run_id)
+                    .unwrap_or(false);
+                if !live {
+                    break;
+                }
+                if !first && delay_ms > 0 {
+                    cx.background_executor().timer(delay).await;
+                }
+                first = false;
+
+                let mut futures = Vec::new();
+                for payload in chunk {
+                    let payload = payload.clone();
+                    let applied = apply_payload(&template, &payload).unwrap_or_default();
+                    let replay = replay.clone();
+                    let executor = cx.background_executor().clone();
+                    futures.push(async move {
+                        match parse_editable(&applied) {
+                            Err(error) => IntruderRow {
+                                payload,
+                                status: 0,
+                                length: 0,
+                                ms: 0,
+                                error: Some(error),
+                                applied,
+                            },
+                            Ok(spec) => {
+                                if let Some(block) =
+                                    rever_scope::fence::active_send_block(&spec.url)
+                                {
+                                    return IntruderRow {
+                                        payload,
+                                        status: 0,
+                                        length: 0,
+                                        ms: 0,
+                                        error: Some(block),
+                                        applied,
+                                    };
+                                }
+                                let result = executor.spawn(async move { replay.send(spec) }).await;
+                                match result {
+                                    Ok(resp) => IntruderRow {
+                                        payload,
+                                        status: resp.status as u16,
+                                        length: if resp.body_byte_length > 0 {
+                                            resp.body_byte_length as usize
+                                        } else {
+                                            resp.body.len()
+                                        },
+                                        ms: resp.time_ms,
+                                        error: resp.error,
+                                        applied,
+                                    },
+                                    Err(error) => IntruderRow {
+                                        payload,
+                                        status: 0,
+                                        length: 0,
+                                        ms: 0,
+                                        error: Some(error),
+                                        applied,
+                                    },
+                                }
+                            }
+                        }
+                    });
+                }
+                let rows = futures::future::join_all(futures).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.intruder_run == run_id
+                        && let Some(it) = this.intruder.as_mut()
+                    {
+                        it.results.extend(rows);
+                        cx.notify();
+                    }
+                });
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.intruder_run == run_id
+                    && let Some(it) = this.intruder.as_mut()
+                {
+                    it.running = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Flip the Traffic panel's "in-scope only" filter and bring the panel up.
