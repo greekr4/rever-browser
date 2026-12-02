@@ -162,14 +162,17 @@ impl Browser {
                     .when(scroll, |row| row.overflow_x_scroll())
                     .children(tabs)
                     .child(div().pb(px(3.0)).pl(px(4.0)).flex_none().child(
-                        icon_button("new-tab", "plus", 28.0, theme).on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.new_tab(window, cx)
-                            }),
-                        ),
+                        icon_button("new-tab", "plus", 28.0, theme).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                // A click here is not an empty-area title-bar click: it must
+                                // not count as the first half of a window-zoom double-click.
+                                this.strip_titlebar_armed = false;
+                                this.new_tab(window, cx);
+                            },
+                        )),
                     ))
                     // The empty rest of the strip: a double click zooms the window.
-                    .child(title_bar_room("tab-strip-empty")),
+                    .child(self.title_bar_room("tab-strip-empty", cx)),
             )
             // The way to the grid view of the spaces, always at the right end.
             .child(
@@ -234,7 +237,7 @@ impl Browser {
                     .items_center()
                     .pl(px(left))
                     .pr(px(8.0))
-                    .child(title_bar_room("sidebar-empty"))
+                    .child(self.title_bar_room("sidebar-empty", cx))
                     .child(self.spaces_button(theme, cx)),
             );
         if everything {
@@ -369,7 +372,10 @@ impl Browser {
                     .hover(move |style| style.bg(hover))
             })
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.select_tab(index, window, cx)
+                // A click on a tab is not an empty-area title-bar click (a tab can
+                // shift under the cursor as others open), so clear the zoom arm.
+                this.strip_titlebar_armed = false;
+                this.select_tab(index, window, cx);
             }))
             // The wheel button closes the tab, as in Chrome.
             .when(closable, |tab| {
@@ -441,18 +447,32 @@ impl Browser {
     }
 }
 
-/// The empty part of the row the traffic lights sit in: a double click zooms the
-/// window, as a title bar's does.
-fn title_bar_room(id: &'static str) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex_1()
-        .h_full()
-        .on_click(|event: &ClickEvent, window, _| {
-            if event.click_count() == 2 {
-                window.titlebar_double_click();
-            }
-        })
+/// Whether an empty-strip click of this `click_count` should zoom the window, and
+/// the armed state to carry to the next click. A title-bar double-click only zooms
+/// when its first click also landed on the empty area (`armed`): GPUI's click_count
+/// is the OS count by screen position, so a double-click that began on the "+"
+/// button or a tab — which then shifted the layout, exposing the empty area under
+/// the second click — would otherwise reach the zoom. The "+" and tab handlers
+/// clear `armed`, so only a genuine empty-area double-click zooms.
+fn titlebar_zoom(click_count: usize, armed: bool) -> (bool, bool) {
+    (click_count >= 2 && armed, click_count == 1)
+}
+
+impl Browser {
+    /// The empty part of the row the traffic lights sit in: a double click zooms
+    /// the window, as a title bar's does, but only when the first click of the
+    /// pair landed here too (see [`titlebar_zoom`]).
+    fn title_bar_room(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        div().id(id).flex_1().h_full().on_click(cx.listener(
+            |this, event: &ClickEvent, window, _| {
+                let (zoom, armed) = titlebar_zoom(event.click_count(), this.strip_titlebar_armed);
+                this.strip_titlebar_armed = armed;
+                if zoom {
+                    window.titlebar_double_click();
+                }
+            },
+        ))
+    }
 }
 
 /// The card a hovered tab shows, as Chrome's does: the page's title, its site, and
@@ -596,5 +616,29 @@ mod strip_width_tests {
         let (widths, scroll) = strip_tab_widths(1, 1000.0, 0);
         assert_eq!(widths, vec![TAB_MAX_WIDTH]);
         assert!(!scroll);
+    }
+}
+
+#[cfg(test)]
+mod titlebar_zoom_tests {
+    use super::titlebar_zoom;
+
+    #[test]
+    fn a_first_click_on_the_empty_area_arms_but_does_not_zoom() {
+        assert_eq!(titlebar_zoom(1, false), (false, true));
+    }
+
+    #[test]
+    fn a_double_click_zooms_only_when_the_first_click_was_on_the_empty_area() {
+        // Armed: the first click of the pair landed here too → zoom.
+        assert_eq!(titlebar_zoom(2, true), (true, false));
+        // Not armed: the first click landed on the "+" button or a tab (which
+        // shifted the layout), so the second click here must not zoom.
+        assert_eq!(titlebar_zoom(2, false), (false, false));
+    }
+
+    #[test]
+    fn a_triple_click_while_armed_still_counts_as_a_double_click_zoom() {
+        assert_eq!(titlebar_zoom(3, true), (true, false));
     }
 }

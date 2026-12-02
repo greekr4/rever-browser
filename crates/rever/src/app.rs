@@ -1218,6 +1218,12 @@ pub(crate) struct Browser {
     /// Servo's latest memory report, for the card a hovered tab shows.
     pub page_memory: crate::engine::MemoryReport,
     page_memory_asked: Option<Instant>,
+    /// The empty tab-strip (title-bar) area got the first click of a pair, so a
+    /// following double-click there is a real title-bar double-click and may zoom
+    /// the window. Cleared when a tab or the "+" button is clicked, so a
+    /// double-click that began on one of those (which shifts the layout) never
+    /// reaches the window zoom. See `tab_strip::titlebar_zoom`.
+    pub strip_titlebar_armed: bool,
     /// The agent's tool calls that wait for the user's yes or no.
     pub permissions: Rc<RefCell<PermissionStore<ChatRules>>>,
     pub permission_prompt: Entity<PermissionPrompt>,
@@ -1974,6 +1980,7 @@ impl Browser {
             scope_editor: None,
             match_replace: None,
             comparer: None,
+            strip_titlebar_armed: false,
             pending_focus: None,
             panel_drawn: 0.0,
             panel_last: None,
