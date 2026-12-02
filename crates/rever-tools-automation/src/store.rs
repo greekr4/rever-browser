@@ -185,6 +185,12 @@ fn to_macro_steps(steps: &Value) -> Vec<Value> {
             if let Some(delay) = step.get("delay").filter(|value| !value.is_null()) {
                 stored.insert("delay".to_owned(), delay.clone());
             }
+            // saveAs is advertised on the tool and used by the executor to pass a
+            // step's result to later {{name}} refs; without storing it a saved
+            // macro loses that chaining on replay.
+            if let Some(save_as) = step.get("saveAs").filter(|value| js_truthy(value)) {
+                stored.insert("saveAs".to_owned(), save_as.clone());
+            }
             Value::Object(stored)
         })
         .collect()
@@ -214,6 +220,9 @@ fn to_agent_steps(steps: &[Value]) -> Vec<Value> {
             }
             if let Some(delay) = step.get("delay").filter(|value| !value.is_null()) {
                 shown.insert("delay".to_owned(), delay.clone());
+            }
+            if let Some(save_as) = step.get("saveAs").filter(|value| js_truthy(value)) {
+                shown.insert("saveAs".to_owned(), save_as.clone());
             }
             Value::Object(shown)
         })
@@ -636,8 +645,10 @@ mod tests {
                 "description": "Signs in",
                 "steps": [
                     { "tool": "browser_click", "input": { "ref": "r1", "n": 2.0 }, "waitFor": "#go", "delay": 250 },
-                    // waitTimeout and saveAs are in the tool's schema, but the
-                    // TypeScript bridge keeps neither when saving.
+                    // saveAs is kept (the executor uses it to chain {{name}} refs);
+                    // waitTimeout is in the schema but still dropped (unsupported for
+                    // saved macros, as in the TypeScript bridge). An empty waitFor is
+                    // dropped like any blank field.
                     { "tool": "browser_type", "waitFor": "", "waitTimeout": 5, "saveAs": "x" }
                 ],
                 "vars": "{\"user\":\"kim\"}"
@@ -665,7 +676,7 @@ mod tests {
             made["steps"],
             json!([
                 { "tool": "browser_click", "input": { "ref": "r1", "n": 2 }, "waitFor": "#go", "delay": 250 },
-                { "tool": "browser_type", "input": {} }
+                { "tool": "browser_type", "input": {}, "saveAs": "x" }
             ])
         );
         assert!(made["id"].as_str().unwrap().starts_with('w'));
@@ -676,7 +687,8 @@ mod tests {
         assert!(stored[0]["id"].as_str().unwrap().starts_with('s'));
         assert_ne!(stored[0]["id"], stored[1]["id"]);
         let keys: Vec<&String> = stored[1].as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["id", "tool", "input"]);
+        assert_eq!(keys, ["id", "tool", "input", "saveAs"]);
+        assert_eq!(stored[1]["saveAs"], "x");
 
         // Defaults: no name, no description, no vars.
         let bare = create(&ctx, json!({ "steps": [] }));
@@ -755,7 +767,7 @@ mod tests {
                 // Keep the raw text visible; the waits are not shown for such a step.
                 { "tool": "a", "input": { "__unparsed": "{ broken" } },
                 { "tool": "b", "input": {}, "delay": 0 },
-                { "tool": "c", "input": [1, 2] }
+                { "tool": "c", "input": [1, 2], "saveAs": "r" }
             ])
         );
         assert_eq!(detail["updatedAt"], 2000);
@@ -839,6 +851,32 @@ mod tests {
         assert_eq!(
             ask(&ctx, "macro:delete", json!({})),
             Err("No macro with id \"undefined\"".to_owned())
+        );
+    }
+
+    #[test]
+    fn created_macro_keeps_save_as_through_resolve_for_chaining() {
+        // Regression: a macro saved by the agent used to drop each step's saveAs,
+        // so {{name}} refs in later steps could never resolve on replay.
+        let ctx = context();
+        let made = create(
+            &ctx,
+            json!({
+                "name": "chain",
+                "steps": [
+                    { "tool": "browser_evaluate", "input": { "expression": "1" }, "saveAs": "first" },
+                    { "tool": "browser_evaluate", "input": { "expression": "\"got {{first}}\"" } }
+                ]
+            }),
+        );
+        // get_macro shows saveAs back.
+        assert_eq!(made["steps"][0]["saveAs"], "first");
+        // resolve carries it, so the executor can fill {{first}} from the result.
+        let resolved = ask(&ctx, "macro:resolve", json!({ "id": made["id"] })).unwrap();
+        assert_eq!(resolved["steps"][0]["saveAs"], "first");
+        assert_eq!(
+            resolved["steps"][1]["input"],
+            json!({ "expression": "\"got {{first}}\"" })
         );
     }
 
