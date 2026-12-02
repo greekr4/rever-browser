@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>br with display:block forces a single line break</title>
+<style>
+  body { background: #fff; color: #111; margin: 24px; }
+  h1 { font: 800 48px/1.28 sans-serif; margin: 0; }
+  /* Tailwind's `hidden sm:block` resolves to display:block at desktop widths. */
+  br.block { display: block; }
+</style>
+<!-- Expected: exactly two text lines with normal (1.28) spacing, like Chrome.
+     Before the fix, the block <br> added a whole empty line between them. -->
+<h1>First line,<br class="block"> second line</h1>

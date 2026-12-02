@@ -659,6 +659,27 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              depends_on_block_constraints,
          }
      }
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/flow/construct.rs b/flow/construct.rs
+--- a/flow/construct.rs	2006-07-24 10:21:28
++++ b/flow/construct.rs	2026-12-02 09:52:04
+@@ -408,6 +408,17 @@
+                         self.handle_inline_level_element(info, inside, contents, box_slot)
+                     },
+                     DisplayOutside::Block => {
++                        // rever: an HTML `<br>` only forces a line break. When an author gives it
++                        // a non-inline display (e.g. Tailwind's `sm:block`), other browsers still
++                        // render a single line break, but constructing a block box here makes its
++                        // `::before { content: "\A" }` paint an extra empty line box. Keep the
++                        // forced break inline so the rendering matches (computed `display` is read
++                        // from style and stays `block`, as in Chrome).
++                        if info.node.is_html_br_element() {
++                            return self.handle_inline_level_element(
++                                info, inside, contents, box_slot,
++                            );
++                        }
+                         let box_style = info.style.get_box();
+                         // Floats and abspos cause blockification, so they only happen in this case.
+                         // https://drafts.csswg.org/css2/visuren.html#dis-pos-flo
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/formatting_contexts.rs b/formatting_contexts.rs
 --- a/formatting_contexts.rs	2006-07-24 10:21:28
 +++ b/formatting_contexts.rs	2026-12-01 18:51:28
