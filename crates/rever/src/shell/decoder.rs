@@ -5,6 +5,7 @@
 //! tool, which shares the one converter in `rever_tools_inspect::crypto`.
 
 use gpui::{Context, Entity, MouseButton, MouseDownEvent, div, prelude::*, px};
+use rever_tools_inspect::crypto::{Decoded, decode_for_display};
 use rever_ui_kit::text_input::TextInput;
 use rever_ui_kit::theme::Theme;
 
@@ -28,13 +29,19 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
-    /// The converted text, or the error to show. JWT ignores the direction.
-    pub(crate) fn output(&self, cx: &Context<Browser>) -> Result<String, String> {
+    /// What to show for the current input: validated text, a non-text notice, or
+    /// an invalid-input rejection. JWT ignores the direction.
+    pub(crate) fn display(&self, cx: &Context<Browser>) -> Decoded {
         let text = self.input.read(cx).text().to_owned();
-        if text.is_empty() {
-            return Ok(String::new());
-        }
-        rever_tools_inspect::crypto::decode_one(&text, self.format, self.encode, now_ms())
+        decode_for_display(&text, self.format, self.encode, now_ms())
+    }
+
+    /// The label shown on the chosen format's button, for the error message.
+    fn format_label(&self) -> &'static str {
+        DECODER_FORMATS
+            .iter()
+            .find(|(name, _)| *name == self.format)
+            .map_or(self.format, |(_, label)| label)
     }
 }
 
@@ -47,7 +54,29 @@ impl Browser {
         let decoder = self.decoder.as_ref()?;
         let lang = self.lang;
         let hover = theme.chrome_hover;
-        let output = decoder.output(cx);
+        // The lines to show and their color: a rejection and a non-text notice
+        // read differently from plain output.
+        let (out_lines, out_color): (Vec<String>, _) = match decoder.display(cx) {
+            Decoded::Text(text) if text.is_empty() => {
+                (vec![lang.t("decoder.output").to_owned()], theme.text_dim)
+            }
+            Decoded::Text(text) => (text.split('\n').map(str::to_owned).collect(), theme.text),
+            Decoded::Invalid => (
+                vec![
+                    lang.t("decoder.invalid")
+                        .replace("{fmt}", decoder.format_label()),
+                ],
+                theme.status_error,
+            ),
+            Decoded::Binary { len, hex } => (
+                vec![
+                    lang.t("decoder.notText").to_owned(),
+                    lang.t("decoder.bytes").replace("{n}", &len.to_string()),
+                    hex,
+                ],
+                theme.text_dim,
+            ),
+        };
 
         // One format button; the chosen one is highlighted.
         let format_btn = |name: &'static str, label: &'static str, cx: &mut Context<Self>| {
@@ -103,11 +132,6 @@ impl Browser {
                 .child(dir_btn(false, "decoder.decode", cx))
                 .child(dir_btn(true, "decoder.encode", cx))
         });
-
-        let (out_text, out_color) = match &output {
-            Ok(text) => (text.clone(), theme.text),
-            Err(message) => (message.clone(), theme.status_error),
-        };
 
         let card = div()
             .w(px(520.0))
@@ -188,11 +212,13 @@ impl Browser {
                     .text_size(px(12.0))
                     .font_family("Menlo")
                     .text_color(out_color)
-                    .child(div().whitespace_normal().child(if out_text.is_empty() {
-                        lang.t("decoder.output").to_owned()
-                    } else {
-                        out_text
-                    })),
+                    .child(
+                        div().flex().flex_col().gap(px(2.0)).children(
+                            out_lines
+                                .into_iter()
+                                .map(|line| div().whitespace_normal().child(line)),
+                        ),
+                    ),
             );
 
         Some(

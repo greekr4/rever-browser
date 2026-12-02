@@ -1405,7 +1405,7 @@ impl Browser {
                     });
                     settle(1000).await;
                     report_shot(&dir, &format!("bar-{suffix}.png"));
-                    // (b) The "+" tools menu open, listing only the tools.
+                    // (b) The "+ 더보기" menu open, listing both panels and tools.
                     let _ = this.update(cx, |this, cx| this.set_tools_menu(true, cx));
                     settle(800).await;
                     report_shot(&dir, &format!("tools-menu-{suffix}.png"));
@@ -1416,13 +1416,14 @@ impl Browser {
                     });
                     settle(800).await;
                     report_shot(&dir, &format!("palette-{suffix}.png"));
-                    // The Decoder, seeded with a value so its output shows.
+                    // The Decoder, seeded with Korean text in Base64-decode mode so
+                    // the invalid-input error shows (the owner's reported bug).
                     let _ = this.update(cx, |this, cx| {
                         this.close_palette(cx);
                         this.open_decoder(cx);
                         if let Some(decoder) = this.decoder.as_ref() {
                             decoder.input.update(cx, |input, cx| {
-                                input.set_text("SGVsbG8sIHJldmVyIGRlY29kZXIh", cx)
+                                input.set_text("안녕하세요, 리버 디코더!", cx)
                             });
                         }
                     });

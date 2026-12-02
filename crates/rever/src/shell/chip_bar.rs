@@ -9,7 +9,7 @@ use rever_ui_kit::theme::Theme;
 
 use super::icon;
 use crate::app::{Browser, PANEL_GROUPS, panel_title_key};
-use crate::shell::palette::tool_items;
+use crate::shell::palette::{PaletteAction, panel_items, tool_items};
 
 /// Marker for the panel's top-edge resize drag.
 struct PanelDrag;
@@ -347,10 +347,11 @@ impl Browser {
         wrap.child(gpui::deferred(menu).with_priority(1))
     }
 
-    /// The visible "+ 더보기" button and, when open, the menu of on-demand tools
-    /// under a "도구" heading. The tools come from the palette's [`tool_items`], so
-    /// the "+" menu and Cmd+K list the same set and a future Burp tool added there
-    /// (대량 전송, 치환 규칙, Sequencer) shows up here too.
+    /// The visible "+ 더보기" button and, when open, a menu in two groups: "패널"
+    /// (every panel, so one hidden behind the "»" overflow is still reachable) and
+    /// "도구" (the on-demand tools). Both come from the palette ([`panel_items`],
+    /// [`tool_items`]), so the "+" menu and Cmd+K list the same sets and a future
+    /// Burp tool (대량 전송, 치환 규칙, Sequencer) shows up in both at once.
     fn chip_more(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.tools_menu_open;
         let hover = theme.chrome_hover;
@@ -378,7 +379,52 @@ impl Browser {
         if !open {
             return wrap;
         }
-        let rows = tool_items(self.lang)
+        // A group heading row ("패널" / "도구").
+        let heading = |key: &'static str| {
+            div()
+                .px(px(8.0))
+                .pt(px(4.0))
+                .pb(px(2.0))
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_dim)
+                .child(self.lang.t(key))
+        };
+        // The panels: icon and name, opens or focuses the panel.
+        let panel_rows: Vec<AnyElement> = panel_items(self.lang)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let PaletteAction::OpenPanel(panel) = item.action else {
+                    return None;
+                };
+                let open_now = self.open_panel == Some(panel);
+                let icon_color = if open_now { theme.text } else { theme.text_dim };
+                Some(
+                    div()
+                        .id(("more-panel", index))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(theme.text)
+                        .cursor_pointer()
+                        .when(open_now, |row| row.bg(theme.surface_3))
+                        .hover(move |style| style.bg(hover))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.set_tools_menu(false, cx);
+                            this.run_palette(PaletteAction::OpenPanel(panel), cx);
+                        }))
+                        .child(icon(panel, 14.0, icon_color))
+                        .child(self.lang.t(panel_title_key(panel)))
+                        .into_any_element(),
+                )
+            })
+            .collect();
+        let tool_rows: Vec<AnyElement> = tool_items(self.lang)
             .into_iter()
             .enumerate()
             .map(|(index, item)| {
@@ -397,7 +443,9 @@ impl Browser {
                         this.run_palette(action, cx);
                     }))
                     .child(item.label)
-            });
+                    .into_any_element()
+            })
+            .collect();
         let menu = div()
             .id("chip-more-menu")
             .absolute()
@@ -423,17 +471,10 @@ impl Browser {
                 }
                 cx.stop_propagation();
             }))
-            .child(
-                div()
-                    .px(px(8.0))
-                    .pt(px(4.0))
-                    .pb(px(2.0))
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_dim)
-                    .child(self.lang.t("section.tools")),
-            )
-            .children(rows);
+            .child(heading("section.panels"))
+            .children(panel_rows)
+            .child(heading("section.tools"))
+            .children(tool_rows);
         wrap.child(gpui::deferred(menu).with_priority(1))
     }
 }

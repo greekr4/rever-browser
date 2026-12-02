@@ -77,7 +77,7 @@ pub fn capture_main_window(path: &Path) -> Result<(), String> {
     // run of four bytes is B, G, R, A.
     let mut rgba = RgbaImage::new(width as u32, height as u32);
     for (y, row) in bytes.chunks_exact(stride).take(height).enumerate() {
-        for (x, pixel) in row.chunks_exact(4).take(width).enumerate() {
+        for (x, pixel) in row.as_chunks::<4>().0.iter().take(width).enumerate() {
             rgba.put_pixel(
                 x as u32,
                 y as u32,

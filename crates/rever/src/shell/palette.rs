@@ -61,16 +61,22 @@ pub(crate) fn tool_items(lang: Lang) -> Vec<PaletteItem> {
     ]
 }
 
-/// Every palette entry, in display order, before the query narrows them.
-pub(crate) fn all_items(lang: Lang) -> Vec<PaletteItem> {
+/// One entry per panel, in group order. The chip bar's "+" menu and the Cmd+K
+/// palette both draw from this, so the panel list stays in sync between them.
+pub(crate) fn panel_items(lang: Lang) -> Vec<PaletteItem> {
     let open = lang.t("palette.open");
-    let mut items: Vec<PaletteItem> = all_panels()
+    all_panels()
         .map(|panel| PaletteItem {
             action: PaletteAction::OpenPanel(panel),
             label: format!("{open} {}", lang.t(panel_title_key(panel))),
             keywords: panel,
         })
-        .collect();
+        .collect()
+}
+
+/// Every palette entry, in display order, before the query narrows them.
+pub(crate) fn all_items(lang: Lang) -> Vec<PaletteItem> {
+    let mut items = panel_items(lang);
     items.extend(tool_items(lang));
     items.push(PaletteItem {
         action: PaletteAction::ToggleScopeFilter,

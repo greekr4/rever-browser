@@ -509,6 +509,91 @@ pub fn decode_one(input: &str, format: &str, encode: bool, now_ms: u64) -> Resul
     Ok(String::from_utf16_lossy(&apply(&units(input), transform)?))
 }
 
+/// What the Decoder popover should show. Unlike [`decode_one`], which is
+/// Node-lenient (it silently drops bytes outside the format's alphabet and
+/// renders non-UTF-8 output as U+FFFD), this validates the input for the UI and
+/// surfaces non-text bytes as a hex dump instead of mojibake.
+pub enum Decoded {
+    /// Text to display: an encode result, or a decode that is valid UTF-8 text.
+    Text(String),
+    /// Decoding succeeded, but the bytes are not UTF-8 text: the byte count and
+    /// a hex dump of them.
+    Binary { len: usize, hex: String },
+    /// The input is not valid for the chosen format.
+    Invalid,
+}
+
+/// How many bytes of a non-text result the hex dump shows before it is cut.
+const HEX_DUMP_CAP: usize = 512;
+
+fn hex_dump(bytes: &[u8]) -> String {
+    let shown = bytes.len().min(HEX_DUMP_CAP);
+    let dump = bytes[..shown]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if bytes.len() > shown {
+        format!("{dump} …")
+    } else {
+        dump
+    }
+}
+
+/// Decode (or encode) for the Decoder popover, validating the input first. The
+/// caller localizes the [`Decoded::Invalid`]/[`Decoded::Binary`] cases.
+pub fn decode_for_display(input: &str, format: &str, encode: bool, now_ms: u64) -> Decoded {
+    if input.is_empty() {
+        return Decoded::Text(String::new());
+    }
+    // Encoding always produces text; url and jwt decode already validate (url
+    // percent-decoding errors on a bad escape, jwt is detected by shape), so
+    // route them through decode_one and only strict-check the byte codecs.
+    if encode || format == "url" {
+        return match decode_one(input, format, encode, now_ms) {
+            Ok(text) => Decoded::Text(text),
+            Err(_) => Decoded::Invalid,
+        };
+    }
+    if format == "jwt" {
+        let decoded = decode_token(input, now_ms);
+        return match decoded.get("type").and_then(Value::as_str) {
+            Some("jwt" | "signed-token") => Decoded::Text(json_stringify(&decoded, true)),
+            _ => Decoded::Invalid,
+        };
+    }
+    let bytes = match format {
+        // Both alphabets are accepted under either name, as the codec does.
+        "base64" | "base64url" => {
+            let valid = input
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+/-_= \t\r\n".contains(c));
+            if !valid {
+                return Decoded::Invalid;
+            }
+            base64_bytes(input.encode_utf16())
+        }
+        "hex" => {
+            let compact: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.is_empty()
+                || !compact.len().is_multiple_of(2)
+                || !compact.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Decoded::Invalid;
+            }
+            hex_bytes(compact.encode_utf16())
+        }
+        _ => return Decoded::Invalid,
+    };
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => Decoded::Text(text.to_owned()),
+        Err(_) => Decoded::Binary {
+            len: bytes.len(),
+            hex: hex_dump(&bytes),
+        },
+    }
+}
+
 pub struct DecodeValue;
 
 impl Tool for DecodeValue {
@@ -1763,6 +1848,60 @@ mod tests {
         assert!(decoded.contains("\"sub\": \"1\""));
         assert!(decode_one(jwt, "jwt", true, 0).is_err());
         assert!(decode_one("x", "rot13", false, 0).is_err());
+    }
+
+    #[test]
+    fn decode_for_display_rejects_input_outside_the_format_alphabet() {
+        // Korean text pasted into Base64-decode: not an error-free mojibake, an
+        // explicit rejection.
+        assert!(matches!(
+            decode_for_display("안녕하세요, 리버 디코더!", "base64", false, 0),
+            Decoded::Invalid
+        ));
+        // Odd-length / non-hex is rejected for Hex.
+        assert!(matches!(
+            decode_for_display("not hex", "hex", false, 0),
+            Decoded::Invalid
+        ));
+        assert!(matches!(
+            decode_for_display("abc", "hex", false, 0),
+            Decoded::Invalid
+        ));
+        // A value that is not JWT-shaped is rejected in JWT mode.
+        assert!(matches!(
+            decode_for_display("just some words", "jwt", false, 0),
+            Decoded::Invalid
+        ));
+    }
+
+    #[test]
+    fn decode_for_display_shows_non_utf8_bytes_as_a_hex_dump() {
+        // base64 of the bytes [0xff, 0xfe, 0xfd] — valid base64, not valid UTF-8.
+        match decode_for_display("//79", "base64", false, 0) {
+            Decoded::Binary { len, hex } => {
+                assert_eq!(len, 3);
+                assert_eq!(hex, "ff fe fd");
+            }
+            _ => panic!("expected a non-text (binary) result"),
+        }
+    }
+
+    #[test]
+    fn decode_for_display_round_trips_valid_text_and_encode() {
+        assert!(matches!(
+            decode_for_display("aGVsbG8=", "base64", false, 0),
+            Decoded::Text(text) if text == "hello"
+        ));
+        // Encoding Korean text to Base64 just works.
+        assert!(matches!(
+            decode_for_display("안녕", "base64", true, 0),
+            Decoded::Text(text) if text == "7JWI64WV"
+        ));
+        // Empty input is empty text, never an error.
+        assert!(matches!(
+            decode_for_display("", "base64", false, 0),
+            Decoded::Text(text) if text.is_empty()
+        ));
     }
 
     #[test]

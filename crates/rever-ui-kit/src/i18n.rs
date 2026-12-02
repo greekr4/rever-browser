@@ -29,8 +29,19 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "Toggle in-scope-only traffic",
         "스코프 내 트래픽만 보기",
     ),
+    ("decoder.bytes", "{n} bytes", "{n} 바이트"),
     ("decoder.decode", "Decode", "디코드"),
     ("decoder.encode", "Encode", "인코드"),
+    (
+        "decoder.invalid",
+        "Not valid {fmt} input",
+        "유효한 {fmt} 입력이 아닙니다",
+    ),
+    (
+        "decoder.notText",
+        "Decoded bytes are not text (UTF-8)",
+        "디코드된 바이트가 텍스트(UTF-8)가 아닙니다",
+    ),
     (
         "decoder.output",
         "Output appears here",
@@ -68,6 +79,7 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ("section.analyze", "Analyze", "분석"),
     ("section.attack", "Attack", "공격"),
     ("section.capture", "Capture", "수집"),
+    ("section.panels", "Panels", "패널"),
     ("section.tools", "Tools", "도구"),
     ("spaces.agent", "Agent working", "에이전트 작업 중"),
     ("spaces.count", "{n} Spaces", "스페이스 {n}개"),
