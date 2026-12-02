@@ -92,6 +92,8 @@ surfman = "0.14"
 core-video = "0.4"
 core-foundation = "0.10"
 objc2-core-foundation = "0.3"
+# Capturing our own window to a PNG for the headless --ui-shot preview mode.
+core-graphics = "0.24"
 # Reading the process's memory for the development overlay (already in the tree).
 libc = "0.2"
 

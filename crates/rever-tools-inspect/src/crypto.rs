@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 
+use rever_analysis::token_decode::decode_token;
+
 use crate::args::validate;
 use crate::js::{base64_bytes, hex, hex_bytes, js_number, json_string, json_stringify};
 
@@ -481,6 +483,78 @@ fn apply(input: &[u16], transform: &str) -> Result<Vec<u16>, String> {
     })
 }
 
+/// Decode or encode `input` in one named format, for the Decoder tool and the
+/// shell's Decoder popover (the single implementation both share). `format` is
+/// one of "base64", "base64url", "url", "hex" or "jwt"; `encode` reverses the
+/// direction. JWT auto-detects header/payload (there is no JWT encode without a
+/// signing key, so that pairing is rejected). `now_ms` dates a JWT's expiry.
+pub fn decode_one(input: &str, format: &str, encode: bool, now_ms: u64) -> Result<String, String> {
+    if format == "jwt" {
+        if encode {
+            return Err("JWT encoding needs a signing key and is not supported here".to_owned());
+        }
+        return Ok(json_stringify(&decode_token(input, now_ms), true));
+    }
+    let transform = match (format, encode) {
+        ("base64", false) => "base64-decode",
+        ("base64", true) => "base64-encode",
+        ("base64url", false) => "base64url-decode",
+        ("base64url", true) => "base64url-encode",
+        ("url", false) => "url-decode",
+        ("url", true) => "url-encode",
+        ("hex", false) => "hex-decode",
+        ("hex", true) => "hex-encode",
+        (other, _) => return Err(format!("unknown format: {other}")),
+    };
+    Ok(String::from_utf16_lossy(&apply(&units(input), transform)?))
+}
+
+pub struct DecodeValue;
+
+impl Tool for DecodeValue {
+    fn def(&self) -> ToolDef {
+        ToolDef::new(
+            "decode_value",
+            "Decode or encode a string in one format: Base64, Base64URL, URL percent, Hex, or JWT (decode only). The same converter the browser's Decoder popover uses. For auto-detection use decode_token; for multi-step pipelines use crypto_chain.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "value": { "type": "string", "description": "The text to convert" },
+                    "format": {
+                        "type": "string",
+                        "enum": ["base64", "base64url", "url", "hex", "jwt"],
+                        "description": "Which codec to apply"
+                    },
+                    "encode": {
+                        "type": "boolean",
+                        "description": "Encode instead of decode (ignored for jwt). Default false."
+                    }
+                },
+                "required": ["value", "format"],
+                "$schema": "http://json-schema.org/draft-07/schema#"
+            }),
+        )
+    }
+
+    fn call<'a>(&'a self, _: &'a ToolContext, args: Value) -> BoxFuture<'a, ToolResult> {
+        Box::pin(async move {
+            if let Err(invalid) = validate(&self.def(), &args) {
+                return invalid;
+            }
+            let value = args.get("value").and_then(Value::as_str).unwrap_or("");
+            let format = args.get("format").and_then(Value::as_str).unwrap_or("");
+            let encode = args.get("encode").and_then(Value::as_bool).unwrap_or(false);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as u64);
+            match decode_one(value, format, encode, now_ms) {
+                Ok(text) => ok(text),
+                Err(message) => err(message),
+            }
+        })
+    }
+}
+
 fn crypto_chain(args: &Value) -> Result<String, String> {
     let input = units(args.get("input").and_then(Value::as_str).unwrap_or(""));
     let transforms = args.get("transforms").and_then(Value::as_array);
@@ -772,6 +846,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(HashIter);
     registry.register(HmacCompute);
     registry.register(MagicHashLookup);
+    registry.register(DecodeValue);
 }
 
 #[cfg(test)]
@@ -1656,6 +1731,38 @@ mod tests {
                 "\"message\": \"Invalid option: expected one of \\\"md5\\\"|\\\"sha1\\\"|\\\"rawMd5SQLi\\\"\"\n  }\n]"
             ));
         }
+    }
+
+    #[test]
+    fn decode_one_handles_each_format_both_directions() {
+        assert_eq!(
+            decode_one("hello", "base64", true, 0).as_deref(),
+            Ok("aGVsbG8=")
+        );
+        assert_eq!(
+            decode_one("aGVsbG8=", "base64", false, 0).as_deref(),
+            Ok("hello")
+        );
+        assert_eq!(
+            decode_one("a b&c", "url", true, 0).as_deref(),
+            Ok("a%20b%26c")
+        );
+        assert_eq!(
+            decode_one("%E4%B8%96", "url", false, 0).as_deref(),
+            Ok("世")
+        );
+        assert_eq!(decode_one("hi", "hex", true, 0).as_deref(), Ok("6869"));
+        assert_eq!(decode_one("6869", "hex", false, 0).as_deref(), Ok("hi"));
+    }
+
+    #[test]
+    fn decode_one_decodes_a_jwt_and_rejects_jwt_encode_and_bad_format() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiAiMSJ9.sig";
+        let decoded = decode_one(jwt, "jwt", false, 0).unwrap();
+        assert!(decoded.contains("\"type\": \"jwt\""));
+        assert!(decoded.contains("\"sub\": \"1\""));
+        assert!(decode_one(jwt, "jwt", true, 0).is_err());
+        assert!(decode_one("x", "rot13", false, 0).is_err());
     }
 
     #[test]

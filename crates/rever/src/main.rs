@@ -1,10 +1,12 @@
 //! rever: a GPUI interface around Servo page views.
 //!
-//! Usage: rever [--panel=NAME] [--say=TEXT] [--self-check=DIR] [URL]
+//! Usage: rever [--panel=NAME] [--say=TEXT] [--self-check=DIR] [--ui-shot=DIR] [URL]
 //!   --panel=NAME      start with a bottom panel open (traffic, console, ...).
 //!   --say=TEXT        send a chat message 2 seconds after start (port harness).
 //!   --self-check=DIR  after 8 seconds write DIR/frame.png (the page as handed to the
 //!                     interface) and DIR/state.json, then quit. Used by the port harness.
+//!   --ui-shot=DIR     offscreen, write preview PNGs of the chip bar, command palette
+//!                     and decoder in light and dark themes to DIR, then quit.
 //!
 //! `app` holds the window's state, `panels` the panel crates' views and what they need
 //! from the app, `shell` draws the window.
@@ -28,10 +30,11 @@ mod profile_windows;
 mod scan;
 mod setup_host;
 mod shell;
+mod shot;
 mod storage_host;
 mod workflow_agents;
 
-use app::{Browser, Launch, PANEL_GROUPS};
+use app::{Browser, Launch};
 use gpui::{
     App, Application, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, point,
     prelude::*, px, size,
@@ -68,18 +71,17 @@ fn main() {
     // No URL: the app opens what the last run left open.
     let mut url = None;
     let (mut self_check, mut open_panel, mut say) = (None, None, None);
+    let mut ui_shot = None;
     for arg in std::env::args().skip(1) {
         if let Some(dir) = arg.strip_prefix("--self-check=") {
             self_check = Some(dir.to_owned());
+        } else if let Some(dir) = arg.strip_prefix("--ui-shot=") {
+            ui_shot = Some(dir.to_owned());
         } else if let Some(text) = arg.strip_prefix("--say=") {
             say = Some(text.to_owned());
         } else if let Some(name) = arg.strip_prefix("--panel=") {
             // Only known panels: the name is also the chip's element id.
-            open_panel = PANEL_GROUPS
-                .iter()
-                .flat_map(|group| group.iter())
-                .copied()
-                .find(|panel| *panel == name);
+            open_panel = app::all_panels().find(|panel| *panel == name);
         } else {
             url = Some(arg);
         }
@@ -92,6 +94,7 @@ fn main() {
         open_panel,
         self_check,
         say,
+        ui_shot,
     };
 
     Application::new()
@@ -134,7 +137,7 @@ fn main() {
             // A --self-check run reads pixels from the engine surface, not the window, so
             // put its window far offscreen to keep it off the screen of whoever is at the
             // machine. A normal run centres as usual.
-            let bounds = if launch.self_check.is_some() {
+            let bounds = if launch.self_check.is_some() || launch.ui_shot.is_some() {
                 Bounds {
                     origin: point(px(-10000.0), px(-10000.0)),
                     size: size(px(1440.0), px(900.0)),

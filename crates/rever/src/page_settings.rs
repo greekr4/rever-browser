@@ -60,6 +60,10 @@ pub(crate) const NOTIFICATIONS_KEY: &str = "rever.notifications";
 pub(crate) const SHOW_MEMORY_KEY: &str = "rever.showMemory";
 pub(crate) const SHOW_BOOKMARKS_KEY: &str = "rever.showBookmarks";
 pub(crate) const PANEL_DOCK_KEY: &str = "rever.panelDock";
+/// The chip bar's layout: grouped sections (default) or the old flat strip.
+pub(crate) const FLAT_STRIP_KEY: &str = "rever.flatStrip";
+/// The shared target scope, as JSON of `rever_scope::scope_rules::ScopeRules`.
+pub(crate) const SCOPE_KEY: &str = "rever.scope";
 
 /// The memory and frame-rate readout stays hidden until the user turns it on.
 pub(crate) fn show_memory_on(stored: Option<&str>) -> bool {
@@ -74,6 +78,11 @@ pub(crate) fn show_bookmarks_on(stored: Option<&str>) -> bool {
 /// The bottom panel floats over the page by default so opening it never resizes the
 /// webview; docked mode makes it take height from the page instead (the old split).
 pub(crate) fn panel_docked_on(stored: Option<&str>) -> bool {
+    stored == Some("on")
+}
+
+/// The chip bar groups panels into sections by default; the flat strip is opt-in.
+pub(crate) fn flat_strip_on(stored: Option<&str>) -> bool {
     stored == Some("on")
 }
 
@@ -193,6 +202,13 @@ mod tests {
         assert!(!panel_docked_on(None));
         assert!(!panel_docked_on(Some("off")));
         assert!(panel_docked_on(Some("on")));
+    }
+
+    #[test]
+    fn chip_bar_groups_by_default_and_flattens_only_when_saved_as_on() {
+        assert!(!flat_strip_on(None));
+        assert!(!flat_strip_on(Some("off")));
+        assert!(flat_strip_on(Some("on")));
     }
 
     #[test]

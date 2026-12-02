@@ -84,13 +84,34 @@ pub(crate) const DEFAULT_URL: &str = "https://github.com/greekr4/rever-browser";
 /// What the "+" button opens, as in TabBar.tsx.
 const NEW_TAB_URL: &str = "https://www.google.com";
 
-/// The bottom panels, grouped as in FloatingChips.tsx: related panels sit together.
-pub(crate) const PANEL_GROUPS: &[&[&str]] = &[
-    &["traffic", "apimap", "websocket", "wasm"],
-    &["console", "exceptions"],
-    &["repeater", "wsrepeater", "storage"],
-    &["history", "workflows"],
+/// The bottom panels, split into a few named sections (Capture / Analyze /
+/// Attack). The chip bar shows [`DEFAULT_VISIBLE`] as tabs and folds the rest
+/// into the "»" overflow menu, listed under these section headings, so the strip
+/// stays short however many tools the panel grows. The flat-strip setting
+/// ([`crate::page_settings::FLAT_STRIP_KEY`]) falls back to the old width-driven
+/// flat row instead.
+pub(crate) const PANEL_SECTIONS: &[(&str, &[&str])] = &[
+    (
+        "section.capture",
+        &["traffic", "apimap", "websocket", "wasm"],
+    ),
+    (
+        "section.analyze",
+        &["console", "exceptions", "storage", "history"],
+    ),
+    ("section.attack", &["repeater", "wsrepeater", "workflows"]),
 ];
+
+/// The watch panels shown as tabs by default; every other panel is reached from
+/// the overflow menu or the command palette. Order is the order they appear in.
+pub(crate) const DEFAULT_VISIBLE: &[&str] = &["traffic", "apimap", "console"];
+
+/// Every panel name, in section order.
+pub(crate) fn all_panels() -> impl Iterator<Item = &'static str> {
+    PANEL_SECTIONS
+        .iter()
+        .flat_map(|(_, panels)| panels.iter().copied())
+}
 
 pub(crate) fn panel_title_key(panel: &str) -> &'static str {
     match panel {
@@ -936,6 +957,8 @@ pub(crate) struct Launch {
     pub self_check: Option<String>,
     /// A chat message to send shortly after start (port harness).
     pub say: Option<String>,
+    /// Write preview PNGs of the new UI surfaces to this directory, then quit.
+    pub ui_shot: Option<String>,
 }
 
 /// An open `prompt()` dialog awaiting the user: the message, a text input, and
@@ -970,6 +993,16 @@ pub(crate) fn hex_to_rgb(hex: &str) -> Option<RgbColor> {
         green: byte(2..4)?,
         blue: byte(4..6)?,
     })
+}
+
+/// Capture the current window to `dir/name` and print the path (or the error),
+/// for the `--ui-shot` preview run.
+fn report_shot(dir: &str, name: &str) {
+    let path = std::path::Path::new(dir).join(name);
+    match crate::shot::capture_main_window(&path) {
+        Ok(()) => println!("[ui-shot] {}", path.display()),
+        Err(error) => eprintln!("[ui-shot] {name}: {error}"),
+    }
 }
 
 pub(crate) struct Browser {
@@ -1194,6 +1227,17 @@ pub(crate) struct Browser {
     pub panel_last: Option<&'static str>,
     /// The chip bar's overflow menu is open: the chips that did not fit are listed in it.
     pub panel_overflow_open: bool,
+    /// The chip bar uses the old flat strip rather than the grouped sections.
+    pub flat_strip: bool,
+    /// The command palette (Cmd+K), when open.
+    pub palette: Option<crate::shell::palette::Palette>,
+    /// The Decoder popover, when open.
+    pub decoder: Option<crate::shell::decoder::Decoder>,
+    /// The Scope editor popover, when open.
+    pub scope_editor: Option<crate::shell::scope_editor::ScopeEditor>,
+    /// A field that a just-opened overlay wants focused on the next render (the
+    /// place that has the window). Taken and focused once.
+    pub pending_focus: Option<FocusHandle>,
 }
 
 impl Browser {
@@ -1203,6 +1247,7 @@ impl Browser {
             open_panel,
             self_check,
             say,
+            ui_shot,
         } = launch;
         let favicons = data_dir().join("favicons");
         let _ = std::fs::create_dir_all(&favicons);
@@ -1277,6 +1322,13 @@ impl Browser {
         .detach();
         // A --self-check run is a test: it must not add its pages to the user's history.
         let stores = Stores::new(traffic.clone(), self_check.is_none(), cx);
+        // The preview run starts from a clean data dir, so the first-run onboarding
+        // and browser-import modals would cover the surfaces being captured; mark
+        // both as already handled.
+        if ui_shot.is_some() {
+            let _ = stores.storage.set("rev:agent-onboarded", "skipped");
+            let _ = stores.storage.set("rev:browser-import-offered", "1");
+        }
         let (pages, active) = start_pages(url, stores.storage.get(TABS_KEY).as_deref());
         // Only the shown tab loads; the others stay asleep until they are used, so a
         // long list of tabs costs one page at start.
@@ -1344,6 +1396,52 @@ impl Browser {
             .detach();
         }
 
+        if let Some(dir) = ui_shot {
+            cx.spawn(async move |this, cx| {
+                let _ = std::fs::create_dir_all(&dir);
+                // A cloned executor, so waiting does not borrow `cx` across the
+                // `this.update(cx, …)` calls that need it mutably.
+                let executor = cx.background_executor().clone();
+                let settle = |ms| executor.timer(Duration::from_millis(ms));
+                // Let the first frame paint before touching anything.
+                settle(1800).await;
+                for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+                    // The grouped chip bar with a watch panel open.
+                    let _ = this.update(cx, |this, cx| {
+                        this.theme_mode = mode;
+                        this.spaces_open = false;
+                        this.panel_overflow_open = true;
+                        this.rebuild_views(cx);
+                        this.set_open_panel(Some("traffic"), cx);
+                    });
+                    settle(1000).await;
+                    report_shot(&dir, &format!("panel-{suffix}.png"));
+                    // The command palette.
+                    let _ = this.update(cx, |this, cx| {
+                        this.panel_overflow_open = false;
+                        this.open_palette(cx);
+                    });
+                    settle(800).await;
+                    report_shot(&dir, &format!("palette-{suffix}.png"));
+                    // The Decoder, seeded with a value so its output shows.
+                    let _ = this.update(cx, |this, cx| {
+                        this.close_palette(cx);
+                        this.open_decoder(cx);
+                        if let Some(decoder) = this.decoder.as_ref() {
+                            decoder.input.update(cx, |input, cx| {
+                                input.set_text("SGVsbG8sIHJldmVyIGRlY29kZXIh", cx)
+                            });
+                        }
+                    });
+                    settle(800).await;
+                    report_shot(&dir, &format!("decoder-{suffix}.png"));
+                    let _ = this.update(cx, |this, cx| this.close_decoder(cx));
+                }
+                let _ = this.update(cx, |_, cx| cx.quit());
+            })
+            .detach();
+        }
+
         let app_theme = AppThemeStore::load(stores.storage.as_ref());
         let page_theme = crate::page_settings::PageTheme::from_name(
             stores
@@ -1380,6 +1478,20 @@ impl Browser {
                 .get(crate::page_settings::PANEL_DOCK_KEY)
                 .as_deref(),
         );
+        let flat_strip = crate::page_settings::flat_strip_on(
+            stores
+                .storage
+                .get(crate::page_settings::FLAT_STRIP_KEY)
+                .as_deref(),
+        );
+        // Load the one shared target scope and feed both consumers: the glob
+        // rules the Traffic filter reads, and the registrable-domain fence the
+        // Red Team scan honors.
+        if let Some(stored) = stores.storage.get(crate::page_settings::SCOPE_KEY)
+            && let Ok(rules) = serde_json::from_str::<rever_scope::scope_rules::ScopeRules>(&stored)
+        {
+            Self::apply_scope(rules);
+        }
         // REVER_THEME wins over the saved choice, for previews and captures.
         let theme_mode = if std::env::var("REVER_THEME").is_ok_and(|mode| !mode.is_empty()) {
             ThemeMode::from_env()
@@ -1760,6 +1872,11 @@ impl Browser {
             chat_slide: None,
             panel_slide: None,
             panel_overflow_open: false,
+            flat_strip,
+            palette: None,
+            decoder: None,
+            scope_editor: None,
+            pending_focus: None,
             panel_drawn: 0.0,
             panel_last: None,
         }
@@ -2768,6 +2885,183 @@ impl Browser {
             eprintln!("rever: {key} was not saved: {error}");
         }
         cx.notify();
+    }
+
+    /// Switch the chip bar between grouped sections and the old flat strip.
+    pub(crate) fn toggle_flat_strip(&mut self, cx: &mut Context<Self>) {
+        self.flat_strip = !self.flat_strip;
+        let key = crate::page_settings::FLAT_STRIP_KEY;
+        let value = if self.flat_strip { "on" } else { "off" };
+        if let Err(error) = self.stores.storage.set(key, value) {
+            eprintln!("rever: {key} was not saved: {error}");
+        }
+        cx.notify();
+    }
+
+    /// Open the command palette (Cmd+K), or close it if it is already open.
+    pub(crate) fn open_palette(&mut self, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.close_palette(cx);
+            return;
+        }
+        // The palette draws over the normal view, not the spaces grid.
+        self.spaces_open = false;
+        let placeholder = self.lang.t("palette.placeholder");
+        let query = cx.new(|cx| TextInput::new(placeholder, cx));
+        // Typing filters the list; reset the selection to the top on each change.
+        cx.observe(&query, |this, _, cx| {
+            if let Some(palette) = this.palette.as_mut() {
+                palette.selected = 0;
+            }
+            cx.notify();
+        })
+        .detach();
+        // Enter runs the selected row.
+        cx.subscribe(&query, |this, _, _: &Submitted, cx| {
+            this.palette_confirm(cx)
+        })
+        .detach();
+        self.pending_focus = Some(query.focus_handle(cx));
+        self.palette = Some(crate::shell::palette::Palette { query, selected: 0 });
+        cx.notify();
+    }
+
+    pub(crate) fn close_palette(&mut self, cx: &mut Context<Self>) {
+        self.palette = None;
+        cx.notify();
+    }
+
+    /// Move the palette selection up or down, wrapping at the ends.
+    pub(crate) fn palette_move(&mut self, down: bool, cx: &mut Context<Self>) {
+        let count = self.palette_filtered(cx).len();
+        if count == 0 {
+            return;
+        }
+        if let Some(palette) = self.palette.as_mut() {
+            palette.selected = if down {
+                (palette.selected + 1) % count
+            } else {
+                (palette.selected + count - 1) % count
+            };
+        }
+        cx.notify();
+    }
+
+    /// Run the highlighted palette row.
+    pub(crate) fn palette_confirm(&mut self, cx: &mut Context<Self>) {
+        let items = self.palette_filtered(cx);
+        if items.is_empty() {
+            return;
+        }
+        let selected = self
+            .palette
+            .as_ref()
+            .map_or(0, |palette| palette.selected)
+            .min(items.len() - 1);
+        let action = items[selected].action;
+        self.run_palette(action, cx);
+    }
+
+    /// Carry out a palette action, closing the palette first.
+    pub(crate) fn run_palette(
+        &mut self,
+        action: crate::shell::palette::PaletteAction,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::shell::palette::PaletteAction::*;
+        self.palette = None;
+        match action {
+            OpenPanel(panel) => self.set_open_panel(Some(panel), cx),
+            OpenDecoder => self.open_decoder(cx),
+            OpenScope => self.open_scope_editor(cx),
+            ToggleScopeFilter => self.toggle_scope_filter(cx),
+            ToggleFlatStrip => self.toggle_flat_strip(cx),
+            OpenRedteam => self.open_redteam(cx),
+        }
+    }
+
+    /// Open the Decoder popover, seeded from the clipboard so a copied value (the
+    /// "current selection") decodes at once.
+    pub(crate) fn open_decoder(&mut self, cx: &mut Context<Self>) {
+        let seed = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        let input = cx.new(|cx| TextInput::new("", cx));
+        if !seed.is_empty() {
+            input.update(cx, |input, cx| input.set_text(seed, cx));
+        }
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        self.pending_focus = Some(input.focus_handle(cx));
+        self.decoder = Some(crate::shell::decoder::Decoder {
+            input,
+            format: "base64",
+            encode: false,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_decoder(&mut self, cx: &mut Context<Self>) {
+        self.decoder = None;
+        cx.notify();
+    }
+
+    /// Open the Scope editor, filled with the current shared scope.
+    pub(crate) fn open_scope_editor(&mut self, cx: &mut Context<Self>) {
+        let rules = rever_scope::scope_rules::get_rules();
+        let include_text = rules.include.join(" ");
+        let exclude_text = rules.exclude.join(" ");
+        let include = cx.new(|cx| TextInput::new("example.com *.api.example.com", cx));
+        let exclude = cx.new(|cx| TextInput::new("example.com/logout*", cx));
+        include.update(cx, |input, cx| input.set_text(include_text, cx));
+        exclude.update(cx, |input, cx| input.set_text(exclude_text, cx));
+        cx.observe(&include, |_, _, cx| cx.notify()).detach();
+        cx.observe(&exclude, |_, _, cx| cx.notify()).detach();
+        self.pending_focus = Some(include.focus_handle(cx));
+        self.scope_editor = Some(crate::shell::scope_editor::ScopeEditor { include, exclude });
+        cx.notify();
+    }
+
+    pub(crate) fn close_scope_editor(&mut self, cx: &mut Context<Self>) {
+        self.scope_editor = None;
+        cx.notify();
+    }
+
+    /// Save the Scope editor: persist the rules and feed both consumers.
+    pub(crate) fn save_scope_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.scope_editor.as_ref() else {
+            return;
+        };
+        let include = rever_scope::scope_rules::parse_list(editor.include.read(cx).text());
+        let exclude = rever_scope::scope_rules::parse_list(editor.exclude.read(cx).text());
+        let rules = rever_scope::scope_rules::ScopeRules { include, exclude };
+        match serde_json::to_string(&rules) {
+            Ok(json) => {
+                let key = crate::page_settings::SCOPE_KEY;
+                if let Err(error) = self.stores.storage.set(key, &json) {
+                    eprintln!("rever: {key} was not saved: {error}");
+                }
+            }
+            Err(error) => eprintln!("rever: scope was not saved: {error}"),
+        }
+        Self::apply_scope(rules);
+        self.scope_editor = None;
+        cx.notify();
+    }
+
+    /// Feed the one shared scope to both consumers: the glob rules the Traffic
+    /// filter reads, and the registrable-domain fence the Red Team scan honors.
+    fn apply_scope(rules: rever_scope::scope_rules::ScopeRules) {
+        rever_scope::scope::set_scope(&rules.include_hosts());
+        rever_scope::scope_rules::set_rules(rules);
+    }
+
+    /// Flip the Traffic panel's "in-scope only" filter and bring the panel up.
+    pub(crate) fn toggle_scope_filter(&mut self, cx: &mut Context<Self>) {
+        self.views
+            .traffic
+            .update(cx, |list, cx| list.toggle_scope_only(cx));
+        self.set_open_panel(Some("traffic"), cx);
     }
 
     /// Float the bottom panel over the page (default) or dock it so it takes height

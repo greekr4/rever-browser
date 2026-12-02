@@ -9,6 +9,8 @@ description = "The traffic panel: request list, filters and the detail drawer"
 gpui = { workspace = true }
 rever-ui-kit = { path = "../rever-ui-kit" }
 rever-core = { path = "../rever-core" }
+# The shared target scope, for the "in-scope only" filter.
+rever-scope = { path = "../rever-scope" }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: numbers must parse to the same double JSON.parse gives.
 serde_json = { version = "1", features = ["float_roundtrip"] }

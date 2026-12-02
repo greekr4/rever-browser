@@ -189,6 +189,8 @@ pub struct TrafficList {
     search: Entity<TextInput>,
     type_filter: Vec<&'static str>,
     hide_static: bool,
+    /// Show only requests inside the shared target scope.
+    scope_only: bool,
     /// The filtered rows of the last render; the list builds its visible window from it.
     visible: Vec<TrafficEntry>,
     lang: Lang,
@@ -214,6 +216,7 @@ impl TrafficList {
             search,
             type_filter: Vec::new(),
             hide_static: true,
+            scope_only: false,
             visible: Vec::new(),
             lang,
             theme_mode,
@@ -251,6 +254,12 @@ impl TrafficList {
             }
             None => self.type_filter.push(kind),
         }
+        cx.notify();
+    }
+
+    /// Flip the "in-scope only" filter. Called from the palette and the checkbox.
+    pub fn toggle_scope_only(&mut self, cx: &mut Context<Self>) {
+        self.scope_only = !self.scope_only;
         cx.notify();
     }
 
@@ -352,6 +361,22 @@ impl TrafficList {
                         ))
                     }))
                     .child(div().flex_1())
+                    .child(
+                        clickable("in-scope-only")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(10.0))
+                            .opacity(0.8)
+                            .cursor_pointer()
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.toggle_scope_only(cx)
+                                }),
+                            )
+                            .child(checkbox("in-scope-only-box", self.scope_only, t))
+                            .child(lang.t("traffic.inScopeOnly")),
+                    )
                     .child(
                         clickable("hide-static")
                             .flex()
@@ -570,10 +595,12 @@ impl Render for TrafficList {
                 .filter_map(|id| state.entries.get(id))
                 .collect();
             let search = self.search.read(cx).text();
-            self.visible = filter_entries(&full, search, &self.type_filter, self.hide_static)
-                .into_iter()
-                .cloned()
-                .collect();
+            let mut shown = filter_entries(&full, search, &self.type_filter, self.hide_static);
+            // The "in-scope only" filter reads the one shared target scope.
+            if self.scope_only {
+                shown.retain(|entry| rever_scope::scope_rules::url_in_scope(&entry.url));
+            }
+            self.visible = shown.into_iter().cloned().collect();
             (full.len(), state.selected.len())
         };
         // Only the rows in view are built, so a full 500-entry buffer costs a couple

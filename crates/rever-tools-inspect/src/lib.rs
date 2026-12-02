@@ -101,6 +101,7 @@ mod tests {
                 "hash_iter",
                 "hmac_compute",
                 "magic_hash_lookup",
+                "decode_value",
                 "security_inspect",
                 "detect_antibot_vm",
                 "graphql_introspect",
