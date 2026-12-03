@@ -6,6 +6,8 @@
 #
 # The app is signed ad hoc: it runs on this Mac, and on another one after the user
 # allows it in System Settings. A Developer ID signature and notarization are not done here.
+#
+# SIGN_IDENTITY="Developer ID Application: ..." signs with that identity instead of ad hoc.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -67,7 +69,11 @@ otool -L "$binary" | awk 'NR > 1 { print $1 }' | grep -v -e '^/System/' -e '^/us
   done
 
 # Changing the load paths broke the signatures; Apple Silicon runs nothing unsigned.
-codesign --force --deep --sign - "$app"
+# The hardened runtime (--options runtime) blocks JIT, so the JS engine needs the
+# entitlements; sign before the dmg is built so it carries the signed app.
+codesign --force --deep --options runtime \
+  --entitlements resources/rever.entitlements \
+  --sign "${SIGN_IDENTITY:--}" "$app"
 
 dmg="dist/rever-browser-$version-$(uname -m).dmg"
 rm -f "$dmg"
