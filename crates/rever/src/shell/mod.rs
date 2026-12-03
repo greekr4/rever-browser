@@ -11,6 +11,7 @@ pub(crate) mod intruder;
 pub(crate) mod match_replace;
 mod page;
 pub(crate) mod palette;
+pub(crate) mod preedit;
 mod redteam;
 pub(crate) mod report;
 pub(crate) mod scope_editor;

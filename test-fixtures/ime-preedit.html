@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>IME preedit fixture</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; color: #222; }
+  h3 { font-size: 14px; color: #666; margin: 0 0 6px; }
+  [contenteditable] {
+    border: 1px solid #888; padding: 8px 12px; font-size: 20px; line-height: 28px;
+    min-height: 28px; width: 420px; margin-bottom: 24px; outline: none;
+  }
+  iframe { display: block; width: 460px; height: 120px; border: 2px solid #c33; margin-left: 120px; }
+  .spacer { height: 1200px; }
+</style>
+<h3>contenteditable in the top frame</h3>
+<div id="top" contenteditable="true" role="textbox">가나다라 마바사</div>
+<h3>contenteditable in a same-origin srcdoc iframe (offset, larger font)</h3>
+<iframe
+  id="frame"
+  srcdoc="&lt;!doctype html&gt;&lt;meta charset=utf-8&gt;&lt;style&gt;body{margin:10px;font-family:sans-serif}[contenteditable]{font-size:28px;line-height:40px;border:1px solid #888;padding:4px 8px;width:300px;outline:none}&lt;/style&gt;&lt;div id=&quot;inner&quot; role=&quot;textbox&quot; contenteditable=&quot;true&quot;&gt;가나다라&lt;/div&gt;"
+></iframe>
+<h3>plain input (composes in the engine)</h3>
+<input id="field" style="font-size: 20px; width: 420px" />
+<div class="spacer"></div>
