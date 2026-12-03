@@ -9,6 +9,7 @@ use rever_ui_kit::theme::Theme;
 
 use super::icon;
 use crate::app::{Browser, PANEL_GROUPS, panel_title_key};
+use crate::shell::palette::tool_items;
 
 /// Marker for the panel's top-edge resize drag.
 struct PanelDrag;
@@ -253,6 +254,8 @@ impl Browser {
             let hidden: Vec<&'static str> = overflow.iter().map(|&index| flat[index].0).collect();
             bar = bar.child(self.chip_overflow(hidden, theme, cx));
         }
+        // The visible "+" that surfaces the on-demand tools (Decoder, Scope, …).
+        bar = bar.child(self.chip_more(theme, cx));
 
         let hover = theme.chrome_hover;
         bar.child(div().flex_1()).child(
@@ -343,6 +346,101 @@ impl Browser {
             );
         wrap.child(gpui::deferred(menu).with_priority(1))
     }
+
+    /// The visible "+ 더보기" button and, when open, the "도구" group: the
+    /// on-demand tools (Decoder, Scope, Match & Replace, Comparer). It holds tools
+    /// only — the panels are reached by their bottom tabs and the "»" overflow.
+    /// The rows come from the palette ([`tool_items`]), so the "+" menu and Cmd+K
+    /// list the same tools and a new one shows up in both at once.
+    fn chip_more(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.tools_menu_open;
+        let hover = theme.chrome_hover;
+        let color = if open { theme.text } else { theme.text_dim };
+        let button = div()
+            .id("chip-more")
+            .h(px(28.0))
+            .px(px(10.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.0))
+            .rounded(px(14.0))
+            .text_size(px(12.0))
+            .text_color(color)
+            .cursor_pointer()
+            .when(open, |button| button.bg(theme.surface_3))
+            .hover(move |style| style.bg(hover))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.set_tools_menu(!this.tools_menu_open, cx)
+            }))
+            .child(div().text_size(px(15.0)).child("+"))
+            .child(self.lang.t("cmd.more"));
+        let wrap = div().relative().flex().flex_none().child(button);
+        if !open {
+            return wrap;
+        }
+        // The single "도구" group heading.
+        let heading = |key: &'static str| {
+            div()
+                .px(px(8.0))
+                .pt(px(4.0))
+                .pb(px(2.0))
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_dim)
+                .child(self.lang.t(key))
+        };
+        let tool_rows: Vec<AnyElement> = tool_items(self.lang)
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let action = item.action;
+                div()
+                    .id(("tool-row", index))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_tools_menu(false, cx);
+                        this.run_palette(action, cx);
+                    }))
+                    .child(item.label)
+                    .into_any_element()
+            })
+            .collect();
+        let menu = div()
+            .id("chip-more-menu")
+            .absolute()
+            // Opens upward: the bar sits at the window's bottom edge.
+            .bottom(gpui::relative(1.0))
+            .mb(px(6.0))
+            .left_0()
+            .min_w(px(180.0))
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .rounded(px(8.0))
+            .bg(theme.bg)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_md()
+            .occlude()
+            // A click outside closes the menu and goes no further, as the app menu does.
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if event.button == MouseButton::Left {
+                    this.set_tools_menu(false, cx);
+                }
+                cx.stop_propagation();
+            }))
+            .child(heading("section.tools"))
+            .children(tool_rows);
+        wrap.child(gpui::deferred(menu).with_priority(1))
+    }
 }
 
 /// Room a chip needs, over-estimated so a borderline one is moved to the overflow
@@ -364,11 +462,13 @@ fn chip_width_estimate(label: &str, count: usize) -> f32 {
 
 /// How many leading chips fit before the bar needs the overflow menu. All of them
 /// when they fit or the width is not known yet; otherwise as many as leave room for
-/// the "»" button and the Red Team button at the right end.
+/// the "»" button, the always-visible "+" tools button, and the Red Team button.
 fn head_fit(page_width: f32, widths: &[f32]) -> usize {
-    // 8px padding each side; the Red Team button and the "»" button at the right end.
+    // 8px padding each side; the Red Team button, the "+" tools button, and the
+    // "»" overflow button share the rest of the right end.
     const BAR_PADDING: f32 = 16.0;
     const RED_TEAM: f32 = 130.0;
+    const MORE_BUTTON: f32 = 72.0;
     const OVERFLOW_BUTTON: f32 = 32.0;
     // 2px gap plus slack for the group rules, counted against every chip.
     const PER_CHIP: f32 = 15.0;
@@ -377,10 +477,10 @@ fn head_fit(page_width: f32, widths: &[f32]) -> usize {
         return widths.len();
     }
     let total: f32 = widths.iter().map(|width| width + PER_CHIP).sum();
-    if total <= page_width - BAR_PADDING - RED_TEAM {
+    if total <= page_width - BAR_PADDING - RED_TEAM - MORE_BUTTON {
         return widths.len();
     }
-    let room = page_width - BAR_PADDING - RED_TEAM - OVERFLOW_BUTTON;
+    let room = page_width - BAR_PADDING - RED_TEAM - MORE_BUTTON - OVERFLOW_BUTTON;
     let mut used = 0.0;
     let mut fit = 0;
     for width in widths {
@@ -417,8 +517,8 @@ mod tests {
         let widths = vec![80.0; 11];
         let fit = head_fit(600.0, &widths);
         assert!(fit > 0 && fit < 11, "expected a partial fit, got {fit}");
-        // Every chip that fits, plus the "»" and Red Team buttons, stays within the bar.
-        let used = fit as f32 * (80.0 + 15.0) + 16.0 + 130.0 + 32.0;
+        // Every chip that fits, plus the "»", "+" and Red Team buttons, stays within the bar.
+        let used = fit as f32 * (80.0 + 15.0) + 16.0 + 130.0 + 72.0 + 32.0;
         assert!(
             used <= 600.0 + 95.0,
             "the fitted chips must not overflow the bar"

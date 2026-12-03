@@ -68,7 +68,11 @@ pub fn filter_entries<'a>(
         .copied()
         .filter(|entry| {
             let kind = entry.resource_type.as_str();
-            if hide_static && STATIC_TYPES.contains(&kind) {
+            // "hide static" drops both static resource types and static/data
+            // assets by URL, so framework noise like _next/data/*.json goes too.
+            if hide_static
+                && (STATIC_TYPES.contains(&kind) || rever_core::traffic::is_noise_asset(&entry.url))
+            {
                 return false;
             }
             if !type_filter.is_empty() && !type_filter.contains(&kind) {
@@ -181,6 +185,8 @@ pub enum TrafficListEvent {
     PushDraft(String),
     /// Load this request into the repeater ("↻R").
     SendToRepeater(String),
+    /// Load this request into the 대량 전송 (Intruder) tool.
+    SendToIntruder(String),
 }
 
 pub struct TrafficList {
@@ -189,6 +195,8 @@ pub struct TrafficList {
     search: Entity<TextInput>,
     type_filter: Vec<&'static str>,
     hide_static: bool,
+    /// Show only requests inside the shared target scope.
+    scope_only: bool,
     /// The filtered rows of the last render; the list builds its visible window from it.
     visible: Vec<TrafficEntry>,
     lang: Lang,
@@ -214,6 +222,7 @@ impl TrafficList {
             search,
             type_filter: Vec::new(),
             hide_static: true,
+            scope_only: false,
             visible: Vec::new(),
             lang,
             theme_mode,
@@ -251,6 +260,12 @@ impl TrafficList {
             }
             None => self.type_filter.push(kind),
         }
+        cx.notify();
+    }
+
+    /// Flip the "in-scope only" filter. Called from the palette and the checkbox.
+    pub fn toggle_scope_only(&mut self, cx: &mut Context<Self>) {
+        self.scope_only = !self.scope_only;
         cx.notify();
     }
 
@@ -352,6 +367,22 @@ impl TrafficList {
                         ))
                     }))
                     .child(div().flex_1())
+                    .child(
+                        clickable("in-scope-only")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(10.0))
+                            .opacity(0.8)
+                            .cursor_pointer()
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.toggle_scope_only(cx)
+                                }),
+                            )
+                            .child(checkbox("in-scope-only-box", self.scope_only, t))
+                            .child(lang.t("traffic.inScopeOnly")),
+                    )
                     .child(
                         clickable("hide-static")
                             .flex()
@@ -490,14 +521,16 @@ impl TrafficList {
             .child(
                 div()
                     .id(("traffic-repeat-cell", index))
-                    .w(px(46.0))
+                    .w(px(84.0))
                     .h_full()
                     .flex()
                     .flex_none()
                     .items_center()
+                    .gap(px(2.0))
                     .px(px(4.0))
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
+                    .child({
+                        let id = id.clone();
                         ghost_button(("traffic-repeat", index), "↻R", t)
                             .px(px(5.0))
                             .py(px(0.0))
@@ -506,6 +539,17 @@ impl TrafficList {
                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
                                 cx.emit(TrafficListEvent::SendToRepeater(id.clone()));
+                            }))
+                    })
+                    .child(
+                        ghost_button(("traffic-intruder", index), "⚔", t)
+                            .px(px(5.0))
+                            .py(px(0.0))
+                            .text_size(px(11.0))
+                            .tooltip(tooltip(self.lang.t("traffic.sendToIntruder"), t))
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(TrafficListEvent::SendToIntruder(id.clone()));
                             })),
                     ),
             )
@@ -570,10 +614,12 @@ impl Render for TrafficList {
                 .filter_map(|id| state.entries.get(id))
                 .collect();
             let search = self.search.read(cx).text();
-            self.visible = filter_entries(&full, search, &self.type_filter, self.hide_static)
-                .into_iter()
-                .cloned()
-                .collect();
+            let mut shown = filter_entries(&full, search, &self.type_filter, self.hide_static);
+            // The "in-scope only" filter reads the one shared target scope.
+            if self.scope_only {
+                shown.retain(|entry| rever_scope::scope_rules::url_in_scope(&entry.url));
+            }
+            self.visible = shown.into_iter().cloned().collect();
             (full.len(), state.selected.len())
         };
         // Only the rows in view are built, so a full 500-entry buffer costs a couple
@@ -654,7 +700,9 @@ mod tests {
             entry("css", "GET", "https://shop.test/app.css", "Stylesheet"),
             entry("img", "GET", "https://cdn.test/Logo.PNG", "Image"),
             entry("api", "POST", "https://api.test/v1/Cart", "XHR"),
-            entry("js", "GET", "https://shop.test/app.js", "Script"),
+            // A dynamic Script endpoint with no asset extension: it is not noise,
+            // so "hide static" keeps it (a bundled .js is covered separately).
+            entry("js", "GET", "https://shop.test/widget", "Script"),
             entry("font", "GET", "https://cdn.test/a.woff2", "Font"),
             entry("vid", "GET", "https://cdn.test/a.mp4", "Media"),
             entry("ws", "GET", "wss://api.test/live", "WebSocket"),
@@ -670,6 +718,32 @@ mod tests {
             ["doc", "api", "js", "ws"]
         );
         assert_eq!(filter_entries(&full, "", &[], false).len(), all.len());
+    }
+
+    #[test]
+    fn hide_static_also_drops_asset_and_data_urls_whatever_their_type() {
+        // Framework noise: a data json and a bundled script, typed Fetch/Script
+        // (not in STATIC_TYPES), so only the URL extension marks them as noise.
+        let all = [
+            entry(
+                "data",
+                "GET",
+                "https://x.test/_next/data/b/home.json",
+                "Fetch",
+            ),
+            entry(
+                "chunk",
+                "GET",
+                "https://x.test/_next/static/chunks/main.js",
+                "Script",
+            ),
+            entry("api", "GET", "https://x.test/v1/me", "Fetch"),
+        ];
+        let full: Vec<&TrafficEntry> = all.iter().collect();
+        // Hidden: only the real endpoint survives.
+        assert_eq!(ids(&filter_entries(&full, "", &[], true)), ["api"]);
+        // Shown: nothing is dropped.
+        assert_eq!(filter_entries(&full, "", &[], false).len(), 3);
     }
 
     #[test]
@@ -1006,7 +1080,9 @@ mod tests {
         ("doc", "https://shop.test/", "Document"),
         ("api", "https://api.test/v1/cart", "XHR"),
         ("img", "https://cdn.test/logo.png", "Image"),
-        ("js", "https://shop.test/app.js", "Script"),
+        // A Script with no asset extension: "hide static" keeps it, so the row
+        // tests still have a third visible row (a bundled .js is hidden now).
+        ("js", "https://shop.test/widget", "Script"),
     ];
 
     #[gpui::test]
@@ -1089,7 +1165,7 @@ mod tests {
         t.click("traffic-search");
         t.cx.simulate_input("SHOP");
         assert_eq!(t.visible(), ["doc", "js"]);
-        t.cx.simulate_input(".test/app");
+        t.cx.simulate_input(".test/widget");
         assert_eq!(t.visible(), ["js"]);
         t.cx.simulate_keystrokes("cmd-a backspace");
         assert_eq!(t.visible(), ["doc", "api", "js"]);
@@ -1106,7 +1182,7 @@ mod tests {
             *t.events.borrow(),
             [TrafficListEvent::PushDraft(
                 "Analyze these requests. Use get_request for details if needed:\n\
-                 - GET https://shop.test/app.js (id: js)\n\
+                 - GET https://shop.test/widget (id: js)\n\
                  - GET https://api.test/v1/cart (id: api)\n\nQuestion: "
                     .into()
             )]

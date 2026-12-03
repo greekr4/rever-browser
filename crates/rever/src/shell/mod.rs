@@ -4,9 +4,17 @@
 
 mod chat;
 mod chip_bar;
+pub(crate) mod collaborator;
+pub(crate) mod comparer;
+pub(crate) mod decoder;
+pub(crate) mod intruder;
+pub(crate) mod match_replace;
 mod page;
+pub(crate) mod palette;
 mod redteam;
 pub(crate) mod report;
+pub(crate) mod scope_editor;
+pub(crate) mod sequencer;
 pub(crate) mod shortcuts;
 mod spaces;
 mod tab_strip;
@@ -194,6 +202,11 @@ impl Render for Browser {
         // empty puts the handlers back on the path; it sets only the window's internal
         // focus (never OS focus) and gives way to the page or an input the moment one of
         // them takes focus.
+        // An overlay that just opened asks for its input to be focused here, where
+        // the window is in hand. Taken once.
+        if let Some(handle) = self.pending_focus.take() {
+            window.focus(&handle);
+        }
         if window.focused(cx).is_none() {
             window.focus(&self.root_focus);
         }
@@ -386,7 +399,16 @@ impl Render for Browser {
             .child(self.permission_prompt.clone())
             // The first run: the import offer under the agent guide it waits for.
             .child(self.browser_import.clone())
-            .child(self.onboarding.clone());
+            .child(self.onboarding.clone())
+            // The command palette and the two on-demand tools it opens, over all.
+            .children(self.palette_overlay(&theme, cx))
+            .children(self.decoder_overlay(&theme, cx))
+            .children(self.scope_editor_overlay(&theme, cx))
+            .children(self.match_replace_overlay(&theme, cx))
+            .children(self.comparer_overlay(&theme, cx))
+            .children(self.intruder_overlay(&theme, cx))
+            .children(self.sequencer_overlay(&theme, cx))
+            .children(self.collaborator_overlay(&theme, cx));
         self.shortcut_handlers(root, cx)
     }
 }

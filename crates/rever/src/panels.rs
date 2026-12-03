@@ -53,6 +53,9 @@ const STORAGE_FILE: &str = "rust-ui-storage.json";
 /// The API map's Tree or Flow, as the user last picked it.
 const APIMAP_VIEW: &str = "rev:apimap-view";
 
+/// The API map's "hide static" toggle, as the user last left it ("1" / "0").
+const APIMAP_HIDE_STATIC: &str = "rev:apimap-hide-static";
+
 /// What a widget shows for something the page engine cannot give it yet.
 const NOT_YET: &str = "not available yet";
 
@@ -181,6 +184,9 @@ impl Views {
             match event {
                 TrafficListEvent::PushDraft(text) => this.push_draft(text, cx),
                 TrafficListEvent::SendToRepeater(id) => this.load_repeater(id, cx),
+                TrafficListEvent::SendToIntruder(id) => {
+                    this.open_intruder_with(Some(id.clone()), cx)
+                }
             }
             cx.notify();
         })
@@ -239,8 +245,10 @@ impl Views {
             .as_deref()
             .and_then(MapView::parse)
             .unwrap_or_default();
+        let hide_static = stores.storage.get(APIMAP_HIDE_STATIC).as_deref() == Some("1");
         let traffic_store = stores.traffic.clone();
-        let apimap = cx.new(|cx| ApiMapPanel::new(traffic_store, view, lang, theme_mode, cx));
+        let apimap =
+            cx.new(|cx| ApiMapPanel::new(traffic_store, view, hide_static, lang, theme_mode, cx));
         cx.subscribe(&apimap, |this, _, event: &ApiMapEvent, cx| match event {
             ApiMapEvent::OpenRequest(id) => {
                 this.stores.traffic_state.update(cx, |state, cx| {
@@ -252,6 +260,13 @@ impl Views {
             }
             ApiMapEvent::ViewChanged(view) => {
                 save(this.stores.storage.as_ref(), APIMAP_VIEW, view.as_str());
+            }
+            ApiMapEvent::HideStaticChanged(on) => {
+                save(
+                    this.stores.storage.as_ref(),
+                    APIMAP_HIDE_STATIC,
+                    if *on { "1" } else { "0" },
+                );
             }
         })
         .detach();
@@ -535,6 +550,33 @@ impl RepeaterSender for RepeaterBridge {
             method: spec.method,
             headers: spec.headers.entries().iter().cloned().collect(),
             body: spec.body,
+        };
+        PageReplay {
+            browser: self.browser.clone(),
+        }
+        .send(request)
+    }
+}
+
+/// Replays one request through the active tab's `fetch` (the Repeater's send
+/// path), so it carries the page's cookies/TLS. Shared by the Repeater panel and
+/// the Intruder (대량 전송) / Sequencer tools; `send` blocks, so callers run it off
+/// the main thread. It does NOT check scope or the mass-send fence — the Intruder
+/// gates each target with `rever_scope::fence::active_send_block` before calling.
+pub(crate) struct PageReplay {
+    pub(crate) browser: Arc<dyn rever_tools_api::tool::Browser>,
+}
+
+impl PageReplay {
+    pub(crate) fn send(
+        &self,
+        spec: rever_tools_http::RequestSpec,
+    ) -> Result<RepeaterResponse, String> {
+        let request = rever_tools_http::RequestSpec {
+            // Match & Replace URL rules rewrite the replayed target here, where the
+            // app sets the URL itself; header rules ride the shared network editor.
+            url: rever_scope::match_replace::rewrite_url(&spec.url),
+            ..spec
         };
         let expression = rever_tools_http::repeater::build_eval_expression(&request);
         let value = block_on_timers(self.browser.evaluate(&expression))?;

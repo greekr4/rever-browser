@@ -41,6 +41,10 @@ actions!(
         Quit,
         ToggleMemory,
         ToggleBookmarks,
+        OpenPalette,
+        PaletteUp,
+        PaletteDown,
+        PaletteClose,
     ]
 );
 
@@ -86,6 +90,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-shift-m", ToggleMemory, None),
         KeyBinding::new("cmd-shift-b", ToggleBookmarks, None),
+        // Cmd+K from any focus (the root-focus fallback keeps it alive when nothing
+        // else holds focus, as Cmd+Shift+B does).
+        KeyBinding::new("cmd-k", OpenPalette, None),
+        // Only while the palette is open and focus is inside it (its key context).
+        KeyBinding::new("down", PaletteDown, Some("CommandPalette")),
+        KeyBinding::new("ctrl-n", PaletteDown, Some("CommandPalette")),
+        KeyBinding::new("up", PaletteUp, Some("CommandPalette")),
+        KeyBinding::new("ctrl-p", PaletteUp, Some("CommandPalette")),
+        KeyBinding::new("escape", PaletteClose, Some("CommandPalette")),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
@@ -192,6 +205,10 @@ impl Browser {
             .on_action(
                 cx.listener(|this, _: &ToggleBookmarks, _, cx| this.toggle_show_bookmarks(cx)),
             )
+            .on_action(cx.listener(|this, _: &OpenPalette, _, cx| this.open_palette(cx)))
+            .on_action(cx.listener(|this, _: &PaletteDown, _, cx| this.palette_move(true, cx)))
+            .on_action(cx.listener(|this, _: &PaletteUp, _, cx| this.palette_move(false, cx)))
+            .on_action(cx.listener(|this, _: &PaletteClose, _, cx| this.close_palette(cx)))
             .on_action(cx.listener(|_, _: &Hide, _, cx| cx.hide()))
     }
 }

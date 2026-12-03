@@ -7501,6 +7501,7 @@ dependencies = [
  "base64 0.22.1",
  "cookie 0.18.2",
  "core-foundation 0.10.0",
+ "core-graphics 0.24.0",
  "core-video",
  "dpi",
  "euclid",
@@ -7516,6 +7517,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rever-agent",
+ "rever-analysis",
  "rever-chat-core",
  "rever-cli-spec",
  "rever-control-server",
@@ -8077,6 +8079,7 @@ version = "0.0.0"
 dependencies = [
  "gpui",
  "rever-core",
+ "rever-scope",
  "rever-ui-kit",
  "serde",
  "serde_json",
