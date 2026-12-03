@@ -910,3 +910,41 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
              // See <https://github.com/whatwg/html/issues/12704>.
              // Unspecified, but necessary: Any of the previous callbacks may have put the
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/dom/webgl/validations/tex_image_2d.rs b/dom/webgl/validations/tex_image_2d.rs
+--- a/dom/webgl/validations/tex_image_2d.rs
++++ b/dom/webgl/validations/tex_image_2d.rs
+@@ -106,6 +106,25 @@
+         })
+ }
+ 
++/// rever patch: the unsized WebGL2 color formats upstream leaves out of
++/// [`TexFormat::usable_as_internal`] (their `compatible_data_types` table is empty).
++/// `TexSubImage2D` passes the unsized format in as the internal format (see the note
++/// in `TexImage2DValidator::validate`), so without these a `texSubImage2D` of an `R8`
++/// texture with format `RED` failed `INVALID_ENUM`. CanvasKit/Skia uploads its glyph
++/// mask atlas that exact way, so text never drew. `texImage2D` with an unsized color
++/// internal format is still rejected afterwards by its `compatible_data_types` check.
++fn usable_as_subimage_format(format: TexFormat) -> bool {
++    matches!(
++        format,
++        TexFormat::Red |
++            TexFormat::RG |
++            TexFormat::RedInteger |
++            TexFormat::RGInteger |
++            TexFormat::RGBInteger |
++            TexFormat::RGBAInteger
++    )
++}
++
+ /// Returns `internal_format` as a texture format this context accepts. Generates
+ /// `INVALID_ENUM` otherwise.
+ pub(crate) fn validate_internal_format(
+@@ -115,7 +134,7 @@
+     match TexFormat::from_gl_constant(internal_format) {
+         Some(format)
+             if format.required_webgl_version() <= context.webgl_version() &&
+-                format.usable_as_internal() =>
++                (format.usable_as_internal() || usable_as_subimage_format(format)) =>
+         {
+             Ok(format)
+         },
