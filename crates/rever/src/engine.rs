@@ -9,11 +9,11 @@ use dpi::PhysicalSize;
 use image::RgbaImage;
 use servo::{
     ConsoleLogLevel, CookieSource, CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize,
-    EmbedderControl, EventLoopWaker, InputEvent, JSValue, Notification, PermissionFeature,
-    PermissionRequest, PrefValue, RenderingContext, Servo, ServoBuilder, ServoDelegate,
-    SoftwareRenderingContext, Theme, UserContentManager, UserScript, WebDriverCommandMsg,
-    WebDriverFrameId, WebDriverScriptCommand, WebResourceLoad, WebView, WebViewBuilder,
-    WebViewDelegate,
+    EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent, JSValue, Notification,
+    PermissionFeature, PermissionRequest, PrefValue, RenderingContext, Servo, ServoBuilder,
+    ServoDelegate, SoftwareRenderingContext, Theme, UserContentManager, UserScript,
+    WebDriverCommandMsg, WebDriverFrameId, WebDriverScriptCommand, WebResourceLoad, WebView,
+    WebViewBuilder, WebViewDelegate,
 };
 use servo_base::generic_channel;
 use servo_base::id::BrowsingContextId;
@@ -181,6 +181,11 @@ type Events = Rc<RefCell<Vec<EngineEvent>>>;
 pub type MemoryReport = Vec<(String, u64)>;
 /// What the pages asked the interface to show: dialogs, file pickers, select lists.
 type Controls = Rc<RefCell<Vec<(TabId, EmbedderControl)>>>;
+/// The id of the input-method control Servo is showing, set while an `<input>` or
+/// `<textarea>` is focused and cleared on blur. A `contenteditable` focus shows no
+/// such control, so `None` means the input method is composing somewhere the engine
+/// cannot (a contenteditable editing host), and preedit text must not be inserted.
+type ImeControl = Rc<Cell<Option<EmbedderControlId>>>;
 /// Decides each HTTP request before it is sent; dropping the load sends it.
 type LoadHook = Rc<RefCell<Option<Box<dyn FnMut(WebResourceLoad)>>>>;
 
@@ -195,6 +200,7 @@ struct Delegate {
     controls: Controls,
     loads: LoadHook,
     notifications: Rc<Cell<bool>>,
+    ime_control: ImeControl,
 }
 
 impl Delegate {
@@ -233,6 +239,7 @@ impl WebViewDelegate for Delegate {
                 controls: self.controls.clone(),
                 loads: self.loads.clone(),
                 notifications: self.notifications.clone(),
+                ime_control: self.ime_control.clone(),
             }))
             .build();
         self.opened.borrow_mut().push(Page {
@@ -258,8 +265,21 @@ impl WebViewDelegate for Delegate {
     }
 
     fn show_embedder_control(&self, _: WebView, control: EmbedderControl) {
+        // An input method control means an `<input>`/`<textarea>` took focus: the engine
+        // composes text there, so rever forwards the preedit. Remember it so a composition
+        // elsewhere (a contenteditable, which shows no such control) is handled differently.
+        if let EmbedderControl::InputMethod(ref ime) = control {
+            self.ime_control.set(Some(ime.id()));
+        }
         // Dropping a control answers it with "dismissed", so it is kept for the app.
         self.controls.borrow_mut().push((self.tab, control));
+    }
+
+    fn hide_embedder_control(&self, _: WebView, id: EmbedderControlId) {
+        // The focused text control was blurred: later composition is in a contenteditable.
+        if self.ime_control.get() == Some(id) {
+            self.ime_control.set(None);
+        }
     }
 
     fn notify_page_title_changed(&self, _: WebView, title: Option<String>) {
@@ -379,6 +399,9 @@ pub struct Engine {
     loads: LoadHook,
     /// Pages may show notifications (the menu's switch).
     notifications: Rc<Cell<bool>>,
+    /// Set while a native text control (`<input>`/`<textarea>`) is focused; see
+    /// [`ImeControl`].
+    ime_control: ImeControl,
     /// What the engine called itself at start, to go back to from mobile mode.
     desktop_user_agent: String,
     /// Init scripts by the id they were handed out under: Servo removes one only
@@ -468,6 +491,7 @@ impl Engine {
             controls: Rc::default(),
             loads: Rc::default(),
             notifications: Rc::default(),
+            ime_control: Rc::default(),
             desktop_user_agent: servo::prefs::get().user_agent.clone(),
             init_scripts: Vec::new(),
             next_script: 1,
@@ -517,6 +541,7 @@ impl Engine {
                 controls: self.controls.clone(),
                 loads: self.loads.clone(),
                 notifications: self.notifications.clone(),
+                ime_control: self.ime_control.clone(),
             }))
             .build();
         webview.notify_theme_change(page_theme(self.dark));
@@ -630,6 +655,14 @@ impl Engine {
     /// answered, or dropped to dismiss it.
     pub fn take_controls(&mut self) -> Vec<(TabId, EmbedderControl)> {
         std::mem::take(&mut *self.controls.borrow_mut())
+    }
+
+    /// Whether the focused editable is a native text control (`<input>`/`<textarea>`),
+    /// where the engine composes text. `false` means the input method is composing in a
+    /// `contenteditable` editing host, where composition is unsupported and preedit text
+    /// must be withheld until the input method commits it. See [`ImeControl`].
+    pub fn ime_is_form_control(&self) -> bool {
+        self.ime_control.get().is_some()
     }
 
     /// Let a tab that is not on screen take in the frames it has built. WebRender

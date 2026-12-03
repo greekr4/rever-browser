@@ -585,9 +585,9 @@ impl EntityInputHandler for Browser {
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
         // The input method gave up the composition: what was composed stays.
-        if let Some(text) = self.composing.take() {
-            self.compose(CompositionState::End, &text);
-        }
+        let form = self.engine.ime_is_form_control();
+        let steps = plan_unmark(form, &mut self.composing);
+        self.run_ime(steps);
     }
 
     fn replace_text_in_range(
@@ -597,18 +597,9 @@ impl EntityInputHandler for Browser {
         _: &mut Window,
         _: &mut Context<Self>,
     ) {
-        if self.composing.take().is_some() {
-            return self.compose(CompositionState::End, text);
-        }
-        // Text the input method inserts without composing (an emoji, a dictated word).
-        let tab = self.active_id();
-        for ch in text.chars() {
-            for state in [KeyState::Down, KeyState::Up] {
-                let key = Key::Character(ch.to_string());
-                let event = KeyboardEvent::from_state_and_key(state, key);
-                self.engine.input(tab, InputEvent::Keyboard(event));
-            }
-        }
+        let form = self.engine.ime_is_form_control();
+        let steps = plan_commit(form, &mut self.composing, text);
+        self.run_ime(steps);
     }
 
     fn replace_and_mark_text_in_range(
@@ -619,16 +610,9 @@ impl EntityInputHandler for Browser {
         _: &mut Window,
         _: &mut Context<Self>,
     ) {
-        if self.composing.is_none() {
-            self.compose(CompositionState::Start, "");
-        }
-        if text.is_empty() {
-            // Everything composed was deleted: the composition ends with nothing.
-            self.composing = None;
-            return self.compose(CompositionState::End, "");
-        }
-        self.compose(CompositionState::Update, text);
-        self.composing = Some(text.to_owned());
+        let form = self.engine.ime_is_form_control();
+        let steps = plan_marked(form, &mut self.composing, text);
+        self.run_ime(steps);
     }
 
     fn bounds_for_range(
@@ -663,6 +647,84 @@ impl Browser {
             self.active_id(),
             InputEvent::Ime(ImeEvent::Composition(event)),
         );
+    }
+
+    /// Carry out the steps an input-method callback planned (see [`plan_marked`]).
+    fn run_ime(&self, steps: Vec<ImeStep>) {
+        let tab = self.active_id();
+        for step in steps {
+            match step {
+                ImeStep::Compose(state, data) => self.compose(state, &data),
+                // The committed text goes in as characters: a plain `Key::Character`
+                // becomes an `InsertText` editing action, which inserts into both a
+                // `contenteditable` host and a native text control.
+                ImeStep::Insert(text) => {
+                    for ch in text.chars() {
+                        for state in [KeyState::Down, KeyState::Up] {
+                            let key = Key::Character(ch.to_string());
+                            let event = KeyboardEvent::from_state_and_key(state, key);
+                            self.engine.input(tab, InputEvent::Keyboard(event));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One thing an input-method callback asks rever to do.
+#[derive(Debug, PartialEq, Eq)]
+enum ImeStep {
+    /// Forward a composition event (start / update / end) to the engine, for a native
+    /// text control where the engine composes text.
+    Compose(CompositionState, String),
+    /// Insert already-committed text as plain character key presses.
+    Insert(String),
+}
+
+/// Plan a "set marked text" (preedit) callback. `form_control` is whether the focus is
+/// in a native text control (`<input>`/`<textarea>`), where the engine supports
+/// composition; otherwise it is a `contenteditable` editing host, where the engine does
+/// not, so the preedit is only buffered (for [`marked_text_range`](EntityInputHandler::marked_text_range))
+/// and nothing is inserted until the input method commits.
+fn plan_marked(form_control: bool, composing: &mut Option<String>, text: &str) -> Vec<ImeStep> {
+    if !form_control {
+        *composing = (!text.is_empty()).then(|| text.to_owned());
+        return Vec::new();
+    }
+    let mut steps = Vec::new();
+    if composing.is_none() {
+        steps.push(ImeStep::Compose(CompositionState::Start, String::new()));
+    }
+    if text.is_empty() {
+        // Everything composed was deleted: the composition ends with nothing.
+        *composing = None;
+        steps.push(ImeStep::Compose(CompositionState::End, String::new()));
+    } else {
+        steps.push(ImeStep::Compose(CompositionState::Update, text.to_owned()));
+        *composing = Some(text.to_owned());
+    }
+    steps
+}
+
+/// Plan an "insert text" (commit) callback: the input method committed `text`.
+fn plan_commit(form_control: bool, composing: &mut Option<String>, text: &str) -> Vec<ImeStep> {
+    let was_composing = composing.take().is_some();
+    if form_control && was_composing {
+        return vec![ImeStep::Compose(CompositionState::End, text.to_owned())];
+    }
+    // A contenteditable (its preedit was withheld), or a direct insert with no open
+    // composition (an emoji, a dictated word): the committed text goes in as characters.
+    vec![ImeStep::Insert(text.to_owned())]
+}
+
+/// Plan an "unmark text" callback: the input method keeps what it had without an explicit
+/// commit (e.g. focus moved away mid-composition).
+fn plan_unmark(form_control: bool, composing: &mut Option<String>) -> Vec<ImeStep> {
+    match composing.take() {
+        None => Vec::new(),
+        Some(text) if form_control => vec![ImeStep::Compose(CompositionState::End, text)],
+        Some(text) => vec![ImeStep::Insert(text)],
     }
 }
 
@@ -863,6 +925,153 @@ mod tests {
     #[test]
     fn arrow_key_without_text_is_not_left_to_input_method() {
         assert!(!types_text(&keystroke("left")));
+    }
+
+    /// Run a sequence of input-method callbacks and return every planned step plus the
+    /// text that ends up inserted as characters. `("mark", t)` is a preedit,
+    /// `("commit", t)` an insertText, `("unmark", "")` an unmarkText.
+    fn drive_ime(form_control: bool, calls: &[(&str, &str)]) -> (Vec<ImeStep>, String) {
+        let mut composing = None;
+        let mut steps = Vec::new();
+        for (kind, text) in calls {
+            let planned = match *kind {
+                "mark" => plan_marked(form_control, &mut composing, text),
+                "commit" => plan_commit(form_control, &mut composing, text),
+                "unmark" => plan_unmark(form_control, &mut composing),
+                other => panic!("unknown ime call {other}"),
+            };
+            steps.extend(planned);
+        }
+        let inserted = steps
+            .iter()
+            .filter_map(|s| match s {
+                ImeStep::Insert(t) => Some(t.as_str()),
+                ImeStep::Compose(..) => None,
+            })
+            .collect();
+        (steps, inserted)
+    }
+
+    // The macOS Korean IME marks each syllable, then commits it (insertText) once the next
+    // keystroke starts a new one. "입력된다": 입 | 력 | 된 | 다.
+    const IPRYEOKDOENDA: &[(&str, &str)] = &[
+        ("mark", "ㅇ"),
+        ("mark", "이"),
+        ("mark", "입"),
+        ("commit", "입"),
+        ("mark", "ㄹ"),
+        ("mark", "려"),
+        ("mark", "력"),
+        ("commit", "력"),
+        ("mark", "ㄷ"),
+        ("mark", "되"),
+        ("mark", "된"),
+        ("commit", "된"),
+        ("mark", "ㄷ"),
+        ("mark", "다"),
+        ("unmark", ""),
+    ];
+
+    #[test]
+    fn contenteditable_ime_inserts_only_committed_syllables() {
+        let (steps, inserted) = drive_ime(false, IPRYEOKDOENDA);
+        assert_eq!(inserted, "입력된다");
+        // No preedit leaks into the page: a contenteditable only ever gets character inserts.
+        assert!(steps.iter().all(|s| matches!(s, ImeStep::Insert(_))));
+    }
+
+    #[test]
+    fn contenteditable_ime_keeps_spaces_between_words() {
+        // "한글 테스트": the space arrives as its own commit between the two words.
+        let (_, inserted) = drive_ime(
+            false,
+            &[
+                ("mark", "ㅎ"),
+                ("mark", "하"),
+                ("mark", "한"),
+                ("commit", "한"),
+                ("mark", "ㄱ"),
+                ("mark", "그"),
+                ("mark", "글"),
+                ("commit", "글"),
+                ("commit", " "),
+                ("mark", "ㅌ"),
+                ("mark", "테"),
+                ("commit", "테"),
+                ("mark", "ㅅ"),
+                ("mark", "스"),
+                ("commit", "스"),
+                ("mark", "ㅌ"),
+                ("mark", "트"),
+                ("unmark", ""),
+            ],
+        );
+        assert_eq!(inserted, "한글 테스트");
+    }
+
+    #[test]
+    fn text_control_ime_keeps_live_composition() {
+        // An <input>/<textarea> composes in the engine: the preedit is forwarded live and
+        // the commit ends the composition, inserting no characters.
+        let (steps, inserted) = drive_ime(
+            true,
+            &[
+                ("mark", "ㅇ"),
+                ("mark", "이"),
+                ("mark", "입"),
+                ("commit", "입"),
+            ],
+        );
+        assert_eq!(inserted, "");
+        assert_eq!(
+            steps,
+            vec![
+                ImeStep::Compose(CompositionState::Start, String::new()),
+                ImeStep::Compose(CompositionState::Update, "ㅇ".to_owned()),
+                ImeStep::Compose(CompositionState::Update, "이".to_owned()),
+                ImeStep::Compose(CompositionState::Update, "입".to_owned()),
+                ImeStep::Compose(CompositionState::End, "입".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn contenteditable_ime_drops_cancelled_preedit() {
+        let mut composing = None;
+        assert_eq!(plan_marked(false, &mut composing, "ㅇ"), vec![]);
+        assert_eq!(composing.as_deref(), Some("ㅇ"));
+        // Deleting the whole preedit clears it and inserts nothing.
+        assert_eq!(plan_marked(false, &mut composing, ""), vec![]);
+        assert_eq!(composing, None);
+        // An unmark with nothing buffered does nothing.
+        assert_eq!(plan_unmark(false, &mut composing), vec![]);
+    }
+
+    #[test]
+    fn direct_insert_without_composition_inserts_characters() {
+        // An emoji or dictated word arrives via a commit with no open composition, in
+        // either kind of editable.
+        let mut composing = None;
+        assert_eq!(
+            plan_commit(true, &mut composing, "😀"),
+            vec![ImeStep::Insert("😀".to_owned())]
+        );
+        assert_eq!(
+            plan_commit(false, &mut composing, "x"),
+            vec![ImeStep::Insert("x".to_owned())]
+        );
+    }
+
+    #[test]
+    fn contenteditable_unmark_commits_the_buffered_preedit() {
+        // Focus moves away mid-composition: what was composed is inserted as characters.
+        let mut composing = None;
+        plan_marked(false, &mut composing, "다");
+        assert_eq!(
+            plan_unmark(false, &mut composing),
+            vec![ImeStep::Insert("다".to_owned())]
+        );
+        assert_eq!(composing, None);
     }
 
     #[test]
