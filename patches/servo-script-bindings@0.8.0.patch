@@ -1,6 +1,6 @@
-diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/codegen/Bindings.conf b/codegen/Bindings.conf
---- a/codegen/Bindings.conf	2026-12-01 15:27:41
-+++ b/codegen/Bindings.conf	2026-12-01 15:27:41
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/codegen/Bindings.conf b/codegen/Bindings.conf
+--- a/codegen/Bindings.conf	2006-07-24 10:21:28
++++ b/codegen/Bindings.conf	2026-12-03 11:17:17
 @@ -1301,6 +1301,10 @@
      'cx': ['GetCueAsHTML'],
  },
@@ -12,9 +12,17 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  'WebGLRenderingContext': {
      'no_gc': [
          'CompressedTexImage2D',
-diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/conversions.rs b/conversions.rs
---- a/conversions.rs	2026-12-01 15:27:40
-+++ b/conversions.rs	2026-12-01 15:27:41
+@@ -1370,6 +1374,7 @@
+         'TexImage2D____',
+         'TexSubImage2D',
+         'TexSubImage2D_',
++        'TexSubImage2D__',
+         'TexImage3D',
+     ],
+     'cx': [
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/conversions.rs b/conversions.rs
+--- a/conversions.rs	2006-07-24 10:21:28
++++ b/conversions.rs	2026-12-03 11:17:16
 @@ -10,9 +10,12 @@
  };
  use js::error::throw_type_error;
@@ -45,3 +53,21 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
  }
  
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/webidls/WebGL2RenderingContext.webidl b/webidls/WebGL2RenderingContext.webidl
+--- a/webidls/WebGL2RenderingContext.webidl	2006-07-24 10:21:28
++++ b/webidls/WebGL2RenderingContext.webidl	2026-12-03 11:17:17
+@@ -525,10 +525,10 @@
+   //void texSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+   //                   GLsizei height, GLenum format, GLenum type,
+   //                   TexImageSource source); // May throw DOMException
+-  //[Throws]
+-  //void texSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+-  //                   GLsizei height, GLenum format, GLenum type, /*[AllowShared]*/ ArrayBufferView srcData,
+-  //                   GLuint srcOffset);
++  [Throws]
++  undefined texSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
++                     GLsizei height, GLenum format, GLenum type, /*[AllowShared]*/ ArrayBufferView srcData,
++                     GLuint srcOffset);
+ 
+   //void compressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width,
+   //                          GLsizei height, GLint border, GLsizei imageSize, GLintptr offset);

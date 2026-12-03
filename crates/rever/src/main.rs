@@ -41,14 +41,26 @@ use rever_ui_kit::text_input;
 use url::Url;
 
 /// macOS's allocator keeps what a thread freed in that thread's own pool, and a browser
-/// frees most of a page on other threads than it was made on: after six news sites
-/// 200MB sat free but not given back. Its space-efficient mode shares one pool, and that
-/// was 45MB with page loads no slower. The mode is read when a process starts, so the
-/// app starts itself again with it set. Set `MallocSpaceEfficient=0` to keep it off.
+/// frees most of a page on other threads than it was made on: after six news sites 200MB
+/// sat free but not given back. Its space-efficient mode shares one pool, which held that
+/// back to 45MB with page loads no slower.
+///
+/// But the mode returns a freed small block to the kernel instead of caching it, so a hot
+/// per-call allocation loop pays a syscall each time it frees. CanvasKit (Skia on WebGL2 --
+/// the careernote editor) is exactly that: every WebGL uniform upload allocates and frees a
+/// small `Vec`, thousands of times a frame. A steady CanvasKit text animation ran at ~16 FPS
+/// with the mode on and ~44 FPS with it off (release build; profile pointed at
+/// `mach_vm_deallocate` under the uniform `Vec` frees). So the mode is opt-in now
+/// (`REVER_COMPACT_ALLOCATOR=1`) and the default keeps the fast allocator; a memory-tight,
+/// non-canvas session can still turn it on.
 #[cfg(target_os = "macos")]
 fn start_with_compact_allocator() {
     use std::os::unix::process::CommandExt as _;
     const MODE: &str = "MallocSpaceEfficient";
+    // Only trade allocation speed for memory when explicitly asked.
+    if std::env::var("REVER_COMPACT_ALLOCATOR").as_deref() != Ok("1") {
+        return;
+    }
     if std::env::var_os(MODE).is_some() {
         return;
     }
