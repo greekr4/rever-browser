@@ -1,0 +1,27 @@
+# Config for `cargo about generate`, which builds THIRD_PARTY_LICENSES.html
+# (the licenses of the crates compiled into the shipped `rever` binary).
+# Regenerate with:
+#   cargo about generate about.hbs -m crates/rever/Cargo.toml -o THIRD_PARTY_LICENSES.html
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+no-clearly-defined = true
+
+accepted = [
+    "MPL-2.0",
+    "Apache-2.0",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "BSL-1.0",
+    "OpenSSL",
+    "Apache-2.0 WITH LLVM-exception",
+    "0BSD",
+    "CDLA-Permissive-2.0",
+    "NCSA",
+]
