@@ -397,6 +397,14 @@ impl Engine {
                 // The Notification API, off in Servo by default. Whether a page may show
                 // one is the app's switch, which answers its permission request.
                 dom_notification_enabled: true,
+                // Off by default in Servo. It gates editing of `contenteditable`
+                // regions (the InsertText/InsertParagraph/Delete path in
+                // Document::perform_editing_action), so without it typing into a
+                // rich editor such as Naver SmartEditor fires keydown/keypress but
+                // never beforeinput/input and inserts nothing, while Cmd+V paste
+                // (a separate clipboard path) still works. `<input>`/`<textarea>`
+                // are unaffected. It also exposes document.execCommand to pages.
+                dom_exec_command_enabled: true,
                 // Servo keeps the last 20 documents of every tab alive for an instant
                 // "back", and as many ahead: a tab that had walked through news sites
                 // held 16GB. None is kept: going back loads the page again.
