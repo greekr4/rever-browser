@@ -41,6 +41,47 @@ fn debugging_server_wanted(asked: Option<&str>) -> bool {
     asked == Some("1")
 }
 
+/// Turn on the web-platform features Servo ships but leaves off by default.
+/// These are capability flags, not buffers: a flag costs nothing until a page
+/// uses the feature, so enabling them matches rever's low-memory goal while
+/// letting modern sites (React, canvas editors, CSS-rich landing pages) work.
+fn enable_web_features(prefs: &mut servo::Preferences) {
+    // React sites call IntersectionObserver on load and fail without it.
+    prefs.dom_intersection_observer_enabled = true;
+    // CanvasKit/Skia sites (inkpad.kr) ask for getContext('webgl2') and get
+    // null without it; WebGL1 is already on once the `webgl` feature compiles.
+    prefs.dom_webgl2_enabled = true;
+    // GitHub spreads adoptedStyleSheets of every root it styles; the property
+    // throws without this and its components never get their data.
+    prefs.dom_adoptedstylesheet_enabled = true;
+    // Variable fonts (one file per weight, as next/font ships them): without
+    // this every weight draws at the font's default.
+    prefs.layout_css_font_variations_enabled = true;
+    // The Notification API; whether a page may show one is the app's switch.
+    prefs.dom_notification_enabled = true;
+    // CSS Font Loading API. careernote's editor throws
+    // "ReferenceError: FontFace is not defined" without it.
+    prefs.dom_fontface_enabled = true;
+    // IndexedDB: client-side storage many SPAs expect; absence throws on open.
+    prefs.dom_indexeddb_enabled = true;
+    // StorageManager (navigator.storage) and the async CookieStore API.
+    prefs.dom_storage_manager_api_enabled = true;
+    prefs.dom_cookiestore_enabled = true;
+    // Web Animations API (Element.animate), used by many UI libraries.
+    prefs.dom_web_animations_enabled = true;
+    // OffscreenCanvas: canvas rendering off the main thread.
+    prefs.dom_offscreen_canvas_enabled = true;
+    // Async Clipboard API (navigator.clipboard) for copy/paste in editors.
+    prefs.dom_async_clipboard_enabled = true;
+    // document.execCommand, still used by rich-text editors for formatting.
+    prefs.dom_exec_command_enabled = true;
+    // visualViewport, read by sticky headers and mobile-aware layouts.
+    prefs.dom_visual_viewport_enabled = true;
+    // Container queries and multi-column layout, common in modern CSS.
+    prefs.layout_css_container_queries_enabled = true;
+    prefs.layout_css_columns_enabled = true;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TabId(pub u32);
 
@@ -381,22 +422,9 @@ impl Engine {
                 config_dir: Some(profile_dir),
                 ..Default::default()
             })
-            // Off by default in Servo; React sites call it on load and fail without it.
+            // Web-platform features Servo ships but leaves off by default (see
+            // `enable_web_features`). React/editor sites fail without them.
             .preferences(servo::Preferences {
-                dom_intersection_observer_enabled: true,
-                // WebGL2 is off by default in Servo. CanvasKit/Skia sites (inkpad.kr)
-                // ask for `getContext('webgl2')` and get null without it; WebGL1 is
-                // already on once the `webgl` feature is compiled (see rever Cargo.toml).
-                dom_webgl2_enabled: true,
-                // GitHub spreads `adoptedStyleSheets` of every root it styles; without the
-                // property that throws, and its components never get their data.
-                dom_adoptedstylesheet_enabled: true,
-                // Variable fonts (one file for every weight, as next/font ships them):
-                // without this every weight is drawn at the font's default.
-                layout_css_font_variations_enabled: true,
-                // The Notification API, off in Servo by default. Whether a page may show
-                // one is the app's switch, which answers its permission request.
-                dom_notification_enabled: true,
                 // Servo keeps the last 20 documents of every tab alive for an instant
                 // "back", and as many ahead: a tab that had walked through news sites
                 // held 16GB. None is kept: going back loads the page again.
@@ -419,7 +447,11 @@ impl Engine {
                 // A proxy window's proxy: every request and WebSocket of this process.
                 network_http_proxy_uri: proxy.clone(),
                 network_https_proxy_uri: proxy,
-                ..Default::default()
+                ..{
+                    let mut p = servo::Preferences::default();
+                    enable_web_features(&mut p);
+                    p
+                }
             })
             .event_loop_waker(Box::new(Waker(wake.clone())))
             .build();
@@ -1003,6 +1035,28 @@ mod tests {
         let mut even = vec![3, 4, 1, 2];
         flip_rows(&mut even, 2);
         assert_eq!(even, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn web_features_are_enabled() {
+        let mut p = servo::Preferences::default();
+        enable_web_features(&mut p);
+        assert!(p.dom_fontface_enabled);
+        assert!(p.dom_indexeddb_enabled);
+        assert!(p.dom_webgl2_enabled);
+        assert!(p.dom_visual_viewport_enabled);
+        assert!(p.dom_intersection_observer_enabled);
+        assert!(p.dom_adoptedstylesheet_enabled);
+        assert!(p.layout_css_font_variations_enabled);
+        assert!(p.dom_storage_manager_api_enabled);
+        assert!(p.dom_cookiestore_enabled);
+        assert!(p.dom_web_animations_enabled);
+        assert!(p.dom_offscreen_canvas_enabled);
+        assert!(p.dom_async_clipboard_enabled);
+        assert!(p.dom_exec_command_enabled);
+        assert!(p.dom_notification_enabled);
+        assert!(p.layout_css_container_queries_enabled);
+        assert!(p.layout_css_columns_enabled);
     }
 
     #[test]
