@@ -26,6 +26,11 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 cp "target/$profile/rever" "$binary"
 cp resources/icon.icns "$app/Contents/Resources/icon.icns"
+# License notices travel with the app.
+cp LICENSE NOTICE "$app/Contents/Resources/"
+if [ -f THIRD_PARTY_LICENSES.html ]; then
+  cp THIRD_PARTY_LICENSES.html "$app/Contents/Resources/"
+fi
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -63,7 +63,7 @@ macOS 전용(Apple Silicon)입니다. 예전 Electron 앱은 git 기록에 남�
 
 ## 라이선스
 
-[MIT](./LICENSE). 출처 표기는 [NOTICE](./NOTICE)에 있습니다.
+[MIT](./LICENSE). 출처 표기는 [NOTICE](./NOTICE)에 있습니다. `patches/` 아래 Servo와 Stylo 패치는 MPL-2.0 파일을 고친 것이라 MIT가 아니라 MPL-2.0을 따릅니다. 배포 바이너리에 들어가는 서드파티 라이선스 목록은 [THIRD_PARTY_LICENSES.html](./THIRD_PARTY_LICENSES.html)에 있습니다.
 
 ## 사용할 때 주의할 점
 

@@ -3,8 +3,24 @@ Copyright (c) 2026 TaeVirus
 
 Licensed under the MIT License. See the LICENSE file for the full text.
 
-This product bundles third-party dependencies listed in package.json, each
-under its own permissive license (MIT, Apache-2.0, ISC or BSD).
+The application bundles the Servo web engine and many Rust crates, each under
+its own license. A full list of the crates in the shipped binary and their
+licenses is in THIRD_PARTY_LICENSES.html, which is generated from Cargo.lock
+and carried inside the macOS .app at Contents/Resources.
+
+Engine and our patches
+
+  The browser embeds the Servo engine and its Stylo style system. Servo and
+  Stylo are licensed under the Mozilla Public License 2.0 (MPL-2.0), not MIT.
+  Our changes to them live as patches under patches/ (patches/servo-*@0.8.0.patch
+  and patches/stylo@0.23.0.patch). Those patches modify MPL-2.0 files and stay
+  under MPL-2.0. The Servo source and our patches are at
+  https://github.com/greekr4/rever-browser (the patches/ directory).
+
+  Other patches under patches/ carry the license of the crate they modify:
+
+    - patches/gpui@0.2.2.patch and the gpui_* patches  (Apache-2.0)
+    - patches/zed-font-kit@0.14.1-zed.patch            (MIT OR Apache-2.0)
 
 The following tools are invoked as separate processes and are not bundled or
 distributed with this project:

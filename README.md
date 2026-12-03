@@ -63,7 +63,7 @@ macOS only (Apple Silicon). The old Electron app is in the git history. Bug repo
 
 ## License
 
-[MIT](./LICENSE). Attribution is in [NOTICE](./NOTICE).
+[MIT](./LICENSE). Attribution is in [NOTICE](./NOTICE). The Servo and Stylo patches under `patches/` modify MPL-2.0 files and stay under MPL-2.0, not MIT. Third-party licenses for the shipped binary are in [THIRD_PARTY_LICENSES.html](./THIRD_PARTY_LICENSES.html).
 
 ## Responsible use
 
