@@ -10,6 +10,8 @@ rever-tools-api = { path = "../rever-tools-api" }
 rever-core = { path = "../rever-core" }
 # The one send path, plus request-spec building — carries the scope/fence net.
 rever-tools-http = { path = "../rever-tools-http" }
+# graphql_probe reuses graphql_introspect's query and schema extraction.
+rever-tools-inspect = { path = "../rever-tools-inspect" }
 rever-scope = { path = "../rever-scope" }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: tool output lists keys in the order the TypeScript wrote them.
@@ -20,8 +22,13 @@ regex = "1"
 percent-encoding = "2"
 # path_write_probe: URL / URLSearchParams rewriting (the TS used `new URL`).
 url = "2"
-# pickle_gadget: base64 encoding of the payload bytes.
+# pickle_gadget base64 payload bytes; jwt_probe base64url signature bytes.
 base64 = "0.22"
+# jwt_probe: reuse the token decoder (base64url header/payload + JSON parse).
+rever-analysis = { path = "../rever-analysis" }
+# jwt_probe: offline HMAC check of HS* signatures against a tiny built-in list.
+hmac = "0.12"
+sha2 = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }

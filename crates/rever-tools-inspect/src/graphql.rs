@@ -15,7 +15,62 @@ use crate::js::{
 };
 use crate::traffic;
 
-const INTROSPECTION_QUERY: &str = "query IntrospectionQuery { __schema { queryType { name } mutationType { name } types { kind name fields { name args { name } type { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } } } }";
+pub const INTROSPECTION_QUERY: &str = "query IntrospectionQuery { __schema { queryType { name } mutationType { name } types { kind name fields { name args { name } type { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } } } }";
+
+/// One user type of an introspection response: its `kind`, `name` and the names
+/// of its fields. A clean, structured view of `data.__schema.types` for callers
+/// that need the schema's shape (e.g. `graphql_probe`'s recon), rather than the
+/// quirk-faithful SDL text `graphql_introspect` builds for its own output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntrospectedType {
+    pub kind: String,
+    pub name: String,
+    pub fields: Vec<String>,
+}
+
+/// The user types of a GraphQL introspection response body, or `None` when the
+/// body carries no `data.__schema.types` array (introspection disabled or the
+/// response was not an introspection result). An empty vector means
+/// introspection is enabled but exposed no user types, so `Some(_)` is the
+/// "introspection enabled" signal. `__`-prefixed meta types are left out.
+pub fn introspection_types(body: &str) -> Option<Vec<IntrospectedType>> {
+    let json: Value = serde_json::from_str(body).ok()?;
+    let types = json
+        .get("data")?
+        .get("__schema")?
+        .get("types")?
+        .as_array()?;
+    let mut out = Vec::new();
+    for entry in types {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if name.starts_with("__") {
+            continue;
+        }
+        let fields = entry
+            .get("fields")
+            .and_then(Value::as_array)
+            .map(|fields| {
+                fields
+                    .iter()
+                    .filter_map(|field| field.get("name").and_then(Value::as_str))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(IntrospectedType {
+            kind: entry
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            name: name.to_owned(),
+            fields,
+        });
+    }
+    Some(out)
+}
 
 /// The request headers of a captured request worth replaying for auth.
 const REUSED_HEADERS: [&str; 4] = ["authorization", "cookie", "x-api-key", "x-auth-token"];
@@ -328,6 +383,50 @@ mod tests {
 
     fn type_ref(kind: &str, name: Option<&str>, of_type: Value) -> Value {
         json!({ "kind": kind, "name": name, "ofType": of_type })
+    }
+
+    #[test]
+    fn introspection_types_extracts_user_types_and_field_names() {
+        let body = json!({ "data": { "__schema": { "types": [
+            { "kind": "OBJECT", "name": "Query", "fields": [
+                { "name": "user" }, { "name": "users" }
+            ] },
+            { "kind": "OBJECT", "name": "User", "fields": [
+                { "name": "id" }, { "name": "email" }
+            ] },
+            // Meta types and nameless entries are left out.
+            { "kind": "OBJECT", "name": "__Type", "fields": [{ "name": "x" }] },
+            { "kind": "SCALAR", "name": "String" },
+            { "kind": "OBJECT" }
+        ] } } })
+        .to_string();
+        let types = introspection_types(&body).expect("enabled");
+        assert_eq!(types.len(), 3);
+        assert_eq!(types[0].name, "Query");
+        assert_eq!(types[0].fields, ["user", "users"]);
+        assert_eq!(types[1].fields, ["id", "email"]);
+        // A type with no fields array yields an empty field list, not an error.
+        assert_eq!(types[2].name, "String");
+        assert!(types[2].fields.is_empty());
+    }
+
+    #[test]
+    fn introspection_types_is_none_when_schema_absent() {
+        for body in [
+            "not json",
+            "{}",
+            r#"{"data":null}"#,
+            r#"{"data":{"__schema":null}}"#,
+            r#"{"data":{"__schema":{"types":"nope"}}}"#,
+            r#"{"errors":[{"message":"introspection disabled"}]}"#,
+        ] {
+            assert!(introspection_types(body).is_none(), "{body}");
+        }
+        // An empty types array still means introspection is enabled.
+        assert_eq!(
+            introspection_types(r#"{"data":{"__schema":{"types":[]}}}"#),
+            Some(Vec::new())
+        );
     }
 
     #[test]

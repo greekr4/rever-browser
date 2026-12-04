@@ -9,6 +9,10 @@
 use rever_tools_api::tool::ToolRegistry;
 use serde_json::{Value, json};
 
+/// The narrow GraphQL-endpoint matcher, so the scan attaches `graphql_probe`
+/// only to real GraphQL endpoints.
+pub use graphql::is_graphql_endpoint;
+
 /// The narrow attach matcher for `race_probe`, used by the scan engine to wire
 /// the probe only to single-use state-changing endpoints.
 pub use race::is_race_sensitive;
@@ -16,9 +20,13 @@ pub use race::is_race_sensitive;
 mod args;
 mod cmd;
 mod common;
+mod cors;
 mod crlf;
+mod graphql;
 mod idor;
+mod jwt;
 mod nosqli;
+mod oauth;
 mod path;
 mod path_write;
 mod payload;
@@ -43,7 +51,15 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(idor::NoauthProbe);
     registry.register(idor::RedteamAltSessionSet);
     registry.register(idor::IdorProbe);
+    registry.register(cors::CorsProbe);
+    registry.register(jwt::JwtProbe);
+    registry.register(graphql::GraphqlProbe);
+    registry.register(oauth::OauthProbe);
 }
+
+/// Whether a request is an OAuth2 / OIDC endpoint, so the scan attaches
+/// `oauth_probe` to it and only it. Narrow by design (see [`oauth`]).
+pub use oauth::is_oauth_endpoint;
 
 /// The JSON Schema the MCP SDK derives from a zod shape.
 pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
