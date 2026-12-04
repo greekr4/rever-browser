@@ -13,6 +13,7 @@ mod args;
 mod cmd;
 mod common;
 mod crlf;
+mod host_header;
 mod idor;
 mod nosqli;
 mod path;
@@ -34,6 +35,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(path::LfiProbe);
     registry.register(path_write::PathWriteProbe);
     registry.register(pickle::PickleGadget);
+    registry.register(host_header::HostHeaderProbe);
     registry.register(idor::NoauthProbe);
     registry.register(idor::RedteamAltSessionSet);
     registry.register(idor::IdorProbe);
