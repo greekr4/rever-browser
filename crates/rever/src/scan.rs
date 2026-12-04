@@ -226,6 +226,28 @@ fn body_params(body: &str) -> Vec<String> {
 /// The probes a machine can run for one endpoint, each once: the checks whose tool
 /// takes a captured request and a parameter and says yes or no. A file path, a URL
 /// and a stored write need judgement and stay with a model session.
+/// A `eyJ…`-shaped 3-segment JWT anywhere in `text` (the header segment starts
+/// with the base64url of `{"`). The signature segment may be empty (alg:none).
+fn contains_jwt(text: &str) -> bool {
+    text.match_indices("eyJ").any(|(at, _)| {
+        let token = text[at..]
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
+            .next()
+            .unwrap_or("");
+        let mut segs = token.split('.');
+        matches!(
+            (segs.next(), segs.next(), segs.next(), segs.next()),
+            (Some(header), Some(payload), Some(_), None) if header.len() >= 3 && !payload.is_empty()
+        )
+    })
+}
+
+/// Whether the request carries a JWT the machine can analyze offline: an
+/// `Authorization: Bearer eyJ…` header, or an `eyJ…` token in the URL or body.
+fn request_has_jwt(url: &str, body: Option<&str>, authorization: Option<&str>) -> bool {
+    contains_jwt(url) || body.is_some_and(contains_jwt) || authorization.is_some_and(contains_jwt)
+}
+
 pub fn probes_for(
     endpoint: &str,
     method: &str,
@@ -233,6 +255,7 @@ pub fn probes_for(
     request_id: &str,
     body: Option<&str>,
     cors_relevant: bool,
+    authorization: Option<&str>,
 ) -> Vec<Probe> {
     let mut probes = Vec::new();
     let mut add = |tool: &'static str, args: Value, check: &'static str| {
@@ -261,6 +284,10 @@ pub fn probes_for(
     // same-origin-only endpoints stay clear and the invariant tests hold.
     if cors_relevant {
         add("cors_probe", with(None), "cors");
+    }
+    // Only where a token is actually present, so token-less endpoints stay clear.
+    if request_has_jwt(url, body, authorization) {
+        add("jwt_probe", with(None), "jwt");
     }
     let query = query_pairs(url)
         .into_iter()
@@ -501,6 +528,9 @@ pub struct CapturedRequest {
     /// one: the narrow signal that the endpoint participates in CORS, so
     /// `cors_probe` attaches only where a cross-origin grant is in play.
     pub response_acao: Option<String>,
+    /// The `Authorization` header value, for spotting a Bearer JWT the URL and
+    /// body cannot show.
+    pub authorization: Option<String>,
 }
 
 impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
@@ -516,6 +546,12 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
                 headers
                     .iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case("access-control-allow-origin"))
+                    .map(|(_, value)| value.clone())
+            }),
+            authorization: request.request_headers.as_ref().and_then(|headers| {
+                headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
                     .map(|(_, value)| value.clone())
             }),
         }
@@ -673,6 +709,12 @@ const CHECKS: &[VulnCheck] = &[
         severity: "high",
         check: "파일/경로 파라미터가 § 마커로 지정되면 lfi_probe 로 경로 traversal 을 1회 확인한다.",
     },
+    VulnCheck {
+        id: "jwt",
+        owasp: "WSTG-SESS:JWT Weaknesses",
+        severity: "high",
+        check: "요청이 Authorization Bearer 나 바디에 JWT(eyJ 로 시작하는 3분절 토큰)를 담고 있으면 jwt_probe({ requestId }) 를 1회 실행한다. 캡처된 토큰을 오프라인으로만 분석하고 아무것도 전송하지 않으므로 loopback/lab 게이트와 무관하게 동작한다. alg 가 none 이거나 비어 있으면 서명 스트리핑 critical, HS256 계열은 내장 약한 시크릿 사전으로 오프라인 HMAC 검사를 하고 하나라도 맞으면 시크릿 복구 critical 로 확정한다. kid 경로 traversal 과 jku/x5u 외부 키 URL 과 내장 jwk 헤더와 exp 누락이나 과도하게 긴 수명과 민감한 클레임도 함께 보고한다.",
+    },
 ];
 
 fn is_url_param(name: &str) -> bool {
@@ -812,7 +854,7 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 9] = [
+const MACHINE_CHECKS: [&str; 10] = [
     "broken_auth",
     "idor",
     "xss",
@@ -824,6 +866,8 @@ const MACHINE_CHECKS: [&str; 9] = [
     // cors_probe is deterministic (header evaluation + one confirm send), so the
     // machine runs it, not a model.
     "cors",
+    // jwt_probe is deterministic and offline, so the machine runs it, not a model.
+    "jwt",
 ];
 
 /// Whether an endpoint has a check that needs judgement (a file path, a URL or a
@@ -1987,8 +2031,19 @@ impl ScanRun {
                     let cors_relevant = captures_of(method, url, captured)
                         .first()
                         .is_some_and(|request| request.response_acao.is_some());
+                    let authorization = captures_of(method, url, captured)
+                        .first()
+                        .and_then(|request| request.authorization.as_deref());
                     let from = all.len();
-                    all.extend(probes_for(endpoint, method, url, id, body, cors_relevant));
+                    all.extend(probes_for(
+                        endpoint,
+                        method,
+                        url,
+                        id,
+                        body,
+                        cors_relevant,
+                        authorization,
+                    ));
                     ProbePlan {
                         endpoint: endpoint.clone(),
                         indices: (from..all.len()).collect(),
@@ -2147,6 +2202,7 @@ mod tests {
             resource_type: "XHR".to_owned(),
             body: None,
             response_acao: None,
+            authorization: None,
         }
     }
 
@@ -2266,6 +2322,7 @@ mod tests {
             "r1",
             None,
             false,
+            None,
         );
         // No body, so nothing to inject a template into; a cache-busting name is no parameter.
         assert_eq!(
@@ -2294,6 +2351,7 @@ mod tests {
             "r2",
             Some(r#"{"username":"a","password":"b"}"#),
             false,
+            None,
         );
         assert_eq!(
             post.iter().map(|probe| probe.check).collect::<Vec<_>>(),
@@ -2321,6 +2379,7 @@ mod tests {
             "r3",
             Some("note=hi&status=open"),
             false,
+            None,
         );
         assert!(form.iter().any(|probe| probe.tool == "idor_probe"));
         assert_eq!(form[3].args, json!({ "requestId": "r3", "param": "note" }));
@@ -2344,6 +2403,7 @@ mod tests {
             "r1",
             None,
             true,
+            None,
         );
         assert!(has("cors_probe", &with_cors));
 
@@ -2356,9 +2416,64 @@ mod tests {
             "r2",
             None,
             false,
+            None,
         );
         assert!(!has("cors_probe", &no_cors));
         assert!(!needs_model_probe("GET", "http://a.test/api/me"));
+    }
+
+    #[test]
+    fn jwt_probe_attaches_only_when_a_token_is_present() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sig";
+        let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
+
+        // A Bearer header carries the JWT the URL and body cannot show.
+        let bearer = probes_for(
+            "GET http://a.test/api/orders?id=1",
+            "GET",
+            "http://a.test/api/orders?id=1",
+            "r1",
+            None,
+            false,
+            Some(&format!("Bearer {jwt}")),
+        );
+        assert!(has("jwt_probe", &bearer));
+        // A token in the URL (an access_token query) is caught too.
+        let in_url = probes_for(
+            &format!("GET http://a.test/cb?access_token={jwt}"),
+            "GET",
+            &format!("http://a.test/cb?access_token={jwt}"),
+            "r2",
+            None,
+            false,
+            None,
+        );
+        assert!(has("jwt_probe", &in_url));
+        // A token in the body is caught.
+        let in_body = probes_for(
+            "POST http://a.test/api/session",
+            "POST",
+            "http://a.test/api/session",
+            "r3",
+            Some(&format!("{{\"token\":\"{jwt}\"}}")),
+            false,
+            None,
+        );
+        assert!(has("jwt_probe", &in_body));
+
+        // No token anywhere: no jwt_probe, and the invariant at the needs_model_probe
+        // test holds because jwt is a machine check.
+        let none = probes_for(
+            "GET http://a.test/api/orders?id=1",
+            "GET",
+            "http://a.test/api/orders?id=1",
+            "r4",
+            None,
+            false,
+            Some("Basic dXNlcjpwYXNz"),
+        );
+        assert!(!has("jwt_probe", &none));
+        assert!(!needs_model_probe("GET", "http://a.test/api/orders?id=1"));
     }
 
     #[test]
@@ -2989,6 +3104,7 @@ mod tests {
             resource_type: "XHR".to_owned(),
             body: None,
             response_acao: None,
+            authorization: None,
         }
     }
 

@@ -31,9 +31,13 @@ distributed with this project:
 
 Methodology references
 
-  The cors_probe Red Team tool implements its own Rust. Its checklist of CORS
-  techniques (origin reflection with credentials, null-origin trust, the
-  wildcard-cannot-combine-with-credentials rule) is adapted from:
+  Several Red Team tools implement their own Rust. Their checklists of
+  techniques are adapted from Claude-BugHunter:
 
-    - CORS testing methodology adapted from Claude-BugHunter (CC-BY-4.0),
+    - jwt_probe: alg:none, HS/RS key confusion, kid/jku/x5u/jwk header
+      injection, weak HMAC secret, expiry and sensitive-claim checks.
+    - cors_probe: origin reflection with credentials, null-origin trust, the
+      wildcard-cannot-combine-with-credentials rule.
+
+    - testing methodology adapted from Claude-BugHunter (CC-BY-4.0),
       github.com/elementalsouls/Claude-BugHunter
