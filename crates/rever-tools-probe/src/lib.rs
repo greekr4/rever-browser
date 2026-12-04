@@ -35,6 +35,7 @@ mod payload;
 mod pickle;
 mod race;
 mod sqli;
+mod ssrf;
 mod ssti;
 
 /// Registers every tool of this crate, in the order `buildMcpServer` does.
@@ -59,11 +60,16 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(graphql::GraphqlProbe);
     registry.register(oauth::OauthProbe);
     registry.register(open_redirect::OpenRedirectProbe);
+    registry.register(ssrf::SsrfProbe);
 }
 
 /// Whether a request is an OAuth2 / OIDC endpoint, so the scan attaches
 /// `oauth_probe` to it and only it. Narrow by design (see [`oauth`]).
 pub use oauth::is_oauth_endpoint;
+
+/// SSRF matcher helpers the scan uses to attach `ssrf_probe` narrowly: a
+/// URL-bearing parameter name whose value is a server-fetched URL (see [`ssrf`]).
+pub use ssrf::{is_ssrf_param, looks_like_url_value, ssrf_url_params};
 
 /// The JSON Schema the MCP SDK derives from a zod shape.
 pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
