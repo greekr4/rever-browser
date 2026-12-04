@@ -28,3 +28,12 @@ distributed with this project:
   - @agentclientprotocol/claude-agent-acp (Apache-2.0)
   - @agentclientprotocol/codex-acp (Apache-2.0)
   - webcrack (MIT)
+
+Methodology references
+
+  The jwt_probe Red Team tool implements its own Rust. Its checklist of JWT
+  techniques (alg:none, HS/RS key confusion, kid/jku/x5u/jwk header injection,
+  weak HMAC secret, expiry and sensitive-claim checks) is adapted from:
+
+    - JWT testing methodology adapted from Claude-BugHunter (CC-BY-4.0),
+      github.com/elementalsouls/Claude-BugHunter

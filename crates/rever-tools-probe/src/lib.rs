@@ -14,6 +14,7 @@ mod cmd;
 mod common;
 mod crlf;
 mod idor;
+mod jwt;
 mod nosqli;
 mod path;
 mod path_write;
@@ -37,6 +38,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(idor::NoauthProbe);
     registry.register(idor::RedteamAltSessionSet);
     registry.register(idor::IdorProbe);
+    registry.register(jwt::JwtProbe);
 }
 
 /// The JSON Schema the MCP SDK derives from a zod shape.
