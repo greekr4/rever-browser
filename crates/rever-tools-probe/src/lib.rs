@@ -23,6 +23,7 @@ mod common;
 mod cors;
 mod crlf;
 mod graphql;
+mod host_header;
 mod idor;
 mod jwt;
 mod nosqli;
@@ -49,6 +50,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(path_write::PathWriteProbe);
     registry.register(pickle::PickleGadget);
     registry.register(race::RaceProbe);
+    registry.register(host_header::HostHeaderProbe);
     registry.register(idor::NoauthProbe);
     registry.register(idor::RedteamAltSessionSet);
     registry.register(idor::IdorProbe);

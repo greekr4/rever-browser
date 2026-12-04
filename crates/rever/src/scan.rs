@@ -303,6 +303,10 @@ pub fn probes_for(
     if rever_tools_probe::is_race_sensitive(method, url, body) {
         add("race_probe", with(None), "race");
     }
+    // Only auth/reset-style endpoints, where a poisoned Host reaches a reset link.
+    if is_auth_endpoint(url) {
+        add("host_header_probe", with(None), "host_header");
+    }
     let query = query_pairs(url)
         .into_iter()
         .map(|(name, _)| name)
@@ -759,7 +763,23 @@ const CHECKS: &[VulnCheck] = &[
         severity: "high",
         check: "쿠폰·잔액이체·투표·한정구매처럼 1회만 적용돼야 하는 상태변경 엔드포인트면 race_probe({ requestId }) 를 1회 실행한다. 같은 요청을 동시에 여러 번 발사해 2xx 성공이 2건 이상이면 TOCTOU 경쟁 확정(high/critical 후보). 동시발사는 loopback/lab 타겟에서만 작동하고 운영 타겟이면 전송 없이 미검증으로 기록한다.",
     },
+    VulnCheck {
+        id: "host_header",
+        owasp: "WSTG-CONF:Host Header Injection",
+        severity: "high",
+        check: "host_header_probe({ requestId }) 를 1회 실행한다. 캡처 응답에서 요청 호스트가 Location/절대 URL/재설정 링크로 반영되는지 보고, loopback/lab 에서는 X-Forwarded-Host: evil.example 와 Host: evil.example 변형을 raw 소켓으로 1회씩 재생한다. 공격자 호스트가 비밀번호 재설정류 URL 로 반영되면 리셋 링크 포이즈닝(high), 일반 반영이면 medium 로 finding_add 한다.",
+    },
 ];
+
+/// Whether an endpoint looks auth / reset-related by its path: the narrow matcher
+/// for `host_header`. A reset / login / verify flow is where a reflected Host
+/// becomes reset-link poisoning or account takeover.
+fn is_auth_endpoint(url: &str) -> bool {
+    let path = path_of(url).to_ascii_lowercase();
+    ["login", "reset", "forgot", "password", "account", "verify"]
+        .iter()
+        .any(|keyword| path.contains(keyword))
+}
 
 fn is_url_param(name: &str) -> bool {
     matches!(
@@ -899,6 +919,9 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
     if rever_tools_probe::is_race_sensitive(method, url, None) {
         push(&mut picked, "race");
     }
+    if is_auth_endpoint(url) {
+        push(&mut picked, "host_header");
+    }
     if reflectable {
         for id in ["xss", "ssti", "cmdi", "sqli", "nosqli"] {
             push(&mut picked, id);
@@ -929,7 +952,7 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 14] = [
+const MACHINE_CHECKS: [&str; 15] = [
     "broken_auth",
     "idor",
     "xss",
@@ -952,6 +975,8 @@ const MACHINE_CHECKS: [&str; 14] = [
     "race",
     // open_redirect_probe is deterministic (one raw replay per redirect param).
     "open_redirect",
+    // host_header_probe is deterministic (narrow auth-endpoint match), machine-run.
+    "host_header",
 ];
 
 /// Whether an endpoint has a check that needs judgement (a file path, a URL or a
@@ -2446,6 +2471,8 @@ mod tests {
             post.iter().map(|probe| probe.check).collect::<Vec<_>>(),
             [
                 "broken_auth",
+                // an auth endpoint (login): the host-header probe runs too.
+                "host_header",
                 "xss",
                 "crlf",
                 "ssti",
@@ -2770,6 +2797,65 @@ mod tests {
         // url-like one (so no model-only ssrf) needs no model probe.
         assert!(MACHINE_CHECKS.contains(&"open_redirect"));
         assert!(!needs_model_probe("GET", "http://a.test/go?u=/home"));
+    }
+
+    #[test]
+    fn host_header_attaches_only_to_auth_reset_endpoints() {
+        // Attaches to login / reset / forgot / password / account / verify paths.
+        for url in [
+            "http://a.test/api/login",
+            "http://a.test/auth/password/reset",
+            "http://a.test/forgot-password",
+            "http://a.test/account/verify?token=1",
+        ] {
+            assert!(is_auth_endpoint(url), "{url}");
+            assert!(
+                checks_for("POST", url)
+                    .iter()
+                    .any(|c| c.id == "host_header"),
+                "{url}"
+            );
+            assert!(
+                probes_for(
+                    &format!("POST {url}"),
+                    "POST",
+                    url,
+                    "r1",
+                    None,
+                    false,
+                    None,
+                    false
+                )
+                .iter()
+                .any(|p| p.tool == "host_header_probe"),
+                "{url}"
+            );
+        }
+        // Not on an unrelated endpoint.
+        let url = "http://a.test/api/orders?id=1";
+        assert!(!is_auth_endpoint(url));
+        assert!(!checks_for("GET", url).iter().any(|c| c.id == "host_header"));
+        assert!(
+            !probes_for(
+                &format!("GET {url}"),
+                "GET",
+                url,
+                "r1",
+                None,
+                false,
+                None,
+                false
+            )
+            .iter()
+            .any(|p| p.tool == "host_header_probe")
+        );
+        // host_header is a machine check, so attaching it does not force a model
+        // probe: an auth GET with no judged check stays machine-only.
+        assert!(MACHINE_CHECKS.contains(&"host_header"));
+        assert!(!needs_model_probe(
+            "GET",
+            "http://a.test/account/verify?id=1"
+        ));
     }
 
     #[test]
