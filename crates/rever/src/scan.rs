@@ -277,6 +277,12 @@ pub fn probes_for(
         }
         args
     };
+    // A WebSocket handshake gets only websocket_probe: the generic request probes
+    // below do not apply to an upgrade, and this keeps the attach narrow.
+    if rever_tools_probe::is_websocket_handshake(url) {
+        add("websocket_probe", with(None), "websocket");
+        return probes;
+    }
     add("noauth_probe", with(None), "broken_auth");
     if has_id_param(url) {
         add("idor_probe", with(None), "idor");
@@ -397,7 +403,10 @@ pub fn api_endpoints(captured: &[CapturedRequest], site: &str, cap: usize) -> Ve
     };
     for request in captured {
         let is_api = matches!(request.resource_type.as_str(), "XHR" | "Fetch")
-            || (request.resource_type == "Document" && request.url.contains('?'));
+            || (request.resource_type == "Document" && request.url.contains('?'))
+            // A WebSocket handshake is an endpoint worth probing: websocket_probe
+            // reads it offline and (loopback / lab) tries one cross-origin upgrade.
+            || request.resource_type == "WebSocket";
         if !is_api || scope_key(&request.url).as_deref() != Some(site) {
             continue;
         }
@@ -769,6 +778,12 @@ const CHECKS: &[VulnCheck] = &[
         severity: "high",
         check: "host_header_probe({ requestId }) 를 1회 실행한다. 캡처 응답에서 요청 호스트가 Location/절대 URL/재설정 링크로 반영되는지 보고, loopback/lab 에서는 X-Forwarded-Host: evil.example 와 Host: evil.example 변형을 raw 소켓으로 1회씩 재생한다. 공격자 호스트가 비밀번호 재설정류 URL 로 반영되면 리셋 링크 포이즈닝(high), 일반 반영이면 medium 로 finding_add 한다.",
     },
+    VulnCheck {
+        id: "websocket",
+        owasp: "WSTG-CLNT:WebSocket (CSWSH)",
+        severity: "high",
+        check: "WebSocket 핸드셰이크(ws:// 또는 wss:// 엔드포인트)면 websocket_probe({ requestId }) 를 1회 실행한다. 캡처된 핸드셰이크를 오프라인으로 읽어 판정한다. 자격증명 쿠키가 붙은 핸드셰이크가 교차 사이트 또는 없는 Origin 으로도 101 로 완료되어 Origin 검증 흔적이 없으면 교차 사이트 WebSocket 하이재킹(CSWSH) 후보(high), 쿠키나 토큰을 평문 ws:// 로 보내면 medium, URL 쿼리에 인증 토큰이 들어 있으면 medium 이다. loopback/lab 타겟이면 교차 사이트 Origin 과 캡처 쿠키로 업그레이드를 1회 보내 서버가 101 로 완료하면 CSWSH 를 확정(vulnerable:true)한다. 한 번의 전송은 다른 액티브 프로브와 같은 capture-not-send 펜스를 지난다. 엔드포인트로 중복을 제거한다. 기법은 Claude-BugHunter(CC-BY-4.0)에서 가져왔다.",
+    },
 ];
 
 /// Whether an endpoint looks auth / reset-related by its path: the narrow matcher
@@ -910,6 +925,11 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
             picked.push(check);
         }
     };
+    // A WebSocket handshake gets only the websocket check (see probes_for).
+    if rever_tools_probe::is_websocket_handshake(url) {
+        push(&mut picked, "websocket");
+        return picked;
+    }
     push(&mut picked, "broken_auth");
     if has_id_param(url) {
         push(&mut picked, "idor");
@@ -952,7 +972,7 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 15] = [
+const MACHINE_CHECKS: [&str; 16] = [
     "broken_auth",
     "idor",
     "xss",
@@ -977,6 +997,9 @@ const MACHINE_CHECKS: [&str; 15] = [
     "open_redirect",
     // host_header_probe is deterministic (narrow auth-endpoint match), machine-run.
     "host_header",
+    // websocket_probe is deterministic (offline handshake analysis + one gated
+    // cross-origin upgrade), so the machine runs it, not a model.
+    "websocket",
 ];
 
 /// Whether an endpoint has a check that needs judgement (a file path, a URL or a
@@ -2856,6 +2879,56 @@ mod tests {
             "GET",
             "http://a.test/account/verify?id=1"
         ));
+    }
+
+    #[test]
+    fn websocket_attaches_only_to_ws_handshakes_and_is_the_only_probe() {
+        let ws = "wss://a.test/socket";
+        // A WebSocket handshake gets websocket_probe, and only that.
+        let probes = probes_for(
+            &format!("GET {ws}"),
+            "GET",
+            ws,
+            "r1",
+            None,
+            false,
+            None,
+            false,
+        );
+        assert_eq!(probes.len(), 1, "only websocket_probe on a WS handshake");
+        assert_eq!(probes[0].tool, "websocket_probe");
+        assert!(checks_for("GET", ws).iter().any(|c| c.id == "websocket"));
+        // Not on a plain HTTP endpoint, which never gets a websocket check.
+        let http = "https://a.test/socket";
+        assert!(
+            !probes_for(
+                &format!("GET {http}"),
+                "GET",
+                http,
+                "r1",
+                None,
+                false,
+                None,
+                false
+            )
+            .iter()
+            .any(|p| p.tool == "websocket_probe")
+        );
+        assert!(!checks_for("GET", http).iter().any(|c| c.id == "websocket"));
+        // websocket is a machine check, so a WS handshake needs no model probe.
+        assert!(MACHINE_CHECKS.contains(&"websocket"));
+        assert!(!needs_model_probe("GET", ws));
+    }
+
+    #[test]
+    fn api_endpoints_include_a_websocket_handshake() {
+        let site = scope_key("https://shop.example.test/a").unwrap();
+        let mut ws = api_call("r1", "GET", "wss://shop.example.test/socket", Some(101));
+        ws.resource_type = "WebSocket".to_owned();
+        assert_eq!(
+            api_endpoints(&[ws], &site, 30),
+            ["GET wss://shop.example.test/socket"]
+        );
     }
 
     #[test]
