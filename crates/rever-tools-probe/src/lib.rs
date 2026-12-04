@@ -27,6 +27,7 @@ mod idor;
 mod jwt;
 mod nosqli;
 mod oauth;
+mod open_redirect;
 mod path;
 mod path_write;
 mod payload;
@@ -55,6 +56,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(jwt::JwtProbe);
     registry.register(graphql::GraphqlProbe);
     registry.register(oauth::OauthProbe);
+    registry.register(open_redirect::OpenRedirectProbe);
 }
 
 /// Whether a request is an OAuth2 / OIDC endpoint, so the scan attaches

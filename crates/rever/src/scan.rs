@@ -326,6 +326,9 @@ pub fn probes_for(
         ] {
             add(tool, with(Some(&param)), check);
         }
+        if is_redirect_param(&param) {
+            add("open_redirect_probe", with(Some(&param)), "open_redirect");
+        }
     }
     for param in form {
         for (tool, check) in [
@@ -337,6 +340,9 @@ pub fn probes_for(
             ("cmd_probe", "cmdi"),
         ] {
             add(tool, with(Some(&param)), check);
+        }
+        if is_redirect_param(&param) {
+            add("open_redirect_probe", with(Some(&param)), "open_redirect");
         }
     }
     probes
@@ -724,6 +730,12 @@ const CHECKS: &[VulnCheck] = &[
         check: "응답에 Access-Control-Allow-Origin 헤더가 있던 엔드포인트면 cors_probe({ requestId }) 를 1회 실행한다. 캡처된 응답 헤더를 오프라인으로 먼저 판정하고(특정 비자기 오리진 반영, null 오리진, 자격증명과 함께 온 와일드카드), 이어서 조작한 공격자 Origin 으로 요청을 1회만 보내 임의 오리진이 ACAO 에 반영되고 ACAC 가 true 인지 확인한다. 임의 오리진 반영에 자격증명까지 허용되면 자격증명 크로스 오리진 읽기로 high 확정이다. 한 번의 전송은 다른 액티브 프로브와 같은 capture-not-send 펜스를 지나므로 loopback/lab 이 아니면 상태 변경 요청은 전송되지 않고 기록만 된다.",
     },
     VulnCheck {
+        id: "open_redirect",
+        owasp: "WSTG-CLNT:Open Redirect",
+        severity: "medium",
+        check: "리다이렉트 류 파라미터(url/next/return/returnUrl/redirect/redirect_uri/callback/dest/continue/u)면 open_redirect_probe({ requestId, param }) 를 1회 실행한다. 파라미터를 공격자 출처로 바꿔 raw 소켓으로 1회 재생해(리다이렉트를 따라가지 않아 브라우저가 실제로 외부로 가지 않고 Location 이 그대로 보인다) 응답의 3xx Location 또는 meta refresh 또는 JS location 할당이 외부 출처로 보내면 vulnerable:true 로 오픈리다이렉트 확정: finding_add 로 medium 보고(피싱, 그리고 이 경로가 code/token 을 실으면 OAuth 토큰 탈취 연계). 값이 반사되기만 하고 외부로 따라가지는 않으면 candidate 로만 두고 확정하지 않는다. (endpoint, param) 로 중복을 제거한다.",
+    },
+    VulnCheck {
         id: "lfi",
         owasp: "WSTG-ATHZ:LFI/Path Traversal",
         severity: "high",
@@ -777,6 +789,26 @@ fn is_url_param(name: &str) -> bool {
             | "page"
             | "load"
             | "src"
+    )
+}
+
+/// Redirect-like parameter names (narrower than `is_url_param`): only the ones
+/// that carry a post-action navigation target, so the open-redirect matcher
+/// attaches to a redirect flow and not to every URL-shaped parameter.
+fn is_redirect_param(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "url"
+            | "next"
+            | "return"
+            | "returnurl"
+            | "returnto"
+            | "redirect"
+            | "redirect_uri"
+            | "callback"
+            | "dest"
+            | "continue"
+            | "u"
     )
 }
 
@@ -881,6 +913,9 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
     if names.iter().any(|name| is_url_param(name)) {
         push(&mut picked, "ssrf");
     }
+    if names.iter().any(|name| is_redirect_param(name)) {
+        push(&mut picked, "open_redirect");
+    }
     if names.iter().any(|name| is_file_param(name))
         || path_names.iter().any(|seg| is_file_param(seg))
     {
@@ -894,7 +929,7 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 13] = [
+const MACHINE_CHECKS: [&str; 14] = [
     "broken_auth",
     "idor",
     "xss",
@@ -915,6 +950,8 @@ const MACHINE_CHECKS: [&str; 13] = [
     "oauth",
     // race_probe is deterministic (narrow endpoint match), so the machine runs it.
     "race",
+    // open_redirect_probe is deterministic (one raw replay per redirect param).
+    "open_redirect",
 ];
 
 /// Whether an endpoint has a check that needs judgement (a file path, a URL or a
@@ -2673,6 +2710,66 @@ mod tests {
         // machine check, so it never forces a model probe on its own.
         assert!(checklist_for("POST", "http://a.test/api/wallet/transfer").contains("race"));
         assert!(MACHINE_CHECKS.contains(&"race"));
+    }
+
+    #[test]
+    fn open_redirect_probe_attaches_only_to_redirect_params() {
+        // A redirect-like query parameter gets the probe; a plain one does not.
+        let probes = probes_for(
+            "GET http://a.test/login?next=/home&q=x",
+            "GET",
+            "http://a.test/login?next=/home&q=x",
+            "r1",
+            None,
+            false,
+            None,
+            false,
+        );
+        let open_redirect: Vec<&Value> = probes
+            .iter()
+            .filter(|probe| probe.tool == "open_redirect_probe")
+            .map(|probe| &probe.args)
+            .collect();
+        assert_eq!(
+            open_redirect,
+            [&json!({ "requestId": "r1", "param": "next" })]
+        );
+        // A redirect-like field in a form body is covered too.
+        let form = probes_for(
+            "POST http://a.test/login",
+            "POST",
+            "http://a.test/login",
+            "r2",
+            Some("return=/a&user=bob"),
+            false,
+            None,
+            false,
+        );
+        assert!(form.iter().any(|probe| probe.tool == "open_redirect_probe"
+            && probe.args == json!({ "requestId": "r2", "param": "return" })));
+        // No redirect-like parameter: the probe is never attached.
+        let none = probes_for(
+            "GET http://a.test/items?q=1&id=2",
+            "GET",
+            "http://a.test/items?q=1&id=2",
+            "r3",
+            None,
+            false,
+            None,
+            false,
+        );
+        assert!(none.iter().all(|probe| probe.tool != "open_redirect_probe"));
+    }
+
+    #[test]
+    fn open_redirect_is_a_machine_check_that_does_not_force_a_model_probe() {
+        // The checklist lists it for a redirect parameter, with medium severity.
+        let list = checklist_for("GET", "http://a.test/login?next=/home");
+        assert!(list.contains("open_redirect"), "{list}");
+        // It is machine-run: a redirect parameter that is not also a broader
+        // url-like one (so no model-only ssrf) needs no model probe.
+        assert!(MACHINE_CHECKS.contains(&"open_redirect"));
+        assert!(!needs_model_probe("GET", "http://a.test/go?u=/home"));
     }
 
     #[test]

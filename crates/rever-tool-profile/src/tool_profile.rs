@@ -242,6 +242,8 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("jwt_probe", PROBE),
     ("noauth_probe", PROBE),
     ("race_probe", PROBE),
+    // Added in Rust (not in the TypeScript tool-buckets snapshot).
+    ("open_redirect_probe", PROBE),
     ("path_write_probe", PROBE),
     ("grpc_call", PROBE),
     ("pickle_gadget", PROBE),
@@ -531,12 +533,13 @@ mod tests {
     /// an error or does nothing here, so offering it only burns the agent's
     /// turns. They stay registered for external clients.
     /// Tools this build adds: the TypeScript app never had them.
-    const ADDED_IN_RUST: [&str; 6] = [
+    const ADDED_IN_RUST: [&str; 7] = [
         "cors_probe",
         "jwt_probe",
         "graphql_probe",
         "oauth_probe",
         "race_probe",
+        "open_redirect_probe",
         "run_steps",
     ];
 
@@ -662,11 +665,11 @@ mod tests {
     }
 
     #[test]
-    fn browse_82_reverse_114_probe_55_within_budget_120() {
+    fn browse_82_reverse_114_probe_56_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
         assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 82);
         assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 114);
-        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 55);
+        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 56);
         for profile in TOOL_PROFILES {
             assert_eq!(assert_profile_budget(profile), Ok(()));
         }
