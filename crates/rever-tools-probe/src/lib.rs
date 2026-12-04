@@ -17,6 +17,10 @@ pub use graphql::is_graphql_endpoint;
 /// the probe only to single-use state-changing endpoints.
 pub use race::is_race_sensitive;
 
+/// The narrow attach matcher for `xxe_probe`: whether an endpoint accepts XML,
+/// used by the scan engine to wire the probe only to XML / SOAP endpoints.
+pub use xxe::is_xml_endpoint;
+
 mod args;
 mod cmd;
 mod common;
@@ -36,6 +40,7 @@ mod pickle;
 mod race;
 mod sqli;
 mod ssti;
+mod xxe;
 
 /// Registers every tool of this crate, in the order `buildMcpServer` does.
 pub fn register(registry: &mut ToolRegistry) {
@@ -59,6 +64,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(graphql::GraphqlProbe);
     registry.register(oauth::OauthProbe);
     registry.register(open_redirect::OpenRedirectProbe);
+    registry.register(xxe::XxeProbe);
 }
 
 /// Whether a request is an OAuth2 / OIDC endpoint, so the scan attaches
