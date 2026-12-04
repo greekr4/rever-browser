@@ -25,6 +25,7 @@ pub enum VulnId {
     Crlf,
     Ssrf,
     Lfi,
+    Jwt,
 }
 
 impl VulnId {
@@ -42,6 +43,7 @@ impl VulnId {
             VulnId::Crlf => "crlf",
             VulnId::Ssrf => "ssrf",
             VulnId::Lfi => "lfi",
+            VulnId::Jwt => "jwt",
         }
     }
 }
@@ -108,6 +110,19 @@ const FILE_PARAMS: &[&str] = &[
     "file", "filename", "path", "template", "page", "doc", "document", "include", "view",
     "download", "read", "load",
 ];
+/// Path or query hints that a request carries a bearer token / JWT. A bearer
+/// lives in a header the URL heuristics cannot see, so this fires only on the
+/// clear URL-level hints; the agent still runs jwt_probe whenever a captured
+/// request shows an `eyJ…` token, whatever the URL.
+const TOKEN_HINTS: &[&str] = &[
+    "token",
+    "jwt",
+    "oauth",
+    "oauth2",
+    "access_token",
+    "id_token",
+    "bearer",
+];
 /// `/(^|_)(id|uid|uuid|user|account|order|pid|no|seq)$/i`
 const ID_KEY_SUFFIXES: &[&str] = &[
     "id", "uid", "uuid", "user", "account", "order", "pid", "no", "seq",
@@ -159,6 +174,15 @@ fn parse(url: &str) -> Option<Parsed> {
             .map(str::to_string)
             .collect(),
     })
+}
+
+/// Whether a path segment or a query key/value hints at a bearer token / JWT.
+fn has_token_hint(p: &Parsed) -> bool {
+    let hit = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        TOKEN_HINTS.iter().any(|hint| s.contains(hint))
+    };
+    p.segs.iter().any(|s| hit(s)) || p.pairs.iter().any(|(k, v)| hit(k) || hit(v))
 }
 
 fn has_id_param(p: &Parsed) -> bool {
@@ -226,6 +250,11 @@ fn check_of(id: VulnId) -> (&'static str, Severity, &'static str) {
             Severity::High,
             r#"파일/경로 파라미터가 § 마커로 지정되면 lfi_probe 로 경로 traversal 을 1회 확인한다."#,
         ),
+        VulnId::Jwt => (
+            "WSTG-SESS:JWT Weaknesses",
+            Severity::High,
+            r#"요청이 Authorization Bearer 나 쿠키나 바디에 JWT(eyJ 로 시작)를 담고 있으면 jwt_probe({ requestId }) 를 1회 실행한다. 완전 오프라인 분석이라 아무것도 전송하지 않으므로 loopback/lab 게이트와 무관하게 동작한다. alg 가 none 이거나 비어 있으면 서명 스트리핑 위험 critical, HS256 계열이면 내장 약한 시크릿 사전으로 오프라인 HMAC 검사를 하고 하나라도 맞으면 시크릿 복구 critical 로 확정한다. kid 경로 traversal 이나 jku/x5u 외부 키 URL 이나 내장 jwk 헤더나 exp 누락이나 과도하게 긴 수명이나 민감한 클레임도 함께 보고한다. 토큰 위조와 전송은 사람이 판단한다."#,
+        ),
     }
 }
 
@@ -280,6 +309,9 @@ pub fn classify(method: &str, url: &str) -> Vec<VulnCategory> {
         || p.segs.iter().any(|s| is_one_of(FILE_PARAMS, s))
     {
         ids.push(VulnId::Lfi);
+    }
+    if has_token_hint(&p) {
+        ids.push(VulnId::Jwt);
     }
     ids.into_iter().map(category).collect()
 }
@@ -450,6 +482,19 @@ mod tests {
     #[test]
     fn empty_string_when_nothing_applies() {
         assert_eq!(checklist_for("GET", "not a url"), "");
+    }
+
+    #[test]
+    fn token_hint_endpoint_gets_jwt_probe_checkline_offline() {
+        // A URL-level token hint adds the JWT category.
+        assert!(ids("GET", "https://ex.com/oauth/token").contains(&VulnId::Jwt));
+        assert!(ids("GET", "https://ex.com/a?access_token=x").contains(&VulnId::Jwt));
+        // A plain endpoint without a token hint does not.
+        assert!(!ids("GET", "https://ex.com/users/42").contains(&VulnId::Jwt));
+        let s = checklist_for("GET", "https://ex.com/a?jwt=eyJ");
+        assert!(s.contains("jwt_probe"));
+        assert!(s.contains("WSTG-SESS:JWT Weaknesses"));
+        assert!(s.contains("tags:[\"jwt\"]"));
     }
 
     // The cases below are not in the TypeScript test file.
