@@ -480,6 +480,9 @@ fn report(tokens: &[FoundToken], now_ms: u64) -> Value {
         }
     }
     json!({
+        // A top-level boolean so the scan's `probe_fired` sees this machine probe
+        // fire when it found something; false otherwise (nothing to record).
+        "vulnerable": !findings.is_empty(),
         "tokens": summaries,
         "findings": findings,
         "findingsCount": findings.len(),
@@ -696,6 +699,8 @@ mod tests {
         let out = report(&tokens, NOW_MS);
         let findings = out["findings"].as_array().unwrap();
         assert_eq!(out["findingsCount"], json!(findings.len()));
+        // A top-level `vulnerable:true` so the scan's probe_fired sees it fire.
+        assert_eq!(out["vulnerable"], json!(true));
         let secret = findings
             .iter()
             .find(|f| f["tag"] == "jwt_weak_secret")
@@ -703,5 +708,17 @@ mod tests {
         assert_eq!(secret["status"], "validated");
         // Findings are ordered most severe first.
         assert_eq!(findings[0]["severity"], "critical");
+    }
+
+    // RS256, short-lived exp, no kid/jku/jwk, no sensitive claims: nothing to flag.
+    const RS256_CLEAN: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1MSIsImlhdCI6MTcwMDAwMDAwMCwiZXhwIjoxNzAwMDAzNjAwfQ.ZHVtbXlzaWc";
+
+    #[test]
+    fn report_marks_not_vulnerable_when_no_findings() {
+        assert!(analyze_token(RS256_CLEAN, NOW_MS).1.is_empty());
+        let tokens = collect_tokens(&[("authorization", RS256_CLEAN)]);
+        let out = report(&tokens, NOW_MS);
+        assert_eq!(out["findingsCount"], json!(0));
+        assert_eq!(out["vulnerable"], json!(false));
     }
 }
