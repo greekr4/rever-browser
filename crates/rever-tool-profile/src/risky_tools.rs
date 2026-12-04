@@ -13,9 +13,10 @@ use url::Url;
 // Tools whose side effects are destructive or high-volume enough that they must
 // always prompt the user, regardless of the global auto-approve setting.
 // These names mirror the MCP tool ids registered in src/main/mcp/tools/*.
-pub const ALWAYS_RISKY_TOOLS: [&str; 6] = [
+pub const ALWAYS_RISKY_TOOLS: [&str; 7] = [
     "intruder_run",
     "burst_send",
+    "race_probe",
     "payload_probe",
     "crlf_test",
     "path_probe",
