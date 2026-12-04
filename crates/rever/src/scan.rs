@@ -257,6 +257,7 @@ pub fn probes_for(
     cors_relevant: bool,
     authorization: Option<&str>,
     graphql_relevant: bool,
+    smuggling_relevant: bool,
 ) -> Vec<Probe> {
     let mut probes = Vec::new();
     let mut add = |tool: &'static str, args: Value, check: &'static str| {
@@ -306,6 +307,11 @@ pub fn probes_for(
     // Only auth/reset-style endpoints, where a poisoned Host reaches a reset link.
     if is_auth_endpoint(url) {
         add("host_header_probe", with(None), "host_header");
+    }
+    // Only endpoints fronted by a proxy / CDN chain (offline signals in the
+    // captured response), where a front-end / back-end desync is even possible.
+    if smuggling_relevant {
+        add("http_smuggling_probe", with(None), "http_smuggling");
     }
     let query = query_pairs(url)
         .into_iter()
@@ -555,6 +561,10 @@ pub struct CapturedRequest {
     /// The `Authorization` header value, for spotting a Bearer JWT the URL and
     /// body cannot show.
     pub authorization: Option<String>,
+    /// Whether the captured response carried proxy / CDN signals (Via, X-Cache,
+    /// fronting Server): the narrow signal that a desync is even possible, so
+    /// `http_smuggling_probe` attaches only where a proxy chain fronts the origin.
+    pub response_proxy: bool,
 }
 
 impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
@@ -577,6 +587,13 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
                     .iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
                     .map(|(_, value)| value.clone())
+            }),
+            response_proxy: request.response_headers.as_ref().is_some_and(|headers| {
+                let pairs: Vec<(String, String)> = headers
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect();
+                rever_tools_probe::is_smuggling_candidate(&pairs)
             }),
         }
     }
@@ -769,6 +786,12 @@ const CHECKS: &[VulnCheck] = &[
         severity: "high",
         check: "host_header_probe({ requestId }) 를 1회 실행한다. 캡처 응답에서 요청 호스트가 Location/절대 URL/재설정 링크로 반영되는지 보고, loopback/lab 에서는 X-Forwarded-Host: evil.example 와 Host: evil.example 변형을 raw 소켓으로 1회씩 재생한다. 공격자 호스트가 비밀번호 재설정류 URL 로 반영되면 리셋 링크 포이즈닝(high), 일반 반영이면 medium 로 finding_add 한다.",
     },
+    VulnCheck {
+        id: "http_smuggling",
+        owasp: "WSTG-INPV:HTTP Request Smuggling",
+        severity: "critical",
+        check: "프록시/CDN 체인 뒤 HTTP/1.1 엔드포인트면 http_smuggling_probe({ requestId }) 를 1회 실행한다. 캡처 응답의 Via/X-Cache/Server 로 프록시 전제 조건을 오프라인으로 먼저 확인하고(그 자체는 취약점 아님), loopback/lab 타겟에서만 CL.TE 와 TE.CL 차등 타이밍 프로브를 raw 소켓으로 보낸다. 프런트엔드와 백엔드가 바디 길이를 다르게 해석해 백엔드가 오지 않는 바이트를 기다려 생기는 지연을, 제어 요청 대비 그리고 반복 간 재현될 때만 desync 로 판정한다. 재현된 타이밍 차등이면 vulnerable:true(critical), 단발/불안정 지연이면 candidate 로만 둔다. desync 는 다른 사용자 요청을 오염시킬 수 있어 운영 타겟에는 전송하지 않고 미검증으로 기록한다. 기법은 PortSwigger/Albinowax 공개 연구 기준이다.",
+    },
 ];
 
 /// Whether an endpoint looks auth / reset-related by its path: the narrow matcher
@@ -952,7 +975,7 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 15] = [
+const MACHINE_CHECKS: [&str; 16] = [
     "broken_auth",
     "idor",
     "xss",
@@ -977,6 +1000,9 @@ const MACHINE_CHECKS: [&str; 15] = [
     "open_redirect",
     // host_header_probe is deterministic (narrow auth-endpoint match), machine-run.
     "host_header",
+    // http_smuggling_probe is deterministic (offline proxy-signal read plus a
+    // bounded timing-differential decision), so the machine runs it, not a model.
+    "http_smuggling",
 ];
 
 /// Whether an endpoint has a check that needs judgement (a file path, a URL or a
@@ -2145,6 +2171,9 @@ impl ScanRun {
                         .first()
                         .and_then(|request| request.authorization.as_deref());
                     let graphql_relevant = rever_tools_probe::is_graphql_endpoint(url, body);
+                    let smuggling_relevant = captures_of(method, url, captured)
+                        .first()
+                        .is_some_and(|request| request.response_proxy);
                     let from = all.len();
                     all.extend(probes_for(
                         endpoint,
@@ -2155,6 +2184,7 @@ impl ScanRun {
                         cors_relevant,
                         authorization,
                         graphql_relevant,
+                        smuggling_relevant,
                     ));
                     ProbePlan {
                         endpoint: endpoint.clone(),
@@ -2315,6 +2345,7 @@ mod tests {
             body: None,
             response_acao: None,
             authorization: None,
+            response_proxy: false,
         }
     }
 
@@ -2436,6 +2467,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         // No body, so nothing to inject a template into; a cache-busting name is no parameter.
         assert_eq!(
@@ -2465,6 +2497,7 @@ mod tests {
             Some(r#"{"username":"a","password":"b"}"#),
             false,
             None,
+            false,
             false,
         );
         assert_eq!(
@@ -2497,6 +2530,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         assert!(form.iter().any(|probe| probe.tool == "idor_probe"));
         assert_eq!(form[3].args, json!({ "requestId": "r3", "param": "note" }));
@@ -2522,6 +2556,7 @@ mod tests {
             true,
             None,
             false,
+            false,
         );
         assert!(has("cors_probe", &with_cors));
 
@@ -2535,6 +2570,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
         );
         assert!(!has("cors_probe", &no_cors));
@@ -2556,6 +2592,7 @@ mod tests {
             false,
             Some(&format!("Bearer {jwt}")),
             false,
+            false,
         );
         assert!(has("jwt_probe", &bearer));
         // A token in the URL (an access_token query) is caught too.
@@ -2568,6 +2605,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         assert!(has("jwt_probe", &in_url));
         // A token in the body is caught.
@@ -2579,6 +2617,7 @@ mod tests {
             Some(&format!("{{\"token\":\"{jwt}\"}}")),
             false,
             None,
+            false,
             false,
         );
         assert!(has("jwt_probe", &in_body));
@@ -2593,6 +2632,7 @@ mod tests {
             None,
             false,
             Some("Basic dXNlcjpwYXNz"),
+            false,
             false,
         );
         assert!(!has("jwt_probe", &none));
@@ -2615,6 +2655,7 @@ mod tests {
                 "http://a.test/graphql",
                 Some(r#"{"query":"{ me { id } }"}"#),
             ),
+            false,
         );
         assert!(has("graphql_probe", &gql));
         // A plain REST endpoint with the same shape: no graphql_probe, and the
@@ -2631,6 +2672,7 @@ mod tests {
                 "http://a.test/api/login",
                 Some(r#"{"username":"a","password":"b"}"#),
             ),
+            false,
         );
         assert!(!has("graphql_probe", &rest));
         // graphql is not in checks_for and is a machine check, so a bare GraphQL
@@ -2641,7 +2683,9 @@ mod tests {
     #[test]
     fn oauth_probe_attaches_only_to_an_oauth_endpoint() {
         let authorize = "http://a.test/oauth/authorize?response_type=code&client_id=a&redirect_uri=http://app/cb";
-        let probes = probes_for(authorize, "GET", authorize, "r1", None, false, None, false);
+        let probes = probes_for(
+            authorize, "GET", authorize, "r1", None, false, None, false, false,
+        );
         assert!(
             probes
                 .iter()
@@ -2661,6 +2705,7 @@ mod tests {
                 false,
                 None,
                 false,
+                false,
             )
             .iter()
             .any(|probe| probe.tool == "oauth_probe")
@@ -2668,7 +2713,7 @@ mod tests {
         // A plain endpoint does not, keeping the narrow-matcher invariants green.
         let plain = "http://a.test/api/items?q=1";
         assert!(
-            probes_for(plain, "GET", plain, "r3", None, false, None, false)
+            probes_for(plain, "GET", plain, "r3", None, false, None, false, false)
                 .iter()
                 .all(|probe| probe.tool != "oauth_probe")
         );
@@ -2690,6 +2735,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         let race: Vec<_> = redeem
             .iter()
@@ -2708,6 +2754,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         assert!(transfer.iter().any(|probe| probe.tool == "race_probe"));
         // A plain POST and a GET on a sensitive path do NOT get race_probe.
@@ -2720,6 +2767,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         assert!(!login.iter().any(|probe| probe.tool == "race_probe"));
         let get = probes_for(
@@ -2730,6 +2778,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
         );
         assert!(!get.iter().any(|probe| probe.tool == "race_probe"));
@@ -2751,6 +2800,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         let open_redirect: Vec<&Value> = probes
             .iter()
@@ -2771,6 +2821,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         assert!(form.iter().any(|probe| probe.tool == "open_redirect_probe"
             && probe.args == json!({ "requestId": "r2", "param": "return" })));
@@ -2783,6 +2834,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
         );
         assert!(none.iter().all(|probe| probe.tool != "open_redirect_probe"));
@@ -2824,6 +2876,7 @@ mod tests {
                     None,
                     false,
                     None,
+                    false,
                     false
                 )
                 .iter()
@@ -2844,6 +2897,7 @@ mod tests {
                 None,
                 false,
                 None,
+                false,
                 false
             )
             .iter()
@@ -2856,6 +2910,50 @@ mod tests {
             "GET",
             "http://a.test/account/verify?id=1"
         ));
+    }
+
+    #[test]
+    fn http_smuggling_attaches_only_behind_a_proxy_chain() {
+        let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
+        // A proxy-fronted endpoint (offline signals present) gets the probe once,
+        // with the "http_smuggling" check at critical severity.
+        let fronted = probes_for(
+            "GET http://a.test/api/items",
+            "GET",
+            "http://a.test/api/items",
+            "r1",
+            None,
+            false,
+            None,
+            false,
+            true,
+        );
+        let smuggling: Vec<_> = fronted
+            .iter()
+            .filter(|probe| probe.tool == "http_smuggling_probe")
+            .collect();
+        assert_eq!(smuggling.len(), 1);
+        assert_eq!(
+            (smuggling[0].check, smuggling[0].severity),
+            ("http_smuggling", "critical")
+        );
+        // The same endpoint with no proxy signal in the capture: no probe, and
+        // the needs_model_probe invariant holds because http_smuggling is a
+        // machine check that is not in checks_for.
+        let plain = probes_for(
+            "GET http://a.test/api/items",
+            "GET",
+            "http://a.test/api/items",
+            "r2",
+            None,
+            false,
+            None,
+            false,
+            false,
+        );
+        assert!(!has("http_smuggling_probe", &plain));
+        assert!(MACHINE_CHECKS.contains(&"http_smuggling"));
+        assert!(!needs_model_probe("GET", "http://a.test/api/items"));
     }
 
     #[test]
@@ -3487,6 +3585,7 @@ mod tests {
             body: None,
             response_acao: None,
             authorization: None,
+            response_proxy: false,
         }
     }
 
