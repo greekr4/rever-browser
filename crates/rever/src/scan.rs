@@ -299,6 +299,10 @@ pub fn probes_for(
     if rever_tools_probe::is_oauth_endpoint(url, body) {
         add("oauth_probe", with(None), "oauth");
     }
+    // Only single-use state-changing endpoints, so plain reads stay clear.
+    if rever_tools_probe::is_race_sensitive(method, url, body) {
+        add("race_probe", with(None), "race");
+    }
     let query = query_pairs(url)
         .into_iter()
         .map(|(name, _)| name)
@@ -737,6 +741,12 @@ const CHECKS: &[VulnCheck] = &[
         severity: "medium",
         check: "GraphQL 엔드포인트(/graphql 경로이거나 바디가 GraphQL 오퍼레이션)면 graphql_probe({ requestId }) 를 1회 실행한다. 캡처된 응답에 introspection 스키마가 있으면 오프라인으로 먼저 판정하고(introspection 노출, 위험 오퍼레이션 recon, 민감 필드 authz 후보), 이어서 작은 액티브 읽기를 보낸다. introspection 쿼리(graphql_introspect 재사용), __typename 을 여러 번 alias 한 요청 1회(서버가 전부 실행하면 alias/batch 제한 없음 후보), 적당히 중첩한 쿼리 1회(depth/cost 오류 없이 통과하면 depth 제한 없음 후보). 모든 전송은 다른 액티브 프로브와 같은 capture-not-send 펜스를 지나므로 loopback/lab 이 아니면 상태 변경 요청은 전송되지 않고 기록만 된다. GraphQL 기법은 Claude-BugHunter(CC-BY-4.0)에서 가져왔다.",
     },
+    VulnCheck {
+        id: "race",
+        owasp: "WSTG-BUSL:Race Condition / TOCTOU",
+        severity: "high",
+        check: "쿠폰·잔액이체·투표·한정구매처럼 1회만 적용돼야 하는 상태변경 엔드포인트면 race_probe({ requestId }) 를 1회 실행한다. 같은 요청을 동시에 여러 번 발사해 2xx 성공이 2건 이상이면 TOCTOU 경쟁 확정(high/critical 후보). 동시발사는 loopback/lab 타겟에서만 작동하고 운영 타겟이면 전송 없이 미검증으로 기록한다.",
+    },
 ];
 
 fn is_url_param(name: &str) -> bool {
@@ -852,6 +862,11 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
     if has_id_param(url) {
         push(&mut picked, "idor");
     }
+    // Path-only match here (the checklist has no body); probes_for also matches
+    // the body so a body-only signal still gets the machine probe.
+    if rever_tools_probe::is_race_sensitive(method, url, None) {
+        push(&mut picked, "race");
+    }
     if reflectable {
         for id in ["xss", "ssti", "cmdi", "sqli", "nosqli"] {
             push(&mut picked, id);
@@ -879,7 +894,7 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 12] = [
+const MACHINE_CHECKS: [&str; 13] = [
     "broken_auth",
     "idor",
     "xss",
@@ -898,6 +913,8 @@ const MACHINE_CHECKS: [&str; 12] = [
     "graphql",
     // oauth_probe is deterministic (narrow endpoint match), so the machine runs it.
     "oauth",
+    // race_probe is deterministic (narrow endpoint match), so the machine runs it.
+    "race",
 ];
 
 /// Whether an endpoint has a check that needs judgement (a file path, a URL or a
@@ -1128,6 +1145,7 @@ const SCAN_TOOLS: &[&str] = &[
     "grep_scripts",
     "noauth_probe",
     "idor_probe",
+    "race_probe",
     "replay_request",
     "ssti_probe",
     "cmd_probe",
@@ -2593,6 +2611,68 @@ mod tests {
         assert!(checks_for("GET", plain).iter().all(|c| c.id != "oauth"));
         // oauth is a machine check, so it never forces a model probe on its own.
         assert!(!needs_model_probe("GET", "http://a.test/api/orders?id=1"));
+    }
+
+    #[test]
+    fn race_probe_attaches_only_to_single_use_state_changing_endpoints() {
+        // A single-use state-changing action gets race_probe once, with the
+        // "race" check at high severity.
+        let redeem = probes_for(
+            "POST http://a.test/api/coupon/redeem",
+            "POST",
+            "http://a.test/api/coupon/redeem",
+            "r1",
+            Some(r#"{"code":"SAVE10"}"#),
+            false,
+            None,
+            false,
+        );
+        let race: Vec<_> = redeem
+            .iter()
+            .filter(|probe| probe.tool == "race_probe")
+            .collect();
+        assert_eq!(race.len(), 1);
+        assert_eq!((race[0].check, race[0].severity), ("race", "high"));
+        assert_eq!(race[0].args, json!({ "requestId": "r1" }));
+        // Body-only signal (generic path) still attaches in probes_for.
+        let transfer = probes_for(
+            "POST http://a.test/api/do",
+            "POST",
+            "http://a.test/api/do",
+            "r2",
+            Some(r#"{"action":"withdraw","amount":5}"#),
+            false,
+            None,
+            false,
+        );
+        assert!(transfer.iter().any(|probe| probe.tool == "race_probe"));
+        // A plain POST and a GET on a sensitive path do NOT get race_probe.
+        let login = probes_for(
+            "POST http://a.test/api/login",
+            "POST",
+            "http://a.test/api/login",
+            "r3",
+            Some(r#"{"user":"a"}"#),
+            false,
+            None,
+            false,
+        );
+        assert!(!login.iter().any(|probe| probe.tool == "race_probe"));
+        let get = probes_for(
+            "GET http://a.test/api/coupon/redeem?code=x",
+            "GET",
+            "http://a.test/api/coupon/redeem?code=x",
+            "r4",
+            None,
+            false,
+            None,
+            false,
+        );
+        assert!(!get.iter().any(|probe| probe.tool == "race_probe"));
+        // The checklist lists the race check for a sensitive path, and race is a
+        // machine check, so it never forces a model probe on its own.
+        assert!(checklist_for("POST", "http://a.test/api/wallet/transfer").contains("race"));
+        assert!(MACHINE_CHECKS.contains(&"race"));
     }
 
     #[test]

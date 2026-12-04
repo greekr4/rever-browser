@@ -241,6 +241,7 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("cors_probe", PROBE),
     ("jwt_probe", PROBE),
     ("noauth_probe", PROBE),
+    ("race_probe", PROBE),
     ("path_write_probe", PROBE),
     ("grpc_call", PROBE),
     ("pickle_gadget", PROBE),
@@ -530,11 +531,12 @@ mod tests {
     /// an error or does nothing here, so offering it only burns the agent's
     /// turns. They stay registered for external clients.
     /// Tools this build adds: the TypeScript app never had them.
-    const ADDED_IN_RUST: [&str; 5] = [
+    const ADDED_IN_RUST: [&str; 6] = [
         "cors_probe",
         "jwt_probe",
         "graphql_probe",
         "oauth_probe",
+        "race_probe",
         "run_steps",
     ];
 
@@ -660,11 +662,11 @@ mod tests {
     }
 
     #[test]
-    fn browse_82_reverse_114_probe_54_within_budget_120() {
+    fn browse_82_reverse_114_probe_55_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
         assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 82);
         assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 114);
-        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 54);
+        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 55);
         for profile in TOOL_PROFILES {
             assert_eq!(assert_profile_budget(profile), Ok(()));
         }
@@ -694,8 +696,8 @@ mod tests {
     }
 
     #[test]
-    fn always_risky_tools_6_are_only_in_probe() {
-        assert_eq!(ALWAYS_RISKY_TOOLS.len(), 6);
+    fn always_risky_tools_7_are_only_in_probe() {
+        assert_eq!(ALWAYS_RISKY_TOOLS.len(), 7);
         for name in ALWAYS_RISKY_TOOLS {
             assert!(is_advertised(name, ToolProfile::Probe), "{name}");
             assert!(!is_advertised(name, ToolProfile::Browse), "{name}");
