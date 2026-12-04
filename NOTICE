@@ -31,13 +31,6 @@ distributed with this project:
 
 Methodology references
 
-  Several Red Team tools implement their own Rust. Their checklists of
-  techniques are adapted from Claude-BugHunter:
-
-    - jwt_probe: alg:none, HS/RS key confusion, kid/jku/x5u/jwk header
-      injection, weak HMAC secret, expiry and sensitive-claim checks.
-    - cors_probe: origin reflection with credentials, null-origin trust, the
-      wildcard-cannot-combine-with-credentials rule.
-
-    - testing methodology adapted from Claude-BugHunter (CC-BY-4.0),
-      github.com/elementalsouls/Claude-BugHunter
+  Some Red Team probes follow checklists adapted from Claude-BugHunter
+  (https://github.com/elementalsouls/Claude-BugHunter), licensed CC-BY-4.0.
+  The checklists informed what each probe looks for; the code is our own.

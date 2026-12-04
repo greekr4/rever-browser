@@ -9,11 +9,16 @@
 use rever_tools_api::tool::ToolRegistry;
 use serde_json::{Value, json};
 
+/// The narrow GraphQL-endpoint matcher, so the scan attaches `graphql_probe`
+/// only to real GraphQL endpoints.
+pub use graphql::is_graphql_endpoint;
+
 mod args;
 mod cmd;
 mod common;
 mod cors;
 mod crlf;
+mod graphql;
 mod idor;
 mod jwt;
 mod nosqli;
@@ -41,6 +46,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(idor::IdorProbe);
     registry.register(cors::CorsProbe);
     registry.register(jwt::JwtProbe);
+    registry.register(graphql::GraphqlProbe);
 }
 
 /// The JSON Schema the MCP SDK derives from a zod shape.

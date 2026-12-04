@@ -256,6 +256,7 @@ pub fn probes_for(
     body: Option<&str>,
     cors_relevant: bool,
     authorization: Option<&str>,
+    graphql_relevant: bool,
 ) -> Vec<Probe> {
     let mut probes = Vec::new();
     let mut add = |tool: &'static str, args: Value, check: &'static str| {
@@ -288,6 +289,11 @@ pub fn probes_for(
     // Only where a token is actually present, so token-less endpoints stay clear.
     if request_has_jwt(url, body, authorization) {
         add("jwt_probe", with(None), "jwt");
+    }
+    // Only where the capture looks like GraphQL (a /graphql path or an operation
+    // body), so plain REST endpoints stay clear and the invariant tests hold.
+    if graphql_relevant {
+        add("graphql_probe", with(None), "graphql");
     }
     let query = query_pairs(url)
         .into_iter()
@@ -715,6 +721,12 @@ const CHECKS: &[VulnCheck] = &[
         severity: "high",
         check: "요청이 Authorization Bearer 나 바디에 JWT(eyJ 로 시작하는 3분절 토큰)를 담고 있으면 jwt_probe({ requestId }) 를 1회 실행한다. 캡처된 토큰을 오프라인으로만 분석하고 아무것도 전송하지 않으므로 loopback/lab 게이트와 무관하게 동작한다. alg 가 none 이거나 비어 있으면 서명 스트리핑 critical, HS256 계열은 내장 약한 시크릿 사전으로 오프라인 HMAC 검사를 하고 하나라도 맞으면 시크릿 복구 critical 로 확정한다. kid 경로 traversal 과 jku/x5u 외부 키 URL 과 내장 jwk 헤더와 exp 누락이나 과도하게 긴 수명과 민감한 클레임도 함께 보고한다.",
     },
+    VulnCheck {
+        id: "graphql",
+        owasp: "API8:GraphQL Misconfiguration",
+        severity: "medium",
+        check: "GraphQL 엔드포인트(/graphql 경로이거나 바디가 GraphQL 오퍼레이션)면 graphql_probe({ requestId }) 를 1회 실행한다. 캡처된 응답에 introspection 스키마가 있으면 오프라인으로 먼저 판정하고(introspection 노출, 위험 오퍼레이션 recon, 민감 필드 authz 후보), 이어서 작은 액티브 읽기를 보낸다. introspection 쿼리(graphql_introspect 재사용), __typename 을 여러 번 alias 한 요청 1회(서버가 전부 실행하면 alias/batch 제한 없음 후보), 적당히 중첩한 쿼리 1회(depth/cost 오류 없이 통과하면 depth 제한 없음 후보). 모든 전송은 다른 액티브 프로브와 같은 capture-not-send 펜스를 지나므로 loopback/lab 이 아니면 상태 변경 요청은 전송되지 않고 기록만 된다. GraphQL 기법은 Claude-BugHunter(CC-BY-4.0)에서 가져왔다.",
+    },
 ];
 
 fn is_url_param(name: &str) -> bool {
@@ -854,7 +866,7 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 10] = [
+const MACHINE_CHECKS: [&str; 11] = [
     "broken_auth",
     "idor",
     "xss",
@@ -868,6 +880,9 @@ const MACHINE_CHECKS: [&str; 10] = [
     "cors",
     // jwt_probe is deterministic and offline, so the machine runs it, not a model.
     "jwt",
+    // graphql_probe is deterministic (offline schema read plus a few fixed small
+    // reads), so the machine runs it, not a model.
+    "graphql",
 ];
 
 /// Whether an endpoint has a check that needs judgement (a file path, a URL or a
@@ -2034,6 +2049,7 @@ impl ScanRun {
                     let authorization = captures_of(method, url, captured)
                         .first()
                         .and_then(|request| request.authorization.as_deref());
+                    let graphql_relevant = rever_tools_probe::is_graphql_endpoint(url, body);
                     let from = all.len();
                     all.extend(probes_for(
                         endpoint,
@@ -2043,6 +2059,7 @@ impl ScanRun {
                         body,
                         cors_relevant,
                         authorization,
+                        graphql_relevant,
                     ));
                     ProbePlan {
                         endpoint: endpoint.clone(),
@@ -2323,6 +2340,7 @@ mod tests {
             None,
             false,
             None,
+            false,
         );
         // No body, so nothing to inject a template into; a cache-busting name is no parameter.
         assert_eq!(
@@ -2352,6 +2370,7 @@ mod tests {
             Some(r#"{"username":"a","password":"b"}"#),
             false,
             None,
+            false,
         );
         assert_eq!(
             post.iter().map(|probe| probe.check).collect::<Vec<_>>(),
@@ -2380,6 +2399,7 @@ mod tests {
             Some("note=hi&status=open"),
             false,
             None,
+            false,
         );
         assert!(form.iter().any(|probe| probe.tool == "idor_probe"));
         assert_eq!(form[3].args, json!({ "requestId": "r3", "param": "note" }));
@@ -2404,6 +2424,7 @@ mod tests {
             None,
             true,
             None,
+            false,
         );
         assert!(has("cors_probe", &with_cors));
 
@@ -2417,6 +2438,7 @@ mod tests {
             None,
             false,
             None,
+            false,
         );
         assert!(!has("cors_probe", &no_cors));
         assert!(!needs_model_probe("GET", "http://a.test/api/me"));
@@ -2436,6 +2458,7 @@ mod tests {
             None,
             false,
             Some(&format!("Bearer {jwt}")),
+            false,
         );
         assert!(has("jwt_probe", &bearer));
         // A token in the URL (an access_token query) is caught too.
@@ -2447,6 +2470,7 @@ mod tests {
             None,
             false,
             None,
+            false,
         );
         assert!(has("jwt_probe", &in_url));
         // A token in the body is caught.
@@ -2458,6 +2482,7 @@ mod tests {
             Some(&format!("{{\"token\":\"{jwt}\"}}")),
             false,
             None,
+            false,
         );
         assert!(has("jwt_probe", &in_body));
 
@@ -2471,9 +2496,49 @@ mod tests {
             None,
             false,
             Some("Basic dXNlcjpwYXNz"),
+            false,
         );
         assert!(!has("jwt_probe", &none));
         assert!(!needs_model_probe("GET", "http://a.test/api/orders?id=1"));
+    }
+
+    #[test]
+    fn graphql_probe_attaches_only_to_graphql_endpoints() {
+        let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
+        // A GraphQL endpoint: graphql_probe attaches.
+        let gql = probes_for(
+            "POST http://a.test/graphql",
+            "POST",
+            "http://a.test/graphql",
+            "r1",
+            Some(r#"{"query":"{ me { id } }"}"#),
+            false,
+            None,
+            rever_tools_probe::is_graphql_endpoint(
+                "http://a.test/graphql",
+                Some(r#"{"query":"{ me { id } }"}"#),
+            ),
+        );
+        assert!(has("graphql_probe", &gql));
+        // A plain REST endpoint with the same shape: no graphql_probe, and the
+        // needs_model_probe invariant holds because graphql is a machine check.
+        let rest = probes_for(
+            "POST http://a.test/api/login",
+            "POST",
+            "http://a.test/api/login",
+            "r2",
+            Some(r#"{"username":"a","password":"b"}"#),
+            false,
+            None,
+            rever_tools_probe::is_graphql_endpoint(
+                "http://a.test/api/login",
+                Some(r#"{"username":"a","password":"b"}"#),
+            ),
+        );
+        assert!(!has("graphql_probe", &rest));
+        // graphql is not in checks_for and is a machine check, so a bare GraphQL
+        // GET (only broken_auth applies) still needs no model probe.
+        assert!(!needs_model_probe("GET", "http://a.test/graphql"));
     }
 
     #[test]
