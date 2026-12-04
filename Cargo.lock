@@ -7858,6 +7858,7 @@ dependencies = [
  "rever-scope",
  "rever-tools-api",
  "rever-tools-http",
+ "rever-tools-inspect",
  "serde",
  "serde_json",
  "tokio",
