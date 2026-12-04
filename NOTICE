@@ -28,3 +28,12 @@ distributed with this project:
   - @agentclientprotocol/claude-agent-acp (Apache-2.0)
   - @agentclientprotocol/codex-acp (Apache-2.0)
   - webcrack (MIT)
+
+Methodology references
+
+  The cors_probe Red Team tool implements its own Rust. Its checklist of CORS
+  techniques (origin reflection with credentials, null-origin trust, the
+  wildcard-cannot-combine-with-credentials rule) is adapted from:
+
+    - CORS testing methodology adapted from Claude-BugHunter (CC-BY-4.0),
+      github.com/elementalsouls/Claude-BugHunter
