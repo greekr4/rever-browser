@@ -5,7 +5,7 @@
 //! meanwhile, the syllable being typed can be seen while it is composed.
 
 use futures::channel::oneshot;
-use gpui::{AnyElement, Bounds, Context, Div, Pixels, Window, div, point, prelude::*, px};
+use gpui::{AnyElement, Bounds, Context, Div, Pixels, Window, div, prelude::*, px};
 use rever_ui_kit::theme::Theme;
 use servo::JSValue;
 
@@ -122,19 +122,9 @@ impl Browser {
         let (text, caret) = self
             .preedit
             .shown(self.composing.as_deref(), self.engine.ime_is_form_control())?;
-        // Where the page's area is inside the box the overlay is laid out in. In mobile
-        // mode the page is a column in the middle of that box.
         let bounds = self.page_bounds.get();
-        let area = page_area(bounds, self.mobile);
-        let page = Bounds {
-            origin: point(
-                area.origin.x - bounds.origin.x,
-                area.origin.y - bounds.origin.y,
-            ),
-            size: area.size,
-        };
         let zoom = self.engine.page_zoom(self.active_id());
-        Some(preedit_box(text, caret, page, zoom, theme)?.into_any_element())
+        Some(preedit_box(text, caret, bounds, self.mobile, zoom, theme)?.into_any_element())
     }
 
     /// The input method marked text: a `contenteditable` cannot show what is being
@@ -173,24 +163,28 @@ impl Browser {
 
 /// `text` underlined on a box of the interface's colour, at the line the caret is on
 /// and in the page's own line height and text size: as a page that supported
-/// composition would show it. `page` is the page's area inside the box the overlay is
+/// composition would show it. `bounds` is the window-relative box the overlay is
 /// laid out in and `zoom` the page zoom. `None` when the line is scrolled out of the
 /// page: nothing is drawn over the interface around it.
 fn preedit_box(
     text: &str,
     caret: Caret,
-    page: Bounds<Pixels>,
+    bounds: Bounds<Pixels>,
+    mobile: bool,
     zoom: f32,
     theme: &Theme,
 ) -> Option<Div> {
+    let page = page_area(bounds, mobile);
     let size = (f32::from(page.size.width), f32::from(page.size.height));
     let (left, top) = place(caret, zoom, size)?;
     let scaled = |css: f32| px(css * zoom);
+    // GPUI positions the box relative to the page container. Its window origin and
+    // the screen's scale factor are already applied to both the canvas and overlay.
     Some(
         div()
             .absolute()
-            .left(page.origin.x + px(left))
-            .top(page.origin.y + px(top))
+            .left(page.origin.x - bounds.origin.x + px(left))
+            .top(page.origin.y - bounds.origin.y + px(top))
             .line_height(scaled(caret.height))
             .text_size(scaled(caret.size))
             .px(px(1.0))
@@ -210,7 +204,7 @@ fn place(caret: Caret, zoom: f32, page: (f32, f32)) -> Option<(f32, f32)> {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Render, TestAppContext, size};
+    use gpui::{Render, TestAppContext, point, size};
 
     use super::*;
 
@@ -368,25 +362,39 @@ mod tests {
     struct Scene {
         caret: Caret,
         page: Bounds<Pixels>,
+        mobile: bool,
         zoom: f32,
     }
 
     impl Render for Scene {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let overlay = preedit_box("입", self.caret, self.page, self.zoom, &Theme::light()).map(
-                |overlay| {
-                    overlay
-                        .debug_selector(|| "preedit".into())
-                        .into_any_element()
-                },
-            );
+            let overlay = preedit_box(
+                "입",
+                self.caret,
+                self.page,
+                self.mobile,
+                self.zoom,
+                &Theme::light(),
+            )
+            .map(|overlay| {
+                overlay
+                    .debug_selector(|| "preedit".into())
+                    .into_any_element()
+            });
             div()
-                .relative()
                 .flex()
                 .flex_col()
                 .size_full()
-                .child(div().flex_1().min_h_0().w_full())
-                .children(overlay)
+                .pl(self.page.origin.x)
+                .pt(self.page.origin.y)
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .children(overlay),
+                )
         }
     }
 
@@ -395,28 +403,34 @@ mod tests {
         cx: &mut TestAppContext,
         caret: Caret,
         page: Bounds<Pixels>,
+        mobile: bool,
         zoom: f32,
     ) -> Option<Bounds<Pixels>> {
-        let (_, cx) = cx.add_window_view(move |_, _| Scene { caret, page, zoom });
+        let (_, cx) = cx.add_window_view(move |_, _| Scene {
+            caret,
+            page,
+            mobile,
+            zoom,
+        });
         cx.run_until_parked();
         cx.debug_bounds("preedit")
     }
 
     #[gpui::test]
     fn overlay_is_laid_out_on_the_caret_line(cx: &mut TestAppContext) {
-        let page = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
-        let bounds = overlay_bounds(cx, LINE, page, 1.0).expect("the overlay is laid out");
-        assert_eq!(bounds.origin, point(px(120.0), px(48.0)));
+        let page = Bounds::new(point(px(0.0), px(64.0)), size(px(800.0), px(600.0)));
+        let bounds = overlay_bounds(cx, LINE, page, false, 1.0).expect("the overlay is laid out");
+        assert_eq!(bounds.origin, point(px(120.0), px(112.0)));
         // The box is the line the caret is on: the text is not squeezed into its size.
         assert_eq!(bounds.size.height, px(28.0));
     }
 
     #[gpui::test]
-    fn overlay_follows_page_zoom_and_the_mobile_column_in_layout(cx: &mut TestAppContext) {
-        // The phone's column starts 200 px into the box, and the page is zoomed to 150%.
-        let page = Bounds::new(point(px(200.0), px(0.0)), size(px(390.0), px(600.0)));
-        let bounds = overlay_bounds(cx, LINE, page, 1.5).expect("the overlay is laid out");
-        assert_eq!(bounds.origin, point(px(380.0), px(72.0)));
+    fn overlay_counts_the_toolbar_and_mobile_column_once_at_page_zoom(cx: &mut TestAppContext) {
+        // The phone's column starts 200 px into the box underneath a 64 px toolbar.
+        let page = Bounds::new(point(px(30.0), px(64.0)), size(px(790.0), px(600.0)));
+        let bounds = overlay_bounds(cx, LINE, page, true, 1.5).expect("the overlay is laid out");
+        assert_eq!(bounds.origin, point(px(410.0), px(136.0)));
         assert_eq!(bounds.size.height, px(42.0));
     }
 
@@ -424,8 +438,18 @@ mod tests {
     fn overlay_on_a_line_outside_the_page_is_not_laid_out(cx: &mut TestAppContext) {
         let page = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
         assert_eq!(
-            overlay_bounds(cx, Caret { top: 600.0, ..LINE }, page, 1.0),
+            overlay_bounds(cx, Caret { top: 600.0, ..LINE }, page, false, 1.0),
             None
         );
+    }
+
+    #[gpui::test]
+    fn overlay_at_the_zoomed_mobile_edge_is_not_laid_out(cx: &mut TestAppContext) {
+        let page = Bounds::new(point(px(0.0), px(64.0)), size(px(790.0), px(600.0)));
+        let off_right = Caret {
+            left: 260.0,
+            ..LINE
+        };
+        assert_eq!(overlay_bounds(cx, off_right, page, true, 1.5), None);
     }
 }

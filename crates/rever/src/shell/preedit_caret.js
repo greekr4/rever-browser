@@ -1,9 +1,8 @@
 // Where the caret of the focused editable is, in CSS pixels of the top frame's viewport:
 // [left, top, lineHeight, fontSize], or null when it cannot be found.
 //
-// The page engine gives no geometry for a text position: a collapsed Range has no
-// rects, and there is no caretPositionFromPoint. So the caret's line is laid out
-// again here with a canvas, which reports the same advances as the layout does.
+// Servo's Range rects cannot locate an offset in a text node. Measure an empty
+// inline box at the selection, with canvas re-layout as a fallback.
 (() => {
   "use strict";
   // Text that may break before any character, punctuation that may not start a line,
@@ -22,9 +21,8 @@
   let doc = document;
   let frameLeft = 0;
   let frameTop = 0;
-  let el;
   for (let depth = 0; depth < 16; depth++) {
-    el = doc.activeElement;
+    const el = doc.activeElement;
     if (!el || (el.tagName !== "IFRAME" && el.tagName !== "FRAME")) break;
     let inner;
     try {
@@ -35,12 +33,16 @@
       break;
     }
     const box = el.getBoundingClientRect();
-    frameLeft += box.left + el.clientLeft;
-    frameTop += box.top + el.clientTop;
+    const frameStyle = doc.defaultView.getComputedStyle(el);
+    frameLeft += box.left + el.clientLeft + (parseFloat(frameStyle.paddingLeft) || 0);
+    frameTop += box.top + el.clientTop + (parseFloat(frameStyle.paddingTop) || 0);
     doc = inner.document;
   }
+  const el = doc.activeElement;
   const sel = doc.getSelection();
-  if (!el || !el.isContentEditable || !sel || !sel.rangeCount) return null;
+  const focus = sel?.focusNode;
+  if (!el?.isContentEditable || !focus || !el.contains(focus)) return null;
+  const offset = sel.focusOffset;
   const view = doc.defaultView;
   // The computed style of each element is asked for more than once on the way down.
   const sheets = new Map();
@@ -48,7 +50,55 @@
     if (!sheets.has(node)) sheets.set(node, view.getComputedStyle(node));
     return sheets.get(node);
   };
+
+  const measuredCaret = () => {
+    const isText = focus.nodeType === 3;
+    const parent = isText ? focus.parentElement : focus;
+    if (!parent?.isContentEditable) return null;
+    const sheet = style(parent);
+    const size = parseFloat(sheet.fontSize);
+    const height = parseFloat(sheet.lineHeight) || 1.2 * size;
+    if (!(size > 0) || (sheet.writingMode && sheet.writingMode !== "horizontal-tb")) return null;
+
+    const marker = doc.createElement("span");
+    // An empty inline does not take space or add the break opportunity an inline-block
+    // would. Align its zero-height box with the top of the actual line.
+    marker.style.cssText = "all:unset!important;display:inline!important;vertical-align:top!important;" +
+      "font-size:0!important;line-height:0!important";
+    const anchor = sel.anchorNode;
+    const anchorOffset = sel.anchorOffset;
+    let suffix;
+    try {
+      let next = parent.childNodes[offset] || null;
+      if (isText) {
+        next = focus;
+        if (offset === focus.length) next = focus.nextSibling;
+        else if (offset > 0) next = suffix = focus.splitText(offset);
+      }
+      parent.insertBefore(marker, next);
+      const rect = marker.getClientRects()[0];
+      return rect ? [frameLeft + rect.left, frameTop + rect.top, height, size] : null;
+    } catch (_) {
+      return null;
+    } finally {
+      marker.remove();
+      if (suffix) {
+        focus.appendData(suffix.data);
+        suffix.remove();
+      }
+      // Keep the original text node and selection direction. Most carets never
+      // move during measurement, so avoid writing to the selection in that case.
+      if (sel.anchorNode !== anchor || sel.anchorOffset !== anchorOffset ||
+          sel.focusNode !== focus || sel.focusOffset !== offset) {
+        sel.setBaseAndExtent(anchor, anchorOffset, focus, offset);
+      }
+    }
+  };
+  const measured = measuredCaret();
+  if (measured) return measured;
+
   const context = doc.createElement("canvas").getContext("2d");
+  if (!context) return null;
   let face = "";
   const advance = (text, next) => {
     if (next !== face) {
@@ -59,7 +109,6 @@
   };
 
   // The block the caret's line is in: the nearest ancestor that is not inline.
-  const focus = sel.focusNode;
   let block = focus;
   while (block.nodeType !== 1 || INLINE.test(style(block).display)) {
     block = block.parentNode;
