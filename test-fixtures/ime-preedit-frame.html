@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>IME preedit in a scrolled title editor</title>
+<style>
+  body { margin: 24px; font: 16px sans-serif; }
+  iframe { display: block; margin: 170px 0 500px 80px; width: 580px; height: 220px; border: 4px solid #64748b; padding: 8px; }
+</style>
+<h2>IME preedit in a scrolled title editor</h2>
+<iframe id="mainFrame" title="Title editor"></iframe>
+<script>
+  const frame = document.getElementById("mainFrame");
+  frame.srcdoc = `<!doctype html><meta charset="utf-8">
+    <style>
+      body { margin: 24px; font-family: sans-serif; }
+      #title { margin: 150px 0 400px; width: 320px; border-bottom: 1px solid #bbb; outline: none; }
+      p { margin: 0; white-space: nowrap; font: 32px/48px "Apple SD Gothic Neo", sans-serif; }
+    </style>
+    <div id="title" contenteditable="true" role="textbox" aria-label="Title"><p><span>가나다라마바사</span> <span>ㅇㅇ 기나다라 기</span></p></div>`;
+</script>

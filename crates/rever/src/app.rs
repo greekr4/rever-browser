@@ -1234,6 +1234,8 @@ pub(crate) struct Browser {
     /// The text the input method is still composing in the page (한 before it
     /// becomes 한글); `None` when nothing is being composed.
     pub composing: Option<String>,
+    /// The overlay that shows a preedit a `contenteditable` withholds, at its caret.
+    pub preedit: crate::shell::preedit::Preedit,
     /// Addresses of closed tabs, newest last, for Cmd+Shift+T.
     closed_tabs: Vec<String>,
     /// The open tabs as last written for the next start.
@@ -2011,6 +2013,11 @@ impl Browser {
         })
         .detach();
         // The bot-check floating button is hidden in the browser, so it is not built.
+        let page_focus = cx.focus_handle();
+        // A composition left open when the page loses the focus (to the address bar, to
+        // the chat) is not drawn at a caret the page no longer shows.
+        cx.on_blur(&page_focus, window, |this, _, cx| this.hide_preedit(cx))
+            .detach();
         Self {
             engine,
             tabs,
@@ -2061,7 +2068,7 @@ impl Browser {
             probe_outcomes: Default::default(),
             mcp,
             tool_context,
-            page_focus: cx.focus_handle(),
+            page_focus,
             root_focus: cx.focus_handle(),
             lang,
             theme_mode,
@@ -2105,6 +2112,7 @@ impl Browser {
             debug_endpoint,
             held_requests,
             composing: None,
+            preedit: Default::default(),
             closed_tabs: Vec::new(),
             chat_scroll: gpui::ScrollHandle::new(),
             model_picker,
@@ -2421,6 +2429,10 @@ impl Browser {
                     }
                 }
                 EngineEvent::Url(tab, url) => {
+                    // The page went elsewhere: the caret its preedit was drawn at is gone.
+                    if tab == active {
+                        self.preedit.hide();
+                    }
                     // Do not overwrite what the user is typing.
                     let address = &self.views.address;
                     if tab == active && !address.focus_handle(cx).is_focused(window) {
@@ -2725,6 +2737,8 @@ impl Browser {
             left.used = Instant::now();
         }
         self.active = index;
+        // The preedit drawn over the tab being left belongs to that page.
+        self.preedit.hide();
         // The tab's space becomes the one shown, and remembers this tab.
         let (space, shown) = (self.tabs[index].space, self.tabs[index].id);
         self.space = space;

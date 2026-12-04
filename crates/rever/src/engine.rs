@@ -875,6 +875,11 @@ impl Engine {
         }
     }
 
+    /// A tab's page zoom: 1.0 at 100%.
+    pub fn page_zoom(&self, id: TabId) -> f32 {
+        self.page(id).map_or(1.0, |page| page.webview.page_zoom())
+    }
+
     /// Tell every page, and the ones opened later, whether the color scheme is dark, so
     /// `prefers-color-scheme` follows the app's theme as it follows the OS in Chrome.
     /// Let pages ask for and show notifications, or not.

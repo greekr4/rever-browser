@@ -114,6 +114,7 @@ impl Browser {
             .children(self.prompt_overlay(theme, cx))
             .children(self.color_overlay(theme, cx))
             .children(self.memory_overlay(theme))
+            .children(self.preedit_overlay(theme))
             .into_any_element()
     }
 
@@ -520,6 +521,8 @@ impl Browser {
                 self.page_point(event.position),
             )),
         );
+        // The caret the preedit is drawn at is about to move with the page.
+        self.hide_preedit(cx);
         self.wake_after_wheel(cx);
     }
 
@@ -583,10 +586,11 @@ impl EntityInputHandler for Browser {
         self.composing.as_deref().map(|text| 0..utf16_len(text))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         // The input method gave up the composition: what was composed stays.
         let form = self.engine.ime_is_form_control();
         let steps = plan_unmark(form, &mut self.composing);
+        self.hide_preedit(cx);
         self.run_ime(steps);
     }
 
@@ -595,10 +599,11 @@ impl EntityInputHandler for Browser {
         _: Option<Range<usize>>,
         text: &str,
         _: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let form = self.engine.ime_is_form_control();
         let steps = plan_commit(form, &mut self.composing, text);
+        self.hide_preedit(cx);
         self.run_ime(steps);
     }
 
@@ -607,12 +612,14 @@ impl EntityInputHandler for Browser {
         _: Option<Range<usize>>,
         text: &str,
         _: Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
         let form = self.engine.ime_is_form_control();
         let steps = plan_marked(form, &mut self.composing, text);
         self.run_ime(steps);
+        // A contenteditable cannot show what is being composed: draw it at its caret.
+        self.locate_preedit(window, cx);
     }
 
     fn bounds_for_range(
@@ -839,6 +846,7 @@ fn device_offset(position: Point<Pixels>, origin: Point<Pixels>, scale: f32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::preedit::{Caret, Preedit};
 
     #[test]
     fn opens_only_web_link_under_pointer_in_new_tab() {
@@ -1031,6 +1039,60 @@ mod tests {
                 ImeStep::Compose(CompositionState::Update, "이".to_owned()),
                 ImeStep::Compose(CompositionState::Update, "입".to_owned()),
                 ImeStep::Compose(CompositionState::End, "입".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn contenteditable_ime_shows_each_preedit_until_it_commits() {
+        // The overlay only reads what the plans withhold: a preedit is asked for while
+        // it is composed and leaves with the commit that inserts it.
+        let mut composing = None;
+        let mut preedit = Preedit::default();
+        let line = Caret {
+            left: 120.0,
+            top: 48.0,
+            height: 28.0,
+            size: 20.0,
+        };
+        let mut shown = Vec::new();
+        for (kind, text) in IPRYEOKDOENDA {
+            let _ = match *kind {
+                "mark" => plan_marked(false, &mut composing, text),
+                "commit" => plan_commit(false, &mut composing, text),
+                "unmark" => plan_unmark(false, &mut composing),
+                other => panic!("unknown ime call {other}"),
+            };
+            let decided = preedit.marked(false, composing.as_deref());
+            match decided {
+                Some(asked) => preedit.answered(asked, Some(line)),
+                None => preedit.hide(),
+            };
+            shown.push(
+                preedit
+                    .shown(composing.as_deref(), false)
+                    .map(|(text, _)| text.to_owned()),
+            );
+        }
+        let shown: Vec<_> = shown.iter().map(Option::as_deref).collect();
+        assert_eq!(
+            shown,
+            [
+                Some("ㅇ"),
+                Some("이"),
+                Some("입"),
+                None,
+                Some("ㄹ"),
+                Some("려"),
+                Some("력"),
+                None,
+                Some("ㄷ"),
+                Some("되"),
+                Some("된"),
+                None,
+                Some("ㄷ"),
+                Some("다"),
+                None,
             ]
         );
     }
