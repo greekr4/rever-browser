@@ -699,26 +699,35 @@ fn plan_marked(form_control: bool, composing: &mut Option<String>, text: &str) -
         *composing = (!text.is_empty()).then(|| text.to_owned());
         return Vec::new();
     }
+    if text.is_empty() {
+        // An empty mark cancels the current composition and deletes its preedit.
+        return if composing.is_some() {
+            plan_commit(true, composing, text)
+        } else {
+            Vec::new()
+        };
+    }
     let mut steps = Vec::new();
     if composing.is_none() {
         steps.push(ImeStep::Compose(CompositionState::Start, String::new()));
     }
-    if text.is_empty() {
-        // Everything composed was deleted: the composition ends with nothing.
-        *composing = None;
-        steps.push(ImeStep::Compose(CompositionState::End, String::new()));
-    } else {
-        steps.push(ImeStep::Compose(CompositionState::Update, text.to_owned()));
-        *composing = Some(text.to_owned());
-    }
+    steps.push(ImeStep::Compose(CompositionState::Update, text.to_owned()));
+    *composing = Some(text.to_owned());
     steps
 }
 
 /// Plan an "insert text" (commit) callback: the input method committed `text`.
 fn plan_commit(form_control: bool, composing: &mut Option<String>, text: &str) -> Vec<ImeStep> {
-    let was_composing = composing.take().is_some();
-    if form_control && was_composing {
-        return vec![ImeStep::Compose(CompositionState::End, text.to_owned())];
+    let preedit = composing.take();
+    if form_control && let Some(preedit) = preedit {
+        let mut steps = Vec::new();
+        // Servo selects the whole preedit on Update and only clears that selection on End.
+        // Replace the marked range before End if the IME committed a different string.
+        if preedit != text {
+            steps.push(ImeStep::Compose(CompositionState::Update, text.to_owned()));
+        }
+        steps.push(ImeStep::Compose(CompositionState::End, text.to_owned()));
+        return steps;
     }
     // A contenteditable (its preedit was withheld), or a direct insert with no open
     // composition (an emoji, a dictated word): the committed text goes in as characters.
@@ -960,6 +969,55 @@ mod tests {
         (steps, inserted)
     }
 
+    // A vowel moves the previous syllable's trailing consonant to the next syllable.
+    // For example, insertText("가", 0..1) replaces the whole marked "간" before "나"
+    // becomes the next mark. Each split below repeats that whole-mark replacement.
+    const GANADARA: &[(&str, &str)] = &[
+        ("mark", "ㄱ"),
+        ("mark", "가"),
+        ("mark", "간"),
+        ("commit", "가"),
+        ("mark", "나"),
+        ("mark", "낟"),
+        ("commit", "나"),
+        ("mark", "다"),
+        ("mark", "달"),
+        ("commit", "다"),
+        ("mark", "라"),
+        ("mark", "람"),
+        ("commit", "라"),
+        ("mark", "마"),
+        ("mark", "맙"),
+        ("commit", "마"),
+        ("mark", "바"),
+        ("mark", "밧"),
+        ("commit", "바"),
+        ("mark", "사"),
+        ("commit", "사"),
+        ("commit", " "),
+        ("mark", "ㅇ"),
+        ("mark", "아"),
+        ("mark", "앚"),
+        ("commit", "아"),
+        ("mark", "자"),
+        ("mark", "잧"),
+        ("commit", "자"),
+        ("mark", "차"),
+        ("mark", "챀"),
+        ("commit", "차"),
+        ("mark", "카"),
+        ("mark", "캍"),
+        ("commit", "카"),
+        ("mark", "타"),
+        ("mark", "탚"),
+        ("commit", "타"),
+        ("mark", "파"),
+        ("mark", "팧"),
+        ("commit", "파"),
+        ("mark", "하"),
+        ("unmark", ""),
+    ];
+
     // The macOS Korean IME marks each syllable, then commits it (insertText) once the next
     // keystroke starts a new one. "입력된다": 입 | 력 | 된 | 다.
     const IPRYEOKDOENDA: &[(&str, &str)] = &[
@@ -972,6 +1030,7 @@ mod tests {
         ("mark", "력"),
         ("commit", "력"),
         ("mark", "ㄷ"),
+        ("mark", "도"),
         ("mark", "되"),
         ("mark", "된"),
         ("commit", "된"),
@@ -979,6 +1038,56 @@ mod tests {
         ("mark", "다"),
         ("unmark", ""),
     ];
+
+    /// Replay the form-control effects of Servo's TextInput editing actions.
+    fn text_control_value(steps: Vec<ImeStep>) -> String {
+        let mut value = String::new();
+        let mut marked = None;
+        for step in steps {
+            match step {
+                ImeStep::Compose(CompositionState::Start, _) => {}
+                ImeStep::Compose(CompositionState::Update, text) => {
+                    let start = *marked.get_or_insert(value.len());
+                    value.replace_range(start.., &text);
+                }
+                // Servo clears its selection and ignores the End event's data.
+                ImeStep::Compose(CompositionState::End, _) => marked = None,
+                ImeStep::Insert(text) => {
+                    let start = marked.take().unwrap_or(value.len());
+                    value.replace_range(start.., &text);
+                }
+            }
+        }
+        value
+    }
+
+    #[test]
+    fn korean_ime_commits_both_phrases_in_each_editable_kind() {
+        for (calls, expected) in [
+            (GANADARA, "가나다라마바사 아자차카타파하"),
+            (IPRYEOKDOENDA, "입력된다"),
+        ] {
+            let (steps, _) = drive_ime(true, calls);
+            assert_eq!(text_control_value(steps), expected, "form control");
+            let (steps, inserted) = drive_ime(false, calls);
+            assert_eq!(inserted, expected, "contenteditable");
+            assert!(steps.iter().all(|step| matches!(step, ImeStep::Insert(_))));
+        }
+    }
+
+    #[test]
+    fn text_control_ime_removes_cancelled_preedit() {
+        let (steps, _) = drive_ime(
+            true,
+            &[
+                ("commit", "가"),
+                ("mark", "ㄴ"),
+                ("mark", ""),
+                ("unmark", ""),
+            ],
+        );
+        assert_eq!(text_control_value(steps), "가");
+    }
 
     #[test]
     fn contenteditable_ime_inserts_only_committed_syllables() {
@@ -1087,6 +1196,7 @@ mod tests {
                 Some("력"),
                 None,
                 Some("ㄷ"),
+                Some("도"),
                 Some("되"),
                 Some("된"),
                 None,
