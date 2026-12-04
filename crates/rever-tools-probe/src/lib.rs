@@ -9,6 +9,10 @@
 use rever_tools_api::tool::ToolRegistry;
 use serde_json::{Value, json};
 
+/// The narrow attach matcher for `race_probe`, used by the scan engine to wire
+/// the probe only to single-use state-changing endpoints.
+pub use race::is_race_sensitive;
+
 mod args;
 mod cmd;
 mod common;
@@ -19,6 +23,7 @@ mod path;
 mod path_write;
 mod payload;
 mod pickle;
+mod race;
 mod sqli;
 mod ssti;
 
@@ -34,6 +39,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(path::LfiProbe);
     registry.register(path_write::PathWriteProbe);
     registry.register(pickle::PickleGadget);
+    registry.register(race::RaceProbe);
     registry.register(idor::NoauthProbe);
     registry.register(idor::RedteamAltSessionSet);
     registry.register(idor::IdorProbe);
