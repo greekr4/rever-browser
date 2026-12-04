@@ -28,3 +28,10 @@ distributed with this project:
   - @agentclientprotocol/claude-agent-acp (Apache-2.0)
   - @agentclientprotocol/codex-acp (Apache-2.0)
   - webcrack (MIT)
+
+Reference material
+
+  The Red Team oauth_probe check list is adapted from the hunt-oauth skill of
+  elementalsouls/Claude-BugHunter (https://github.com/elementalsouls/Claude-BugHunter),
+  licensed under CC-BY. The checklist informed which misconfigurations we test;
+  the Rust implementation is our own.

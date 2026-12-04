@@ -15,6 +15,7 @@ mod common;
 mod crlf;
 mod idor;
 mod nosqli;
+mod oauth;
 mod path;
 mod path_write;
 mod payload;
@@ -37,7 +38,12 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(idor::NoauthProbe);
     registry.register(idor::RedteamAltSessionSet);
     registry.register(idor::IdorProbe);
+    registry.register(oauth::OauthProbe);
 }
+
+/// Whether a request is an OAuth2 / OIDC endpoint, so the scan attaches
+/// `oauth_probe` to it and only it. Narrow by design (see [`oauth`]).
+pub use oauth::is_oauth_endpoint;
 
 /// The JSON Schema the MCP SDK derives from a zod shape.
 pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {

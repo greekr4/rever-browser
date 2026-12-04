@@ -245,6 +245,7 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("raw_http", PROBE),
     ("path_probe", PROBE),
     ("lfi_probe", PROBE),
+    ("oauth_probe", PROBE),
     // hidden (15) — external catalog only. No profile offers these: each one
     // answers an error or is a no-op in this build.
     ("console_exceptions", HIDDEN),
@@ -525,7 +526,7 @@ mod tests {
     /// an error or does nothing here, so offering it only burns the agent's
     /// turns. They stay registered for external clients.
     /// Tools this build adds: the TypeScript app never had them.
-    const ADDED_IN_RUST: [&str; 1] = ["run_steps"];
+    const ADDED_IN_RUST: [&str; 2] = ["run_steps", "oauth_probe"];
 
     const HIDDEN_BECAUSE_UNSUPPORTED: [&str; 6] = [
         "console_exceptions",
@@ -649,11 +650,11 @@ mod tests {
     }
 
     #[test]
-    fn browse_82_reverse_114_probe_50_within_budget_120() {
+    fn browse_82_reverse_114_probe_51_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
         assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 82);
         assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 114);
-        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 50);
+        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 51);
         for profile in TOOL_PROFILES {
             assert_eq!(assert_profile_budget(profile), Ok(()));
         }
