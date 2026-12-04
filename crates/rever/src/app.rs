@@ -4602,10 +4602,11 @@ impl Browser {
         }
         let target = scan.target().to_owned();
         let findings = scan.findings;
+        let fenced = scan.fenced();
         let report = scan.report.clone();
         if let Some(handle) = self.redteam_report_win {
             let refreshed = handle.update(cx, |view, window, cx| {
-                view.set(&target, findings, &report);
+                view.set(&target, findings, fenced, &report);
                 window.activate_window();
                 cx.notify();
             });
@@ -4630,7 +4631,7 @@ impl Browser {
                 |_, cx| {
                     cx.new(|_| {
                         crate::shell::report::ReportWindow::new(
-                            &target, findings, &report, lang, mode,
+                            &target, findings, fenced, &report, lang, mode,
                         )
                     })
                 },
