@@ -46,6 +46,10 @@ impl Browser {
         let hover = theme.chrome_hover;
         let running = self.redteam_running;
         let scan = self.scan.as_ref();
+        // Non-loopback target: the fence held the active probes off, so a zero count
+        // means "fenced", not "clean". Surfaced as a header badge and a notice.
+        let fenced = scan.is_some_and(|scan| scan.fenced());
+        let findings = scan.map_or(0, |scan| scan.findings);
 
         // One intensity button: a risk dot + label, highlighted when selected.
         let intensity_btn =
@@ -133,6 +137,19 @@ impl Browser {
                         .text_size(px(11.0))
                         .text_color(theme.accent)
                         .child(lang.t("scan.panel.running")),
+                )
+            })
+            .when(fenced, |header| {
+                header.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .text_size(px(10.0))
+                        .border_1()
+                        .border_color(theme.status_warn)
+                        .text_color(theme.status_warn)
+                        .child(format!("🛡 {}", lang.t("scan.panel.fenced"))),
                 )
             })
             .child(
@@ -469,6 +486,32 @@ impl Browser {
                     .when(log_open, |section| section.child(body))
             });
 
+        // Fenced run with nothing found: say plainly that 0 is "fenced off", not clean.
+        let fence_notice: Option<AnyElement> = (fenced && findings == 0).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(theme.status_warn)
+                .bg(theme.surface_3)
+                .text_size(px(11.0))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.status_warn)
+                        .child(format!("🛡 {}", lang.t("scan.panel.fenced"))),
+                )
+                .child(
+                    div()
+                        .text_color(theme.text_dim)
+                        .child(lang.t("scan.panel.fencedNote")),
+                )
+                .into_any_element()
+        });
+
         let dialog = div()
             .absolute()
             .left(px(rx))
@@ -515,6 +558,7 @@ impl Browser {
                     .overflow_y_scroll()
                     .p(px(12.0))
                     .child(top)
+                    .children(fence_notice)
                     .children(actions)
                     .children(log_section),
             )
