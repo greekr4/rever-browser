@@ -7852,8 +7852,10 @@ name = "rever-tools-probe"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
+ "hmac 0.12.1",
  "percent-encoding",
  "regex",
+ "rever-analysis",
  "rever-core",
  "rever-scope",
  "rever-tools-api",
@@ -7861,6 +7863,7 @@ dependencies = [
  "rever-tools-inspect",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "url",
 ]

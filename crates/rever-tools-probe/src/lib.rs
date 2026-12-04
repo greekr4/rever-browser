@@ -16,9 +16,11 @@ pub use graphql::is_graphql_endpoint;
 mod args;
 mod cmd;
 mod common;
+mod cors;
 mod crlf;
 mod graphql;
 mod idor;
+mod jwt;
 mod nosqli;
 mod path;
 mod path_write;
@@ -42,6 +44,8 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(idor::NoauthProbe);
     registry.register(idor::RedteamAltSessionSet);
     registry.register(idor::IdorProbe);
+    registry.register(cors::CorsProbe);
+    registry.register(jwt::JwtProbe);
     registry.register(graphql::GraphqlProbe);
 }
 

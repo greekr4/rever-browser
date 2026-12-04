@@ -238,6 +238,8 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("sqli_probe", PROBE),
     ("nosqli_probe", PROBE),
     ("idor_probe", PROBE),
+    ("cors_probe", PROBE),
+    ("jwt_probe", PROBE),
     ("noauth_probe", PROBE),
     ("path_write_probe", PROBE),
     ("grpc_call", PROBE),
@@ -527,7 +529,7 @@ mod tests {
     /// an error or does nothing here, so offering it only burns the agent's
     /// turns. They stay registered for external clients.
     /// Tools this build adds: the TypeScript app never had them.
-    const ADDED_IN_RUST: [&str; 2] = ["graphql_probe", "run_steps"];
+    const ADDED_IN_RUST: [&str; 4] = ["cors_probe", "jwt_probe", "graphql_probe", "run_steps"];
 
     const HIDDEN_BECAUSE_UNSUPPORTED: [&str; 6] = [
         "console_exceptions",
@@ -651,11 +653,11 @@ mod tests {
     }
 
     #[test]
-    fn browse_82_reverse_114_probe_51_within_budget_120() {
+    fn browse_82_reverse_114_probe_53_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
         assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 82);
         assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 114);
-        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 51);
+        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 53);
         for profile in TOOL_PROFILES {
             assert_eq!(assert_profile_budget(profile), Ok(()));
         }
