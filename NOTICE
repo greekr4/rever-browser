@@ -28,3 +28,9 @@ distributed with this project:
   - @agentclientprotocol/claude-agent-acp (Apache-2.0)
   - @agentclientprotocol/codex-acp (Apache-2.0)
   - webcrack (MIT)
+
+Methodology references
+
+  Some Red Team probes follow checklists adapted from Claude-BugHunter
+  (https://github.com/elementalsouls/Claude-BugHunter), licensed CC-BY-4.0.
+  The checklists informed what each probe looks for; the code is our own.
