@@ -17,11 +17,17 @@ pub use graphql::is_graphql_endpoint;
 /// the probe only to single-use state-changing endpoints.
 pub use race::is_race_sensitive;
 
+/// The narrow attach matcher for `csrf_probe`: a state-changing, form-style
+/// request that carries cookies, used by the scan engine to wire the probe only
+/// to the classic CSRF shape (and not to JSON APIs, which are CSRF-resistant).
+pub use csrf::is_csrf_candidate;
+
 mod args;
 mod cmd;
 mod common;
 mod cors;
 mod crlf;
+mod csrf;
 mod graphql;
 mod host_header;
 mod idor;
@@ -55,6 +61,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(idor::RedteamAltSessionSet);
     registry.register(idor::IdorProbe);
     registry.register(cors::CorsProbe);
+    registry.register(csrf::CsrfProbe);
     registry.register(jwt::JwtProbe);
     registry.register(graphql::GraphqlProbe);
     registry.register(oauth::OauthProbe);
