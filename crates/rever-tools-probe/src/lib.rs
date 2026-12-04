@@ -17,6 +17,11 @@ pub use graphql::is_graphql_endpoint;
 /// the probe only to single-use state-changing endpoints.
 pub use race::is_race_sensitive;
 
+/// The narrow attach matcher for `websocket_probe`: a captured WebSocket
+/// handshake (a `ws://` / `wss://` endpoint). The scan wires the probe only to
+/// these.
+pub use websocket::is_websocket_handshake;
+
 mod args;
 mod cmd;
 mod common;
@@ -36,6 +41,7 @@ mod pickle;
 mod race;
 mod sqli;
 mod ssti;
+mod websocket;
 
 /// Registers every tool of this crate, in the order `buildMcpServer` does.
 pub fn register(registry: &mut ToolRegistry) {
@@ -59,6 +65,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(graphql::GraphqlProbe);
     registry.register(oauth::OauthProbe);
     registry.register(open_redirect::OpenRedirectProbe);
+    registry.register(websocket::WebsocketProbe);
 }
 
 /// Whether a request is an OAuth2 / OIDC endpoint, so the scan attaches
