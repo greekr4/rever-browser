@@ -22,6 +22,7 @@ mod graphql;
 mod idor;
 mod jwt;
 mod nosqli;
+mod oauth;
 mod path;
 mod path_write;
 mod payload;
@@ -47,7 +48,12 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(cors::CorsProbe);
     registry.register(jwt::JwtProbe);
     registry.register(graphql::GraphqlProbe);
+    registry.register(oauth::OauthProbe);
 }
+
+/// Whether a request is an OAuth2 / OIDC endpoint, so the scan attaches
+/// `oauth_probe` to it and only it. Narrow by design (see [`oauth`]).
+pub use oauth::is_oauth_endpoint;
 
 /// The JSON Schema the MCP SDK derives from a zod shape.
 pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {

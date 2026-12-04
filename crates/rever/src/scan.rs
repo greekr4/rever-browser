@@ -295,6 +295,10 @@ pub fn probes_for(
     if graphql_relevant {
         add("graphql_probe", with(None), "graphql");
     }
+    // Only where the request looks like OAuth2/OIDC, so plain endpoints stay clear.
+    if rever_tools_probe::is_oauth_endpoint(url, body) {
+        add("oauth_probe", with(None), "oauth");
+    }
     let query = query_pairs(url)
         .into_iter()
         .map(|(name, _)| name)
@@ -698,6 +702,12 @@ const CHECKS: &[VulnCheck] = &[
         check: "crlf_test({ requestId }) 로 헤더 주입을 1회 확인한다.",
     },
     VulnCheck {
+        id: "oauth",
+        owasp: "WSTG-ATHN:OAuth2/OIDC Misconfiguration",
+        severity: "high",
+        check: "OAuth2/OIDC 요청(/authorize 또는 /token)이면 oauth_probe({ requestId }) 를 1회 실행한다 — 캡처 요청의 쿼리와 바디를 오프라인으로 읽어 redirect_uri 위험(평문 http 또는 와일드카드), state 누락/취약(CSRF), 공개 클라이언트 코드 흐름의 PKCE 누락, 프래그먼트 토큰(암시적/하이브리드 흐름), 프런트채널 client_secret 유출, scope 과다를 판정한다. loopback/lab 타겟일 때만 공격자 redirect_uri 로 변형 1회를 보내 수락 여부(계정 탈취)를 확인한다. vulnerable:true 이면 확정, scope 과다는 candidate 로만 둔다.",
+    },
+    VulnCheck {
         id: "ssrf",
         owasp: "API7:SSRF / Open Redirect",
         severity: "high",
@@ -861,12 +871,15 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
     {
         push(&mut picked, "lfi");
     }
+    if rever_tools_probe::is_oauth_endpoint(url, None) {
+        push(&mut picked, "oauth");
+    }
     picked
 }
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 11] = [
+const MACHINE_CHECKS: [&str; 12] = [
     "broken_auth",
     "idor",
     "xss",
@@ -883,6 +896,8 @@ const MACHINE_CHECKS: [&str; 11] = [
     // graphql_probe is deterministic (offline schema read plus a few fixed small
     // reads), so the machine runs it, not a model.
     "graphql",
+    // oauth_probe is deterministic (narrow endpoint match), so the machine runs it.
+    "oauth",
 ];
 
 /// Whether an endpoint has a check that needs judgement (a file path, a URL or a
@@ -2539,6 +2554,45 @@ mod tests {
         // graphql is not in checks_for and is a machine check, so a bare GraphQL
         // GET (only broken_auth applies) still needs no model probe.
         assert!(!needs_model_probe("GET", "http://a.test/graphql"));
+    }
+
+    #[test]
+    fn oauth_probe_attaches_only_to_an_oauth_endpoint() {
+        let authorize = "http://a.test/oauth/authorize?response_type=code&client_id=a&redirect_uri=http://app/cb";
+        let probes = probes_for(authorize, "GET", authorize, "r1", None, false, None, false);
+        assert!(
+            probes
+                .iter()
+                .any(|probe| probe.tool == "oauth_probe" && probe.check == "oauth"),
+            "oauth_probe must attach to an /authorize request"
+        );
+        assert!(checks_for("GET", authorize).iter().any(|c| c.id == "oauth"));
+        // A token exchange whose body carries the OAuth parameters also attaches.
+        let token = "http://a.test/oauth/token";
+        assert!(
+            probes_for(
+                token,
+                "POST",
+                token,
+                "r2",
+                Some("grant_type=authorization_code&client_id=a"),
+                false,
+                None,
+                false,
+            )
+            .iter()
+            .any(|probe| probe.tool == "oauth_probe")
+        );
+        // A plain endpoint does not, keeping the narrow-matcher invariants green.
+        let plain = "http://a.test/api/items?q=1";
+        assert!(
+            probes_for(plain, "GET", plain, "r3", None, false, None, false)
+                .iter()
+                .all(|probe| probe.tool != "oauth_probe")
+        );
+        assert!(checks_for("GET", plain).iter().all(|c| c.id != "oauth"));
+        // oauth is a machine check, so it never forces a model probe on its own.
+        assert!(!needs_model_probe("GET", "http://a.test/api/orders?id=1"));
     }
 
     #[test]
