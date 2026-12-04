@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 mod args;
 mod cmd;
 mod common;
+mod cors;
 mod crlf;
 mod idor;
 mod jwt;
@@ -38,6 +39,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(idor::NoauthProbe);
     registry.register(idor::RedteamAltSessionSet);
     registry.register(idor::IdorProbe);
+    registry.register(cors::CorsProbe);
     registry.register(jwt::JwtProbe);
 }
 

@@ -254,6 +254,7 @@ pub fn probes_for(
     url: &str,
     request_id: &str,
     body: Option<&str>,
+    cors_relevant: bool,
     authorization: Option<&str>,
 ) -> Vec<Probe> {
     let mut probes = Vec::new();
@@ -278,6 +279,11 @@ pub fn probes_for(
     add("noauth_probe", with(None), "broken_auth");
     if has_id_param(url) {
         add("idor_probe", with(None), "idor");
+    }
+    // Only where the captured response carried a CORS grant, so token-less /
+    // same-origin-only endpoints stay clear and the invariant tests hold.
+    if cors_relevant {
+        add("cors_probe", with(None), "cors");
     }
     // Only where a token is actually present, so token-less endpoints stay clear.
     if request_has_jwt(url, body, authorization) {
@@ -518,6 +524,10 @@ pub struct CapturedRequest {
     pub resource_type: String,
     /// The request body as it was sent, for the names of its parameters.
     pub body: Option<String>,
+    /// The captured response's `Access-Control-Allow-Origin`, when it returned
+    /// one: the narrow signal that the endpoint participates in CORS, so
+    /// `cors_probe` attaches only where a cross-origin grant is in play.
+    pub response_acao: Option<String>,
     /// The `Authorization` header value, for spotting a Bearer JWT the URL and
     /// body cannot show.
     pub authorization: Option<String>,
@@ -532,6 +542,12 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
             request_id: request.request_id.clone(),
             resource_type: request.resource_type.clone(),
             body: request.request_post_data.clone(),
+            response_acao: request.response_headers.as_ref().and_then(|headers| {
+                headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("access-control-allow-origin"))
+                    .map(|(_, value)| value.clone())
+            }),
             authorization: request.request_headers.as_ref().and_then(|headers| {
                 headers
                     .iter()
@@ -680,6 +696,12 @@ const CHECKS: &[VulnCheck] = &[
         owasp: "API7:SSRF / Open Redirect",
         severity: "high",
         check: "URL 류 파라미터에 내부 주소(http://169.254.169.254/ 또는 http://localhost/)를 넣어 replay_request 로 1회 재생한다. 서버가 그 주소를 가져오거나 리다이렉트하면 SSRF/오픈리다이렉트.",
+    },
+    VulnCheck {
+        id: "cors",
+        owasp: "WSTG-CLNT:CORS Misconfiguration",
+        severity: "high",
+        check: "응답에 Access-Control-Allow-Origin 헤더가 있던 엔드포인트면 cors_probe({ requestId }) 를 1회 실행한다. 캡처된 응답 헤더를 오프라인으로 먼저 판정하고(특정 비자기 오리진 반영, null 오리진, 자격증명과 함께 온 와일드카드), 이어서 조작한 공격자 Origin 으로 요청을 1회만 보내 임의 오리진이 ACAO 에 반영되고 ACAC 가 true 인지 확인한다. 임의 오리진 반영에 자격증명까지 허용되면 자격증명 크로스 오리진 읽기로 high 확정이다. 한 번의 전송은 다른 액티브 프로브와 같은 capture-not-send 펜스를 지나므로 loopback/lab 이 아니면 상태 변경 요청은 전송되지 않고 기록만 된다.",
     },
     VulnCheck {
         id: "lfi",
@@ -832,7 +854,7 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 9] = [
+const MACHINE_CHECKS: [&str; 10] = [
     "broken_auth",
     "idor",
     "xss",
@@ -841,6 +863,9 @@ const MACHINE_CHECKS: [&str; 9] = [
     "sqli",
     "nosqli",
     "crlf",
+    // cors_probe is deterministic (header evaluation + one confirm send), so the
+    // machine runs it, not a model.
+    "cors",
     // jwt_probe is deterministic and offline, so the machine runs it, not a model.
     "jwt",
 ];
@@ -2003,11 +2028,22 @@ impl ScanRun {
                     let body = captures_of(method, url, captured)
                         .first()
                         .and_then(|request| request.body.as_deref());
+                    let cors_relevant = captures_of(method, url, captured)
+                        .first()
+                        .is_some_and(|request| request.response_acao.is_some());
                     let authorization = captures_of(method, url, captured)
                         .first()
                         .and_then(|request| request.authorization.as_deref());
                     let from = all.len();
-                    all.extend(probes_for(endpoint, method, url, id, body, authorization));
+                    all.extend(probes_for(
+                        endpoint,
+                        method,
+                        url,
+                        id,
+                        body,
+                        cors_relevant,
+                        authorization,
+                    ));
                     ProbePlan {
                         endpoint: endpoint.clone(),
                         indices: (from..all.len()).collect(),
@@ -2165,6 +2201,7 @@ mod tests {
             request_id: id.to_owned(),
             resource_type: "XHR".to_owned(),
             body: None,
+            response_acao: None,
             authorization: None,
         }
     }
@@ -2284,6 +2321,7 @@ mod tests {
             "http://a.test/api/items?sort=asc&q=x&cb=now",
             "r1",
             None,
+            false,
             None,
         );
         // No body, so nothing to inject a template into; a cache-busting name is no parameter.
@@ -2312,6 +2350,7 @@ mod tests {
             "http://a.test/api/login",
             "r2",
             Some(r#"{"username":"a","password":"b"}"#),
+            false,
             None,
         );
         assert_eq!(
@@ -2339,6 +2378,7 @@ mod tests {
             "http://a.test/api/order/7",
             "r3",
             Some("note=hi&status=open"),
+            false,
             None,
         );
         assert!(form.iter().any(|probe| probe.tool == "idor_probe"));
@@ -2349,6 +2389,37 @@ mod tests {
             ),
             ["file"]
         );
+    }
+
+    #[test]
+    fn cors_probe_attaches_only_when_the_response_carried_cors_headers() {
+        let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
+
+        // The captured response returned an Access-Control-Allow-Origin header.
+        let with_cors = probes_for(
+            "GET http://a.test/api/me",
+            "GET",
+            "http://a.test/api/me",
+            "r1",
+            None,
+            true,
+            None,
+        );
+        assert!(has("cors_probe", &with_cors));
+
+        // The same endpoint with no CORS grant in the capture: no cors_probe, and
+        // the needs_model_probe invariant holds because cors is a machine check.
+        let no_cors = probes_for(
+            "GET http://a.test/api/me",
+            "GET",
+            "http://a.test/api/me",
+            "r2",
+            None,
+            false,
+            None,
+        );
+        assert!(!has("cors_probe", &no_cors));
+        assert!(!needs_model_probe("GET", "http://a.test/api/me"));
     }
 
     #[test]
@@ -2363,6 +2434,7 @@ mod tests {
             "http://a.test/api/orders?id=1",
             "r1",
             None,
+            false,
             Some(&format!("Bearer {jwt}")),
         );
         assert!(has("jwt_probe", &bearer));
@@ -2373,6 +2445,7 @@ mod tests {
             &format!("http://a.test/cb?access_token={jwt}"),
             "r2",
             None,
+            false,
             None,
         );
         assert!(has("jwt_probe", &in_url));
@@ -2383,6 +2456,7 @@ mod tests {
             "http://a.test/api/session",
             "r3",
             Some(&format!("{{\"token\":\"{jwt}\"}}")),
+            false,
             None,
         );
         assert!(has("jwt_probe", &in_body));
@@ -2395,6 +2469,7 @@ mod tests {
             "http://a.test/api/orders?id=1",
             "r4",
             None,
+            false,
             Some("Basic dXNlcjpwYXNz"),
         );
         assert!(!has("jwt_probe", &none));
@@ -3028,6 +3103,7 @@ mod tests {
             request_id: id.to_owned(),
             resource_type: "XHR".to_owned(),
             body: None,
+            response_acao: None,
             authorization: None,
         }
     }
