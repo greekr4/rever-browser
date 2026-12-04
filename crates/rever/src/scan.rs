@@ -226,12 +226,37 @@ fn body_params(body: &str) -> Vec<String> {
 /// The probes a machine can run for one endpoint, each once: the checks whose tool
 /// takes a captured request and a parameter and says yes or no. A file path, a URL
 /// and a stored write need judgement and stay with a model session.
+/// A `eyJ…`-shaped 3-segment JWT anywhere in `text` (the header segment starts
+/// with the base64url of `{"`). The signature segment may be empty (alg:none).
+fn contains_jwt(text: &str) -> bool {
+    text.match_indices("eyJ").any(|(at, _)| {
+        let token = text[at..]
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
+            .next()
+            .unwrap_or("");
+        let mut segs = token.split('.');
+        matches!(
+            (segs.next(), segs.next(), segs.next(), segs.next()),
+            (Some(header), Some(payload), Some(_), None) if header.len() >= 3 && !payload.is_empty()
+        )
+    })
+}
+
+/// Whether the request carries a JWT the machine can analyze offline: an
+/// `Authorization: Bearer eyJ…` header, or an `eyJ…` token in the URL or body.
+fn request_has_jwt(url: &str, body: Option<&str>, authorization: Option<&str>) -> bool {
+    contains_jwt(url) || body.is_some_and(contains_jwt) || authorization.is_some_and(contains_jwt)
+}
+
 pub fn probes_for(
     endpoint: &str,
     method: &str,
     url: &str,
     request_id: &str,
     body: Option<&str>,
+    cors_relevant: bool,
+    authorization: Option<&str>,
+    graphql_relevant: bool,
 ) -> Vec<Probe> {
     let mut probes = Vec::new();
     let mut add = |tool: &'static str, args: Value, check: &'static str| {
@@ -255,6 +280,28 @@ pub fn probes_for(
     add("noauth_probe", with(None), "broken_auth");
     if has_id_param(url) {
         add("idor_probe", with(None), "idor");
+    }
+    // Only where the captured response carried a CORS grant, so token-less /
+    // same-origin-only endpoints stay clear and the invariant tests hold.
+    if cors_relevant {
+        add("cors_probe", with(None), "cors");
+    }
+    // Only where a token is actually present, so token-less endpoints stay clear.
+    if request_has_jwt(url, body, authorization) {
+        add("jwt_probe", with(None), "jwt");
+    }
+    // Only where the capture looks like GraphQL (a /graphql path or an operation
+    // body), so plain REST endpoints stay clear and the invariant tests hold.
+    if graphql_relevant {
+        add("graphql_probe", with(None), "graphql");
+    }
+    // Only where the request looks like OAuth2/OIDC, so plain endpoints stay clear.
+    if rever_tools_probe::is_oauth_endpoint(url, body) {
+        add("oauth_probe", with(None), "oauth");
+    }
+    // Only single-use state-changing endpoints, so plain reads stay clear.
+    if rever_tools_probe::is_race_sensitive(method, url, body) {
+        add("race_probe", with(None), "race");
     }
     let query = query_pairs(url)
         .into_iter()
@@ -491,6 +538,13 @@ pub struct CapturedRequest {
     pub resource_type: String,
     /// The request body as it was sent, for the names of its parameters.
     pub body: Option<String>,
+    /// The captured response's `Access-Control-Allow-Origin`, when it returned
+    /// one: the narrow signal that the endpoint participates in CORS, so
+    /// `cors_probe` attaches only where a cross-origin grant is in play.
+    pub response_acao: Option<String>,
+    /// The `Authorization` header value, for spotting a Bearer JWT the URL and
+    /// body cannot show.
+    pub authorization: Option<String>,
 }
 
 impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
@@ -502,6 +556,18 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
             request_id: request.request_id.clone(),
             resource_type: request.resource_type.clone(),
             body: request.request_post_data.clone(),
+            response_acao: request.response_headers.as_ref().and_then(|headers| {
+                headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("access-control-allow-origin"))
+                    .map(|(_, value)| value.clone())
+            }),
+            authorization: request.request_headers.as_ref().and_then(|headers| {
+                headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, value)| value.clone())
+            }),
         }
     }
 }
@@ -640,16 +706,46 @@ const CHECKS: &[VulnCheck] = &[
         check: "crlf_test({ requestId }) 로 헤더 주입을 1회 확인한다.",
     },
     VulnCheck {
+        id: "oauth",
+        owasp: "WSTG-ATHN:OAuth2/OIDC Misconfiguration",
+        severity: "high",
+        check: "OAuth2/OIDC 요청(/authorize 또는 /token)이면 oauth_probe({ requestId }) 를 1회 실행한다 — 캡처 요청의 쿼리와 바디를 오프라인으로 읽어 redirect_uri 위험(평문 http 또는 와일드카드), state 누락/취약(CSRF), 공개 클라이언트 코드 흐름의 PKCE 누락, 프래그먼트 토큰(암시적/하이브리드 흐름), 프런트채널 client_secret 유출, scope 과다를 판정한다. loopback/lab 타겟일 때만 공격자 redirect_uri 로 변형 1회를 보내 수락 여부(계정 탈취)를 확인한다. vulnerable:true 이면 확정, scope 과다는 candidate 로만 둔다.",
+    },
+    VulnCheck {
         id: "ssrf",
         owasp: "API7:SSRF / Open Redirect",
         severity: "high",
         check: "URL 류 파라미터에 내부 주소(http://169.254.169.254/ 또는 http://localhost/)를 넣어 replay_request 로 1회 재생한다. 서버가 그 주소를 가져오거나 리다이렉트하면 SSRF/오픈리다이렉트.",
     },
     VulnCheck {
+        id: "cors",
+        owasp: "WSTG-CLNT:CORS Misconfiguration",
+        severity: "high",
+        check: "응답에 Access-Control-Allow-Origin 헤더가 있던 엔드포인트면 cors_probe({ requestId }) 를 1회 실행한다. 캡처된 응답 헤더를 오프라인으로 먼저 판정하고(특정 비자기 오리진 반영, null 오리진, 자격증명과 함께 온 와일드카드), 이어서 조작한 공격자 Origin 으로 요청을 1회만 보내 임의 오리진이 ACAO 에 반영되고 ACAC 가 true 인지 확인한다. 임의 오리진 반영에 자격증명까지 허용되면 자격증명 크로스 오리진 읽기로 high 확정이다. 한 번의 전송은 다른 액티브 프로브와 같은 capture-not-send 펜스를 지나므로 loopback/lab 이 아니면 상태 변경 요청은 전송되지 않고 기록만 된다.",
+    },
+    VulnCheck {
         id: "lfi",
         owasp: "WSTG-ATHZ:LFI/Path Traversal",
         severity: "high",
         check: "파일/경로 파라미터가 § 마커로 지정되면 lfi_probe 로 경로 traversal 을 1회 확인한다.",
+    },
+    VulnCheck {
+        id: "jwt",
+        owasp: "WSTG-SESS:JWT Weaknesses",
+        severity: "high",
+        check: "요청이 Authorization Bearer 나 바디에 JWT(eyJ 로 시작하는 3분절 토큰)를 담고 있으면 jwt_probe({ requestId }) 를 1회 실행한다. 캡처된 토큰을 오프라인으로만 분석하고 아무것도 전송하지 않으므로 loopback/lab 게이트와 무관하게 동작한다. alg 가 none 이거나 비어 있으면 서명 스트리핑 critical, HS256 계열은 내장 약한 시크릿 사전으로 오프라인 HMAC 검사를 하고 하나라도 맞으면 시크릿 복구 critical 로 확정한다. kid 경로 traversal 과 jku/x5u 외부 키 URL 과 내장 jwk 헤더와 exp 누락이나 과도하게 긴 수명과 민감한 클레임도 함께 보고한다.",
+    },
+    VulnCheck {
+        id: "graphql",
+        owasp: "API8:GraphQL Misconfiguration",
+        severity: "medium",
+        check: "GraphQL 엔드포인트(/graphql 경로이거나 바디가 GraphQL 오퍼레이션)면 graphql_probe({ requestId }) 를 1회 실행한다. 캡처된 응답에 introspection 스키마가 있으면 오프라인으로 먼저 판정하고(introspection 노출, 위험 오퍼레이션 recon, 민감 필드 authz 후보), 이어서 작은 액티브 읽기를 보낸다. introspection 쿼리(graphql_introspect 재사용), __typename 을 여러 번 alias 한 요청 1회(서버가 전부 실행하면 alias/batch 제한 없음 후보), 적당히 중첩한 쿼리 1회(depth/cost 오류 없이 통과하면 depth 제한 없음 후보). 모든 전송은 다른 액티브 프로브와 같은 capture-not-send 펜스를 지나므로 loopback/lab 이 아니면 상태 변경 요청은 전송되지 않고 기록만 된다. GraphQL 기법은 Claude-BugHunter(CC-BY-4.0)에서 가져왔다.",
+    },
+    VulnCheck {
+        id: "race",
+        owasp: "WSTG-BUSL:Race Condition / TOCTOU",
+        severity: "high",
+        check: "쿠폰·잔액이체·투표·한정구매처럼 1회만 적용돼야 하는 상태변경 엔드포인트면 race_probe({ requestId }) 를 1회 실행한다. 같은 요청을 동시에 여러 번 발사해 2xx 성공이 2건 이상이면 TOCTOU 경쟁 확정(high/critical 후보). 동시발사는 loopback/lab 타겟에서만 작동하고 운영 타겟이면 전송 없이 미검증으로 기록한다.",
     },
 ];
 
@@ -766,6 +862,11 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
     if has_id_param(url) {
         push(&mut picked, "idor");
     }
+    // Path-only match here (the checklist has no body); probes_for also matches
+    // the body so a body-only signal still gets the machine probe.
+    if rever_tools_probe::is_race_sensitive(method, url, None) {
+        push(&mut picked, "race");
+    }
     if reflectable {
         for id in ["xss", "ssti", "cmdi", "sqli", "nosqli"] {
             push(&mut picked, id);
@@ -785,12 +886,15 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
     {
         push(&mut picked, "lfi");
     }
+    if rever_tools_probe::is_oauth_endpoint(url, None) {
+        push(&mut picked, "oauth");
+    }
     picked
 }
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 8] = [
+const MACHINE_CHECKS: [&str; 13] = [
     "broken_auth",
     "idor",
     "xss",
@@ -799,6 +903,18 @@ const MACHINE_CHECKS: [&str; 8] = [
     "sqli",
     "nosqli",
     "crlf",
+    // cors_probe is deterministic (header evaluation + one confirm send), so the
+    // machine runs it, not a model.
+    "cors",
+    // jwt_probe is deterministic and offline, so the machine runs it, not a model.
+    "jwt",
+    // graphql_probe is deterministic (offline schema read plus a few fixed small
+    // reads), so the machine runs it, not a model.
+    "graphql",
+    // oauth_probe is deterministic (narrow endpoint match), so the machine runs it.
+    "oauth",
+    // race_probe is deterministic (narrow endpoint match), so the machine runs it.
+    "race",
 ];
 
 /// Whether an endpoint has a check that needs judgement (a file path, a URL or a
@@ -1029,6 +1145,7 @@ const SCAN_TOOLS: &[&str] = &[
     "grep_scripts",
     "noauth_probe",
     "idor_probe",
+    "race_probe",
     "replay_request",
     "ssti_probe",
     "cmd_probe",
@@ -1959,8 +2076,24 @@ impl ScanRun {
                     let body = captures_of(method, url, captured)
                         .first()
                         .and_then(|request| request.body.as_deref());
+                    let cors_relevant = captures_of(method, url, captured)
+                        .first()
+                        .is_some_and(|request| request.response_acao.is_some());
+                    let authorization = captures_of(method, url, captured)
+                        .first()
+                        .and_then(|request| request.authorization.as_deref());
+                    let graphql_relevant = rever_tools_probe::is_graphql_endpoint(url, body);
                     let from = all.len();
-                    all.extend(probes_for(endpoint, method, url, id, body));
+                    all.extend(probes_for(
+                        endpoint,
+                        method,
+                        url,
+                        id,
+                        body,
+                        cors_relevant,
+                        authorization,
+                        graphql_relevant,
+                    ));
                     ProbePlan {
                         endpoint: endpoint.clone(),
                         indices: (from..all.len()).collect(),
@@ -2118,6 +2251,8 @@ mod tests {
             request_id: id.to_owned(),
             resource_type: "XHR".to_owned(),
             body: None,
+            response_acao: None,
+            authorization: None,
         }
     }
 
@@ -2236,6 +2371,9 @@ mod tests {
             "http://a.test/api/items?sort=asc&q=x&cb=now",
             "r1",
             None,
+            false,
+            None,
+            false,
         );
         // No body, so nothing to inject a template into; a cache-busting name is no parameter.
         assert_eq!(
@@ -2263,6 +2401,9 @@ mod tests {
             "http://a.test/api/login",
             "r2",
             Some(r#"{"username":"a","password":"b"}"#),
+            false,
+            None,
+            false,
         );
         assert_eq!(
             post.iter().map(|probe| probe.check).collect::<Vec<_>>(),
@@ -2289,6 +2430,9 @@ mod tests {
             "http://a.test/api/order/7",
             "r3",
             Some("note=hi&status=open"),
+            false,
+            None,
+            false,
         );
         assert!(form.iter().any(|probe| probe.tool == "idor_probe"));
         assert_eq!(form[3].args, json!({ "requestId": "r3", "param": "note" }));
@@ -2298,6 +2442,237 @@ mod tests {
             ),
             ["file"]
         );
+    }
+
+    #[test]
+    fn cors_probe_attaches_only_when_the_response_carried_cors_headers() {
+        let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
+
+        // The captured response returned an Access-Control-Allow-Origin header.
+        let with_cors = probes_for(
+            "GET http://a.test/api/me",
+            "GET",
+            "http://a.test/api/me",
+            "r1",
+            None,
+            true,
+            None,
+            false,
+        );
+        assert!(has("cors_probe", &with_cors));
+
+        // The same endpoint with no CORS grant in the capture: no cors_probe, and
+        // the needs_model_probe invariant holds because cors is a machine check.
+        let no_cors = probes_for(
+            "GET http://a.test/api/me",
+            "GET",
+            "http://a.test/api/me",
+            "r2",
+            None,
+            false,
+            None,
+            false,
+        );
+        assert!(!has("cors_probe", &no_cors));
+        assert!(!needs_model_probe("GET", "http://a.test/api/me"));
+    }
+
+    #[test]
+    fn jwt_probe_attaches_only_when_a_token_is_present() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sig";
+        let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
+
+        // A Bearer header carries the JWT the URL and body cannot show.
+        let bearer = probes_for(
+            "GET http://a.test/api/orders?id=1",
+            "GET",
+            "http://a.test/api/orders?id=1",
+            "r1",
+            None,
+            false,
+            Some(&format!("Bearer {jwt}")),
+            false,
+        );
+        assert!(has("jwt_probe", &bearer));
+        // A token in the URL (an access_token query) is caught too.
+        let in_url = probes_for(
+            &format!("GET http://a.test/cb?access_token={jwt}"),
+            "GET",
+            &format!("http://a.test/cb?access_token={jwt}"),
+            "r2",
+            None,
+            false,
+            None,
+            false,
+        );
+        assert!(has("jwt_probe", &in_url));
+        // A token in the body is caught.
+        let in_body = probes_for(
+            "POST http://a.test/api/session",
+            "POST",
+            "http://a.test/api/session",
+            "r3",
+            Some(&format!("{{\"token\":\"{jwt}\"}}")),
+            false,
+            None,
+            false,
+        );
+        assert!(has("jwt_probe", &in_body));
+
+        // No token anywhere: no jwt_probe, and the invariant at the needs_model_probe
+        // test holds because jwt is a machine check.
+        let none = probes_for(
+            "GET http://a.test/api/orders?id=1",
+            "GET",
+            "http://a.test/api/orders?id=1",
+            "r4",
+            None,
+            false,
+            Some("Basic dXNlcjpwYXNz"),
+            false,
+        );
+        assert!(!has("jwt_probe", &none));
+        assert!(!needs_model_probe("GET", "http://a.test/api/orders?id=1"));
+    }
+
+    #[test]
+    fn graphql_probe_attaches_only_to_graphql_endpoints() {
+        let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
+        // A GraphQL endpoint: graphql_probe attaches.
+        let gql = probes_for(
+            "POST http://a.test/graphql",
+            "POST",
+            "http://a.test/graphql",
+            "r1",
+            Some(r#"{"query":"{ me { id } }"}"#),
+            false,
+            None,
+            rever_tools_probe::is_graphql_endpoint(
+                "http://a.test/graphql",
+                Some(r#"{"query":"{ me { id } }"}"#),
+            ),
+        );
+        assert!(has("graphql_probe", &gql));
+        // A plain REST endpoint with the same shape: no graphql_probe, and the
+        // needs_model_probe invariant holds because graphql is a machine check.
+        let rest = probes_for(
+            "POST http://a.test/api/login",
+            "POST",
+            "http://a.test/api/login",
+            "r2",
+            Some(r#"{"username":"a","password":"b"}"#),
+            false,
+            None,
+            rever_tools_probe::is_graphql_endpoint(
+                "http://a.test/api/login",
+                Some(r#"{"username":"a","password":"b"}"#),
+            ),
+        );
+        assert!(!has("graphql_probe", &rest));
+        // graphql is not in checks_for and is a machine check, so a bare GraphQL
+        // GET (only broken_auth applies) still needs no model probe.
+        assert!(!needs_model_probe("GET", "http://a.test/graphql"));
+    }
+
+    #[test]
+    fn oauth_probe_attaches_only_to_an_oauth_endpoint() {
+        let authorize = "http://a.test/oauth/authorize?response_type=code&client_id=a&redirect_uri=http://app/cb";
+        let probes = probes_for(authorize, "GET", authorize, "r1", None, false, None, false);
+        assert!(
+            probes
+                .iter()
+                .any(|probe| probe.tool == "oauth_probe" && probe.check == "oauth"),
+            "oauth_probe must attach to an /authorize request"
+        );
+        assert!(checks_for("GET", authorize).iter().any(|c| c.id == "oauth"));
+        // A token exchange whose body carries the OAuth parameters also attaches.
+        let token = "http://a.test/oauth/token";
+        assert!(
+            probes_for(
+                token,
+                "POST",
+                token,
+                "r2",
+                Some("grant_type=authorization_code&client_id=a"),
+                false,
+                None,
+                false,
+            )
+            .iter()
+            .any(|probe| probe.tool == "oauth_probe")
+        );
+        // A plain endpoint does not, keeping the narrow-matcher invariants green.
+        let plain = "http://a.test/api/items?q=1";
+        assert!(
+            probes_for(plain, "GET", plain, "r3", None, false, None, false)
+                .iter()
+                .all(|probe| probe.tool != "oauth_probe")
+        );
+        assert!(checks_for("GET", plain).iter().all(|c| c.id != "oauth"));
+        // oauth is a machine check, so it never forces a model probe on its own.
+        assert!(!needs_model_probe("GET", "http://a.test/api/orders?id=1"));
+    }
+
+    #[test]
+    fn race_probe_attaches_only_to_single_use_state_changing_endpoints() {
+        // A single-use state-changing action gets race_probe once, with the
+        // "race" check at high severity.
+        let redeem = probes_for(
+            "POST http://a.test/api/coupon/redeem",
+            "POST",
+            "http://a.test/api/coupon/redeem",
+            "r1",
+            Some(r#"{"code":"SAVE10"}"#),
+            false,
+            None,
+            false,
+        );
+        let race: Vec<_> = redeem
+            .iter()
+            .filter(|probe| probe.tool == "race_probe")
+            .collect();
+        assert_eq!(race.len(), 1);
+        assert_eq!((race[0].check, race[0].severity), ("race", "high"));
+        assert_eq!(race[0].args, json!({ "requestId": "r1" }));
+        // Body-only signal (generic path) still attaches in probes_for.
+        let transfer = probes_for(
+            "POST http://a.test/api/do",
+            "POST",
+            "http://a.test/api/do",
+            "r2",
+            Some(r#"{"action":"withdraw","amount":5}"#),
+            false,
+            None,
+            false,
+        );
+        assert!(transfer.iter().any(|probe| probe.tool == "race_probe"));
+        // A plain POST and a GET on a sensitive path do NOT get race_probe.
+        let login = probes_for(
+            "POST http://a.test/api/login",
+            "POST",
+            "http://a.test/api/login",
+            "r3",
+            Some(r#"{"user":"a"}"#),
+            false,
+            None,
+            false,
+        );
+        assert!(!login.iter().any(|probe| probe.tool == "race_probe"));
+        let get = probes_for(
+            "GET http://a.test/api/coupon/redeem?code=x",
+            "GET",
+            "http://a.test/api/coupon/redeem?code=x",
+            "r4",
+            None,
+            false,
+            None,
+            false,
+        );
+        assert!(!get.iter().any(|probe| probe.tool == "race_probe"));
+        // The checklist lists the race check for a sensitive path, and race is a
+        // machine check, so it never forces a model probe on its own.
+        assert!(checklist_for("POST", "http://a.test/api/wallet/transfer").contains("race"));
+        assert!(MACHINE_CHECKS.contains(&"race"));
     }
 
     #[test]
@@ -2927,6 +3302,8 @@ mod tests {
             request_id: id.to_owned(),
             resource_type: "XHR".to_owned(),
             body: None,
+            response_acao: None,
+            authorization: None,
         }
     }
 

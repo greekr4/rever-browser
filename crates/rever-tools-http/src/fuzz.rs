@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 
 use crate::request_spec::{RequestSpec, build_request_spec, parse_mods};
-use crate::send::send;
+use crate::send::{SendOutcome, send};
 use crate::{pretty, schema};
 
 const DEFAULT_MARKER: &str = "§§";
@@ -60,6 +60,37 @@ fn contains_marker(spec: &RequestSpec, marker: &str) -> bool {
     spec.url.contains(marker)
         || spec.body.as_deref().unwrap_or_default().contains(marker)
         || spec.headers.values().any(|v| v.contains(marker))
+}
+
+/// Fire `n` copies of `spec` concurrently with at most `par` in flight, each
+/// through the fence-gated [`send`]. Returns, in request order, every send's
+/// start offset (ms from the first) paired with its outcome. This is the shared
+/// concurrent-send core behind both `burst_send` and `race_probe`, so neither
+/// reimplements the parallel loop nor opens its own socket.
+pub async fn burst_parallel(
+    spec: &RequestSpec,
+    n: usize,
+    par: usize,
+    timeout: Duration,
+) -> Vec<(u64, SendOutcome)> {
+    let started = Instant::now();
+    let mut outcomes: Vec<(usize, u64, SendOutcome)> = stream::iter(0..n)
+        .map(|i| {
+            let spec = spec.clone();
+            async move {
+                let offset = started.elapsed().as_millis() as u64;
+                let out = send(&spec, timeout).await;
+                (i, offset, out)
+            }
+        })
+        .buffer_unordered(par)
+        .collect()
+        .await;
+    outcomes.sort_by_key(|o| o.0);
+    outcomes
+        .into_iter()
+        .map(|(_, offset, out)| (offset, out))
+        .collect()
 }
 
 pub struct IntruderRun;
@@ -218,35 +249,15 @@ impl Tool for BurstSend {
             };
 
             let started = Instant::now();
-            // Fire n sends with at most `par` in flight at once.
-            let mut outcomes: Vec<(usize, u64, u16, usize, u64, Option<String>)> =
-                stream::iter(0..n)
-                    .map(|i| {
-                        let spec = spec.clone();
-                        async move {
-                            let offset = started.elapsed().as_millis() as u64;
-                            let out = send(&spec, SEND_TIMEOUT).await;
-                            (
-                                i,
-                                offset,
-                                out.status,
-                                out.body.len(),
-                                out.elapsed_ms,
-                                out.error,
-                            )
-                        }
-                    })
-                    .buffer_unordered(par)
-                    .collect()
-                    .await;
+            // Fire n sends with at most `par` in flight at once, via the shared core.
+            let outcomes = burst_parallel(&spec, n, par, SEND_TIMEOUT).await;
             let wall_clock = started.elapsed().as_millis() as u64;
-            outcomes.sort_by_key(|o| o.0);
 
-            let mut durations: Vec<u64> = outcomes.iter().map(|o| o.4).collect();
+            let mut durations: Vec<u64> = outcomes.iter().map(|(_, out)| out.elapsed_ms).collect();
             durations.sort_unstable();
             let mut status_counts: std::collections::BTreeMap<u16, u64> = Default::default();
-            for o in &outcomes {
-                *status_counts.entry(o.2).or_default() += 1;
+            for (_, out) in &outcomes {
+                *status_counts.entry(out.status).or_default() += 1;
             }
             let status_counts: serde_json::Map<String, Value> = status_counts
                 .into_iter()
@@ -254,13 +265,13 @@ impl Tool for BurstSend {
                 .collect();
             let results: Vec<Value> = outcomes
                 .iter()
-                .map(|(_, offset, status, length, duration, error)| {
+                .map(|(offset, out)| {
                     json!({
-                        "status": status,
-                        "length": length,
-                        "durationMs": duration,
+                        "status": out.status,
+                        "length": out.body.len(),
+                        "durationMs": out.elapsed_ms,
                         "startedOffsetMs": offset,
-                        "error": error,
+                        "error": out.error,
                     })
                 })
                 .collect();
