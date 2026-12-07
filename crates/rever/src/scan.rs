@@ -263,6 +263,7 @@ pub fn probes_for(
     graphql_relevant: bool,
     csrf_relevant: bool,
     cache_relevant: bool,
+    xml_relevant: bool,
 ) -> Vec<Probe> {
     let mut probes = Vec::new();
     let mut add = |tool: &'static str, args: Value, check: &'static str| {
@@ -327,6 +328,11 @@ pub fn probes_for(
     // header, so plain non-cacheable endpoints stay clear.
     if method.eq_ignore_ascii_case("GET") && cache_relevant {
         add("cache_poison_probe", with(None), "cache_poison");
+    }
+    // Only where the request accepts XML / SOAP, so JSON / form / plain endpoints
+    // stay clear and the invariant tests hold.
+    if xml_relevant {
+        add("xxe_probe", with(None), "xxe");
     }
     let query = query_pairs(url)
         .into_iter()
@@ -581,7 +587,9 @@ pub struct CapturedRequest {
     /// where there is a session to ride.
     pub has_cookie: bool,
     /// The request's `Content-Type`, for telling a browser form (CSRF-prone) from
-    /// a JSON API (CSRF-resistant by its preflight).
+    /// a JSON API (CSRF-resistant by its preflight), and the narrow signal (with
+    /// the body) that an endpoint accepts XML so `xxe_probe` attaches only to
+    /// XML / SOAP endpoints.
     pub content_type: Option<String>,
     /// Whether this capture is a web-cache-poisoning candidate (a cacheable GET
     /// response, or one that reflects an unkeyed request header): the narrow
@@ -846,6 +854,12 @@ const CHECKS: &[VulnCheck] = &[
         severity: "high",
         check: "캐시 가능한 GET 엔드포인트면 cache_poison_probe({ requestId }) 를 1회 실행한다. 캡처 응답이 공유 캐시 대상인지(Cache-Control public/s-maxage, Age, X-Cache/CF-Cache-Status HIT, Via/CDN 헤더) 그리고 언키드 요청 헤더(X-Forwarded-Host, X-Forwarded-Scheme, X-Forwarded-Proto, X-Host, X-Original-URL, X-Rewrite-URL)가 본문이나 Location 에 반영되는지 오프라인으로 먼저 판정한다. 캐시 가능하면서 반영되면 medium 후보다. loopback/lab 에서는 언키드 헤더에 공격자 마커와 캐시 버스터 쿼리를 넣어 1회 보내 응답이 마커를 반영하고 캐시 가능한지 확인하고, 이어서 같은 캐시 키로 깨끗한 요청을 1회 보내 그 응답이 오염된 마커를 돌려받으면 웹 캐시 포이즈닝 high 확정이다(vulnerable:true). 두 번의 요청만 보내고 스윕하지 않는다. (endpoint, header) 로 중복을 제거한다. 기법은 Claude-BugHunter(CC-BY-4.0)에서 가져왔다.",
     },
+    VulnCheck {
+        id: "xxe",
+        owasp: "WSTG-INPV:XML External Entity",
+        severity: "high",
+        check: "XML/SOAP 를 받는 엔드포인트(Content-Type 이 application/xml, text/xml, application/soap+xml, +xml 이거나 바디가 XML 선언/DOCTYPE/SOAP 엔벨로프로 시작)면 xxe_probe({ requestId }) 를 1회 실행한다. 인밴드 전용이다(콜라보레이터 미구축이라 아웃오브밴드 유출은 시도하지 않는다). 존재하지 않는 로컬 파일을 가리키는 외부 엔티티 탐지 페이로드를 1회 보내 응답이 확장 참조를 반영하거나 외부 엔티티 로드 실패 오류를 돌려주면 외부 엔티티 해석 확인(high candidate). loopback/lab 타겟이면 /etc/passwd 읽기 페이로드를 1회 더 보내 시그니처가 돌아오면 인밴드 파일 읽기 확정(critical). 두 전송 모두 다른 액티브 프로브와 같은 capture-not-send 펜스를 지나므로 loopback/lab 이 아니면 상태 변경 요청은 전송되지 않고 기록만 된다. DOCTYPE 거부 오류는 하드닝된 파서로 보고 vulnerable 로 올리지 않는다. XXE 기법은 Claude-BugHunter(CC-BY-4.0)에서 가져왔다.",
+    },
 ];
 
 /// Whether an endpoint looks auth / reset-related by its path: the narrow matcher
@@ -1029,7 +1043,7 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 18] = [
+const MACHINE_CHECKS: [&str; 19] = [
     "broken_auth",
     "idor",
     "xss",
@@ -1063,6 +1077,9 @@ const MACHINE_CHECKS: [&str; 18] = [
     // cache_poison_probe is deterministic (offline cache/reflection read plus a
     // bounded poison + clean pair), so the machine runs it, not a model.
     "cache_poison",
+    // xxe_probe is deterministic (narrow XML-endpoint match, fixed in-band
+    // payloads and a fixed response decision), so the machine runs it, not a model.
+    "xxe",
 ];
 
 /// Whether an endpoint has a check that needs judgement (a file path, a URL or a
@@ -2244,6 +2261,10 @@ impl ScanRun {
                     let cache_relevant = captures_of(method, url, captured)
                         .first()
                         .is_some_and(|request| request.cache_poison_relevant);
+                    let content_type = captures_of(method, url, captured)
+                        .first()
+                        .and_then(|request| request.content_type.as_deref());
+                    let xml_relevant = rever_tools_probe::is_xml_endpoint(content_type, body);
                     let from = all.len();
                     all.extend(probes_for(
                         endpoint,
@@ -2256,6 +2277,7 @@ impl ScanRun {
                         graphql_relevant,
                         csrf_relevant,
                         cache_relevant,
+                        xml_relevant,
                     ));
                     ProbePlan {
                         endpoint: endpoint.clone(),
@@ -2542,6 +2564,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         // No body, so nothing to inject a template into; a cache-busting name is no parameter.
         assert_eq!(
@@ -2571,6 +2594,7 @@ mod tests {
             Some(r#"{"username":"a","password":"b"}"#),
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -2607,6 +2631,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert!(form.iter().any(|probe| probe.tool == "idor_probe"));
         assert_eq!(form[3].args, json!({ "requestId": "r3", "param": "note" }));
@@ -2634,6 +2659,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert!(has("cors_probe", &with_cors));
 
@@ -2647,6 +2673,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -2672,6 +2699,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert!(has("jwt_probe", &bearer));
         // A token in the URL (an access_token query) is caught too.
@@ -2683,6 +2711,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -2700,6 +2729,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert!(has("jwt_probe", &in_body));
 
@@ -2713,6 +2743,7 @@ mod tests {
             None,
             false,
             Some("Basic dXNlcjpwYXNz"),
+            false,
             false,
             false,
             false,
@@ -2739,6 +2770,7 @@ mod tests {
             ),
             false,
             false,
+            false,
         );
         assert!(has("graphql_probe", &gql));
         // A plain REST endpoint with the same shape: no graphql_probe, and the
@@ -2757,6 +2789,7 @@ mod tests {
             ),
             false,
             false,
+            false,
         );
         assert!(!has("graphql_probe", &rest));
         // graphql is not in checks_for and is a machine check, so a bare GraphQL
@@ -2769,6 +2802,7 @@ mod tests {
         let authorize = "http://a.test/oauth/authorize?response_type=code&client_id=a&redirect_uri=http://app/cb";
         let probes = probes_for(
             authorize, "GET", authorize, "r1", None, false, None, false, false,
+            false,
             false,
         );
         assert!(
@@ -2792,6 +2826,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             )
             .iter()
             .any(|probe| probe.tool == "oauth_probe")
@@ -2799,7 +2834,7 @@ mod tests {
         // A plain endpoint does not, keeping the narrow-matcher invariants green.
         let plain = "http://a.test/api/items?q=1";
         assert!(
-            probes_for(plain, "GET", plain, "r3", None, false, None, false, false, false)
+            probes_for(plain, "GET", plain, "r3", None, false, None, false, false, false, false)
                 .iter()
                 .all(|probe| probe.tool != "oauth_probe")
         );
@@ -2823,6 +2858,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         let race: Vec<_> = redeem
             .iter()
@@ -2843,6 +2879,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert!(transfer.iter().any(|probe| probe.tool == "race_probe"));
         // A plain POST and a GET on a sensitive path do NOT get race_probe.
@@ -2857,6 +2894,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert!(!login.iter().any(|probe| probe.tool == "race_probe"));
         let get = probes_for(
@@ -2867,6 +2905,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -2892,6 +2931,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         let open_redirect: Vec<&Value> = probes
             .iter()
@@ -2914,6 +2954,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert!(form.iter().any(|probe| probe.tool == "open_redirect_probe"
             && probe.args == json!({ "requestId": "r2", "param": "return" })));
@@ -2926,6 +2967,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -2970,7 +3012,8 @@ mod tests {
                     false,
                     None,
                     false,
-                    false, false)
+                    false, false,
+                    false)
                 .iter()
                 .any(|p| p.tool == "host_header_probe"),
                 "{url}"
@@ -2990,7 +3033,8 @@ mod tests {
                 false,
                 None,
                 false,
-                false, false)
+                false, false,
+                false)
             .iter()
             .any(|p| p.tool == "host_header_probe")
         );
@@ -3019,6 +3063,7 @@ mod tests {
             false,
             true,
             false,
+            false,
         );
         assert!(has("csrf_probe", &form));
 
@@ -3033,6 +3078,7 @@ mod tests {
             Some("name=bob"),
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -3090,6 +3136,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
                 false
             )
             .iter()
@@ -3107,6 +3154,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
                 false
             )
             .iter()
@@ -3122,6 +3170,7 @@ mod tests {
                 None,
                 false,
                 None,
+                false,
                 false,
                 false,
                 false
@@ -3151,6 +3200,7 @@ mod tests {
             false,
             false,
             true,
+            false,
         );
         assert!(has("cache_poison_probe", &cacheable));
 
@@ -3163,6 +3213,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -3181,6 +3232,7 @@ mod tests {
             false,
             false,
             true,
+            false,
         );
         assert!(!has("cache_poison_probe", &post));
 
@@ -3188,6 +3240,75 @@ mod tests {
         // never forces a model probe: the needs_model_probe invariant holds.
         assert!(MACHINE_CHECKS.contains(&"cache_poison"));
         assert!(!needs_model_probe("GET", "http://a.test/api/item"));
+    }
+
+    #[test]
+    fn xxe_probe_attaches_only_to_xml_accepting_endpoints() {
+        let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
+
+        // An XML Content-Type marks the endpoint as XML-accepting.
+        let ct = rever_tools_probe::is_xml_endpoint(Some("application/xml"), Some("<a/>"));
+        let xml = probes_for(
+            "POST http://a.test/api/import",
+            "POST",
+            "http://a.test/api/import",
+            "r1",
+            Some("<a/>"),
+            false,
+            None,
+            false,
+            false,
+            false,
+            ct,
+        );
+        assert!(has("xxe_probe", &xml));
+
+        // A SOAP body with no Content-Type is caught by the body heuristic.
+        let body = "<soap:Envelope xmlns:soap=\"...\"><soap:Body/></soap:Envelope>";
+        let soap_relevant = rever_tools_probe::is_xml_endpoint(None, Some(body));
+        let soap = probes_for(
+            "POST http://a.test/api/soap",
+            "POST",
+            "http://a.test/api/soap",
+            "r2",
+            Some(body),
+            false,
+            None,
+            false,
+            false,
+            false,
+            soap_relevant,
+        );
+        assert!(has("xxe_probe", &soap));
+
+        // A JSON endpoint of the same shape does not attach, and the
+        // needs_model_probe invariant holds because xxe is a machine check.
+        let json_body = r#"{"name":"a"}"#;
+        let json_relevant =
+            rever_tools_probe::is_xml_endpoint(Some("application/json"), Some(json_body));
+        let not_xml = probes_for(
+            "POST http://a.test/api/import",
+            "POST",
+            "http://a.test/api/import",
+            "r3",
+            Some(json_body),
+            false,
+            None,
+            false,
+            false,
+            false,
+            json_relevant,
+        );
+        assert!(!has("xxe_probe", &not_xml));
+        // xxe is machine-run and, like cors / jwt / graphql, body-and-header
+        // dependent: it lives only in probes_for, never in the checklist, so it
+        // can never force a model probe on its own.
+        assert!(MACHINE_CHECKS.contains(&"xxe"));
+        assert!(
+            !checks_for("POST", "http://a.test/api/import")
+                .iter()
+                .any(|c| c.id == "xxe")
+        );
     }
 
     #[test]

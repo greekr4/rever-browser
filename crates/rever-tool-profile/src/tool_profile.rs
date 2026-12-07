@@ -257,6 +257,7 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("oauth_probe", PROBE),
     ("file_upload_probe", PROBE),
     ("cache_poison_probe", PROBE),
+    ("xxe_probe", PROBE),
     // hidden (15) — external catalog only. No profile offers these: each one
     // answers an error or is a no-op in this build.
     ("console_exceptions", HIDDEN),
@@ -548,6 +549,7 @@ mod tests {
         "host_header_probe",
         "file_upload_probe",
         "cache_poison_probe",
+        "xxe_probe",
         "run_steps",
     ];
 
