@@ -71,6 +71,33 @@ fn mmss(secs: u32) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
+// The diagonal slash cut carved through the banner glyphs, echoing the logo
+// (resources/icon.svg: a -32° slash sliced across the reversed R). The phase is
+// the projection of a glyph cell onto the slash normal, in pixels: a Menlo cell
+// at 9px is ~5.4px wide and ~9px tall, so sin(32°)·5.4 and cos(32°)·9.
+const SLASH_COL: f32 = 2.862;
+const SLASH_ROW: f32 = 7.632;
+/// Where the slash crosses, and the half-width of the cut (in the same pixels).
+const SLASH_C: f32 = 150.0;
+const SLASH_W: f32 = 6.0;
+
+/// One banner row with the diagonal slash carved out of its glyphs: a `#` that
+/// falls inside the slash band becomes a space, so the cut reads as negative
+/// space without disturbing the monospace column alignment.
+fn slash_row(line: &str, row: usize) -> String {
+    line.chars()
+        .enumerate()
+        .map(|(col, ch)| {
+            let phase = SLASH_COL * col as f32 + SLASH_ROW * row as f32;
+            if ch == '#' && (phase - SLASH_C).abs() < SLASH_W {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
 /// The ASCII banner with only its first `visible` lines printed (the rest not
 /// yet typed). `visible >= 14` shows the whole thing.
 fn banner(visible: usize) -> Div {
@@ -90,7 +117,7 @@ fn banner(visible: usize) -> Div {
                 div()
                     .whitespace_nowrap()
                     .text_color(rgb(CRT_GREEN))
-                    .child(*line),
+                    .child(slash_row(line, i)),
             );
         }
     }
@@ -100,7 +127,7 @@ fn banner(visible: usize) -> Div {
                 div()
                     .whitespace_nowrap()
                     .text_color(rgb(CRT_VULN))
-                    .child(*line),
+                    .child(slash_row(line, BANNER_R.len() + i)),
             );
         }
     }
