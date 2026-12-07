@@ -22,12 +22,18 @@ pub use race::is_race_sensitive;
 /// to the classic CSRF shape (and not to JSON APIs, which are CSRF-resistant).
 pub use csrf::is_csrf_candidate;
 
+/// The narrow attach matcher for `file_upload_probe`: a multipart/form-data
+/// POST/PUT/PATCH that carries a file part. Used by the scan engine so the probe
+/// attaches only to real file uploads.
+pub use file_upload::is_multipart_file_upload;
+
 mod args;
 mod cmd;
 mod common;
 mod cors;
 mod crlf;
 mod csrf;
+mod file_upload;
 mod graphql;
 mod host_header;
 mod idor;
@@ -54,6 +60,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(path::PathProbe);
     registry.register(path::LfiProbe);
     registry.register(path_write::PathWriteProbe);
+    registry.register(file_upload::FileUploadProbe);
     registry.register(pickle::PickleGadget);
     registry.register(race::RaceProbe);
     registry.register(host_header::HostHeaderProbe);

@@ -317,6 +317,11 @@ pub fn probes_for(
     if csrf_relevant {
         add("csrf_probe", with(None), "csrf");
     }
+    // Only multipart/form-data uploads that carry a file part, so plain forms and
+    // reads stay clear. Matched on the body shape (headers are not passed here).
+    if rever_tools_probe::is_multipart_file_upload(method, body) {
+        add("file_upload_probe", with(None), "file_upload");
+    }
     let query = query_pairs(url)
         .into_iter()
         .map(|(name, _)| name)
@@ -792,6 +797,12 @@ const CHECKS: &[VulnCheck] = &[
         check: "쿠폰·잔액이체·투표·한정구매처럼 1회만 적용돼야 하는 상태변경 엔드포인트면 race_probe({ requestId }) 를 1회 실행한다. 같은 요청을 동시에 여러 번 발사해 2xx 성공이 2건 이상이면 TOCTOU 경쟁 확정(high/critical 후보). 동시발사는 loopback/lab 타겟에서만 작동하고 운영 타겟이면 전송 없이 미검증으로 기록한다.",
     },
     VulnCheck {
+        id: "file_upload",
+        owasp: "WSTG-BUSL:Unrestricted File Upload",
+        severity: "high",
+        check: "multipart/form-data 파일 업로드면 file_upload_probe({ requestId }) 를 1회 실행한다. 오프라인으로 캡처된 파일 파트(파일명, 파트 Content-Type)의 위험 타입(.php/.jsp/.aspx/.svg/.html 류)과 응답의 저장 경로 노출을 먼저 판정하고, loopback/lab 타겟이면 우회 변형을 한 번에 하나씩 재전송한다(이중 확장자 file.php.jpg, 널바이트 file.php%00.jpg, .php 본문에 image/jpeg 미스매치, 스크립트가 든 .svg, 대소문자 .pHp). 서버가 2xx 로 수락하고 저장 파일이 다시 서빙되면 실행형/스크립트 타입은 RCE 또는 저장형 XSS 로 vulnerable:true 확정(critical/high). 전송은 cors/noauth 와 같은 capture-not-send 펜스를 지나 운영 타겟이면 기록만 한다. (endpoint) 로 중복을 제거한다. 파일명이 서버 파일명이 되는 param traversal 은 path_write_probe 가 담당하니 중복하지 않는다. 기법은 Claude-BugHunter(CC-BY-4.0)에서 가져왔다.",
+    },
+    VulnCheck {
         id: "host_header",
         owasp: "WSTG-CONF:Host Header Injection",
         severity: "high",
@@ -986,7 +997,7 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 16] = [
+const MACHINE_CHECKS: [&str; 17] = [
     "broken_auth",
     "idor",
     "xss",
@@ -1014,6 +1025,9 @@ const MACHINE_CHECKS: [&str; 16] = [
     // csrf_probe is deterministic (offline token/SameSite read plus one gated
     // confirm send), so the machine runs it, not a model.
     "csrf",
+    // file_upload_probe is deterministic (offline type classification + a fixed,
+    // capped set of bypass re-sends), so the machine runs it, not a model.
+    "file_upload",
 ];
 
 /// Whether an endpoint has a check that needs judgement (a file path, a URL or a
@@ -2995,6 +3009,67 @@ mod tests {
             Some("application/x-www-form-urlencoded"),
             true
         ));
+    }
+
+    #[test]
+    fn file_upload_attaches_only_to_multipart_uploads_with_a_file_part() {
+        let url = "http://a.test/api/avatar";
+        let boundary = "----b";
+        let upload = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nbytes\r\n--{boundary}--\r\n"
+        );
+        // A multipart POST that carries a file part attaches the probe.
+        assert!(
+            probes_for(
+                &format!("POST {url}"),
+                "POST",
+                url,
+                "r1",
+                Some(&upload),
+                false,
+                None,
+                false,
+                false
+            )
+            .iter()
+            .any(|p| p.tool == "file_upload_probe")
+        );
+        // A urlencoded form POST (no multipart, no file part) does not attach.
+        assert!(
+            !probes_for(
+                &format!("POST {url}"),
+                "POST",
+                url,
+                "r2",
+                Some("name=a&avatar=b"),
+                false,
+                None,
+                false,
+                false
+            )
+            .iter()
+            .any(|p| p.tool == "file_upload_probe")
+        );
+        // A GET with no body never attaches.
+        assert!(
+            !probes_for(
+                &format!("GET {url}"),
+                "GET",
+                url,
+                "r3",
+                None,
+                false,
+                None,
+                false,
+                false
+            )
+            .iter()
+            .any(|p| p.tool == "file_upload_probe")
+        );
+        // file_upload is a machine check and is not in checks_for (which has no
+        // body), so attaching it does not change needs_model_probe.
+        assert!(MACHINE_CHECKS.contains(&"file_upload"));
+        assert!(!needs_model_probe("GET", "http://a.test/api/orders?id=1"));
     }
 
     #[test]
