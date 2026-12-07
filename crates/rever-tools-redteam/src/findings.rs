@@ -362,6 +362,69 @@ pub fn clear_findings_for_site(ctx: &ToolContext, url: &str) -> usize {
     })
 }
 
+/// A deterministic machine-probe hit the scan persists on its own, without a
+/// model session. The scan builds one when a machine check fires
+/// (`vulnerable=true`); persisting it straight to the store means a model worker
+/// cut off at its 240s deadline can no longer lose the firing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MachineFinding {
+    /// The affected endpoint URL (scopes the finding to its origin).
+    pub url: String,
+    pub title: String,
+    pub body: String,
+    /// The finding category (`vuln` for the machine vulnerability probes).
+    pub category: String,
+    pub severity: String,
+    /// The machine check id that fired. With the origin and category it is the
+    /// idempotency key, so the same firing is never stored twice.
+    pub check: String,
+    pub tags: Vec<String>,
+}
+
+/// Persist machine-probe hits as `candidate` findings, idempotently, reusing the
+/// same atomic-rename store as `finding_add`. Identity is (canonical origin,
+/// category, check): the same check firing again on the same origin (whatever the
+/// loopback spelling) stores nothing, so re-running a scan or persisting twice in
+/// one run never duplicates. A model `finding_add` is left free to record its own.
+/// Returns how many were newly saved.
+pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    with_store(ctx, |findings| {
+        let mut added = 0usize;
+        for item in items {
+            let origin = canonical_origin_key(origin_of(Some(&item.url)).as_deref());
+            let exists = findings.iter().any(|f| {
+                f.0.get("machineCheck").and_then(Value::as_str) == Some(item.check.as_str())
+                    && f.0.get("category").and_then(Value::as_str) == Some(item.category.as_str())
+                    && canonical_origin_key(f.0.get("origin").and_then(Value::as_str)) == origin
+            });
+            if exists {
+                continue;
+            }
+            let mut f = Map::new();
+            f.insert("id".into(), json!(Uuid::new_v4().to_string()));
+            f.insert("title".into(), json!(mask_pii(&item.title)));
+            f.insert("severity".into(), json!(item.severity));
+            f.insert("category".into(), json!(item.category));
+            f.insert("body".into(), json!(mask_pii(&item.body)));
+            f.insert("url".into(), json!(mask_pii(&item.url)));
+            f.insert("evidenceIds".into(), json!([]));
+            f.insert("status".into(), json!("candidate"));
+            f.insert("machineCheck".into(), json!(item.check));
+            f.insert("tags".into(), json!(item.tags));
+            if let Some(origin) = &origin {
+                f.insert("origin".into(), json!(origin));
+            }
+            f.insert("createdAt".into(), json!(now_ms()));
+            findings.push(Finding(f));
+            added += 1;
+        }
+        (added, added > 0)
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReportBucket {
     Confirmed,
@@ -1292,6 +1355,50 @@ mod tests {
         let report = export_findings(&ctx, Some(site), None, false).unwrap();
         assert!(report.contains("XSS in q"), "{report}");
         assert_ne!(report, "No findings recorded yet for localhost:8099.");
+    }
+
+    // A machine check that fired must persist as a candidate without a model
+    // session, and persisting the same firing again must not duplicate it — the
+    // deterministic result survives a 240s worker kill without flooding the store.
+    #[tokio::test]
+    async fn machine_findings_persist_once_and_are_idempotent() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(Some("http://127.0.0.1:8099/"));
+        let sqli = || MachineFinding {
+            url: "http://127.0.0.1:8099/api?q=1".to_owned(),
+            title: "머신 프로브 격발: sqli".to_owned(),
+            body: "결정론적 머신 프로브 sqli 가 vulnerable=true 로 격발했다.".to_owned(),
+            category: "vuln".to_owned(),
+            severity: "critical".to_owned(),
+            check: "sqli".to_owned(),
+            tags: vec!["machine-probe".to_owned(), "sqli".to_owned()],
+        };
+        assert_eq!(persist_machine_findings(&ctx, vec![sqli()]), 1);
+
+        // A new context reloads from disk; the same firing (localhost vs 127.0.0.1
+        // folded by canonical_origin_key) stores nothing more.
+        let later = dir.ctx(None);
+        assert_eq!(persist_machine_findings(&later, vec![sqli()]), 0);
+        let list = list_findings(&later);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].text("status"), "candidate");
+        assert_eq!(list[0].text("machineCheck"), "sqli");
+        assert_eq!(list[0].origin(), Some("localhost:8099"));
+
+        // A different check on the same origin is a separate candidate.
+        let mut xss = sqli();
+        xss.check = "xss".to_owned();
+        xss.title = "머신 프로브 격발: xss".to_owned();
+        assert_eq!(persist_machine_findings(&later, vec![xss]), 1);
+        assert_eq!(list_findings(&later).len(), 2);
+
+        // Persisted to disk and readable in the scan's scoped report.
+        assert!(disk(&dir).contains("\"machineCheck\": \"sqli\""));
+        let report = export_findings(&later, Some("http://127.0.0.1:8099/"), None, false).unwrap();
+        assert!(
+            report.contains("sqli") && report.contains("xss"),
+            "{report}"
+        );
     }
 
     #[tokio::test]

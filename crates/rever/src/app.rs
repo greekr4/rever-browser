@@ -4735,6 +4735,14 @@ impl Browser {
                     rever_scope::scope::add_scope_hosts(&hosts);
                 }
                 crate::scan::ScanAction::ExportReport => {}
+                // Deterministic machine-probe hits persist to the same store as
+                // finding_add (atomic rename), idempotently, with no model session.
+                crate::scan::ScanAction::PersistFindings(items) => {
+                    rever_tools_redteam::findings::persist_machine_findings(
+                        &self.tool_context,
+                        items,
+                    );
+                }
                 // The probes are tool calls; a thread runs them one after another and
                 // the outcomes wake the scan.
                 crate::scan::ScanAction::RunProbes(probes) => {

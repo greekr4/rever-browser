@@ -17,6 +17,7 @@ use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
 use rever_tool_profile::risky_tools::own_cli_calls;
 use rever_tools_api::tool::ToolDef;
+use rever_tools_redteam::findings::MachineFinding;
 use serde_json::{Value, json};
 
 use crate::agent::{AgentEvent, AgentSession};
@@ -496,6 +497,32 @@ fn finding_title(args: Option<&Value>) -> Option<String> {
 /// the report reads back from `findings.json`.
 fn finding_saved(result: &str) -> bool {
     result.contains("\"id\"") && !result.contains("not saved")
+}
+
+/// The severity the checklist names for a machine check, by its id.
+fn severity_of_check(check: &str) -> &'static str {
+    CHECKS
+        .iter()
+        .find(|c| c.id == check)
+        .map_or("medium", |c| c.severity)
+}
+
+/// A candidate finding for a machine check that fired (`vulnerable=true`), built
+/// straight from the probe result so the scan records it without a model session.
+fn machine_finding(check: &'static str, method: &str, url: &str, evidence: &str) -> MachineFinding {
+    let path = path_of(url);
+    let summary: String = evidence.chars().take(400).collect();
+    MachineFinding {
+        url: url.to_owned(),
+        title: format!("머신 프로브 격발: {check} ({method} {path})"),
+        body: format!(
+            "결정론적 머신 프로브 {check} 가 vulnerable=true 로 격발했다.\n대상: {method} {url}\n근거: {summary}\n미확인: 모델이 재현하고 실증해야 확정된다(candidate)."
+        ),
+        category: "vuln".to_owned(),
+        severity: severity_of_check(check).to_owned(),
+        check: check.to_owned(),
+        tags: vec!["machine-probe".to_owned(), check.to_owned()],
+    }
 }
 
 fn path_of(url: &str) -> String {
@@ -1499,6 +1526,10 @@ pub enum ScanAction {
     /// Run these probes as they are and hand the outcomes back, in order, with
     /// [`ScanRun::set_probe_outcomes`]; the app holds the tools.
     RunProbes(Vec<Probe>),
+    /// Persist these deterministic machine-probe hits as candidate findings now
+    /// (the app holds the store), so a model worker cut off at its deadline cannot
+    /// lose a firing. Idempotent in the store, so re-emitting is safe.
+    PersistFindings(Vec<MachineFinding>),
     /// The scan finished; close the tabs it opened for its pages.
     CloseScanTabs,
 }
@@ -1543,6 +1574,9 @@ pub struct ScanRun {
     probe_fired: std::collections::HashMap<String, Vec<&'static str>>,
     /// The machine is running the probes and the hidden-path sweep still has to start.
     sweep_pending: bool,
+    /// Machine-probe hits built in [`ScanRun::set_probe_outcomes`], waiting for the
+    /// next pump to hand them to the app for persistence.
+    pending_machine_findings: Vec<MachineFinding>,
     pub report: String,
     pub log: Vec<ScanLine>,
     /// One tile per opened tab: what its worker is doing (the tab grid).
@@ -1590,6 +1624,7 @@ impl ScanRun {
             probe_checks: Vec::new(),
             probe_fired: Default::default(),
             sweep_pending: false,
+            pending_machine_findings: Vec::new(),
             report: String::new(),
             log: Vec::new(),
             tabs: Vec::new(),
@@ -1693,7 +1728,14 @@ impl ScanRun {
                 };
                 if probe_fired(result) == Some(true) {
                     notes.push(result.clone());
-                    checks_fired.extend(self.probe_checks.get(at).copied());
+                    if let Some(check) = self.probe_checks.get(at).copied() {
+                        checks_fired.push(check);
+                        let (method, url) = endpoint
+                            .split_once(' ')
+                            .unwrap_or(("GET", endpoint.as_str()));
+                        self.pending_machine_findings
+                            .push(machine_finding(check, method, url, result));
+                    }
                 }
             }
             // A check the machine cannot run gets its model probe whatever the
@@ -1863,6 +1905,19 @@ impl ScanRun {
                 eprintln!("[scan] turn stopped at its {secs}s cap");
             }
             self.turn = Some(turn);
+        }
+
+        // Deterministic machine-probe hits go to the store straight away (the app
+        // persists them), so a model worker cut off at its deadline cannot lose
+        // them. Done before the stop jump so a stop keeps them too.
+        if !self.pending_machine_findings.is_empty() {
+            let items = std::mem::take(&mut self.pending_machine_findings);
+            self.log(
+                LineKind::Finding,
+                format!("머신 프로브 격발 {}건을 기록한다", items.len()),
+                None,
+            );
+            actions.push(ScanAction::PersistFindings(items));
         }
 
         // 2. A stop request jumps to the report (keeping what was found);
