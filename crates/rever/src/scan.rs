@@ -250,7 +250,7 @@ fn request_has_jwt(url: &str, body: Option<&str>, authorization: Option<&str>) -
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "one capture-derived relevance signal per narrow probe (cors/jwt/graphql/csrf); grouping them into a struct would only move the same fields"
+    reason = "one capture-derived relevance signal per narrow probe (cors/jwt/graphql/csrf/cache); grouping them into a struct would only move the same fields"
 )]
 pub fn probes_for(
     endpoint: &str,
@@ -262,6 +262,7 @@ pub fn probes_for(
     authorization: Option<&str>,
     graphql_relevant: bool,
     csrf_relevant: bool,
+    cache_relevant: bool,
 ) -> Vec<Probe> {
     let mut probes = Vec::new();
     let mut add = |tool: &'static str, args: Value, check: &'static str| {
@@ -321,6 +322,11 @@ pub fn probes_for(
     // reads stay clear. Matched on the body shape (headers are not passed here).
     if rever_tools_probe::is_multipart_file_upload(method, body) {
         add("file_upload_probe", with(None), "file_upload");
+    }
+    // Only cacheable GET responses, or ones that already reflect an unkeyed
+    // header, so plain non-cacheable endpoints stay clear.
+    if method.eq_ignore_ascii_case("GET") && cache_relevant {
+        add("cache_poison_probe", with(None), "cache_poison");
     }
     let query = query_pairs(url)
         .into_iter()
@@ -577,6 +583,10 @@ pub struct CapturedRequest {
     /// The request's `Content-Type`, for telling a browser form (CSRF-prone) from
     /// a JSON API (CSRF-resistant by its preflight).
     pub content_type: Option<String>,
+    /// Whether this capture is a web-cache-poisoning candidate (a cacheable GET
+    /// response, or one that reflects an unkeyed request header): the narrow
+    /// signal that attaches `cache_poison_probe` and nothing else.
+    pub cache_poison_relevant: bool,
 }
 
 impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
@@ -611,6 +621,22 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
                     .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
                     .map(|(_, value)| value.clone())
             }),
+            cache_poison_relevant: {
+                let to_pairs = |headers: Option<&rever_core::traffic::Headers>| {
+                    headers.map_or_else(Vec::new, |headers| {
+                        headers
+                            .iter()
+                            .map(|(name, value)| (name.clone(), value.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                };
+                rever_tools_probe::is_cache_poison_candidate(
+                    &request.method,
+                    &to_pairs(request.response_headers.as_ref()),
+                    &to_pairs(request.request_headers.as_ref()),
+                    request.response_body.as_deref().unwrap_or_default(),
+                )
+            },
         }
     }
 }
@@ -814,6 +840,12 @@ const CHECKS: &[VulnCheck] = &[
         severity: "medium",
         check: "쿠키를 싣는 상태 변경 폼 요청(POST/PUT/PATCH/DELETE 이고 본문이 urlencoded/multipart)이면 csrf_probe({ requestId }) 를 1회 실행한다. 캡처 요청과 Set-Cookie 응답을 오프라인으로 읽어 anti-CSRF 토큰 부재(body/query 의 csrf/xsrf/_token/authenticity_token 필드나 X-CSRF-Token 헤더가 없음)와 세션 쿠키의 SameSite(Strict 면 방어되어 보고 안 함, Lax 면 크로스사이트 POST 가 막혀 low, None 이나 누락이면 심각도 상승)를 판정한다. 이어서 loopback/lab 에서만 크로스사이트 Origin 에 Referer 없이 1회 재생해 서버가 여전히 2xx 로 응답하면 Origin/Referer 미검증으로 CSRF 확정(vulnerable:true, medium/high). 캡처되지 않으면 candidate 로 두고 (endpoint) 로 중복 제거한다. CSRF 기법은 Claude-BugHunter(CC-BY-4.0)에서 가져왔다.",
     },
+    VulnCheck {
+        id: "cache_poison",
+        owasp: "WSTG-CONF:Web Cache Poisoning",
+        severity: "high",
+        check: "캐시 가능한 GET 엔드포인트면 cache_poison_probe({ requestId }) 를 1회 실행한다. 캡처 응답이 공유 캐시 대상인지(Cache-Control public/s-maxage, Age, X-Cache/CF-Cache-Status HIT, Via/CDN 헤더) 그리고 언키드 요청 헤더(X-Forwarded-Host, X-Forwarded-Scheme, X-Forwarded-Proto, X-Host, X-Original-URL, X-Rewrite-URL)가 본문이나 Location 에 반영되는지 오프라인으로 먼저 판정한다. 캐시 가능하면서 반영되면 medium 후보다. loopback/lab 에서는 언키드 헤더에 공격자 마커와 캐시 버스터 쿼리를 넣어 1회 보내 응답이 마커를 반영하고 캐시 가능한지 확인하고, 이어서 같은 캐시 키로 깨끗한 요청을 1회 보내 그 응답이 오염된 마커를 돌려받으면 웹 캐시 포이즈닝 high 확정이다(vulnerable:true). 두 번의 요청만 보내고 스윕하지 않는다. (endpoint, header) 로 중복을 제거한다. 기법은 Claude-BugHunter(CC-BY-4.0)에서 가져왔다.",
+    },
 ];
 
 /// Whether an endpoint looks auth / reset-related by its path: the narrow matcher
@@ -997,7 +1029,7 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 17] = [
+const MACHINE_CHECKS: [&str; 18] = [
     "broken_auth",
     "idor",
     "xss",
@@ -1028,6 +1060,9 @@ const MACHINE_CHECKS: [&str; 17] = [
     // file_upload_probe is deterministic (offline type classification + a fixed,
     // capped set of bypass re-sends), so the machine runs it, not a model.
     "file_upload",
+    // cache_poison_probe is deterministic (offline cache/reflection read plus a
+    // bounded poison + clean pair), so the machine runs it, not a model.
+    "cache_poison",
 ];
 
 /// Whether an endpoint has a check that needs judgement (a file path, a URL or a
@@ -2206,6 +2241,9 @@ impl ScanRun {
                                     request.has_cookie,
                                 )
                             });
+                    let cache_relevant = captures_of(method, url, captured)
+                        .first()
+                        .is_some_and(|request| request.cache_poison_relevant);
                     let from = all.len();
                     all.extend(probes_for(
                         endpoint,
@@ -2217,6 +2255,7 @@ impl ScanRun {
                         authorization,
                         graphql_relevant,
                         csrf_relevant,
+                        cache_relevant,
                     ));
                     ProbePlan {
                         endpoint: endpoint.clone(),
@@ -2379,6 +2418,7 @@ mod tests {
             authorization: None,
             has_cookie: false,
             content_type: None,
+            cache_poison_relevant: false,
         }
     }
 
@@ -2501,6 +2541,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         // No body, so nothing to inject a template into; a cache-busting name is no parameter.
         assert_eq!(
@@ -2530,6 +2571,7 @@ mod tests {
             Some(r#"{"username":"a","password":"b"}"#),
             false,
             None,
+            false,
             false,
             false,
         );
@@ -2564,6 +2606,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         assert!(form.iter().any(|probe| probe.tool == "idor_probe"));
         assert_eq!(form[3].args, json!({ "requestId": "r3", "param": "note" }));
@@ -2590,6 +2633,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         assert!(has("cors_probe", &with_cors));
 
@@ -2603,6 +2647,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
             false,
         );
@@ -2626,6 +2671,7 @@ mod tests {
             Some(&format!("Bearer {jwt}")),
             false,
             false,
+            false,
         );
         assert!(has("jwt_probe", &bearer));
         // A token in the URL (an access_token query) is caught too.
@@ -2637,6 +2683,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
             false,
         );
@@ -2652,6 +2699,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         assert!(has("jwt_probe", &in_body));
 
@@ -2665,6 +2713,7 @@ mod tests {
             None,
             false,
             Some("Basic dXNlcjpwYXNz"),
+            false,
             false,
             false,
         );
@@ -2689,6 +2738,7 @@ mod tests {
                 Some(r#"{"query":"{ me { id } }"}"#),
             ),
             false,
+            false,
         );
         assert!(has("graphql_probe", &gql));
         // A plain REST endpoint with the same shape: no graphql_probe, and the
@@ -2706,6 +2756,7 @@ mod tests {
                 Some(r#"{"username":"a","password":"b"}"#),
             ),
             false,
+            false,
         );
         assert!(!has("graphql_probe", &rest));
         // graphql is not in checks_for and is a machine check, so a bare GraphQL
@@ -2718,6 +2769,7 @@ mod tests {
         let authorize = "http://a.test/oauth/authorize?response_type=code&client_id=a&redirect_uri=http://app/cb";
         let probes = probes_for(
             authorize, "GET", authorize, "r1", None, false, None, false, false,
+            false,
         );
         assert!(
             probes
@@ -2739,6 +2791,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .iter()
             .any(|probe| probe.tool == "oauth_probe")
@@ -2746,7 +2799,7 @@ mod tests {
         // A plain endpoint does not, keeping the narrow-matcher invariants green.
         let plain = "http://a.test/api/items?q=1";
         assert!(
-            probes_for(plain, "GET", plain, "r3", None, false, None, false, false)
+            probes_for(plain, "GET", plain, "r3", None, false, None, false, false, false)
                 .iter()
                 .all(|probe| probe.tool != "oauth_probe")
         );
@@ -2769,6 +2822,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         let race: Vec<_> = redeem
             .iter()
@@ -2788,6 +2842,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         assert!(transfer.iter().any(|probe| probe.tool == "race_probe"));
         // A plain POST and a GET on a sensitive path do NOT get race_probe.
@@ -2801,6 +2856,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         assert!(!login.iter().any(|probe| probe.tool == "race_probe"));
         let get = probes_for(
@@ -2811,6 +2867,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
             false,
         );
@@ -2834,6 +2891,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         let open_redirect: Vec<&Value> = probes
             .iter()
@@ -2855,6 +2913,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         assert!(form.iter().any(|probe| probe.tool == "open_redirect_probe"
             && probe.args == json!({ "requestId": "r2", "param": "return" })));
@@ -2867,6 +2926,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
             false,
         );
@@ -2910,8 +2970,7 @@ mod tests {
                     false,
                     None,
                     false,
-                    false
-                )
+                    false, false)
                 .iter()
                 .any(|p| p.tool == "host_header_probe"),
                 "{url}"
@@ -2931,8 +2990,7 @@ mod tests {
                 false,
                 None,
                 false,
-                false
-            )
+                false, false)
             .iter()
             .any(|p| p.tool == "host_header_probe")
         );
@@ -2960,6 +3018,7 @@ mod tests {
             None,
             false,
             true,
+            false,
         );
         assert!(has("csrf_probe", &form));
 
@@ -2974,6 +3033,7 @@ mod tests {
             Some("name=bob"),
             false,
             None,
+            false,
             false,
             false,
         );
@@ -3029,6 +3089,7 @@ mod tests {
                 false,
                 None,
                 false,
+                false,
                 false
             )
             .iter()
@@ -3044,6 +3105,7 @@ mod tests {
                 Some("name=a&avatar=b"),
                 false,
                 None,
+                false,
                 false,
                 false
             )
@@ -3061,6 +3123,7 @@ mod tests {
                 false,
                 None,
                 false,
+                false,
                 false
             )
             .iter()
@@ -3070,6 +3133,61 @@ mod tests {
         // body), so attaching it does not change needs_model_probe.
         assert!(MACHINE_CHECKS.contains(&"file_upload"));
         assert!(!needs_model_probe("GET", "http://a.test/api/orders?id=1"));
+    }
+
+    #[test]
+    fn cache_poison_attaches_only_to_cacheable_get_endpoints() {
+        let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
+
+        // A cacheable GET (cache_relevant from the captured response): attaches.
+        let cacheable = probes_for(
+            "GET http://a.test/api/item",
+            "GET",
+            "http://a.test/api/item",
+            "r1",
+            None,
+            false,
+            None,
+            false,
+            false,
+            true,
+        );
+        assert!(has("cache_poison_probe", &cacheable));
+
+        // The same GET with no cache signal: no cache_poison_probe.
+        let plain = probes_for(
+            "GET http://a.test/api/item",
+            "GET",
+            "http://a.test/api/item",
+            "r2",
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+        );
+        assert!(!has("cache_poison_probe", &plain));
+
+        // A non-GET method never attaches, even when the capture looked cacheable.
+        let post = probes_for(
+            "POST http://a.test/api/item",
+            "POST",
+            "http://a.test/api/item",
+            "r3",
+            None,
+            false,
+            None,
+            false,
+            false,
+            true,
+        );
+        assert!(!has("cache_poison_probe", &post));
+
+        // cache_poison is a machine check and is not in checks_for, so attaching it
+        // never forces a model probe: the needs_model_probe invariant holds.
+        assert!(MACHINE_CHECKS.contains(&"cache_poison"));
+        assert!(!needs_model_probe("GET", "http://a.test/api/item"));
     }
 
     #[test]
@@ -3703,6 +3821,7 @@ mod tests {
             authorization: None,
             has_cookie: false,
             content_type: None,
+            cache_poison_relevant: false,
         }
     }
 

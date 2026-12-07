@@ -28,6 +28,7 @@ pub use csrf::is_csrf_candidate;
 pub use file_upload::is_multipart_file_upload;
 
 mod args;
+mod cache_poison;
 mod cmd;
 mod common;
 mod cors;
@@ -73,7 +74,12 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(graphql::GraphqlProbe);
     registry.register(oauth::OauthProbe);
     registry.register(open_redirect::OpenRedirectProbe);
+    registry.register(cache_poison::CachePoisonProbe);
 }
+
+/// The narrow attach matcher for `cache_poison_probe`: the scan wires it only to
+/// cacheable GET responses, or ones that already reflect an unkeyed header.
+pub use cache_poison::is_cache_poison_candidate;
 
 /// Whether a request is an OAuth2 / OIDC endpoint, so the scan attaches
 /// `oauth_probe` to it and only it. Narrow by design (see [`oauth`]).
