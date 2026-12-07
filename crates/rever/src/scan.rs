@@ -2851,10 +2851,7 @@ mod tests {
     fn oauth_probe_attaches_only_to_an_oauth_endpoint() {
         let authorize = "http://a.test/oauth/authorize?response_type=code&client_id=a&redirect_uri=http://app/cb";
         let probes = probes_for(
-            authorize, "GET", authorize, "r1", None, false, None, false, false,
-            false,
-            false,
-            false,
+            authorize, "GET", authorize, "r1", None, false, None, false, false, false, false, false,
         );
         assert!(
             probes
@@ -2886,9 +2883,11 @@ mod tests {
         // A plain endpoint does not, keeping the narrow-matcher invariants green.
         let plain = "http://a.test/api/items?q=1";
         assert!(
-            probes_for(plain, "GET", plain, "r3", None, false, None, false, false, false, false, false)
-                .iter()
-                .all(|probe| probe.tool != "oauth_probe")
+            probes_for(
+                plain, "GET", plain, "r3", None, false, None, false, false, false, false, false
+            )
+            .iter()
+            .all(|probe| probe.tool != "oauth_probe")
         );
         assert!(checks_for("GET", plain).iter().all(|c| c.id != "oauth"));
         // oauth is a machine check, so it never forces a model probe on its own.
@@ -3057,6 +3056,10 @@ mod tests {
             false,
             None,
             false,
+            false,
+            false,
+            false,
+            false,
         );
         let ssrf: Vec<&Value> = probes
             .iter()
@@ -3076,6 +3079,10 @@ mod tests {
             false,
             None,
             false,
+            false,
+            false,
+            false,
+            false,
         );
         assert!(relative.iter().all(|probe| probe.tool != "ssrf_probe"));
 
@@ -3088,6 +3095,10 @@ mod tests {
             Some("webhook=https://10.0.0.1/hook&name=bob"),
             false,
             None,
+            false,
+            false,
+            false,
+            false,
             false,
         );
         assert!(form.iter().any(|probe| probe.tool == "ssrf_probe"
@@ -3102,6 +3113,10 @@ mod tests {
             None,
             false,
             None,
+            false,
+            false,
+            false,
+            false,
             false,
         );
         assert!(none.iter().all(|probe| probe.tool != "ssrf_probe"));
@@ -3142,9 +3157,11 @@ mod tests {
                     false,
                     None,
                     false,
-                    false, false,
                     false,
-                    false)
+                    false,
+                    false,
+                    false
+                )
                 .iter()
                 .any(|p| p.tool == "host_header_probe"),
                 "{url}"
@@ -3164,9 +3181,11 @@ mod tests {
                 false,
                 None,
                 false,
-                false, false,
                 false,
-                false)
+                false,
+                false,
+                false
+            )
             .iter()
             .any(|p| p.tool == "host_header_probe")
         );
