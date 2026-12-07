@@ -514,9 +514,9 @@ fn machine_finding(check: &'static str, method: &str, url: &str, evidence: &str)
     let summary: String = evidence.chars().take(400).collect();
     MachineFinding {
         url: url.to_owned(),
-        title: format!("머신 프로브 격발: {check} ({method} {path})"),
+        title: format!("Machine probe fired: {check} ({method} {path})"),
         body: format!(
-            "결정론적 머신 프로브 {check} 가 vulnerable=true 로 격발했다.\n대상: {method} {url}\n근거: {summary}\n미확인: 모델이 재현하고 실증해야 확정된다(candidate)."
+            "Deterministic machine probe {check} fired with vulnerable=true.\nTarget: {method} {url}\nEvidence: {summary}\nUnconfirmed: a model must reproduce and prove impact to confirm (candidate)."
         ),
         category: "vuln".to_owned(),
         severity: severity_of_check(check).to_owned(),
@@ -1914,7 +1914,7 @@ impl ScanRun {
             let items = std::mem::take(&mut self.pending_machine_findings);
             self.log(
                 LineKind::Finding,
-                format!("머신 프로브 격발 {}건을 기록한다", items.len()),
+                format!("Recording {} machine-probe hit(s)", items.len()),
                 None,
             );
             actions.push(ScanAction::PersistFindings(items));
@@ -1928,7 +1928,7 @@ impl ScanRun {
             self.queue.clear();
             self.log(
                 LineKind::Phase,
-                "중지 요청 — 수집된 것으로 보고서를 만든다",
+                "Stop requested: writing the report from what was collected",
                 None,
             );
             self.trace("stop requested: the report is written from what was found");
@@ -1945,7 +1945,7 @@ impl ScanRun {
 
         // 3. The very first pump starts the auth bootstrap.
         if self.phase == Phase::Auth && self.turn.is_none() && self.pool.is_empty() {
-            self.log(LineKind::Phase, "인증 부트스트랩", None);
+            self.log(LineKind::Phase, "Auth bootstrap", None);
             self.trace("phase auth");
             self.start_turn(
                 spawn,
@@ -1969,13 +1969,13 @@ impl ScanRun {
                 self.log(
                     LineKind::Phase,
                     if authed {
-                        "인증 세션 확보됨"
+                        "Auth session established"
                     } else if answered {
-                        "인증 게이트 없음 (공개 스캔)"
+                        "No auth gate (public scan)"
                     } else if stopped {
-                        "인증 확인 시간 상한 (공개 스캔으로 진행)"
+                        "Auth check timed out (continuing as public scan)"
                     } else {
-                        "인증 확인 실패 (공개 스캔으로 진행)"
+                        "Auth check failed (continuing as public scan)"
                     },
                     None,
                 );
@@ -1985,7 +1985,7 @@ impl ScanRun {
                 if authed && self.intensity == "full" {
                     // A second identity is what confirms BOLA/IDOR: anonymous is
                     // denied, but can a different tenant read the owner's object?
-                    self.log(LineKind::Phase, "대체 테넌트 등록", None);
+                    self.log(LineKind::Phase, "Registering alternate tenant", None);
                     self.trace("phase alt-tenant");
                     self.start_turn(
                         spawn,
@@ -2006,13 +2006,13 @@ impl ScanRun {
                 self.log(
                     LineKind::Phase,
                     if ready {
-                        "공격자 테넌트 준비됨 — idor_probe 교차 검증 가능"
+                        "Attacker tenant ready (idor_probe cross-check available)"
                     } else if answered {
-                        "대체 테넌트 없음 (IDOR 은 후보로 남음)"
+                        "No alternate tenant (IDOR stays a candidate)"
                     } else if stopped {
-                        "대체 테넌트 등록 시간 상한 (IDOR 은 후보로 남음)"
+                        "Alternate tenant setup timed out (IDOR stays a candidate)"
                     } else {
-                        "대체 테넌트 등록 실패 (IDOR 은 후보로 남음)"
+                        "Alternate tenant setup failed (IDOR stays a candidate)"
                     },
                     None,
                 );
@@ -2037,7 +2037,7 @@ impl ScanRun {
                 }
                 self.log(
                     LineKind::Phase,
-                    format!("검사할 페이지 {}개", self.links.len()),
+                    format!("{} page(s) to inspect", self.links.len()),
                     None,
                 );
                 // Scope follow for the hosts the app really talked to.
@@ -2046,7 +2046,7 @@ impl ScanRun {
                 if !hosts.is_empty() {
                     self.log(
                         LineKind::Phase,
-                        format!("범위 확장: {}", hosts.join(", ")),
+                        format!("Scope expanded: {}", hosts.join(", ")),
                         None,
                     );
                     // No session for a call whose arguments are already known.
@@ -2074,7 +2074,7 @@ impl ScanRun {
                 self.pump_pool(spawn, captured);
                 if self.pool.is_empty() && self.queue.is_empty() {
                     if self.intensity == "full" && self.aggressive {
-                        self.log(LineKind::Phase, "에스컬레이션 — 임팩트 증명", None);
+                        self.log(LineKind::Phase, "Escalation: proving impact", None);
                         self.trace("phase escalate");
                         self.start_turn(spawn, &escalate_prompt(), Some(ESCALATE_DEADLINE));
                         self.phase = Phase::Escalate;
@@ -2128,7 +2128,7 @@ impl ScanRun {
                             self.slow_down(error);
                             self.log(
                                 LineKind::Phase,
-                                format!("워커가 중단돼 다시 시작한다 ({named})"),
+                                format!("Worker interrupted, restarting ({named})"),
                                 label.clone(),
                             );
                             self.queue.push_back(Job {
@@ -2278,7 +2278,7 @@ impl ScanRun {
         let scope_host = url::Url::parse(&self.target)
             .map(|parsed| parsed.host_str().unwrap_or_default().to_owned())
             .unwrap_or_else(|_| self.target.clone());
-        self.log(LineKind::Phase, format!("탐색 단계 — {site}"), None);
+        self.log(LineKind::Phase, format!("Discovery phase: {site}"), None);
         self.trace("phase discovery");
         self.start_turn(
             spawn,
@@ -2313,7 +2313,7 @@ impl ScanRun {
         self.queue = self.links.clone().into_iter().map(Job::new).collect();
         self.log(
             LineKind::Phase,
-            format!("탭 {}개 병렬 점검", self.queue.len()),
+            format!("Inspecting {} tab(s) in parallel", self.queue.len()),
             None,
         );
         self.trace("phase workers");
@@ -2343,7 +2343,7 @@ impl ScanRun {
         }
         self.log(
             LineKind::Phase,
-            format!("활성 프로브 대상 {}개", endpoints.len()),
+            format!("{} active probe target(s)", endpoints.len()),
             None,
         );
         self.trace("phase collect");
@@ -2455,7 +2455,7 @@ impl ScanRun {
     }
 
     fn start_report(&mut self) {
-        self.log(LineKind::Phase, "보고서 작성", None);
+        self.log(LineKind::Phase, "Writing report", None);
         self.trace("phase report");
         self.phase = Phase::Report;
     }
@@ -2467,13 +2467,13 @@ impl ScanRun {
             Ok(report) => {
                 self.report = report;
                 let warnings = if self.warnings > 0 {
-                    format!(" (경고 {}건)", self.warnings)
+                    format!(" ({} warning(s))", self.warnings)
                 } else {
                     String::new()
                 };
                 self.log(
                     LineKind::Phase,
-                    format!("완료 — 발견 {}건{warnings}", self.findings),
+                    format!("Done: {} finding(s){warnings}", self.findings),
                     None,
                 );
                 self.trace(format!(
@@ -2517,7 +2517,7 @@ impl ScanRun {
             Err(error) => {
                 eprintln!("[scan] turn spawn failed: {error}");
                 self.log(LineKind::Error, error, None);
-                self.phase = Phase::Failed("세션을 시작하지 못했다".into());
+                self.phase = Phase::Failed("could not start a session".into());
                 self.trace("failed could not start a session");
             }
         }
@@ -4215,7 +4215,10 @@ mod tests {
         scan.warnings = 2;
         let actions = scan.set_report(Ok("# report".to_owned()));
         // A scan with warnings does not end on a clean "done".
-        assert_eq!(scan.log.last().unwrap().text, "완료 — 발견 3건 (경고 2건)");
+        assert_eq!(
+            scan.log.last().unwrap().text,
+            "Done: 3 finding(s) (2 warning(s))"
+        );
         assert_eq!(
             (scan.report.as_str(), scan.running(), scan.phase),
             ("# report", false, Phase::Done)

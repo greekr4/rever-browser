@@ -38,9 +38,11 @@ const CRT_VULN: u32 = 0xff_4d_4d;
 const CRT_INFO: u32 = 0x5c_c8_ff;
 const CRT_TOOL: u32 = 0xb6_bd_c8;
 const CRT_HOVER: u32 = 0x16_1c_18;
-/// DOS-terminal feel: the system monospace GPUI already resolves (no bundled
-/// font asset).
-const MONO: &str = "monospace";
+/// DOS-terminal feel: Menlo, the macOS monospace the rest of the app already
+/// uses (no bundled font asset). The generic "monospace" is not resolved by
+/// GPUI here and falls back to a proportional face, which breaks the banner's
+/// column alignment.
+const MONO: &str = "Menlo";
 
 /// figlet "REVER" (green phosphor line of the banner).
 const BANNER_R: [&str; 7] = [
@@ -565,21 +567,19 @@ impl Browser {
                     .when(log_open, |section| section.child(body))
             });
 
-        // The banner heads the terminal screen. On a running scan it types in
-        // line by line (a one-shot ~1.6s reveal, self-driven by the animation
-        // frame request); idle or finished it stands fully printed.
+        // The banner heads the terminal screen and types in line by line on
+        // open (a one-shot ~1.6s reveal, self-driven by the animation frame
+        // request). The animation state is keyed by the element id, so it plays
+        // once each time the dialog is opened and then stands fully printed;
+        // reopening the dialog replays it.
         let total = BANNER_R.len() + BANNER_RT.len();
-        let banner_el: AnyElement = if running {
-            banner(total)
-                .with_animation(
-                    "redteam-banner",
-                    Animation::new(Duration::from_millis(1600)),
-                    move |_, delta| banner(((delta * total as f32).ceil() as usize).max(1)),
-                )
-                .into_any_element()
-        } else {
-            banner(total).into_any_element()
-        };
+        let banner_el: AnyElement = banner(total)
+            .with_animation(
+                "redteam-banner",
+                Animation::new(Duration::from_millis(1600)),
+                move |_, delta| banner(((delta * total as f32).ceil() as usize).max(1)),
+            )
+            .into_any_element();
 
         let dialog = div()
             .absolute()
