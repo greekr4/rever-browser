@@ -3,11 +3,17 @@
 //! the run to the scan orchestrator. While it runs the config rows collapse to
 //! a stats line (pages / findings / elapsed); the finished report opens in its
 //! own window (`shell::report`), with Copy / Save / Send-to-chat here.
+//!
+//! The panel wears a fixed "Green CRT" terminal skin (black ground, green
+//! phosphor, DOS monospace, an ASCII `REVER / REDTEAM` banner that types in
+//! line by line when a scan starts). The skin stays dark in both themes.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, DragMoveEvent, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    div, prelude::*, px, relative, rgb,
+    Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, DragMoveEvent, FontWeight, Hsla,
+    MouseButton, MouseDownEvent, div, prelude::*, px, relative, rgb,
 };
+use std::time::Duration;
+
 use rever_ui_kit::theme::Theme;
 
 use crate::app::Browser;
@@ -18,18 +24,94 @@ struct RedteamDrag;
 /// Marker for the dialog's bottom-right resize-drag.
 struct RedteamResize;
 
+// ── Green CRT skin ────────────────────────────────────────────────────────
+// Fixed light-on-dark phosphor palette; the dialog stays dark in both themes.
+const CRT_BG: u32 = 0x07_08_0b;
+const CRT_PANEL: u32 = 0x0c_0f_14;
+const CRT_PANEL_2: u32 = 0x11_15_1c;
+const CRT_EDGE: u32 = 0x1d_24_30;
+const CRT_FG: u32 = 0xc9_d4_e3;
+const CRT_DIM: u32 = 0x5b_6b_80;
+const CRT_FAINT: u32 = 0x38_41_4f;
+const CRT_GREEN: u32 = 0x39_ff_14;
+const CRT_VULN: u32 = 0xff_4d_4d;
+const CRT_INFO: u32 = 0x5c_c8_ff;
+const CRT_TOOL: u32 = 0xb6_bd_c8;
+const CRT_HOVER: u32 = 0x16_1c_18;
+/// DOS-terminal feel: the system monospace GPUI already resolves (no bundled
+/// font asset).
+const MONO: &str = "monospace";
+
+/// figlet "REVER" (green phosphor line of the banner).
+const BANNER_R: [&str; 7] = [
+    "  ######## ######## ##     ## ######## ########",
+    " ##     ## ##       ##     ## ##       ##     ##",
+    " ##     ## ##       ##     ## ##       ##     ##",
+    "  ######## ######   ##     ## ######   ########",
+    "   ##   ## ##        ##   ##  ##       ##   ##",
+    "  ##    ## ##         ## ##   ##       ##    ##",
+    " ##     ## ########    ###    ######## ##     ##",
+];
+
+/// figlet "REDTEAM" (red line of the banner).
+const BANNER_RT: [&str; 7] = [
+    "########  ######## ########     ######## ########    ###    ##     ##",
+    "##     ## ##       ##     ##       ##    ##         ## ##   ###   ###",
+    "##     ## ##       ##     ##       ##    ##        ##   ##  #### ####",
+    "########  ######   ##     ##       ##    ######   ##     ## ## ### ##",
+    "##   ##   ##       ##     ##       ##    ##       ######### ##     ##",
+    "##    ##  ##       ##     ##       ##    ##       ##     ## ##     ##",
+    "##     ## ######## ########        ##    ######## ##     ## ##     ##",
+];
+
 /// `MM:SS`, the log's timestamp and the stats row's clock.
 fn mmss(secs: u32) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
+/// The ASCII banner with only its first `visible` lines printed (the rest not
+/// yet typed). `visible >= 14` shows the whole thing.
+fn banner(visible: usize) -> Div {
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .font_family(MONO)
+        .text_size(px(9.0))
+        .line_height(relative(1.0))
+        .pb(px(8.0))
+        .mb(px(2.0))
+        .border_b_1()
+        .border_color(rgb(CRT_FAINT));
+    for (i, line) in BANNER_R.iter().enumerate() {
+        if i < visible {
+            col = col.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(rgb(CRT_GREEN))
+                    .child(*line),
+            );
+        }
+    }
+    for (i, line) in BANNER_RT.iter().enumerate() {
+        if BANNER_R.len() + i < visible {
+            col = col.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(rgb(CRT_VULN))
+                    .child(*line),
+            );
+        }
+    }
+    col
+}
+
 impl Browser {
     /// The risk colour + label key for a scan intensity.
-    fn risk(&self, intensity: &str, theme: &Theme) -> (Hsla, &'static str) {
+    fn risk(&self, intensity: &str, _theme: &Theme) -> (Hsla, &'static str) {
         match intensity {
             "readonly" => (rgb(0x5f_d0_7a).into(), "scan.risk.safe"),
             "probe" => (rgb(0xe0_a3_3e).into(), "scan.risk.caution"),
-            _ => (theme.status_error.into(), "scan.risk.danger"),
+            _ => (rgb(CRT_VULN).into(), "scan.risk.danger"),
         }
     }
 
@@ -43,7 +125,7 @@ impl Browser {
         }
         let lang = self.lang;
         let (rx, ry) = self.redteam_pos;
-        let hover = theme.chrome_hover;
+        let hover = rgb(CRT_HOVER);
         let running = self.redteam_running;
         let scan = self.scan.as_ref();
 
@@ -52,7 +134,7 @@ impl Browser {
             |level: &'static str, label_key: &'static str, color: u32, cx: &mut Context<Self>| {
                 let selected = self.redteam_intensity == level;
                 let dot: Hsla = if level == "redteam" {
-                    theme.status_error.into()
+                    rgb(CRT_VULN).into()
                 } else {
                     rgb(color).into()
                 };
@@ -66,12 +148,12 @@ impl Browser {
                     .rounded(px(5.0))
                     .border_1()
                     .border_color(if selected {
-                        theme.accent
+                        rgb(CRT_GREEN)
                     } else {
-                        theme.border_2
+                        rgb(CRT_EDGE)
                     })
-                    .text_color(if selected { theme.text } else { theme.text_dim })
-                    .when(selected, |b| b.bg(theme.surface_3))
+                    .text_color(if selected { rgb(CRT_FG) } else { rgb(CRT_DIM) })
+                    .when(selected, |b| b.bg(rgb(CRT_PANEL_2)))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -91,14 +173,23 @@ impl Browser {
                 .py(px(4.0))
                 .rounded(px(5.0))
                 .border_1()
-                .border_color(theme.border_2)
+                .border_color(rgb(CRT_EDGE))
                 .text_size(px(12.0))
-                .text_color(theme.text)
+                .text_color(rgb(CRT_FG))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .child(label.to_owned())
         };
 
+        // CRT titlebar: traffic-light dots, the green "rever redteam" identity,
+        // a running badge, and the close button. The whole bar is the drag grip.
+        let dot = |color: u32| {
+            div()
+                .w(px(10.0))
+                .h(px(10.0))
+                .rounded(px(10.0))
+                .bg(rgb(color))
+        };
         let header = div()
             .id("redteam-header")
             .flex()
@@ -106,9 +197,10 @@ impl Browser {
             .gap(px(8.0))
             .px(px(12.0))
             .py(px(8.0))
-            .bg(theme.bg_bar)
+            .bg(rgb(CRT_PANEL_2))
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(rgb(CRT_EDGE))
+            .font_family(MONO)
             .cursor(gpui::CursorStyle::OpenHand)
             .on_mouse_down(
                 MouseButton::Left,
@@ -122,17 +214,25 @@ impl Browser {
             .on_drag(RedteamDrag, |_, _, _, cx| cx.new(|_| gpui::Empty))
             .child(
                 div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(dot(0xff_5f_57))
+                    .child(dot(0xfe_bc_2e))
+                    .child(dot(0x28_c8_40)),
+            )
+            .child(
+                div()
                     .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text)
-                    .child(lang.t("scan.notify.title")),
+                    .text_color(rgb(CRT_GREEN))
+                    .child("▌ rever redteam"),
             )
             .when(running, |header| {
                 header.child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(theme.accent)
-                        .child(lang.t("scan.panel.running")),
+                        .text_color(rgb(CRT_GREEN))
+                        .child(format!("◉ {}", lang.t("scan.panel.running"))),
                 )
             })
             .child(
@@ -140,7 +240,7 @@ impl Browser {
                     .id("redteam-close")
                     .px(px(6.0))
                     .rounded(px(4.0))
-                    .text_color(theme.text_dim)
+                    .text_color(rgb(CRT_DIM))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_redteam(cx)))
@@ -157,11 +257,11 @@ impl Browser {
                     .flex()
                     .items_baseline()
                     .gap(px(4.0))
-                    .child(div().text_color(theme.text_dim).child(dim.to_owned()))
+                    .child(div().text_color(rgb(CRT_DIM)).child(dim.to_owned()))
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
+                            .text_color(rgb(CRT_GREEN))
                             .child(value),
                     )
             };
@@ -170,12 +270,13 @@ impl Browser {
                 .flex_none()
                 .items_center()
                 .gap(px(14.0))
+                .font_family(MONO)
                 .child(stat(
                     lang.t("scan.panel.pages"),
                     format!("{pages_seen}/{}", self.redteam_pages),
                 ))
                 .child(stat(lang.t("scan.panel.findings"), findings.to_string()))
-                .child(div().text_color(theme.text_dim).child(mmss(elapsed)))
+                .child(div().text_color(rgb(CRT_DIM)).child(mmss(elapsed)))
                 .child(div().flex_1())
                 .child(
                     div()
@@ -184,8 +285,8 @@ impl Browser {
                         .py(px(5.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(theme.status_error)
-                        .text_color(theme.status_error)
+                        .border_color(rgb(CRT_VULN))
+                        .text_color(rgb(CRT_VULN))
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
@@ -200,13 +301,13 @@ impl Browser {
                 .gap(px(8.0))
                 .child(
                     div()
-                        .text_color(theme.text_dim)
+                        .text_color(rgb(CRT_DIM))
                         .child(lang.t("scan.panel.target")),
                 )
                 .child(div().flex_1().child(self.views.redteam_target.clone()))
                 .child(
                     div()
-                        .text_color(theme.text_dim)
+                        .text_color(rgb(CRT_DIM))
                         .child(lang.t("scan.bar.pages")),
                 )
                 .child(div().w(px(54.0)).child(self.views.redteam_pages.clone()))
@@ -216,8 +317,8 @@ impl Browser {
                         .px(px(14.0))
                         .py(px(6.0))
                         .rounded(px(6.0))
-                        .bg(theme.accent)
-                        .text_color(theme.bg)
+                        .bg(rgb(CRT_GREEN))
+                        .text_color(rgb(CRT_BG))
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
                         .hover(move |s| s.opacity(0.9))
@@ -231,7 +332,7 @@ impl Browser {
                 .gap(px(8.0))
                 .child(
                     div()
-                        .text_color(theme.text_dim)
+                        .text_color(rgb(CRT_DIM))
                         .child(lang.t("scan.panel.intensity")),
                 )
                 .child(intensity_btn(
@@ -261,7 +362,7 @@ impl Browser {
                 .gap(px(6.0))
                 .child(
                     div()
-                        .text_color(theme.text_dim)
+                        .text_color(rgb(CRT_DIM))
                         .child(lang.t("scan.panel.risk")),
                 )
                 .child(div().w(px(8.0)).h(px(8.0)).rounded(px(8.0)).bg(risk_color))
@@ -288,7 +389,7 @@ impl Browser {
             scan.map(|scan| {
                 if scan.report.is_empty() {
                     return div()
-                        .text_color(theme.text_dim)
+                        .text_color(rgb(CRT_DIM))
                         .child(lang.t("scan.report.empty"))
                         .into_any_element();
                 }
@@ -306,8 +407,8 @@ impl Browser {
                             .px(px(12.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
-                            .bg(theme.accent)
-                            .text_color(theme.bg)
+                            .bg(rgb(CRT_GREEN))
+                            .text_color(rgb(CRT_BG))
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .hover(move |s| s.opacity(0.9))
@@ -359,15 +460,15 @@ impl Browser {
         };
 
         // ── Terminal-style activity log, collapsible like the TS popup ─────────
-        // Fixed light-on-dark palette: the box stays dark in both themes.
+        // Green-phosphor palette, fixed dark regardless of theme.
         let mut lines: Vec<AnyElement> = Vec::new();
         if let Some(scan) = scan {
             for line in &scan.log {
                 let (glyph, color) = match line.kind {
-                    crate::scan::LineKind::Phase => ("»", rgb(0x7a_b8_ff)),
-                    crate::scan::LineKind::Tool => ("›", rgb(0xb6_bd_c8)),
-                    crate::scan::LineKind::Finding => ("✓", rgb(0x5f_d0_7a)),
-                    crate::scan::LineKind::Error => ("✕", rgb(0xff_6b_6b)),
+                    crate::scan::LineKind::Phase => ("»", rgb(CRT_GREEN)),
+                    crate::scan::LineKind::Tool => ("›", rgb(CRT_INFO)),
+                    crate::scan::LineKind::Finding => ("✓", rgb(CRT_GREEN)),
+                    crate::scan::LineKind::Error => ("✕", rgb(CRT_VULN)),
                 };
                 let tag = line
                     .tab
@@ -382,7 +483,7 @@ impl Browser {
                         .child(
                             div()
                                 .flex_none()
-                                .text_color(rgb(0x8a_8f_98))
+                                .text_color(rgb(CRT_DIM))
                                 .child(mmss(line.at)),
                         )
                         .child(div().flex_none().text_color(color).child(glyph))
@@ -400,7 +501,7 @@ impl Browser {
                             div()
                                 .flex_1()
                                 .text_color(match line.kind {
-                                    crate::scan::LineKind::Tool => rgb(0xb6_bd_c8),
+                                    crate::scan::LineKind::Tool => rgb(CRT_TOOL),
                                     _ => color,
                                 })
                                 .line_height(relative(1.4))
@@ -423,9 +524,9 @@ impl Browser {
                     .track_scroll(&self.redteam_log_scroll)
                     .p(px(8.0))
                     .rounded(px(6.0))
-                    .bg(rgb(0x0b_0d_10))
+                    .bg(rgb(CRT_PANEL))
                     .text_size(px(11.0))
-                    .font_family("monospace")
+                    .font_family(MONO)
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -446,7 +547,7 @@ impl Browser {
                             .gap(px(5.0))
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_dim)
+                            .text_color(rgb(CRT_DIM))
                             .cursor_pointer()
                             .hover(move |s| s.opacity(0.8))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -457,12 +558,28 @@ impl Browser {
                             .child(lang.t("scan.panel.log"))
                             .child(
                                 div()
-                                    .text_color(theme.text_dim)
+                                    .text_color(rgb(CRT_DIM))
                                     .child(format!("({log_count})")),
                             ),
                     )
                     .when(log_open, |section| section.child(body))
             });
+
+        // The banner heads the terminal screen. On a running scan it types in
+        // line by line (a one-shot ~1.6s reveal, self-driven by the animation
+        // frame request); idle or finished it stands fully printed.
+        let total = BANNER_R.len() + BANNER_RT.len();
+        let banner_el: AnyElement = if running {
+            banner(total)
+                .with_animation(
+                    "redteam-banner",
+                    Animation::new(Duration::from_millis(1600)),
+                    move |_, delta| banner(((delta * total as f32).ceil() as usize).max(1)),
+                )
+                .into_any_element()
+        } else {
+            banner(total).into_any_element()
+        };
 
         let dialog = div()
             .absolute()
@@ -475,13 +592,14 @@ impl Browser {
             .occlude()
             .flex()
             .flex_col()
-            .bg(theme.bg)
+            .bg(rgb(CRT_BG))
             .border_1()
-            .border_color(theme.border)
+            .border_color(rgb(CRT_EDGE))
             .rounded(px(8.0))
             .shadow_lg()
             .text_size(px(12.0))
-            .text_color(theme.text)
+            .text_color(rgb(CRT_FG))
+            .font_family(MONO)
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<RedteamDrag>, _, cx| {
                     this.on_redteam_drag(
@@ -507,6 +625,7 @@ impl Browser {
                     .gap(px(10.0))
                     .overflow_y_scroll()
                     .p(px(12.0))
+                    .child(banner_el)
                     .child(top)
                     .children(actions)
                     .children(log_section),
