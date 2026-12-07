@@ -1693,6 +1693,14 @@ impl Browser {
                     settle(900).await;
                     report_shot(&dir, &format!("apimap-on-{suffix}.png"));
                 }
+                // The Red Team dialog in its Green CRT skin (banner + config rows).
+                let _ = this.update(cx, |this, cx| {
+                    this.theme_mode = ThemeMode::Dark;
+                    this.rebuild_views(cx);
+                    this.open_redteam(cx);
+                });
+                settle(900).await;
+                report_shot(&dir, "redteam-crt.png");
                 let _ = this.update(cx, |_, cx| cx.quit());
             })
             .detach();
