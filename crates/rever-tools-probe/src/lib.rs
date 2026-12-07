@@ -36,6 +36,11 @@ pub use xxe::is_xml_endpoint;
 /// these.
 pub use websocket::is_websocket_handshake;
 
+/// The narrow attach matcher for `http_smuggling_probe`: an endpoint fronted by
+/// a proxy / CDN chain (offline signals in the captured response headers). The
+/// scan engine attaches the probe only there.
+pub use http_smuggling::is_smuggling_candidate;
+
 mod args;
 mod cache_poison;
 mod cmd;
@@ -46,6 +51,7 @@ mod csrf;
 mod file_upload;
 mod graphql;
 mod host_header;
+mod http_smuggling;
 mod idor;
 mod jwt;
 mod nosqli;
@@ -76,6 +82,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(pickle::PickleGadget);
     registry.register(race::RaceProbe);
     registry.register(host_header::HostHeaderProbe);
+    registry.register(http_smuggling::HttpSmugglingProbe);
     registry.register(idor::NoauthProbe);
     registry.register(idor::RedteamAltSessionSet);
     registry.register(idor::IdorProbe);
