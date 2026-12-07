@@ -346,6 +346,10 @@ pub fn probes_for(
     if smuggling_relevant {
         add("http_smuggling_probe", with(None), "http_smuggling");
     }
+    // URL-bearing params whose value is a server-fetched URL get the narrow,
+    // in-band ssrf_probe. A relative value (open-redirect territory) is excluded
+    // by the value check inside ssrf_url_params.
+    let ssrf_names = rever_tools_probe::ssrf_url_params(url, body);
     let query = query_pairs(url)
         .into_iter()
         .map(|(name, _)| name)
@@ -372,6 +376,9 @@ pub fn probes_for(
         if is_redirect_param(&param) {
             add("open_redirect_probe", with(Some(&param)), "open_redirect");
         }
+        if ssrf_names.contains(&param) {
+            add("ssrf_probe", with(Some(&param)), "ssrf");
+        }
     }
     for param in form {
         for (tool, check) in [
@@ -386,6 +393,9 @@ pub fn probes_for(
         }
         if is_redirect_param(&param) {
             add("open_redirect_probe", with(Some(&param)), "open_redirect");
+        }
+        if ssrf_names.contains(&param) {
+            add("ssrf_probe", with(Some(&param)), "ssrf");
         }
     }
     probes
@@ -816,9 +826,9 @@ const CHECKS: &[VulnCheck] = &[
     },
     VulnCheck {
         id: "ssrf",
-        owasp: "API7:SSRF / Open Redirect",
+        owasp: "API7:SSRF",
         severity: "high",
-        check: "URL 류 파라미터에 내부 주소(http://169.254.169.254/ 또는 http://localhost/)를 넣어 replay_request 로 1회 재생한다. 서버가 그 주소를 가져오거나 리다이렉트하면 SSRF/오픈리다이렉트.",
+        check: "URL 류 파라미터(url/uri/dest/target/fetch/feed/proxy/webhook/host/port/image/src 등)이고 그 값이 서버가 가져오는 URL 이면 ssrf_probe({ requestId, param }) 를 1회 실행한다. 값이 서버가 가져오는 URL 인지 먼저 오프라인으로 판정해 candidate 로 두고, loopback/lab 타겟에서만 파라미터를 내부/메타데이터 주소(169.254.169.254, 127.0.0.1, [::1])로 바꿔 raw 소켓으로 재생하고 양성 조작 외부 control 과 비교한다. 확인은 오직 애플리케이션 자신의 응답에서만 읽는다(내부 콘텐츠 반사, control 대비 뚜렷한 상태 차이, 내부 fetch 를 드러내는 오류). 신호는 승격 전에 재현한다. collaborator 나 콜백 서버 같은 대역 외 수단은 절대 쓰지 않는다. 운영 타겟이면 내부 요청을 전송하지 않고 candidate 로만 기록한다. open_redirect 와 구분한다: 오픈리다이렉트는 3xx Location 으로 브라우저를 외부로 보내는 것이고 SSRF 는 서버가 값을 직접 가져오는 것이라 payload 를 반사만 하는 3xx 는 SSRF 신호가 아니다. 내부 fetch 가 응답에서 확인되면 high 로 vulnerable:true 확정하고 finding_add 한다. (endpoint, param) 로 중복을 제거한다.",
     },
     VulnCheck {
         id: "cors",
@@ -910,38 +920,7 @@ fn is_auth_endpoint(url: &str) -> bool {
         .any(|keyword| path.contains(keyword))
 }
 
-fn is_url_param(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "url"
-            | "uri"
-            | "redirect"
-            | "redirect_uri"
-            | "return"
-            | "return_url"
-            | "next"
-            | "callback"
-            | "dest"
-            | "destination"
-            | "target"
-            | "continue"
-            | "feed"
-            | "image"
-            | "img"
-            | "webhook"
-            | "link"
-            | "site"
-            | "domain"
-            | "host"
-            | "path"
-            | "file"
-            | "page"
-            | "load"
-            | "src"
-    )
-}
-
-/// Redirect-like parameter names (narrower than `is_url_param`): only the ones
+/// Redirect-like parameter names (narrower than SSRF's URL-bearing set): only the ones
 /// that carry a post-action navigation target, so the open-redirect matcher
 /// attaches to a redirect flow and not to every URL-shaped parameter.
 fn is_redirect_param(name: &str) -> bool {
@@ -1067,7 +1046,10 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
     if !names.is_empty() {
         push(&mut picked, "crlf");
     }
-    if names.iter().any(|name| is_url_param(name)) {
+    if names
+        .iter()
+        .any(|name| rever_tools_probe::is_ssrf_param(name))
+    {
         push(&mut picked, "ssrf");
     }
     if names.iter().any(|name| is_redirect_param(name)) {
@@ -1086,7 +1068,7 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 21] = [
+const MACHINE_CHECKS: [&str; 22] = [
     "broken_auth",
     "idor",
     "xss",
@@ -1095,6 +1077,9 @@ const MACHINE_CHECKS: [&str; 21] = [
     "sqli",
     "nosqli",
     "crlf",
+    // ssrf_probe is deterministic (in-band confirm from the app's own response,
+    // active fetch loopback / lab gated), so the machine runs it, not a model.
+    "ssrf",
     // cors_probe is deterministic (header evaluation + one confirm send), so the
     // machine runs it, not a model.
     "cors",
@@ -3061,6 +3046,77 @@ mod tests {
     }
 
     #[test]
+    fn ssrf_probe_attaches_only_to_url_bearing_params_with_url_values() {
+        // A url-bearing query param whose value is a server-fetched URL gets it.
+        let probes = probes_for(
+            "GET http://a.test/f?url=http://169.254.169.254/&q=x",
+            "GET",
+            "http://a.test/f?url=http://169.254.169.254/&q=x",
+            "r1",
+            None,
+            false,
+            None,
+            false,
+        );
+        let ssrf: Vec<&Value> = probes
+            .iter()
+            .filter(|probe| probe.tool == "ssrf_probe")
+            .map(|probe| &probe.args)
+            .collect();
+        assert_eq!(ssrf, [&json!({ "requestId": "r1", "param": "url" })]);
+
+        // A url-bearing name with a relative value (open-redirect territory, not a
+        // server-fetched URL) is NOT attached.
+        let relative = probes_for(
+            "GET http://a.test/f?dest=/home",
+            "GET",
+            "http://a.test/f?dest=/home",
+            "r2",
+            None,
+            false,
+            None,
+            false,
+        );
+        assert!(relative.iter().all(|probe| probe.tool != "ssrf_probe"));
+
+        // A url-bearing field in a form body with a URL value is covered too.
+        let form = probes_for(
+            "POST http://a.test/f",
+            "POST",
+            "http://a.test/f",
+            "r3",
+            Some("webhook=https://10.0.0.1/hook&name=bob"),
+            false,
+            None,
+            false,
+        );
+        assert!(form.iter().any(|probe| probe.tool == "ssrf_probe"
+            && probe.args == json!({ "requestId": "r3", "param": "webhook" })));
+
+        // A plain endpoint with no url-bearing param: never attached.
+        let none = probes_for(
+            "GET http://a.test/items?q=1&id=2",
+            "GET",
+            "http://a.test/items?q=1&id=2",
+            "r4",
+            None,
+            false,
+            None,
+            false,
+        );
+        assert!(none.iter().all(|probe| probe.tool != "ssrf_probe"));
+    }
+
+    #[test]
+    fn ssrf_is_a_machine_check_listed_for_a_url_bearing_param() {
+        let list = checklist_for("GET", "http://a.test/f?url=http://x/");
+        assert!(list.contains("ssrf"), "{list}");
+        assert!(MACHINE_CHECKS.contains(&"ssrf"));
+        // Machine-run: a url-bearing param alone no longer forces a model probe.
+        assert!(!needs_model_probe("GET", "http://a.test/f?url=http://x/"));
+    }
+
+    #[test]
     fn host_header_attaches_only_to_auth_reset_endpoints() {
         // Attaches to login / reset / forgot / password / account / verify paths.
         for url in [
@@ -3556,13 +3612,14 @@ mod tests {
     #[test]
     fn an_endpoint_with_a_judged_check_gets_a_model_probe_even_when_nothing_fired() {
         assert!(!needs_model_probe("GET", "http://a.test/api/orders?id=1"));
-        // A file path, a URL to fetch and a stored write (any request with a body) are judged.
+        // A file path and a stored write (any request with a body) are judged. A
+        // URL-bearing param is no longer judged: ssrf_probe is a machine check now.
         assert!(needs_model_probe("POST", "http://a.test/api/login"));
         assert!(needs_model_probe(
             "GET",
             "http://a.test/download?file=manual.pdf"
         ));
-        assert!(needs_model_probe(
+        assert!(!needs_model_probe(
             "GET",
             "http://a.test/fetch?url=http://x.test"
         ));
@@ -3747,7 +3804,7 @@ mod tests {
             assert!(list.contains(marker), "{marker} missing:\n{list}");
         }
         // URL param: ssrf.
-        assert!(checklist_for("GET", "https://a.test/r?redirect=x").contains("ssrf"));
+        assert!(checklist_for("GET", "https://a.test/r?url=x").contains("ssrf"));
         // POST body: reflection even without query.
         assert!(checklist_for("POST", "https://a.test/form").contains("ssti"));
     }
