@@ -431,6 +431,24 @@ pub fn probe_candidate(result: &str) -> bool {
         })
 }
 
+/// Whether a probe's result says it ACTIVELY PROVED impact, not just read an
+/// offline signal — so the scan can persist it Confirmed without a model session.
+/// Two shapes carry that proof: the probes that fold an active send into a
+/// top-level `verdict` (csrf, ssrf, open_redirect) report `verdict:"confirmed"`
+/// only when their guarded send reproduced the vuln (and then `vulnerable` is
+/// true); noauth_probe / idor_probe prove over a raw socket and report
+/// `brokenAuth:true` only in that proven case. An offline-only or production
+/// (capture-not-send) run leaves `verdict:"candidate"` and is not promoted.
+pub fn probe_confirmed(result: &str) -> bool {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(result) else {
+        return false;
+    };
+    if fields.get("verdict").and_then(Value::as_str) == Some("confirmed") {
+        return fields.get("vulnerable") == Some(&Value::Bool(true));
+    }
+    fields.get("brokenAuth") == Some(&Value::Bool(true))
+}
+
 /// What makes two requests the same thing to probe: the method, the path and the
 /// names of the query parameters.
 fn endpoint_key(method: &str, url: &str) -> (String, String, Vec<String>) {
@@ -574,12 +592,15 @@ fn severity_of_check(check: &str) -> &'static str {
 /// A finding for a machine check built straight from the probe result so the
 /// scan records it without a model session. It is a hit (`vulnerable=true`) or a
 /// candidate the probe reported without one.
+/// `confirmed` means the probe actively proved impact (see `probe_confirmed`):
+/// the finding is persisted Confirmed, with no model session needed.
 fn machine_finding(
     check: &'static str,
     method: &str,
     url: &str,
     evidence: &str,
     fired: bool,
+    confirmed: bool,
 ) -> MachineFinding {
     let path = path_of(url);
     let summary: String = evidence.chars().take(400).collect();
@@ -589,14 +610,23 @@ fn machine_finding(
         (true, _) | (false, None) => severity_of_check(check),
         (false, Some(severity)) => severity,
     };
+    let state = if confirmed {
+        "confirmed"
+    } else if fired {
+        "fired"
+    } else {
+        "candidate"
+    };
+    let close = if confirmed {
+        "Confirmed: the probe actively proved impact (verdict=confirmed over a raw socket / guarded send), so no model session is needed."
+    } else {
+        "Unconfirmed: a model must reproduce and prove impact to confirm (candidate)."
+    };
     MachineFinding {
         url: url.to_owned(),
-        title: format!(
-            "Machine probe {}: {check} ({method} {path})",
-            if fired { "fired" } else { "candidate" }
-        ),
+        title: format!("Machine probe {state}: {check} ({method} {path})"),
         body: format!(
-            "Deterministic machine probe {check} {}.\nTarget: {method} {url}\nEvidence: {summary}\nUnconfirmed: a model must reproduce and prove impact to confirm (candidate).",
+            "Deterministic machine probe {check} {}.\nTarget: {method} {url}\nEvidence: {summary}\n{close}",
             if fired {
                 "fired with vulnerable=true"
             } else {
@@ -607,6 +637,7 @@ fn machine_finding(
         severity: severity.to_owned(),
         check: check.to_owned(),
         tags: vec!["machine-probe".to_owned(), check.to_owned()],
+        confirmed,
     }
 }
 
@@ -1846,8 +1877,9 @@ impl ScanRun {
                     let (method, url) = endpoint
                         .split_once(' ')
                         .unwrap_or(("GET", endpoint.as_str()));
+                    let confirmed = hit && probe_confirmed(result);
                     self.pending_machine_findings
-                        .push(machine_finding(check, method, url, result, hit));
+                        .push(machine_finding(check, method, url, result, hit, confirmed));
                 }
             }
             // A check the machine cannot run gets its model probe whatever the
@@ -3988,6 +4020,72 @@ mod tests {
             r#"{"vulnerable": true, "findings": [{"status": "candidate"}]}"#
         ));
         assert!(!probe_candidate("revb: no owner credential available"));
+    }
+
+    #[test]
+    fn a_probe_is_confirmed_only_when_it_actively_proved_impact() {
+        // csrf / ssrf / open_redirect fold an active send into a top-level verdict.
+        assert!(probe_confirmed(
+            r#"{"vulnerable": true, "verdict": "confirmed", "severity": "high"}"#
+        ));
+        assert!(probe_confirmed(
+            r#"{"vulnerable": true, "verdict": "confirmed", "param": "url"}"#
+        ));
+        // noauth_probe / idor_probe prove over a raw socket (brokenAuth).
+        assert!(probe_confirmed(
+            r#"{"brokenAuth": true, "note": "Broken auth (API2) confirmed over a raw socket."}"#
+        ));
+        // Offline / weak signals stay candidate: a candidate verdict (production
+        // capture-not-send), a firing with no confirmation, and vulnerable=false.
+        assert!(!probe_confirmed(
+            r#"{"vulnerable": false, "verdict": "candidate", "severity": "medium"}"#
+        ));
+        assert!(!probe_confirmed(r#"{"sqli": true, "contexts": ["error"]}"#));
+        assert!(!probe_confirmed(
+            r#"{"vulnerable": false, "findings": [{"status": "candidate"}]}"#
+        ));
+        assert!(!probe_confirmed("revb: no owner credential available"));
+    }
+
+    #[test]
+    fn a_proven_probe_persists_confirmed_and_an_offline_one_stays_candidate() {
+        let mut scan = ScanRun::new("http://127.0.0.1:8099/", 2, "full");
+        scan.probe_plan = vec![
+            ProbePlan {
+                endpoint: "POST http://127.0.0.1:8099/account/update".to_owned(),
+                indices: vec![0],
+                judged: false,
+            },
+            ProbePlan {
+                endpoint: "GET http://127.0.0.1:8099/page".to_owned(),
+                indices: vec![1],
+                judged: false,
+            },
+        ];
+        scan.probe_checks = vec!["csrf", "cache_poison"];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![
+            // csrf confirmed its cross-site replay: actively proved -> confirmed.
+            Ok(r#"{"vulnerable": true, "verdict": "confirmed", "findings": [{"tag": "csrf", "severity": "high", "status": "validated"}]}"#.to_owned()),
+            // cache_poison reported an offline candidate: stays candidate.
+            Ok(r#"{"vulnerable": false, "findings": [{"severity": "medium", "status": "candidate"}]}"#.to_owned()),
+        ]);
+        let csrf = scan
+            .pending_machine_findings
+            .iter()
+            .find(|f| f.check == "csrf")
+            .expect("csrf finding");
+        assert!(csrf.confirmed, "{csrf:?}");
+        assert!(
+            csrf.title.starts_with("Machine probe confirmed:"),
+            "{csrf:?}"
+        );
+        let cache = scan
+            .pending_machine_findings
+            .iter()
+            .find(|f| f.check == "cache_poison")
+            .expect("cache_poison finding");
+        assert!(!cache.confirmed, "{cache:?}");
     }
 
     #[test]

@@ -379,9 +379,14 @@ pub struct MachineFinding {
     /// idempotency key, so the same firing is never stored twice.
     pub check: String,
     pub tags: Vec<String>,
+    /// The probe actively proved impact (not just an offline signal), so the
+    /// finding is persisted `confirmed` and shows in the report's Confirmed
+    /// section without a model session. Offline / weak candidates stay false.
+    pub confirmed: bool,
 }
 
-/// Persist machine-probe hits as `candidate` findings, idempotently, reusing the
+/// Persist machine-probe findings idempotently (status `confirmed` when the probe
+/// actively proved impact, else `candidate`), reusing the
 /// same atomic-rename store as `finding_add`. Identity is (canonical origin,
 /// category, check): the same check firing again on the same origin (whatever the
 /// loopback spelling) stores nothing, so re-running a scan or persisting twice in
@@ -411,7 +416,14 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
             f.insert("body".into(), json!(mask_pii(&item.body)));
             f.insert("url".into(), json!(mask_pii(&item.url)));
             f.insert("evidenceIds".into(), json!([]));
-            f.insert("status".into(), json!("candidate"));
+            f.insert(
+                "status".into(),
+                json!(if item.confirmed {
+                    "confirmed"
+                } else {
+                    "candidate"
+                }),
+            );
             f.insert("machineCheck".into(), json!(item.check));
             f.insert("tags".into(), json!(item.tags));
             if let Some(origin) = &origin {
@@ -437,13 +449,16 @@ pub enum ReportBucket {
 /// presenting them all as "findings" is what makes the report read as noise.
 /// - recon: endpoint inventory, info-level notes, and accepted-risk items are
 ///   attack-surface mapping, never headline vulns.
-/// - confirmed: only `validated` (≥2 independent evidence) issues are stated as fact.
+/// - confirmed: `validated` (a model reproduced it, ≥2 independent evidence) and
+///   `confirmed` (a machine probe actively proved impact) issues, stated as fact.
 /// - candidate: everything else is unproven and must be verified before acting.
 pub fn report_bucket(category: &str, severity: &str, status: &str) -> ReportBucket {
     if category == "endpoint" || severity == "info" || status == "accepted_risk" {
         return ReportBucket::Recon;
     }
-    if status == "validated" {
+    // `validated`: a model reproduced it (≥2 independent evidence). `confirmed`:
+    // a deterministic machine probe actively proved impact (persist_machine_findings).
+    if status == "validated" || status == "confirmed" {
         ReportBucket::Confirmed
     } else {
         ReportBucket::Candidate
@@ -1372,6 +1387,7 @@ mod tests {
             severity: "critical".to_owned(),
             check: "sqli".to_owned(),
             tags: vec!["machine-probe".to_owned(), "sqli".to_owned()],
+            confirmed: false,
         };
         assert_eq!(persist_machine_findings(&ctx, vec![sqli()]), 1);
 
@@ -1399,6 +1415,30 @@ mod tests {
             report.contains("sqli") && report.contains("xss"),
             "{report}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_machine_finding_persists_confirmed_and_reports_under_confirmed() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let proven = MachineFinding {
+            url: "http://127.0.0.1:8099/account/update".to_owned(),
+            title: "Machine probe confirmed: csrf (POST /account/update)".to_owned(),
+            body: "csrf actively proved over a guarded cross-site send.".to_owned(),
+            category: "vuln".to_owned(),
+            severity: "high".to_owned(),
+            check: "csrf".to_owned(),
+            tags: vec!["machine-probe".to_owned(), "csrf".to_owned()],
+            confirmed: true,
+        };
+        assert_eq!(persist_machine_findings(&ctx, vec![proven]), 1);
+        let list = list_findings(&ctx);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].text("status"), "confirmed");
+
+        let report = export_findings(&ctx, Some("http://127.0.0.1:8099/"), None, false).unwrap();
+        assert!(report.contains("## Confirmed (1)"), "{report}");
+        assert!(report.contains("1 confirmed · 0 to verify"), "{report}");
     }
 
     #[tokio::test]
