@@ -17,15 +17,15 @@ pub use graphql::is_graphql_endpoint;
 /// the probe only to single-use state-changing endpoints.
 pub use race::is_race_sensitive;
 
-/// The narrow attach matcher for `csrf_probe`: a state-changing, form-style
-/// request that carries cookies, used by the scan engine to wire the probe only
-/// to the classic CSRF shape (and not to JSON APIs, which are CSRF-resistant).
-pub use csrf::is_csrf_candidate;
-
 /// The narrow attach matcher for `file_upload_probe`: a multipart/form-data
 /// POST/PUT/PATCH that carries a file part. Used by the scan engine so the probe
 /// attaches only to real file uploads.
 pub use file_upload::is_multipart_file_upload;
+
+/// The narrow attach matcher for `csrf_probe`: a state-changing, form-style
+/// request that carries cookies, used by the scan engine to wire the probe only
+/// to the classic CSRF shape (and not to JSON APIs, which are CSRF-resistant).
+pub use csrf::is_csrf_candidate;
 
 /// The narrow attach matcher for `xxe_probe`: whether an endpoint accepts XML,
 /// used by the scan engine to wire the probe only to XML / SOAP endpoints.

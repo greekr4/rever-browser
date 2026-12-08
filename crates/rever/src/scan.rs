@@ -18,6 +18,7 @@ use rever_scope::scope::scope_key;
 use rever_tool_profile::risky_tools::own_cli_calls;
 use rever_tools_api::tool::ToolDef;
 use rever_tools_redteam::findings::MachineFinding;
+use rever_ui_kit::i18n::Lang;
 use serde_json::{Value, json};
 
 use crate::agent::{AgentEvent, AgentSession};
@@ -251,7 +252,7 @@ fn request_has_jwt(url: &str, body: Option<&str>, authorization: Option<&str>) -
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "one capture-derived relevance signal per narrow probe (cors/jwt/graphql/csrf/cache); grouping them into a struct would only move the same fields"
+    reason = "one capture-derived relevance signal per narrow probe (cors/jwt/graphql/csrf/cache/xxe/smuggling); grouping them into a struct would only move the same fields"
 )]
 pub fn probes_for(
     endpoint: &str,
@@ -322,15 +323,15 @@ pub fn probes_for(
     if is_auth_endpoint(url) {
         add("host_header_probe", with(None), "host_header");
     }
-    // Only state-changing form requests that carry cookies, so cookie-less reads
-    // and JSON APIs (CSRF-resistant) stay clear and the invariant tests hold.
-    if csrf_relevant {
-        add("csrf_probe", with(None), "csrf");
-    }
     // Only multipart/form-data uploads that carry a file part, so plain forms and
     // reads stay clear. Matched on the body shape (headers are not passed here).
     if rever_tools_probe::is_multipart_file_upload(method, body) {
         add("file_upload_probe", with(None), "file_upload");
+    }
+    // Only state-changing form requests that carry cookies, so cookie-less reads
+    // and JSON APIs (CSRF-resistant) stay clear and the invariant tests hold.
+    if csrf_relevant {
+        add("csrf_probe", with(None), "csrf");
     }
     // Only cacheable GET responses, or ones that already reflect an unkeyed
     // header, so plain non-cacheable endpoints stay clear.
@@ -836,6 +837,9 @@ pub struct CapturedRequest {
     /// the body) that an endpoint accepts XML so `xxe_probe` attaches only to
     /// XML / SOAP endpoints.
     pub content_type: Option<String>,
+    /// The request's `Content-Type`, the narrow signal (with the body) that an
+    /// endpoint accepts XML, so `xxe_probe` attaches only to XML / SOAP endpoints.
+    pub request_content_type: Option<String>,
     /// Whether this capture is a web-cache-poisoning candidate (a cacheable GET
     /// response, or one that reflects an unkeyed request header): the narrow
     /// signal that attaches `cache_poison_probe` and nothing else.
@@ -873,6 +877,12 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
                     .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
             }),
             content_type: request.request_headers.as_ref().and_then(|headers| {
+                headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, value)| value.clone())
+            }),
+            request_content_type: request.request_headers.as_ref().and_then(|headers| {
                 headers
                     .iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
@@ -1316,12 +1326,12 @@ const MACHINE_CHECKS: [&str; 22] = [
     "open_redirect",
     // host_header_probe is deterministic (narrow auth-endpoint match), machine-run.
     "host_header",
-    // csrf_probe is deterministic (offline token/SameSite read plus one gated
-    // confirm send), so the machine runs it, not a model.
-    "csrf",
     // file_upload_probe is deterministic (offline type classification + a fixed,
     // capped set of bypass re-sends), so the machine runs it, not a model.
     "file_upload",
+    // csrf_probe is deterministic (offline token/SameSite read plus one gated
+    // confirm send), so the machine runs it, not a model.
+    "csrf",
     // cache_poison_probe is deterministic (offline cache/reflection read plus a
     // bounded poison + clean pair), so the machine runs it, not a model.
     "cache_poison",
@@ -1835,6 +1845,12 @@ impl ScanRun {
         self.opened.len() as u32
     }
 
+    /// The target is not a loopback/lab host, so the safety fence held the active
+    /// exploit probes off. A run like this finding nothing is "fenced", not clean.
+    pub fn fenced(&self) -> bool {
+        !self.aggressive
+    }
+
     pub fn stop(&mut self) {
         self.stop = true;
     }
@@ -2146,6 +2162,9 @@ impl ScanRun {
 
         // 3. The very first pump starts the auth bootstrap.
         if self.phase == Phase::Auth && self.turn.is_none() && self.pool.is_empty() {
+            if self.fenced() {
+                self.log(LineKind::Phase, Lang::detect().t("scan.log.fenced"), None);
+            }
             self.log(LineKind::Phase, "Auth bootstrap", None);
             self.trace("phase auth");
             self.start_turn(
@@ -2765,6 +2784,7 @@ mod tests {
             authorization: None,
             has_cookie: false,
             content_type: None,
+            request_content_type: None,
             cache_poison_relevant: false,
             response_proxy: false,
         }
@@ -4277,6 +4297,14 @@ mod tests {
     type Asked = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
     type Recorder = Box<dyn FnMut(&str) -> Result<AgentSession, String>>;
 
+    #[test]
+    fn fenced_tracks_loopback_vs_external_host() {
+        // External host: the fence holds the active probes off, so it is fenced.
+        assert!(ScanRun::new("http://a.test/", 4, "full").fenced());
+        // Loopback/lab host: the full probes run, so it is not fenced.
+        assert!(!ScanRun::new("http://127.0.0.1:8780/", 4, "full").fenced());
+    }
+
     /// A spawner that records what it is asked for and starts nothing.
     fn asking() -> (Asked, Recorder) {
         let asked: Asked = std::rc::Rc::default();
@@ -4861,6 +4889,7 @@ mod tests {
             authorization: None,
             has_cookie: false,
             content_type: None,
+            request_content_type: None,
             cache_poison_relevant: false,
             response_proxy: false,
         }

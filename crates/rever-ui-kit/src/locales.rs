@@ -676,6 +676,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "Escalation — proving impact of confirmed vulns",
         "에스컬레이션 — 확정 취약점 임팩트 증명",
     ),
+    (
+        "scan.log.fenced",
+        "Safety fence on: external host. Active exploit probes are off. Read-only recon only.",
+        "안전장치 작동: 외부 호스트입니다. 적극 공격 프로브를 껐습니다. 읽기 위주 정찰만 합니다.",
+    ),
     ("scan.log.finding", "Finding recorded", "발견 기록"),
     (
         "scan.log.hiddenPaths",
@@ -741,6 +746,12 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "{url} · {level} 스캔 · 최대 {n}페이지 · 대상에 능동 요청 전송",
     ),
     ("scan.panel.copy", "Copy", "복사"),
+    ("scan.panel.fenced", "Safety fence on", "안전장치 켜짐"),
+    (
+        "scan.panel.fencedNote",
+        "Active probes are off by the safety fence. A full check runs only on a loopback/lab target. (0 findings does not mean the site is clean.)",
+        "적극 프로브는 안전장치로 꺼졌습니다. 전체 점검은 loopback/실습 타겟에서만 돕니다. (발견 0이 취약점 없음을 뜻하지는 않습니다.)",
+    ),
     ("scan.panel.findings", "findings", "발견"),
     (
         "scan.panel.help",
