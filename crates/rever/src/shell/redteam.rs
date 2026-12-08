@@ -78,10 +78,12 @@ fn mmss(secs: u32) -> String {
 const SLASH_COL: f32 = 2.862;
 const SLASH_ROW: f32 = 7.632;
 /// Where the slash crosses, and the half-width of the cut (in the same pixels).
-/// Only the red REDTEAM word carries the cut; REVER stays whole so both words
-/// read cleanly (the wider cut on both had mangled the letters).
-const SLASH_C: f32 = 150.0;
-const SLASH_W: f32 = 5.0;
+/// Only the green REVER word carries the cut, as a thin hairline through its
+/// centre; REDTEAM stays whole. A wider cut on REDTEAM had blanked its glyphs
+/// to the point the word could not be read, so the cut moved to REVER and
+/// shrank to a sliver that nicks the negative space between letters.
+const SLASH_C: f32 = 88.0;
+const SLASH_W: f32 = 2.2;
 
 /// One banner row with the diagonal slash carved out of its glyphs: a `#` that
 /// falls inside the slash band becomes a space, so the cut reads as negative
@@ -106,6 +108,9 @@ fn banner(visible: usize) -> Div {
     let mut col = div()
         .flex()
         .flex_col()
+        .w_full()
+        // Centre the banner in the panel; each word centres on the same axis.
+        .items_center()
         .font_family(MONO)
         .text_size(px(9.0))
         .line_height(relative(1.0))
@@ -113,19 +118,19 @@ fn banner(visible: usize) -> Div {
         .mb(px(2.0))
         .border_b_1()
         .border_color(rgb(CRT_FAINT));
-    // REVER stays whole so the word reads cleanly.
+    // The thin diagonal slash crosses REVER; REDTEAM stays whole.
     for (i, line) in BANNER_R.iter().enumerate() {
         if i < visible {
             col = col.child(
                 div()
                     .whitespace_nowrap()
                     .text_color(rgb(CRT_GREEN))
-                    .child(*line),
+                    .child(slash_row(line, i)),
             );
         }
     }
-    // The diagonal slash crosses REDTEAM; its first row carries the vertical gap
-    // between the two words.
+    // REDTEAM reads cleanly; its first row carries the vertical gap between the
+    // two words.
     for (i, line) in BANNER_RT.iter().enumerate() {
         if BANNER_R.len() + i < visible {
             col = col.child(
@@ -133,7 +138,7 @@ fn banner(visible: usize) -> Div {
                     .whitespace_nowrap()
                     .when(i == 0, |row| row.mt(px(6.0)))
                     .text_color(rgb(CRT_VULN))
-                    .child(slash_row(line, BANNER_R.len() + i)),
+                    .child(*line),
             );
         }
     }
