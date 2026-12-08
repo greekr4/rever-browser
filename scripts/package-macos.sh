@@ -30,6 +30,10 @@ cp "target/$profile/rever" "$binary"
 cp resources/icon.icns "$app/Contents/Resources/icon.icns"
 # License notices travel with the app.
 cp LICENSE NOTICE "$app/Contents/Resources/"
+# The agent reaches its tools through a `revb` shim the app writes over this
+# script. It sits in Resources/bin where revb_script_from looks for a bundle.
+mkdir -p "$app/Contents/Resources/bin"
+cp bin/revb.mjs "$app/Contents/Resources/bin/revb.mjs"
 if [ -f THIRD_PARTY_LICENSES.html ]; then
   cp THIRD_PARTY_LICENSES.html "$app/Contents/Resources/"
 fi
