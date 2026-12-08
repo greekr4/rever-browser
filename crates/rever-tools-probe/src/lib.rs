@@ -63,6 +63,7 @@ mod payload;
 mod pickle;
 mod race;
 mod sqli;
+mod ssrf;
 mod ssti;
 mod websocket;
 mod xxe;
@@ -95,6 +96,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(cache_poison::CachePoisonProbe);
     registry.register(xxe::XxeProbe);
     registry.register(websocket::WebsocketProbe);
+    registry.register(ssrf::SsrfProbe);
 }
 
 /// The narrow attach matcher for `cache_poison_probe`: the scan wires it only to
@@ -104,6 +106,10 @@ pub use cache_poison::is_cache_poison_candidate;
 /// Whether a request is an OAuth2 / OIDC endpoint, so the scan attaches
 /// `oauth_probe` to it and only it. Narrow by design (see [`oauth`]).
 pub use oauth::is_oauth_endpoint;
+
+/// SSRF matcher helpers the scan uses to attach `ssrf_probe` narrowly: a
+/// URL-bearing parameter name whose value is a server-fetched URL (see [`ssrf`]).
+pub use ssrf::{is_ssrf_param, looks_like_url_value, ssrf_url_params};
 
 /// The JSON Schema the MCP SDK derives from a zod shape.
 pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
