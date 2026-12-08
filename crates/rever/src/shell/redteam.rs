@@ -200,15 +200,8 @@ impl Browser {
                 .child(label.to_owned())
         };
 
-        // CRT titlebar: traffic-light dots, the green "rever redteam" identity,
-        // a running badge, and the close button. The whole bar is the drag grip.
-        let dot = |color: u32| {
-            div()
-                .w(px(10.0))
-                .h(px(10.0))
-                .rounded(px(10.0))
-                .bg(rgb(color))
-        };
+        // CRT titlebar: the green "rever redteam" identity, a running badge,
+        // and the close button. The whole bar is the drag grip.
         let header = div()
             .id("redteam-header")
             .flex()
@@ -231,14 +224,6 @@ impl Browser {
                 }),
             )
             .on_drag(RedteamDrag, |_, _, _, cx| cx.new(|_| gpui::Empty))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .child(dot(0xff_5f_57))
-                    .child(dot(0xfe_bc_2e))
-                    .child(dot(0x28_c8_40)),
-            )
             .child(
                 div()
                     .flex_1()
