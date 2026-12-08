@@ -17,6 +17,7 @@ use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
 use rever_tool_profile::risky_tools::own_cli_calls;
 use rever_tools_api::tool::ToolDef;
+use rever_ui_kit::i18n::Lang;
 use serde_json::{Value, json};
 
 use crate::agent::{AgentEvent, AgentSession};
@@ -1624,6 +1625,12 @@ impl ScanRun {
         self.opened.len() as u32
     }
 
+    /// The target is not a loopback/lab host, so the safety fence held the active
+    /// exploit probes off. A run like this finding nothing is "fenced", not clean.
+    pub fn fenced(&self) -> bool {
+        !self.aggressive
+    }
+
     pub fn stop(&mut self) {
         self.stop = true;
     }
@@ -1897,6 +1904,9 @@ impl ScanRun {
 
         // 3. The very first pump starts the auth bootstrap.
         if self.phase == Phase::Auth && self.turn.is_none() && self.pool.is_empty() {
+            if self.fenced() {
+                self.log(LineKind::Phase, Lang::detect().t("scan.log.fenced"), None);
+            }
             self.log(LineKind::Phase, "인증 부트스트랩", None);
             self.trace("phase auth");
             self.start_turn(
@@ -3735,6 +3745,14 @@ mod tests {
 
     type Asked = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
     type Recorder = Box<dyn FnMut(&str) -> Result<AgentSession, String>>;
+
+    #[test]
+    fn fenced_tracks_loopback_vs_external_host() {
+        // External host: the fence holds the active probes off, so it is fenced.
+        assert!(ScanRun::new("http://a.test/", 4, "full").fenced());
+        // Loopback/lab host: the full probes run, so it is not fenced.
+        assert!(!ScanRun::new("http://127.0.0.1:8780/", 4, "full").fenced());
+    }
 
     /// A spawner that records what it is asked for and starts nothing.
     fn asking() -> (Asked, Recorder) {

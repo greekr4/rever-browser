@@ -3,7 +3,7 @@
 //! stays readable while the dialog is closed. Content is a snapshot: reports
 //! are final when they land.
 
-use gpui::{ClipboardItem, Context, Render, Window, div, prelude::*, px, rgb};
+use gpui::{ClipboardItem, Context, FontWeight, Render, Window, div, prelude::*, px, rgb};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 
@@ -32,6 +32,9 @@ pub struct ReportWindow {
     target: String,
     report: String,
     findings: u32,
+    /// Non-loopback target: the safety fence held the active probes off, so 0
+    /// findings reads as "fenced", not "clean".
+    fenced: bool,
     lang: Lang,
     theme_mode: ThemeMode,
 }
@@ -40,6 +43,7 @@ impl ReportWindow {
     pub fn new(
         target: &str,
         findings: u32,
+        fenced: bool,
         report: &str,
         lang: Lang,
         theme_mode: ThemeMode,
@@ -48,15 +52,17 @@ impl ReportWindow {
             target: target.to_owned(),
             report: report.to_owned(),
             findings,
+            fenced,
             lang,
             theme_mode,
         }
     }
 
     /// Refresh what an already-open window shows (a new scan finished).
-    pub fn set(&mut self, target: &str, findings: u32, report: &str) {
+    pub fn set(&mut self, target: &str, findings: u32, fenced: bool, report: &str) {
         self.target = target.to_owned();
         self.findings = findings;
+        self.fenced = fenced;
         self.report = report.to_owned();
     }
 }
@@ -143,6 +149,31 @@ impl Render for ReportWindow {
             .bg(theme.bg)
             .text_color(theme.text)
             .child(toolbar)
+            .when(self.fenced && findings == 0, |root| {
+                root.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .bg(theme.surface_3)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .text_size(px(12.0))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.status_warn)
+                                .child(format!("🛡 {}", lang.t("scan.panel.fenced"))),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme.text_dim)
+                                .child(lang.t("scan.panel.fencedNote")),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("report-scroll")
