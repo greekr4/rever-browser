@@ -223,14 +223,14 @@ fn noauth_decision(baseline: &RawReply, noauth: &RawReply, bogus: &RawReply) -> 
         (true, false) => (
             true,
             format!(
-                "the resource is returned with NO credential (HTTP {}, same body as the owner) while a GARBAGE one is rejected ({}) — the server enforces a credential on this path but the request without one bypasses it. Broken auth (API2) confirmed over a raw socket.",
+                "the resource is returned with NO credential (HTTP {}, same body as the owner) while a GARBAGE one is not served it (HTTP {}). The server enforces a credential on this path but the request without one bypasses it. Broken auth (API2) confirmed over a raw socket.",
                 noauth.status, bogus.status
             ),
         ),
         (false, true) => (
             true,
             format!(
-                "a GARBAGE credential is served the owner's resource (HTTP {}, same body) while a request without one is denied ({}) — the server does not validate the credential it is given. Broken auth (API2) confirmed over a raw socket.",
+                "a GARBAGE credential is served the owner's resource (HTTP {}, same body) while a request without one is not served it (HTTP {}). The server does not validate the credential it is given. Broken auth (API2) confirmed over a raw socket.",
                 bogus.status, noauth.status
             ),
         ),
