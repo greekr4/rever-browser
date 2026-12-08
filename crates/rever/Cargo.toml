@@ -1,6 +1,6 @@
 [package]
 name = "rever"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 publish = false
 description = "rever: an AI-agent browser for reverse-engineering web APIs (Rust + GPUI + Servo)"
