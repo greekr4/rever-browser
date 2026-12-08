@@ -4969,41 +4969,15 @@ impl Browser {
                         items,
                     );
                 }
-                // The probes are tool calls; a thread runs them one after another and
-                // the outcomes wake the scan.
+                // The probes are tool calls; a thread runs them and the outcomes
+                // wake the scan.
                 crate::scan::ScanAction::RunProbes(probes) => {
                     let context = self.tool_context.clone();
                     let outcomes = self.probe_outcomes.clone();
                     let wake = self.wake.clone();
                     std::thread::spawn(move || {
-                        let registry = tool_registry();
-                        // Four at a time: a probe mostly waits on its socket.
-                        let piece_len = probes.len().div_ceil(4).max(1);
-                        let mut slots: Vec<Option<Result<String, String>>> =
-                            probes.iter().map(|_| None).collect();
-                        std::thread::scope(|scope| {
-                            for (piece, piece_slots) in
-                                probes.chunks(piece_len).zip(slots.chunks_mut(piece_len))
-                            {
-                                let (registry, context) = (&registry, &context);
-                                scope.spawn(move || {
-                                    for (probe, slot) in piece.iter().zip(piece_slots.iter_mut()) {
-                                        *slot = Some(match registry.find(probe.tool) {
-                                            Some(tool) => {
-                                                run_probe(&tool, context, probe.args.clone())
-                                            }
-                                            None => Err(format!("no tool named {}", probe.tool)),
-                                        });
-                                    }
-                                });
-                            }
-                        });
-                        let ran = slots
-                            .into_iter()
-                            .map(|slot| {
-                                slot.unwrap_or_else(|| Err("the probe did not run".to_owned()))
-                            })
-                            .collect();
+                        let ran =
+                            crate::scan::run_probes(&probes, &context, tool_registry, |_, _, _| ());
                         *outcomes
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ran);
@@ -5749,27 +5723,6 @@ fn picker_props(browser: &WeakEntity<Browser>, cx: &App) -> ModelPickerProps {
         new_tab: false,
         column: None,
     }
-}
-
-/// One probe tool called in this process, the way the control server calls it. The
-/// probe tools wait on sockets with timers, so they get a runtime that has them.
-fn run_probe(
-    tool: &Arc<dyn rever_tools_api::tool::Tool>,
-    context: &Arc<ToolContext>,
-    args: serde_json::Value,
-) -> Result<String, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let result = runtime.block_on(tool.call(context, args));
-    let text = result
-        .content
-        .into_iter()
-        .map(|rever_tools_api::utils::Content::Text { text }| text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    if result.is_error { Err(text) } else { Ok(text) }
 }
 
 /// The scan dialog's model chip: the scan's own choice over the CLI's models.

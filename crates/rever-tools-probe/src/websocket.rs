@@ -30,7 +30,7 @@ use rever_scope::scope::scope_key;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{
-    RequestSpec, build_raw_request, build_request_spec, parse_raw_response, send_raw_over_socket,
+    RequestSpec, build_raw_request, build_request_spec, parse_raw_response, send_raw_until_headers,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -509,7 +509,8 @@ fn run_active_confirm(base: &RequestSpec, origin: OriginCheck) -> ActiveResult {
     let host = u.host_str().unwrap_or("");
     let port = ws_port(&u);
     let tls = u.scheme() == "wss";
-    match send_raw_over_socket(host, port, &bytes, tls, RAW_TIMEOUT) {
+    // The reply ends at its headers: a 101 keeps the socket open for frames.
+    match send_raw_until_headers(host, port, &bytes, tls, RAW_TIMEOUT) {
         Ok(raw) => {
             let parsed = parse_raw_response(&raw);
             let completed = parsed.status == 101;

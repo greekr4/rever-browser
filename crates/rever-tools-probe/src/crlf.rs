@@ -27,6 +27,9 @@ const CRLF_PAYLOADS: &[&str] = &[
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The script the fourth default payload plants after its blank line.
+const SCRIPT: &str = "<script>alert(1)</script>";
+
 /// Replace every `§` marker in the url, header values, and body with `payload`.
 fn substitute(base: &RequestSpec, payload: &str) -> RequestSpec {
     RequestSpec {
@@ -39,6 +42,53 @@ fn substitute(base: &RequestSpec, payload: &str) -> RequestSpec {
             .collect(),
         body: base.body.as_deref().map(|body| body.replace('§', payload)),
     }
+}
+
+/// The `name=value` a `Set-Cookie` payload plants, for checking it came back.
+fn planted_cookie(payload: &str) -> Option<&str> {
+    let at = payload.to_ascii_lowercase().find("set-cookie:")? + "set-cookie:".len();
+    let rest = payload[at..].trim_start_matches("%20").trim_start();
+    let planted = rest.split(|c: char| c.is_whitespace() || c == ';').next()?;
+    planted.contains('=').then_some(planted)
+}
+
+/// Whether the payload got through as a header: `X-Injected`, or the cookie a
+/// `Set-Cookie` payload plants, is on the response. `headers` are the response's,
+/// with lowercased names.
+fn header_injected(headers: &[(String, String)], payload: &str) -> bool {
+    if headers.iter().any(|(name, _)| name == "x-injected") {
+        return true;
+    }
+    planted_cookie(payload).is_some_and(|planted| {
+        headers.iter().any(|(name, value)| {
+            name == "set-cookie" && value.to_ascii_lowercase().contains(planted)
+        })
+    })
+}
+
+/// Whether a payload carries a CR or an LF, raw or percent-encoded.
+fn has_crlf(payload: &str) -> bool {
+    payload.contains(['\r', '\n'])
+        || ["%0d", "%0a", "%0D", "%0A"]
+            .iter()
+            .any(|encoded| payload.contains(encoded))
+}
+
+/// Whether a script in the body is an injection: the payload has a CR/LF that
+/// could end the headers, and the same payload without it does not land in the
+/// body too. An app that echoes the value shows the script either way, and that
+/// is a reflection, not a CRLF injection.
+fn script_injected(payload: &str, body_has_script: bool, control_body_has_script: bool) -> bool {
+    body_has_script && has_crlf(payload) && !control_body_has_script
+}
+
+/// The payload with every CR and LF taken out, raw or percent-encoded.
+fn without_crlf(payload: &str) -> String {
+    let mut out = payload.replace(['\r', '\n'], "");
+    for encoded in ["%0d", "%0a", "%0D", "%0A"] {
+        out = out.replace(encoded, "");
+    }
+    out
 }
 
 pub struct CrlfTest;
@@ -105,8 +155,17 @@ impl Tool for CrlfTest {
             let mut vulnerable = false;
             for payload in &list {
                 let out = send(&substitute(&base, payload), SEND_TIMEOUT).await;
-                let injected = out.header("x-injected").is_some();
-                let script = out.body.contains("<script>alert(1)</script>");
+                let injected = header_injected(&out.headers, payload);
+                let body_has_script = out.body.contains(SCRIPT);
+                // The control that tells a reflection from an injection goes out
+                // only once the script showed up.
+                let control_has_script = body_has_script
+                    && has_crlf(payload)
+                    && send(&substitute(&base, &without_crlf(payload)), SEND_TIMEOUT)
+                        .await
+                        .body
+                        .contains(SCRIPT);
+                let script = script_injected(payload, body_has_script, control_has_script);
                 if injected || script {
                     vulnerable = true;
                 }
@@ -118,9 +177,10 @@ impl Tool for CrlfTest {
                 results.push(json!({
                     "payload": payload,
                     "status": out.status,
-                    "injectedHeaderPresent": injected,
+                    "injectedHeaderPresent": out.header("x-injected").is_some(),
                     "responseHeaders": headers,
-                    "bodyHasScript": script,
+                    "bodyHasScript": body_has_script,
+                    "injected": injected || script,
                 }));
             }
 
@@ -172,6 +232,44 @@ mod tests {
         assert_eq!(out.body.as_deref(), Some("b=\r\nX-Injected: 1"));
         // A field without a marker is untouched.
         assert_eq!(out.method, "GET");
+    }
+
+    fn headers(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_planted_cookie_counts_like_the_injected_header() {
+        let injected = headers(&[("x-injected", "1")]);
+        let cookie = headers(&[("set-cookie", "injected=1; Path=/")]);
+        let plain = headers(&[("content-type", "text/plain")]);
+        assert!(header_injected(&injected, CRLF_PAYLOADS[0]));
+        assert!(header_injected(&cookie, CRLF_PAYLOADS[2]));
+        assert!(header_injected(&cookie, "Set-Cookie: injected=1; Path=/"));
+        // The cookie the payload names and no other.
+        assert!(!header_injected(&cookie, CRLF_PAYLOADS[5]));
+        assert!(!header_injected(&plain, CRLF_PAYLOADS[0]));
+    }
+
+    #[test]
+    fn a_script_the_body_echoes_anyway_is_not_an_injection() {
+        // The payload has a CRLF and the script is in the body: an injection,
+        // unless the same payload without its CR/LF lands there too.
+        assert!(script_injected(CRLF_PAYLOADS[3], true, false));
+        assert!(!script_injected(CRLF_PAYLOADS[3], true, true));
+        assert!(!script_injected(CRLF_PAYLOADS[3], false, false));
+        // Without a CR/LF the payload cannot end the headers.
+        assert!(!script_injected(SCRIPT, true, false));
+    }
+
+    #[test]
+    fn the_control_payload_is_the_one_sent_without_its_line_breaks() {
+        assert_eq!(without_crlf(CRLF_PAYLOADS[3]), SCRIPT);
+        assert_eq!(without_crlf("%0d%0aX-Injected:%201"), "X-Injected:%201");
+        assert!(has_crlf(CRLF_PAYLOADS[1]));
+        assert!(!has_crlf(SCRIPT));
     }
 
     #[test]

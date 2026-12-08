@@ -214,14 +214,16 @@ enum Confirm {
 }
 
 /// Markers that a cloud metadata or internal-only resource was reflected into the
-/// response body. Specific enough that a page does not print them on its own.
+/// response body. Specific enough that a page does not print them on their own.
+/// No marker is part of [`METADATA_URL`] itself: an app that echoes the address
+/// it was asked to fetch (as good as every fetch error does) would otherwise read
+/// as if it had returned the content.
 fn body_leaks_internal(body: &str) -> bool {
     let b = body.to_ascii_lowercase();
     [
         "ami-id",
         "instance-id",
         "iam/security-credentials",
-        "meta-data/",
         "placement/availability-zone",
         "accesskeyid",
         "computemetadata",
@@ -284,6 +286,19 @@ fn reproduced(first: Confirm, second: Confirm) -> bool {
 /// reach into its own internal network.
 fn should_active_fetch(base_url: &str) -> bool {
     is_loopback_host(base_url) || is_lab_host(base_url)
+}
+
+/// The internal targets in the order to try them. The cloud metadata address is
+/// the canonical confirmation, so it goes first, except on a loopback target:
+/// that is this machine, where nothing answers at the metadata address but a
+/// fetch to it waits for the app's own timeout. The loopback forms answer there
+/// at once, so they come first and the probe stops at the first confirmation.
+fn target_order(base_url: &str) -> [&'static str; 3] {
+    let mut targets = [METADATA_URL, LOOPBACK_URL, IPV6_LOOPBACK_URL];
+    if is_loopback_host(base_url) {
+        targets.rotate_left(1);
+    }
+    targets
 }
 
 /// Replay `spec` once over a raw socket and reduce the reply to status + body.
@@ -403,7 +418,7 @@ impl Tool for SsrfProbe {
                 && let Some(control) = fetch_with(&attack, &base, CONTROL_URL)
             {
                 sent += 1;
-                for target in [METADATA_URL, LOOPBACK_URL, IPV6_LOOPBACK_URL] {
+                for target in target_order(&base.url) {
                     let Some(first) = fetch_with(&attack, &base, target) else {
                         continue;
                     };
@@ -649,6 +664,27 @@ mod tests {
     }
 
     #[test]
+    fn an_echo_of_the_requested_address_is_not_internal_content() {
+        // The address is in the reply only because the app echoes what it was
+        // asked to fetch. What the reply shows is the fetch attempt and its end.
+        let timed_out =
+            "Error fetching http://169.254.169.254/latest/meta-data/: connection timed out";
+        assert!(!body_leaks_internal(timed_out));
+        let internal = FetchReply {
+            status: 200,
+            body: timed_out.to_owned(),
+        };
+        let control = FetchReply {
+            status: 200,
+            body: "Error fetching http://control.reverorp.example/: could not resolve".to_owned(),
+        };
+        assert_eq!(confirm_signal(&internal, &control), Confirm::ErrorLeak);
+
+        // The content itself does carry the marker.
+        assert!(body_leaks_internal("ami-id: ami-0abcd"));
+    }
+
+    #[test]
     fn confirm_signal_flags_internal_fetch_error_leak() {
         let internal = FetchReply {
             status: 500,
@@ -714,6 +750,18 @@ mod tests {
         // Loopback is allowed (local dev / benchmark).
         assert!(should_active_fetch("http://127.0.0.1:8080/fetch?url=x"));
         assert!(should_active_fetch("http://localhost/fetch?url=x"));
+    }
+
+    #[test]
+    fn a_loopback_target_tries_its_own_loopback_forms_before_the_metadata_address() {
+        assert_eq!(
+            target_order("https://staging.example.com/fetch?url=x"),
+            [METADATA_URL, LOOPBACK_URL, IPV6_LOOPBACK_URL]
+        );
+        assert_eq!(
+            target_order("http://127.0.0.1:8099/fetch?url=x"),
+            [LOOPBACK_URL, IPV6_LOOPBACK_URL, METADATA_URL]
+        );
     }
 
     #[test]

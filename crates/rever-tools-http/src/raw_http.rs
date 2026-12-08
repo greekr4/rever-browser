@@ -140,9 +140,14 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 }
 
-/// Read `socket` until it closes or `timeout` elapses, returning whatever
-/// arrived. A short response that never sends FIN comes back at the timeout.
-fn read_until_close(socket: &mut impl Read_, timeout: Duration) -> Vec<u8> {
+/// Read `socket` until the reply is complete, the socket closes or `timeout`
+/// elapses, returning whatever arrived. A reply ends where its `Content-Length`
+/// says; one with no length (or chunked) is read to the close, and a short
+/// response that never sends FIN comes back at the timeout. With `head_only` the
+/// read ends at the blank line after the headers: a server on keep-alive holds
+/// the socket for a next request and a 101 upgrade carries frames after it, so
+/// there a wait for the close only runs to the timeout.
+fn read_reply(socket: &mut impl Read_, timeout: Duration, head_only: bool) -> Vec<u8> {
     let deadline = std::time::Instant::now() + timeout;
     let mut out = Vec::new();
     let mut buffer = [0u8; 16 * 1024];
@@ -154,12 +159,44 @@ fn read_until_close(socket: &mut impl Read_, timeout: Duration) -> Vec<u8> {
         socket.set_read_timeout(Some(left));
         match socket.read(&mut buffer) {
             Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&buffer[..n]),
+            Ok(n) => {
+                out.extend_from_slice(&buffer[..n]);
+                if reply_complete(&out, head_only) {
+                    break;
+                }
+            }
             // A read timeout (WouldBlock/TimedOut) just ends the collection.
             Err(_) => break,
         }
     }
     out
+}
+
+/// Whether `reply` holds a whole reply: its head, then the body to the length the
+/// head names. A reply with no `Content-Length` or a chunked one ends only at the
+/// close, so this says false for it (and for a 204 or 304, which has no body
+/// whatever its head says).
+fn reply_complete(reply: &[u8], head_only: bool) -> bool {
+    let Some(head_end) = reply.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return false;
+    };
+    if head_only {
+        return true;
+    }
+    let head = String::from_utf8_lossy(&reply[..head_end]);
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.split(' ').nth(1))
+        .and_then(|code| code.parse::<u16>().ok());
+    if status.is_none_or(|status| matches!(status, 204 | 304 | 100..=199)) {
+        return true;
+    }
+    let length = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok());
+    length.is_some_and(|length| reply.len() >= head_end + 4 + length)
 }
 
 /// A socket this module reads with a per-read timeout: a plain `TcpStream` or a
@@ -201,15 +238,41 @@ pub fn send_raw_over_socket(
     tls: bool,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
+    send_raw(host, port, payload, tls, timeout, false)
+}
+
+/// [`send_raw_over_socket`] that stops at the end of the reply's headers. For a
+/// handshake that upgrades (the socket then carries frames) and for a timing
+/// measurement (the reply's arrival is the measurement): there a wait for the
+/// close only runs to the timeout.
+pub fn send_raw_until_headers(
+    host: &str,
+    port: u16,
+    payload: &[u8],
+    tls: bool,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    send_raw(host, port, payload, tls, timeout, true)
+}
+
+fn send_raw(
+    host: &str,
+    port: u16,
+    payload: &[u8],
+    tls: bool,
+    timeout: Duration,
+    head_only: bool,
+) -> Result<Vec<u8>, String> {
     let address = (host, port)
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
         .next()
         .ok_or_else(|| format!("could not resolve {host}"))?;
     let mut socket = TcpStream::connect_timeout(&address, timeout).map_err(|e| e.to_string())?;
+    crate::send::count_send();
     if !tls {
         socket.write_all(payload).map_err(|e| e.to_string())?;
-        return Ok(read_until_close(&mut socket, timeout));
+        return Ok(read_reply(&mut socket, timeout, head_only));
     }
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -225,7 +288,7 @@ pub fn send_raw_over_socket(
     let mut stream = rustls::Stream::new(&mut conn, &mut socket);
     stream.write_all(payload).map_err(|e| e.to_string())?;
     let mut wrapped = TlsSocket { tls: stream };
-    Ok(read_until_close(&mut wrapped, timeout))
+    Ok(read_reply(&mut wrapped, timeout, head_only))
 }
 
 pub struct RawHttp;
@@ -398,5 +461,91 @@ mod tests {
             Some(&("server".to_owned(), "x".to_owned()))
         );
         assert_eq!(parsed.body, "");
+    }
+
+    #[test]
+    fn a_reply_is_complete_at_the_length_its_head_names() {
+        let mut reply = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n".to_vec();
+        assert!(!reply_complete(&reply, false));
+        assert!(reply_complete(&reply, true));
+        reply.extend_from_slice(b"proxied OK");
+        // One byte short of the length: still reading.
+        assert!(!reply_complete(&reply, false));
+        reply.push(b'\n');
+        assert!(reply_complete(&reply, false));
+    }
+
+    #[test]
+    fn a_reply_with_no_length_is_read_to_the_close() {
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert!(!reply_complete(chunked, false));
+        // A reply that has no body whatever its head says.
+        let no_content = b"HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n";
+        assert!(reply_complete(no_content, false));
+        assert!(!reply_complete(b"HTTP/1.1 200 OK\r\n", true));
+    }
+
+    /// A server that answers at once and then holds the socket open, as one on
+    /// keep-alive or a 101 upgrade does: it closes only when the client goes away.
+    fn holding_server(reply: &'static str) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = std::io::Read::read(&mut socket, &mut request);
+            let _ = socket.write_all(reply.as_bytes());
+            let _ = std::io::Read::read(&mut socket, &mut request);
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn does_not_wait_for_a_close_the_server_does_not_send() {
+        use std::time::Instant;
+        let timeout = Duration::from_millis(400);
+        let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
+        let (port, held) = holding_server(upgrade);
+        let started = Instant::now();
+        let reply = send_raw_until_headers(
+            "127.0.0.1",
+            port,
+            b"GET /ws HTTP/1.1\r\n\r\n",
+            false,
+            timeout,
+        )
+        .unwrap();
+        held.join().unwrap();
+        assert_eq!(reply, upgrade.as_bytes());
+        assert!(
+            started.elapsed() < timeout,
+            "the head arrived but the read went on"
+        );
+
+        // A body of the length the head names ends the read too.
+        let full = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let (port, held) = holding_server(full);
+        let started = Instant::now();
+        let reply =
+            send_raw_over_socket("127.0.0.1", port, b"GET / HTTP/1.1\r\n\r\n", false, timeout)
+                .unwrap();
+        held.join().unwrap();
+        assert_eq!(reply, full.as_bytes());
+        assert!(
+            started.elapsed() < timeout,
+            "the body was complete but the read went on"
+        );
+
+        // With no length to go by the reply ends at the close, here the timeout.
+        let unlengthed = "HTTP/1.1 200 OK\r\n\r\nok";
+        let (port, held) = holding_server(unlengthed);
+        let started = Instant::now();
+        let reply =
+            send_raw_over_socket("127.0.0.1", port, b"GET / HTTP/1.1\r\n\r\n", false, timeout)
+                .unwrap();
+        held.join().unwrap();
+        assert_eq!(reply, unlengthed.as_bytes());
+        assert!(started.elapsed() >= timeout);
     }
 }
