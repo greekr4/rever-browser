@@ -27,6 +27,10 @@ pub use file_upload::is_multipart_file_upload;
 /// to the classic CSRF shape (and not to JSON APIs, which are CSRF-resistant).
 pub use csrf::is_csrf_candidate;
 
+/// The narrow attach matcher for `xxe_probe`: whether an endpoint accepts XML,
+/// used by the scan engine to wire the probe only to XML / SOAP endpoints.
+pub use xxe::is_xml_endpoint;
+
 mod args;
 mod cache_poison;
 mod cmd;
@@ -49,6 +53,7 @@ mod pickle;
 mod race;
 mod sqli;
 mod ssti;
+mod xxe;
 
 /// Registers every tool of this crate, in the order `buildMcpServer` does.
 pub fn register(registry: &mut ToolRegistry) {
@@ -75,6 +80,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(oauth::OauthProbe);
     registry.register(open_redirect::OpenRedirectProbe);
     registry.register(cache_poison::CachePoisonProbe);
+    registry.register(xxe::XxeProbe);
 }
 
 /// The narrow attach matcher for `cache_poison_probe`: the scan wires it only to
