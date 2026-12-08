@@ -433,32 +433,27 @@ impl Browser {
             .filter(|scan| !scan.log.is_empty())
             .map(|_| {
                 div()
+                    .id("redteam-log")
+                    // As tall as its lines. Once the dialog is at its maximum height the
+                    // box gives way and scrolls instead.
+                    .overflow_y_scroll()
+                    .track_scroll(&self.redteam_log_scroll)
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x0b_0d_10))
+                    .text_size(px(11.0))
+                    .font_family("monospace")
                     .flex()
                     .flex_col()
-                    .when_some(log_open.then_some(()), |section, _| {
-                        section.child(
-                            div()
-                                .id("redteam-log")
-                                .h(px(170.0))
-                                .flex_none()
-                                .overflow_y_scroll()
-                                .track_scroll(&self.redteam_log_scroll)
-                                .p(px(8.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(0x0b_0d_10))
-                                .text_size(px(11.0))
-                                .font_family("monospace")
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .children(lines),
-                        )
-                    })
+                    .gap(px(2.0))
+                    .children(lines)
             })
             .map(|body| {
                 div()
                     .flex()
                     .flex_col()
+                    // May shrink below its log, so the log box is what gives way.
+                    .min_h_0()
                     .gap(px(4.0))
                     .child(
                         div()
@@ -517,7 +512,9 @@ impl Browser {
             .left(px(rx))
             .top(px(ry))
             .w(px(self.redteam_w))
-            .h(px(self.redteam_h))
+            // As tall as its content (the config rows plus the open log). Past 70% of
+            // the window the log box scrolls instead of the dialog growing.
+            .max_h(relative(0.7))
             .occlude()
             .flex()
             .flex_col()
@@ -539,11 +536,7 @@ impl Browser {
             )
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<RedteamResize>, _, cx| {
-                    this.on_redteam_resize(
-                        f32::from(event.event.position.x),
-                        f32::from(event.event.position.y),
-                        cx,
-                    )
+                    this.on_redteam_resize(f32::from(event.event.position.x), cx);
                 }),
             )
             .child(header)
@@ -562,7 +555,7 @@ impl Browser {
                     .children(actions)
                     .children(log_section),
             )
-            // Bottom-right corner: drag to resize.
+            // Bottom-right corner: drag to resize the width; the height follows the content.
             .child(
                 div()
                     .id("redteam-resize")
@@ -575,12 +568,8 @@ impl Browser {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, _, _| {
-                            this.redteam_size_drag = Some((
-                                f32::from(event.position.x),
-                                f32::from(event.position.y),
-                                this.redteam_w,
-                                this.redteam_h,
-                            ));
+                            this.redteam_size_drag =
+                                Some((f32::from(event.position.x), this.redteam_w));
                         }),
                     )
                     .on_drag(RedteamResize, |_, _, _, cx| cx.new(|_| gpui::Empty)),

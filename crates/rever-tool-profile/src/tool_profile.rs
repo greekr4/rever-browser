@@ -238,13 +238,29 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("sqli_probe", PROBE),
     ("nosqli_probe", PROBE),
     ("idor_probe", PROBE),
+    ("cors_probe", PROBE),
+    ("csrf_probe", PROBE),
+    ("jwt_probe", PROBE),
     ("noauth_probe", PROBE),
+    ("race_probe", PROBE),
+    // Added in Rust (not in the TypeScript tool-buckets snapshot).
+    ("open_redirect_probe", PROBE),
+    ("host_header_probe", PROBE),
+    ("ssrf_probe", PROBE),
     ("path_write_probe", PROBE),
     ("grpc_call", PROBE),
     ("pickle_gadget", PROBE),
     ("raw_http", PROBE),
     ("path_probe", PROBE),
     ("lfi_probe", PROBE),
+    // Added in this build; not in the frozen TypeScript order (see ADDED_IN_RUST).
+    ("graphql_probe", PROBE),
+    ("oauth_probe", PROBE),
+    ("cache_poison_probe", PROBE),
+    ("file_upload_probe", PROBE),
+    ("xxe_probe", PROBE),
+    ("websocket_probe", PROBE),
+    ("http_smuggling_probe", PROBE),
     // hidden (15) — external catalog only. No profile offers these: each one
     // answers an error or is a no-op in this build.
     ("console_exceptions", HIDDEN),
@@ -525,7 +541,23 @@ mod tests {
     /// an error or does nothing here, so offering it only burns the agent's
     /// turns. They stay registered for external clients.
     /// Tools this build adds: the TypeScript app never had them.
-    const ADDED_IN_RUST: [&str; 1] = ["run_steps"];
+    const ADDED_IN_RUST: [&str; 15] = [
+        "cors_probe",
+        "csrf_probe",
+        "jwt_probe",
+        "graphql_probe",
+        "oauth_probe",
+        "race_probe",
+        "open_redirect_probe",
+        "host_header_probe",
+        "cache_poison_probe",
+        "file_upload_probe",
+        "xxe_probe",
+        "websocket_probe",
+        "http_smuggling_probe",
+        "ssrf_probe",
+        "run_steps",
+    ];
 
     const HIDDEN_BECAUSE_UNSUPPORTED: [&str; 6] = [
         "console_exceptions",
@@ -649,11 +681,11 @@ mod tests {
     }
 
     #[test]
-    fn browse_82_reverse_114_probe_50_within_budget_120() {
+    fn browse_82_reverse_114_probe_64_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
         assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 82);
         assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 114);
-        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 50);
+        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 64);
         for profile in TOOL_PROFILES {
             assert_eq!(assert_profile_budget(profile), Ok(()));
         }
@@ -683,8 +715,8 @@ mod tests {
     }
 
     #[test]
-    fn always_risky_tools_6_are_only_in_probe() {
-        assert_eq!(ALWAYS_RISKY_TOOLS.len(), 6);
+    fn always_risky_tools_7_are_only_in_probe() {
+        assert_eq!(ALWAYS_RISKY_TOOLS.len(), 7);
         for name in ALWAYS_RISKY_TOOLS {
             assert!(is_advertised(name, ToolProfile::Probe), "{name}");
             assert!(!is_advertised(name, ToolProfile::Browse), "{name}");

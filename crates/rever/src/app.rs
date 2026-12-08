@@ -1207,11 +1207,10 @@ pub(crate) struct Browser {
     pub scan: Option<crate::scan::ScanRun>,
     /// URLs of the tabs the scan opened; closed when it finishes.
     pub scan_tabs: Vec<String>,
-    /// Dialog size; the bottom-right corner drags it.
+    /// Dialog width; the bottom-right corner drags it. The height follows the content.
     pub redteam_w: f32,
-    pub redteam_h: f32,
-    /// While the corner is dragged: (pointer x, pointer y, width, height) at start.
-    pub redteam_size_drag: Option<(f32, f32, f32, f32)>,
+    /// While the corner is dragged: (pointer x, width) at start.
+    pub redteam_size_drag: Option<(f32, f32)>,
     /// The `<select>` whose option list is open over the page.
     pub select: Option<SelectElement>,
     /// An open `prompt()` dialog: the page can't type into the system prompt, so
@@ -2100,7 +2099,6 @@ impl Browser {
             scan: None,
             scan_tabs: Vec::new(),
             redteam_w: 720.0,
-            redteam_h: 560.0,
             redteam_size_drag: None,
             select: None,
             prompt: None,
@@ -4514,11 +4512,11 @@ impl Browser {
         }
     }
 
-    /// Resize the dialog while its bottom-right corner is dragged.
-    pub fn on_redteam_resize(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
-        if let Some((sx, sy, sw, sh)) = self.redteam_size_drag {
+    /// Widen the dialog while its bottom-right corner is dragged; its height follows
+    /// the content.
+    pub fn on_redteam_resize(&mut self, x: f32, cx: &mut Context<Self>) {
+        if let Some((sx, sw)) = self.redteam_size_drag {
             self.redteam_w = (sw + (x - sx)).clamp(360.0, 1100.0);
-            self.redteam_h = (sh + (y - sy)).clamp(220.0, 900.0);
             cx.notify();
         }
     }
