@@ -24,20 +24,22 @@ struct RedteamDrag;
 /// Marker for the dialog's bottom-right resize-drag.
 struct RedteamResize;
 
-// ── Green CRT skin ────────────────────────────────────────────────────────
-// Fixed light-on-dark phosphor palette; the dialog stays dark in both themes.
-const CRT_BG: u32 = 0x07_08_0b;
-const CRT_PANEL: u32 = 0x0c_0f_14;
-const CRT_PANEL_2: u32 = 0x11_15_1c;
-const CRT_EDGE: u32 = 0x1d_24_30;
-const CRT_FG: u32 = 0xc9_d4_e3;
-const CRT_DIM: u32 = 0x5b_6b_80;
-const CRT_FAINT: u32 = 0x38_41_4f;
-const CRT_GREEN: u32 = 0x39_ff_14;
-const CRT_VULN: u32 = 0xff_4d_4d;
-const CRT_INFO: u32 = 0x5c_c8_ff;
+// ── Terminal skin ─────────────────────────────────────────────────────────
+// Sampled from a macOS Terminal reference: a soft dark charcoal background
+// (not pure black), light-grey body text, and a modern green prompt rather
+// than a neon one. Fixed light-on-dark; the dialog stays dark in both themes.
+const CRT_BG: u32 = 0x14_19_1e; // terminal background, soft dark charcoal
+const CRT_PANEL: u32 = 0x11_16_1b; // log box, a hair below the background
+const CRT_PANEL_2: u32 = 0x20_27_2f; // selected chip fill, a step lighter
+const CRT_EDGE: u32 = 0x2b_33_3d; // soft borders
+const CRT_FG: u32 = 0xca_cb_cb; // body text, light grey
+const CRT_DIM: u32 = 0x6a_75_80; // labels, timestamps
+const CRT_FAINT: u32 = 0x27_2f_38; // faint divider under the banner
+const CRT_GREEN: u32 = 0x2b_bf_52; // modern prompt green (sampled #04c500, eased)
+const CRT_VULN: u32 = 0xee_5a_5a; // red, toned to the soft background
+const CRT_INFO: u32 = 0x5f_9e_c8; // tool action marker, calm steel blue
 const CRT_TOOL: u32 = 0xb6_bd_c8;
-const CRT_HOVER: u32 = 0x16_1c_18;
+const CRT_HOVER: u32 = 0x1c_23_2b;
 /// DOS-terminal feel: Menlo, the macOS monospace the rest of the app already
 /// uses (no bundled font asset). The generic "monospace" is not resolved by
 /// GPUI here and falls back to a proportional face, which breaks the banner's
