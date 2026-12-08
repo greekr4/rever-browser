@@ -82,6 +82,12 @@ fn banner(visible: usize) -> Div {
         .flex()
         .flex_col()
         .w_full()
+        // Fixed height so the open-time typing reveal only fills this box and
+        // never pushes the config rows and log below it. Derivation: 12 glyph
+        // rows (6 + 6) at 9px line height = 108, + the 6px gap before RED TEAM
+        // + 8px padding-bottom + 1px divider = 123. Lines reveal from the top
+        // (flex-col default), so idle and mid-typing keep the same height.
+        .h(px(123.0))
         // Centre the banner in the panel; each word centres on the same axis.
         .items_center()
         .font_family(MONO)
