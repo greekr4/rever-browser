@@ -3,11 +3,17 @@
 //! the run to the scan orchestrator. While it runs the config rows collapse to
 //! a stats line (pages / findings / elapsed); the finished report opens in its
 //! own window (`shell::report`), with Copy / Save / Send-to-chat here.
+//!
+//! The panel wears a fixed "Green CRT" terminal skin (black ground, green
+//! phosphor, DOS monospace, an ASCII `REVER / REDTEAM` banner that types in
+//! line by line when a scan starts). The skin stays dark in both themes.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, DragMoveEvent, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    div, prelude::*, px, relative, rgb,
+    Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, DragMoveEvent, FontWeight, Hsla,
+    MouseButton, MouseDownEvent, ScrollWheelEvent, div, prelude::*, px, relative, rgb,
 };
+use std::time::Duration;
+
 use rever_ui_kit::theme::Theme;
 
 use crate::app::Browser;
@@ -18,18 +24,113 @@ struct RedteamDrag;
 /// Marker for the dialog's bottom-right resize-drag.
 struct RedteamResize;
 
+// ── Terminal skin ─────────────────────────────────────────────────────────
+// Sampled from a macOS Terminal reference: a soft dark charcoal background
+// (not pure black), light-grey body text, and a modern green prompt rather
+// than a neon one. Fixed light-on-dark; the dialog stays dark in both themes.
+const CRT_BG: u32 = 0x14_19_1e; // terminal background, soft dark charcoal
+const CRT_PANEL: u32 = 0x11_16_1b; // log box, a hair below the background
+const CRT_PANEL_2: u32 = 0x20_27_2f; // selected chip fill, a step lighter
+const CRT_EDGE: u32 = 0x2b_33_3d; // soft borders
+const CRT_FG: u32 = 0xca_cb_cb; // body text, light grey
+const CRT_DIM: u32 = 0x6a_75_80; // labels, timestamps
+const CRT_FAINT: u32 = 0x27_2f_38; // faint divider under the banner
+const CRT_GREEN: u32 = 0x2b_bf_52; // modern prompt green (sampled #04c500, eased)
+const CRT_VULN: u32 = 0xee_5a_5a; // red, toned to the soft background
+const CRT_INFO: u32 = 0x5f_9e_c8; // tool action marker, calm steel blue
+const CRT_TOOL: u32 = 0xb6_bd_c8;
+const CRT_HOVER: u32 = 0x1c_23_2b;
+/// DOS-terminal feel: Menlo, the macOS monospace the rest of the app already
+/// uses (no bundled font asset). The generic "monospace" is not resolved by
+/// GPUI here and falls back to a proportional face, which breaks the banner's
+/// column alignment.
+const MONO: &str = "Menlo";
+
+// A flat block font: every glyph is 6 rows tall and sits on one flat
+// baseline, so the words read level with no wave. Each "R" is mirrored
+// left-to-right into the reversed "Я" of the logo (resources/icon.svg).
+
+/// "REVER", with both R's mirrored to Я (green phosphor line of the banner).
+const BANNER_R: [&str; 6] = [
+    " ##### ###### #    # ######  #####",
+    "#    # #      #    # #      #    #",
+    "#    # #####  #    # #####  #    #",
+    " ##### #      #    # #       #####",
+    " #   # #       #  #  #       #   #",
+    "#    # ######   ##   ###### #    #",
+];
+
+/// "RED TEAM", with the R mirrored to Я (red line of the banner).
+const BANNER_RT: [&str; 6] = [
+    " ##### ###### #####         ###### ######  ####  #    #",
+    "#    # #      #    #          ##   #      #    # ##  ##",
+    "#    # #####  #    #          ##   #####  #    # # ## #",
+    " ##### #      #    #          ##   #      ###### #    #",
+    " #   # #      #    #          ##   #      #    # #    #",
+    "#    # ###### #####           ##   ###### #    # #    #",
+];
+
 /// `MM:SS`, the log's timestamp and the stats row's clock.
 fn mmss(secs: u32) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
+/// The ASCII banner with only its first `visible` lines printed (the rest not
+/// yet typed). `visible >= 14` shows the whole thing.
+fn banner(visible: usize) -> Div {
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        // Fixed height so the open-time typing reveal only fills this box and
+        // never pushes the config rows and log below it. Derivation: 12 glyph
+        // rows (6 + 6) at 9px line height = 108, + the 6px gap before RED TEAM
+        // + 8px padding-bottom + 1px divider = 123. Lines reveal from the top
+        // (flex-col default), so idle and mid-typing keep the same height.
+        .h(px(123.0))
+        // Centre the banner in the panel; each word centres on the same axis.
+        .items_center()
+        .font_family(MONO)
+        .text_size(px(9.0))
+        .line_height(relative(1.0))
+        .pb(px(8.0))
+        .mb(px(2.0))
+        .border_b_1()
+        .border_color(rgb(CRT_FAINT));
+    // Both words are plain figlet, no slash carve, so the letters read cleanly
+    // and never look as if they wobble.
+    for (i, line) in BANNER_R.iter().enumerate() {
+        if i < visible {
+            col = col.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(rgb(CRT_GREEN))
+                    .child(*line),
+            );
+        }
+    }
+    // REDTEAM's first row carries the vertical gap between the two words.
+    for (i, line) in BANNER_RT.iter().enumerate() {
+        if BANNER_R.len() + i < visible {
+            col = col.child(
+                div()
+                    .whitespace_nowrap()
+                    .when(i == 0, |row| row.mt(px(6.0)))
+                    .text_color(rgb(CRT_VULN))
+                    .child(*line),
+            );
+        }
+    }
+    col
+}
+
 impl Browser {
     /// The risk colour + label key for a scan intensity.
-    fn risk(&self, intensity: &str, theme: &Theme) -> (Hsla, &'static str) {
+    fn risk(&self, intensity: &str, _theme: &Theme) -> (Hsla, &'static str) {
         match intensity {
             "readonly" => (rgb(0x5f_d0_7a).into(), "scan.risk.safe"),
             "probe" => (rgb(0xe0_a3_3e).into(), "scan.risk.caution"),
-            _ => (theme.status_error.into(), "scan.risk.danger"),
+            _ => (rgb(CRT_VULN).into(), "scan.risk.danger"),
         }
     }
 
@@ -43,47 +144,13 @@ impl Browser {
         }
         let lang = self.lang;
         let (rx, ry) = self.redteam_pos;
-        let hover = theme.chrome_hover;
+        let hover = rgb(CRT_HOVER);
         let running = self.redteam_running;
         let scan = self.scan.as_ref();
         // Non-loopback target: the fence held the active probes off, so a zero count
         // means "fenced", not "clean". Surfaced as a header badge and a notice.
         let fenced = scan.is_some_and(|scan| scan.fenced());
         let findings = scan.map_or(0, |scan| scan.findings);
-
-        // One intensity button: a risk dot + label, highlighted when selected.
-        let intensity_btn =
-            |level: &'static str, label_key: &'static str, color: u32, cx: &mut Context<Self>| {
-                let selected = self.redteam_intensity == level;
-                let dot: Hsla = if level == "redteam" {
-                    theme.status_error.into()
-                } else {
-                    rgb(color).into()
-                };
-                div()
-                    .id(level)
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(if selected {
-                        theme.accent
-                    } else {
-                        theme.border_2
-                    })
-                    .text_color(if selected { theme.text } else { theme.text_dim })
-                    .when(selected, |b| b.bg(theme.surface_3))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_redteam_intensity(level, cx)
-                    }))
-                    .child(div().w(px(7.0)).h(px(7.0)).rounded(px(7.0)).bg(dot))
-                    .child(lang.t(label_key))
-            };
 
         let (risk_color, risk_key) = self.risk(self.redteam_intensity, theme);
 
@@ -95,14 +162,16 @@ impl Browser {
                 .py(px(4.0))
                 .rounded(px(5.0))
                 .border_1()
-                .border_color(theme.border_2)
+                .border_color(rgb(CRT_EDGE))
                 .text_size(px(12.0))
-                .text_color(theme.text)
+                .text_color(rgb(CRT_FG))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .child(label.to_owned())
         };
 
+        // CRT titlebar: the green "rever redteam" identity, a running badge,
+        // and the close button. The whole bar is the drag grip.
         let header = div()
             .id("redteam-header")
             .flex()
@@ -110,9 +179,10 @@ impl Browser {
             .gap(px(8.0))
             .px(px(12.0))
             .py(px(8.0))
-            .bg(theme.bg_bar)
+            .bg(rgb(CRT_PANEL_2))
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(rgb(CRT_EDGE))
+            .font_family(MONO)
             .cursor(gpui::CursorStyle::OpenHand)
             .on_mouse_down(
                 MouseButton::Left,
@@ -128,15 +198,15 @@ impl Browser {
                 div()
                     .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text)
-                    .child(lang.t("scan.notify.title")),
+                    .text_color(rgb(CRT_GREEN))
+                    .child("▌ rever redteam"),
             )
             .when(running, |header| {
                 header.child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(theme.accent)
-                        .child(lang.t("scan.panel.running")),
+                        .text_color(rgb(CRT_GREEN))
+                        .child(format!("◉ {}", lang.t("scan.panel.running"))),
                 )
             })
             .when(fenced, |header| {
@@ -157,7 +227,7 @@ impl Browser {
                     .id("redteam-close")
                     .px(px(6.0))
                     .rounded(px(4.0))
-                    .text_color(theme.text_dim)
+                    .text_color(rgb(CRT_DIM))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_redteam(cx)))
@@ -174,11 +244,11 @@ impl Browser {
                     .flex()
                     .items_baseline()
                     .gap(px(4.0))
-                    .child(div().text_color(theme.text_dim).child(dim.to_owned()))
+                    .child(div().text_color(rgb(CRT_DIM)).child(dim.to_owned()))
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
+                            .text_color(rgb(CRT_GREEN))
                             .child(value),
                     )
             };
@@ -187,12 +257,13 @@ impl Browser {
                 .flex_none()
                 .items_center()
                 .gap(px(14.0))
+                .font_family(MONO)
                 .child(stat(
                     lang.t("scan.panel.pages"),
                     format!("{pages_seen}/{}", self.redteam_pages),
                 ))
                 .child(stat(lang.t("scan.panel.findings"), findings.to_string()))
-                .child(div().text_color(theme.text_dim).child(mmss(elapsed)))
+                .child(div().text_color(rgb(CRT_DIM)).child(mmss(elapsed)))
                 .child(div().flex_1())
                 .child(
                     div()
@@ -201,8 +272,8 @@ impl Browser {
                         .py(px(5.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(theme.status_error)
-                        .text_color(theme.status_error)
+                        .border_color(rgb(CRT_VULN))
+                        .text_color(rgb(CRT_VULN))
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
@@ -217,13 +288,13 @@ impl Browser {
                 .gap(px(8.0))
                 .child(
                     div()
-                        .text_color(theme.text_dim)
+                        .text_color(rgb(CRT_DIM))
                         .child(lang.t("scan.panel.target")),
                 )
                 .child(div().flex_1().child(self.views.redteam_target.clone()))
                 .child(
                     div()
-                        .text_color(theme.text_dim)
+                        .text_color(rgb(CRT_DIM))
                         .child(lang.t("scan.bar.pages")),
                 )
                 .child(div().w(px(54.0)).child(self.views.redteam_pages.clone()))
@@ -233,8 +304,8 @@ impl Browser {
                         .px(px(14.0))
                         .py(px(6.0))
                         .rounded(px(6.0))
-                        .bg(theme.accent)
-                        .text_color(theme.bg)
+                        .bg(rgb(CRT_GREEN))
+                        .text_color(rgb(CRT_BG))
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
                         .hover(move |s| s.opacity(0.9))
@@ -242,33 +313,24 @@ impl Browser {
                         .child(format!("▶ {}", lang.t("scan.panel.start"))),
                 );
 
+            // No mode/intensity picker: the panel always runs the full scan (all
+            // probes, all permissions). The intensity is shown read-only; the
+            // safety fence still keeps aggressive probes to loopback/lab hosts.
             let intensity_row = div()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
                 .child(
                     div()
-                        .text_color(theme.text_dim)
+                        .text_color(rgb(CRT_DIM))
                         .child(lang.t("scan.panel.intensity")),
                 )
-                .child(intensity_btn(
-                    "readonly",
-                    "scan.panel.intensity.readonly",
-                    0x5f_d0_7a,
-                    cx,
-                ))
-                .child(intensity_btn(
-                    "probe",
-                    "scan.panel.intensity.probe",
-                    0xe0_a3_3e,
-                    cx,
-                ))
-                .child(intensity_btn(
-                    "redteam",
-                    "scan.panel.intensity.redteam",
-                    0,
-                    cx,
-                ))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(CRT_FG))
+                        .child(lang.t("scan.panel.intensity.redteam")),
+                )
                 // The scan's model chip; the sessions spawn on this model.
                 .child(self.scan_model_picker.clone());
 
@@ -278,7 +340,7 @@ impl Browser {
                 .gap(px(6.0))
                 .child(
                     div()
-                        .text_color(theme.text_dim)
+                        .text_color(rgb(CRT_DIM))
                         .child(lang.t("scan.panel.risk")),
                 )
                 .child(div().w(px(8.0)).h(px(8.0)).rounded(px(8.0)).bg(risk_color))
@@ -305,7 +367,7 @@ impl Browser {
             scan.map(|scan| {
                 if scan.report.is_empty() {
                     return div()
-                        .text_color(theme.text_dim)
+                        .text_color(rgb(CRT_DIM))
                         .child(lang.t("scan.report.empty"))
                         .into_any_element();
                 }
@@ -323,8 +385,8 @@ impl Browser {
                             .px(px(12.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
-                            .bg(theme.accent)
-                            .text_color(theme.bg)
+                            .bg(rgb(CRT_GREEN))
+                            .text_color(rgb(CRT_BG))
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .hover(move |s| s.opacity(0.9))
@@ -363,9 +425,8 @@ impl Browser {
                     )
                     .child(
                         action_btn("redteam-send", lang.t("scan.panel.sendChat")).on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.push_draft(&draft_text, cx);
-                                this.close_redteam(cx);
+                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.send_report_to_chat(&draft_text, window, cx);
                             }),
                         ),
                     )
@@ -376,15 +437,27 @@ impl Browser {
         };
 
         // ── Terminal-style activity log, collapsible like the TS popup ─────────
-        // Fixed light-on-dark palette: the box stays dark in both themes.
+        // Green-phosphor palette, fixed dark regardless of theme.
         let mut lines: Vec<AnyElement> = Vec::new();
         if let Some(scan) = scan {
-            for line in &scan.log {
+            let n = scan.log.len();
+            // History: every line but the newest, printed whole. A tool line
+            // that is a bare shell command reads with a `$`, every other action
+            // with a `›`, like a CLI.
+            for line in scan.log.iter().take(n.saturating_sub(1)) {
+                let is_cmd =
+                    matches!(line.kind, crate::scan::LineKind::Tool) && line.text.starts_with("$ ");
                 let (glyph, color) = match line.kind {
-                    crate::scan::LineKind::Phase => ("»", rgb(0x7a_b8_ff)),
-                    crate::scan::LineKind::Tool => ("›", rgb(0xb6_bd_c8)),
-                    crate::scan::LineKind::Finding => ("✓", rgb(0x5f_d0_7a)),
-                    crate::scan::LineKind::Error => ("✕", rgb(0xff_6b_6b)),
+                    crate::scan::LineKind::Phase => ("»", rgb(CRT_GREEN)),
+                    _ if is_cmd => ("$", rgb(CRT_GREEN)),
+                    crate::scan::LineKind::Tool => ("›", rgb(CRT_INFO)),
+                    crate::scan::LineKind::Finding => ("+", rgb(CRT_GREEN)),
+                    crate::scan::LineKind::Error => ("✕", rgb(CRT_VULN)),
+                };
+                let body = if is_cmd {
+                    line.text[2..].to_owned()
+                } else {
+                    line.text.clone()
                 };
                 let tag = line
                     .tab
@@ -399,7 +472,7 @@ impl Browser {
                         .child(
                             div()
                                 .flex_none()
-                                .text_color(rgb(0x8a_8f_98))
+                                .text_color(rgb(CRT_DIM))
                                 .child(mmss(line.at)),
                         )
                         .child(div().flex_none().text_color(color).child(glyph))
@@ -417,32 +490,95 @@ impl Browser {
                             div()
                                 .flex_1()
                                 .text_color(match line.kind {
-                                    crate::scan::LineKind::Tool => rgb(0xb6_bd_c8),
+                                    crate::scan::LineKind::Tool => rgb(CRT_TOOL),
                                     _ => color,
                                 })
                                 .line_height(relative(1.4))
-                                .child(line.text.clone()),
+                                .child(body),
                         )
                         .into_any_element(),
                 );
             }
+            // The newest line sits at the bottom `$` prompt and types in there,
+            // char by char (~0.3s, the one-shot reveal the banner uses, keyed by
+            // its index so it plays once). When the next line arrives this one
+            // joins the history above and the new line types at the prompt, like
+            // pressing enter in a terminal. A block caret blinks at the typing
+            // end; with no lines yet the prompt just blinks on its own.
+            let caret = div()
+                .flex_none()
+                .text_color(rgb(CRT_GREEN))
+                .child("█")
+                .with_animation(
+                    "redteam-cursor",
+                    Animation::new(Duration::from_millis(1060)).repeat(),
+                    |el, delta| el.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
+                );
+            let mut prompt = div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().flex_none().text_color(rgb(CRT_GREEN)).child("$"));
+            if let Some(line) = scan.log.last() {
+                let is_cmd =
+                    matches!(line.kind, crate::scan::LineKind::Tool) && line.text.starts_with("$ ");
+                let full = if is_cmd {
+                    line.text[2..].to_owned()
+                } else {
+                    line.text.clone()
+                };
+                let chars = full.chars().count().max(1);
+                prompt = prompt.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(CRT_FG))
+                        .line_height(relative(1.4))
+                        .with_animation(
+                            ("redteam-logtype", (n - 1) as u64),
+                            Animation::new(Duration::from_millis(300)),
+                            move |el, delta| {
+                                let shown = ((delta * chars as f32).ceil() as usize).max(1);
+                                el.child(full.chars().take(shown).collect::<String>())
+                            },
+                        ),
+                );
+            }
+            lines.push(prompt.child(caret).into_any_element());
         }
         let log_open = self.redteam_log_open;
         let log_count = scan.map_or(0, |scan| scan.log.len());
+        // Auto-follow is decided when new lines arrive (see the scan pump in
+        // app.rs), never here: pinning on every repaint would fight the user's
+        // scroll, since the typing caret repaints continuously.
         let log_section = scan
             .filter(|scan| !scan.log.is_empty())
             .map(|_| {
                 div()
                     .id("redteam-log")
-                    // As tall as its lines. Once the dialog is at its maximum height the
-                    // box gives way and scrolls instead.
+                    // Fills the space left under the config rows and scrolls
+                    // within it, so the dialog's height stays fixed.
+                    .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.redteam_log_scroll)
+                    // The user's own scroll latches auto-follow off (any upward
+                    // move) or back on (reaching the bottom). The scan pump then
+                    // only pins while that latch is set, so it never fights a
+                    // reader who scrolled up.
+                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, _| {
+                        let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
+                        this.redteam_log_stick = crate::app::stick_after_scroll(
+                            this.redteam_log_scroll.offset().y.into(),
+                            this.redteam_log_scroll.max_offset().height.into(),
+                            dy,
+                            this.redteam_log_stick,
+                        );
+                    }))
                     .p(px(8.0))
                     .rounded(px(6.0))
-                    .bg(rgb(0x0b_0d_10))
+                    .bg(rgb(CRT_PANEL))
                     .text_size(px(11.0))
-                    .font_family("monospace")
+                    .font_family(MONO)
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -452,7 +588,8 @@ impl Browser {
                 div()
                     .flex()
                     .flex_col()
-                    // May shrink below its log, so the log box is what gives way.
+                    // Takes the remaining dialog height; the log box inside gives way.
+                    .flex_1()
                     .min_h_0()
                     .gap(px(4.0))
                     .child(
@@ -463,7 +600,7 @@ impl Browser {
                             .gap(px(5.0))
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_dim)
+                            .text_color(rgb(CRT_DIM))
                             .cursor_pointer()
                             .hover(move |s| s.opacity(0.8))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -474,12 +611,26 @@ impl Browser {
                             .child(lang.t("scan.panel.log"))
                             .child(
                                 div()
-                                    .text_color(theme.text_dim)
+                                    .text_color(rgb(CRT_DIM))
                                     .child(format!("({log_count})")),
                             ),
                     )
                     .when(log_open, |section| section.child(body))
             });
+
+        // The banner heads the terminal screen and types in line by line on
+        // open (a one-shot ~1.6s reveal, self-driven by the animation frame
+        // request). The animation state is keyed by the element id, so it plays
+        // once each time the dialog is opened and then stands fully printed;
+        // reopening the dialog replays it.
+        let total = BANNER_R.len() + BANNER_RT.len();
+        let banner_el: AnyElement = banner(total)
+            .with_animation(
+                "redteam-banner",
+                Animation::new(Duration::from_millis(1600)),
+                move |_, delta| banner(((delta * total as f32).ceil() as usize).max(1)),
+            )
+            .into_any_element();
 
         // Fenced run with nothing found: say plainly that 0 is "fenced off", not clean.
         let fence_notice: Option<AnyElement> = (fenced && findings == 0).then(|| {
@@ -512,19 +663,22 @@ impl Browser {
             .left(px(rx))
             .top(px(ry))
             .w(px(self.redteam_w))
-            // As tall as its content (the config rows plus the open log). Past 70% of
-            // the window the log box scrolls instead of the dialog growing.
-            .max_h(relative(0.7))
+            // Fixed height: the dialog does not grow with its content. The log
+            // region takes the space under the config rows and scrolls there.
+            // On a short window it still gives way to 85% of the height.
+            .h(px(560.0))
+            .max_h(relative(0.85))
             .occlude()
             .flex()
             .flex_col()
-            .bg(theme.bg)
+            .bg(rgb(CRT_BG))
             .border_1()
-            .border_color(theme.border)
+            .border_color(rgb(CRT_EDGE))
             .rounded(px(8.0))
             .shadow_lg()
             .text_size(px(12.0))
-            .text_color(theme.text)
+            .text_color(rgb(CRT_FG))
+            .font_family(MONO)
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<RedteamDrag>, _, cx| {
                     this.on_redteam_drag(
@@ -548,14 +702,23 @@ impl Browser {
                     .min_h_0()
                     .flex_col()
                     .gap(px(10.0))
-                    .overflow_y_scroll()
                     .p(px(12.0))
-                    .child(top)
-                    .children(fence_notice)
-                    .children(actions)
+                    // Fixed header: the banner and the config rows keep their
+                    // size and never scroll; only the activity log below scrolls.
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(banner_el)
+                            .child(top)
+                            .children(fence_notice)
+                            .children(actions),
+                    )
                     .children(log_section),
             )
-            // Bottom-right corner: drag to resize the width; the height follows the content.
+            // Bottom-right corner: drag to resize the width; the height is fixed.
             .child(
                 div()
                     .id("redteam-resize")

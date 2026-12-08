@@ -25,6 +25,9 @@ pub(super) const CHAT_SLIDE: Duration = Duration::from_millis(220);
 /// Dragged from the panel's left edge to resize it.
 struct ChatDrag;
 
+/// Carried while a queued row is dragged by its grip: the id of the row being moved.
+struct QueueDrag(u64);
+
 /// The panel's width `progress` (0..1) of the way from `from` to `to`: fast at first,
 /// settling at the end.
 pub(super) fn slide_width(from: f32, to: f32, progress: f32) -> f32 {
@@ -293,6 +296,95 @@ impl Browser {
             }
             index += 1;
         }
+        // Messages waiting their turn, stacked just above the composer. Each row can be
+        // edited in place, dropped, dragged by its grip to reorder, or sent at once.
+        let editing = self.editing_queue_id;
+        let queue_editor = self.views.queue_editor.clone();
+        let mut queue_rows: Vec<AnyElement> = Vec::new();
+        for (idx, message) in self.chat_queue.iter().enumerate() {
+            let id = message.id;
+            let on_target = this.clone();
+            let image_count = message.images.len();
+            let control = |key: &'static str, name: &'static str, color| {
+                div()
+                    .id((key, idx))
+                    .flex_none()
+                    .p(px(4.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(move |button| button.bg(hover))
+                    .child(icon(name, 14.0, color))
+            };
+            let body = if editing == Some(id) {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.0))
+                    .child(queue_editor.clone())
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.0))
+                    .text_color(theme.text_2)
+                    .child(plain(&message.text, theme).id(("queue-text", idx)))
+                    .into_any_element()
+            };
+            queue_rows.push(
+                div()
+                    .id(("queue-row", idx))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(theme.border_2)
+                    .bg(theme.surface_2)
+                    .on_drop(move |drag: &QueueDrag, _, cx| {
+                        let _ = on_target.update(cx, |this, cx| this.reorder_queue(drag.0, id, cx));
+                    })
+                    .child(
+                        div()
+                            .id(("queue-grip", idx))
+                            .flex_none()
+                            .cursor_grab()
+                            .child(icon("grip", 16.0, theme.text_dim))
+                            .on_drag(QueueDrag(id), |_, _, _, cx| cx.new(|_| gpui::Empty)),
+                    )
+                    .child(body)
+                    // The image count shows only once a message carries attachments.
+                    .when(image_count > 0, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .text_size(px(12.0))
+                                .text_color(theme.text_dim)
+                                .child(icon("image", 14.0, theme.text_dim))
+                                .child(image_count.to_string()),
+                        )
+                    })
+                    .child(
+                        control("queue-edit", "pencil", theme.text_dim).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| this.start_queue_edit(id, cx),
+                        )),
+                    )
+                    .child(control("queue-delete", "trash", theme.text_dim).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_queued(id, cx)),
+                    ))
+                    .child(
+                        control("queue-send-now", "send-now", theme.accent).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| this.send_queued_now(id, cx),
+                        )),
+                    )
+                    .into_any_element(),
+            );
+        }
         let panel = div()
             .relative()
             .w(px(width))
@@ -518,6 +610,24 @@ impl Browser {
                             }),
                     ),
             )
+            .when(!queue_rows.is_empty(), |panel| {
+                panel.child(
+                    div()
+                        .px(px(12.0))
+                        .pt(px(12.0))
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_dim)
+                                .child(lang.t("chat.queue.waiting")),
+                        )
+                        .children(queue_rows),
+                )
+            })
             .child(
                 div().p(px(12.0)).flex_none().child(
                     div()

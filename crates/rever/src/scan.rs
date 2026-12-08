@@ -17,6 +17,7 @@ use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
 use rever_tool_profile::risky_tools::own_cli_calls;
 use rever_tools_api::tool::ToolDef;
+use rever_tools_redteam::findings::MachineFinding;
 use rever_ui_kit::i18n::Lang;
 use serde_json::{Value, json};
 
@@ -403,16 +404,50 @@ pub fn probes_for(
 }
 
 /// Whether a probe's result says it fired: its JSON holds a `true`. `None` for a
-/// result that is not such a JSON (the tool refused, or failed).
+/// result that is not such a JSON (the tool refused, or failed). `ok` and `sent`
+/// say the tool ran. race_probe's `fired` says its burst was sent and not that a
+/// race was found: its verdict is `vulnerable`.
 pub fn probe_fired(result: &str) -> Option<bool> {
     let Value::Object(fields) = serde_json::from_str::<Value>(result).ok()? else {
         return None;
     };
-    Some(
-        fields
-            .iter()
-            .any(|(key, value)| *value == Value::Bool(true) && key != "ok" && key != "sent"),
-    )
+    Some(fields.iter().any(|(key, value)| {
+        *value == Value::Bool(true) && !matches!(key.as_str(), "ok" | "sent" | "fired")
+    }))
+}
+
+/// Whether a probe's result is a deterministic candidate: it did not fire but it
+/// carries finding rows marked `candidate` that it asks to have recorded. A model
+/// worker used to record those rows; a machine check has no model to read them.
+pub fn probe_candidate(result: &str) -> bool {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(result) else {
+        return false;
+    };
+    fields.get("vulnerable") == Some(&Value::Bool(false))
+        && fields.get("findings").is_some_and(|rows| {
+            rows.as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row.get("status").and_then(Value::as_str) == Some("candidate"))
+            })
+        })
+}
+
+/// Whether a probe's result says it ACTIVELY PROVED impact, not just read an
+/// offline signal — so the scan can persist it Confirmed without a model session.
+/// Two shapes carry that proof: the probes that fold an active send into a
+/// top-level `verdict` (csrf, ssrf, open_redirect) report `verdict:"confirmed"`
+/// only when their guarded send reproduced the vuln (and then `vulnerable` is
+/// true); noauth_probe / idor_probe prove over a raw socket and report
+/// `brokenAuth:true` only in that proven case. An offline-only or production
+/// (capture-not-send) run leaves `verdict:"candidate"` and is not promoted.
+pub fn probe_confirmed(result: &str) -> bool {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(result) else {
+        return false;
+    };
+    if fields.get("verdict").and_then(Value::as_str) == Some("confirmed") {
+        return fields.get("vulnerable") == Some(&Value::Bool(true));
+    }
+    fields.get("brokenAuth") == Some(&Value::Bool(true))
 }
 
 /// What makes two requests the same thing to probe: the method, the path and the
@@ -481,12 +516,111 @@ pub fn api_endpoints(captured: &[CapturedRequest], site: &str, cap: usize) -> Ve
         .collect()
 }
 
+/// WebSocket endpoints the crawl should open so the servo-net tap captures the
+/// handshake that feeds `websocket_probe`. A normal page load never opens a
+/// socket the scan did not ask for, so this pulls `ws://`/`wss://` literals out
+/// of the landed page's html/scripts and the captured requests, adds the
+/// same-origin default the app knows (`ws[s]://host[:port]/ws`), de-dupes, and
+/// keeps ONLY candidates on a loopback or lab host. A non-loopback/lab target
+/// returns empty: the crawl never auto-opens a socket against an external host.
+///
+/// shortcut: scans inline html/scripts, not external bundle bodies. Upgrade by
+/// fetching script srcs if a target hides its endpoint in a bundle.
+pub fn ws_candidates(target: &str, page_html: &str, captured: &[&str], cap: usize) -> Vec<String> {
+    use rever_scope::fence::is_lab_host;
+    let safe = |url: &str| is_loopback_host(url) || is_lab_host(url);
+    if !safe(target) {
+        return Vec::new();
+    }
+    static WS_URL: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"wss?://[^\s"'`<>()\\]+"#).expect("pattern compiles"));
+    let mut out: Vec<String> = Vec::new();
+    let push = |raw: &str, out: &mut Vec<String>| {
+        let url = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if url.is_empty() || out.len() >= cap || !safe(url) || out.iter().any(|u| u == url) {
+            return;
+        }
+        out.push(url.to_owned());
+    };
+    // The same-origin default first (`ws[s]://host[:port]/ws`), then whatever the
+    // page and the captured traffic point at.
+    if let Some(def) = same_origin_ws(target) {
+        push(&def, &mut out);
+    }
+    for hay in std::iter::once(page_html).chain(captured.iter().copied()) {
+        for m in WS_URL.find_iter(hay) {
+            push(m.as_str(), &mut out);
+        }
+    }
+    out
+}
+
+/// `ws://host[:port]/ws` (or `wss` for an https target), the default endpoint the
+/// lab and most same-origin apps expose. `None` when the target has no host.
+fn same_origin_ws(target: &str) -> Option<String> {
+    let url = url::Url::parse(target).ok()?;
+    let host = url.host_str()?;
+    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    match url.port() {
+        Some(port) => Some(format!("{scheme}://{host}:{port}/ws")),
+        None => Some(format!("{scheme}://{host}/ws")),
+    }
+}
+
 /// The title of a finding a `revb call finding_add` was given, when it has one.
 fn finding_title(args: Option<&Value>) -> Option<String> {
     ["title", "name"]
         .iter()
         .find_map(|key| args?.get(*key)?.as_str())
         .map(str::to_owned)
+}
+
+/// A `revb` tool call, said as a line of terminal activity: what the scan is
+/// doing, not the raw tool name (the log read as "Bash / browser_navigate"
+/// before). English, no em dash.
+fn tool_action(tool: &str, args: Option<&Value>) -> String {
+    let field = |key: &str| args.and_then(|a| a.get(key)).and_then(Value::as_str);
+    let target = field("url")
+        .or_else(|| field("path"))
+        .map(str::to_owned)
+        .or_else(|| field("param").map(|p| format!("param {p}")))
+        .or_else(|| field("requestId").map(|id| format!("req {id}")));
+    let with = |verb: &str| match &target {
+        Some(t) => format!("{verb} {t}"),
+        None => verb.to_owned(),
+    };
+    match tool {
+        "browser_navigate" => with("navigating"),
+        "browser_click" => with("clicking"),
+        "browser_type" | "browser_fill" => with("typing into"),
+        "browser_tabs" => "listing tabs".to_owned(),
+        "list_requests" => "listing captured requests".to_owned(),
+        "replay_request" => with("replaying"),
+        "raw_http" | "grpc_call" => with("sending a crafted request to"),
+        "security_inspect" => "inspecting the response".to_owned(),
+        "scan_secrets" => "scanning the response for secrets".to_owned(),
+        "finding_add" => "recording a finding".to_owned(),
+        "finding_list" => "reviewing the findings so far".to_owned(),
+        t if t.ends_with("_probe") || t.ends_with("_test") => {
+            let name = t.trim_end_matches("_probe").trim_end_matches("_test");
+            match &target {
+                Some(tg) => format!("probing {name} ({tg})"),
+                None => format!("probing {name}"),
+            }
+        }
+        other => with(&other.replace('_', " ")),
+    }
+}
+
+/// A bare shell command the worker ran itself, trimmed to one short line so the
+/// log shows `$ <command>` instead of a blank "Bash".
+fn shell_summary(command: &str) -> String {
+    let one = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > 60 {
+        format!("{}...", one.chars().take(57).collect::<String>())
+    } else {
+        one
+    }
 }
 
 /// Whether a `finding_add` result shows the store actually saved a new finding.
@@ -497,6 +631,82 @@ fn finding_title(args: Option<&Value>) -> Option<String> {
 /// the report reads back from `findings.json`.
 fn finding_saved(result: &str) -> bool {
     result.contains("\"id\"") && !result.contains("not saved")
+}
+
+/// The severity the checklist names for a machine check, by its id.
+fn severity_of_check(check: &str) -> &'static str {
+    CHECKS
+        .iter()
+        .find(|c| c.id == check)
+        .map_or("medium", |c| c.severity)
+}
+
+/// A finding for a machine check built straight from the probe result so the
+/// scan records it without a model session. It is a hit (`vulnerable=true`) or a
+/// candidate the probe reported without one.
+/// `confirmed` means the probe actively proved impact (see `probe_confirmed`):
+/// the finding is persisted Confirmed, with no model session needed.
+fn machine_finding(
+    check: &'static str,
+    method: &str,
+    url: &str,
+    evidence: &str,
+    fired: bool,
+    confirmed: bool,
+) -> MachineFinding {
+    let path = path_of(url);
+    let summary: String = evidence.chars().take(400).collect();
+    // A candidate keeps the rank its own finding rows gave it: an unconfirmed
+    // report must not borrow the check's full severity.
+    let severity = match (fired, row_severity(evidence)) {
+        (true, _) | (false, None) => severity_of_check(check),
+        (false, Some(severity)) => severity,
+    };
+    let state = if confirmed {
+        "confirmed"
+    } else if fired {
+        "fired"
+    } else {
+        "candidate"
+    };
+    let close = if confirmed {
+        "Confirmed: the probe actively proved impact (verdict=confirmed over a raw socket / guarded send), so no model session is needed."
+    } else {
+        "Unconfirmed: a model must reproduce and prove impact to confirm (candidate)."
+    };
+    MachineFinding {
+        url: url.to_owned(),
+        title: format!("Machine probe {state}: {check} ({method} {path})"),
+        body: format!(
+            "Deterministic machine probe {check} {}.\nTarget: {method} {url}\nEvidence: {summary}\n{close}",
+            if fired {
+                "fired with vulnerable=true"
+            } else {
+                "reported a candidate with vulnerable=false"
+            }
+        ),
+        category: "vuln".to_owned(),
+        severity: severity.to_owned(),
+        check: check.to_owned(),
+        tags: vec!["machine-probe".to_owned(), check.to_owned()],
+        confirmed,
+    }
+}
+
+/// The severity the probe's own finding rows name when it is a known rank.
+fn row_severity(evidence: &str) -> Option<&'static str> {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(evidence) else {
+        return None;
+    };
+    let rows = fields.get("findings")?.as_array()?;
+    rows.iter()
+        .find_map(|row| match row.get("severity")?.as_str()? {
+            "critical" => Some("critical"),
+            "high" => Some("high"),
+            "medium" => Some("medium"),
+            "low" => Some("low"),
+            _ => None,
+        })
 }
 
 fn path_of(url: &str) -> String {
@@ -623,7 +833,9 @@ pub struct CapturedRequest {
     /// where there is a session to ride.
     pub has_cookie: bool,
     /// The request's `Content-Type`, for telling a browser form (CSRF-prone) from
-    /// a JSON API (CSRF-resistant by its preflight).
+    /// a JSON API (CSRF-resistant by its preflight), and the narrow signal (with
+    /// the body) that an endpoint accepts XML so `xxe_probe` attaches only to
+    /// XML / SOAP endpoints.
     pub content_type: Option<String>,
     /// The request's `Content-Type`, the narrow signal (with the body) that an
     /// endpoint accepts XML, so `xxe_probe` attaches only to XML / SOAP endpoints.
@@ -1507,6 +1719,10 @@ pub enum ScanAction {
     /// Run these probes as they are and hand the outcomes back, in order, with
     /// [`ScanRun::set_probe_outcomes`]; the app holds the tools.
     RunProbes(Vec<Probe>),
+    /// Persist these deterministic machine-probe hits as candidate findings now
+    /// (the app holds the store), so a model worker cut off at its deadline cannot
+    /// lose a firing. Idempotent in the store, so re-emitting is safe.
+    PersistFindings(Vec<MachineFinding>),
     /// The scan finished; close the tabs it opened for its pages.
     CloseScanTabs,
 }
@@ -1551,6 +1767,9 @@ pub struct ScanRun {
     probe_fired: std::collections::HashMap<String, Vec<&'static str>>,
     /// The machine is running the probes and the hidden-path sweep still has to start.
     sweep_pending: bool,
+    /// Machine-probe hits built in [`ScanRun::set_probe_outcomes`], waiting for the
+    /// next pump to hand them to the app for persistence.
+    pending_machine_findings: Vec<MachineFinding>,
     pub report: String,
     pub log: Vec<ScanLine>,
     /// One tile per opened tab: what its worker is doing (the tab grid).
@@ -1598,6 +1817,7 @@ impl ScanRun {
             probe_checks: Vec::new(),
             probe_fired: Default::default(),
             sweep_pending: false,
+            pending_machine_findings: Vec::new(),
             report: String::new(),
             log: Vec::new(),
             tabs: Vec::new(),
@@ -1675,8 +1895,9 @@ impl ScanRun {
     }
 
     /// The app ran the probes ([`ScanAction::RunProbes`]): one outcome each, in the
-    /// order they were given. An endpoint where one fired gets a model probe, told
-    /// what fired. Where none did, there is nothing left for a session to confirm.
+    /// order they were given. An endpoint where one fired or reported a candidate
+    /// gets a model probe and is told what the probe found. Where neither
+    /// happened there is nothing left for a session to confirm.
     pub fn set_probe_outcomes(&mut self, outcomes: Vec<Result<String, String>>) {
         if self.phase != Phase::Probing {
             return;
@@ -1684,6 +1905,7 @@ impl ScanRun {
         self.phase = Phase::ProbeWorkers;
         self.trace("phase probe");
         let mut fired = 0;
+        let mut candidates = 0;
         let mut told = 0;
         let mut refused = 0;
         let mut first_refusal: Option<String> = None;
@@ -1705,9 +1927,26 @@ impl ScanRun {
                 let Some(Ok(result)) = outcomes.get(at) else {
                     continue;
                 };
-                if probe_fired(result) == Some(true) {
-                    notes.push(result.clone());
-                    checks_fired.extend(self.probe_checks.get(at).copied());
+                // A hit (`vulnerable=true`) or a candidate the probe says to
+                // record: a machine check has no model left to record it.
+                let hit = probe_fired(result) == Some(true);
+                if !hit && !probe_candidate(result) {
+                    continue;
+                }
+                notes.push(result.clone());
+                if hit {
+                    fired += 1;
+                } else {
+                    candidates += 1;
+                }
+                if let Some(check) = self.probe_checks.get(at).copied() {
+                    checks_fired.push(check);
+                    let (method, url) = endpoint
+                        .split_once(' ')
+                        .unwrap_or(("GET", endpoint.as_str()));
+                    let confirmed = hit && probe_confirmed(result);
+                    self.pending_machine_findings
+                        .push(machine_finding(check, method, url, result, hit, confirmed));
                 }
             }
             // A check the machine cannot run gets its model probe whatever the
@@ -1717,12 +1956,11 @@ impl ScanRun {
             }
             self.probe_fired.insert(endpoint.clone(), checks_fired);
             if !notes.is_empty() {
-                fired += notes.len();
                 told += 1;
                 self.probe_notes.insert(
                     endpoint.clone(),
                     format!(
-                        "아래 프로브는 이미 실행했고 각각 격발했다. 다시 실행하지 말고 이 결과를 근거로 확정하고 바로 finding_add 로 기록한다(더 필요한 적응 재시도만 한다).\n{}",
+                        "아래 프로브는 이미 실행했고 각각 격발했거나 후보를 냈다. 다시 실행하지 말고 이 결과를 근거로 확정하고 바로 finding_add 로 기록한다. 후보(vulnerable=false)는 추가로 재현해야 validated 로 올리고 아니면 candidate 로 기록한다(더 필요한 적응 재시도만 한다).\n{}",
                         notes.join("\n")
                     ),
                 );
@@ -1733,7 +1971,7 @@ impl ScanRun {
             .map(|refusal| format!("; first: {refusal}"))
             .unwrap_or_default();
         self.trace(format!(
-            "probes fired: {fired} on {told} endpoint(s); {refused} refused or failed{first}"
+            "probes: {fired} fired and {candidates} candidate on {told} endpoint(s); {refused} refused or failed{first}"
         ));
     }
 
@@ -1814,8 +2052,15 @@ impl ScanRun {
                         .get("command")
                         .and_then(Value::as_str)
                         .map_or_else(Vec::new, own_cli_calls);
-                    let shown = calls.first().map_or(name.clone(), |(tool, _)| tool.clone());
-                    self.log(LineKind::Tool, shown, turn.label.clone());
+                    let text = match calls.first() {
+                        Some((tool, args)) => tool_action(tool, args.as_ref()),
+                        None => input
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .map(|cmd| format!("$ {}", shell_summary(cmd)))
+                            .unwrap_or_else(|| name.clone()),
+                    };
+                    self.log(LineKind::Tool, text, turn.label.clone());
                     // The command only *asks* to record a finding; it is tallied
                     // and shown as a finding when its result confirms the store
                     // saved it (see the ToolResult arm). Counting the firing is
@@ -1828,12 +2073,12 @@ impl ScanRun {
                     }
                 }
                 AgentEvent::ToolResult(_, result) => {
-                    if let Some(title) = turn.outcome.pending_finding.take() {
-                        if finding_saved(&result) {
-                            turn.outcome.finding_adds += 1;
-                            if !title.is_empty() {
-                                self.log(LineKind::Finding, title, turn.label.clone());
-                            }
+                    if let Some(title) = turn.outcome.pending_finding.take()
+                        && finding_saved(&result)
+                    {
+                        turn.outcome.finding_adds += 1;
+                        if !title.is_empty() {
+                            self.log(LineKind::Finding, title, turn.label.clone());
                         }
                     }
                 }
@@ -1879,6 +2124,19 @@ impl ScanRun {
             self.turn = Some(turn);
         }
 
+        // Deterministic machine-probe hits go to the store straight away (the app
+        // persists them), so a model worker cut off at its deadline cannot lose
+        // them. Done before the stop jump so a stop keeps them too.
+        if !self.pending_machine_findings.is_empty() {
+            let items = std::mem::take(&mut self.pending_machine_findings);
+            self.log(
+                LineKind::Finding,
+                format!("Recording {} machine-probe hit(s)", items.len()),
+                None,
+            );
+            actions.push(ScanAction::PersistFindings(items));
+        }
+
         // 2. A stop request jumps to the report (keeping what was found);
         //    never twice — the report phase owns the scan from then on.
         if self.stop && self.phase != Phase::Report {
@@ -1887,7 +2145,7 @@ impl ScanRun {
             self.queue.clear();
             self.log(
                 LineKind::Phase,
-                "중지 요청 — 수집된 것으로 보고서를 만든다",
+                "Stop requested: writing the report from what was collected",
                 None,
             );
             self.trace("stop requested: the report is written from what was found");
@@ -1907,7 +2165,7 @@ impl ScanRun {
             if self.fenced() {
                 self.log(LineKind::Phase, Lang::detect().t("scan.log.fenced"), None);
             }
-            self.log(LineKind::Phase, "인증 부트스트랩", None);
+            self.log(LineKind::Phase, "Auth bootstrap", None);
             self.trace("phase auth");
             self.start_turn(
                 spawn,
@@ -1931,13 +2189,13 @@ impl ScanRun {
                 self.log(
                     LineKind::Phase,
                     if authed {
-                        "인증 세션 확보됨"
+                        "Auth session established"
                     } else if answered {
-                        "인증 게이트 없음 (공개 스캔)"
+                        "No auth gate (public scan)"
                     } else if stopped {
-                        "인증 확인 시간 상한 (공개 스캔으로 진행)"
+                        "Auth check timed out (continuing as public scan)"
                     } else {
-                        "인증 확인 실패 (공개 스캔으로 진행)"
+                        "Auth check failed (continuing as public scan)"
                     },
                     None,
                 );
@@ -1947,7 +2205,7 @@ impl ScanRun {
                 if authed && self.intensity == "full" {
                     // A second identity is what confirms BOLA/IDOR: anonymous is
                     // denied, but can a different tenant read the owner's object?
-                    self.log(LineKind::Phase, "대체 테넌트 등록", None);
+                    self.log(LineKind::Phase, "Registering alternate tenant", None);
                     self.trace("phase alt-tenant");
                     self.start_turn(
                         spawn,
@@ -1968,13 +2226,13 @@ impl ScanRun {
                 self.log(
                     LineKind::Phase,
                     if ready {
-                        "공격자 테넌트 준비됨 — idor_probe 교차 검증 가능"
+                        "Attacker tenant ready (idor_probe cross-check available)"
                     } else if answered {
-                        "대체 테넌트 없음 (IDOR 은 후보로 남음)"
+                        "No alternate tenant (IDOR stays a candidate)"
                     } else if stopped {
-                        "대체 테넌트 등록 시간 상한 (IDOR 은 후보로 남음)"
+                        "Alternate tenant setup timed out (IDOR stays a candidate)"
                     } else {
-                        "대체 테넌트 등록 실패 (IDOR 은 후보로 남음)"
+                        "Alternate tenant setup failed (IDOR stays a candidate)"
                     },
                     None,
                 );
@@ -1999,7 +2257,7 @@ impl ScanRun {
                 }
                 self.log(
                     LineKind::Phase,
-                    format!("검사할 페이지 {}개", self.links.len()),
+                    format!("{} page(s) to inspect", self.links.len()),
                     None,
                 );
                 // Scope follow for the hosts the app really talked to.
@@ -2008,7 +2266,7 @@ impl ScanRun {
                 if !hosts.is_empty() {
                     self.log(
                         LineKind::Phase,
-                        format!("범위 확장: {}", hosts.join(", ")),
+                        format!("Scope expanded: {}", hosts.join(", ")),
                         None,
                     );
                     // No session for a call whose arguments are already known.
@@ -2036,7 +2294,7 @@ impl ScanRun {
                 self.pump_pool(spawn, captured);
                 if self.pool.is_empty() && self.queue.is_empty() {
                     if self.intensity == "full" && self.aggressive {
-                        self.log(LineKind::Phase, "에스컬레이션 — 임팩트 증명", None);
+                        self.log(LineKind::Phase, "Escalation: proving impact", None);
                         self.trace("phase escalate");
                         self.start_turn(spawn, &escalate_prompt(), Some(ESCALATE_DEADLINE));
                         self.phase = Phase::Escalate;
@@ -2090,7 +2348,7 @@ impl ScanRun {
                             self.slow_down(error);
                             self.log(
                                 LineKind::Phase,
-                                format!("워커가 중단돼 다시 시작한다 ({named})"),
+                                format!("Worker interrupted, restarting ({named})"),
                                 label.clone(),
                             );
                             self.queue.push_back(Job {
@@ -2240,7 +2498,7 @@ impl ScanRun {
         let scope_host = url::Url::parse(&self.target)
             .map(|parsed| parsed.host_str().unwrap_or_default().to_owned())
             .unwrap_or_else(|_| self.target.clone());
-        self.log(LineKind::Phase, format!("탐색 단계 — {site}"), None);
+        self.log(LineKind::Phase, format!("Discovery phase: {site}"), None);
         self.trace("phase discovery");
         self.start_turn(
             spawn,
@@ -2275,7 +2533,7 @@ impl ScanRun {
         self.queue = self.links.clone().into_iter().map(Job::new).collect();
         self.log(
             LineKind::Phase,
-            format!("탭 {}개 병렬 점검", self.queue.len()),
+            format!("Inspecting {} tab(s) in parallel", self.queue.len()),
             None,
         );
         self.trace("phase workers");
@@ -2305,7 +2563,7 @@ impl ScanRun {
         }
         self.log(
             LineKind::Phase,
-            format!("활성 프로브 대상 {}개", endpoints.len()),
+            format!("{} active probe target(s)", endpoints.len()),
             None,
         );
         self.trace("phase collect");
@@ -2348,7 +2606,7 @@ impl ScanRun {
                         .is_some_and(|request| request.cache_poison_relevant);
                     let content_type = captures_of(method, url, captured)
                         .first()
-                        .and_then(|request| request.request_content_type.as_deref());
+                        .and_then(|request| request.content_type.as_deref());
                     let xml_relevant = rever_tools_probe::is_xml_endpoint(content_type, body);
                     let smuggling_relevant = captures_of(method, url, captured)
                         .first()
@@ -2417,7 +2675,7 @@ impl ScanRun {
     }
 
     fn start_report(&mut self) {
-        self.log(LineKind::Phase, "보고서 작성", None);
+        self.log(LineKind::Phase, "Writing report", None);
         self.trace("phase report");
         self.phase = Phase::Report;
     }
@@ -2429,13 +2687,13 @@ impl ScanRun {
             Ok(report) => {
                 self.report = report;
                 let warnings = if self.warnings > 0 {
-                    format!(" (경고 {}건)", self.warnings)
+                    format!(" ({} warning(s))", self.warnings)
                 } else {
                     String::new()
                 };
                 self.log(
                     LineKind::Phase,
-                    format!("완료 — 발견 {}건{warnings}", self.findings),
+                    format!("Done: {} finding(s){warnings}", self.findings),
                     None,
                 );
                 self.trace(format!(
@@ -2479,7 +2737,7 @@ impl ScanRun {
             Err(error) => {
                 eprintln!("[scan] turn spawn failed: {error}");
                 self.log(LineKind::Error, error, None);
-                self.phase = Phase::Failed("세션을 시작하지 못했다".into());
+                self.phase = Phase::Failed("could not start a session".into());
                 self.trace("failed could not start a session");
             }
         }
@@ -3248,136 +3506,75 @@ mod tests {
     }
 
     #[test]
-    fn xxe_probe_attaches_only_to_xml_accepting_endpoints() {
+    fn csrf_probe_attaches_only_to_cookie_bearing_state_changing_form_requests() {
         let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
 
-        // An XML Content-Type marks the endpoint as XML-accepting.
-        let ct = rever_tools_probe::is_xml_endpoint(Some("application/xml"), Some("<a/>"));
-        let xml = probes_for(
-            "POST http://a.test/api/import",
+        // A state-changing form POST that carries cookies: csrf_probe attaches.
+        let form = probes_for(
+            "POST http://a.test/account/update",
             "POST",
-            "http://a.test/api/import",
+            "http://a.test/account/update",
             "r1",
-            Some("<a/>"),
+            Some("name=bob&email=b@x.test"),
             false,
             None,
             false,
+            true,
             false,
             false,
-            ct,
             false,
         );
-        assert!(has("xxe_probe", &xml));
+        assert!(has("csrf_probe", &form));
 
-        // A SOAP body with no Content-Type is caught by the body heuristic.
-        let body = "<soap:Envelope xmlns:soap=\"...\"><soap:Body/></soap:Envelope>";
-        let soap_relevant = rever_tools_probe::is_xml_endpoint(None, Some(body));
-        let soap = probes_for(
-            "POST http://a.test/api/soap",
+        // The same request with no CSRF signal (cookie-less, or a JSON API):
+        // csrf_probe does not attach, and the needs_model_probe invariant holds
+        // because csrf is a machine check.
+        let plain = probes_for(
+            "POST http://a.test/account/update",
             "POST",
-            "http://a.test/api/soap",
+            "http://a.test/account/update",
             "r2",
-            Some(body),
+            Some("name=bob"),
             false,
             None,
             false,
             false,
             false,
-            soap_relevant,
+            false,
             false,
         );
-        assert!(has("xxe_probe", &soap));
+        assert!(!has("csrf_probe", &plain));
 
-        // A JSON endpoint of the same shape does not attach, and the
-        // needs_model_probe invariant holds because xxe is a machine check.
-        let json_body = r#"{"name":"a"}"#;
-        let json_relevant =
-            rever_tools_probe::is_xml_endpoint(Some("application/json"), Some(json_body));
-        let not_xml = probes_for(
-            "POST http://a.test/api/import",
-            "POST",
-            "http://a.test/api/import",
-            "r3",
-            Some(json_body),
-            false,
-            None,
-            false,
-            false,
-            false,
-            json_relevant,
-            false,
-        );
-        assert!(!has("xxe_probe", &not_xml));
-        // xxe is machine-run and, like cors / jwt / graphql, body-and-header
-        // dependent: it lives only in probes_for, never in the checklist, so it
-        // can never force a model probe on its own.
-        assert!(MACHINE_CHECKS.contains(&"xxe"));
-        assert!(
-            !checks_for("POST", "http://a.test/api/import")
-                .iter()
-                .any(|c| c.id == "xxe")
-        );
+        // csrf is a machine check, so attaching it never forces a model probe.
+        assert!(MACHINE_CHECKS.contains(&"csrf"));
     }
 
     #[test]
-    fn cache_poison_attaches_only_to_cacheable_get_endpoints() {
-        let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
-
-        // A cacheable GET (cache_relevant from the captured response): attaches.
-        let cacheable = probes_for(
-            "GET http://a.test/api/item",
-            "GET",
-            "http://a.test/api/item",
-            "r1",
-            None,
-            false,
-            None,
-            false,
-            false,
-            true,
-            false,
-            false,
-        );
-        assert!(has("cache_poison_probe", &cacheable));
-
-        // The same GET with no cache signal: no cache_poison_probe.
-        let plain = probes_for(
-            "GET http://a.test/api/item",
-            "GET",
-            "http://a.test/api/item",
-            "r2",
-            None,
-            false,
-            None,
-            false,
-            false,
-            false,
-            false,
-            false,
-        );
-        assert!(!has("cache_poison_probe", &plain));
-
-        // A non-GET method never attaches, even when the capture looked cacheable.
-        let post = probes_for(
-            "POST http://a.test/api/item",
+    fn csrf_candidate_matcher_excludes_reads_cookieless_and_json_apis() {
+        // The classic shape: a cookie-bearing form POST.
+        assert!(rever_tools_probe::is_csrf_candidate(
             "POST",
-            "http://a.test/api/item",
-            "r3",
-            None,
-            false,
-            None,
-            false,
-            false,
-            true,
-            false,
-            false,
-        );
-        assert!(!has("cache_poison_probe", &post));
-
-        // cache_poison is a machine check and is not in checks_for, so attaching it
-        // never forces a model probe: the needs_model_probe invariant holds.
-        assert!(MACHINE_CHECKS.contains(&"cache_poison"));
-        assert!(!needs_model_probe("GET", "http://a.test/api/item"));
+            Some("application/x-www-form-urlencoded"),
+            true
+        ));
+        // A JSON API is CSRF-resistant (custom content type → preflight).
+        assert!(!rever_tools_probe::is_csrf_candidate(
+            "POST",
+            Some("application/json"),
+            true
+        ));
+        // No cookie: nothing to ride.
+        assert!(!rever_tools_probe::is_csrf_candidate(
+            "POST",
+            Some("application/x-www-form-urlencoded"),
+            false
+        ));
+        // A read is never a candidate.
+        assert!(!rever_tools_probe::is_csrf_candidate(
+            "GET",
+            Some("application/x-www-form-urlencoded"),
+            true
+        ));
     }
 
     #[test]
@@ -3451,112 +3648,31 @@ mod tests {
     }
 
     #[test]
-    fn csrf_probe_attaches_only_to_cookie_bearing_state_changing_form_requests() {
+    fn cache_poison_attaches_only_to_cacheable_get_endpoints() {
         let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
 
-        // A state-changing form POST that carries cookies: csrf_probe attaches.
-        let form = probes_for(
-            "POST http://a.test/account/update",
-            "POST",
-            "http://a.test/account/update",
-            "r1",
-            Some("name=bob&email=b@x.test"),
-            false,
-            None,
-            false,
-            true,
-            false,
-            false,
-            false,
-        );
-        assert!(has("csrf_probe", &form));
-
-        // The same request with no CSRF signal (cookie-less, or a JSON API):
-        // csrf_probe does not attach, and the needs_model_probe invariant holds
-        // because csrf is a machine check.
-        let plain = probes_for(
-            "POST http://a.test/account/update",
-            "POST",
-            "http://a.test/account/update",
-            "r2",
-            Some("name=bob"),
-            false,
-            None,
-            false,
-            false,
-            false,
-            false,
-            false,
-        );
-        assert!(!has("csrf_probe", &plain));
-
-        // csrf is a machine check, so attaching it never forces a model probe.
-        assert!(MACHINE_CHECKS.contains(&"csrf"));
-    }
-
-    #[test]
-    fn csrf_candidate_matcher_excludes_reads_cookieless_and_json_apis() {
-        // The classic shape: a cookie-bearing form POST.
-        assert!(rever_tools_probe::is_csrf_candidate(
-            "POST",
-            Some("application/x-www-form-urlencoded"),
-            true
-        ));
-        // A JSON API is CSRF-resistant (custom content type → preflight).
-        assert!(!rever_tools_probe::is_csrf_candidate(
-            "POST",
-            Some("application/json"),
-            true
-        ));
-        // No cookie: nothing to ride.
-        assert!(!rever_tools_probe::is_csrf_candidate(
-            "POST",
-            Some("application/x-www-form-urlencoded"),
-            false
-        ));
-        // A read is never a candidate.
-        assert!(!rever_tools_probe::is_csrf_candidate(
+        // A cacheable GET (cache_relevant from the captured response): attaches.
+        let cacheable = probes_for(
+            "GET http://a.test/api/item",
             "GET",
-            Some("application/x-www-form-urlencoded"),
-            true
-        ));
-    }
-
-    #[test]
-    fn http_smuggling_attaches_only_behind_a_proxy_chain() {
-        let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
-        // A proxy-fronted endpoint (offline signals present) gets the probe once,
-        // with the "http_smuggling" check at critical severity.
-        let fronted = probes_for(
-            "GET http://a.test/api/items",
-            "GET",
-            "http://a.test/api/items",
+            "http://a.test/api/item",
             "r1",
             None,
             false,
             None,
             false,
             false,
-            false,
-            false,
             true,
+            false,
+            false,
         );
-        let smuggling: Vec<_> = fronted
-            .iter()
-            .filter(|probe| probe.tool == "http_smuggling_probe")
-            .collect();
-        assert_eq!(smuggling.len(), 1);
-        assert_eq!(
-            (smuggling[0].check, smuggling[0].severity),
-            ("http_smuggling", "critical")
-        );
-        // The same endpoint with no proxy signal in the capture: no probe, and
-        // the needs_model_probe invariant holds because http_smuggling is a
-        // machine check that is not in checks_for.
+        assert!(has("cache_poison_probe", &cacheable));
+
+        // The same GET with no cache signal: no cache_poison_probe.
         let plain = probes_for(
-            "GET http://a.test/api/items",
+            "GET http://a.test/api/item",
             "GET",
-            "http://a.test/api/items",
+            "http://a.test/api/item",
             "r2",
             None,
             false,
@@ -3567,9 +3683,101 @@ mod tests {
             false,
             false,
         );
-        assert!(!has("http_smuggling_probe", &plain));
-        assert!(MACHINE_CHECKS.contains(&"http_smuggling"));
-        assert!(!needs_model_probe("GET", "http://a.test/api/items"));
+        assert!(!has("cache_poison_probe", &plain));
+
+        // A non-GET method never attaches, even when the capture looked cacheable.
+        let post = probes_for(
+            "POST http://a.test/api/item",
+            "POST",
+            "http://a.test/api/item",
+            "r3",
+            None,
+            false,
+            None,
+            false,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(!has("cache_poison_probe", &post));
+
+        // cache_poison is a machine check and is not in checks_for, so attaching it
+        // never forces a model probe: the needs_model_probe invariant holds.
+        assert!(MACHINE_CHECKS.contains(&"cache_poison"));
+        assert!(!needs_model_probe("GET", "http://a.test/api/item"));
+    }
+
+    #[test]
+    fn xxe_probe_attaches_only_to_xml_accepting_endpoints() {
+        let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
+
+        // An XML Content-Type marks the endpoint as XML-accepting.
+        let ct = rever_tools_probe::is_xml_endpoint(Some("application/xml"), Some("<a/>"));
+        let xml = probes_for(
+            "POST http://a.test/api/import",
+            "POST",
+            "http://a.test/api/import",
+            "r1",
+            Some("<a/>"),
+            false,
+            None,
+            false,
+            false,
+            false,
+            ct,
+            false,
+        );
+        assert!(has("xxe_probe", &xml));
+
+        // A SOAP body with no Content-Type is caught by the body heuristic.
+        let body = "<soap:Envelope xmlns:soap=\"...\"><soap:Body/></soap:Envelope>";
+        let soap_relevant = rever_tools_probe::is_xml_endpoint(None, Some(body));
+        let soap = probes_for(
+            "POST http://a.test/api/soap",
+            "POST",
+            "http://a.test/api/soap",
+            "r2",
+            Some(body),
+            false,
+            None,
+            false,
+            false,
+            false,
+            soap_relevant,
+            false,
+        );
+        assert!(has("xxe_probe", &soap));
+
+        // A JSON endpoint of the same shape does not attach, and the
+        // needs_model_probe invariant holds because xxe is a machine check.
+        let json_body = r#"{"name":"a"}"#;
+        let json_relevant =
+            rever_tools_probe::is_xml_endpoint(Some("application/json"), Some(json_body));
+        let not_xml = probes_for(
+            "POST http://a.test/api/import",
+            "POST",
+            "http://a.test/api/import",
+            "r3",
+            Some(json_body),
+            false,
+            None,
+            false,
+            false,
+            false,
+            json_relevant,
+            false,
+        );
+        assert!(!has("xxe_probe", &not_xml));
+        // xxe is machine-run and, like cors / jwt / graphql, body-and-header
+        // dependent: it lives only in probes_for, never in the checklist, so it
+        // can never force a model probe on its own.
+        assert!(MACHINE_CHECKS.contains(&"xxe"));
+        assert!(
+            !checks_for("POST", "http://a.test/api/import")
+                .iter()
+                .any(|c| c.id == "xxe")
+        );
     }
 
     #[test]
@@ -3631,6 +3839,89 @@ mod tests {
     }
 
     #[test]
+    fn ws_candidates_extracts_dedupes_and_respects_the_loopback_fence() {
+        let target = "http://127.0.0.1:8099/app";
+        let html = r#"<script>var s=new WebSocket("ws://127.0.0.1:8099/ws");
+            connect("wss://127.0.0.1:8099/live");</script>
+            <a href="ws://evil.example.com/ws">x</a>"#;
+        // One captured ws handshake, plus a duplicate of the default, plus noise.
+        let captured = ["http://127.0.0.1:8099/api", "ws://127.0.0.1:8099/ws"];
+        let got = ws_candidates(target, html, &captured, 8);
+        // Default first, then the page's own, the external host dropped, no dupes.
+        assert_eq!(
+            got,
+            [
+                "ws://127.0.0.1:8099/ws".to_owned(),
+                "wss://127.0.0.1:8099/live".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ws_candidates_is_empty_for_a_non_loopback_target() {
+        // Even with a loopback ws:// in the page, an external target opens nothing.
+        let html = r#"new WebSocket("ws://127.0.0.1:8099/ws")"#;
+        assert!(ws_candidates("https://example.com/", html, &[], 8).is_empty());
+    }
+
+    #[test]
+    fn ws_candidates_respects_the_cap() {
+        let html = r#"a ws://localhost/one b ws://localhost/two c ws://localhost/three"#;
+        // Cap counts the same-origin default too.
+        assert_eq!(ws_candidates("http://localhost/", html, &[], 2).len(), 2);
+    }
+
+    #[test]
+    fn http_smuggling_attaches_only_behind_a_proxy_chain() {
+        let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
+        // A proxy-fronted endpoint (offline signals present) gets the probe once,
+        // with the "http_smuggling" check at critical severity.
+        let fronted = probes_for(
+            "GET http://a.test/api/items",
+            "GET",
+            "http://a.test/api/items",
+            "r1",
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        let smuggling: Vec<_> = fronted
+            .iter()
+            .filter(|probe| probe.tool == "http_smuggling_probe")
+            .collect();
+        assert_eq!(smuggling.len(), 1);
+        assert_eq!(
+            (smuggling[0].check, smuggling[0].severity),
+            ("http_smuggling", "critical")
+        );
+        // The same endpoint with no proxy signal in the capture: no probe, and
+        // the needs_model_probe invariant holds because http_smuggling is a
+        // machine check that is not in checks_for.
+        let plain = probes_for(
+            "GET http://a.test/api/items",
+            "GET",
+            "http://a.test/api/items",
+            "r2",
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(!has("http_smuggling_probe", &plain));
+        assert!(MACHINE_CHECKS.contains(&"http_smuggling"));
+        assert!(!needs_model_probe("GET", "http://a.test/api/items"));
+    }
+
+    #[test]
     fn a_probe_result_fires_only_on_a_true_in_its_json() {
         assert_eq!(
             probe_fired(r#"{"sqli": true, "contexts": ["error"]}"#),
@@ -3645,6 +3936,17 @@ mod tests {
             Some(true)
         );
         assert_eq!(probe_fired("revb: no owner credential available"), None);
+    }
+
+    #[test]
+    fn a_race_burst_that_ran_is_not_a_firing_unless_a_race_was_found() {
+        // race_probe reports `fired: true` for "the burst was sent" next to its
+        // own `vulnerable` verdict. A run that found no race must not persist as
+        // a firing.
+        let no_race = r#"{"vulnerable": false, "fired": true, "successes": 1, "rejects": 14}"#;
+        assert_eq!(probe_fired(no_race), Some(false));
+        let race = r#"{"vulnerable": true, "fired": true, "successes": 2, "rejects": 13}"#;
+        assert_eq!(probe_fired(race), Some(true));
     }
 
     #[test]
@@ -3716,6 +4018,255 @@ mod tests {
             scan.probe_fired["GET http://a.test/download?file=manual.pdf"],
             Vec::<&str>::new()
         );
+    }
+
+    #[test]
+    fn a_probe_candidate_row_is_recorded_as_a_candidate_finding() {
+        // csrf_probe offline: no token on a cookie-bearing form POST but the
+        // cross-site replay did not confirm. `vulnerable` is false and the row
+        // is a candidate the probe says to record. csrf is a machine check so no
+        // model would ever be asked for it: the scan has to record it itself.
+        let result = r#"{
+  "vulnerable": false,
+  "verdict": "candidate",
+  "findings": [
+    {"tag": "csrf", "severity": "low", "status": "candidate", "title": "CSRF: state-changing POST with session cookies and no anti-CSRF token"}
+  ],
+  "findingsCount": 1
+}"#;
+        let mut scan = ScanRun::new("http://127.0.0.1:8099/", 1, "full");
+        let endpoint = "POST http://127.0.0.1:8099/account/update";
+        scan.probe_plan = vec![ProbePlan {
+            endpoint: endpoint.to_owned(),
+            indices: vec![0],
+            judged: false,
+        }];
+        scan.probe_checks = vec!["csrf"];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![Ok(result.to_owned())]);
+        let [finding] = scan.pending_machine_findings.as_slice() else {
+            panic!("{:?}", scan.pending_machine_findings);
+        };
+        assert_eq!(
+            finding.title,
+            "Machine probe candidate: csrf (POST /account/update)"
+        );
+        assert_eq!(finding.severity, "low");
+        assert_eq!(finding.check, "csrf");
+        // The endpoint still goes to a model probe and is told what the probe found.
+        assert_eq!(queued(&scan), [(endpoint.to_owned(), 0)]);
+        assert_eq!(scan.probe_fired[endpoint], ["csrf"]);
+    }
+
+    #[test]
+    fn a_candidate_finding_is_handed_to_the_store_like_a_firing() {
+        // cache_poison_probe: a cacheable response reflected the attacker marker
+        // and the clean request did not serve it. The row is a candidate.
+        let result = r#"{"vulnerable": false, "findingsCount": 1, "findings": [{"header": "X-Forwarded-Host", "severity": "medium", "status": "candidate", "note": "reflected"}]}"#;
+        let mut scan = ScanRun::new("http://127.0.0.1:8099/", 1, "full");
+        scan.probe_plan = vec![ProbePlan {
+            endpoint: "GET http://127.0.0.1:8099/page".to_owned(),
+            indices: vec![0],
+            judged: false,
+        }];
+        scan.probe_checks = vec!["cache_poison"];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![Ok(result.to_owned())]);
+        let (_, mut spawn) = asking();
+        let actions = scan.pump(&mut spawn, &[]);
+        let [ScanAction::PersistFindings(items), ..] = actions.as_slice() else {
+            panic!("{actions:?}");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].title,
+            "Machine probe candidate: cache_poison (GET /page)"
+        );
+        assert_eq!(items[0].severity, "medium");
+    }
+
+    #[test]
+    fn a_result_without_candidate_rows_and_without_a_firing_records_nothing() {
+        // A probe that found nothing and one that only refused leave no machine
+        // finding. So do rows of another shape (oauth's carry `confirmed` and
+        // not `status`) and a candidate flag that sits outside `findings`.
+        let mut scan = ScanRun::new("http://127.0.0.1:8099/", 1, "full");
+        scan.probe_plan = vec![ProbePlan {
+            endpoint: "GET http://127.0.0.1:8099/orders".to_owned(),
+            indices: vec![0, 1, 2],
+            judged: false,
+        }];
+        scan.probe_checks = vec!["http_smuggling", "oauth", "csrf"];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![
+            Ok(r#"{"vulnerable": false, "findingsCount": 0, "findings": [], "active": [{"technique": "CL.TE", "candidate": true}]}"#.to_owned()),
+            Ok(r#"{"vulnerable": false, "findingsCount": 1, "findings": [{"issue": "x", "confirmed": false}]}"#.to_owned()),
+            Err("no tool named csrf_probe".to_owned()),
+        ]);
+        assert!(scan.pending_machine_findings.is_empty());
+        assert!(
+            queued(&scan).is_empty(),
+            "nothing to confirm so no model probe"
+        );
+    }
+
+    #[test]
+    fn a_candidate_is_a_candidate_row_of_a_probe_that_did_not_fire() {
+        assert!(probe_candidate(
+            r#"{"vulnerable": false, "findings": [{"status": "candidate"}]}"#
+        ));
+        assert!(!probe_candidate(
+            r#"{"vulnerable": false, "findings": [{"status": "validated"}]}"#
+        ));
+        assert!(!probe_candidate(r#"{"vulnerable": false, "findings": []}"#));
+        // A firing is handled as one and is never also a candidate.
+        assert!(!probe_candidate(
+            r#"{"vulnerable": true, "findings": [{"status": "candidate"}]}"#
+        ));
+        assert!(!probe_candidate("revb: no owner credential available"));
+    }
+
+    #[test]
+    fn a_probe_is_confirmed_only_when_it_actively_proved_impact() {
+        // csrf / ssrf / open_redirect fold an active send into a top-level verdict.
+        assert!(probe_confirmed(
+            r#"{"vulnerable": true, "verdict": "confirmed", "severity": "high"}"#
+        ));
+        assert!(probe_confirmed(
+            r#"{"vulnerable": true, "verdict": "confirmed", "param": "url"}"#
+        ));
+        // noauth_probe / idor_probe prove over a raw socket (brokenAuth).
+        assert!(probe_confirmed(
+            r#"{"brokenAuth": true, "note": "Broken auth (API2) confirmed over a raw socket."}"#
+        ));
+        // Offline / weak signals stay candidate: a candidate verdict (production
+        // capture-not-send), a firing with no confirmation, and vulnerable=false.
+        assert!(!probe_confirmed(
+            r#"{"vulnerable": false, "verdict": "candidate", "severity": "medium"}"#
+        ));
+        assert!(!probe_confirmed(r#"{"sqli": true, "contexts": ["error"]}"#));
+        assert!(!probe_confirmed(
+            r#"{"vulnerable": false, "findings": [{"status": "candidate"}]}"#
+        ));
+        assert!(!probe_confirmed("revb: no owner credential available"));
+    }
+
+    #[test]
+    fn a_proven_probe_persists_confirmed_and_an_offline_one_stays_candidate() {
+        let mut scan = ScanRun::new("http://127.0.0.1:8099/", 2, "full");
+        scan.probe_plan = vec![
+            ProbePlan {
+                endpoint: "POST http://127.0.0.1:8099/account/update".to_owned(),
+                indices: vec![0],
+                judged: false,
+            },
+            ProbePlan {
+                endpoint: "GET http://127.0.0.1:8099/page".to_owned(),
+                indices: vec![1],
+                judged: false,
+            },
+        ];
+        scan.probe_checks = vec!["csrf", "cache_poison"];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![
+            // csrf confirmed its cross-site replay: actively proved -> confirmed.
+            Ok(r#"{"vulnerable": true, "verdict": "confirmed", "findings": [{"tag": "csrf", "severity": "high", "status": "validated"}]}"#.to_owned()),
+            // cache_poison reported an offline candidate: stays candidate.
+            Ok(r#"{"vulnerable": false, "findings": [{"severity": "medium", "status": "candidate"}]}"#.to_owned()),
+        ]);
+        let csrf = scan
+            .pending_machine_findings
+            .iter()
+            .find(|f| f.check == "csrf")
+            .expect("csrf finding");
+        assert!(csrf.confirmed, "{csrf:?}");
+        assert!(
+            csrf.title.starts_with("Machine probe confirmed:"),
+            "{csrf:?}"
+        );
+        let cache = scan
+            .pending_machine_findings
+            .iter()
+            .find(|f| f.check == "cache_poison")
+            .expect("cache_poison finding");
+        assert!(!cache.confirmed, "{cache:?}");
+    }
+
+    #[test]
+    fn the_attach_gates_read_a_capture_the_way_the_loopback_lab_shaped_it() {
+        use rever_core::traffic::{Headers, RequestPatch, StoredRequest, TrafficStore};
+        fn stored(
+            method: &str,
+            url: &str,
+            request: &[(&str, &str)],
+            response: &[(&str, &str)],
+        ) -> StoredRequest {
+            let headers = |pairs: &[(&str, &str)]| {
+                pairs
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect::<Headers>()
+            };
+            let mut store = TrafficStore::default();
+            store.upsert(
+                RequestPatch {
+                    request_id: "r1".to_owned(),
+                    url: Some(url.to_owned()),
+                    method: Some(method.to_owned()),
+                    status: Some(200),
+                    request_headers: Some(headers(request)),
+                    response_headers: Some(headers(response)),
+                    ..RequestPatch::default()
+                },
+                0,
+            );
+            store.get("r1").cloned().expect("the stored request")
+        }
+        let cloudflare = [("Server", "cloudflare")];
+        let form = [("Content-Type", "application/x-www-form-urlencoded")];
+        // A form POST whose capture carries no Cookie header: nothing to ride
+        // so csrf_probe does not attach.
+        let cookieless = CapturedRequest::from(&stored(
+            "POST",
+            "http://127.0.0.1:8099/account/update",
+            &form,
+            &cloudflare,
+        ));
+        assert!(!cookieless.has_cookie);
+        assert!(!rever_tools_probe::is_csrf_candidate(
+            "POST",
+            cookieless.content_type.as_deref(),
+            cookieless.has_cookie
+        ));
+        // The same request with the session cookie attaches it.
+        let cookie = [
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Cookie", "session=abc"),
+        ];
+        let cookied = CapturedRequest::from(&stored(
+            "POST",
+            "http://127.0.0.1:8099/account/update",
+            &cookie,
+            &cloudflare,
+        ));
+        assert!(rever_tools_probe::is_csrf_candidate(
+            "POST",
+            cookied.content_type.as_deref(),
+            cookied.has_cookie
+        ));
+        // A cacheable GET attaches cache_poison_probe; the fronting Server header
+        // on every lab response attaches http_smuggling_probe.
+        let page = CapturedRequest::from(&stored(
+            "GET",
+            "http://127.0.0.1:8099/page",
+            &[],
+            &[
+                ("Cache-Control", "public, max-age=300"),
+                ("Server", "cloudflare"),
+            ],
+        ));
+        assert!(page.cache_poison_relevant);
+        assert!(page.response_proxy);
     }
 
     #[test]
@@ -4186,7 +4737,10 @@ mod tests {
         scan.warnings = 2;
         let actions = scan.set_report(Ok("# report".to_owned()));
         // A scan with warnings does not end on a clean "done".
-        assert_eq!(scan.log.last().unwrap().text, "완료 — 발견 3건 (경고 2건)");
+        assert_eq!(
+            scan.log.last().unwrap().text,
+            "Done: 3 finding(s) (2 warning(s))"
+        );
         assert_eq!(
             (scan.report.as_str(), scan.running(), scan.phase),
             ("# report", false, Phase::Done)

@@ -227,7 +227,7 @@ pub fn timing_verdict(control_ms: u64, attack_ms: &[u64]) -> TimingVerdict {
             vulnerable: true,
             candidate: false,
             note: format!(
-                "제어 요청 {control_ms}ms 대비 변조 요청이 {}회 모두 {threshold}ms 이상 지연됐다. 백엔드가 오지 않는 바이트를 기다리는 재현 가능한 desync 신호다.",
+                "The crafted request delayed past {threshold}ms on all {} repeats against a control request of {control_ms}ms. That is a reproducible desync signal: the back end waits for bytes that never arrive.",
                 attack_ms.len()
             ),
         };
@@ -237,7 +237,7 @@ pub fn timing_verdict(control_ms: u64, attack_ms: &[u64]) -> TimingVerdict {
             vulnerable: false,
             candidate: true,
             note: format!(
-                "지연이 {}회 중 {delayed}회만 나타나 재현되지 않았다. desync 확정 대신 candidate 로만 둔다.",
+                "The delay showed in {delayed} of {} repeats so it did not reproduce. This stays a candidate instead of a confirmed desync.",
                 attack_ms.len()
             ),
         };
@@ -246,7 +246,7 @@ pub fn timing_verdict(control_ms: u64, attack_ms: &[u64]) -> TimingVerdict {
         vulnerable: false,
         candidate: false,
         note: format!(
-            "변조 요청이 제어({control_ms}ms) 대비 유의미하게 지연되지 않았다. desync 신호 없음."
+            "The crafted requests did not delay meaningfully against the control ({control_ms}ms). No desync signal."
         ),
     }
 }
@@ -386,11 +386,11 @@ impl Tool for HttpSmugglingProbe {
                         runs.push(run_technique(technique, &host, port, &path_and_search, tls));
                     }
                 } else {
-                    active_note = "운영 타겟이라 desync 전송 생략".to_owned();
+                    active_note = "desync sends skipped: not a loopback / lab target".to_owned();
                 }
             } else if want_active && !signals.has_proxy_chain() {
                 active_note =
-                    "프록시/CDN 신호가 없어 desync 전송을 생략했다. 스모글링 전제 조건이 아니다."
+                    "No proxy / CDN signal so the desync sends were skipped: the smuggling prerequisite is missing."
                         .to_owned();
             }
 
@@ -402,7 +402,7 @@ impl Tool for HttpSmugglingProbe {
                         technique: run.technique.label(),
                         severity: "critical",
                         note: format!(
-                            "{} desync 확정: {}",
+                            "{} desync confirmed: {}",
                             run.technique.label(),
                             run.verdict.note
                         ),
@@ -421,7 +421,7 @@ impl Tool for HttpSmugglingProbe {
                     "serverFronting": signals.server_fronting,
                     "keepAlive": signals.keep_alive,
                     "hasProxyChain": signals.has_proxy_chain(),
-                    "note": "프록시/CDN 체인과 keep-alive 는 desync 전제 조건이며 그 자체로는 취약점이 아니다.",
+                    "note": "A proxy / CDN chain and keep-alive are desync prerequisites and are not a vulnerability by themselves.",
                 },
                 "active": runs
                     .iter()
@@ -542,7 +542,7 @@ mod tests {
         let verdict = timing_verdict(100, &[10_000, 10_050]);
         assert!(verdict.vulnerable);
         assert!(!verdict.candidate);
-        assert!(verdict.note.contains("재현 가능한"));
+        assert!(verdict.note.contains("reproducible"));
     }
 
     #[test]
@@ -566,7 +566,7 @@ mod tests {
         let verdict = timing_verdict(100, &[150, 160]);
         assert!(!verdict.vulnerable);
         assert!(!verdict.candidate);
-        assert!(verdict.note.contains("신호 없음"));
+        assert!(verdict.note.contains("No desync signal"));
     }
 
     #[test]

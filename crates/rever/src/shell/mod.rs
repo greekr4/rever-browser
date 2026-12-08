@@ -89,6 +89,28 @@ impl AssetSource for Assets {
                 "none",
                 "<path d=\"M21 12a9 9 0 1 1-6.219-8.56\"/>".to_owned(),
             ),
+            // A queued row's controls: the grip to drag it, edit, delete, an image
+            // marker, and the return arrow that sends it now.
+            "icons/grip.svg" => ("none", "<path d=\"M5 9h14M5 15h14\"/>".to_owned()),
+            "icons/pencil.svg" => (
+                "none",
+                "<path d=\"M12 20h9\"/><path d=\"M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z\"/>"
+                    .to_owned(),
+            ),
+            "icons/trash.svg" => (
+                "none",
+                "<path d=\"M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m2 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6\"/>"
+                    .to_owned(),
+            ),
+            "icons/send-now.svg" => (
+                "none",
+                "<path d=\"M9 10 4 15l5 5\"/><path d=\"M20 4v7a4 4 0 0 1-4 4H4\"/>".to_owned(),
+            ),
+            "icons/image.svg" => (
+                "none",
+                "<rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"2\"/><circle cx=\"8.5\" cy=\"8.5\" r=\"1.5\"/><path d=\"M21 15l-5-5L5 21\"/>"
+                    .to_owned(),
+            ),
             _ => return rever_ui_kit::icons::Assets.load(path),
         };
         let svg = format!(

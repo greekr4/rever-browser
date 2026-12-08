@@ -732,6 +732,60 @@ pub(crate) struct ChatLine {
     pub tool: Option<bool>,
 }
 
+/// A message typed while a turn was running, waiting its turn. The queue is sent in
+/// order as each turn finishes; "지금 보내기" sends one at once.
+#[derive(Clone)]
+pub(crate) struct QueuedMessage {
+    /// Stable across edits and reorders, so a row keeps its identity.
+    pub id: u64,
+    pub text: String,
+    /// Images attached to the message. Empty for now: the composer has no attach path
+    /// yet, so the thumbnail and count only draw once something fills this.
+    pub images: Vec<std::path::PathBuf>,
+}
+
+/// Append `text` to the queue under a fresh id, and return that id.
+fn queue_push(queue: &mut Vec<QueuedMessage>, seq: &mut u64, text: String) -> u64 {
+    let id = *seq;
+    *seq += 1;
+    queue.push(QueuedMessage {
+        id,
+        text,
+        images: Vec::new(),
+    });
+    id
+}
+
+/// Remove and return the front message (the next one to auto-send), if any.
+fn queue_pop_front(queue: &mut Vec<QueuedMessage>) -> Option<QueuedMessage> {
+    (!queue.is_empty()).then(|| queue.remove(0))
+}
+
+/// Remove and return the message with `id`, leaving the rest in order.
+fn queue_take(queue: &mut Vec<QueuedMessage>, id: u64) -> Option<QueuedMessage> {
+    let at = queue.iter().position(|m| m.id == id)?;
+    Some(queue.remove(at))
+}
+
+/// Move the dragged message so it sits where `target` is now, keeping the others in
+/// order. A no-op when either id is gone or they are the same.
+fn queue_reorder(queue: &mut [QueuedMessage], dragged: u64, target: u64) {
+    if dragged == target {
+        return;
+    }
+    let (Some(from), Some(to)) = (
+        queue.iter().position(|m| m.id == dragged),
+        queue.iter().position(|m| m.id == target),
+    ) else {
+        return;
+    };
+    if from < to {
+        queue[from..=to].rotate_left(1);
+    } else {
+        queue[to..=from].rotate_right(1);
+    }
+}
+
 /// How much of the reply being written is on screen: chat line `line`, its first
 /// `chars` characters out of the `total` seen so far, drawn at `per_second` since `at`.
 #[derive(Clone, Copy)]
@@ -786,6 +840,28 @@ pub(crate) fn reveal_step(mut reveal: Reveal, total: usize, now: Instant) -> Rev
 /// and negative below it, as GPUI reports it.
 pub(crate) fn shows_end(offset: f32, max_offset: f32) -> bool {
     -offset >= max_offset - 40.0
+}
+
+/// Whether the activity log should stay pinned to the bottom after a wheel
+/// gesture. Any upward scroll (`delta_y > 0`, toward earlier lines) detaches at
+/// once, so a fast scan that re-pins every pump cannot swallow a small
+/// scroll-up. Scrolling back down re-attaches only once the projected offset
+/// reaches the bottom. A zero delta leaves the state unchanged. `offset` and
+/// `delta_y` follow GPUI's sign: offset is zero at the top and negative below.
+pub(crate) fn stick_after_scroll(
+    offset_y: f32,
+    max_offset: f32,
+    delta_y: f32,
+    stick: bool,
+) -> bool {
+    if delta_y > 0.0 {
+        false
+    } else if delta_y < 0.0 {
+        let projected = (offset_y + delta_y).clamp(-max_offset, 0.0);
+        shows_end(projected, max_offset)
+    } else {
+        stick
+    }
 }
 
 /// The conversation as the history store keeps it: one message per line, shaped like
@@ -1107,6 +1183,13 @@ pub(crate) struct Browser {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub chat: Vec<ChatLine>,
+    /// Messages typed while a turn was running, oldest first. Flushed in order as each
+    /// turn ends; "지금 보내기" sends one immediately.
+    pub(crate) chat_queue: Vec<QueuedMessage>,
+    /// The next queue id to hand out.
+    chat_queue_seq: u64,
+    /// The queued row being edited in place, if any.
+    pub(crate) editing_queue_id: Option<u64>,
     pub open_panel: Option<&'static str>,
     /// Where the page was laid out last, in window coordinates. Written during paint.
     pub page_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -1137,6 +1220,9 @@ pub(crate) struct Browser {
     tool_tx: UnboundedSender<bridge::Command>,
     /// The scan asked for its tabs to be closed; the wake loop does it.
     close_scan_tabs: bool,
+    /// WebSocket endpoints this scan has already opened, so each handshake is
+    /// captured once; cleared when a scan starts.
+    ws_probed: std::collections::HashSet<String>,
     /// The outcomes of the probes the scan asked the app to run, once the thread
     /// that ran them is done; taken by the next scan pump.
     probe_outcomes: Arc<Mutex<Option<crate::scan::ProbeOutcomes>>>,
@@ -1195,6 +1281,10 @@ pub(crate) struct Browser {
     pub redteam_log_open: bool,
     /// The activity log's scroll position, kept at the newest line while running.
     pub redteam_log_scroll: gpui::ScrollHandle,
+    /// Auto-follow the newest log line. Latched off the moment the user scrolls
+    /// up, back on when they scroll to the bottom, so a fast scan's re-pinning
+    /// cannot swallow a small scroll-up.
+    pub redteam_log_stick: bool,
     /// The scan report's own window, when one is open.
     pub redteam_report_win: Option<gpui::WindowHandle<crate::shell::report::ReportWindow>>,
     /// A scan just started: open the spaces grid so its worker spaces show live.
@@ -1693,6 +1783,14 @@ impl Browser {
                     settle(900).await;
                     report_shot(&dir, &format!("apimap-on-{suffix}.png"));
                 }
+                // The Red Team dialog in its Green CRT skin (banner + config rows).
+                let _ = this.update(cx, |this, cx| {
+                    this.theme_mode = ThemeMode::Dark;
+                    this.rebuild_views(cx);
+                    this.open_redteam(cx);
+                });
+                settle(900).await;
+                report_shot(&dir, "redteam-crt.png");
                 let _ = this.update(cx, |_, cx| cx.quit());
             })
             .detach();
@@ -1784,6 +1882,16 @@ impl Browser {
                     lang: this.lang,
                 })
                 .unwrap_or(Look { theme_mode, lang })
+            })
+        };
+        // The Red Team dialog is a fixed dark CRT skin, so its model chip is drawn
+        // dark whatever the app theme is; on a light theme it had read as faint
+        // grey on the black panel.
+        let scan_look: LookFn = {
+            let this = this.clone();
+            Rc::new(move |cx| Look {
+                theme_mode: ThemeMode::Dark,
+                lang: this.read_with(cx, |this, _| this.lang).unwrap_or(lang),
             })
         };
         // shortcut: the approvals are not written to the audit log yet; connect
@@ -1954,12 +2062,7 @@ impl Browser {
             let host = Rc::new(PickerHost {
                 models: model_store.clone(),
             });
-            ModelPicker::new(
-                move |cx| scan_picker_props(&this, cx),
-                host,
-                look.clone(),
-                cx,
-            )
+            ModelPicker::new(move |cx| scan_picker_props(&this, cx), host, scan_look, cx)
         });
         cx.subscribe(
             &scan_model_picker,
@@ -2048,6 +2151,9 @@ impl Browser {
             proxy_button,
             window_label,
             chat,
+            chat_queue: Vec::new(),
+            chat_queue_seq: 0,
+            editing_queue_id: None,
             open_panel,
             page_bounds: Rc::new(Cell::new(Bounds::default())),
             stores,
@@ -2064,6 +2170,7 @@ impl Browser {
             tool_commands,
             tool_tx: tool_tx_app,
             close_scan_tabs: false,
+            ws_probed: Default::default(),
             probe_outcomes: Default::default(),
             mcp,
             tool_context,
@@ -2087,13 +2194,15 @@ impl Browser {
             panel_docked,
             panel_drag: None,
             redteam_open: false,
-            redteam_intensity: "readonly",
+            // The panel always runs the full scan; there is no mode picker.
+            redteam_intensity: "redteam",
             redteam_pages: 8,
             redteam_pos: (0.0, 0.0),
             redteam_drag: None,
             redteam_running: false,
             redteam_log_open: true,
             redteam_log_scroll: gpui::ScrollHandle::new(),
+            redteam_log_stick: true,
             redteam_report_win: None,
             scan_spaces_due: false,
             scan: None,
@@ -4106,6 +4215,31 @@ impl Browser {
         cx.notify();
     }
 
+    /// Hand the finished Red Team report to the chat and surface the composer.
+    /// From the spaces grid this first leaves it for the single-space view, and
+    /// a folded chat panel is opened, so the draft and the composer are actually
+    /// visible instead of landing behind the overlay.
+    pub fn send_report_to_chat(
+        &mut self,
+        draft: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Enter the space: drop the grid overlay back to the active space.
+        if self.spaces_open {
+            self.close_spaces(window);
+        }
+        // Open a folded chat panel, or the draft is hidden.
+        if self.chat_collapsed {
+            self.toggle_chat(cx);
+        }
+        self.push_draft(draft, cx);
+        self.close_redteam(cx);
+        // Activate the composer so the user can send or edit the draft at once.
+        self.pending_focus = Some(self.views.composer.focus_handle(cx));
+        cx.notify();
+    }
+
     /// A request was picked in a panel: its detail comes to the front of the chat
     /// column, and a folded column opens for it.
     pub fn show_request(&mut self, cx: &mut Context<Self>) {
@@ -4131,8 +4265,21 @@ impl Browser {
 
     pub fn send_chat(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = text.trim();
-        // One turn at a time, as the Electron composer does while a turn is streaming.
-        if text.is_empty() || self.agent_busy {
+        if text.is_empty() {
+            return;
+        }
+        // One turn at a time: while a turn streams, Enter queues the message instead of
+        // starting a second turn. It flushes in order as each turn ends.
+        if self.agent_busy {
+            queue_push(
+                &mut self.chat_queue,
+                &mut self.chat_queue_seq,
+                text.to_owned(),
+            );
+            self.views
+                .composer
+                .update(cx, |input, cx| input.set_text("", cx));
+            cx.notify();
             return;
         }
         self.chat.push(ChatLine {
@@ -4157,6 +4304,85 @@ impl Browser {
             self.turn_failed(&error);
         }
         self.save_conversation();
+        cx.notify();
+    }
+
+    /// Send the queued message with `id` right now, even while a turn streams. The
+    /// running turn is stopped first (its session's history is replayed into the next
+    /// one), so this is an interrupt-and-inject, not a second concurrent turn.
+    pub(crate) fn send_queued_now(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(message) = queue_take(&mut self.chat_queue, id) else {
+            return;
+        };
+        if self.editing_queue_id == Some(id) {
+            self.editing_queue_id = None;
+        }
+        if self.agent_busy {
+            self.stop_chat(cx);
+        }
+        self.send_chat(&message.text, cx);
+    }
+
+    /// Flush the front queued message as the next turn, once the running one has ended.
+    fn send_next_queued(&mut self, cx: &mut Context<Self>) {
+        if self.agent_busy {
+            return;
+        }
+        if let Some(message) = queue_pop_front(&mut self.chat_queue) {
+            if self.editing_queue_id == Some(message.id) {
+                self.editing_queue_id = None;
+            }
+            self.send_chat(&message.text, cx);
+        }
+    }
+
+    /// Drop the queued message with `id`; the rest keep their order.
+    pub(crate) fn remove_queued(&mut self, id: u64, cx: &mut Context<Self>) {
+        if queue_take(&mut self.chat_queue, id).is_some() {
+            if self.editing_queue_id == Some(id) {
+                self.editing_queue_id = None;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Open the queued row `id` for editing, seeding the shared editor with its text.
+    pub(crate) fn start_queue_edit(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .chat_queue
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| m.text.clone())
+        else {
+            return;
+        };
+        self.editing_queue_id = Some(id);
+        self.views
+            .queue_editor
+            .update(cx, |input, cx| input.set_text(text, cx));
+        cx.notify();
+    }
+
+    /// Write the editor's text back into the row being edited and close the editor.
+    pub(crate) fn commit_queue_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.editing_queue_id.take() else {
+            return;
+        };
+        let text = self.views.queue_editor.read(cx).text().trim().to_owned();
+        if let Some(message) = self.chat_queue.iter_mut().find(|m| m.id == id) {
+            if text.is_empty() {
+                // An edit cleared to nothing removes the row, as it does in the composer.
+                queue_take(&mut self.chat_queue, id);
+            } else {
+                message.text = text;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Move the dragged queued row so it lands where `target` sits now.
+    pub(crate) fn reorder_queue(&mut self, dragged: u64, target: u64, cx: &mut Context<Self>) {
+        queue_reorder(&mut self.chat_queue, dragged, target);
         cx.notify();
     }
 
@@ -4499,11 +4725,6 @@ impl Browser {
         cx.notify();
     }
 
-    pub fn set_redteam_intensity(&mut self, level: &'static str, cx: &mut Context<Self>) {
-        self.redteam_intensity = level;
-        cx.notify();
-    }
-
     /// Move the dialog so the pointer keeps its grab offset within the header.
     pub fn on_redteam_drag(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
         if let Some((dx, dy)) = self.redteam_drag {
@@ -4555,6 +4776,7 @@ impl Browser {
         self.scan_spaces_due = true;
         let _ = self.wake.unbounded_send(());
         self.scan_tabs.clear();
+        self.ws_probed.clear();
         let mut scan = crate::scan::ScanRun::new(
             &target,
             pages,
@@ -4567,6 +4789,9 @@ impl Browser {
         self.scan = Some(scan);
         self.redteam_running = true;
         self.redteam_log_open = true;
+        // A new scan starts pinned to the newest line.
+        self.redteam_log_stick = true;
+        self.redteam_log_scroll.scroll_to_bottom();
         // A 1s tick. It moves the stats row's clock between scan events, and it is what
         // keeps the scan going when every session is silent: a worker's time cap and
         // the pause after the model's API refused one are only kept by a pump.
@@ -4736,6 +4961,14 @@ impl Browser {
                     rever_scope::scope::add_scope_hosts(&hosts);
                 }
                 crate::scan::ScanAction::ExportReport => {}
+                // Deterministic machine-probe hits persist to the same store as
+                // finding_add (atomic rename), idempotently, with no model session.
+                crate::scan::ScanAction::PersistFindings(items) => {
+                    rever_tools_redteam::findings::persist_machine_findings(
+                        &self.tool_context,
+                        items,
+                    );
+                }
                 // The probes are tool calls; a thread runs them one after another and
                 // the outcomes wake the scan.
                 crate::scan::ScanAction::RunProbes(probes) => {
@@ -4784,8 +5017,12 @@ impl Browser {
         }
         let was_running = self.redteam_running;
         self.redteam_running = scan.running();
-        // Follow the activity log's newest line while the scan streams.
-        if self.redteam_running {
+        // Follow the newest line only while attached. `redteam_log_stick` is
+        // latched by the log's scroll-wheel handler, not recomputed from the
+        // offset here: a fast scan pins the view every pump, so reading the
+        // offset would see "at bottom" again right after a small scroll-up and
+        // never let the user detach. Once detached, we never pin.
+        if self.redteam_running && self.redteam_log_stick {
             self.redteam_log_scroll.scroll_to_bottom();
         }
         // A finished scan lands its report in the report window — after the
@@ -4812,10 +5049,94 @@ impl Browser {
         opened: Result<usize, String>,
         cx: &mut Context<Self>,
     ) {
+        let tab = opened.as_ref().ok().copied();
         if let Some(scan) = self.scan.as_mut() {
             scan.tab_opened(url, opened.ok());
         }
+        if let Some(tab) = tab {
+            self.scan_probe_websockets(tab, cx);
+        }
         self.pump_scan(cx);
+    }
+
+    /// After a scan tab lands, open any WebSocket endpoints the page points at so
+    /// the servo-net tap captures each handshake (which feeds `websocket_probe`).
+    /// A normal crawl never opens a socket to the target, so the probe would
+    /// otherwise never be scheduled. Loopback/lab targets only — the fence inside
+    /// [`crate::scan::ws_candidates`] drops every other host, so this never
+    /// auto-opens a socket against an external server.
+    fn scan_probe_websockets(&mut self, tab: usize, cx: &mut Context<Self>) {
+        let Some(target) = self.scan.as_ref().map(|scan| scan.target().to_owned()) else {
+            return;
+        };
+        // The ws:// handshakes the tap already holds, so a page that opened its
+        // own socket is not opened a second time.
+        let captured: Vec<String> = self
+            .stores
+            .traffic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list(&ListFilter {
+                limit: Some(500),
+                ..ListFilter::default()
+            })
+            .into_iter()
+            .map(|request| request.url.clone())
+            .collect();
+        let commands = self.tool_tx.clone();
+        let wake = self.wake.clone();
+        cx.spawn(async move |this, cx| {
+            // Let the page settle so its inline scripts (and any ws:// it opens
+            // itself) are present before we read the html.
+            cx.background_executor()
+                .timer(Duration::from_millis(2500))
+                .await;
+            let (answer, answered) = oneshot::channel();
+            if commands
+                .unbounded_send(bridge::Command::Evaluate(
+                    Some(tab),
+                    "document.documentElement.outerHTML".to_owned(),
+                    answer,
+                ))
+                .is_err()
+            {
+                return;
+            }
+            let _ = wake.unbounded_send(());
+            let html = answered
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let cap_refs: Vec<&str> = captured.iter().map(String::as_str).collect();
+            let candidates = crate::scan::ws_candidates(&target, &html, &cap_refs, 8);
+            if candidates.is_empty() {
+                return;
+            }
+            // Only the ones this scan has not opened yet.
+            let Ok(fresh) = this.update(cx, |this, _| {
+                candidates
+                    .into_iter()
+                    .filter(|url| this.ws_probed.insert(url.clone()))
+                    .collect::<Vec<_>>()
+            }) else {
+                return;
+            };
+            for url in fresh {
+                // Brief open-then-close: the handshake is all the tap needs.
+                let js = format!(
+                    "(function(){{try{{var w=new WebSocket({});\
+                     w.onopen=function(){{try{{w.close()}}catch(e){{}}}};\
+                     setTimeout(function(){{try{{w.close()}}catch(e){{}}}},1500);}}catch(e){{}}}})()",
+                    serde_json::Value::String(url),
+                );
+                let (answer, _) = oneshot::channel();
+                let _ = commands.unbounded_send(bridge::Command::Evaluate(Some(tab), js, answer));
+                let _ = wake.unbounded_send(());
+            }
+        })
+        .detach();
     }
 
     /// Write the conversation on screen to the history store.
@@ -4843,6 +5164,8 @@ impl Browser {
             return;
         }
         self.chat.clear();
+        self.chat_queue.clear();
+        self.editing_queue_id = None;
         self.forget_agent();
         self.conversation_id = fresh_conversation_id();
         cx.notify();
@@ -4863,6 +5186,8 @@ impl Browser {
             return;
         };
         self.chat = messages_to_lines(&saved.messages);
+        self.chat_queue.clear();
+        self.editing_queue_id = None;
         self.conversation_id = saved.id.clone();
         self.forget_agent();
         self.chat_scroll.scroll_to_bottom();
@@ -5329,6 +5654,9 @@ impl Browser {
         // The reply is kept once it is whole, not at every streamed piece.
         if turn_ended && !self.redteam_running {
             self.save_conversation();
+            // The turn that just ended frees the agent: send the next queued message, if
+            // any. One at a time — its own Done pumps the one after it.
+            self.send_next_queued(cx);
         }
     }
 
@@ -5600,6 +5928,71 @@ mod tests {
 
     const LONG: Duration = Duration::from_secs(3600);
 
+    fn queue_of(texts: &[&str]) -> (Vec<QueuedMessage>, u64) {
+        let mut queue = Vec::new();
+        let mut seq = 0;
+        for text in texts {
+            queue_push(&mut queue, &mut seq, (*text).to_owned());
+        }
+        (queue, seq)
+    }
+
+    fn texts(queue: &[QueuedMessage]) -> Vec<&str> {
+        queue.iter().map(|m| m.text.as_str()).collect()
+    }
+
+    #[test]
+    fn queue_push_hands_out_distinct_rising_ids() {
+        let (queue, seq) = queue_of(&["a", "b", "c"]);
+        assert_eq!(seq, 3);
+        assert_eq!(texts(&queue), ["a", "b", "c"]);
+        let ids: Vec<u64> = queue.iter().map(|m| m.id).collect();
+        assert_eq!(ids, [0, 1, 2]);
+    }
+
+    #[test]
+    fn queue_pops_front_in_enqueue_order() {
+        let (mut queue, _) = queue_of(&["first", "second"]);
+        assert_eq!(queue_pop_front(&mut queue).unwrap().text, "first");
+        assert_eq!(queue_pop_front(&mut queue).unwrap().text, "second");
+        assert!(queue_pop_front(&mut queue).is_none());
+    }
+
+    #[test]
+    fn send_now_takes_the_named_item_and_leaves_order() {
+        let (mut queue, _) = queue_of(&["a", "b", "c"]);
+        let b = queue[1].id;
+        assert_eq!(queue_take(&mut queue, b).unwrap().text, "b");
+        assert_eq!(texts(&queue), ["a", "c"]);
+        // A second take of the same id finds nothing.
+        assert!(queue_take(&mut queue, b).is_none());
+    }
+
+    #[test]
+    fn reorder_moves_an_item_down_keeping_the_rest() {
+        let (mut queue, _) = queue_of(&["a", "b", "c", "d"]);
+        let (a, c) = (queue[0].id, queue[2].id);
+        queue_reorder(&mut queue, a, c);
+        assert_eq!(texts(&queue), ["b", "c", "a", "d"]);
+    }
+
+    #[test]
+    fn reorder_moves_an_item_up_keeping_the_rest() {
+        let (mut queue, _) = queue_of(&["a", "b", "c", "d"]);
+        let (b, d) = (queue[1].id, queue[3].id);
+        queue_reorder(&mut queue, d, b);
+        assert_eq!(texts(&queue), ["a", "d", "b", "c"]);
+    }
+
+    #[test]
+    fn reorder_is_a_no_op_for_missing_or_equal_ids() {
+        let (mut queue, _) = queue_of(&["a", "b"]);
+        let a = queue[0].id;
+        queue_reorder(&mut queue, a, a);
+        queue_reorder(&mut queue, a, 999);
+        assert_eq!(texts(&queue), ["a", "b"]);
+    }
+
     #[test]
     fn tool_descriptions_do_not_mention_electron() {
         // The Electron app is gone, so a description that explains itself by
@@ -5831,6 +6224,56 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_handshake_headers_of_a_websocket_connection() {
+        // The tap reports a handshake twice: as a request whose destination is
+        // WebSocket and then as WebSocketOpened. Both land on one entry, so the
+        // websocket_probe reads the Cookie the browser really sent.
+        let store = Mutex::new(TrafficStore::default());
+        let mut headers = http::HeaderMap::new();
+        headers.insert("Cookie", http::HeaderValue::from_static("labsess=abc123"));
+        headers.insert(
+            "Origin",
+            http::HeaderValue::from_static("http://127.0.0.1:8099"),
+        );
+        record(
+            &store,
+            &DownloadState::default(),
+            NetworkTapEvent::Request {
+                id: "ws-2".to_owned(),
+                url: "http://127.0.0.1:8099/ws".parse().unwrap(),
+                method: http::Method::GET,
+                headers,
+                body: Vec::new(),
+                destination: "WebSocket".to_owned(),
+                webview_id: Some(7),
+            },
+        );
+        record_ws(
+            &store,
+            NetworkTapEvent::WebSocketOpened {
+                id: "ws-2".to_owned(),
+                url: "ws://127.0.0.1:8099/ws".parse().unwrap(),
+                webview_id: Some(7),
+            },
+        );
+        let store = store.lock().unwrap();
+        let entry = store.get("ws-2").expect("the handshake is one entry");
+        assert_eq!(
+            (entry.status, entry.url.as_str()),
+            (Some(101), "ws://127.0.0.1:8099/ws")
+        );
+        let cookie = entry
+            .request_headers
+            .iter()
+            .flat_map(|headers| headers.iter())
+            .find(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+        assert_eq!(
+            cookie.map(|(_, value)| value.as_str()),
+            Some("labsess=abc123")
+        );
+    }
+
+    #[test]
     fn layout_cycles_top_side_sidebar_and_round_trips_stored_value() {
         assert_eq!(Layout::TabsOnTop.next(), Layout::TabsOnSide);
         assert_eq!(Layout::TabsOnSide.next(), Layout::Sidebar);
@@ -6024,6 +6467,28 @@ mod tests {
         );
         // 스크롤할 것이 없는 짧은 대화는 늘 끝이다.
         assert!(shows_end(0.0, 0.0));
+    }
+
+    #[test]
+    fn scroll_up_detaches_and_fast_scan_cannot_re_pin() {
+        // 바닥에 붙어 있다가 한 줄(20px) 위로 올리면 바로 detached.
+        let mut stick = stick_after_scroll(-500.0, 500.0, 20.0, true);
+        assert!(!stick, "위로 스크롤하면 즉시 떨어진다");
+
+        // 스캔이 빠르게 줄을 쏟아내도(max만 커지고 휠 이벤트는 없음) detached 유지.
+        // 펌프의 핀 조건은 running && stick 이라 stick이 false면 절대 바닥으로 안 튄다.
+        let running = true;
+        for max in [520.0_f32, 540.0, 800.0, 2000.0] {
+            assert!(
+                !(running && stick),
+                "detached면 어떤 경우에도 핀 금지 (max={max})"
+            );
+        }
+        assert!(!stick, "append만으로는 다시 붙지 않는다");
+
+        // 바닥까지 다시 내리면 re-attach.
+        stick = stick_after_scroll(-100.0, 2000.0, -4000.0, stick);
+        assert!(stick, "바닥까지 내리면 다시 따라간다");
     }
 
     #[test]

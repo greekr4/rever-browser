@@ -238,15 +238,18 @@ fn auto_allowed(request: &Value) -> bool {
 }
 
 /// The `revb` script next to `exe`: a dev checkout is `target/debug/rever` or
-/// `target/release/rever` (three levels up), a packaged layout may be flatter.
-/// Walk up at most six levels looking for `<root>/bin/revb.mjs`.
+/// `target/release/rever` with the script at `<root>/bin/revb.mjs` three levels
+/// up. A packaged app keeps it in `Contents/Resources/bin` beside the `MacOS`
+/// folder the binary is in. Walk up at most six levels looking for either.
 fn revb_script_from(exe: &Path) -> Option<PathBuf> {
     let mut dir = exe.parent();
     for _ in 0..6 {
         let root = dir?;
-        let script = root.join("bin").join("revb.mjs");
-        if script.is_file() {
-            return Some(script);
+        for bin in [root.join("bin"), root.join("Resources").join("bin")] {
+            let script = bin.join("revb.mjs");
+            if script.is_file() {
+                return Some(script);
+            }
         }
         dir = root.parent();
     }
@@ -616,6 +619,26 @@ mod tests {
         std::fs::write(&bare, "").unwrap();
         assert!(revb_script_from(&bare).is_none());
         let _ = std::fs::remove_dir_all(&bare_root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_revb_mjs_in_the_resources_folder_of_a_packaged_app() {
+        let dir = std::env::temp_dir().join(format!("rever-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // `Rever Browser.app/Contents/MacOS/rever` with the script the package
+        // script copies into `Contents/Resources/bin`.
+        let contents = dir.join("Rever Browser.app/Contents");
+        let script = contents.join("Resources/bin/revb.mjs");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "// script\n").unwrap();
+        let exe = contents.join("MacOS/rever");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(
+            revb_script_from(&exe).unwrap().to_string_lossy(),
+            script.to_string_lossy()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

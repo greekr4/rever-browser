@@ -152,8 +152,8 @@ fn classify(body: &str, marker: &str, file_read: bool) -> Option<Issue> {
             id: "xxe_file_read",
             severity: "critical",
             candidate: false,
-            title: "XXE 로 로컬 파일을 읽어 응답에 그대로 반영됨".to_owned(),
-            detail: "외부 엔티티로 /etc/passwd 를 가리켰더니 그 내용이 응답 본문에 반영되었다. 외부 엔티티가 해석되고 읽은 데이터가 인밴드로 돌아오는 완전한 XXE 파일 읽기다. XML 파서에서 DOCTYPE 와 외부 엔티티 해석을 끈다(libxml2 는 XML_PARSE_NOENT 와 XML_PARSE_DTDLOAD 를 켜지 않는다).".to_owned(),
+            title: "XXE: a local file was read and reflected in the response".to_owned(),
+            detail: "An external entity pointing at /etc/passwd was sent and its contents came back in the response body. External entities are resolved and the data they read returns in band: a complete XXE file read. Disable DOCTYPE and external entity resolution in the XML parser (with libxml2: leave XML_PARSE_NOENT and XML_PARSE_DTDLOAD off).".to_owned(),
         });
     }
     if body.contains(marker) || ATTEMPTED_SIGS.iter().any(|sig| lower.contains(sig)) {
@@ -161,8 +161,8 @@ fn classify(body: &str, marker: &str, file_read: bool) -> Option<Issue> {
             id: "xxe_external_entity",
             severity: "high",
             candidate: true,
-            title: "XML 파서가 외부 엔티티를 해석함 (인밴드 XXE)".to_owned(),
-            detail: "존재하지 않는 로컬 파일을 가리키는 외부 엔티티를 보냈더니 응답이 그 참조를 확장했거나 외부 엔티티 로드 실패 오류를 돌려주었다. 외부 엔티티가 켜져 있다는 증거이고 로컬 파일 읽기나 SSRF 로 이어질 수 있다. 소유한 loopback 또는 lab 타겟이면 파일 읽기 페이로드로 확정까지 올라간다. 파서에서 DOCTYPE 와 외부 엔티티 해석을 비활성화한다.".to_owned(),
+            title: "The XML parser resolves external entities (in-band XXE)".to_owned(),
+            detail: "An external entity pointing at a nonexistent local file was sent and the response either expanded the reference or returned an external entity load failure error. That is evidence that external entities are enabled and it can lead to a local file read or SSRF. On an owned loopback or lab target the file read payload takes it to confirmed. Disable DOCTYPE and external entity resolution in the parser.".to_owned(),
         });
     }
     None
@@ -254,11 +254,11 @@ fn report(is_xml: bool, content_type: Option<&str>, active: Vec<SendView>) -> Va
         "findings": findings,
         "findingsCount": findings.len(),
         "note": if !is_xml {
-            "엔드포인트가 XML 을 받지 않아 XXE 대상이 아니다. 전송하지 않았다.".to_owned()
+            "The endpoint does not accept XML so it is not an XXE target. Nothing was sent.".to_owned()
         } else if findings.is_empty() {
-            "XXE 징후를 찾지 못했다. 파서가 DOCTYPE 나 외부 엔티티를 거부했거나 반영 채널이 없다.".to_owned()
+            "No XXE sign was found. The parser rejected the DOCTYPE or the external entity or the response has no channel that reflects it.".to_owned()
         } else {
-            "finding_add 로 기록한다. candidate 는 외부 엔티티 해석이 확인된 상태이고 validated 는 실제 파일 읽기가 인밴드로 반영된 상태다. 아웃오브밴드 유출은 시도하지 않는다(콜라보레이터 미구축).".to_owned()
+            "Record it with finding_add. A candidate means external entity resolution was confirmed; validated means an actual file read came back in band. Out-of-band exfiltration is not attempted (no collaborator is set up).".to_owned()
         },
     })
 }
@@ -324,9 +324,9 @@ impl Tool for XxeProbe {
                     status: out.status,
                     note: out.error.unwrap_or_else(|| {
                         if sent {
-                            "외부 엔티티 탐지 페이로드 1회 전송".to_owned()
+                            "sent the external entity detection payload once".to_owned()
                         } else {
-                            "전송되지 않음(펜스가 상태 변경 요청을 차단했거나 전송 실패). 오프라인 판정만 했다.".to_owned()
+                            "not sent (the fence blocked a state-changing request or the send failed): offline analysis only".to_owned()
                         }
                     }),
                     issue,
@@ -350,9 +350,10 @@ impl Tool for XxeProbe {
                         status: out.status,
                         note: out.error.unwrap_or_else(|| {
                             if sent {
-                                "loopback/lab 에서 /etc/passwd 읽기 페이로드 1회 전송".to_owned()
+                                "sent the /etc/passwd read payload once on a loopback / lab host"
+                                    .to_owned()
                             } else {
-                                "전송되지 않음(전송 실패).".to_owned()
+                                "not sent (the send failed).".to_owned()
                             }
                         }),
                         issue,
@@ -364,7 +365,7 @@ impl Tool for XxeProbe {
                     attempted: false,
                     sent: false,
                     status: 0,
-                    note: "XML 을 받지 않는 엔드포인트라 전송하지 않았다.".to_owned(),
+                    note: "The endpoint does not accept XML, so nothing was sent.".to_owned(),
                     issue: None,
                 });
             } else {
@@ -373,7 +374,7 @@ impl Tool for XxeProbe {
                     attempted: false,
                     sent: false,
                     status: 0,
-                    note: "active=false 라 전송하지 않고 오프라인 판정만 했다.".to_owned(),
+                    note: "active=false so nothing was sent: offline analysis only.".to_owned(),
                     issue: None,
                 });
             }
