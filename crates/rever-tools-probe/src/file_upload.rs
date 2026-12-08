@@ -512,9 +512,12 @@ impl Tool for FileUploadProbe {
             }
 
             // Active: re-send the bypass variants through `send`, which carries the
-            // same loopback / lab capture-not-send fence as cors / noauth.
+            // same loopback / lab capture-not-send fence as cors / noauth. They
+            // get past a filter, so they go out only while one may exist: once the
+            // captured upload itself was a dangerous file the server accepted and
+            // whose path it exposed, there is nothing left to bypass.
             let mut outcomes: Vec<VariantOutcome> = Vec::new();
-            if want_active && !boundary_missing(&body) {
+            if want_active && !offline_ok && !boundary_missing(&body) {
                 let boundary = extract_boundary(&body).unwrap_or_default();
                 let nonce = random_nonce();
                 let stem = format!("{}{nonce}", filename_stem(&filename));
