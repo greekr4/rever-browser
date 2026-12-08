@@ -4804,8 +4804,18 @@ impl Browser {
         }
         let was_running = self.redteam_running;
         self.redteam_running = scan.running();
-        // Follow the activity log's newest line while the scan streams.
-        if self.redteam_running {
+        // Follow the activity log's newest line only for a reader who is at its
+        // end; once they scroll up they keep their place and new lines never
+        // yank them down (standard terminal scroll-lock). The offset and extent
+        // are from the last painted frame, before this pump's new lines are laid
+        // out, so content growth is not mistaken for a scroll-up and a real
+        // scroll-up is not ignored.
+        if self.redteam_running
+            && shows_end(
+                self.redteam_log_scroll.offset().y.into(),
+                self.redteam_log_scroll.max_offset().height.into(),
+            )
+        {
             self.redteam_log_scroll.scroll_to_bottom();
         }
         // A finished scan lands its report in the report window — after the

@@ -583,16 +583,9 @@ impl Browser {
         }
         let log_open = self.redteam_log_open;
         let log_count = scan.map_or(0, |scan| scan.log.len());
-        // Terminal auto-follow: stay pinned to the newest line while the view is
-        // already at the bottom; once the user scrolls up, hold there until they
-        // scroll back down. The offset and extent read here were set in the prior
-        // paint, so a line appended this frame does not read as a scroll-up.
-        if log_open {
-            let h = &self.redteam_log_scroll;
-            if h.offset().y <= -h.max_offset().height + px(8.0) {
-                h.scroll_to_bottom();
-            }
-        }
+        // Auto-follow is decided when new lines arrive (see the scan pump in
+        // app.rs), never here: pinning on every repaint would fight the user's
+        // scroll, since the typing caret repaints continuously.
         let log_section = scan
             .filter(|scan| !scan.log.is_empty())
             .map(|_| {
