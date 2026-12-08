@@ -78,8 +78,10 @@ fn mmss(secs: u32) -> String {
 const SLASH_COL: f32 = 2.862;
 const SLASH_ROW: f32 = 7.632;
 /// Where the slash crosses, and the half-width of the cut (in the same pixels).
+/// Only the red REDTEAM word carries the cut; REVER stays whole so both words
+/// read cleanly (the wider cut on both had mangled the letters).
 const SLASH_C: f32 = 150.0;
-const SLASH_W: f32 = 6.0;
+const SLASH_W: f32 = 5.0;
 
 /// One banner row with the diagonal slash carved out of its glyphs: a `#` that
 /// falls inside the slash band becomes a space, so the cut reads as negative
@@ -111,21 +113,25 @@ fn banner(visible: usize) -> Div {
         .mb(px(2.0))
         .border_b_1()
         .border_color(rgb(CRT_FAINT));
+    // REVER stays whole so the word reads cleanly.
     for (i, line) in BANNER_R.iter().enumerate() {
         if i < visible {
             col = col.child(
                 div()
                     .whitespace_nowrap()
                     .text_color(rgb(CRT_GREEN))
-                    .child(slash_row(line, i)),
+                    .child(*line),
             );
         }
     }
+    // The diagonal slash crosses REDTEAM; its first row carries the vertical gap
+    // between the two words.
     for (i, line) in BANNER_RT.iter().enumerate() {
         if BANNER_R.len() + i < visible {
             col = col.child(
                 div()
                     .whitespace_nowrap()
+                    .when(i == 0, |row| row.mt(px(6.0)))
                     .text_color(rgb(CRT_VULN))
                     .child(slash_row(line, BANNER_R.len() + i)),
             );
@@ -493,11 +499,21 @@ impl Browser {
         let mut lines: Vec<AnyElement> = Vec::new();
         if let Some(scan) = scan {
             for line in &scan.log {
+                // A tool line whose text is a bare shell command reads with a `$`
+                // prompt; every other action reads with a `›`, like a CLI.
+                let is_cmd =
+                    matches!(line.kind, crate::scan::LineKind::Tool) && line.text.starts_with("$ ");
                 let (glyph, color) = match line.kind {
                     crate::scan::LineKind::Phase => ("»", rgb(CRT_GREEN)),
+                    _ if is_cmd => ("$", rgb(CRT_GREEN)),
                     crate::scan::LineKind::Tool => ("›", rgb(CRT_INFO)),
-                    crate::scan::LineKind::Finding => ("✓", rgb(CRT_GREEN)),
+                    crate::scan::LineKind::Finding => ("+", rgb(CRT_GREEN)),
                     crate::scan::LineKind::Error => ("✕", rgb(CRT_VULN)),
+                };
+                let body = if is_cmd {
+                    line.text[2..].to_owned()
+                } else {
+                    line.text.clone()
                 };
                 let tag = line
                     .tab
@@ -534,11 +550,25 @@ impl Browser {
                                     _ => color,
                                 })
                                 .line_height(relative(1.4))
-                                .child(line.text.clone()),
+                                .child(body),
                         )
                         .into_any_element(),
                 );
             }
+            // A live, blinking prompt caret at the foot of the log.
+            lines.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().flex_none().text_color(rgb(CRT_GREEN)).child("$"))
+                    .child(div().text_color(rgb(CRT_GREEN)).child("█").with_animation(
+                        "redteam-cursor",
+                        Animation::new(Duration::from_millis(1060)).repeat(),
+                        |el, delta| el.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
+                    ))
+                    .into_any_element(),
+            );
         }
         let log_open = self.redteam_log_open;
         let log_count = scan.map_or(0, |scan| scan.log.len());

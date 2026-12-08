@@ -1794,6 +1794,16 @@ impl Browser {
                 .unwrap_or(Look { theme_mode, lang })
             })
         };
+        // The Red Team dialog is a fixed dark CRT skin, so its model chip is drawn
+        // dark whatever the app theme is; on a light theme it had read as faint
+        // grey on the black panel.
+        let scan_look: LookFn = {
+            let this = this.clone();
+            Rc::new(move |cx| Look {
+                theme_mode: ThemeMode::Dark,
+                lang: this.read_with(cx, |this, _| this.lang).unwrap_or(lang),
+            })
+        };
         // shortcut: the approvals are not written to the audit log yet; connect
         // `ApprovalAuditStore` when the log's panel is ported.
         let permissions = Rc::new(RefCell::new(PermissionStore::new(ChatRules, |_| {})));
@@ -1962,12 +1972,7 @@ impl Browser {
             let host = Rc::new(PickerHost {
                 models: model_store.clone(),
             });
-            ModelPicker::new(
-                move |cx| scan_picker_props(&this, cx),
-                host,
-                look.clone(),
-                cx,
-            )
+            ModelPicker::new(move |cx| scan_picker_props(&this, cx), host, scan_look, cx)
         });
         cx.subscribe(
             &scan_model_picker,

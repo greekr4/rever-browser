@@ -505,6 +505,54 @@ fn finding_title(args: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// A `revb` tool call, said as a line of terminal activity: what the scan is
+/// doing, not the raw tool name (the log read as "Bash / browser_navigate"
+/// before). English, no em dash.
+fn tool_action(tool: &str, args: Option<&Value>) -> String {
+    let field = |key: &str| args.and_then(|a| a.get(key)).and_then(Value::as_str);
+    let target = field("url")
+        .or_else(|| field("path"))
+        .map(str::to_owned)
+        .or_else(|| field("param").map(|p| format!("param {p}")))
+        .or_else(|| field("requestId").map(|id| format!("req {id}")));
+    let with = |verb: &str| match &target {
+        Some(t) => format!("{verb} {t}"),
+        None => verb.to_owned(),
+    };
+    match tool {
+        "browser_navigate" => with("navigating"),
+        "browser_click" => with("clicking"),
+        "browser_type" | "browser_fill" => with("typing into"),
+        "browser_tabs" => "listing tabs".to_owned(),
+        "list_requests" => "listing captured requests".to_owned(),
+        "replay_request" => with("replaying"),
+        "raw_http" | "grpc_call" => with("sending a crafted request to"),
+        "security_inspect" => "inspecting the response".to_owned(),
+        "scan_secrets" => "scanning the response for secrets".to_owned(),
+        "finding_add" => "recording a finding".to_owned(),
+        "finding_list" => "reviewing the findings so far".to_owned(),
+        t if t.ends_with("_probe") || t.ends_with("_test") => {
+            let name = t.trim_end_matches("_probe").trim_end_matches("_test");
+            match &target {
+                Some(tg) => format!("probing {name} ({tg})"),
+                None => format!("probing {name}"),
+            }
+        }
+        other => with(&other.replace('_', " ")),
+    }
+}
+
+/// A bare shell command the worker ran itself, trimmed to one short line so the
+/// log shows `$ <command>` instead of a blank "Bash".
+fn shell_summary(command: &str) -> String {
+    let one = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > 60 {
+        format!("{}...", one.chars().take(57).collect::<String>())
+    } else {
+        one
+    }
+}
+
 /// Whether a `finding_add` result shows the store actually saved a new finding.
 /// A real save returns a JSON object carrying the new finding's `"id"`; the
 /// dedup and noise gates return a plain `not saved: …` string, and a validation
@@ -1905,8 +1953,15 @@ impl ScanRun {
                         .get("command")
                         .and_then(Value::as_str)
                         .map_or_else(Vec::new, own_cli_calls);
-                    let shown = calls.first().map_or(name.clone(), |(tool, _)| tool.clone());
-                    self.log(LineKind::Tool, shown, turn.label.clone());
+                    let text = match calls.first() {
+                        Some((tool, args)) => tool_action(tool, args.as_ref()),
+                        None => input
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .map(|cmd| format!("$ {}", shell_summary(cmd)))
+                            .unwrap_or_else(|| name.clone()),
+                    };
+                    self.log(LineKind::Tool, text, turn.label.clone());
                     // The command only *asks* to record a finding; it is tallied
                     // and shown as a finding when its result confirms the store
                     // saved it (see the ToolResult arm). Counting the firing is
