@@ -209,24 +209,32 @@ pub struct Probe {
     pub severity: &'static str,
 }
 
-/// The names of the parameters in a request body: the keys of a JSON object, the
-/// fields of a form, or of a multipart form.
+/// The names of the parameters in a request body: the keys of a JSON object, or
+/// the fields of a form. A multipart body has no field a probe can mark (they
+/// rewrite `name=value` pairs), and a body of any other kind has no fields.
 fn body_params(body: &str) -> Vec<String> {
     if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(body) {
         return fields.into_iter().map(|(key, _)| key).collect();
     }
-    // ` form-data; name="x"`: the space tells a field's name from its `filename=`.
-    if body.contains(" name=\"") {
-        return body
-            .split(" name=\"")
-            .skip(1)
-            .filter_map(|after| after.split('"').next().map(str::to_owned))
-            .collect();
+    if body.starts_with("--") && body.contains("Content-Disposition: form-data") {
+        return Vec::new();
     }
     body.split('&')
-        .filter(|pair| !pair.is_empty())
-        .filter_map(|pair| pair.split('=').next().map(str::to_owned))
+        .filter_map(|pair| pair.split('=').next())
+        .filter(|name| is_field_name(name))
+        .map(str::to_owned)
         .collect()
+}
+
+/// Whether `name` can be the name of a form field: a token written with the
+/// characters a field name is written with. A fragment of a body that is not a
+/// form (an XML prolog, a sentence, a JSON array) is not one.
+fn is_field_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-[]%~+$!'()*,;".contains(&byte))
 }
 
 /// The probes a machine can run for one endpoint, each once: the checks whose tool
@@ -3040,12 +3048,31 @@ mod tests {
         );
         assert!(form.iter().any(|probe| probe.tool == "idor_probe"));
         assert_eq!(form[3].args, json!({ "requestId": "r3", "param": "note" }));
+    }
+
+    #[test]
+    fn body_parameters_come_from_a_json_object_or_a_form_and_nothing_else() {
         assert_eq!(
-            body_params(
-                "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx\r\n--b--"
-            ),
-            ["file"]
+            body_params(r#"{"username":"a","password":"b"}"#),
+            ["username", "password"]
         );
+        assert_eq!(body_params("note=hi&status=open"), ["note", "status"]);
+        // No value yet, a bracketed name and an encoded one are still fields.
+        assert_eq!(
+            body_params("token=&filter[name]=x&user%20name=y"),
+            ["token", "filter[name]", "user%20name"]
+        );
+        // A multipart part is no slot a probe can mark: six probes of a file
+        // part either refused or appended their payload past the last boundary.
+        assert!(body_params(
+            "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx\r\n--b--"
+        )
+        .is_empty());
+        // Bodies that are not a form: six probes of an XML body each sent their
+        // payloads into the declaration.
+        assert!(body_params("<?xml version=\"1.0\"?><root><note>hello</note></root>").is_empty());
+        assert!(body_params("[{\"a\":1}]").is_empty());
+        assert!(body_params("hello world").is_empty());
     }
 
     #[test]
