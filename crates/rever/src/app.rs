@@ -732,6 +732,60 @@ pub(crate) struct ChatLine {
     pub tool: Option<bool>,
 }
 
+/// A message typed while a turn was running, waiting its turn. The queue is sent in
+/// order as each turn finishes; "지금 보내기" sends one at once.
+#[derive(Clone)]
+pub(crate) struct QueuedMessage {
+    /// Stable across edits and reorders, so a row keeps its identity.
+    pub id: u64,
+    pub text: String,
+    /// Images attached to the message. Empty for now: the composer has no attach path
+    /// yet, so the thumbnail and count only draw once something fills this.
+    pub images: Vec<std::path::PathBuf>,
+}
+
+/// Append `text` to the queue under a fresh id, and return that id.
+fn queue_push(queue: &mut Vec<QueuedMessage>, seq: &mut u64, text: String) -> u64 {
+    let id = *seq;
+    *seq += 1;
+    queue.push(QueuedMessage {
+        id,
+        text,
+        images: Vec::new(),
+    });
+    id
+}
+
+/// Remove and return the front message (the next one to auto-send), if any.
+fn queue_pop_front(queue: &mut Vec<QueuedMessage>) -> Option<QueuedMessage> {
+    (!queue.is_empty()).then(|| queue.remove(0))
+}
+
+/// Remove and return the message with `id`, leaving the rest in order.
+fn queue_take(queue: &mut Vec<QueuedMessage>, id: u64) -> Option<QueuedMessage> {
+    let at = queue.iter().position(|m| m.id == id)?;
+    Some(queue.remove(at))
+}
+
+/// Move the dragged message so it sits where `target` is now, keeping the others in
+/// order. A no-op when either id is gone or they are the same.
+fn queue_reorder(queue: &mut [QueuedMessage], dragged: u64, target: u64) {
+    if dragged == target {
+        return;
+    }
+    let (Some(from), Some(to)) = (
+        queue.iter().position(|m| m.id == dragged),
+        queue.iter().position(|m| m.id == target),
+    ) else {
+        return;
+    };
+    if from < to {
+        queue[from..=to].rotate_left(1);
+    } else {
+        queue[to..=from].rotate_right(1);
+    }
+}
+
 /// How much of the reply being written is on screen: chat line `line`, its first
 /// `chars` characters out of the `total` seen so far, drawn at `per_second` since `at`.
 #[derive(Clone, Copy)]
@@ -1129,6 +1183,13 @@ pub(crate) struct Browser {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub chat: Vec<ChatLine>,
+    /// Messages typed while a turn was running, oldest first. Flushed in order as each
+    /// turn ends; "지금 보내기" sends one immediately.
+    pub(crate) chat_queue: Vec<QueuedMessage>,
+    /// The next queue id to hand out.
+    chat_queue_seq: u64,
+    /// The queued row being edited in place, if any.
+    pub(crate) editing_queue_id: Option<u64>,
     pub open_panel: Option<&'static str>,
     /// Where the page was laid out last, in window coordinates. Written during paint.
     pub page_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -2087,6 +2148,9 @@ impl Browser {
             proxy_button,
             window_label,
             chat,
+            chat_queue: Vec::new(),
+            chat_queue_seq: 0,
+            editing_queue_id: None,
             open_panel,
             page_bounds: Rc::new(Cell::new(Bounds::default())),
             stores,
@@ -4171,8 +4235,21 @@ impl Browser {
 
     pub fn send_chat(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = text.trim();
-        // One turn at a time, as the Electron composer does while a turn is streaming.
-        if text.is_empty() || self.agent_busy {
+        if text.is_empty() {
+            return;
+        }
+        // One turn at a time: while a turn streams, Enter queues the message instead of
+        // starting a second turn. It flushes in order as each turn ends.
+        if self.agent_busy {
+            queue_push(
+                &mut self.chat_queue,
+                &mut self.chat_queue_seq,
+                text.to_owned(),
+            );
+            self.views
+                .composer
+                .update(cx, |input, cx| input.set_text("", cx));
+            cx.notify();
             return;
         }
         self.chat.push(ChatLine {
@@ -4197,6 +4274,85 @@ impl Browser {
             self.turn_failed(&error);
         }
         self.save_conversation();
+        cx.notify();
+    }
+
+    /// Send the queued message with `id` right now, even while a turn streams. The
+    /// running turn is stopped first (its session's history is replayed into the next
+    /// one), so this is an interrupt-and-inject, not a second concurrent turn.
+    pub(crate) fn send_queued_now(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(message) = queue_take(&mut self.chat_queue, id) else {
+            return;
+        };
+        if self.editing_queue_id == Some(id) {
+            self.editing_queue_id = None;
+        }
+        if self.agent_busy {
+            self.stop_chat(cx);
+        }
+        self.send_chat(&message.text, cx);
+    }
+
+    /// Flush the front queued message as the next turn, once the running one has ended.
+    fn send_next_queued(&mut self, cx: &mut Context<Self>) {
+        if self.agent_busy {
+            return;
+        }
+        if let Some(message) = queue_pop_front(&mut self.chat_queue) {
+            if self.editing_queue_id == Some(message.id) {
+                self.editing_queue_id = None;
+            }
+            self.send_chat(&message.text, cx);
+        }
+    }
+
+    /// Drop the queued message with `id`; the rest keep their order.
+    pub(crate) fn remove_queued(&mut self, id: u64, cx: &mut Context<Self>) {
+        if queue_take(&mut self.chat_queue, id).is_some() {
+            if self.editing_queue_id == Some(id) {
+                self.editing_queue_id = None;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Open the queued row `id` for editing, seeding the shared editor with its text.
+    pub(crate) fn start_queue_edit(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .chat_queue
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| m.text.clone())
+        else {
+            return;
+        };
+        self.editing_queue_id = Some(id);
+        self.views
+            .queue_editor
+            .update(cx, |input, cx| input.set_text(text, cx));
+        cx.notify();
+    }
+
+    /// Write the editor's text back into the row being edited and close the editor.
+    pub(crate) fn commit_queue_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.editing_queue_id.take() else {
+            return;
+        };
+        let text = self.views.queue_editor.read(cx).text().trim().to_owned();
+        if let Some(message) = self.chat_queue.iter_mut().find(|m| m.id == id) {
+            if text.is_empty() {
+                // An edit cleared to nothing removes the row, as it does in the composer.
+                queue_take(&mut self.chat_queue, id);
+            } else {
+                message.text = text;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Move the dragged queued row so it lands where `target` sits now.
+    pub(crate) fn reorder_queue(&mut self, dragged: u64, target: u64, cx: &mut Context<Self>) {
+        queue_reorder(&mut self.chat_queue, dragged, target);
         cx.notify();
     }
 
@@ -4897,6 +5053,8 @@ impl Browser {
             return;
         }
         self.chat.clear();
+        self.chat_queue.clear();
+        self.editing_queue_id = None;
         self.forget_agent();
         self.conversation_id = fresh_conversation_id();
         cx.notify();
@@ -4917,6 +5075,8 @@ impl Browser {
             return;
         };
         self.chat = messages_to_lines(&saved.messages);
+        self.chat_queue.clear();
+        self.editing_queue_id = None;
         self.conversation_id = saved.id.clone();
         self.forget_agent();
         self.chat_scroll.scroll_to_bottom();
@@ -5383,6 +5543,9 @@ impl Browser {
         // The reply is kept once it is whole, not at every streamed piece.
         if turn_ended && !self.redteam_running {
             self.save_conversation();
+            // The turn that just ended frees the agent: send the next queued message, if
+            // any. One at a time — its own Done pumps the one after it.
+            self.send_next_queued(cx);
         }
     }
 
@@ -5653,6 +5816,71 @@ mod tests {
     use super::*;
 
     const LONG: Duration = Duration::from_secs(3600);
+
+    fn queue_of(texts: &[&str]) -> (Vec<QueuedMessage>, u64) {
+        let mut queue = Vec::new();
+        let mut seq = 0;
+        for text in texts {
+            queue_push(&mut queue, &mut seq, (*text).to_owned());
+        }
+        (queue, seq)
+    }
+
+    fn texts(queue: &[QueuedMessage]) -> Vec<&str> {
+        queue.iter().map(|m| m.text.as_str()).collect()
+    }
+
+    #[test]
+    fn queue_push_hands_out_distinct_rising_ids() {
+        let (queue, seq) = queue_of(&["a", "b", "c"]);
+        assert_eq!(seq, 3);
+        assert_eq!(texts(&queue), ["a", "b", "c"]);
+        let ids: Vec<u64> = queue.iter().map(|m| m.id).collect();
+        assert_eq!(ids, [0, 1, 2]);
+    }
+
+    #[test]
+    fn queue_pops_front_in_enqueue_order() {
+        let (mut queue, _) = queue_of(&["first", "second"]);
+        assert_eq!(queue_pop_front(&mut queue).unwrap().text, "first");
+        assert_eq!(queue_pop_front(&mut queue).unwrap().text, "second");
+        assert!(queue_pop_front(&mut queue).is_none());
+    }
+
+    #[test]
+    fn send_now_takes_the_named_item_and_leaves_order() {
+        let (mut queue, _) = queue_of(&["a", "b", "c"]);
+        let b = queue[1].id;
+        assert_eq!(queue_take(&mut queue, b).unwrap().text, "b");
+        assert_eq!(texts(&queue), ["a", "c"]);
+        // A second take of the same id finds nothing.
+        assert!(queue_take(&mut queue, b).is_none());
+    }
+
+    #[test]
+    fn reorder_moves_an_item_down_keeping_the_rest() {
+        let (mut queue, _) = queue_of(&["a", "b", "c", "d"]);
+        let (a, c) = (queue[0].id, queue[2].id);
+        queue_reorder(&mut queue, a, c);
+        assert_eq!(texts(&queue), ["b", "c", "a", "d"]);
+    }
+
+    #[test]
+    fn reorder_moves_an_item_up_keeping_the_rest() {
+        let (mut queue, _) = queue_of(&["a", "b", "c", "d"]);
+        let (b, d) = (queue[1].id, queue[3].id);
+        queue_reorder(&mut queue, d, b);
+        assert_eq!(texts(&queue), ["a", "d", "b", "c"]);
+    }
+
+    #[test]
+    fn reorder_is_a_no_op_for_missing_or_equal_ids() {
+        let (mut queue, _) = queue_of(&["a", "b"]);
+        let a = queue[0].id;
+        queue_reorder(&mut queue, a, a);
+        queue_reorder(&mut queue, a, 999);
+        assert_eq!(texts(&queue), ["a", "b"]);
+    }
 
     #[test]
     fn tool_descriptions_do_not_mention_electron() {

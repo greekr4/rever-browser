@@ -128,6 +128,8 @@ impl Stores {
 pub(crate) struct Views {
     pub address: Entity<TextInput>,
     pub composer: Entity<TextArea>,
+    /// Shared editor for the queued message being changed in place.
+    pub queue_editor: Entity<TextArea>,
     /// The target-URL field of the Red Team dialog.
     pub redteam_target: Entity<TextInput>,
     /// The page-budget field of the Red Team dialog.
@@ -168,6 +170,12 @@ impl Views {
         let composer = cx.new(|cx| TextArea::message(lang.t("chat.placeholder"), cx));
         cx.subscribe(&composer, |this, _, event: &Submitted, cx| {
             this.send_chat(&event.0, cx)
+        })
+        .detach();
+        // Enter in a queued row's editor commits the edit in place.
+        let queue_editor = cx.new(|cx| TextArea::message(lang.t("chat.placeholder"), cx));
+        cx.subscribe(&queue_editor, |this, _, _: &Submitted, cx| {
+            this.commit_queue_edit(cx)
         })
         .detach();
         let redteam_target = cx.new(|cx| TextInput::new(lang.t("scan.bar.placeholder"), cx));
@@ -296,6 +304,7 @@ impl Views {
         Self {
             address,
             composer,
+            queue_editor,
             redteam_target,
             redteam_pages,
             traffic,

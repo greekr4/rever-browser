@@ -112,6 +112,8 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "Type a message…",
         "메시지를 입력하세요…",
     ),
+    ("chat.queue.sendNow", "Send now", "지금 보내기"),
+    ("chat.queue.waiting", "Queued", "대기 중"),
     (
         "chat.refused",
         "This request was flagged by the model provider’s safety policy, so the agent stopped and did not run it. Rephrasing with clear context about your authorized task may help; otherwise this request cannot proceed.",
