@@ -10,7 +10,7 @@
 
 use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, DragMoveEvent, FontWeight, Hsla,
-    MouseButton, MouseDownEvent, div, prelude::*, px, relative, rgb,
+    MouseButton, MouseDownEvent, ScrollWheelEvent, div, prelude::*, px, relative, rgb,
 };
 use std::time::Duration;
 
@@ -597,6 +597,19 @@ impl Browser {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.redteam_log_scroll)
+                    // The user's own scroll latches auto-follow off (any upward
+                    // move) or back on (reaching the bottom). The scan pump then
+                    // only pins while that latch is set, so it never fights a
+                    // reader who scrolled up.
+                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, _| {
+                        let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
+                        this.redteam_log_stick = crate::app::stick_after_scroll(
+                            this.redteam_log_scroll.offset().y.into(),
+                            this.redteam_log_scroll.max_offset().height.into(),
+                            dy,
+                            this.redteam_log_stick,
+                        );
+                    }))
                     .p(px(8.0))
                     .rounded(px(6.0))
                     .bg(rgb(CRT_PANEL))
@@ -700,9 +713,18 @@ impl Browser {
                     .flex_col()
                     .gap(px(10.0))
                     .p(px(12.0))
-                    .child(banner_el)
-                    .child(top)
-                    .children(actions)
+                    // Fixed header: the banner and the config rows keep their
+                    // size and never scroll; only the activity log below scrolls.
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(banner_el)
+                            .child(top)
+                            .children(actions),
+                    )
                     .children(log_section),
             )
             // Bottom-right corner: drag to resize the width; the height is fixed.

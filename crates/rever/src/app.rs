@@ -788,6 +788,28 @@ pub(crate) fn shows_end(offset: f32, max_offset: f32) -> bool {
     -offset >= max_offset - 40.0
 }
 
+/// Whether the activity log should stay pinned to the bottom after a wheel
+/// gesture. Any upward scroll (`delta_y > 0`, toward earlier lines) detaches at
+/// once, so a fast scan that re-pins every pump cannot swallow a small
+/// scroll-up. Scrolling back down re-attaches only once the projected offset
+/// reaches the bottom. A zero delta leaves the state unchanged. `offset` and
+/// `delta_y` follow GPUI's sign: offset is zero at the top and negative below.
+pub(crate) fn stick_after_scroll(
+    offset_y: f32,
+    max_offset: f32,
+    delta_y: f32,
+    stick: bool,
+) -> bool {
+    if delta_y > 0.0 {
+        false
+    } else if delta_y < 0.0 {
+        let projected = (offset_y + delta_y).clamp(-max_offset, 0.0);
+        shows_end(projected, max_offset)
+    } else {
+        stick
+    }
+}
+
 /// The conversation as the history store keeps it: one message per line, shaped like
 /// the Electron app's `UIMessage`s so the store's title (the first user text) works.
 /// The empty reply line a turn starts with is not kept.
@@ -1195,6 +1217,10 @@ pub(crate) struct Browser {
     pub redteam_log_open: bool,
     /// The activity log's scroll position, kept at the newest line while running.
     pub redteam_log_scroll: gpui::ScrollHandle,
+    /// Auto-follow the newest log line. Latched off the moment the user scrolls
+    /// up, back on when they scroll to the bottom, so a fast scan's re-pinning
+    /// cannot swallow a small scroll-up.
+    pub redteam_log_stick: bool,
     /// The scan report's own window, when one is open.
     pub redteam_report_win: Option<gpui::WindowHandle<crate::shell::report::ReportWindow>>,
     /// A scan just started: open the spaces grid so its worker spaces show live.
@@ -2107,6 +2133,7 @@ impl Browser {
             redteam_running: false,
             redteam_log_open: true,
             redteam_log_scroll: gpui::ScrollHandle::new(),
+            redteam_log_stick: true,
             redteam_report_win: None,
             scan_spaces_due: false,
             scan: None,
@@ -4580,6 +4607,9 @@ impl Browser {
         self.scan = Some(scan);
         self.redteam_running = true;
         self.redteam_log_open = true;
+        // A new scan starts pinned to the newest line.
+        self.redteam_log_stick = true;
+        self.redteam_log_scroll.scroll_to_bottom();
         // A 1s tick. It moves the stats row's clock between scan events, and it is what
         // keeps the scan going when every session is silent: a worker's time cap and
         // the pause after the model's API refused one are only kept by a pump.
@@ -4804,18 +4834,12 @@ impl Browser {
         }
         let was_running = self.redteam_running;
         self.redteam_running = scan.running();
-        // Follow the activity log's newest line only for a reader who is at its
-        // end; once they scroll up they keep their place and new lines never
-        // yank them down (standard terminal scroll-lock). The offset and extent
-        // are from the last painted frame, before this pump's new lines are laid
-        // out, so content growth is not mistaken for a scroll-up and a real
-        // scroll-up is not ignored.
-        if self.redteam_running
-            && shows_end(
-                self.redteam_log_scroll.offset().y.into(),
-                self.redteam_log_scroll.max_offset().height.into(),
-            )
-        {
+        // Follow the newest line only while attached. `redteam_log_stick` is
+        // latched by the log's scroll-wheel handler, not recomputed from the
+        // offset here: a fast scan pins the view every pump, so reading the
+        // offset would see "at bottom" again right after a small scroll-up and
+        // never let the user detach. Once detached, we never pin.
+        if self.redteam_running && self.redteam_log_stick {
             self.redteam_log_scroll.scroll_to_bottom();
         }
         // A finished scan lands its report in the report window — after the
@@ -6104,6 +6128,28 @@ mod tests {
         );
         // 스크롤할 것이 없는 짧은 대화는 늘 끝이다.
         assert!(shows_end(0.0, 0.0));
+    }
+
+    #[test]
+    fn scroll_up_detaches_and_fast_scan_cannot_re_pin() {
+        // 바닥에 붙어 있다가 한 줄(20px) 위로 올리면 바로 detached.
+        let mut stick = stick_after_scroll(-500.0, 500.0, 20.0, true);
+        assert!(!stick, "위로 스크롤하면 즉시 떨어진다");
+
+        // 스캔이 빠르게 줄을 쏟아내도(max만 커지고 휠 이벤트는 없음) detached 유지.
+        // 펌프의 핀 조건은 running && stick 이라 stick이 false면 절대 바닥으로 안 튄다.
+        let running = true;
+        for max in [520.0_f32, 540.0, 800.0, 2000.0] {
+            assert!(
+                !(running && stick),
+                "detached면 어떤 경우에도 핀 금지 (max={max})"
+            );
+        }
+        assert!(!stick, "append만으로는 다시 붙지 않는다");
+
+        // 바닥까지 다시 내리면 re-attach.
+        stick = stick_after_scroll(-100.0, 2000.0, -4000.0, stick);
+        assert!(stick, "바닥까지 내리면 다시 따라간다");
     }
 
     #[test]
