@@ -239,6 +239,7 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("nosqli_probe", PROBE),
     ("idor_probe", PROBE),
     ("cors_probe", PROBE),
+    ("csrf_probe", PROBE),
     ("jwt_probe", PROBE),
     ("noauth_probe", PROBE),
     ("race_probe", PROBE),
@@ -535,8 +536,9 @@ mod tests {
     /// an error or does nothing here, so offering it only burns the agent's
     /// turns. They stay registered for external clients.
     /// Tools this build adds: the TypeScript app never had them.
-    const ADDED_IN_RUST: [&str; 9] = [
+    const ADDED_IN_RUST: [&str; 10] = [
         "cors_probe",
+        "csrf_probe",
         "jwt_probe",
         "graphql_probe",
         "oauth_probe",
@@ -669,11 +671,11 @@ mod tests {
     }
 
     #[test]
-    fn browse_82_reverse_114_probe_58_within_budget_120() {
+    fn browse_82_reverse_114_probe_59_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
         assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 82);
         assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 114);
-        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 58);
+        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 59);
         for profile in TOOL_PROFILES {
             assert_eq!(assert_profile_budget(profile), Ok(()));
         }

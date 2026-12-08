@@ -248,6 +248,10 @@ fn request_has_jwt(url: &str, body: Option<&str>, authorization: Option<&str>) -
     contains_jwt(url) || body.is_some_and(contains_jwt) || authorization.is_some_and(contains_jwt)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one capture-derived relevance signal per narrow probe (cors/jwt/graphql/csrf); grouping them into a struct would only move the same fields"
+)]
 pub fn probes_for(
     endpoint: &str,
     method: &str,
@@ -257,6 +261,7 @@ pub fn probes_for(
     cors_relevant: bool,
     authorization: Option<&str>,
     graphql_relevant: bool,
+    csrf_relevant: bool,
 ) -> Vec<Probe> {
     let mut probes = Vec::new();
     let mut add = |tool: &'static str, args: Value, check: &'static str| {
@@ -311,6 +316,11 @@ pub fn probes_for(
     // reads stay clear. Matched on the body shape (headers are not passed here).
     if rever_tools_probe::is_multipart_file_upload(method, body) {
         add("file_upload_probe", with(None), "file_upload");
+    }
+    // Only state-changing form requests that carry cookies, so cookie-less reads
+    // and JSON APIs (CSRF-resistant) stay clear and the invariant tests hold.
+    if csrf_relevant {
+        add("csrf_probe", with(None), "csrf");
     }
     let query = query_pairs(url)
         .into_iter()
@@ -560,6 +570,13 @@ pub struct CapturedRequest {
     /// The `Authorization` header value, for spotting a Bearer JWT the URL and
     /// body cannot show.
     pub authorization: Option<String>,
+    /// Whether the request carried a `Cookie` header — the ambient session that
+    /// makes a state-changing request forgeable, so `csrf_probe` attaches only
+    /// where there is a session to ride.
+    pub has_cookie: bool,
+    /// The request's `Content-Type`, for telling a browser form (CSRF-prone) from
+    /// a JSON API (CSRF-resistant by its preflight).
+    pub content_type: Option<String>,
 }
 
 impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
@@ -581,6 +598,17 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
                 headers
                     .iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, value)| value.clone())
+            }),
+            has_cookie: request.request_headers.as_ref().is_some_and(|headers| {
+                headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            }),
+            content_type: request.request_headers.as_ref().and_then(|headers| {
+                headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
                     .map(|(_, value)| value.clone())
             }),
         }
@@ -780,6 +808,12 @@ const CHECKS: &[VulnCheck] = &[
         severity: "high",
         check: "host_header_probe({ requestId }) 를 1회 실행한다. 캡처 응답에서 요청 호스트가 Location/절대 URL/재설정 링크로 반영되는지 보고, loopback/lab 에서는 X-Forwarded-Host: evil.example 와 Host: evil.example 변형을 raw 소켓으로 1회씩 재생한다. 공격자 호스트가 비밀번호 재설정류 URL 로 반영되면 리셋 링크 포이즈닝(high), 일반 반영이면 medium 로 finding_add 한다.",
     },
+    VulnCheck {
+        id: "csrf",
+        owasp: "WSTG-SESS:CSRF",
+        severity: "medium",
+        check: "쿠키를 싣는 상태 변경 폼 요청(POST/PUT/PATCH/DELETE 이고 본문이 urlencoded/multipart)이면 csrf_probe({ requestId }) 를 1회 실행한다. 캡처 요청과 Set-Cookie 응답을 오프라인으로 읽어 anti-CSRF 토큰 부재(body/query 의 csrf/xsrf/_token/authenticity_token 필드나 X-CSRF-Token 헤더가 없음)와 세션 쿠키의 SameSite(Strict 면 방어되어 보고 안 함, Lax 면 크로스사이트 POST 가 막혀 low, None 이나 누락이면 심각도 상승)를 판정한다. 이어서 loopback/lab 에서만 크로스사이트 Origin 에 Referer 없이 1회 재생해 서버가 여전히 2xx 로 응답하면 Origin/Referer 미검증으로 CSRF 확정(vulnerable:true, medium/high). 캡처되지 않으면 candidate 로 두고 (endpoint) 로 중복 제거한다. CSRF 기법은 Claude-BugHunter(CC-BY-4.0)에서 가져왔다.",
+    },
 ];
 
 /// Whether an endpoint looks auth / reset-related by its path: the narrow matcher
@@ -963,7 +997,7 @@ fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-const MACHINE_CHECKS: [&str; 16] = [
+const MACHINE_CHECKS: [&str; 17] = [
     "broken_auth",
     "idor",
     "xss",
@@ -991,6 +1025,9 @@ const MACHINE_CHECKS: [&str; 16] = [
     // file_upload_probe is deterministic (offline type classification + a fixed,
     // capped set of bypass re-sends), so the machine runs it, not a model.
     "file_upload",
+    // csrf_probe is deterministic (offline token/SameSite read plus one gated
+    // confirm send), so the machine runs it, not a model.
+    "csrf",
 ];
 
 /// Whether an endpoint has a check that needs judgement (a file path, a URL or a
@@ -2159,6 +2196,16 @@ impl ScanRun {
                         .first()
                         .and_then(|request| request.authorization.as_deref());
                     let graphql_relevant = rever_tools_probe::is_graphql_endpoint(url, body);
+                    let csrf_relevant =
+                        captures_of(method, url, captured)
+                            .first()
+                            .is_some_and(|request| {
+                                rever_tools_probe::is_csrf_candidate(
+                                    method,
+                                    request.content_type.as_deref(),
+                                    request.has_cookie,
+                                )
+                            });
                     let from = all.len();
                     all.extend(probes_for(
                         endpoint,
@@ -2169,6 +2216,7 @@ impl ScanRun {
                         cors_relevant,
                         authorization,
                         graphql_relevant,
+                        csrf_relevant,
                     ));
                     ProbePlan {
                         endpoint: endpoint.clone(),
@@ -2329,6 +2377,8 @@ mod tests {
             body: None,
             response_acao: None,
             authorization: None,
+            has_cookie: false,
+            content_type: None,
         }
     }
 
@@ -2450,6 +2500,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         // No body, so nothing to inject a template into; a cache-busting name is no parameter.
         assert_eq!(
@@ -2479,6 +2530,7 @@ mod tests {
             Some(r#"{"username":"a","password":"b"}"#),
             false,
             None,
+            false,
             false,
         );
         assert_eq!(
@@ -2511,6 +2563,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         assert!(form.iter().any(|probe| probe.tool == "idor_probe"));
         assert_eq!(form[3].args, json!({ "requestId": "r3", "param": "note" }));
@@ -2536,6 +2589,7 @@ mod tests {
             true,
             None,
             false,
+            false,
         );
         assert!(has("cors_probe", &with_cors));
 
@@ -2549,6 +2603,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
         );
         assert!(!has("cors_probe", &no_cors));
@@ -2570,6 +2625,7 @@ mod tests {
             false,
             Some(&format!("Bearer {jwt}")),
             false,
+            false,
         );
         assert!(has("jwt_probe", &bearer));
         // A token in the URL (an access_token query) is caught too.
@@ -2582,6 +2638,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         assert!(has("jwt_probe", &in_url));
         // A token in the body is caught.
@@ -2593,6 +2650,7 @@ mod tests {
             Some(&format!("{{\"token\":\"{jwt}\"}}")),
             false,
             None,
+            false,
             false,
         );
         assert!(has("jwt_probe", &in_body));
@@ -2607,6 +2665,7 @@ mod tests {
             None,
             false,
             Some("Basic dXNlcjpwYXNz"),
+            false,
             false,
         );
         assert!(!has("jwt_probe", &none));
@@ -2629,6 +2688,7 @@ mod tests {
                 "http://a.test/graphql",
                 Some(r#"{"query":"{ me { id } }"}"#),
             ),
+            false,
         );
         assert!(has("graphql_probe", &gql));
         // A plain REST endpoint with the same shape: no graphql_probe, and the
@@ -2645,6 +2705,7 @@ mod tests {
                 "http://a.test/api/login",
                 Some(r#"{"username":"a","password":"b"}"#),
             ),
+            false,
         );
         assert!(!has("graphql_probe", &rest));
         // graphql is not in checks_for and is a machine check, so a bare GraphQL
@@ -2655,7 +2716,9 @@ mod tests {
     #[test]
     fn oauth_probe_attaches_only_to_an_oauth_endpoint() {
         let authorize = "http://a.test/oauth/authorize?response_type=code&client_id=a&redirect_uri=http://app/cb";
-        let probes = probes_for(authorize, "GET", authorize, "r1", None, false, None, false);
+        let probes = probes_for(
+            authorize, "GET", authorize, "r1", None, false, None, false, false,
+        );
         assert!(
             probes
                 .iter()
@@ -2675,6 +2738,7 @@ mod tests {
                 false,
                 None,
                 false,
+                false,
             )
             .iter()
             .any(|probe| probe.tool == "oauth_probe")
@@ -2682,7 +2746,7 @@ mod tests {
         // A plain endpoint does not, keeping the narrow-matcher invariants green.
         let plain = "http://a.test/api/items?q=1";
         assert!(
-            probes_for(plain, "GET", plain, "r3", None, false, None, false)
+            probes_for(plain, "GET", plain, "r3", None, false, None, false, false)
                 .iter()
                 .all(|probe| probe.tool != "oauth_probe")
         );
@@ -2704,6 +2768,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         let race: Vec<_> = redeem
             .iter()
@@ -2722,6 +2787,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         assert!(transfer.iter().any(|probe| probe.tool == "race_probe"));
         // A plain POST and a GET on a sensitive path do NOT get race_probe.
@@ -2734,6 +2800,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         assert!(!login.iter().any(|probe| probe.tool == "race_probe"));
         let get = probes_for(
@@ -2744,6 +2811,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
         );
         assert!(!get.iter().any(|probe| probe.tool == "race_probe"));
@@ -2765,6 +2833,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         let open_redirect: Vec<&Value> = probes
             .iter()
@@ -2785,6 +2854,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         assert!(form.iter().any(|probe| probe.tool == "open_redirect_probe"
             && probe.args == json!({ "requestId": "r2", "param": "return" })));
@@ -2797,6 +2867,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
         );
         assert!(none.iter().all(|probe| probe.tool != "open_redirect_probe"));
@@ -2838,6 +2909,7 @@ mod tests {
                     None,
                     false,
                     None,
+                    false,
                     false
                 )
                 .iter()
@@ -2858,6 +2930,7 @@ mod tests {
                 None,
                 false,
                 None,
+                false,
                 false
             )
             .iter()
@@ -2889,6 +2962,7 @@ mod tests {
                 Some(&upload),
                 false,
                 None,
+                false,
                 false
             )
             .iter()
@@ -2904,6 +2978,7 @@ mod tests {
                 Some("name=a&avatar=b"),
                 false,
                 None,
+                false,
                 false
             )
             .iter()
@@ -2919,6 +2994,7 @@ mod tests {
                 None,
                 false,
                 None,
+                false,
                 false
             )
             .iter()
@@ -2928,6 +3004,72 @@ mod tests {
         // body), so attaching it does not change needs_model_probe.
         assert!(MACHINE_CHECKS.contains(&"file_upload"));
         assert!(!needs_model_probe("GET", "http://a.test/api/orders?id=1"));
+    }
+
+    #[test]
+    fn csrf_probe_attaches_only_to_cookie_bearing_state_changing_form_requests() {
+        let has = |tool: &str, probes: &[Probe]| probes.iter().any(|p| p.tool == tool);
+
+        // A state-changing form POST that carries cookies: csrf_probe attaches.
+        let form = probes_for(
+            "POST http://a.test/account/update",
+            "POST",
+            "http://a.test/account/update",
+            "r1",
+            Some("name=bob&email=b@x.test"),
+            false,
+            None,
+            false,
+            true,
+        );
+        assert!(has("csrf_probe", &form));
+
+        // The same request with no CSRF signal (cookie-less, or a JSON API):
+        // csrf_probe does not attach, and the needs_model_probe invariant holds
+        // because csrf is a machine check.
+        let plain = probes_for(
+            "POST http://a.test/account/update",
+            "POST",
+            "http://a.test/account/update",
+            "r2",
+            Some("name=bob"),
+            false,
+            None,
+            false,
+            false,
+        );
+        assert!(!has("csrf_probe", &plain));
+
+        // csrf is a machine check, so attaching it never forces a model probe.
+        assert!(MACHINE_CHECKS.contains(&"csrf"));
+    }
+
+    #[test]
+    fn csrf_candidate_matcher_excludes_reads_cookieless_and_json_apis() {
+        // The classic shape: a cookie-bearing form POST.
+        assert!(rever_tools_probe::is_csrf_candidate(
+            "POST",
+            Some("application/x-www-form-urlencoded"),
+            true
+        ));
+        // A JSON API is CSRF-resistant (custom content type → preflight).
+        assert!(!rever_tools_probe::is_csrf_candidate(
+            "POST",
+            Some("application/json"),
+            true
+        ));
+        // No cookie: nothing to ride.
+        assert!(!rever_tools_probe::is_csrf_candidate(
+            "POST",
+            Some("application/x-www-form-urlencoded"),
+            false
+        ));
+        // A read is never a candidate.
+        assert!(!rever_tools_probe::is_csrf_candidate(
+            "GET",
+            Some("application/x-www-form-urlencoded"),
+            true
+        ));
     }
 
     #[test]
@@ -3559,6 +3701,8 @@ mod tests {
             body: None,
             response_acao: None,
             authorization: None,
+            has_cookie: false,
+            content_type: None,
         }
     }
 

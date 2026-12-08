@@ -22,11 +22,17 @@ pub use race::is_race_sensitive;
 /// attaches only to real file uploads.
 pub use file_upload::is_multipart_file_upload;
 
+/// The narrow attach matcher for `csrf_probe`: a state-changing, form-style
+/// request that carries cookies, used by the scan engine to wire the probe only
+/// to the classic CSRF shape (and not to JSON APIs, which are CSRF-resistant).
+pub use csrf::is_csrf_candidate;
+
 mod args;
 mod cmd;
 mod common;
 mod cors;
 mod crlf;
+mod csrf;
 mod file_upload;
 mod graphql;
 mod host_header;
@@ -62,6 +68,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(idor::RedteamAltSessionSet);
     registry.register(idor::IdorProbe);
     registry.register(cors::CorsProbe);
+    registry.register(csrf::CsrfProbe);
     registry.register(jwt::JwtProbe);
     registry.register(graphql::GraphqlProbe);
     registry.register(oauth::OauthProbe);
