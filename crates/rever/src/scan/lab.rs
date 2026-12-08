@@ -13,9 +13,7 @@
 //! [`TRUTH`]. `REVER_LAB_LABEL` names a run; a run writes every result to
 //! `target/scan-lab/<label>.json`.
 
-use std::io::{Read as _, Write as _};
 use std::path::Path;
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,7 +21,10 @@ use rever_core::traffic::{Headers, RequestPatch, TrafficStore};
 use rever_scope::fence::{acquire_fence, get_fence_blocks, release_fence};
 use rever_scope::scope::{clear_scope, scope_key};
 use rever_tools_api::tool::{NoBrowser, ToolContext, ToolRegistry};
-use rever_tools_http::{RawResponse, build_raw_request, parse_raw_response};
+use rever_tools_http::{
+    RawResponse, build_raw_request, parse_raw_response, send_raw_over_socket,
+    send_raw_until_headers,
+};
 use serde_json::{Value, json};
 
 use super::{
@@ -332,7 +333,7 @@ fn capture() -> (TrafficStore, Vec<(&'static str, CapturedRequest)>) {
     for (at, request) in TRAFFIC.iter().enumerate() {
         let headers = page_headers(request);
         let raw = build_raw_request(request.method, request.path, &headers, request.body, HOST);
-        let response = speak(&raw, Duration::from_secs(10));
+        let response = speak(&raw, false);
         store.upsert(
             RequestPatch {
                 request_id: request.name.into(),
@@ -400,8 +401,7 @@ fn handshake(at: u64) -> RequestPatch {
     .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
     .collect();
     let raw = build_raw_request("GET", "/ws", &headers, None, HOST);
-    // The lab holds a 101 open, so the read ends at this short timeout.
-    let response = speak(&raw, Duration::from_secs(1));
+    let response = speak(&raw, true);
     RequestPatch {
         request_id: "ws".into(),
         url: Some(format!("ws://{HOST}/ws")),
@@ -414,16 +414,19 @@ fn handshake(at: u64) -> RequestPatch {
     }
 }
 
-/// One request to the lab and its reply.
-fn speak(request: &str, timeout: Duration) -> RawResponse {
-    let mut socket = TcpStream::connect(HOST).unwrap_or_else(|error| {
-        panic!("the vuln lab is not listening on {HOST} ({error}); start it with: cd ~/rever-vuln-lab && python3 server.py &")
+/// One request to the lab and its reply, over the probes' own transport so the
+/// read ends where the reply does (`/proxied` holds its socket on keep-alive and
+/// the handshake's 101 stays open for frames, so `head_only` reads the latter).
+fn speak(request: &str, head_only: bool) -> RawResponse {
+    let timeout = Duration::from_secs(10);
+    let raw = if head_only {
+        send_raw_until_headers("127.0.0.1", 8099, request.as_bytes(), false, timeout)
+    } else {
+        send_raw_over_socket("127.0.0.1", 8099, request.as_bytes(), false, timeout)
+    }
+    .unwrap_or_else(|error| {
+        panic!("the vuln lab on {HOST} did not answer ({error}); start it with: cd ~/rever-vuln-lab && python3 server.py &")
     });
-    socket.set_read_timeout(Some(timeout)).unwrap();
-    socket.write_all(request.as_bytes()).unwrap();
-    let mut raw = Vec::new();
-    // A reply the server holds open ends at the read timeout.
-    let _ = socket.read_to_end(&mut raw);
     parse_raw_response(&raw)
 }
 

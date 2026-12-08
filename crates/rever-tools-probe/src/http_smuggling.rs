@@ -32,9 +32,7 @@ use rever_core::traffic::Headers;
 use rever_scope::fence::{is_lab_host, is_loopback_host};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{
-    build_request_spec, parse_raw_response, restore_marker, send_raw_over_socket,
-};
+use rever_tools_http::{build_request_spec, restore_marker, send_raw_until_headers};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -280,14 +278,14 @@ struct ActiveRun {
 }
 
 /// Send `payload` over a raw socket and return how long the round trip took, in
-/// milliseconds. A hung (desync) back-end returns at the timeout; a healthy one
-/// well before. The response bytes are parsed only to keep the socket drained.
+/// milliseconds: the time until the head of the reply arrives. A hung (desync)
+/// back end returns at the timeout; a healthy one well before. A back end on
+/// keep-alive never closes the socket, so a wait for that close would time a
+/// healthy request the same as a desynced one.
 fn timed_send(host: &str, port: u16, payload: &str, tls: bool) -> u64 {
     let bytes: Vec<u8> = payload.chars().map(|c| c as u8).collect();
     let start = Instant::now();
-    if let Ok(raw) = send_raw_over_socket(host, port, &bytes, tls, RAW_TIMEOUT) {
-        let _ = parse_raw_response(&raw);
-    }
+    let _ = send_raw_until_headers(host, port, &bytes, tls, RAW_TIMEOUT);
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -606,5 +604,32 @@ mod tests {
         // Loopback is always allowed (local benchmarks confirm the technique).
         assert!(should_send_active("http://127.0.0.1:8777/"));
         assert!(should_send_active("http://localhost:3000/api"));
+    }
+
+    #[test]
+    fn a_healthy_endpoint_on_keep_alive_is_timed_to_its_reply() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Answers at once and then holds the socket, as a back end on keep-alive
+        // does: the control request would read as a 10 second hang otherwise.
+        let held = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request);
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            let _ = socket.read(&mut request);
+        });
+        let control_ms = timed_send(
+            "127.0.0.1",
+            port,
+            &build_control_request("127.0.0.1", "/x"),
+            false,
+        );
+        held.join().unwrap();
+        assert!(
+            control_ms < DESYNC_DELAY_MS,
+            "the reply came at once but was timed at {control_ms} ms"
+        );
     }
 }
