@@ -5851,6 +5851,56 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_handshake_headers_of_a_websocket_connection() {
+        // The tap reports a handshake twice: as a request whose destination is
+        // WebSocket and then as WebSocketOpened. Both land on one entry, so the
+        // websocket_probe reads the Cookie the browser really sent.
+        let store = Mutex::new(TrafficStore::default());
+        let mut headers = http::HeaderMap::new();
+        headers.insert("Cookie", http::HeaderValue::from_static("labsess=abc123"));
+        headers.insert(
+            "Origin",
+            http::HeaderValue::from_static("http://127.0.0.1:8099"),
+        );
+        record(
+            &store,
+            &DownloadState::default(),
+            NetworkTapEvent::Request {
+                id: "ws-2".to_owned(),
+                url: "http://127.0.0.1:8099/ws".parse().unwrap(),
+                method: http::Method::GET,
+                headers,
+                body: Vec::new(),
+                destination: "WebSocket".to_owned(),
+                webview_id: Some(7),
+            },
+        );
+        record_ws(
+            &store,
+            NetworkTapEvent::WebSocketOpened {
+                id: "ws-2".to_owned(),
+                url: "ws://127.0.0.1:8099/ws".parse().unwrap(),
+                webview_id: Some(7),
+            },
+        );
+        let store = store.lock().unwrap();
+        let entry = store.get("ws-2").expect("the handshake is one entry");
+        assert_eq!(
+            (entry.status, entry.url.as_str()),
+            (Some(101), "ws://127.0.0.1:8099/ws")
+        );
+        let cookie = entry
+            .request_headers
+            .iter()
+            .flat_map(|headers| headers.iter())
+            .find(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+        assert_eq!(
+            cookie.map(|(_, value)| value.as_str()),
+            Some("labsess=abc123")
+        );
+    }
+
+    #[test]
     fn layout_cycles_top_side_sidebar_and_round_trips_stored_value() {
         assert_eq!(Layout::TabsOnTop.next(), Layout::TabsOnSide);
         assert_eq!(Layout::TabsOnSide.next(), Layout::Sidebar);
