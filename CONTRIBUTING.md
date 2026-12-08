@@ -51,6 +51,8 @@ Each run writes `target/sb/<label>/result.json`. A planted weakness counts as fo
 
 `[TAG] Short description` (≤ ~50 chars), English only. Tags: `[FEAT]` `[MODIFY]` `[FIX]` `[REMOVE]` `[REFACTOR]` `[STYLE]` `[DOCS]` `[TEST]` `[CHORE]`.
 
+Commit messages and PR titles must be English. CI (`commit-lang.yml`) rejects any PR whose commits or title contain Korean (Hangul). Existing Korean history stays as-is.
+
 ```
 [FIX] Guard webview attach before dom-ready
 ```
