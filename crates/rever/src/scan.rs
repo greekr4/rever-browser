@@ -403,16 +403,16 @@ pub fn probes_for(
 }
 
 /// Whether a probe's result says it fired: its JSON holds a `true`. `None` for a
-/// result that is not such a JSON (the tool refused, or failed).
+/// result that is not such a JSON (the tool refused, or failed). `ok` and `sent`
+/// say the tool ran. race_probe's `fired` says its burst was sent and not that a
+/// race was found: its verdict is `vulnerable`.
 pub fn probe_fired(result: &str) -> Option<bool> {
     let Value::Object(fields) = serde_json::from_str::<Value>(result).ok()? else {
         return None;
     };
-    Some(
-        fields
-            .iter()
-            .any(|(key, value)| *value == Value::Bool(true) && key != "ok" && key != "sent"),
-    )
+    Some(fields.iter().any(|(key, value)| {
+        *value == Value::Bool(true) && !matches!(key.as_str(), "ok" | "sent" | "fired")
+    }))
 }
 
 /// Whether a probe's result is a deterministic candidate: it did not fire but it
@@ -3745,6 +3745,17 @@ mod tests {
             Some(true)
         );
         assert_eq!(probe_fired("revb: no owner credential available"), None);
+    }
+
+    #[test]
+    fn a_race_burst_that_ran_is_not_a_firing_unless_a_race_was_found() {
+        // race_probe reports `fired: true` for "the burst was sent" next to its
+        // own `vulnerable` verdict. A run that found no race must not persist as
+        // a firing.
+        let no_race = r#"{"vulnerable": false, "fired": true, "successes": 1, "rejects": 14}"#;
+        assert_eq!(probe_fired(no_race), Some(false));
+        let race = r#"{"vulnerable": true, "fired": true, "successes": 2, "rejects": 13}"#;
+        assert_eq!(probe_fired(race), Some(true));
     }
 
     #[test]
