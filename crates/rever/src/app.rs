@@ -1220,6 +1220,9 @@ pub(crate) struct Browser {
     tool_tx: UnboundedSender<bridge::Command>,
     /// The scan asked for its tabs to be closed; the wake loop does it.
     close_scan_tabs: bool,
+    /// WebSocket endpoints this scan has already opened, so each handshake is
+    /// captured once; cleared when a scan starts.
+    ws_probed: std::collections::HashSet<String>,
     /// The outcomes of the probes the scan asked the app to run, once the thread
     /// that ran them is done; taken by the next scan pump.
     probe_outcomes: Arc<Mutex<Option<crate::scan::ProbeOutcomes>>>,
@@ -2167,6 +2170,7 @@ impl Browser {
             tool_commands,
             tool_tx: tool_tx_app,
             close_scan_tabs: false,
+            ws_probed: Default::default(),
             probe_outcomes: Default::default(),
             mcp,
             tool_context,
@@ -2190,7 +2194,8 @@ impl Browser {
             panel_docked,
             panel_drag: None,
             redteam_open: false,
-            redteam_intensity: "readonly",
+            // The panel always runs the full scan; there is no mode picker.
+            redteam_intensity: "redteam",
             redteam_pages: 8,
             redteam_pos: (0.0, 0.0),
             redteam_drag: None,
@@ -4210,6 +4215,31 @@ impl Browser {
         cx.notify();
     }
 
+    /// Hand the finished Red Team report to the chat and surface the composer.
+    /// From the spaces grid this first leaves it for the single-space view, and
+    /// a folded chat panel is opened, so the draft and the composer are actually
+    /// visible instead of landing behind the overlay.
+    pub fn send_report_to_chat(
+        &mut self,
+        draft: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Enter the space: drop the grid overlay back to the active space.
+        if self.spaces_open {
+            self.close_spaces(window);
+        }
+        // Open a folded chat panel, or the draft is hidden.
+        if self.chat_collapsed {
+            self.toggle_chat(cx);
+        }
+        self.push_draft(draft, cx);
+        self.close_redteam(cx);
+        // Activate the composer so the user can send or edit the draft at once.
+        self.pending_focus = Some(self.views.composer.focus_handle(cx));
+        cx.notify();
+    }
+
     /// A request was picked in a panel: its detail comes to the front of the chat
     /// column, and a folded column opens for it.
     pub fn show_request(&mut self, cx: &mut Context<Self>) {
@@ -4695,11 +4725,6 @@ impl Browser {
         cx.notify();
     }
 
-    pub fn set_redteam_intensity(&mut self, level: &'static str, cx: &mut Context<Self>) {
-        self.redteam_intensity = level;
-        cx.notify();
-    }
-
     /// Move the dialog so the pointer keeps its grab offset within the header.
     pub fn on_redteam_drag(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
         if let Some((dx, dy)) = self.redteam_drag {
@@ -4751,6 +4776,7 @@ impl Browser {
         self.scan_spaces_due = true;
         let _ = self.wake.unbounded_send(());
         self.scan_tabs.clear();
+        self.ws_probed.clear();
         let mut scan = crate::scan::ScanRun::new(
             &target,
             pages,
@@ -5022,10 +5048,94 @@ impl Browser {
         opened: Result<usize, String>,
         cx: &mut Context<Self>,
     ) {
+        let tab = opened.as_ref().ok().copied();
         if let Some(scan) = self.scan.as_mut() {
             scan.tab_opened(url, opened.ok());
         }
+        if let Some(tab) = tab {
+            self.scan_probe_websockets(tab, cx);
+        }
         self.pump_scan(cx);
+    }
+
+    /// After a scan tab lands, open any WebSocket endpoints the page points at so
+    /// the servo-net tap captures each handshake (which feeds `websocket_probe`).
+    /// A normal crawl never opens a socket to the target, so the probe would
+    /// otherwise never be scheduled. Loopback/lab targets only — the fence inside
+    /// [`crate::scan::ws_candidates`] drops every other host, so this never
+    /// auto-opens a socket against an external server.
+    fn scan_probe_websockets(&mut self, tab: usize, cx: &mut Context<Self>) {
+        let Some(target) = self.scan.as_ref().map(|scan| scan.target().to_owned()) else {
+            return;
+        };
+        // The ws:// handshakes the tap already holds, so a page that opened its
+        // own socket is not opened a second time.
+        let captured: Vec<String> = self
+            .stores
+            .traffic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list(&ListFilter {
+                limit: Some(500),
+                ..ListFilter::default()
+            })
+            .into_iter()
+            .map(|request| request.url.clone())
+            .collect();
+        let commands = self.tool_tx.clone();
+        let wake = self.wake.clone();
+        cx.spawn(async move |this, cx| {
+            // Let the page settle so its inline scripts (and any ws:// it opens
+            // itself) are present before we read the html.
+            cx.background_executor()
+                .timer(Duration::from_millis(2500))
+                .await;
+            let (answer, answered) = oneshot::channel();
+            if commands
+                .unbounded_send(bridge::Command::Evaluate(
+                    Some(tab),
+                    "document.documentElement.outerHTML".to_owned(),
+                    answer,
+                ))
+                .is_err()
+            {
+                return;
+            }
+            let _ = wake.unbounded_send(());
+            let html = answered
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let cap_refs: Vec<&str> = captured.iter().map(String::as_str).collect();
+            let candidates = crate::scan::ws_candidates(&target, &html, &cap_refs, 8);
+            if candidates.is_empty() {
+                return;
+            }
+            // Only the ones this scan has not opened yet.
+            let Ok(fresh) = this.update(cx, |this, _| {
+                candidates
+                    .into_iter()
+                    .filter(|url| this.ws_probed.insert(url.clone()))
+                    .collect::<Vec<_>>()
+            }) else {
+                return;
+            };
+            for url in fresh {
+                // Brief open-then-close: the handshake is all the tap needs.
+                let js = format!(
+                    "(function(){{try{{var w=new WebSocket({});\
+                     w.onopen=function(){{try{{w.close()}}catch(e){{}}}};\
+                     setTimeout(function(){{try{{w.close()}}catch(e){{}}}},1500);}}catch(e){{}}}})()",
+                    serde_json::Value::String(url),
+                );
+                let (answer, _) = oneshot::channel();
+                let _ = commands.unbounded_send(bridge::Command::Evaluate(Some(tab), js, answer));
+                let _ = wake.unbounded_send(());
+            }
+        })
+        .detach();
     }
 
     /// Write the conversation on screen to the history store.

@@ -515,6 +515,57 @@ pub fn api_endpoints(captured: &[CapturedRequest], site: &str, cap: usize) -> Ve
         .collect()
 }
 
+/// WebSocket endpoints the crawl should open so the servo-net tap captures the
+/// handshake that feeds `websocket_probe`. A normal page load never opens a
+/// socket the scan did not ask for, so this pulls `ws://`/`wss://` literals out
+/// of the landed page's html/scripts and the captured requests, adds the
+/// same-origin default the app knows (`ws[s]://host[:port]/ws`), de-dupes, and
+/// keeps ONLY candidates on a loopback or lab host. A non-loopback/lab target
+/// returns empty: the crawl never auto-opens a socket against an external host.
+///
+/// shortcut: scans inline html/scripts, not external bundle bodies. Upgrade by
+/// fetching script srcs if a target hides its endpoint in a bundle.
+pub fn ws_candidates(target: &str, page_html: &str, captured: &[&str], cap: usize) -> Vec<String> {
+    use rever_scope::fence::is_lab_host;
+    let safe = |url: &str| is_loopback_host(url) || is_lab_host(url);
+    if !safe(target) {
+        return Vec::new();
+    }
+    static WS_URL: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"wss?://[^\s"'`<>()\\]+"#).expect("pattern compiles"));
+    let mut out: Vec<String> = Vec::new();
+    let push = |raw: &str, out: &mut Vec<String>| {
+        let url = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if url.is_empty() || out.len() >= cap || !safe(url) || out.iter().any(|u| u == url) {
+            return;
+        }
+        out.push(url.to_owned());
+    };
+    // The same-origin default first (`ws[s]://host[:port]/ws`), then whatever the
+    // page and the captured traffic point at.
+    if let Some(def) = same_origin_ws(target) {
+        push(&def, &mut out);
+    }
+    for hay in std::iter::once(page_html).chain(captured.iter().copied()) {
+        for m in WS_URL.find_iter(hay) {
+            push(m.as_str(), &mut out);
+        }
+    }
+    out
+}
+
+/// `ws://host[:port]/ws` (or `wss` for an https target), the default endpoint the
+/// lab and most same-origin apps expose. `None` when the target has no host.
+fn same_origin_ws(target: &str) -> Option<String> {
+    let url = url::Url::parse(target).ok()?;
+    let host = url.host_str()?;
+    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    match url.port() {
+        Some(port) => Some(format!("{scheme}://{host}:{port}/ws")),
+        None => Some(format!("{scheme}://{host}/ws")),
+    }
+}
+
 /// The title of a finding a `revb call finding_add` was given, when it has one.
 fn finding_title(args: Option<&Value>) -> Option<String> {
     ["title", "name"]
@@ -3765,6 +3816,39 @@ mod tests {
             api_endpoints(&[ws], &site, 30),
             ["GET wss://shop.example.test/socket"]
         );
+    }
+
+    #[test]
+    fn ws_candidates_extracts_dedupes_and_respects_the_loopback_fence() {
+        let target = "http://127.0.0.1:8099/app";
+        let html = r#"<script>var s=new WebSocket("ws://127.0.0.1:8099/ws");
+            connect("wss://127.0.0.1:8099/live");</script>
+            <a href="ws://evil.example.com/ws">x</a>"#;
+        // One captured ws handshake, plus a duplicate of the default, plus noise.
+        let captured = ["http://127.0.0.1:8099/api", "ws://127.0.0.1:8099/ws"];
+        let got = ws_candidates(target, html, &captured, 8);
+        // Default first, then the page's own, the external host dropped, no dupes.
+        assert_eq!(
+            got,
+            [
+                "ws://127.0.0.1:8099/ws".to_owned(),
+                "wss://127.0.0.1:8099/live".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ws_candidates_is_empty_for_a_non_loopback_target() {
+        // Even with a loopback ws:// in the page, an external target opens nothing.
+        let html = r#"new WebSocket("ws://127.0.0.1:8099/ws")"#;
+        assert!(ws_candidates("https://example.com/", html, &[], 8).is_empty());
+    }
+
+    #[test]
+    fn ws_candidates_respects_the_cap() {
+        let html = r#"a ws://localhost/one b ws://localhost/two c ws://localhost/three"#;
+        // Cap counts the same-origin default too.
+        assert_eq!(ws_candidates("http://localhost/", html, &[], 2).len(), 2);
     }
 
     #[test]
