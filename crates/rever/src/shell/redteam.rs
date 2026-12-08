@@ -71,37 +71,6 @@ fn mmss(secs: u32) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
-// The diagonal slash cut carved through the banner glyphs, echoing the logo
-// (resources/icon.svg: a -32° slash sliced across the reversed R). The phase is
-// the projection of a glyph cell onto the slash normal, in pixels: a Menlo cell
-// at 9px is ~5.4px wide and ~9px tall, so sin(32°)·5.4 and cos(32°)·9.
-const SLASH_COL: f32 = 2.862;
-const SLASH_ROW: f32 = 7.632;
-/// Where the slash crosses, and the half-width of the cut (in the same pixels).
-/// Only the green REVER word carries the cut, as a thin hairline through its
-/// centre; REDTEAM stays whole. A wider cut on REDTEAM had blanked its glyphs
-/// to the point the word could not be read, so the cut moved to REVER and
-/// shrank to a sliver that nicks the negative space between letters.
-const SLASH_C: f32 = 88.0;
-const SLASH_W: f32 = 2.2;
-
-/// One banner row with the diagonal slash carved out of its glyphs: a `#` that
-/// falls inside the slash band becomes a space, so the cut reads as negative
-/// space without disturbing the monospace column alignment.
-fn slash_row(line: &str, row: usize) -> String {
-    line.chars()
-        .enumerate()
-        .map(|(col, ch)| {
-            let phase = SLASH_COL * col as f32 + SLASH_ROW * row as f32;
-            if ch == '#' && (phase - SLASH_C).abs() < SLASH_W {
-                ' '
-            } else {
-                ch
-            }
-        })
-        .collect()
-}
-
 /// The ASCII banner with only its first `visible` lines printed (the rest not
 /// yet typed). `visible >= 14` shows the whole thing.
 fn banner(visible: usize) -> Div {
@@ -118,19 +87,19 @@ fn banner(visible: usize) -> Div {
         .mb(px(2.0))
         .border_b_1()
         .border_color(rgb(CRT_FAINT));
-    // The thin diagonal slash crosses REVER; REDTEAM stays whole.
+    // Both words are plain figlet, no slash carve, so the letters read cleanly
+    // and never look as if they wobble.
     for (i, line) in BANNER_R.iter().enumerate() {
         if i < visible {
             col = col.child(
                 div()
                     .whitespace_nowrap()
                     .text_color(rgb(CRT_GREEN))
-                    .child(slash_row(line, i)),
+                    .child(*line),
             );
         }
     }
-    // REDTEAM reads cleanly; its first row carries the vertical gap between the
-    // two words.
+    // REDTEAM's first row carries the vertical gap between the two words.
     for (i, line) in BANNER_RT.iter().enumerate() {
         if BANNER_R.len() + i < visible {
             col = col.child(
@@ -503,7 +472,8 @@ impl Browser {
         // Green-phosphor palette, fixed dark regardless of theme.
         let mut lines: Vec<AnyElement> = Vec::new();
         if let Some(scan) = scan {
-            for line in &scan.log {
+            let last_ix = scan.log.len().saturating_sub(1);
+            for (ix, line) in scan.log.iter().enumerate() {
                 // A tool line whose text is a bare shell command reads with a `$`
                 // prompt; every other action reads with a `›`, like a CLI.
                 let is_cmd =
@@ -525,6 +495,34 @@ impl Browser {
                     .as_ref()
                     .map(|tab| format!("[{tab}]"))
                     .unwrap_or_default();
+                let body_box = div()
+                    .flex_1()
+                    .text_color(match line.kind {
+                        crate::scan::LineKind::Tool => rgb(CRT_TOOL),
+                        _ => color,
+                    })
+                    .line_height(relative(1.4));
+                // Only the newest line types in, char by char, over ~0.3s (the
+                // same one-shot reveal the banner uses, keyed by the line index
+                // so it plays once on append and then stands printed). Older
+                // lines render whole, and a burst of lines never backs up: each
+                // new line just supersedes the previous one's typing.
+                let body_el: AnyElement = if ix == last_ix {
+                    let full = body;
+                    let chars = full.chars().count().max(1);
+                    body_box
+                        .with_animation(
+                            ("redteam-logtype", ix as u64),
+                            Animation::new(Duration::from_millis(300)),
+                            move |el, delta| {
+                                let shown = ((delta * chars as f32).ceil() as usize).max(1);
+                                el.child(full.chars().take(shown).collect::<String>())
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    body_box.child(body).into_any_element()
+                };
                 lines.push(
                     div()
                         .flex()
@@ -547,16 +545,7 @@ impl Browser {
                                     .child(tag),
                             )
                         })
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_color(match line.kind {
-                                    crate::scan::LineKind::Tool => rgb(CRT_TOOL),
-                                    _ => color,
-                                })
-                                .line_height(relative(1.4))
-                                .child(body),
-                        )
+                        .child(body_el)
                         .into_any_element(),
                 );
             }
