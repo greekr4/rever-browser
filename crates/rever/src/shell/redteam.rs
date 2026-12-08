@@ -44,26 +44,28 @@ const CRT_HOVER: u32 = 0x16_1c_18;
 /// column alignment.
 const MONO: &str = "Menlo";
 
-/// figlet "REVER" (green phosphor line of the banner).
-const BANNER_R: [&str; 7] = [
-    "  ######## ######## ##     ## ######## ########",
-    " ##     ## ##       ##     ## ##       ##     ##",
-    " ##     ## ##       ##     ## ##       ##     ##",
-    "  ######## ######   ##     ## ######   ########",
-    "   ##   ## ##        ##   ##  ##       ##   ##",
-    "  ##    ## ##         ## ##   ##       ##    ##",
-    " ##     ## ########    ###    ######## ##     ##",
+// A flat block font: every glyph is 6 rows tall and sits on one flat
+// baseline, so the words read level with no wave. Each "R" is mirrored
+// left-to-right into the reversed "Я" of the logo (resources/icon.svg).
+
+/// "REVER", with both R's mirrored to Я (green phosphor line of the banner).
+const BANNER_R: [&str; 6] = [
+    " ##### ###### #    # ######  #####",
+    "#    # #      #    # #      #    #",
+    "#    # #####  #    # #####  #    #",
+    " ##### #      #    # #       #####",
+    " #   # #       #  #  #       #   #",
+    "#    # ######   ##   ###### #    #",
 ];
 
-/// figlet "REDTEAM" (red line of the banner).
-const BANNER_RT: [&str; 7] = [
-    "########  ######## ########     ######## ########    ###    ##     ##",
-    "##     ## ##       ##     ##       ##    ##         ## ##   ###   ###",
-    "##     ## ##       ##     ##       ##    ##        ##   ##  #### ####",
-    "########  ######   ##     ##       ##    ######   ##     ## ## ### ##",
-    "##   ##   ##       ##     ##       ##    ##       ######### ##     ##",
-    "##    ##  ##       ##     ##       ##    ##       ##     ## ##     ##",
-    "##     ## ######## ########        ##    ######## ##     ## ##     ##",
+/// "RED TEAM", with the R mirrored to Я (red line of the banner).
+const BANNER_RT: [&str; 6] = [
+    " ##### ###### #####         ###### ######  ####  #    #",
+    "#    # #      #    #          ##   #      #    # ##  ##",
+    "#    # #####  #    #          ##   #####  #    # # ## #",
+    " ##### #      #    #          ##   #      ###### #    #",
+    " #   # #      #    #          ##   #      #    # #    #",
+    "#    # ###### #####           ##   ###### #    # #    #",
 ];
 
 /// `MM:SS`, the log's timestamp and the stats row's clock.
@@ -566,13 +568,25 @@ impl Browser {
         }
         let log_open = self.redteam_log_open;
         let log_count = scan.map_or(0, |scan| scan.log.len());
+        // Terminal auto-follow: stay pinned to the newest line while the view is
+        // already at the bottom; once the user scrolls up, hold there until they
+        // scroll back down. The offset and extent read here were set in the prior
+        // paint, so a line appended this frame does not read as a scroll-up.
+        if log_open {
+            let h = &self.redteam_log_scroll;
+            if h.offset().y <= -h.max_offset().height + px(8.0) {
+                h.scroll_to_bottom();
+            }
+        }
         let log_section = scan
             .filter(|scan| !scan.log.is_empty())
             .map(|_| {
                 div()
                     .id("redteam-log")
-                    // As tall as its lines. Once the dialog is at its maximum height the
-                    // box gives way and scrolls instead.
+                    // Fills the space left under the config rows and scrolls
+                    // within it, so the dialog's height stays fixed.
+                    .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.redteam_log_scroll)
                     .p(px(8.0))
@@ -589,7 +603,8 @@ impl Browser {
                 div()
                     .flex()
                     .flex_col()
-                    // May shrink below its log, so the log box is what gives way.
+                    // Takes the remaining dialog height; the log box inside gives way.
+                    .flex_1()
                     .min_h_0()
                     .gap(px(4.0))
                     .child(
@@ -637,9 +652,11 @@ impl Browser {
             .left(px(rx))
             .top(px(ry))
             .w(px(self.redteam_w))
-            // As tall as its content (the config rows plus the open log). Past 70% of
-            // the window the log box scrolls instead of the dialog growing.
-            .max_h(relative(0.7))
+            // Fixed height: the dialog does not grow with its content. The log
+            // region takes the space under the config rows and scrolls there.
+            // On a short window it still gives way to 85% of the height.
+            .h(px(460.0))
+            .max_h(relative(0.85))
             .occlude()
             .flex()
             .flex_col()
@@ -674,14 +691,13 @@ impl Browser {
                     .min_h_0()
                     .flex_col()
                     .gap(px(10.0))
-                    .overflow_y_scroll()
                     .p(px(12.0))
                     .child(banner_el)
                     .child(top)
                     .children(actions)
                     .children(log_section),
             )
-            // Bottom-right corner: drag to resize the width; the height follows the content.
+            // Bottom-right corner: drag to resize the width; the height is fixed.
             .child(
                 div()
                     .id("redteam-resize")
