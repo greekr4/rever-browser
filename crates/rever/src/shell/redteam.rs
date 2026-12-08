@@ -474,10 +474,11 @@ impl Browser {
         // Green-phosphor palette, fixed dark regardless of theme.
         let mut lines: Vec<AnyElement> = Vec::new();
         if let Some(scan) = scan {
-            let last_ix = scan.log.len().saturating_sub(1);
-            for (ix, line) in scan.log.iter().enumerate() {
-                // A tool line whose text is a bare shell command reads with a `$`
-                // prompt; every other action reads with a `›`, like a CLI.
+            let n = scan.log.len();
+            // History: every line but the newest, printed whole. A tool line
+            // that is a bare shell command reads with a `$`, every other action
+            // with a `›`, like a CLI.
+            for line in scan.log.iter().take(n.saturating_sub(1)) {
                 let is_cmd =
                     matches!(line.kind, crate::scan::LineKind::Tool) && line.text.starts_with("$ ");
                 let (glyph, color) = match line.kind {
@@ -497,34 +498,6 @@ impl Browser {
                     .as_ref()
                     .map(|tab| format!("[{tab}]"))
                     .unwrap_or_default();
-                let body_box = div()
-                    .flex_1()
-                    .text_color(match line.kind {
-                        crate::scan::LineKind::Tool => rgb(CRT_TOOL),
-                        _ => color,
-                    })
-                    .line_height(relative(1.4));
-                // Only the newest line types in, char by char, over ~0.3s (the
-                // same one-shot reveal the banner uses, keyed by the line index
-                // so it plays once on append and then stands printed). Older
-                // lines render whole, and a burst of lines never backs up: each
-                // new line just supersedes the previous one's typing.
-                let body_el: AnyElement = if ix == last_ix {
-                    let full = body;
-                    let chars = full.chars().count().max(1);
-                    body_box
-                        .with_animation(
-                            ("redteam-logtype", ix as u64),
-                            Animation::new(Duration::from_millis(300)),
-                            move |el, delta| {
-                                let shown = ((delta * chars as f32).ceil() as usize).max(1);
-                                el.child(full.chars().take(shown).collect::<String>())
-                            },
-                        )
-                        .into_any_element()
-                } else {
-                    body_box.child(body).into_any_element()
-                };
                 lines.push(
                     div()
                         .flex()
@@ -547,24 +520,64 @@ impl Browser {
                                     .child(tag),
                             )
                         })
-                        .child(body_el)
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(match line.kind {
+                                    crate::scan::LineKind::Tool => rgb(CRT_TOOL),
+                                    _ => color,
+                                })
+                                .line_height(relative(1.4))
+                                .child(body),
+                        )
                         .into_any_element(),
                 );
             }
-            // A live, blinking prompt caret at the foot of the log.
-            lines.push(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(div().flex_none().text_color(rgb(CRT_GREEN)).child("$"))
-                    .child(div().text_color(rgb(CRT_GREEN)).child("█").with_animation(
-                        "redteam-cursor",
-                        Animation::new(Duration::from_millis(1060)).repeat(),
-                        |el, delta| el.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
-                    ))
-                    .into_any_element(),
-            );
+            // The newest line sits at the bottom `$` prompt and types in there,
+            // char by char (~0.3s, the one-shot reveal the banner uses, keyed by
+            // its index so it plays once). When the next line arrives this one
+            // joins the history above and the new line types at the prompt, like
+            // pressing enter in a terminal. A block caret blinks at the typing
+            // end; with no lines yet the prompt just blinks on its own.
+            let caret = div()
+                .flex_none()
+                .text_color(rgb(CRT_GREEN))
+                .child("█")
+                .with_animation(
+                    "redteam-cursor",
+                    Animation::new(Duration::from_millis(1060)).repeat(),
+                    |el, delta| el.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
+                );
+            let mut prompt = div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().flex_none().text_color(rgb(CRT_GREEN)).child("$"));
+            if let Some(line) = scan.log.last() {
+                let is_cmd =
+                    matches!(line.kind, crate::scan::LineKind::Tool) && line.text.starts_with("$ ");
+                let full = if is_cmd {
+                    line.text[2..].to_owned()
+                } else {
+                    line.text.clone()
+                };
+                let chars = full.chars().count().max(1);
+                prompt = prompt.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(CRT_FG))
+                        .line_height(relative(1.4))
+                        .with_animation(
+                            ("redteam-logtype", (n - 1) as u64),
+                            Animation::new(Duration::from_millis(300)),
+                            move |el, delta| {
+                                let shown = ((delta * chars as f32).ceil() as usize).max(1);
+                                el.child(full.chars().take(shown).collect::<String>())
+                            },
+                        ),
+                );
+            }
+            lines.push(prompt.child(caret).into_any_element());
         }
         let log_open = self.redteam_log_open;
         let log_count = scan.map_or(0, |scan| scan.log.len());
@@ -655,7 +668,7 @@ impl Browser {
             // Fixed height: the dialog does not grow with its content. The log
             // region takes the space under the config rows and scrolls there.
             // On a short window it still gives way to 85% of the height.
-            .h(px(460.0))
+            .h(px(560.0))
             .max_h(relative(0.85))
             .occlude()
             .flex()
