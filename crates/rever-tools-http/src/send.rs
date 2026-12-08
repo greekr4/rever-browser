@@ -3,6 +3,7 @@
 //! fence rule: out-of-scope URLs are refused, and while the fence is active a
 //! state-changing request is recorded instead of sent.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use rever_scope::fence::{
@@ -12,6 +13,23 @@ use rever_scope::ip_guard;
 use rever_scope::scope::scope_block_for_url;
 
 use crate::request_spec::RequestSpec;
+
+thread_local! {
+    /// Requests this thread has put on the wire through [`send`] and the raw
+    /// socket. A probe runs on one thread, so a caller that reads it before and
+    /// after a probe knows how many requests that probe made.
+    static SENT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Requests this thread has sent through [`send`] and [`send_raw_over_socket`].
+pub fn sent_on_this_thread() -> u64 {
+    SENT.with(Cell::get)
+}
+
+/// Counts one request as it leaves. Only the two transports call this.
+pub(crate) fn count_send() {
+    SENT.with(|sent| sent.set(sent.get() + 1));
+}
 
 /// Returned body is capped so a huge response can't blow up probe memory; the
 /// probes only read status, headers, and a bounded slice of the body.
@@ -109,6 +127,9 @@ async fn send_unfenced(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
         }
     }
 
+    // A client per send on purpose: a probe runs on a runtime of its own, and a
+    // connection pooled across probes would outlive the runtime that drives it
+    // (its next send then ends with an incomplete message).
     // Targets are scoped / owned (loopback, lab, or an authorized host), where
     // self-signed certs are the norm — same rationale as raw_http's AcceptAnyCert.
     let client = match reqwest::Client::builder()
@@ -126,6 +147,7 @@ async fn send_unfenced(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
         request = request.body(body.clone());
     }
 
+    count_send();
     let response = match request.send().await {
         Ok(response) => response,
         Err(error) => {
@@ -235,6 +257,42 @@ mod tests {
                 .iter()
                 .any(|b| b.url == "https://api.example.com/x")
         );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn counts_only_the_requests_that_reached_the_wire() {
+        let _serial = serial();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let answered = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let read = std::io::Read::read(&mut socket, &mut request).unwrap();
+            assert!(request[..read].starts_with(b"GET /count HTTP/1.1"));
+            std::io::Write::write_all(
+                &mut socket,
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+            )
+            .unwrap();
+        });
+        let before = sent_on_this_thread();
+        let out = send(
+            &spec(&format!("http://127.0.0.1:{port}/count"), "GET"),
+            Duration::from_secs(5),
+        )
+        .await;
+        answered.join().unwrap();
+        assert_eq!((out.status, sent_on_this_thread()), (204, before + 1));
+
+        // A request the scope refused never left, so it is not counted.
+        rever_scope::scope::set_scope(&["allowed.test"]);
+        let out = send(&spec("https://evil.test/x", "GET"), Duration::from_secs(1)).await;
+        rever_scope::scope::clear_scope();
+        assert_eq!((out.status, sent_on_this_thread()), (0, before + 1));
     }
 
     #[test]

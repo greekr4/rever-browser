@@ -9,7 +9,7 @@
 //! asks for them with a [`ScanAction`] and the app does it.
 
 use std::collections::VecDeque;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use rever_chat_core::acp_permission::{RequestPermissionOutcome, RequestPermissionResponse};
@@ -22,6 +22,10 @@ use rever_ui_kit::i18n::Lang;
 use serde_json::{Value, json};
 
 use crate::agent::{AgentEvent, AgentSession};
+
+/// Measures the machine probes against the loopback vuln lab.
+#[cfg(test)]
+mod lab;
 
 /// How many workers start at once. The TypeScript pool capped at 8, but eight sessions
 /// at once hit the model API's rate limits in the 2026-11-25 measurement and again on
@@ -401,6 +405,105 @@ pub fn probes_for(
         }
     }
     probes
+}
+
+/// The probes the machine runs for one endpoint, and whether it also has a check
+/// that needs a model. Its first capture (a successful one when there is one)
+/// decides every relevance signal.
+pub fn probe_plan(endpoint: &str, captured: &[CapturedRequest]) -> (Vec<Probe>, bool) {
+    let (method, url) = endpoint.split_once(' ').unwrap_or(("GET", endpoint));
+    let probes = match captures_of(method, url, captured).first() {
+        None => probes_for(
+            endpoint, method, url, "", None, false, None, false, false, false, false, false,
+        ),
+        Some(request) => {
+            let body = request.body.as_deref();
+            probes_for(
+                endpoint,
+                method,
+                url,
+                &request.request_id,
+                body,
+                request.response_acao.is_some(),
+                request.authorization.as_deref(),
+                rever_tools_probe::is_graphql_endpoint(url, body),
+                rever_tools_probe::is_csrf_candidate(
+                    method,
+                    request.content_type.as_deref(),
+                    request.has_cookie,
+                ),
+                request.cache_poison_relevant,
+                rever_tools_probe::is_xml_endpoint(request.content_type.as_deref(), body),
+                request.response_proxy,
+            )
+        }
+    };
+    (probes, needs_model_probe(method, url))
+}
+
+/// Runs the probes as tool calls, four at a time: a probe mostly waits on its
+/// socket. `done` hears of each probe as it ends, with its index in `probes`, how
+/// long it took and how many requests it sent. The outcomes come back in the
+/// order given.
+pub fn run_probes(
+    probes: &[Probe],
+    context: &Arc<rever_tools_api::tool::ToolContext>,
+    registry: fn() -> rever_tools_api::tool::ToolRegistry,
+    done: impl Fn(usize, u64, u64) + Sync,
+) -> ProbeOutcomes {
+    let registry = registry();
+    let piece_len = probes.len().div_ceil(4).max(1);
+    let mut slots: Vec<Option<Result<String, String>>> = probes.iter().map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let pieces = probes.chunks(piece_len).zip(slots.chunks_mut(piece_len));
+        for (at, (piece, piece_slots)) in pieces.enumerate() {
+            let (registry, context, done) = (&registry, context, &done);
+            scope.spawn(move || {
+                for (offset, (probe, slot)) in piece.iter().zip(piece_slots.iter_mut()).enumerate()
+                {
+                    let started = Instant::now();
+                    let sent = rever_tools_http::sent_on_this_thread();
+                    let outcome = match registry.find(probe.tool) {
+                        Some(tool) => run_probe(&tool, context, probe.args.clone()),
+                        None => Err(format!("no tool named {}", probe.tool)),
+                    };
+                    done(
+                        at * piece_len + offset,
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        rever_tools_http::sent_on_this_thread() - sent,
+                    );
+                    *slot = Some(outcome);
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| slot.unwrap_or_else(|| Err("the probe did not run".to_owned())))
+        .collect()
+}
+
+/// One probe tool called in this process, the way the control server calls it. The
+/// probe tools wait on sockets with timers, so they get a runtime that has them.
+fn run_probe(
+    tool: &Arc<dyn rever_tools_api::tool::Tool>,
+    context: &Arc<rever_tools_api::tool::ToolContext>,
+    args: serde_json::Value,
+) -> Result<String, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let result = runtime.block_on(tool.call(context, args));
+    let text = result
+        .content
+        .into_iter()
+        .map(|content| match content {
+            rever_tools_api::utils::Content::Text { text } => text,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if result.is_error { Err(text) } else { Ok(text) }
 }
 
 /// Whether a probe's result says it fired: its JSON holds a `true`. `None` for a
@@ -2576,60 +2679,13 @@ impl ScanRun {
             self.probe_plan = endpoints
                 .iter()
                 .map(|endpoint| {
-                    let (method, url) = endpoint.split_once(' ').unwrap_or(("GET", endpoint));
-                    let id = captures_of(method, url, captured)
-                        .first()
-                        .map(|request| request.request_id.as_str())
-                        .unwrap_or_default();
-                    let body = captures_of(method, url, captured)
-                        .first()
-                        .and_then(|request| request.body.as_deref());
-                    let cors_relevant = captures_of(method, url, captured)
-                        .first()
-                        .is_some_and(|request| request.response_acao.is_some());
-                    let authorization = captures_of(method, url, captured)
-                        .first()
-                        .and_then(|request| request.authorization.as_deref());
-                    let graphql_relevant = rever_tools_probe::is_graphql_endpoint(url, body);
-                    let csrf_relevant =
-                        captures_of(method, url, captured)
-                            .first()
-                            .is_some_and(|request| {
-                                rever_tools_probe::is_csrf_candidate(
-                                    method,
-                                    request.content_type.as_deref(),
-                                    request.has_cookie,
-                                )
-                            });
-                    let cache_relevant = captures_of(method, url, captured)
-                        .first()
-                        .is_some_and(|request| request.cache_poison_relevant);
-                    let content_type = captures_of(method, url, captured)
-                        .first()
-                        .and_then(|request| request.content_type.as_deref());
-                    let xml_relevant = rever_tools_probe::is_xml_endpoint(content_type, body);
-                    let smuggling_relevant = captures_of(method, url, captured)
-                        .first()
-                        .is_some_and(|request| request.response_proxy);
+                    let (probes, judged) = probe_plan(endpoint, captured);
                     let from = all.len();
-                    all.extend(probes_for(
-                        endpoint,
-                        method,
-                        url,
-                        id,
-                        body,
-                        cors_relevant,
-                        authorization,
-                        graphql_relevant,
-                        csrf_relevant,
-                        cache_relevant,
-                        xml_relevant,
-                        smuggling_relevant,
-                    ));
+                    all.extend(probes);
                     ProbePlan {
                         endpoint: endpoint.clone(),
                         indices: (from..all.len()).collect(),
-                        judged: needs_model_probe(method, url),
+                        judged,
                     }
                 })
                 .collect();
