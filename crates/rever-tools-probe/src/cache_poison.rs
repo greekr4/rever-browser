@@ -191,8 +191,9 @@ struct ActiveSend {
 
 /// Build the deduplicated findings from the offline view and the active pair.
 /// A confirmed poisoning (the clean request served the marker) is high and sets
-/// `vulnerable`; a cacheable response that reflects an unkeyed header offline is
-/// a medium candidate.
+/// `vulnerable`; a cacheable response that reflects an unkeyed header is a
+/// medium candidate. The reflection is read from the capture or from the active
+/// poison response.
 fn findings_of(
     header: &str,
     offline_reflected: &[String],
@@ -202,25 +203,30 @@ fn findings_of(
 ) -> Vec<Finding> {
     let mut out: Vec<Finding> = Vec::new();
     let confirmed = poison.sent && poison.reflected && poison.cacheable && clean_reflected;
-    if confirmed {
-        out.push(Finding {
-            header: header.to_owned(),
-            severity: "high",
-            confirmed: true,
-            note: format!(
-                "{header} 는 캐시 키에 포함되지 않는다. 이 헤더에 공격자 값을 넣어 보낸 뒤 같은 캐시 키로 보낸 깨끗한 요청이 그 값을 그대로 돌려받았다. 공유 캐시가 오염된 응답을 모든 방문자에게 제공한다 (웹 캐시 포이즈닝 확정)."
-            ),
-        });
+    // The same precondition the offline stage reads from the capture as seen by
+    // the active pair with its own marker.
+    let active_reflected = poison.sent && poison.reflected && poison.cacheable;
+    let note = if confirmed {
+        format!(
+            "A request carrying an attacker value in {header} was sent and the clean request with the same cache key got that value back. The shared cache serves the poisoned response to every visitor (web cache poisoning confirmed)."
+        )
+    } else if offline_cacheable && active_reflected {
+        format!(
+            "A cacheable response reflected the attacker marker sent in the unkeyed header {header}. The clean request with the same cache key did not receive it. The precondition for cache poisoning is met and the poisoning itself is not proven. Confirm it with a shared cache in front of the endpoint."
+        )
     } else if offline_cacheable && offline_reflected.iter().any(|name| name == header) {
-        out.push(Finding {
-            header: header.to_owned(),
-            severity: "medium",
-            confirmed: false,
-            note: format!(
-                "캐시 가능한 응답이 언키드 헤더 {header} 의 값을 본문이나 Location 에 반영한다. 공유 캐시가 이 요청과 깨끗한 요청을 같은 키로 묶으면 캐시 포이즈닝 후보다. 액티브 확인으로 깨끗한 요청이 오염된 응답을 받는지 검증한다."
-            ),
-        });
-    }
+        format!(
+            "A cacheable response reflects the value of the unkeyed header {header} in its body or Location. A shared cache that keys this request together with a clean one makes it a cache poisoning candidate. The active check verifies whether the clean request receives the poisoned response."
+        )
+    } else {
+        return out;
+    };
+    out.push(Finding {
+        header: header.to_owned(),
+        severity: if confirmed { "high" } else { "medium" },
+        confirmed,
+        note,
+    });
     out
 }
 
@@ -255,7 +261,7 @@ impl Tool for CachePoisonProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "cache_poison_probe",
-            "Confirm web cache poisoning via an unkeyed request header at a cacheable GET endpoint. OFFLINE it reads the captured response and reports whether it is cacheable by a shared cache (Cache-Control public/s-maxage, an Age header, an X-Cache/CF-Cache-Status HIT, a Via/CDN header) and whether an unkeyed request header (X-Forwarded-Host, X-Forwarded-Scheme, X-Forwarded-Proto, X-Host, X-Original-URL, X-Rewrite-URL) is reflected into the body or Location — a cacheable response that reflects one is a medium candidate. ACTIVE (gated to loopback / lab hosts) it sends the request with one unkeyed header set to an attacker marker plus a cache-buster query, checks the response reflects the marker and is cacheable, then sends a SECOND clean request with the same cache key: if that clean request serves the marker, a shared cache stored the poisoned response (high, vulnerable:true). Two requests only, no sweeping. Dedupes by (endpoint, header) and returns a top-level `vulnerable` boolean. Checklist adapted from Claude-BugHunter (CC-BY-4.0).",
+            "Confirm web cache poisoning via an unkeyed request header at a cacheable GET endpoint. OFFLINE it reads the captured response and reports whether it is cacheable by a shared cache (Cache-Control public/s-maxage, an Age header, an X-Cache/CF-Cache-Status HIT, a Via/CDN header) and whether an unkeyed request header (X-Forwarded-Host, X-Forwarded-Scheme, X-Forwarded-Proto, X-Host, X-Original-URL, X-Rewrite-URL) is reflected into the body or Location: a cacheable response that reflects one is a medium candidate. ACTIVE (gated to loopback / lab hosts) it sends the request with one unkeyed header set to an attacker marker plus a cache-buster query, checks the response reflects the marker and is cacheable, then sends a SECOND clean request with the same cache key: if that clean request serves the marker, a shared cache stored the poisoned response (high, vulnerable:true). When the endpoint is cacheable and the marker is reflected but the clean request does not serve it the result is that medium candidate and not a confirmed one. Two requests only, no sweeping. Dedupes by (endpoint, header) and returns a top-level `vulnerable` boolean. Checklist adapted from Claude-BugHunter (CC-BY-4.0).",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured GET request whose response is cacheable or already reflects an unkeyed header (X-Forwarded-Host etc.)" },
@@ -361,7 +367,7 @@ impl Tool for CachePoisonProbe {
                         .and_then(|u| u.host_str().map(str::to_owned))
                         .unwrap_or_default();
                     poison.note = format!(
-                        "active 단계는 loopback / lab 호스트로만 제한된다. {host} 는 둘 다 아니라 오프라인 판정만 했다. 소유한 호스트면 lab target 으로 지정한다."
+                        "The active stage is limited to loopback / lab hosts. {host} is neither so only the offline analysis ran. Mark a host you own as a lab target to run it."
                     );
                 }
             }
@@ -576,6 +582,24 @@ mod tests {
             &ActiveSend::default(),
             false,
         );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, "medium");
+        assert!(!findings[0].confirmed);
+    }
+
+    #[test]
+    fn findings_active_reflection_on_a_cacheable_endpoint_is_a_medium_candidate() {
+        // The captured response is cacheable and the poison request's marker came
+        // back in a cacheable response. The clean request did not serve it: the
+        // precondition is met and the poisoning itself is not proven.
+        let poison = ActiveSend {
+            attempted: true,
+            sent: true,
+            reflected: true,
+            cacheable: true,
+            ..ActiveSend::default()
+        };
+        let findings = findings_of("X-Forwarded-Host", &[], true, &poison, false);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].severity, "medium");
         assert!(!findings[0].confirmed);

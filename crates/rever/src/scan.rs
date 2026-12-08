@@ -415,6 +415,22 @@ pub fn probe_fired(result: &str) -> Option<bool> {
     )
 }
 
+/// Whether a probe's result is a deterministic candidate: it did not fire but it
+/// carries finding rows marked `candidate` that it asks to have recorded. A model
+/// worker used to record those rows; a machine check has no model to read them.
+pub fn probe_candidate(result: &str) -> bool {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(result) else {
+        return false;
+    };
+    fields.get("vulnerable") == Some(&Value::Bool(false))
+        && fields.get("findings").is_some_and(|rows| {
+            rows.as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row.get("status").and_then(Value::as_str) == Some("candidate"))
+            })
+        })
+}
+
 /// What makes two requests the same thing to probe: the method, the path and the
 /// names of the query parameters.
 fn endpoint_key(method: &str, url: &str) -> (String, String, Vec<String>) {
@@ -507,22 +523,59 @@ fn severity_of_check(check: &str) -> &'static str {
         .map_or("medium", |c| c.severity)
 }
 
-/// A candidate finding for a machine check that fired (`vulnerable=true`), built
-/// straight from the probe result so the scan records it without a model session.
-fn machine_finding(check: &'static str, method: &str, url: &str, evidence: &str) -> MachineFinding {
+/// A finding for a machine check built straight from the probe result so the
+/// scan records it without a model session. It is a hit (`vulnerable=true`) or a
+/// candidate the probe reported without one.
+fn machine_finding(
+    check: &'static str,
+    method: &str,
+    url: &str,
+    evidence: &str,
+    fired: bool,
+) -> MachineFinding {
     let path = path_of(url);
     let summary: String = evidence.chars().take(400).collect();
+    // A candidate keeps the rank its own finding rows gave it: an unconfirmed
+    // report must not borrow the check's full severity.
+    let severity = match (fired, row_severity(evidence)) {
+        (true, _) | (false, None) => severity_of_check(check),
+        (false, Some(severity)) => severity,
+    };
     MachineFinding {
         url: url.to_owned(),
-        title: format!("Machine probe fired: {check} ({method} {path})"),
+        title: format!(
+            "Machine probe {}: {check} ({method} {path})",
+            if fired { "fired" } else { "candidate" }
+        ),
         body: format!(
-            "Deterministic machine probe {check} fired with vulnerable=true.\nTarget: {method} {url}\nEvidence: {summary}\nUnconfirmed: a model must reproduce and prove impact to confirm (candidate)."
+            "Deterministic machine probe {check} {}.\nTarget: {method} {url}\nEvidence: {summary}\nUnconfirmed: a model must reproduce and prove impact to confirm (candidate).",
+            if fired {
+                "fired with vulnerable=true"
+            } else {
+                "reported a candidate with vulnerable=false"
+            }
         ),
         category: "vuln".to_owned(),
-        severity: severity_of_check(check).to_owned(),
+        severity: severity.to_owned(),
         check: check.to_owned(),
         tags: vec!["machine-probe".to_owned(), check.to_owned()],
     }
+}
+
+/// The severity the probe's own finding rows name when it is a known rank.
+fn row_severity(evidence: &str) -> Option<&'static str> {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(evidence) else {
+        return None;
+    };
+    let rows = fields.get("findings")?.as_array()?;
+    rows.iter()
+        .find_map(|row| match row.get("severity")?.as_str()? {
+            "critical" => Some("critical"),
+            "high" => Some("high"),
+            "medium" => Some("medium"),
+            "low" => Some("low"),
+            _ => None,
+        })
 }
 
 fn path_of(url: &str) -> String {
@@ -1696,8 +1749,9 @@ impl ScanRun {
     }
 
     /// The app ran the probes ([`ScanAction::RunProbes`]): one outcome each, in the
-    /// order they were given. An endpoint where one fired gets a model probe, told
-    /// what fired. Where none did, there is nothing left for a session to confirm.
+    /// order they were given. An endpoint where one fired or reported a candidate
+    /// gets a model probe and is told what the probe found. Where neither
+    /// happened there is nothing left for a session to confirm.
     pub fn set_probe_outcomes(&mut self, outcomes: Vec<Result<String, String>>) {
         if self.phase != Phase::Probing {
             return;
@@ -1705,6 +1759,7 @@ impl ScanRun {
         self.phase = Phase::ProbeWorkers;
         self.trace("phase probe");
         let mut fired = 0;
+        let mut candidates = 0;
         let mut told = 0;
         let mut refused = 0;
         let mut first_refusal: Option<String> = None;
@@ -1726,16 +1781,25 @@ impl ScanRun {
                 let Some(Ok(result)) = outcomes.get(at) else {
                     continue;
                 };
-                if probe_fired(result) == Some(true) {
-                    notes.push(result.clone());
-                    if let Some(check) = self.probe_checks.get(at).copied() {
-                        checks_fired.push(check);
-                        let (method, url) = endpoint
-                            .split_once(' ')
-                            .unwrap_or(("GET", endpoint.as_str()));
-                        self.pending_machine_findings
-                            .push(machine_finding(check, method, url, result));
-                    }
+                // A hit (`vulnerable=true`) or a candidate the probe says to
+                // record: a machine check has no model left to record it.
+                let hit = probe_fired(result) == Some(true);
+                if !hit && !probe_candidate(result) {
+                    continue;
+                }
+                notes.push(result.clone());
+                if hit {
+                    fired += 1;
+                } else {
+                    candidates += 1;
+                }
+                if let Some(check) = self.probe_checks.get(at).copied() {
+                    checks_fired.push(check);
+                    let (method, url) = endpoint
+                        .split_once(' ')
+                        .unwrap_or(("GET", endpoint.as_str()));
+                    self.pending_machine_findings
+                        .push(machine_finding(check, method, url, result, hit));
                 }
             }
             // A check the machine cannot run gets its model probe whatever the
@@ -1745,12 +1809,11 @@ impl ScanRun {
             }
             self.probe_fired.insert(endpoint.clone(), checks_fired);
             if !notes.is_empty() {
-                fired += notes.len();
                 told += 1;
                 self.probe_notes.insert(
                     endpoint.clone(),
                     format!(
-                        "아래 프로브는 이미 실행했고 각각 격발했다. 다시 실행하지 말고 이 결과를 근거로 확정하고 바로 finding_add 로 기록한다(더 필요한 적응 재시도만 한다).\n{}",
+                        "아래 프로브는 이미 실행했고 각각 격발했거나 후보를 냈다. 다시 실행하지 말고 이 결과를 근거로 확정하고 바로 finding_add 로 기록한다. 후보(vulnerable=false)는 추가로 재현해야 validated 로 올리고 아니면 candidate 로 기록한다(더 필요한 적응 재시도만 한다).\n{}",
                         notes.join("\n")
                     ),
                 );
@@ -1761,7 +1824,7 @@ impl ScanRun {
             .map(|refusal| format!("; first: {refusal}"))
             .unwrap_or_default();
         self.trace(format!(
-            "probes fired: {fired} on {told} endpoint(s); {refused} refused or failed{first}"
+            "probes: {fired} fired and {candidates} candidate on {told} endpoint(s); {refused} refused or failed{first}"
         ));
     }
 
@@ -3753,6 +3816,189 @@ mod tests {
             scan.probe_fired["GET http://a.test/download?file=manual.pdf"],
             Vec::<&str>::new()
         );
+    }
+
+    #[test]
+    fn a_probe_candidate_row_is_recorded_as_a_candidate_finding() {
+        // csrf_probe offline: no token on a cookie-bearing form POST but the
+        // cross-site replay did not confirm. `vulnerable` is false and the row
+        // is a candidate the probe says to record. csrf is a machine check so no
+        // model would ever be asked for it: the scan has to record it itself.
+        let result = r#"{
+  "vulnerable": false,
+  "verdict": "candidate",
+  "findings": [
+    {"tag": "csrf", "severity": "low", "status": "candidate", "title": "CSRF: state-changing POST with session cookies and no anti-CSRF token"}
+  ],
+  "findingsCount": 1
+}"#;
+        let mut scan = ScanRun::new("http://127.0.0.1:8099/", 1, "full");
+        let endpoint = "POST http://127.0.0.1:8099/account/update";
+        scan.probe_plan = vec![ProbePlan {
+            endpoint: endpoint.to_owned(),
+            indices: vec![0],
+            judged: false,
+        }];
+        scan.probe_checks = vec!["csrf"];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![Ok(result.to_owned())]);
+        let [finding] = scan.pending_machine_findings.as_slice() else {
+            panic!("{:?}", scan.pending_machine_findings);
+        };
+        assert_eq!(
+            finding.title,
+            "Machine probe candidate: csrf (POST /account/update)"
+        );
+        assert_eq!(finding.severity, "low");
+        assert_eq!(finding.check, "csrf");
+        // The endpoint still goes to a model probe and is told what the probe found.
+        assert_eq!(queued(&scan), [(endpoint.to_owned(), 0)]);
+        assert_eq!(scan.probe_fired[endpoint], ["csrf"]);
+    }
+
+    #[test]
+    fn a_candidate_finding_is_handed_to_the_store_like_a_firing() {
+        // cache_poison_probe: a cacheable response reflected the attacker marker
+        // and the clean request did not serve it. The row is a candidate.
+        let result = r#"{"vulnerable": false, "findingsCount": 1, "findings": [{"header": "X-Forwarded-Host", "severity": "medium", "status": "candidate", "note": "reflected"}]}"#;
+        let mut scan = ScanRun::new("http://127.0.0.1:8099/", 1, "full");
+        scan.probe_plan = vec![ProbePlan {
+            endpoint: "GET http://127.0.0.1:8099/page".to_owned(),
+            indices: vec![0],
+            judged: false,
+        }];
+        scan.probe_checks = vec!["cache_poison"];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![Ok(result.to_owned())]);
+        let (_, mut spawn) = asking();
+        let actions = scan.pump(&mut spawn, &[]);
+        let [ScanAction::PersistFindings(items), ..] = actions.as_slice() else {
+            panic!("{actions:?}");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].title,
+            "Machine probe candidate: cache_poison (GET /page)"
+        );
+        assert_eq!(items[0].severity, "medium");
+    }
+
+    #[test]
+    fn a_result_without_candidate_rows_and_without_a_firing_records_nothing() {
+        // A probe that found nothing and one that only refused leave no machine
+        // finding. So do rows of another shape (oauth's carry `confirmed` and
+        // not `status`) and a candidate flag that sits outside `findings`.
+        let mut scan = ScanRun::new("http://127.0.0.1:8099/", 1, "full");
+        scan.probe_plan = vec![ProbePlan {
+            endpoint: "GET http://127.0.0.1:8099/orders".to_owned(),
+            indices: vec![0, 1, 2],
+            judged: false,
+        }];
+        scan.probe_checks = vec!["http_smuggling", "oauth", "csrf"];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![
+            Ok(r#"{"vulnerable": false, "findingsCount": 0, "findings": [], "active": [{"technique": "CL.TE", "candidate": true}]}"#.to_owned()),
+            Ok(r#"{"vulnerable": false, "findingsCount": 1, "findings": [{"issue": "x", "confirmed": false}]}"#.to_owned()),
+            Err("no tool named csrf_probe".to_owned()),
+        ]);
+        assert!(scan.pending_machine_findings.is_empty());
+        assert!(
+            queued(&scan).is_empty(),
+            "nothing to confirm so no model probe"
+        );
+    }
+
+    #[test]
+    fn a_candidate_is_a_candidate_row_of_a_probe_that_did_not_fire() {
+        assert!(probe_candidate(
+            r#"{"vulnerable": false, "findings": [{"status": "candidate"}]}"#
+        ));
+        assert!(!probe_candidate(
+            r#"{"vulnerable": false, "findings": [{"status": "validated"}]}"#
+        ));
+        assert!(!probe_candidate(r#"{"vulnerable": false, "findings": []}"#));
+        // A firing is handled as one and is never also a candidate.
+        assert!(!probe_candidate(
+            r#"{"vulnerable": true, "findings": [{"status": "candidate"}]}"#
+        ));
+        assert!(!probe_candidate("revb: no owner credential available"));
+    }
+
+    #[test]
+    fn the_attach_gates_read_a_capture_the_way_the_loopback_lab_shaped_it() {
+        use rever_core::traffic::{Headers, RequestPatch, StoredRequest, TrafficStore};
+        fn stored(
+            method: &str,
+            url: &str,
+            request: &[(&str, &str)],
+            response: &[(&str, &str)],
+        ) -> StoredRequest {
+            let headers = |pairs: &[(&str, &str)]| {
+                pairs
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect::<Headers>()
+            };
+            let mut store = TrafficStore::default();
+            store.upsert(
+                RequestPatch {
+                    request_id: "r1".to_owned(),
+                    url: Some(url.to_owned()),
+                    method: Some(method.to_owned()),
+                    status: Some(200),
+                    request_headers: Some(headers(request)),
+                    response_headers: Some(headers(response)),
+                    ..RequestPatch::default()
+                },
+                0,
+            );
+            store.get("r1").cloned().expect("the stored request")
+        }
+        let cloudflare = [("Server", "cloudflare")];
+        let form = [("Content-Type", "application/x-www-form-urlencoded")];
+        // A form POST whose capture carries no Cookie header: nothing to ride
+        // so csrf_probe does not attach.
+        let cookieless = CapturedRequest::from(&stored(
+            "POST",
+            "http://127.0.0.1:8099/account/update",
+            &form,
+            &cloudflare,
+        ));
+        assert!(!cookieless.has_cookie);
+        assert!(!rever_tools_probe::is_csrf_candidate(
+            "POST",
+            cookieless.content_type.as_deref(),
+            cookieless.has_cookie
+        ));
+        // The same request with the session cookie attaches it.
+        let cookie = [
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Cookie", "session=abc"),
+        ];
+        let cookied = CapturedRequest::from(&stored(
+            "POST",
+            "http://127.0.0.1:8099/account/update",
+            &cookie,
+            &cloudflare,
+        ));
+        assert!(rever_tools_probe::is_csrf_candidate(
+            "POST",
+            cookied.content_type.as_deref(),
+            cookied.has_cookie
+        ));
+        // A cacheable GET attaches cache_poison_probe; the fronting Server header
+        // on every lab response attaches http_smuggling_probe.
+        let page = CapturedRequest::from(&stored(
+            "GET",
+            "http://127.0.0.1:8099/page",
+            &[],
+            &[
+                ("Cache-Control", "public, max-age=300"),
+                ("Server", "cloudflare"),
+            ],
+        ));
+        assert!(page.cache_poison_relevant);
+        assert!(page.response_proxy);
     }
 
     #[test]
