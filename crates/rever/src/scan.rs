@@ -1974,12 +1974,12 @@ impl ScanRun {
                     }
                 }
                 AgentEvent::ToolResult(_, result) => {
-                    if let Some(title) = turn.outcome.pending_finding.take() {
-                        if finding_saved(&result) {
-                            turn.outcome.finding_adds += 1;
-                            if !title.is_empty() {
-                                self.log(LineKind::Finding, title, turn.label.clone());
-                            }
+                    if let Some(title) = turn.outcome.pending_finding.take()
+                        && finding_saved(&result)
+                    {
+                        turn.outcome.finding_adds += 1;
+                        if !title.is_empty() {
+                            self.log(LineKind::Finding, title, turn.label.clone());
                         }
                     }
                 }
