@@ -302,7 +302,16 @@ fn save(path: &Path, findings: &[Finding]) {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             }
-            std::fs::write(path, text).map_err(|e| e.to_string())
+            // Write-then-rename so a crash or kill mid-write can never truncate the
+            // store and lose every finding already persisted; rename is atomic on
+            // the same filesystem. Callers are serialized by the store mutex, so
+            // the unique temp name only guards against a stray leftover.
+            let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
+            std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                e.to_string()
+            })
         });
     if let Err(error) = written {
         eprintln!("[findings] save failed: {error}");
@@ -1261,6 +1270,28 @@ mod tests {
         let (is_error, _) = call(&FindingAdd, &ctx, json!({ "title": "t", "body": "b" })).await;
         assert!(!is_error);
         assert!(nested.join("findings.json").exists());
+    }
+
+    // The scan counts a finding and then the app reports it by reading the store
+    // back through `export_findings` (the app.rs scan report path). A new finding
+    // must survive that round trip, on disk and in the scoped report, or the tally
+    // and the report disagree ("발견 N" vs "No findings recorded").
+    #[tokio::test]
+    async fn a_new_finding_persists_and_the_scoped_report_reads_it_back() {
+        let site = "http://127.0.0.1:8099/";
+        let dir = TempDir::new();
+        let ctx = dir.ctx(Some("http://127.0.0.1:8099/"));
+        let args = json!({ "title": "XSS in q", "body": "reflected", "category": "vuln" });
+        let (is_error, _) = call(&FindingAdd, &ctx, args).await;
+        assert!(!is_error);
+
+        // Persisted to disk, not just held in memory.
+        assert!(disk(&dir).contains("XSS in q"));
+
+        // The scoped report (all=false) the scan asks for reads it back.
+        let report = export_findings(&ctx, Some(site), None, false).unwrap();
+        assert!(report.contains("XSS in q"), "{report}");
+        assert_ne!(report, "No findings recorded yet for localhost:8099.");
     }
 
     #[tokio::test]

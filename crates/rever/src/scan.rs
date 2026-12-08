@@ -488,6 +488,16 @@ fn finding_title(args: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether a `finding_add` result shows the store actually saved a new finding.
+/// A real save returns a JSON object carrying the new finding's `"id"`; the
+/// dedup and noise gates return a plain `not saved: …` string, and a validation
+/// error carries neither. A worker cut off at its deadline produces no result at
+/// all, so its finding is simply never tallied. The tally thus matches the set
+/// the report reads back from `findings.json`.
+fn finding_saved(result: &str) -> bool {
+    result.contains("\"id\"") && !result.contains("not saved")
+}
+
 fn path_of(url: &str) -> String {
     url::Url::parse(url)
         .map(|parsed| parsed.path().to_owned())
@@ -1383,9 +1393,16 @@ pub fn tool_cards(defs: &[ToolDef]) -> String {
 }
 
 /// A phase's turn outcome, distilled.
+#[derive(Default)]
 struct TurnOutcome {
     final_text: String,
     finding_adds: u32,
+    /// Title of a `finding_add` whose command fired but whose result has not come
+    /// back yet. It is tallied into `finding_adds` only once its result shows the
+    /// store saved it, so a worker cut off at its deadline (no result at all) or
+    /// one refused by the dedup/noise gate ("not saved") never inflates the count
+    /// past what the report persists to `findings.json`.
+    pending_finding: Option<String>,
 }
 
 struct Turn {
@@ -1426,10 +1443,7 @@ impl Turn {
             label,
             url,
             job,
-            outcome: TurnOutcome {
-                final_text: String::new(),
-                finding_adds: 0,
-            },
+            outcome: TurnOutcome::default(),
             failed: None,
             done: false,
             stopped: false,
@@ -1776,7 +1790,14 @@ impl ScanRun {
         let Some(session) = turn.session.as_mut() else {
             return;
         };
-        for event in session.drain() {
+        let events = session.drain();
+        self.apply_events(turn, events);
+    }
+
+    /// Route one batch of agent events into the turn. Split out of `drain_turn`
+    /// so the finding tally can be exercised without a live CLI session.
+    fn apply_events(&mut self, turn: &mut Turn, events: Vec<AgentEvent>) {
+        for event in events {
             match event {
                 AgentEvent::Text(text) => turn.outcome.final_text.push_str(&text),
                 AgentEvent::ToolCall(name, input) => {
@@ -1788,14 +1809,27 @@ impl ScanRun {
                         .map_or_else(Vec::new, own_cli_calls);
                     let shown = calls.first().map_or(name.clone(), |(tool, _)| tool.clone());
                     self.log(LineKind::Tool, shown, turn.label.clone());
-                    for (_, args) in calls.iter().filter(|(tool, _)| tool == "finding_add") {
-                        turn.outcome.finding_adds += 1;
-                        if let Some(title) = finding_title(args.as_ref()) {
-                            self.log(LineKind::Finding, title, turn.label.clone());
+                    // The command only *asks* to record a finding; it is tallied
+                    // and shown as a finding when its result confirms the store
+                    // saved it (see the ToolResult arm). Counting the firing is
+                    // what made "발견 N" disagree with an empty report: a worker
+                    // cut off at its deadline, or refused by the dedup/noise gate,
+                    // persisted nothing yet still bumped the count.
+                    if let Some((_, args)) = calls.iter().find(|(tool, _)| tool == "finding_add") {
+                        turn.outcome.pending_finding =
+                            Some(finding_title(args.as_ref()).unwrap_or_default());
+                    }
+                }
+                AgentEvent::ToolResult(_, result) => {
+                    if let Some(title) = turn.outcome.pending_finding.take() {
+                        if finding_saved(&result) {
+                            turn.outcome.finding_adds += 1;
+                            if !title.is_empty() {
+                                self.log(LineKind::Finding, title, turn.label.clone());
+                            }
                         }
                     }
                 }
-                AgentEvent::ToolResult(..) => {}
                 // A worker has nobody to ask: what its own rules do not allow is refused.
                 AgentEvent::Permission(ask) => (ask.answer)(RequestPermissionResponse {
                     outcome: RequestPermissionOutcome::Cancelled,
@@ -2419,10 +2453,7 @@ impl ScanRun {
                     session: Some(session),
                     label: None,
                     url: None,
-                    outcome: TurnOutcome {
-                        final_text: String::new(),
-                        finding_adds: 0,
-                    },
+                    outcome: TurnOutcome::default(),
                     failed: None,
                     done: false,
                     started: Instant::now(),
@@ -3895,15 +3926,80 @@ mod tests {
         assert_eq!(short_loc("not a url"), "not a url");
     }
 
+    /// A Bash tool call carrying a `finding_add` command for `title`.
+    fn finding_add_call(title: &str) -> AgentEvent {
+        AgentEvent::ToolCall(
+            "Bash".to_owned(),
+            json!({ "command": format!("revb call finding_add '{{\"title\":\"{title}\"}}'") }),
+        )
+    }
+
+    #[test]
+    fn finding_saved_tells_a_real_save_from_a_gate_refusal() {
+        assert!(finding_saved(
+            "{\n  \"id\": \"abc\",\n  \"title\": \"XSS in q\"\n}"
+        ));
+        assert!(!finding_saved(
+            "not saved: an endpoint finding for the same host+path already exists — #7 \"old\""
+        ));
+        assert!(!finding_saved(
+            "not saved: negative / false-positive results aren't recorded (scan-noise policy)"
+        ));
+        assert!(!finding_saved(
+            "MCP error -32602: Input validation error: Invalid arguments for tool finding_add"
+        ));
+        assert!(!finding_saved(""));
+    }
+
+    #[test]
+    fn a_finding_is_tallied_only_when_its_result_confirms_the_save() {
+        let mut scan = ScanRun::new("http://127.0.0.1:8099/", 1, "full");
+        let mut turn = turn_with(None, Instant::now());
+        scan.apply_events(
+            &mut turn,
+            vec![
+                finding_add_call("XSS in q"),
+                AgentEvent::ToolResult("Bash".to_owned(), "{\n  \"id\": \"abc\"\n}".to_owned()),
+            ],
+        );
+        assert_eq!(turn.outcome.finding_adds, 1);
+    }
+
+    #[test]
+    fn a_finding_add_cut_off_before_its_result_is_not_tallied() {
+        // H1: the command fired, so the count used to rise, but the session was
+        // dropped at its deadline before the result came back — nothing persisted.
+        let mut scan = ScanRun::new("http://127.0.0.1:8099/", 1, "full");
+        let mut turn = turn_with(None, Instant::now());
+        scan.apply_events(&mut turn, vec![finding_add_call("XSS in q")]);
+        assert_eq!(turn.outcome.finding_adds, 0);
+    }
+
+    #[test]
+    fn a_finding_add_refused_by_a_gate_is_not_tallied() {
+        // H2: the command ran but the dedup/noise gate refused it, so the store
+        // never changed and the report never holds it.
+        let mut scan = ScanRun::new("http://127.0.0.1:8099/", 1, "full");
+        let mut turn = turn_with(None, Instant::now());
+        scan.apply_events(
+            &mut turn,
+            vec![
+                finding_add_call("dupe"),
+                AgentEvent::ToolResult(
+                    "Bash".to_owned(),
+                    "not saved: an endpoint finding already exists".to_owned(),
+                ),
+            ],
+        );
+        assert_eq!(turn.outcome.finding_adds, 0);
+    }
+
     fn turn_with(limit: Option<Duration>, started: Instant) -> Turn {
         Turn {
             session: None,
             label: None,
             url: None,
-            outcome: TurnOutcome {
-                final_text: String::new(),
-                finding_adds: 0,
-            },
+            outcome: TurnOutcome::default(),
             failed: None,
             done: false,
             started,
