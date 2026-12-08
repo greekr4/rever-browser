@@ -177,20 +177,22 @@ fn evaluate_cswsh(
         return None;
     }
     let how = match origin {
-        OriginCheck::Absent => "자격증명 쿠키가 붙은 핸드셰이크가 Origin 헤더 없이도 완료되었다",
-        _ => "자격증명 쿠키가 붙은 핸드셰이크가 교차 사이트 Origin 으로도 완료되었다",
+        OriginCheck::Absent => {
+            "A handshake carrying credential cookies completed without an Origin header"
+        }
+        _ => "A handshake carrying credential cookies completed with a cross-site Origin",
     };
     Some(Issue {
         id: "cswsh",
         severity: "high",
         candidate: !proven,
-        title: "교차 사이트 WebSocket 하이재킹(CSWSH) 가능".to_owned(),
+        title: "Cross-site WebSocket hijacking (CSWSH) possible".to_owned(),
         detail: format!(
-            "{how}. 서버가 Origin 을 검증하지 않으면 공격자 페이지가 피해자 브라우저의 쿠키로 소켓을 열어 인증된 스트림을 가로챌 수 있다. {}핸드셰이크에서 Origin 을 엄격히 허용 목록으로 검증하고 WebSocket 전용 CSRF 토큰을 쓴다.",
+            "{how}. If the server does not validate Origin an attacker page can open the socket with the victim browser's cookies and read the authenticated stream. {}Validate Origin against a strict allow list on the handshake and use a WebSocket-specific CSRF token.",
             if proven {
-                "교차 사이트 Origin 으로 보낸 업그레이드가 101 로 완료되어 확정되었다. "
+                "The upgrade sent with a cross-site Origin completed with 101 so this is confirmed. "
             } else {
-                "loopback / lab 타겟이면 active 확인이 교차 사이트 Origin 업그레이드를 1회 시도한다. "
+                "On a loopback / lab target the active check tries one cross-site Origin upgrade. "
             }
         ),
     })
@@ -206,8 +208,8 @@ fn evaluate_cleartext(secure: bool, sensitive: bool) -> Option<Issue> {
         id: "ws_cleartext",
         severity: "medium",
         candidate: false,
-        title: "인증 데이터를 평문 ws:// 로 전송".to_owned(),
-        detail: "핸드셰이크가 wss:// 가 아닌 ws:// 이고 쿠키나 토큰 같은 인증 정보를 함께 보낸다. 같은 네트워크의 중간자가 세션을 그대로 읽는다. wss:// 로만 연결하도록 바꾼다.".to_owned(),
+        title: "Authentication data sent over cleartext ws://".to_owned(),
+        detail: "The handshake uses ws:// rather than wss:// and carries authentication data such as cookies or tokens. A man in the middle on the same network can read the session as it is. Allow connections over wss:// only.".to_owned(),
     })
 }
 
@@ -217,9 +219,9 @@ fn evaluate_token_in_url(param: Option<&str>) -> Option<Issue> {
         id: "ws_token_in_url",
         severity: "medium",
         candidate: false,
-        title: format!("WebSocket URL 쿼리에 인증 토큰 노출: {name}"),
+        title: format!("Auth token exposed in the WebSocket URL query: {name}"),
         detail: format!(
-            "핸드셰이크 URL 쿼리 파라미터 `{name}` 에 인증 토큰이 들어 있다. URL 은 서버 접근 로그와 이후 로드되는 리소스의 Referer 로 새어 나간다. 토큰은 쿼리가 아니라 첫 메시지나 쿠키 또는 Sec-WebSocket-Protocol 로 전달한다."
+            "The handshake URL query parameter `{name}` holds an auth token. The URL leaks into server access logs and the Referer of resources loaded afterwards. Pass the token in the first message or in a cookie or in Sec-WebSocket-Protocol instead of the query."
         ),
     })
 }
@@ -496,7 +498,7 @@ fn run_active_confirm(base: &RequestSpec, origin: OriginCheck) -> ActiveResult {
             summary: json!({
                 "attempted": false,
                 "note": format!(
-                    "active 확인은 raw 소켓을 보내 loopback / lab 호스트로만 제한된다. {} 는 둘 다 아니라 오프라인 판정만 했다. 소유한 호스트면 lab target 으로 지정한다.",
+                    "The active check sends a raw socket so it is limited to loopback / lab hosts. {} is neither so only the offline analysis ran. Mark a host you own as a lab target to run it.",
                     u.host_str().unwrap_or("")
                 ),
             }),

@@ -447,7 +447,7 @@ impl Tool for SsrfProbe {
                     "candidate",
                     "medium",
                     format!(
-                        "the {param} value is a server-fetched URL, but 운영 타겟이라 내부 요청 전송 생략. Mark it a lab target to confirm in-band. dedup by (endpoint, param)."
+                        "the {param} value is a server-fetched URL but the internal request was not sent on a production target. Mark it a lab target to confirm in-band. dedup by (endpoint, param)."
                     ),
                 ),
                 None => (
@@ -465,7 +465,7 @@ impl Tool for SsrfProbe {
             } else if !lab {
                 json!({
                     "sent": false,
-                    "note": "active fetch skipped: not a loopback / lab host (운영 타겟이라 내부 요청 전송 생략). Mark it a lab target to confirm.",
+                    "note": "active fetch skipped: not a loopback / lab host (the internal request is not sent on a production target). Mark it a lab target to confirm.",
                 })
             } else if !marked {
                 json!({ "sent": false, "note": "no parameter slot to inject." })

@@ -247,11 +247,11 @@ struct Finding {
 /// Which response place the reflection is in, for the note.
 fn where_of(reflection: &Reflection) -> &'static str {
     if reflection.location && reflection.body_url {
-        "Location 헤더와 응답 본문의 절대 URL"
+        "the Location header and an absolute URL in the body"
     } else if reflection.location {
-        "Location 헤더"
+        "the Location header"
     } else {
-        "응답 본문의 절대 URL"
+        "an absolute URL in the body"
     }
 }
 
@@ -267,15 +267,15 @@ fn findings_of(request_header: &str, offline: &Reflection, active: &[ActiveReply
             return; // dedup by (endpoint, header); endpoint is fixed per call
         }
         let kind = if reflection.security_relevant {
-            "비밀번호 재설정류 URL 로 반영됨 (리셋 링크 포이즈닝 가능)"
+            "as a password-reset style URL (reset link poisoning possible)"
         } else {
-            "절대 URL/리다이렉트로 반영됨"
+            "as an absolute URL or redirect"
         };
         out.push(Finding {
             header: header.clone(),
             stage,
             severity: reflection.severity(),
-            note: format!("{} {kind}: {}", where_of(reflection), header),
+            note: format!("Reflected into {} {kind}: {header}", where_of(reflection)),
         });
     };
     if offline.reflects_url() {
@@ -365,7 +365,7 @@ impl Tool for HostHeaderProbe {
                 } else {
                     let host = u.host_str().unwrap_or("");
                     active_note = format!(
-                        "active 단계는 raw 소켓을 보내 loopback / lab 호스트로만 제한된다. {host} 는 둘 다 아니라 오프라인 판정만 했다. 소유한 호스트면 lab target 으로 지정한다."
+                        "The active stage sends a raw socket so it is limited to loopback / lab hosts. {host} is neither so only the offline analysis ran. Mark a host you own as a lab target to run it."
                     );
                 }
             }

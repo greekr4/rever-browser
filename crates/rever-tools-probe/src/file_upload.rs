@@ -88,9 +88,9 @@ impl UploadRisk {
 
     fn label(self) -> &'static str {
         match self {
-            UploadRisk::Executable => "실행형 스크립트 (RCE)",
-            UploadRisk::Markup => "마크업 (저장형 XSS)",
-            UploadRisk::Benign => "일반 파일",
+            UploadRisk::Executable => "executable script (RCE)",
+            UploadRisk::Markup => "markup (stored XSS)",
+            UploadRisk::Benign => "ordinary file",
         }
     }
 }
@@ -481,7 +481,7 @@ impl Tool for FileUploadProbe {
             let Some(file_part) = parts.iter().find(|p| p.is_file()).cloned() else {
                 return ok(pretty(&json!({
                     "vulnerable": false,
-                    "note": "캡처 요청에서 multipart 파일 파트(filename=\"…\")를 찾지 못했다. multipart/form-data 업로드 요청의 requestId 를 넘긴다.",
+                    "note": "No multipart file part (filename=\"…\") was found in the captured request. Pass the requestId of a multipart/form-data upload request.",
                 })));
             };
             let filename = file_part.filename.clone().unwrap_or_default();
@@ -505,7 +505,7 @@ impl Tool for FileUploadProbe {
                     variant: "captured".to_owned(),
                     severity: risk.severity(),
                     note: format!(
-                        "캡처된 업로드가 위험 타입({})이고 서버가 2xx 로 받아 저장 경로를 노출했다: {filename}",
+                        "The captured upload is of a dangerous type ({}) and the server accepted it with 2xx and exposed the stored path: {filename}",
                         risk.label()
                     ),
                 });
@@ -544,14 +544,14 @@ impl Tool for FileUploadProbe {
                         variant: outcome.label.clone(),
                         severity: outcome.risk.severity(),
                         note: format!(
-                            "우회 변형 {} ({}) 이 2xx 로 수락되고 저장 파일이 다시 서빙됐다: {} ({})",
+                            "Bypass variant {} ({}) was accepted with 2xx and the stored file is served back: {} ({})",
                             outcome.label,
                             outcome.filename,
                             outcome.risk.label(),
                             if matches!(outcome.risk, UploadRisk::Executable) {
                                 "RCE"
                             } else {
-                                "저장형 XSS"
+                                "stored XSS"
                             }
                         ),
                     });

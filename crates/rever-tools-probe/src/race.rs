@@ -115,18 +115,18 @@ pub fn race_decision(responses: &[RaceResp]) -> RaceVerdict {
     if responses.len() < 2 {
         return verdict(
             false,
-            "동시 요청이 2건 미만이라 경쟁을 판정할 수 없다.".to_owned(),
+            "Fewer than 2 concurrent requests so a race cannot be judged.".to_owned(),
         );
     }
     if successes >= 2 {
         let note = if rejects >= 1 {
             format!(
-                "동시 요청 {}건 중 {successes}건이 2xx 로 성공했고 {rejects}건은 거부됐다. 서버가 1회 제한을 의도했지만 경쟁에서 놓쳐 단일 실행 동작이 중복 적용됐다(TOCTOU). 중복 성공이 증거다.",
+                "Of {} concurrent requests {successes} succeeded with 2xx and {rejects} were rejected. The server intends a single-use limit but missed it under the race so the single-run action was applied more than once (TOCTOU). The repeated successes are the evidence.",
                 responses.len()
             )
         } else {
             format!(
-                "동시 요청 {}건 중 {successes}건이 2xx 로 성공했고 거부가 하나도 없다. 1회 제한 가드가 경쟁에서 완전히 패배한 모습이다. 잔액이나 재고나 카운트로 중복 적용을 교차 확인하라.",
+                "Of {} concurrent requests {successes} succeeded with 2xx and none was rejected: the single-use guard lost the race completely. Cross-check the repeated application against the balance or stock or counter.",
                 responses.len()
             )
         };
@@ -135,12 +135,12 @@ pub fn race_decision(responses: &[RaceResp]) -> RaceVerdict {
     if successes == 1 {
         return verdict(
             false,
-            "정확히 1건만 2xx 로 성공했다. 서버가 동시 요청을 올바르게 직렬화했으므로 경쟁은 발견되지 않았다.".to_owned(),
+            "Exactly 1 request succeeded with 2xx. The server serialized the concurrent requests correctly so no race was found.".to_owned(),
         );
     }
     verdict(
         false,
-        "2xx 성공이 하나도 없다. 재생이 실패했거나(세션 만료나 잘못된 requestId) 엔드포인트가 동작을 수행하지 않았다. 판정 불가다.".to_owned(),
+        "No request succeeded with 2xx. The replay failed (expired session or wrong requestId) or the endpoint did not perform the action: inconclusive.".to_owned(),
     )
 }
 
@@ -191,7 +191,7 @@ impl Tool for RaceProbe {
                 return ok(pretty(&json!({
                     "vulnerable": false,
                     "fired": false,
-                    "note": "race-condition 미검증: 운영 타겟이라 동시발사 생략",
+                    "note": "race condition unverified: concurrent burst skipped on a production target",
                     "target": spec.url,
                 })));
             }
@@ -300,7 +300,7 @@ mod tests {
         assert!(verdict.vulnerable);
         assert_eq!(verdict.successes, 10);
         assert_eq!(verdict.rejects, 0);
-        assert!(verdict.note.contains("교차 확인"));
+        assert!(verdict.note.contains("Cross-check"));
     }
 
     #[test]
@@ -319,7 +319,7 @@ mod tests {
         let verdict = race_decision(&responses);
         assert!(!verdict.vulnerable);
         assert_eq!(verdict.successes, 0);
-        assert!(verdict.note.contains("판정 불가"));
+        assert!(verdict.note.contains("inconclusive"));
     }
 
     #[test]
@@ -327,7 +327,7 @@ mod tests {
         let verdict = race_decision(&[resp(200, "x")]);
         assert!(!verdict.vulnerable);
         assert_eq!(verdict.successes, 1);
-        assert!(verdict.note.contains("2건 미만"));
+        assert!(verdict.note.contains("Fewer than 2"));
     }
 
     #[test]
