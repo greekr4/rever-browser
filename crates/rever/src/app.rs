@@ -2123,6 +2123,35 @@ impl Browser {
                             .update(cx, |editor, cx| editor.show_response_tree(false, cx));
                     });
                 }
+                // The spaces grid with an agent at work in the shown space: its tile
+                // carries the agent's status line, Take over and Stop.
+                for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+                    let _ = this.update(cx, |this, cx| {
+                        this.theme_mode = mode;
+                        this.rebuild_views(cx);
+                        let now = Instant::now();
+                        this.agent_busy = true;
+                        this.turn_started = Some(now);
+                        let space = this.space;
+                        if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.space == space) {
+                            tab.agent_acted = Some(now);
+                        }
+                        this.spaces_open = true;
+                        this.spaces_zoom = None;
+                        cx.notify();
+                    });
+                    settle(800).await;
+                    report_shot(&dir, &format!("spaces-agent-{suffix}.png"));
+                    // Half a second later the cursor is in the other half of its blink.
+                    settle(500).await;
+                    report_shot(&dir, &format!("spaces-agent-{suffix}-blink.png"));
+                }
+                let _ = this.update(cx, |this, cx| {
+                    this.agent_busy = false;
+                    this.turn_started = None;
+                    this.spaces_open = false;
+                    cx.notify();
+                });
                 // The Red Team dialog in its Green CRT skin (banner + config rows).
                 let _ = this.update(cx, |this, cx| {
                     this.theme_mode = ThemeMode::Dark;
