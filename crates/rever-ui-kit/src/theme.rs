@@ -27,6 +27,8 @@ pub struct Theme {
     pub http_5xx: Rgba,
     pub status_error: Rgba,
     pub status_warn: Rgba,
+    /// Something running right now, as the agent's blinking cursor: a bright amber.
+    pub run: Rgba,
 }
 
 /// Port of the `mode` in `src/renderer/src/stores/app-theme.ts`: light by default,
@@ -102,6 +104,7 @@ impl Theme {
             http_5xx: rgb(0xc62828),
             status_error: rgb(0xc62828),
             status_warn: rgb(0x8a6100),
+            run: rgb(0xf59e0b),
         }
     }
 
@@ -129,6 +132,7 @@ impl Theme {
             http_5xx: rgb(0xff5555),
             status_error: rgb(0xff6b6b),
             status_warn: rgb(0xffd93d),
+            run: rgb(0xfbbf24),
         }
     }
 

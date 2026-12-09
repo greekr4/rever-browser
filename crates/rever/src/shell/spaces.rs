@@ -3,7 +3,12 @@
 //! new one. Opening it, the page shrinks into its tile; leaving it, the chosen tile
 //! grows to fill the window.
 
-use gpui::{ClickEvent, Context, ObjectFit, Window, div, img, prelude::*, px};
+use std::time::Duration;
+
+use gpui::{
+    Animation, AnimationExt, AnyElement, ClickEvent, Context, ObjectFit, Window, div, img,
+    prelude::*, px,
+};
 use rever_ui_kit::theme::Theme;
 use rever_ui_state::spaces::grid_columns;
 
@@ -27,6 +32,57 @@ const SPACES_CONTEXT: &str = "Spaces";
 
 /// A rectangle in the window: left, top, width, height.
 type Place = (f32, f32, f32, f32);
+
+/// The agent's status on a tile, as one terminal line: `rever ❯ agent running` and a
+/// block cursor that blinks once a second, or stays lit when motion is reduced.
+fn agent_line(theme: &Theme) -> AnyElement {
+    let cursor = div().w(px(7.0)).h(px(13.0)).flex_none().bg(theme.run);
+    let cursor = if reduce_motion() {
+        cursor.into_any_element()
+    } else {
+        cursor
+            .with_animation(
+                "space-agent-cursor",
+                Animation::new(Duration::from_secs(1)).repeat(),
+                |cursor, delta| cursor.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
+            )
+            .into_any_element()
+    };
+    div()
+        .px(px(10.0))
+        .h(px(26.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(theme.border_2)
+        .bg(theme.surface_2)
+        .font_family("Menlo")
+        .text_size(px(12.0))
+        .child(div().text_color(theme.accent).child("rever ❯"))
+        .child(div().text_color(theme.text).child("agent running"))
+        .child(cursor)
+        .into_any_element()
+}
+
+/// Whether the system asks apps to cut motion (Accessibility, Reduce motion).
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+fn reduce_motion() -> bool {
+    use objc::runtime::{BOOL, NO, Object};
+    use objc::{class, msg_send, sel, sel_impl};
+    unsafe {
+        let workspace: *mut Object = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let reduce: BOOL = msg_send![workspace, accessibilityDisplayShouldReduceMotion];
+        reduce != NO
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn reduce_motion() -> bool {
+    false
+}
 
 /// How wide a tile is when `tiles` of them share a window `width` wide.
 fn tile_width(width: f32, tiles: usize) -> f32 {
@@ -151,15 +207,17 @@ impl Browser {
                 .map(|tab| tab.title.clone())
                 .unwrap_or_default();
             let working = tabs.iter().any(|tab| self.agent_on(tab));
-            // A small rounded button on the picture, beside the agent's badge.
+            // A small button on the picture, beside the agent's terminal line.
             let pill = |name: &'static str, key: &'static str| {
                 div()
                     .id((name, id.0 as usize))
-                    .px(px(8.0))
-                    .h(px(22.0))
+                    .px(px(10.0))
+                    .h(px(26.0))
                     .flex()
                     .items_center()
-                    .rounded_full()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(theme.border_2)
                     .bg(theme.chrome_toolbar)
                     .hover(move |button| button.bg(hover))
                     .child(lang.t(key))
@@ -208,32 +266,15 @@ impl Browser {
                             .items_center()
                             .gap(px(6.0))
                             .text_size(px(11.0))
+                            .child(agent_line(theme))
                             .child(
-                                div()
-                                    .px(px(8.0))
-                                    .h(px(22.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .rounded_full()
-                                    .bg(theme.accent)
-                                    .text_color(theme.bg)
-                                    .child(div().size(px(6.0)).rounded_full().bg(theme.bg))
-                                    .child(lang.t("spaces.agent")),
-                            )
-                            .child(pill("space-take-over", "spaces.takeOver").on_click(
-                                cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    this.stop_agent_in(id, cx);
-                                    this.leave_spaces(id, window, cx);
-                                }),
-                            ))
-                            .child(pill("space-stop", "spaces.stop").on_click(cx.listener(
-                                move |this, _: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.stop_agent_in(id, cx);
-                                },
-                            ))),
+                                pill("space-stop", "spaces.stop")
+                                    .text_color(theme.status_error)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.stop_agent_in(id, cx);
+                                    })),
+                            ),
                     )
                 })
                 .when(closable, |tile| {
