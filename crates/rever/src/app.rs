@@ -4960,7 +4960,9 @@ impl Browser {
         if let Some(handle) = self.redteam_report_win {
             let refreshed = handle.update(cx, |view, window, cx| {
                 view.set(&target, findings, fenced, &report);
-                window.activate_window();
+                if !crate::shot::OFFSCREEN.load(Ordering::Relaxed) {
+                    window.activate_window();
+                }
                 cx.notify();
             });
             if refreshed.is_ok() {
@@ -4970,11 +4972,20 @@ impl Browser {
         let lang = self.lang;
         let mode = self.theme_mode;
         let browser = cx.weak_entity();
-        let bounds = Bounds::centered(None, size(px(760.0), px(880.0)), cx);
+        let offscreen = crate::shot::OFFSCREEN.load(Ordering::Relaxed);
+        let bounds = if offscreen {
+            Bounds {
+                origin: gpui::point(px(-10000.0), px(-10000.0)),
+                size: size(px(760.0), px(880.0)),
+            }
+        } else {
+            Bounds::centered(None, size(px(760.0), px(880.0)), cx)
+        };
         let window = cx
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: !offscreen,
                     titlebar: Some(TitlebarOptions {
                         title: Some(lang.t("scan.report.title").into()),
                         appears_transparent: false,

@@ -5,6 +5,11 @@
 //! or whatever is on the visible screen.
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+/// Set by `--ui-shot` and `--self-check`: every window the app opens then stays far
+/// offscreen and does not take the focus, so nothing shows on the screen.
+pub static OFFSCREEN: AtomicBool = AtomicBool::new(false);
 
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
 use core_graphics::window::{
