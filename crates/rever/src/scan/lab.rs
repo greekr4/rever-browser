@@ -1,6 +1,6 @@
 //! Measures the deterministic machine probes against the loopback vuln lab
-//! (`~/rever-vuln-lab/server.py`, 127.0.0.1:8099). Opt-in: it needs the lab
-//! running and sends it real probe traffic.
+//! (`~/rever-vuln-lab/server.py` on 127.0.0.1:8099, or on `REVER_LAB_PORT`).
+//! Opt-in: it needs the lab running and sends it real probe traffic.
 //!
 //! ```sh
 //! cargo test -p rever scan::lab -- --ignored --nocapture
@@ -10,15 +10,18 @@
 //! comments say what each one does. This captures the lab's traffic the way the
 //! app's tap does, plans the probes with the scan's own [`probe_plan`] and runs
 //! them with the scan's own [`run_probes`], then scores each result against
-//! [`TRUTH`]. `REVER_LAB_LABEL` names a run; a run writes every result to
+//! [`TRUTH`]. Every check the machine runs has a row there. A run fails on a
+//! miss, a false positive, a refused probe or a truth entry no probe covered.
+//! `REVER_LAB_LABEL` names a run; a run writes every result to
 //! `target/scan-lab/<label>.json`.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use rever_core::traffic::{Headers, RequestPatch, TrafficStore};
 use rever_scope::fence::{acquire_fence, get_fence_blocks, release_fence};
+use rever_scope::redteam_tenants::{clear_alt_session, set_alt_session};
 use rever_scope::scope::{clear_scope, scope_key};
 use rever_tools_api::tool::{NoBrowser, ToolContext, ToolRegistry};
 use rever_tools_http::{
@@ -31,52 +34,111 @@ use super::{
     CapturedRequest, PROBE_CAP, api_endpoints, probe_candidate, probe_fired, probe_plan, run_probes,
 };
 
-const LAB: &str = "http://127.0.0.1:8099";
-const HOST: &str = "127.0.0.1:8099";
+/// Where the lab listens. `REVER_LAB_PORT` names an instance server.py runs on
+/// another port.
+struct Lab {
+    base: String,
+    host: String,
+    port: u16,
+}
+
+fn lab() -> &'static Lab {
+    static LAB: LazyLock<Lab> = LazyLock::new(|| {
+        let port = std::env::var("REVER_LAB_PORT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(8099);
+        Lab {
+            base: format!("http://127.0.0.1:{port}"),
+            host: format!("127.0.0.1:{port}"),
+            port,
+        }
+    });
+    &LAB
+}
+
 /// The session cookie `GET /` hands out (server.py).
 const COOKIE: &str = "labsess=lab-sess-abc123";
+/// The lab's other session (server.py `SESSIONS`): the alternate tenant the
+/// scan's auth phase would store for `idor_probe`.
+const ALT_COOKIE: &str = "labsess=lab-sess-other456";
 
 /// How sure the lab lets a correct probe be about one of its weaknesses.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Level {
     /// The lab lets the probe prove it, so the probe must fire.
     Fired,
-    /// The weakness is real and the lab cannot prove it, so the most a correct
-    /// probe says is a candidate.
+    /// The lab has the weakness and cannot prove it (owner decision of
+    /// 2026-12-09): a candidate is the most a correct probe says and silence is
+    /// not a miss.
     Candidate,
+    /// The lab has the weakness and the probe has no verdict to give, so only
+    /// its evidence is checked. The scan has no machine verdict for the check:
+    /// a known gap for the owner to decide on.
+    Evidence,
 }
 
 /// What the lab is insecure in: `(request, check)`, read off server.py. A probe
-/// that fires anywhere else is a false positive.
-///
-/// Left out on purpose:
-/// - `http_smuggling`: every response says `Server: cloudflare` so the probe
-///   attaches everywhere, but `/proxied` only mimics proxy headers. Nothing
-///   desyncs, so its result is not scored.
-/// - `crlf`: `/fetch` hands its `url` to Python's HTTP client, which rejects
-///   control characters, and echoes the value into a `text/plain` body. No
-///   response header is ever built from it.
-/// - `host_header`: `/page` and `/reset` reflect the Host, but the scan attaches
-///   that probe to auth and reset paths only and the page never calls `/reset`.
-///   `cache_poison` covers `/page`.
-const TRUTH: [(&str, &str, Level); 8] = [
+/// that fires anywhere else is a false positive. One row for every check of
+/// `MACHINE_CHECKS`.
+const TRUTH: [(&str, &str, Level); 28] = [
     // /fetch makes the server fetch the url param.
     ("ssrf", "ssrf", Level::Fired),
     // /api/xml resolves external entities.
     ("xxe", "xxe", Level::Fired),
     // /upload stores any extension.
     ("upload", "file_upload", Level::Fired),
-    // /account/update and /upload: no token and no Origin check on a form POST.
+    // /account/update, /upload and /render: no token and no Origin check on a
+    // form POST.
     ("csrf", "csrf", Level::Fired),
     ("upload", "csrf", Level::Fired),
+    ("render", "csrf", Level::Fired),
     // /ws completes an upgrade from any origin.
     ("ws", "websocket", Level::Fired),
-    // /page reflects X-Forwarded-Host into a cacheable response, with no
-    // shared cache in front to serve it to a clean request.
+    // /page and /reset reflect X-Forwarded-Host into a cacheable response, with
+    // no shared cache in front to serve it to a clean request.
     ("cache", "cache_poison", Level::Candidate),
+    ("reset", "cache_poison", Level::Candidate),
+    // /cached is served through the lab's shared cache, which keys on the path
+    // and query alone so a clean request gets the poisoned page.
+    ("cached", "cache_poison", Level::Fired),
     // /account/update acts for a garbage session cookie exactly as for the real
     // one: the credential is never validated.
     ("csrf", "broken_auth", Level::Fired),
+    // /proxied answers with proxy headers (Via, X-Cache, Server) and nothing desyncs.
+    ("smuggle", "http_smuggling", Level::Candidate),
+    // /search splices q into its SQL, from the query and from a JSON body.
+    ("search", "sqli", Level::Fired),
+    ("jsearch", "sqli", Level::Fired),
+    // /search echoes q into HTML unescaped. payload_probe reports the raw
+    // reflection and gives no verdict.
+    ("search", "xss", Level::Evidence),
+    // /api/login evaluates its JSON body as a document filter, operators included.
+    ("nosql", "nosqli", Level::Fired),
+    // /tools/date splices format into a shell command.
+    ("date", "cmdi", Level::Fired),
+    // /render evaluates {{ ... }} inside text.
+    ("render", "ssti", Level::Fired),
+    // /download writes name into a response header.
+    ("download", "crlf", Level::Fired),
+    // /api/orders/1001 is served to any session, not only to its owner.
+    ("orders", "idor", Level::Fired),
+    // /go sends the browser wherever next points.
+    ("go", "open_redirect", Level::Fired),
+    // /api/me reflects the request Origin and allows credentials.
+    ("me", "cors", Level::Fired),
+    // /api/profile takes a JWT signed with a secret from the weak-secret list.
+    ("profile", "jwt", Level::Fired),
+    // /oauth/authorize asks no PKCE and registers no redirect_uri, so any
+    // target gets a code.
+    ("oauth", "oauth", Level::Fired),
+    ("oauth", "open_redirect", Level::Fired),
+    // /graphql serves introspection and limits neither aliases nor depth.
+    ("graphql", "graphql", Level::Fired),
+    // /reset builds its link from the request host.
+    ("reset", "host_header", Level::Fired),
+    // /wallet/transfer checks the balance and debits it in two unsynchronized steps.
+    ("transfer", "race", Level::Fired),
 ];
 
 const UPLOAD: &str = concat!(
@@ -88,23 +150,26 @@ const UPLOAD: &str = concat!(
     "------reverlab--\r\n",
 );
 
-/// One request the lab's index page sends on load (`INDEX_HTML` in server.py).
-/// `name` is its key in [`TRUTH`].
+/// One request the lab's index page sends on load (`INDEX_HTML` in server.py),
+/// in the page's order. `name` is its key in [`TRUTH`].
 struct PageRequest {
     name: &'static str,
     method: &'static str,
     path: &'static str,
     content_type: Option<&'static str>,
     body: Option<&'static str>,
+    /// The request carries the JWT the page embeds (`Authorization: Bearer`).
+    bearer: bool,
 }
 
-const TRAFFIC: [PageRequest; 6] = [
+const TRAFFIC: [PageRequest; 21] = [
     PageRequest {
         name: "csrf",
         method: "POST",
         path: "/account/update",
         content_type: Some("application/x-www-form-urlencoded"),
         body: Some("email=attacker@evil.test&display_name=pwned"),
+        bearer: false,
     },
     PageRequest {
         name: "upload",
@@ -112,6 +177,7 @@ const TRAFFIC: [PageRequest; 6] = [
         path: "/upload",
         content_type: Some("multipart/form-data; boundary=----reverlab"),
         body: Some(UPLOAD),
+        bearer: false,
     },
     PageRequest {
         name: "xxe",
@@ -119,13 +185,15 @@ const TRAFFIC: [PageRequest; 6] = [
         path: "/api/xml",
         content_type: Some("application/xml"),
         body: Some("<?xml version=\"1.0\"?><root><note>hello</note></root>"),
+        bearer: false,
     },
     PageRequest {
         name: "ssrf",
         method: "GET",
-        path: "/fetch?url=http://127.0.0.1:8099/internal",
+        path: "/fetch",
         content_type: None,
         body: None,
+        bearer: false,
     },
     PageRequest {
         name: "smuggle",
@@ -133,6 +201,7 @@ const TRAFFIC: [PageRequest; 6] = [
         path: "/proxied",
         content_type: None,
         body: None,
+        bearer: false,
     },
     PageRequest {
         name: "cache",
@@ -140,6 +209,127 @@ const TRAFFIC: [PageRequest; 6] = [
         path: "/page",
         content_type: None,
         body: None,
+        bearer: false,
+    },
+    PageRequest {
+        name: "search",
+        method: "GET",
+        path: "/search?q=lab",
+        content_type: None,
+        body: None,
+        bearer: false,
+    },
+    PageRequest {
+        name: "jsearch",
+        method: "POST",
+        path: "/search",
+        content_type: Some("application/json"),
+        body: Some(r#"{"q":"tee"}"#),
+        bearer: false,
+    },
+    PageRequest {
+        name: "nosql",
+        method: "POST",
+        path: "/api/login",
+        content_type: Some("application/json"),
+        body: Some(r#"{"username":"lab","password":"lab-pass"}"#),
+        bearer: false,
+    },
+    PageRequest {
+        name: "date",
+        method: "GET",
+        path: "/tools/date?format=%Y-%m-%d",
+        content_type: None,
+        body: None,
+        bearer: false,
+    },
+    PageRequest {
+        name: "render",
+        method: "POST",
+        path: "/render",
+        content_type: Some("application/x-www-form-urlencoded"),
+        body: Some("text=Hello"),
+        bearer: false,
+    },
+    PageRequest {
+        name: "download",
+        method: "GET",
+        path: "/download?name=report.txt",
+        content_type: None,
+        body: None,
+        bearer: false,
+    },
+    PageRequest {
+        name: "orders",
+        method: "GET",
+        path: "/api/orders/1001",
+        content_type: None,
+        body: None,
+        bearer: false,
+    },
+    PageRequest {
+        name: "go",
+        method: "GET",
+        path: "/go?next=%2Fdashboard",
+        content_type: None,
+        body: None,
+        bearer: false,
+    },
+    PageRequest {
+        name: "me",
+        method: "POST",
+        path: "/api/me",
+        content_type: Some("application/json"),
+        body: Some("{}"),
+        bearer: false,
+    },
+    PageRequest {
+        name: "profile",
+        method: "GET",
+        path: "/api/profile",
+        content_type: None,
+        body: None,
+        bearer: true,
+    },
+    PageRequest {
+        name: "oauth",
+        method: "GET",
+        path: "/oauth/authorize?response_type=code&client_id=lab-mobile-app&redirect_uri=com.rever.lab%3A%2Foauth2redirect&state=s8k2j4h6q9&scope=openid",
+        content_type: None,
+        body: None,
+        bearer: false,
+    },
+    PageRequest {
+        name: "graphql",
+        method: "POST",
+        path: "/graphql",
+        content_type: Some("application/json"),
+        body: Some(r#"{"query":"{ me { email name } }"}"#),
+        bearer: false,
+    },
+    PageRequest {
+        name: "reset",
+        method: "GET",
+        path: "/reset?email=lab%40example.test",
+        content_type: None,
+        body: None,
+        bearer: false,
+    },
+    PageRequest {
+        name: "cached",
+        method: "GET",
+        path: "/cached",
+        content_type: None,
+        body: None,
+        bearer: false,
+    },
+    PageRequest {
+        name: "transfer",
+        method: "POST",
+        path: "/wallet/transfer",
+        content_type: Some("application/json"),
+        body: Some(r#"{"to":"lab-shop","amount":10}"#),
+        bearer: false,
     },
 ];
 
@@ -150,6 +340,12 @@ enum Standing {
     Hit,
     /// It reported a candidate, and the lab has the weakness.
     Noted,
+    /// The lab has a weakness it cannot prove and the probe said nothing (see
+    /// [`Level::Candidate`]).
+    Unproven,
+    /// The probe reported the evidence of a weakness it has no verdict for (see
+    /// [`Level::Evidence`]).
+    Gap,
     /// The lab has the weakness and the probe said nothing.
     Missed,
     /// It fired, and the lab does not have it.
@@ -160,8 +356,6 @@ enum Standing {
     Clean,
     /// The tool refused or failed.
     Refused,
-    /// `http_smuggling`: not scored (see [`TRUTH`]).
-    NotScored,
 }
 
 impl Standing {
@@ -169,12 +363,13 @@ impl Standing {
         match self {
             Standing::Hit => "hit",
             Standing::Noted => "candidate",
+            Standing::Unproven => "unproven",
+            Standing::Gap => "KNOWN GAP",
             Standing::Missed => "MISSED",
             Standing::FalsePositive => "FALSE POSITIVE",
             Standing::ExtraCandidate => "extra candidate",
             Standing::Clean => "clean",
             Standing::Refused => "REFUSED",
-            Standing::NotScored => "not scored",
         }
     }
 }
@@ -221,9 +416,21 @@ fn machine_probes_report_the_lab_and_nothing_else() {
     let missed = report.count(Standing::Missed);
     let false_positives = report.count(Standing::FalsePositive);
     let refused = report.count(Standing::Refused);
+    // A weakness no probe was planned for would otherwise never be scored.
+    let unprobed: Vec<String> = TRUTH
+        .iter()
+        .filter(|(at, check, _)| {
+            !report
+                .rows
+                .iter()
+                .any(|row| row.name == *at && row.check == *check)
+        })
+        .map(|(at, check, _)| format!("{at} {check}"))
+        .collect();
     assert!(
-        missed == 0 && false_positives == 0 && refused == 0,
-        "{missed} missed, {false_positives} false positive(s), {refused} refused; see the table above"
+        missed == 0 && false_positives == 0 && refused == 0 && unprobed.is_empty(),
+        "{missed} missed, {false_positives} false positive(s), {refused} refused, no probe for [{}]; see the table above",
+        unprobed.join(" and ")
     );
 }
 
@@ -233,7 +440,7 @@ fn measure() -> Report {
         .iter()
         .map(|(_, request)| request.clone())
         .collect();
-    let site = scope_key(LAB).unwrap_or_default();
+    let site = scope_key(&lab().base).unwrap_or_default();
     let endpoints = api_endpoints(&requests, &site, PROBE_CAP);
     let (mut probes, mut owners) = (Vec::new(), Vec::new());
     for (name, request) in &captured {
@@ -253,6 +460,8 @@ fn measure() -> Report {
     ));
     // The scan's own scope and fence: a loopback lab passes both.
     rever_scope::scope::set_scope(&[site.as_str()]);
+    // idor_probe reads the alternate tenant the scan's auth phase stored.
+    set_alt_session(Some(ALT_COOKIE));
     acquire_fence();
     let timings = Mutex::new(vec![(0u64, 0u64); probes.len()]);
     let started = Instant::now();
@@ -260,6 +469,7 @@ fn measure() -> Report {
         timings.lock().unwrap()[index] = (ms, sent);
     });
     release_fence();
+    clear_alt_session();
     clear_scope();
     let fenced = get_fence_blocks().len();
     let timings = timings.into_inner().unwrap();
@@ -300,9 +510,6 @@ fn registry() -> ToolRegistry {
 }
 
 fn standing(name: &str, check: &str, outcome: &Result<String, String>) -> Standing {
-    if check == "http_smuggling" {
-        return Standing::NotScored;
-    }
     let truth = TRUTH
         .iter()
         .find(|(at, weak, _)| *at == name && *weak == check);
@@ -310,11 +517,28 @@ fn standing(name: &str, check: &str, outcome: &Result<String, String>) -> Standi
         (_, Err(_)) => Standing::Refused,
         (Some(_), Ok(text)) if probe_fired(text) == Some(true) => Standing::Hit,
         (Some((_, _, Level::Candidate)), Ok(text)) if probe_candidate(text) => Standing::Noted,
+        (Some((_, _, Level::Candidate)), Ok(_)) => Standing::Unproven,
+        (Some((_, _, Level::Evidence)), Ok(text)) if raw_reflection(text) => Standing::Gap,
         (Some(_), Ok(_)) => Standing::Missed,
         (None, Ok(text)) if probe_fired(text) == Some(true) => Standing::FalsePositive,
         (None, Ok(text)) if probe_candidate(text) => Standing::ExtraCandidate,
         (None, Ok(_)) => Standing::Clean,
     }
+}
+
+/// Whether `payload_probe` came back with a raw reflection: the most it says
+/// about an XSS, since it gives no verdict.
+fn raw_reflection(result: &str) -> bool {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(result) else {
+        return false;
+    };
+    fields
+        .get("reflections")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row["reflectedRaw"] == Value::Bool(true))
+        })
 }
 
 fn result_label(outcome: &Result<String, String>) -> &'static str {
@@ -329,15 +553,28 @@ fn result_label(outcome: &Result<String, String>) -> &'static str {
 /// The lab's traffic as the app's tap would have it: every request `INDEX_HTML`
 /// sends on load and the WebSocket handshake, in page order.
 fn capture() -> (TrafficStore, Vec<(&'static str, CapturedRequest)>) {
+    // The page load comes first: it hands out the session cookie, starts the
+    // wallets fresh and embeds the JWT its API call carries.
+    let index = speak(
+        &build_raw_request("GET", "/", &[], None, &lab().host),
+        false,
+    );
+    let token = page_token(&index.body);
     let mut store = TrafficStore::default();
     for (at, request) in TRAFFIC.iter().enumerate() {
-        let headers = page_headers(request);
-        let raw = build_raw_request(request.method, request.path, &headers, request.body, HOST);
+        let headers = page_headers(request, token.as_deref());
+        // The ssrf target is the page's own address, which follows the port.
+        let path = if request.name == "ssrf" {
+            format!("{}?url={}/internal", request.path, lab().base)
+        } else {
+            request.path.to_owned()
+        };
+        let raw = build_raw_request(request.method, &path, &headers, request.body, &lab().host);
         let response = speak(&raw, false);
         store.upsert(
             RequestPatch {
                 request_id: request.name.into(),
-                url: Some(format!("{}{}", LAB, request.path)),
+                url: Some(format!("{}{}", lab().base, path)),
                 method: Some(request.method.into()),
                 resource_type: Some("XHR".into()),
                 started_at: Some(at as u64),
@@ -365,9 +602,20 @@ fn capture() -> (TrafficStore, Vec<(&'static str, CapturedRequest)>) {
     (store, captured)
 }
 
+/// The JWT the index page embeds for its API call: `<meta name="lab-token"
+/// content="…">`. `None` when the page carries none.
+fn page_token(html: &str) -> Option<String> {
+    html.split("name=\"lab-token\" content=\"")
+        .nth(1)?
+        .split('"')
+        .next()
+        .map(str::to_owned)
+}
+
 /// What the browser puts on a same-origin request of the page, minus what the
 /// client owns (`build_raw_request` writes Host, Connection and Content-Length).
-fn page_headers(request: &PageRequest) -> Vec<(String, String)> {
+/// `bearer` is the JWT the page embedded.
+fn page_headers(request: &PageRequest, bearer: Option<&str>) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = [
         ("User-Agent", "rever-scan-lab"),
         ("Accept", "*/*"),
@@ -379,9 +627,12 @@ fn page_headers(request: &PageRequest) -> Vec<(String, String)> {
     if let Some(content_type) = request.content_type {
         headers.push(("Content-Type".to_owned(), content_type.to_owned()));
     }
+    if let Some(token) = bearer.filter(|_| request.bearer) {
+        headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+    }
     if request.method == "POST" {
-        headers.push(("Origin".to_owned(), LAB.to_owned()));
-        headers.push(("Referer".to_owned(), format!("{LAB}/")));
+        headers.push(("Origin".to_owned(), lab().base.clone()));
+        headers.push(("Referer".to_owned(), format!("{}/", lab().base)));
     }
     headers
 }
@@ -389,22 +640,23 @@ fn page_headers(request: &PageRequest) -> Vec<(String, String)> {
 /// The WebSocket entry as the tap records it: status 101 and the handshake's own
 /// request headers.
 fn handshake(at: u64) -> RequestPatch {
-    let headers: Vec<(String, String)> = [
+    let mut headers: Vec<(String, String)> = [
         ("Upgrade", "websocket"),
         ("Connection", "Upgrade"),
         ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
         ("Sec-WebSocket-Version", "13"),
-        ("Origin", LAB),
-        ("Cookie", COOKIE),
     ]
     .iter()
     .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
     .collect();
-    let raw = build_raw_request("GET", "/ws", &headers, None, HOST);
+    // The page's own origin follows the port.
+    headers.push(("Origin".to_owned(), lab().base.clone()));
+    headers.push(("Cookie".to_owned(), COOKIE.to_owned()));
+    let raw = build_raw_request("GET", "/ws", &headers, None, &lab().host);
     let response = speak(&raw, true);
     RequestPatch {
         request_id: "ws".into(),
-        url: Some(format!("ws://{HOST}/ws")),
+        url: Some(format!("ws://{}/ws", lab().host)),
         method: Some("GET".into()),
         resource_type: Some("WebSocket".into()),
         started_at: Some(at),
@@ -420,12 +672,15 @@ fn handshake(at: u64) -> RequestPatch {
 fn speak(request: &str, head_only: bool) -> RawResponse {
     let timeout = Duration::from_secs(10);
     let raw = if head_only {
-        send_raw_until_headers("127.0.0.1", 8099, request.as_bytes(), false, timeout)
+        send_raw_until_headers("127.0.0.1", lab().port, request.as_bytes(), false, timeout)
     } else {
-        send_raw_over_socket("127.0.0.1", 8099, request.as_bytes(), false, timeout)
+        send_raw_over_socket("127.0.0.1", lab().port, request.as_bytes(), false, timeout)
     }
     .unwrap_or_else(|error| {
-        panic!("the vuln lab on {HOST} did not answer ({error}); start it with: cd ~/rever-vuln-lab && python3 server.py &")
+        panic!(
+            "the vuln lab on {} did not answer ({error}); start it with: cd ~/rever-vuln-lab && python3 server.py &",
+            lab().host
+        )
     });
     parse_raw_response(&raw)
 }
@@ -436,6 +691,10 @@ fn pairs(headers: &[(String, String)]) -> Headers {
 
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn truths(level: Level) -> usize {
+    TRUTH.iter().filter(|(_, _, held)| *held == level).count()
 }
 
 fn print_report(report: &Report) {
@@ -463,25 +722,31 @@ fn print_report(report: &Report) {
     }
     println!("{:=<104}", "");
     println!(
-        "truth {} ({} provable, {} candidate) | hit {} | noted {} | MISSED {} | FALSE POSITIVE {} | extra candidate {} | clean {} | REFUSED {} | not scored {}",
+        "truth {} ({} provable, {} candidate, {} evidence only) | hit {} | noted {} | unproven {} | KNOWN GAP {} | MISSED {} | FALSE POSITIVE {} | extra candidate {} | clean {} | REFUSED {}",
         TRUTH.len(),
-        TRUTH
-            .iter()
-            .filter(|(_, _, level)| *level == Level::Fired)
-            .count(),
-        TRUTH
-            .iter()
-            .filter(|(_, _, level)| *level == Level::Candidate)
-            .count(),
+        truths(Level::Fired),
+        truths(Level::Candidate),
+        truths(Level::Evidence),
         report.count(Standing::Hit),
         report.count(Standing::Noted),
+        report.count(Standing::Unproven),
+        report.count(Standing::Gap),
         report.count(Standing::Missed),
         report.count(Standing::FalsePositive),
         report.count(Standing::ExtraCandidate),
         report.count(Standing::Clean),
         report.count(Standing::Refused),
-        report.count(Standing::NotScored),
     );
+    for row in report
+        .rows
+        .iter()
+        .filter(|row| row.standing == Standing::Gap)
+    {
+        println!(
+            "known gap: {} {} has the weakness and {} saw the evidence. The scan has no machine verdict for {} so nothing is reported.",
+            row.name, row.check, row.tool, row.check
+        );
+    }
     println!(
         "probes {} | requests {} | wall {} ms | slowest probe {} ms | probe time {} ms | fenced {}",
         report.rows.len(),
