@@ -36,11 +36,7 @@ type Place = (f32, f32, f32, f32);
 /// The agent's status on a tile, as one terminal line: `rever ❯ agent running` and a
 /// block cursor that blinks once a second, or stays lit when motion is reduced.
 fn agent_line(theme: &Theme) -> AnyElement {
-    let cursor = div()
-        .w(px(7.0))
-        .h(px(13.0))
-        .flex_none()
-        .bg(theme.status_warn);
+    let cursor = div().w(px(7.0)).h(px(13.0)).flex_none().bg(theme.run);
     let cursor = if reduce_motion() {
         cursor.into_any_element()
     } else {
