@@ -237,7 +237,7 @@ fn body_leaks_internal(body: &str) -> bool {
 /// Whether the response is an error that names an internal fetch the server
 /// attempted (connection refused to a private / metadata address, an unresolved
 /// internal host). A 5xx alone is not enough, the internal target must be named.
-fn error_discloses_fetch(status: u16, body: &str) -> bool {
+fn error_discloses_fetch(_status: u16, body: &str) -> bool {
     let b = body.to_ascii_lowercase();
     let names_internal = b.contains("127.0.0.1")
         || b.contains("169.254.169.254")
@@ -250,7 +250,8 @@ fn error_discloses_fetch(status: u16, body: &str) -> bool {
         || b.contains("could not resolve")
         || b.contains("name or service not known")
         || b.contains("connection timed out");
-    (status >= 500 || fetch_error) && names_internal && fetch_error
+    // The fetch error decides, not the status: a 5xx alone never counted.
+    fetch_error && names_internal
 }
 
 /// The in-band signal for one internal reply against the external control.

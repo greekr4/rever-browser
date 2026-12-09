@@ -207,7 +207,7 @@ fn inject_and_replay(
         .iter()
         .filter(|(name, _)| {
             let lower = name.to_ascii_lowercase();
-            !DROP.contains(&lower.as_str()) && !(override_host && lower == "host")
+            !(DROP.contains(&lower.as_str()) || (override_host && lower == "host"))
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
