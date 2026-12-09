@@ -1864,20 +1864,16 @@ impl Browser {
                 });
                 settle(900).await;
                 report_shot(&dir, "redteam-crt.png");
-                // The HTML report: a finished scan over the seeded API traffic, its
-                // button in the dialog and in the report window, then the report the
-                // button opens in a tab. Run with HOME set to a temp folder: the
-                // button writes into ~/Downloads.
+                // The HTML report: a scan over the seeded API traffic ends, and the
+                // end opens the report window and the HTML report tab by itself. Then
+                // the buttons in the dialog and the window, and the tab. Run with HOME
+                // set to a temp folder: the end writes into ~/Downloads.
                 let _ = this.update(cx, |this, cx| this.seed_ui_shot_scan(cx));
-                settle(900).await;
+                settle(2000).await;
                 report_shot(&dir, "report-html-dialog.png");
                 let title = this
-                    .update(cx, |this, cx| {
-                        this.open_report_window(cx);
-                        this.lang.t("scan.report.title").to_owned()
-                    })
+                    .update(cx, |this, _| this.lang.t("scan.report.title").to_owned())
                     .unwrap_or_default();
-                settle(1200).await;
                 let path = std::path::Path::new(&dir).join("report-html-window.png");
                 match crate::shot::capture_window_titled(&path, &title) {
                     Ok(()) => println!("[ui-shot] {}", path.display()),
@@ -1886,7 +1882,6 @@ impl Browser {
                 let _ = this.update(cx, |this, cx| {
                     this.redteam_open = false;
                     this.set_open_panel(None, cx);
-                    this.open_report_html(cx);
                 });
                 settle(5000).await;
                 report_shot(&dir, "report-html-tab.png");
@@ -5067,22 +5062,19 @@ impl Browser {
             .client
             .update(cx, |store, _| store.ingest(&traffic, now_ms()));
         let mut scan = crate::scan::ScanRun::new(target, 8, "full");
-        scan.endpoints.apply(&traffic.lock().unwrap());
-        let report = rever_tools_redteam::findings::export_findings(
-            &self.tool_context,
-            Some(target),
-            None,
-            false,
-        );
         // Machine findings are persisted without the scan counting them.
         scan.findings = 2;
-        scan.set_report(report);
-        scan.html = self.scan_html(&scan, cx);
+        // A running scan told to stop: two pumps take it through the report to its end,
+        // the path a real scan ends on. No worker starts before the stop.
+        scan.stop();
         self.scan = Some(scan);
+        self.redteam_running = true;
         self.open_redteam(cx);
         self.views
             .redteam_target
             .update(cx, |input, cx| input.set_text(target, cx));
+        self.pump_scan(cx);
+        self.pump_scan(cx);
     }
 
     /// Write the finished scan's HTML report next to the Markdown one and open it in a
