@@ -615,6 +615,12 @@ impl Element for TextElement {
         } else {
             input.scroll_x
         };
+        // And no further than the widest line needs: a field that got wider, or a text
+        // shorter than the one before, is not left scrolled out of sight.
+        let widest = lines
+            .iter()
+            .fold(px(0.), |widest, line| widest.max(line.width));
+        let scroll_x = scroll_x.min((widest + cursor_width - bounds.size.width).max(px(0.)));
         let origin = point(bounds.left() - scroll_x, bounds.top());
         let row_top = |row: usize| origin.y + line_height * row as f32;
 
@@ -1191,6 +1197,30 @@ mod tests {
         assert_eq!(text(&area, cx), "");
         let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(clipboard.as_deref(), Some("SEND\nid:1\n\nbody"));
+    }
+
+    #[gpui::test]
+    fn shorter_text_after_a_long_one_is_shown_from_its_start(cx: &mut TestAppContext) {
+        let (area, cx) = open(cx);
+        let scroll = |cx: &mut VisualTestContext| area.read_with(cx, |area, _| area.scroll_x);
+        // Wider than the window: scrolled sideways to its end, where the cursor is.
+        set(&area, cx, &"x".repeat(2_000));
+        assert!(scroll(cx) > px(0.));
+        // The next text fits: none of it is left outside the field.
+        set(&area, cx, "https://api.test/items");
+        assert_eq!(scroll(cx), px(0.));
+    }
+
+    #[gpui::test]
+    fn field_that_got_wider_shows_text_it_had_scrolled_away(cx: &mut TestAppContext) {
+        let (area, cx) = open(cx);
+        let scroll = |cx: &mut VisualTestContext| area.read_with(cx, |area, _| area.scroll_x);
+        cx.simulate_resize(gpui::size(px(200.), px(400.)));
+        set(&area, cx, &"x".repeat(60));
+        assert!(scroll(cx) > px(0.));
+        cx.simulate_resize(gpui::size(px(1_800.), px(400.)));
+        cx.run_until_parked();
+        assert_eq!(scroll(cx), px(0.));
     }
 
     #[gpui::test]

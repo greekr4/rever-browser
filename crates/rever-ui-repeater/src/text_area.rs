@@ -35,6 +35,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 impl EventEmitter<Submitted> for TextArea {}
 
+/// The room the cursor takes after the last character of a line.
+const CURSOR_WIDTH: Pixels = px(2.);
+
 pub struct TextArea {
     focus_handle: FocusHandle,
     content: String,
@@ -47,6 +50,8 @@ pub struct TextArea {
     single_line: bool,
     /// A message box: Enter sends, and Shift+Enter breaks the line.
     enter_submits: bool,
+    /// A `readonly` field: its text is selected and copied but never changed by a key.
+    read_only: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -79,6 +84,7 @@ impl TextArea {
             placeholder: placeholder.into(),
             single_line: false,
             enter_submits: false,
+            read_only: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -112,6 +118,20 @@ impl TextArea {
             enter_submits: true,
             ..Self::new(placeholder, cx)
         }
+    }
+
+    /// A `<textarea readonly>`: it shows what `set_text` gives it. A drag selects and
+    /// Cmd+C copies as in any field. Typing and pasting and deleting do nothing.
+    pub fn read_only(cx: &mut Context<Self>) -> Self {
+        Self {
+            read_only: true,
+            ..Self::new("", cx)
+        }
+    }
+
+    /// Where the field was painted last. None before its first paint.
+    pub fn bounds(&self) -> Option<Bounds<Pixels>> {
+        self.last_bounds
     }
 
     /// How high the text was when it was last painted, wrapped lines included: what a
@@ -222,6 +242,9 @@ impl TextArea {
     }
 
     fn backspace(&mut self, _: &kit::Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.selected_range.is_empty() {
             self.select_to(self.previous_boundary(self.cursor_offset()), cx)
         }
@@ -229,6 +252,9 @@ impl TextArea {
     }
 
     fn delete(&mut self, _: &kit::Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.selected_range.is_empty() {
             self.select_to(self.next_boundary(self.cursor_offset()), cx)
         }
@@ -301,6 +327,29 @@ impl TextArea {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.single_line {
+            // One line has only sideways to go: a value longer than its box is read
+            // without moving the cursor through it. A move down is the pane's.
+            let delta = event.delta.pixel_delta(self.last_line_height).x;
+            let viewport = self.last_bounds.map_or(px(0.), |bounds| bounds.size.width);
+            let text = self
+                .last_lines
+                .first()
+                .map_or(px(0.), |line| line.unwrapped_layout.width);
+            let next = scroll_for(
+                f32::from(self.scroll_x - delta),
+                None,
+                0.0,
+                f32::from(viewport),
+                f32::from(text + CURSOR_WIDTH),
+            );
+            if px(next) != self.scroll_x {
+                self.scroll_x = px(next);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
         let viewport = self.last_bounds.map_or(px(0.), |bounds| bounds.size.height);
         let delta = event.delta.pixel_delta(self.last_line_height).y;
         let next = scroll_for(
@@ -342,7 +391,8 @@ impl TextArea {
         }
     }
 
-    fn selected_text(&self) -> Option<String> {
+    /// The text a drag or the keys selected. None when nothing is.
+    pub fn selected_text(&self) -> Option<String> {
         let range = clamp_range(&self.content, self.selected_range.clone());
         (!range.is_empty()).then(|| self.content[range].to_owned())
     }
@@ -563,6 +613,10 @@ impl EntityInputHandler for TextArea {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Every edit comes through here or through the marked form below.
+        if self.read_only {
+            return;
+        }
         let range = self.edit_range(range_utf16.as_ref());
         let new_text = self.typed(new_text);
         let new_text = new_text.as_ref();
@@ -581,6 +635,9 @@ impl EntityInputHandler for TextArea {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let range = self.edit_range(range_utf16.as_ref());
         let new_text = self.typed(new_text);
         let new_text = new_text.as_ref();
@@ -767,7 +824,7 @@ impl Element for TextElement {
             f32::from(content_height),
         ));
         // A single line follows its cursor sideways; wrapped text never scrolls that way.
-        let cursor_width = px(2.);
+        let cursor_width = CURSOR_WIDTH;
         let scroll_x = if input.single_line && !is_placeholder {
             let text_width = lines
                 .first()
@@ -900,11 +957,12 @@ impl Element for TextElement {
 
         let rows = std::mem::take(&mut prepaint.rows);
         let (content_height, is_placeholder) = (prepaint.content_height, prepaint.is_placeholder);
-        self.input.update(cx, |input, cx| {
-            // A parent that sizes the field by its text has to lay out again.
-            if input.content_height != content_height {
-                cx.notify();
-            }
+        let resized = self.input.update(cx, |input, _| {
+            // The parent has to lay out again only when the text stops fitting the
+            // field or leaves room in a field it filled.
+            let resized = input.content_height != content_height
+                && (content_height > bounds.size.height
+                    || input.content_height >= bounds.size.height);
             // The placeholder's lines are not the text's: nothing to hit-test against.
             input.last_lines = if is_placeholder { Vec::new() } else { lines };
             input.last_rows = rows;
@@ -915,7 +973,14 @@ impl Element for TextElement {
             input.scroll_y = scroll_y;
             input.scroll_x = scroll_x;
             input.reveal_cursor = false;
+            resized
         });
+        if resized {
+            // A notify from inside a paint is dropped: it is sent once the frame is
+            // done.
+            let input = self.input.clone();
+            cx.defer(move |cx| input.update(cx, |_, cx| cx.notify()));
+        }
     }
 }
 
@@ -1349,6 +1414,70 @@ mod tests {
         (area, cx)
     }
 
+    /// A field that only shows a text: a response body.
+    fn open_read_only<'a>(
+        text: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<TextArea>, &'a mut VisualTestContext) {
+        cx.update(kit::bind_keys);
+        let text = text.to_owned();
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let area = cx.new(|cx| {
+                let mut area = TextArea::read_only(cx);
+                area.set_text(text, cx);
+                area
+            });
+            Host(area)
+        });
+        let area = host.read_with(cx, |host, _| host.0.clone());
+        (area, cx)
+    }
+
+    #[gpui::test]
+    fn read_only_field_selects_by_a_drag_and_copies_with_cmd_c(cx: &mut TestAppContext) {
+        let (area, cx) = open_read_only("id: abc-123\nname: Kim", cx);
+        let field = area
+            .read_with(cx, |area, _| area.bounds())
+            .expect("painted");
+        // Every glyph of the test font is 0.6 em wide: 6.6px at 11px.
+        let at = |column: f32| point(field.left() + px(6.6 * column), field.top() + px(4.0));
+        let (button, none) = (MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_down(at(4.1), button, none);
+        // A frame between the moves: a real drag is drawn while it goes on.
+        for column in [6.0, 10.9] {
+            cx.simulate_mouse_move(at(column), button, none);
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(at(10.9), button, none);
+        assert_eq!(
+            area.read_with(cx, |area, _| area.selected_text()),
+            Some("abc-123".to_owned())
+        );
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("abc-123".to_owned())
+        );
+    }
+
+    #[gpui::test]
+    fn read_only_field_keeps_its_text_whatever_is_typed(cx: &mut TestAppContext) {
+        let (area, cx) = open_read_only("id: abc-123", cx);
+        let field = area
+            .read_with(cx, |area, _| area.bounds())
+            .expect("painted");
+        cx.simulate_click(field.center(), gpui::Modifiers::none());
+        cx.write_to_clipboard(ClipboardItem::new_string("pasted".to_owned()));
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("backspace delete enter cmd-v cmd-a cmd-x");
+        assert_eq!(text(&area, cx), "id: abc-123");
+        // Cut took nothing out and still copied what was selected.
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("id: abc-123".to_owned())
+        );
+    }
+
     /// A message box, as the chat's composer is.
     fn open_message(cx: &mut TestAppContext) -> (Entity<TextArea>, &mut VisualTestContext) {
         cx.update(kit::bind_keys);
@@ -1775,6 +1904,41 @@ mod tests {
         });
         let field = host.read_with(cx, |host, _| host.0.clone());
         (field, cx)
+    }
+
+    #[gpui::test]
+    fn sideways_wheel_scrolls_a_long_single_line_within_its_text(cx: &mut TestAppContext) {
+        let (field, cx) = open_line(cx);
+        cx.simulate_resize(gpui::size(px(200.0), px(100.0)));
+        field.update(cx, |field, cx| field.set_text("x".repeat(100), cx));
+        cx.run_until_parked();
+        let scroll = |cx: &mut VisualTestContext| field.read_with(cx, |field, _| field.scroll_x);
+        // A value set from outside shows its beginning.
+        assert_eq!(scroll(cx), px(0.0));
+        let bounds = field.read_with(cx, |field, _| field.last_bounds).unwrap();
+        let wheel = |cx: &mut VisualTestContext, x: f32, y: f32| {
+            cx.simulate_event(ScrollWheelEvent {
+                position: bounds.center(),
+                delta: ScrollDelta::Pixels(point(px(x), px(y))),
+                modifiers: Modifiers::default(),
+                touch_phase: TouchPhase::Moved,
+            });
+            cx.run_until_parked();
+        };
+        wheel(cx, -30.0, 0.0);
+        assert_eq!(scroll(cx), px(30.0));
+        // A move down is not the field's: it goes on to the pane around it.
+        wheel(cx, 0.0, -30.0);
+        assert_eq!(scroll(cx), px(30.0));
+        // Past the end it stops where the last of the text is in view.
+        wheel(cx, -50_000.0, 0.0);
+        let (text, view) = field.read_with(cx, |field, _| {
+            let text = field.last_lines[0].unwrapped_layout.width;
+            (text, field.last_bounds.unwrap().size.width)
+        });
+        assert_eq!(scroll(cx), text + px(2.0) - view);
+        wheel(cx, 50_000.0, 0.0);
+        assert_eq!(scroll(cx), px(0.0));
     }
 
     #[gpui::test]

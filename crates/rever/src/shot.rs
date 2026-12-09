@@ -18,10 +18,10 @@ use core_graphics::window::{
 };
 use image::{Rgba, RgbaImage};
 
-/// The window number of our main (frontmost own) window, via AppKit.
+/// Our main (frontmost own) window, via AppKit.
 #[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)]
-fn main_window_number() -> Option<i64> {
+fn main_window() -> Option<*mut objc::runtime::Object> {
     use objc::runtime::Object;
     use objc::{class, msg_send, sel, sel_impl};
     unsafe {
@@ -29,20 +29,77 @@ fn main_window_number() -> Option<i64> {
         let windows: *mut Object = msg_send![app, windows];
         let count: usize = msg_send![windows, count];
         // The largest window is the main content window (GPUI opens one).
-        let mut best: Option<(i64, f64)> = None;
+        let mut best: Option<(*mut Object, f64)> = None;
         for index in 0..count {
             let window: *mut Object = msg_send![windows, objectAtIndex: index];
             if window.is_null() {
                 continue;
             }
-            let number: i64 = msg_send![window, windowNumber];
             let frame: core_graphics::geometry::CGRect = msg_send![window, frame];
             let area = frame.size.width * frame.size.height;
             if best.is_none_or(|(_, b)| area > b) {
-                best = Some((number, area));
+                best = Some((window, area));
             }
         }
-        best.map(|(number, _)| number)
+        best.map(|(window, _)| window)
+    }
+}
+
+/// The window number of that window.
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+fn main_window_number() -> Option<i64> {
+    use objc::{msg_send, sel, sel_impl};
+    main_window().map(|window| unsafe { msg_send![window, windowNumber] })
+}
+
+/// A step of a drag with the left button for [`send_mouse`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseStep {
+    Down,
+    Drag,
+    Up,
+}
+
+/// Gives our window a left mouse event the way AppKit does: an `NSEvent` passed to
+/// `sendEvent:`. `x` and `y` are points from the top left of the window content. The
+/// pointer and the screen are not touched and the window may be far offscreen.
+///
+/// Call it outside any update of the app: the window answers by calling back in.
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+pub fn send_mouse(step: MouseStep, x: f64, y: f64) {
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+    let Some(window) = main_window() else {
+        return;
+    };
+    // NSEventTypeLeftMouseDown and NSEventTypeLeftMouseDragged and NSEventTypeLeftMouseUp.
+    let kind: u64 = match step {
+        MouseStep::Down => 1,
+        MouseStep::Drag => 6,
+        MouseStep::Up => 2,
+    };
+    unsafe {
+        let view: *mut Object = msg_send![window, contentView];
+        let frame: CGRect = msg_send![view, frame];
+        // AppKit counts up from the bottom of the window.
+        let location = CGPoint::new(x, frame.size.height - y);
+        let process: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
+        let now: f64 = msg_send![process, systemUptime];
+        let number: i64 = msg_send![window, windowNumber];
+        let context: *mut Object = std::ptr::null_mut();
+        let event: *mut Object = msg_send![class!(NSEvent),
+            mouseEventWithType: kind
+            location: location
+            modifierFlags: 0u64
+            timestamp: now
+            windowNumber: number
+            context: context
+            eventNumber: 0i64
+            clickCount: 1i64
+            pressure: 1.0f32];
+        let _: () = msg_send![window, sendEvent: event];
     }
 }
 
