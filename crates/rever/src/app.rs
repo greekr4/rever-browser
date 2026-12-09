@@ -5176,9 +5176,8 @@ impl Browser {
                 false,
             );
             actions.extend(scan.set_report(report));
-            if !scan.report.is_empty() {
-                scan.html = self.scan_html(&scan, cx);
-            }
+            // Built at every scan end, findings or not: the owner reads this one.
+            scan.html = self.scan_html(&scan, cx);
         }
         for action in actions {
             match action {
@@ -5246,11 +5245,17 @@ impl Browser {
         }
         // A finished scan lands its report in the report window — after the
         // scan is back in place (open_report_window reads self.scan).
-        let finished_with_report = was_running && !scan.running() && !scan.report.is_empty();
+        let finished = was_running && !scan.running();
+        let finished_with_report = finished && !scan.report.is_empty();
+        let finished_with_html = finished && !scan.html.is_empty();
         if !scan.running() {
             crate::agent::REDTEAM_SCAN.store(false, Ordering::Relaxed);
         }
         self.scan = Some(scan);
+        if finished_with_html {
+            // The HTML report opens in a tab of its own at every scan end.
+            self.open_report_html(cx);
+        }
         if finished_with_report {
             // Deferred: opening mid-pump left the platform window half-drawn
             // (black, off-screen); opening on a later turn works.
