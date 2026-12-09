@@ -42,7 +42,6 @@ impl Browser {
             "apimap" => views.apimap.clone().into(),
             "repeater" => views.repeater.clone().into(),
             "wsrepeater" => views.wsrepeater.clone().into(),
-            "client" => views.client.clone().into(),
             "workflows" => views.workflows.clone().into(),
             _ => return None,
         })

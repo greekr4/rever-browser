@@ -309,7 +309,8 @@ impl Views {
             let traffic = stores.traffic.clone();
             cx.new(|cx| {
                 let host = Arc::new(NativeSender);
-                ClientPanel::new(shelf, editor, traffic, host, lang, theme_mode, cx)
+                // English only in both languages (owner rule), as the Red Team terminal.
+                ClientPanel::new(shelf, editor, traffic, host, Lang::En, theme_mode, cx)
             })
         };
         let workflows_store = cx.new(|_| {
