@@ -443,14 +443,23 @@ impl RepeaterPanel {
             .line_height(px(LINE_HEIGHT))
             .child(div().flex_none().opacity(0.6).child("source:"))
             .child(
+                // A label longer than its room scrolls sideways instead of being cut. The
+                // text is an item kept at its own width, so the line knows how far.
                 clickable("repeater-source")
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .overflow_x_scroll()
+                    .flex()
                     .font_family(MONO)
                     .opacity(0.8)
                     .tooltip(tooltip(label.clone(), t))
-                    .child(label),
+                    .child(
+                        div()
+                            .debug_selector(|| "repeater-source-text".into())
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .child(label),
+                    ),
             )
             .child(
                 button(
@@ -1387,6 +1396,26 @@ mod tests {
             // The field and the select are both inside the request column.
             assert!(method + url < width("repeater-request"), "window {window}");
         }
+    }
+
+    #[gpui::test]
+    fn source_line_longer_than_its_room_scrolls_sideways(cx: &mut TestAppContext) {
+        let stage = open(cx, Ok(ok_response()), true);
+        stage.cx.simulate_resize(gpui::size(px(300.0), px(600.0)));
+        stage.cx.run_until_parked();
+        let room = stage.cx.debug_bounds("repeater-source").unwrap();
+        let text = stage.cx.debug_bounds("repeater-source-text").unwrap();
+        // The whole label is laid out, not cut to the room it has.
+        assert!(text.size.width > room.size.width, "{text:?} in {room:?}");
+        // The line has one way to go, so a plain wheel moves it too.
+        stage.cx.simulate_event(gpui::ScrollWheelEvent {
+            position: room.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-20.0))),
+            ..Default::default()
+        });
+        stage.cx.run_until_parked();
+        let moved = stage.cx.debug_bounds("repeater-source-text").unwrap();
+        assert_eq!(moved.left(), text.left() - px(20.0));
     }
 
     #[gpui::test]

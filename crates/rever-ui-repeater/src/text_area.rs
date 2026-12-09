@@ -35,6 +35,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 impl EventEmitter<Submitted> for TextArea {}
 
+/// The room the cursor takes after the last character of a line.
+const CURSOR_WIDTH: Pixels = px(2.);
+
 pub struct TextArea {
     focus_handle: FocusHandle,
     content: String,
@@ -301,6 +304,29 @@ impl TextArea {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.single_line {
+            // One line has only sideways to go: a value longer than its box is read
+            // without moving the cursor through it. A move down is the pane's.
+            let delta = event.delta.pixel_delta(self.last_line_height).x;
+            let viewport = self.last_bounds.map_or(px(0.), |bounds| bounds.size.width);
+            let text = self
+                .last_lines
+                .first()
+                .map_or(px(0.), |line| line.unwrapped_layout.width);
+            let next = scroll_for(
+                f32::from(self.scroll_x - delta),
+                None,
+                0.0,
+                f32::from(viewport),
+                f32::from(text + CURSOR_WIDTH),
+            );
+            if px(next) != self.scroll_x {
+                self.scroll_x = px(next);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
         let viewport = self.last_bounds.map_or(px(0.), |bounds| bounds.size.height);
         let delta = event.delta.pixel_delta(self.last_line_height).y;
         let next = scroll_for(
@@ -767,7 +793,7 @@ impl Element for TextElement {
             f32::from(content_height),
         ));
         // A single line follows its cursor sideways; wrapped text never scrolls that way.
-        let cursor_width = px(2.);
+        let cursor_width = CURSOR_WIDTH;
         let scroll_x = if input.single_line && !is_placeholder {
             let text_width = lines
                 .first()
@@ -1775,6 +1801,41 @@ mod tests {
         });
         let field = host.read_with(cx, |host, _| host.0.clone());
         (field, cx)
+    }
+
+    #[gpui::test]
+    fn sideways_wheel_scrolls_a_long_single_line_within_its_text(cx: &mut TestAppContext) {
+        let (field, cx) = open_line(cx);
+        cx.simulate_resize(gpui::size(px(200.0), px(100.0)));
+        field.update(cx, |field, cx| field.set_text("x".repeat(100), cx));
+        cx.run_until_parked();
+        let scroll = |cx: &mut VisualTestContext| field.read_with(cx, |field, _| field.scroll_x);
+        // A value set from outside shows its beginning.
+        assert_eq!(scroll(cx), px(0.0));
+        let bounds = field.read_with(cx, |field, _| field.last_bounds).unwrap();
+        let wheel = |cx: &mut VisualTestContext, x: f32, y: f32| {
+            cx.simulate_event(ScrollWheelEvent {
+                position: bounds.center(),
+                delta: ScrollDelta::Pixels(point(px(x), px(y))),
+                modifiers: Modifiers::default(),
+                touch_phase: TouchPhase::Moved,
+            });
+            cx.run_until_parked();
+        };
+        wheel(cx, -30.0, 0.0);
+        assert_eq!(scroll(cx), px(30.0));
+        // A move down is not the field's: it goes on to the pane around it.
+        wheel(cx, 0.0, -30.0);
+        assert_eq!(scroll(cx), px(30.0));
+        // Past the end it stops where the last of the text is in view.
+        wheel(cx, -50_000.0, 0.0);
+        let (text, view) = field.read_with(cx, |field, _| {
+            let text = field.last_lines[0].unwrapped_layout.width;
+            (text, field.last_bounds.unwrap().size.width)
+        });
+        assert_eq!(scroll(cx), text + px(2.0) - view);
+        wheel(cx, 50_000.0, 0.0);
+        assert_eq!(scroll(cx), px(0.0));
     }
 
     #[gpui::test]
