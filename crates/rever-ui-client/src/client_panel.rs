@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, Div, DragMoveEvent, ElementId, Entity, FontWeight, Rgba, SharedString,
-    Stateful, Subscription, Window, div, prelude::*, px, rgb,
+    ClickEvent, Context, Div, DragMoveEvent, ElementId, Entity, FontWeight, Rgba, ScrollHandle,
+    SharedString, Stateful, Subscription, Window, div, prelude::*, px, rgb,
 };
 use rever_cli_spec::cli_spec::CliCommand;
 use rever_cli_spec::shelf::{SavedRequest, ShelfEndpoint, ShelfRequest, ShelfSite};
@@ -19,6 +19,7 @@ use rever_ui_kit::theme::{Theme, ThemeMode};
 use rever_ui_repeater::{RepeaterPanel, RepeaterRequestSpec, RepeaterSender, RepeaterStore};
 
 use crate::store::ClientStore;
+use crate::x_scrollbar::{BAR_H, Grab, x_scrollbar};
 
 /// Stands in for the CSS `ui-monospace, monospace`.
 const MONO: &str = ".AppleSystemUIFontMonospaced";
@@ -33,6 +34,9 @@ const SECTION_MAX_H: f32 = 160.0;
 /// border can be dragged to leave them.
 const MIN_COLUMN_W: f32 = 120.0;
 const MIN_EDITOR_W: f32 = rever_ui_repeater::MIN_PANEL_WIDTH;
+/// The narrowest the page lays its columns out. A window narrower than this scrolls
+/// the page sideways instead of cutting the response off.
+const MIN_PAGE_W: f32 = 2.0 * MIN_COLUMN_W + MIN_EDITOR_W;
 /// The strip at the right edge of a column that takes the drag.
 const HANDLE_W: f32 = 6.0;
 
@@ -150,6 +154,10 @@ pub struct ClientPanel {
     lang: Lang,
     theme_mode: ThemeMode,
     search: Entity<TextInput>,
+    /// The sideways scroll of the whole page and of the endpoint list, each with where
+    /// its scrollbar is held while dragged.
+    page_scroll: (ScrollHandle, Grab),
+    list_scroll: (ScrollHandle, Grab),
     /// The editor holds a request built from the structure: the picked endpoint's
     /// captured call is no longer in the capture.
     skeleton: bool,
@@ -187,6 +195,8 @@ impl ClientPanel {
             lang,
             theme_mode,
             search,
+            page_scroll: Default::default(),
+            list_scroll: Default::default(),
             skeleton: false,
             notice: None,
             _subscriptions: subscriptions,
@@ -366,6 +376,13 @@ impl ClientPanel {
         .on_drag(ColumnDrag(border), |_, _, _, cx| cx.new(|_| gpui::Empty))
         // A press on the strip is not a click on the row under it.
         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
+    }
+
+    fn thumb_color(theme: &Theme) -> Rgba {
+        Rgba {
+            a: 0.45,
+            ..theme.text_dim
+        }
     }
 
     /// A list column. Its width is the basis and not a fixed width: in a row that got
@@ -799,37 +816,53 @@ impl ClientPanel {
                 ))
             })
             .child(
-                clickable("client-endpoints")
+                // Around the list and not in it: the bar stays put while the rows scroll.
+                div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    // Both ways: down the list, and sideways for rows wider than the
-                    // column. A row of items kept at the top, so the list inside is as
-                    // tall and as wide as its rows and not as the column.
-                    .overflow_scroll()
                     .flex()
-                    .items_start()
+                    .flex_col()
                     .child(
-                        div()
-                            .flex_none()
-                            .min_w_full()
-                            .when(groups.is_empty(), |list| {
-                                list.child(Self::note(
-                                    "client-no-match",
-                                    self.lang.t("client.noMatch"),
-                                    theme.text_dim,
-                                ))
-                            })
-                            .children(groups.into_iter().map(|(tag, endpoints)| {
-                                div().child(Self::heading(tag.to_owned(), theme)).children(
-                                    endpoints.into_iter().map(|endpoint| {
-                                        let selected = picked.is_some_and(|picked| {
-                                            picked.command.name == endpoint.command.name
-                                        });
-                                        self.endpoint_row(endpoint, selected, theme, cx)
-                                    }),
-                                )
-                            })),
-                    ),
+                        clickable("client-endpoints")
+                            .flex_1()
+                            .min_h_0()
+                            // Both ways: down the list, and sideways for rows wider than the
+                            // column. A row of items kept at the top, so the list inside is as
+                            // tall and as wide as its rows and not as the column.
+                            .overflow_scroll()
+                            .track_scroll(&self.list_scroll.0)
+                            .flex()
+                            .items_start()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .min_w_full()
+                                    .pb(px(BAR_H))
+                                    .when(groups.is_empty(), |list| {
+                                        list.child(Self::note(
+                                            "client-no-match",
+                                            self.lang.t("client.noMatch"),
+                                            theme.text_dim,
+                                        ))
+                                    })
+                                    .children(groups.into_iter().map(|(tag, endpoints)| {
+                                        div().child(Self::heading(tag.to_owned(), theme)).children(
+                                            endpoints.into_iter().map(|endpoint| {
+                                                let selected = picked.is_some_and(|picked| {
+                                                    picked.command.name == endpoint.command.name
+                                                });
+                                                self.endpoint_row(endpoint, selected, theme, cx)
+                                            }),
+                                        )
+                                    })),
+                            ),
+                    )
+                    .child(x_scrollbar(
+                        &self.list_scroll.0,
+                        &self.list_scroll.1,
+                        Self::thumb_color(theme),
+                    )),
             )
             .when_some(picked, |column, endpoint| {
                 column.child(self.parameter_table(&endpoint.command, theme))
@@ -841,66 +874,83 @@ impl ClientPanel {
 impl Render for ClientPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::resolve(self.theme_mode, window.appearance());
-        let root = div()
+        let page = div()
             .size_full()
             .min_h_0()
-            .flex()
-            .overflow_hidden()
+            .relative()
             .bg(theme.bg)
             .text_color(theme.text)
             .font_family(SANS)
-            .text_size(px(12.0))
-            .on_drag_move(Self::column_drag(
-                Border::Sites,
-                MIN_COLUMN_W + MIN_EDITOR_W,
-                cx,
-            ));
+            .text_size(px(12.0));
         let store = self.store.read(cx);
         let widths = store.columns().unwrap_or((SITES_W, ENDPOINTS_W));
         let sites = store.sites();
         let Some(current) = store.current_site() else {
-            return root.child(Self::note(
+            return page.child(Self::note(
                 "client-empty",
                 self.lang.t("client.empty"),
                 theme.text_dim,
             ));
         };
         let can_save = self.editor_store.read(cx).active().is_some();
-        root.child(
-            self.site_column(&sites, current, store.selected_saved(), widths, &theme, cx)
-                .debug_selector(|| "client-column-sites".into())
-                .child(Self::resize_handle(Border::Sites, cx)),
-        )
-        .child(
-            // The endpoints and the editor share what the sites leave, so the
-            // endpoint border is measured inside this row.
-            div()
-                .flex_1()
-                .min_w(px(MIN_COLUMN_W + MIN_EDITOR_W))
-                .min_h_0()
-                .flex()
-                .on_drag_move(Self::column_drag(Border::Endpoints, MIN_EDITOR_W, cx))
-                .child(
-                    self.endpoint_column(
-                        current,
-                        store.selected_endpoint(),
-                        can_save,
-                        widths,
-                        &theme,
-                        cx,
+        let columns = div()
+            .h_full()
+            .w_full()
+            .min_w(px(MIN_PAGE_W))
+            .flex()
+            .on_drag_move(Self::column_drag(
+                Border::Sites,
+                MIN_COLUMN_W + MIN_EDITOR_W,
+                cx,
+            ))
+            .child(
+                self.site_column(&sites, current, store.selected_saved(), widths, &theme, cx)
+                    .debug_selector(|| "client-column-sites".into())
+                    .child(Self::resize_handle(Border::Sites, cx)),
+            )
+            .child(
+                // The endpoints and the editor share what the sites leave, so the
+                // endpoint border is measured inside this row.
+                div()
+                    .flex_1()
+                    .min_w(px(MIN_COLUMN_W + MIN_EDITOR_W))
+                    .min_h_0()
+                    .flex()
+                    .on_drag_move(Self::column_drag(Border::Endpoints, MIN_EDITOR_W, cx))
+                    .child(
+                        self.endpoint_column(
+                            current,
+                            store.selected_endpoint(),
+                            can_save,
+                            widths,
+                            &theme,
+                            cx,
+                        )
+                        .debug_selector(|| "client-column-endpoints".into())
+                        .child(Self::resize_handle(Border::Endpoints, cx)),
                     )
-                    .debug_selector(|| "client-column-endpoints".into())
-                    .child(Self::resize_handle(Border::Endpoints, cx)),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "client-editor".into())
-                        .flex_1()
-                        .min_w(px(MIN_EDITOR_W))
-                        .min_h_0()
-                        .child(self.editor.clone()),
-                ),
-        )
+                    .child(
+                        div()
+                            .debug_selector(|| "client-editor".into())
+                            .flex_1()
+                            .min_w(px(MIN_EDITOR_W))
+                            .min_h_0()
+                            .child(self.editor.clone()),
+                    ),
+            );
+        // A window too narrow for the columns at their least widths scrolls them
+        // sideways. Only a sideways move of the wheel does: a move down is for the
+        // lists inside.
+        let mut scroll = clickable("client-page")
+            .size_full()
+            .overflow_x_scroll()
+            .track_scroll(&self.page_scroll.0);
+        scroll.style().restrict_scroll_to_axis = Some(true);
+        page.child(scroll.child(columns)).child(x_scrollbar(
+            &self.page_scroll.0,
+            &self.page_scroll.1,
+            Self::thumb_color(&theme),
+        ))
     }
 }
 
@@ -1494,6 +1544,101 @@ mod tests {
         let row = stage.width("client-endpoint-post-users");
         assert!(row > list, "row {row} in a list of {list}");
         assert_eq!(stage.width("client-endpoint-get-orders"), row);
+    }
+
+    #[gpui::test]
+    fn wheel_moves_the_endpoint_list_sideways_and_down(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call(), orders_call()]);
+        stage.store.update(stage.cx, |store, cx| {
+            store.set_columns(SITES_W, MIN_COLUMN_W);
+            cx.notify();
+        });
+        stage.cx.simulate_resize(gpui::size(px(1200.0), px(150.0)));
+        stage.cx.run_until_parked();
+        let row = |stage: &mut Stage<'_>| {
+            stage
+                .cx
+                .debug_bounds("client-endpoint-post-users")
+                .unwrap()
+                .origin
+        };
+        let list = stage.cx.debug_bounds("client-endpoints").unwrap();
+        let wheel = |stage: &mut Stage<'_>, x: f32, y: f32| {
+            stage.cx.simulate_event(gpui::ScrollWheelEvent {
+                position: list.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(x), px(y))),
+                ..Default::default()
+            });
+            stage.cx.run_until_parked();
+        };
+        let start = row(&mut stage);
+        wheel(&mut stage, -30.0, 0.0);
+        assert_eq!(row(&mut stage), gpui::point(start.x - px(30.0), start.y));
+        wheel(&mut stage, 0.0, -10.0);
+        assert_eq!(
+            row(&mut stage),
+            gpui::point(start.x - px(30.0), start.y - px(10.0))
+        );
+    }
+
+    #[gpui::test]
+    fn window_narrower_than_the_columns_scrolls_the_page_sideways(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call()]);
+        stage.cx.simulate_resize(gpui::size(px(500.0), px(600.0)));
+        stage.cx.run_until_parked();
+        // The columns keep their least widths: the page is wider than the window.
+        assert_eq!(stage.width("client-page"), 500.0);
+        assert!(stage.width("client-editor") >= MIN_EDITOR_W);
+        let sites = stage.cx.debug_bounds("client-column-sites").unwrap();
+        let editor = stage.cx.debug_bounds("client-editor").unwrap();
+        assert_eq!(f32::from(editor.right() - sites.left()), MIN_PAGE_W);
+        // A sideways move of the wheel brings the rest into view. A move down does not
+        // move the page.
+        let wheel = |stage: &mut Stage<'_>, x: f32, y: f32| {
+            stage.cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(px(480.0), px(590.0)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(x), px(y))),
+                ..Default::default()
+            });
+            stage.cx.run_until_parked();
+        };
+        wheel(&mut stage, 0.0, -50.0);
+        let left =
+            |stage: &mut Stage<'_>| stage.cx.debug_bounds("client-column-sites").unwrap().left();
+        assert_eq!(left(&mut stage), sites.left());
+        wheel(&mut stage, -100.0, 0.0);
+        assert_eq!(left(&mut stage), sites.left() - px(100.0));
+        // And it stops at the end of the page.
+        wheel(&mut stage, -5_000.0, 0.0);
+        let editor = stage.cx.debug_bounds("client-editor").unwrap();
+        assert_eq!(f32::from(editor.right()), 500.0);
+    }
+
+    #[gpui::test]
+    fn dragging_the_bar_under_the_endpoint_list_scrolls_it_sideways(cx: &mut TestAppContext) {
+        let stage = open(cx, vec![users_call(), orders_call()]);
+        stage.store.update(stage.cx, |store, cx| {
+            store.set_columns(SITES_W, MIN_COLUMN_W);
+            cx.notify();
+        });
+        stage.cx.run_until_parked();
+        let list = stage.cx.debug_bounds("client-endpoints").unwrap();
+        let row = stage.cx.debug_bounds("client-endpoint-post-users").unwrap();
+        assert!(row.right() > list.right());
+        // The thumb starts at the left end of the bar along the bottom of the list.
+        let from = gpui::point(list.left() + px(6.0), list.bottom() - px(BAR_H / 2.0));
+        let (button, none) = (gpui::MouseButton::Left, Modifiers::default());
+        stage.cx.simulate_mouse_down(from, button, none);
+        for dx in [20.0, 400.0] {
+            let to = gpui::point(from.x + px(dx), from.y);
+            stage.cx.simulate_mouse_move(to, button, none);
+            stage.cx.run_until_parked();
+        }
+        stage.cx.simulate_mouse_up(from, button, none);
+        stage.cx.run_until_parked();
+        // Dragged past the end: the last of the row is at the edge of the list.
+        let row = stage.cx.debug_bounds("client-endpoint-post-users").unwrap();
+        assert_eq!(row.right(), list.right());
     }
 
     #[gpui::test]

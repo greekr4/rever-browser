@@ -10,6 +10,7 @@
 pub mod client_panel;
 pub mod shelf_files;
 pub mod store;
+mod x_scrollbar;
 
 pub use client_panel::{ClientHost, ClientPanel};
 pub use shelf_files::ShelfFiles;
