@@ -2160,6 +2160,27 @@ impl Browser {
                 });
                 settle(900).await;
                 report_shot(&dir, "redteam-crt.png");
+                // The HTML report: a scan over the seeded API traffic ends, and the
+                // end opens the report window and the HTML report tab by itself. Then
+                // the buttons in the dialog and the window, and the tab. Run with HOME
+                // set to a temp folder: the end writes into ~/Downloads.
+                let _ = this.update(cx, |this, cx| this.seed_ui_shot_scan(cx));
+                settle(2000).await;
+                report_shot(&dir, "report-html-dialog.png");
+                let title = this
+                    .update(cx, |this, _| this.lang.t("scan.report.title").to_owned())
+                    .unwrap_or_default();
+                let path = std::path::Path::new(&dir).join("report-html-window.png");
+                match crate::shot::capture_window_titled(&path, &title) {
+                    Ok(()) => println!("[ui-shot] {}", path.display()),
+                    Err(error) => eprintln!("[ui-shot] report-html-window.png: {error}"),
+                }
+                let _ = this.update(cx, |this, cx| {
+                    this.redteam_open = false;
+                    this.set_open_panel(None, cx);
+                });
+                settle(5000).await;
+                report_shot(&dir, "report-html-tab.png");
                 let _ = this.update(cx, |_, cx| cx.quit());
             })
             .detach();
@@ -5240,7 +5261,9 @@ impl Browser {
         if let Some(handle) = self.redteam_report_win {
             let refreshed = handle.update(cx, |view, window, cx| {
                 view.set(&target, findings, fenced, &report);
-                window.activate_window();
+                if !crate::shot::OFFSCREEN.load(Ordering::Relaxed) {
+                    window.activate_window();
+                }
                 cx.notify();
             });
             if refreshed.is_ok() {
@@ -5249,11 +5272,21 @@ impl Browser {
         }
         let lang = self.lang;
         let mode = self.theme_mode;
-        let bounds = Bounds::centered(None, size(px(760.0), px(880.0)), cx);
+        let browser = cx.weak_entity();
+        let offscreen = crate::shot::OFFSCREEN.load(Ordering::Relaxed);
+        let bounds = if offscreen {
+            Bounds {
+                origin: gpui::point(px(-10000.0), px(-10000.0)),
+                size: size(px(760.0), px(880.0)),
+            }
+        } else {
+            Bounds::centered(None, size(px(760.0), px(880.0)), cx)
+        };
         let window = cx
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: !offscreen,
                     titlebar: Some(TitlebarOptions {
                         title: Some(lang.t("scan.report.title").into()),
                         appears_transparent: false,
@@ -5264,7 +5297,7 @@ impl Browser {
                 |_, cx| {
                     cx.new(|_| {
                         crate::shell::report::ReportWindow::new(
-                            &target, findings, fenced, &report, lang, mode,
+                            &target, findings, fenced, &report, lang, mode, browser,
                         )
                     })
                 },
@@ -5272,6 +5305,104 @@ impl Browser {
             .expect("could not open the report window");
         self.redteam_report_win = Some(window);
         cx.notify();
+    }
+
+    /// The finished scan's HTML report: the endpoints it saw joined with the Client
+    /// shelf, and the findings of its site. No model call.
+    fn scan_html(&self, scan: &crate::scan::ScanRun, cx: &Context<Self>) -> String {
+        use rever_scope::findings_scope::{filter_by_origin, resolve_export_scope};
+        let target = scan.target();
+        let scope = resolve_export_scope(Some(target), None, false).scope;
+        let findings = filter_by_origin(
+            rever_tools_redteam::findings::list_findings(&self.tool_context),
+            scope.as_deref(),
+            false,
+        );
+        let meta = crate::scan_report::report_meta(
+            target,
+            scan.intensity(),
+            scan.pages_seen(),
+            scan.elapsed_secs(),
+            scan.fenced(),
+            now_ms(),
+        );
+        let input = crate::scan_report::report_input(
+            meta,
+            target,
+            &scan.endpoints.sorted(),
+            self.stores.client.read(cx).shelf().sites(),
+            findings,
+            scan.report.clone(),
+        );
+        rever_scan_report::render(&input)
+    }
+
+    /// `--ui-shot`: a finished scan of the seeded `api.shop.test` traffic with two
+    /// machine findings in the (temporary) data folder, and the dialog open on it.
+    fn seed_ui_shot_scan(&mut self, cx: &mut Context<Self>) {
+        use rever_tools_redteam::findings::{MachineFinding, persist_machine_findings};
+        let target = "https://api.shop.test/";
+        let finding = |url: &str, title: &str, severity: &str, confirmed: bool| MachineFinding {
+            url: url.to_owned(),
+            title: title.to_owned(),
+            body: "Seeded for the --ui-shot capture.".to_owned(),
+            category: "vuln".to_owned(),
+            severity: severity.to_owned(),
+            check: format!("ui-shot-{severity}"),
+            tags: Vec::new(),
+            confirmed,
+        };
+        persist_machine_findings(
+            &self.tool_context,
+            vec![
+                finding(
+                    "https://api.shop.test/v1/cart",
+                    "Cart accepts a write without a CSRF token",
+                    "high",
+                    false,
+                ),
+                finding(
+                    "https://api.shop.test/v1/user/profile",
+                    "Profile answers without a session",
+                    "medium",
+                    true,
+                ),
+            ],
+        );
+        let traffic = self.stores.traffic.clone();
+        self.stores
+            .client
+            .update(cx, |store, _| store.ingest(&traffic, now_ms()));
+        let mut scan = crate::scan::ScanRun::new(target, 8, "full");
+        // Machine findings are persisted without the scan counting them.
+        scan.findings = 2;
+        // A running scan told to stop: two pumps take it through the report to its end,
+        // the path a real scan ends on. No worker starts before the stop.
+        scan.stop();
+        self.scan = Some(scan);
+        self.redteam_running = true;
+        self.open_redteam(cx);
+        self.views
+            .redteam_target
+            .update(cx, |input, cx| input.set_text(target, cx));
+        self.pump_scan(cx);
+        self.pump_scan(cx);
+    }
+
+    /// Write the finished scan's HTML report next to the Markdown one and open it in a
+    /// tab: a rever tab loads `file://` pages.
+    pub fn open_report_html(&mut self, cx: &mut Context<Self>) {
+        let Some(scan) = self.scan.as_ref().filter(|scan| !scan.html.is_empty()) else {
+            return;
+        };
+        match crate::shell::report::save_report_html(scan.target(), &scan.html) {
+            Ok(path) => {
+                if let Ok(url) = Url::from_file_path(&path) {
+                    self.open_tab_from_menu(url.as_str(), cx);
+                }
+            }
+            Err(error) => eprintln!("[report] could not write the HTML report: {error}"),
+        }
     }
 
     /// Ask the running scan to stop; its next pump jumps to the report.
@@ -5299,6 +5430,10 @@ impl Browser {
         let Some(mut scan) = self.scan.take() else {
             return;
         };
+        // The HTML report's map: what the pages called while the scan ran.
+        if scan.running() {
+            scan.endpoints.apply(&self.stores.traffic.lock().unwrap());
+        }
         let scratch = data_dir().join("agent-scratch");
         let mcp = self
             .mcp
@@ -5345,6 +5480,8 @@ impl Browser {
                 false,
             );
             actions.extend(scan.set_report(report));
+            // Built at every scan end, findings or not: the owner reads this one.
+            scan.html = self.scan_html(&scan, cx);
         }
         for action in actions {
             match action {
@@ -5412,11 +5549,17 @@ impl Browser {
         }
         // A finished scan lands its report in the report window — after the
         // scan is back in place (open_report_window reads self.scan).
-        let finished_with_report = was_running && !scan.running() && !scan.report.is_empty();
+        let finished = was_running && !scan.running();
+        let finished_with_report = finished && !scan.report.is_empty();
+        let finished_with_html = finished && !scan.html.is_empty();
         if !scan.running() {
             crate::agent::REDTEAM_SCAN.store(false, Ordering::Relaxed);
         }
         self.scan = Some(scan);
+        if finished_with_html {
+            // The HTML report opens in a tab of its own at every scan end.
+            self.open_report_html(cx);
+        }
         if finished_with_report {
             // Deferred: opening mid-pump left the platform window half-drawn
             // (black, off-screen); opening on a later turn works.

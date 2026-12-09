@@ -5,6 +5,11 @@
 //! or whatever is on the visible screen.
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+/// Set by `--ui-shot` and `--self-check`: every window the app opens then stays far
+/// offscreen and does not take the focus, so nothing shows on the screen.
+pub static OFFSCREEN: AtomicBool = AtomicBool::new(false);
 
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
 use core_graphics::window::{
@@ -98,6 +103,34 @@ pub fn send_mouse(step: MouseStep, x: f64, y: f64) {
     }
 }
 
+/// The window number of our window whose title is `title`, via AppKit.
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+fn window_titled(title: &str) -> Option<i64> {
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+    unsafe {
+        let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+        let windows: *mut Object = msg_send![app, windows];
+        let count: usize = msg_send![windows, count];
+        for index in 0..count {
+            let window: *mut Object = msg_send![windows, objectAtIndex: index];
+            if window.is_null() {
+                continue;
+            }
+            let name: *mut Object = msg_send![window, title];
+            if name.is_null() {
+                continue;
+            }
+            let utf8: *const std::os::raw::c_char = msg_send![name, UTF8String];
+            if !utf8.is_null() && std::ffi::CStr::from_ptr(utf8).to_str() == Ok(title) {
+                return Some(msg_send![window, windowNumber]);
+            }
+        }
+        None
+    }
+}
+
 /// `CGRectNull`: the sentinel that tells `CGWindowListCreateImage` to use the
 /// window's own bounds. Its origin is infinity, its size zero.
 fn rect_null() -> CGRect {
@@ -110,7 +143,21 @@ fn rect_null() -> CGRect {
 /// Write a PNG of our window to `path`. Returns the error text on failure.
 #[cfg(target_os = "macos")]
 pub fn capture_main_window(path: &Path) -> Result<(), String> {
-    let window_id = main_window_number().ok_or("no window to capture")? as u32;
+    capture(path, main_window_number().ok_or("no window to capture")?)
+}
+
+/// Write a PNG of our window titled `title` (a second window, such as the report).
+#[cfg(target_os = "macos")]
+pub fn capture_window_titled(path: &Path, title: &str) -> Result<(), String> {
+    capture(
+        path,
+        window_titled(title).ok_or("no window with that title")?,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn capture(path: &Path, window: i64) -> Result<(), String> {
+    let window_id = window as u32;
     let image = create_image(
         rect_null(),
         kCGWindowListOptionIncludingWindow,
@@ -147,5 +194,10 @@ pub fn capture_main_window(path: &Path) -> Result<(), String> {
 
 #[cfg(not(target_os = "macos"))]
 pub fn capture_main_window(_path: &Path) -> Result<(), String> {
+    Err("window capture is only implemented on macOS".to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn capture_window_titled(_path: &Path, _title: &str) -> Result<(), String> {
     Err("window capture is only implemented on macOS".to_owned())
 }

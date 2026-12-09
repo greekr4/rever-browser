@@ -28,6 +28,7 @@ mod panels;
 mod permissions;
 mod profile_windows;
 mod scan;
+mod scan_report;
 mod setup_host;
 mod shell;
 mod shot;
@@ -150,7 +151,9 @@ fn main() {
             // A --self-check run reads pixels from the engine surface, not the window, so
             // put its window far offscreen to keep it off the screen of whoever is at the
             // machine. A normal run centres as usual.
-            let bounds = if launch.self_check.is_some() || launch.ui_shot.is_some() {
+            let offscreen = launch.self_check.is_some() || launch.ui_shot.is_some();
+            shot::OFFSCREEN.store(offscreen, std::sync::atomic::Ordering::Relaxed);
+            let bounds = if offscreen {
                 Bounds {
                     origin: point(px(-10000.0), px(-10000.0)),
                     size: size(px(1440.0), px(900.0)),

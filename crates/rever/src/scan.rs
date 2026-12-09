@@ -1937,6 +1937,11 @@ pub struct ScanRun {
     /// next pump to hand them to the app for persistence.
     pending_machine_findings: Vec<MachineFinding>,
     pub report: String,
+    /// The HTML report the app builds with the Markdown one; empty until then.
+    pub html: String,
+    /// The API endpoints the pages called while the scan ran. It outlives the
+    /// capture's ring, so endpoints of the first pages stay in the HTML report.
+    pub endpoints: rever_ui_apimap::api_map_panel::EndpointMap,
     pub log: Vec<ScanLine>,
     /// One tile per opened tab: what its worker is doing (the tab grid).
     pub tabs: Vec<ScanTab>,
@@ -1986,6 +1991,8 @@ impl ScanRun {
             sweep_pending: false,
             pending_machine_findings: Vec::new(),
             report: String::new(),
+            html: String::new(),
+            endpoints: Default::default(),
             log: Vec::new(),
             tabs: Vec::new(),
             started: std::time::Instant::now(),
@@ -2000,6 +2007,11 @@ impl ScanRun {
     /// Seconds since the scan started (the dialog's live clock).
     pub fn elapsed_secs(&self) -> u32 {
         self.started.elapsed().as_secs() as u32
+    }
+
+    /// "readonly" | "probe" | "full".
+    pub fn intensity(&self) -> &str {
+        &self.intensity
     }
 
     /// What was typed into the dialog's target field when the scan began.

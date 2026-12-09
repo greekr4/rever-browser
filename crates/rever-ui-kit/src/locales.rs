@@ -763,6 +763,7 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "Scans the target page for APIs and secrets and writes a report.",
         "대상 페이지를 스캔해 API와 시크릿을 찾고 보고서로 남깁니다.",
     ),
+    ("scan.panel.html", "HTML report", "HTML 보고서"),
     ("scan.panel.intensity", "Intensity", "Intensity"),
     ("scan.panel.intensity.probe", "Access", "Access"),
     ("scan.panel.intensity.readonly", "Recon", "Recon"),

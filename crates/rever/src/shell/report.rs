@@ -3,7 +3,9 @@
 //! stays readable while the dialog is closed. Content is a snapshot: reports
 //! are final when they land.
 
-use gpui::{ClipboardItem, Context, FontWeight, Render, Window, div, prelude::*, px, rgb};
+use gpui::{
+    ClipboardItem, Context, FontWeight, Render, WeakEntity, Window, div, prelude::*, px, rgb,
+};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 
@@ -14,6 +16,19 @@ pub(crate) fn save_report_markdown(
     target: &str,
     report: &str,
 ) -> std::io::Result<std::path::PathBuf> {
+    save_report(target, "md", report)
+}
+
+/// The HTML report, as `~/Downloads/redteam-<host>-<date>.html` beside the `.md`.
+pub(crate) fn save_report_html(target: &str, html: &str) -> std::io::Result<std::path::PathBuf> {
+    save_report(target, "html", html)
+}
+
+fn save_report(
+    target: &str,
+    extension: &str,
+    content: &str,
+) -> std::io::Result<std::path::PathBuf> {
     let host = url::Url::parse(target)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
@@ -23,8 +38,8 @@ pub(crate) fn save_report_markdown(
         .unwrap_or_else(|| "report".to_owned());
     let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
         .join("Downloads")
-        .join(format!("redteam-{host}-{date}.md"));
-    std::fs::write(&path, report)?;
+        .join(format!("redteam-{host}-{date}.{extension}"));
+    std::fs::write(&path, content)?;
     Ok(path)
 }
 
@@ -37,6 +52,8 @@ pub struct ReportWindow {
     fenced: bool,
     lang: Lang,
     theme_mode: ThemeMode,
+    /// The main window, which holds the scan and opens the HTML report in a tab.
+    browser: WeakEntity<crate::app::Browser>,
 }
 
 impl ReportWindow {
@@ -47,6 +64,7 @@ impl ReportWindow {
         report: &str,
         lang: Lang,
         theme_mode: ThemeMode,
+        browser: WeakEntity<crate::app::Browser>,
     ) -> Self {
         Self {
             target: target.to_owned(),
@@ -55,6 +73,7 @@ impl ReportWindow {
             fenced,
             lang,
             theme_mode,
+            browser,
         }
     }
 
@@ -138,6 +157,15 @@ impl Render for ReportWindow {
                                 .spawn()
                                 .ok();
                         }
+                    },
+                )),
+            )
+            .child(
+                btn("report-html", lang.t("scan.panel.html")).on_click(cx.listener(
+                    |this, _: &gpui::ClickEvent, _, cx| {
+                        let _ = this
+                            .browser
+                            .update(cx, |browser, cx| browser.open_report_html(cx));
                     },
                 )),
             );
