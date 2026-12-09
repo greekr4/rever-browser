@@ -7699,6 +7699,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rever-scan-report"
+version = "0.0.0"
+dependencies = [
+ "pulldown-cmark",
+ "rever-cli-spec",
+ "rever-scope",
+ "rever-tools-redteam",
+ "rever-ui-apimap",
+ "serde_json",
+]
+
+[[package]]
 name = "rever-scope"
 version = "0.0.0"
 dependencies = [

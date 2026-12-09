@@ -1,0 +1,16 @@
+[package]
+name = "rever-scan-report"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The HTML report a scan writes: overview, API map, endpoints and findings in one file"
+
+[dependencies]
+rever-cli-spec = { path = "../rever-cli-spec" }
+# Only tree_layout: the map's coordinates. Nothing here draws with gpui.
+rever-ui-apimap = { path = "../rever-ui-apimap" }
+# is_scan_noise: the overview counts the findings the Markdown report keeps.
+rever-scope = { path = "../rever-scope" }
+rever-tools-redteam = { path = "../rever-tools-redteam" }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+serde_json = { version = "1", features = ["preserve_order"] }
