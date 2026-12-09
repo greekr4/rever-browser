@@ -86,11 +86,20 @@ pub fn is_form_urlencoded(spec: &RequestSpec) -> bool {
         })
 }
 
-/// Substitute every `§` marker with `payload`: URL-encoded in the url (and in a
-/// form body), raw in headers (and a non-form body). The shape sqli/cmd/ssti
-/// share.
+/// Substitute every `§` marker with `payload`: URL-encoded in the url. In the
+/// body it is percent-encoded for a form and escaped for a JSON string; headers
+/// and any other body take it raw. The shape sqli/cmd/ssti share.
 pub fn apply_payload(base: &RequestSpec, payload: &str, form_body: bool) -> RequestSpec {
     let encoded = encode_uri_component(payload);
+    let in_body = |body: &str| {
+        if form_body {
+            body.replace('§', &encoded)
+        } else if is_json(base) {
+            body.replace('§', &json_string_text(payload))
+        } else {
+            body.replace('§', payload)
+        }
+    };
     RequestSpec {
         url: base.url.replace('§', &encoded),
         method: base.method.clone(),
@@ -99,17 +108,39 @@ pub fn apply_payload(base: &RequestSpec, payload: &str, form_body: bool) -> Requ
             .iter()
             .map(|(name, value)| (name.clone(), value.replace('§', payload)))
             .collect(),
-        body: base
-            .body
-            .as_deref()
-            .map(|body| body.replace('§', if form_body { &encoded } else { payload })),
+        body: base.body.as_deref().map(in_body),
     }
 }
 
+/// Whether the request body is `application/json`.
+fn is_json(spec: &RequestSpec) -> bool {
+    spec.headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .is_some_and(|(_, value)| value.to_ascii_lowercase().contains("application/json"))
+}
+
+/// `text` as it goes between the quotes of a JSON string.
+fn json_string_text(text: &str) -> String {
+    serde_json::to_string(text)
+        .ok()
+        .filter(|quoted| quoted.len() >= 2)
+        .map(|quoted| quoted[1..quoted.len() - 1].to_owned())
+        .unwrap_or_else(|| text.to_owned())
+}
+
+/// `body` with the value of its `param` key replaced by the `§` marker. `None`
+/// unless the body is a JSON object that has the key.
+fn json_slot_to_marker(body: &str, param: &str) -> Option<String> {
+    let mut parsed: Value = serde_json::from_str(body).ok()?;
+    *parsed.get_mut(param)? = Value::String("§".to_owned());
+    serde_json::to_string(&parsed).ok()
+}
+
 /// Mark the slot `param` names when the request has it: a query parameter of the
-/// URL, or else a field of a form body. `false` when it has neither, so a caller
-/// that names a parameter the request does not carry hears that instead of sending
-/// a request with a new one.
+/// URL, a field of a form body, or a key of a JSON object body. `false` when it
+/// has none, so a caller that names a parameter the request does not carry hears
+/// that instead of sending a request with a new one.
 pub fn mark_param(url: &mut String, body: &mut Option<String>, param: &str) -> bool {
     let carries = |pairs: &str| {
         pairs
@@ -131,6 +162,13 @@ pub fn mark_param(url: &mut String, body: &mut Option<String>, param: &str) -> b
             body.as_deref().unwrap_or_default(),
             param,
         ));
+        return true;
+    }
+    if let Some(marked) = body
+        .as_deref()
+        .and_then(|body| json_slot_to_marker(body, param))
+    {
+        *body = Some(marked);
         return true;
     }
     false
@@ -156,8 +194,11 @@ pub fn url_slot_to_marker(url: &str, param: &str) -> String {
 /// Rewrite one form field of a URL-encoded body to the `§` marker (append if
 /// absent), then fill any empty sibling field with a benign dummy so required-
 /// field validation doesn't reject the request before the payload reaches its
-/// sink.
+/// sink. The value of a JSON object's key becomes the marker instead.
 pub fn form_slot_to_marker(body: &str, param: &str) -> String {
+    if let Some(json) = json_slot_to_marker(body, param) {
+        return json;
+    }
     let encoded = encode_uri_component(param);
     let re = Regex::new(&format!(r"(^|&){}=[^&]*", regex::escape(param))).expect("valid");
     let marked = if re.is_match(body) {
@@ -285,6 +326,43 @@ mod tests {
             &mut None,
             "q"
         ));
+    }
+
+    #[test]
+    fn a_json_object_key_is_marked_as_its_value() {
+        let mut url = "https://x.test/api".to_owned();
+        let mut body = Some(r#"{"n":1,"username":"lab"}"#.to_owned());
+        assert!(mark_param(&mut url, &mut body, "username"));
+        let marked: Value = serde_json::from_str(body.as_deref().unwrap()).unwrap();
+        assert_eq!(marked["username"], "§");
+        assert_eq!(marked["n"], 1);
+        // A key the object does not have is refused, and nothing is appended.
+        let mut body = Some(r#"{"n":1}"#.to_owned());
+        assert!(!mark_param(&mut url, &mut body, "username"));
+        assert_eq!(body.as_deref(), Some(r#"{"n":1}"#));
+        // sqli, ssti and cmd mark the body through form_slot_to_marker.
+        let marked: Value = serde_json::from_str(&form_slot_to_marker(
+            r#"{"n":1,"username":"lab"}"#,
+            "username",
+        ))
+        .unwrap();
+        assert_eq!(marked["username"], "§");
+        assert_eq!(marked["n"], 1);
+    }
+
+    #[test]
+    fn apply_payload_escapes_a_json_body_as_a_string_value() {
+        let base = RequestSpec {
+            url: "https://x.test/api".to_owned(),
+            method: "POST".to_owned(),
+            headers: [("Content-Type".to_owned(), "application/json".to_owned())]
+                .into_iter()
+                .collect::<Headers>(),
+            body: Some(r#"{"text":"§"}"#.to_owned()),
+        };
+        // A quote and a backslash are escaped, so the body stays one JSON string.
+        let out = apply_payload(&base, "\"\\", false);
+        assert_eq!(out.body.as_deref(), Some(r#"{"text":"\"\\"}"#));
     }
 
     #[test]
