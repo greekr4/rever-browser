@@ -1864,6 +1864,31 @@ impl Browser {
                 });
                 settle(900).await;
                 report_shot(&dir, "redteam-crt.png");
+                // The HTML report: a finished scan over the seeded API traffic, its
+                // button in the dialog and in the report window, then the report the
+                // button opens in a tab. Run with HOME set to a temp folder: the
+                // button writes into ~/Downloads.
+                let _ = this.update(cx, |this, cx| this.seed_ui_shot_scan(cx));
+                settle(900).await;
+                report_shot(&dir, "report-html-dialog.png");
+                let title = this
+                    .update(cx, |this, cx| {
+                        this.open_report_window(cx);
+                        this.lang.t("scan.report.title").to_owned()
+                    })
+                    .unwrap_or_default();
+                settle(1200).await;
+                let path = std::path::Path::new(&dir).join("report-html-window.png");
+                match crate::shot::capture_window_titled(&path, &title) {
+                    Ok(()) => println!("[ui-shot] {}", path.display()),
+                    Err(error) => eprintln!("[ui-shot] report-html-window.png: {error}"),
+                }
+                let _ = this.update(cx, |this, cx| {
+                    this.redteam_open = false;
+                    this.open_report_html(cx);
+                });
+                settle(5000).await;
+                report_shot(&dir, "report-html-tab.png");
                 let _ = this.update(cx, |_, cx| cx.quit());
             })
             .detach();
@@ -5002,6 +5027,56 @@ impl Browser {
             scan.report.clone(),
         );
         rever_scan_report::render(&input)
+    }
+
+    /// `--ui-shot`: a finished scan of the seeded `api.shop.test` traffic with two
+    /// machine findings in the (temporary) data folder, and the dialog open on it.
+    fn seed_ui_shot_scan(&mut self, cx: &mut Context<Self>) {
+        use rever_tools_redteam::findings::{MachineFinding, persist_machine_findings};
+        let target = "https://api.shop.test/";
+        let finding = |url: &str, title: &str, severity: &str, confirmed: bool| MachineFinding {
+            url: url.to_owned(),
+            title: title.to_owned(),
+            body: "Seeded for the --ui-shot capture.".to_owned(),
+            category: "vuln".to_owned(),
+            severity: severity.to_owned(),
+            check: format!("ui-shot-{severity}"),
+            tags: Vec::new(),
+            confirmed,
+        };
+        persist_machine_findings(
+            &self.tool_context,
+            vec![
+                finding(
+                    "https://api.shop.test/v1/cart",
+                    "Cart accepts a write without a CSRF token",
+                    "high",
+                    false,
+                ),
+                finding(
+                    "https://api.shop.test/v1/user/profile",
+                    "Profile answers without a session",
+                    "medium",
+                    true,
+                ),
+            ],
+        );
+        let traffic = self.stores.traffic.clone();
+        self.stores
+            .client
+            .update(cx, |store, _| store.ingest(&traffic, now_ms()));
+        let mut scan = crate::scan::ScanRun::new(target, 8, "full");
+        scan.endpoints.apply(&traffic.lock().unwrap());
+        let report = rever_tools_redteam::findings::export_findings(
+            &self.tool_context,
+            Some(target),
+            None,
+            false,
+        );
+        scan.set_report(report);
+        scan.html = self.scan_html(&scan, cx);
+        self.scan = Some(scan);
+        self.open_redteam(cx);
     }
 
     /// Write the finished scan's HTML report next to the Markdown one and open it in a
