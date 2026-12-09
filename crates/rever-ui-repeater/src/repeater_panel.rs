@@ -646,7 +646,13 @@ impl RepeaterPanel {
                             .font_family(MONO)
                             .text_size(px(11.0))
                             .line_height(px(LINE_HEIGHT))
-                            .child(self.url.clone()),
+                            // A box of its own so a test can see how wide the text is
+                            // drawn: the field has no selector.
+                            .child(
+                                div()
+                                    .debug_selector(|| "repeater-url-text".into())
+                                    .child(self.url.clone()),
+                            ),
                     ),
             )
             .child(Self::scrolled(
@@ -1490,6 +1496,23 @@ mod tests {
         // The box of the tree (its padding and border) ends at the padding of the pane.
         let tree = stage.cx.debug_bounds("json-tree").unwrap();
         assert_eq!(tree.bottom() + px(21.0), area.bottom());
+    }
+
+    #[gpui::test]
+    fn url_text_is_as_wide_as_its_box_after_the_pane_gets_wider(cx: &mut TestAppContext) {
+        let stage = open(cx, Ok(ok_response()), true);
+        for window in [2.0 * MIN_PANE_W, 700.0, 1200.0, 500.0, 900.0] {
+            stage.cx.simulate_resize(gpui::size(px(window), px(600.0)));
+            stage.cx.run_until_parked();
+            let field = stage.cx.debug_bounds("repeater-url").unwrap();
+            let text = stage.cx.debug_bounds("repeater-url-text").unwrap();
+            // The box has 8px of padding and a 1px border on each side.
+            assert_eq!(
+                text.size.width,
+                field.size.width - px(18.0),
+                "window {window}"
+            );
+        }
     }
 
     #[gpui::test]

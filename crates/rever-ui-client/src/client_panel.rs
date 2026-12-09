@@ -924,6 +924,10 @@ impl Render for ClientPanel {
                             .flex_1()
                             .min_w(px(MIN_EDITOR_W))
                             .min_h_0()
+                            // A flex box and not a plain one: in a plain box that grows
+                            // with its row the URL text was drawn at the least width of
+                            // its field and the rest of the field stayed blank.
+                            .flex()
                             .child(self.editor.clone()),
                     ),
             );
@@ -1436,6 +1440,29 @@ mod tests {
         assert_eq!(stage.columns(), Some((SITES_W + 60.0, ENDPOINTS_W)));
         stage.drag("client-resize-endpoints", -80.0);
         assert_eq!(stage.columns(), Some((SITES_W + 60.0, ENDPOINTS_W - 80.0)));
+    }
+
+    #[gpui::test]
+    fn url_text_is_as_wide_as_its_box_at_every_editor_width(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call()]);
+        stage.cx.simulate_resize(gpui::size(px(1020.0), px(700.0)));
+        stage.cx.run_until_parked();
+        stage.click("client-endpoint-post-users");
+        for endpoints in [ENDPOINTS_W, MIN_COLUMN_W, ENDPOINTS_W] {
+            stage.store.update(stage.cx, |store, cx| {
+                store.set_columns(SITES_W, endpoints);
+                cx.notify();
+            });
+            stage.cx.run_until_parked();
+            let field = stage.cx.debug_bounds("repeater-url").unwrap();
+            let text = stage.cx.debug_bounds("repeater-url-text").unwrap();
+            // The box has 8px of padding and a 1px border on each side.
+            assert_eq!(
+                text.size.width,
+                field.size.width - px(18.0),
+                "endpoint column {endpoints}"
+            );
+        }
     }
 
     #[gpui::test]
