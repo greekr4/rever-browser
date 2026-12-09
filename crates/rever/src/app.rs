@@ -91,7 +91,7 @@ const NEW_TAB_URL: &str = "https://www.google.com";
 pub(crate) const PANEL_GROUPS: &[&[&str]] = &[
     &["traffic", "apimap", "websocket", "wasm"],
     &["console", "exceptions"],
-    &["repeater", "wsrepeater", "client", "storage"],
+    &["repeater", "wsrepeater", "storage"],
     &["history", "workflows"],
 ];
 
@@ -112,7 +112,6 @@ pub(crate) fn panel_title_key(panel: &str) -> &'static str {
         "exceptions" => "panel.exceptions",
         "repeater" => "panel.repeater",
         "wsrepeater" => "panel.wsrepeater",
-        "client" => "panel.client",
         "storage" => "panel.storage",
         "history" => "panel.history",
         _ => "panel.workflows",
@@ -1336,6 +1335,8 @@ pub(crate) struct Browser {
     pub space: SpaceId,
     next_space: u32,
     saved_spaces: String,
+    /// The Client page is open: the shelf drawn over the whole page area.
+    pub client_open: bool,
     /// The grid view is open: every space as a tile, in place of the page.
     pub spaces_open: bool,
     pub spaces_focus: FocusHandle,
@@ -2130,6 +2131,7 @@ impl Browser {
             space,
             next_space,
             saved_spaces: String::new(),
+            client_open: false,
             spaces_open: false,
             spaces_focus: cx.focus_handle(),
             spaces_zoom: None,
@@ -2649,7 +2651,7 @@ impl Browser {
                 .update(cx, |panel, cx| panel.refresh(cx));
             self.views.apimap.update(cx, |panel, cx| panel.refresh(cx));
             self.views.wasm.update(cx, |panel, cx| panel.refresh(cx));
-            // The Client shelf collects while its panel is closed too.
+            // The Client shelf collects while its page is closed too.
             let page_url = self.tabs[self.active].url.clone();
             self.views
                 .client
@@ -2768,6 +2770,8 @@ impl Browser {
             return;
         };
         self.engine.load(self.active_id(), url);
+        // The address bar leads to a page, so the page is what shows.
+        self.client_open = false;
         cx.notify();
     }
 
@@ -2844,6 +2848,8 @@ impl Browser {
         if index >= self.tabs.len() {
             return;
         }
+        // Picking a tab shows its page, as it would from any other page.
+        self.client_open = false;
         // The tab being left is idle from now on. When it was just closed there is
         // none: `active` still names its place, which may be past the end.
         if let Some(left) = self.tabs.get_mut(self.active) {
@@ -3229,7 +3235,6 @@ impl Browser {
             "websocket" => store.web_socket_count(),
             "wasm" => self.views.wasm.read(cx).modules().len(),
             "history" => self.stores.history.read(cx).entries().len(),
-            "client" => self.stores.client.read(cx).shelf().sites().len(),
             _ => 0,
         }
     }
@@ -3393,7 +3398,22 @@ impl Browser {
             OpenCollaborator => self.open_collaborator(cx),
             ToggleScopeFilter => self.toggle_scope_filter(cx),
             OpenRedteam => self.open_redteam(cx),
+            OpenClient => self.open_client(cx),
         }
+    }
+
+    /// Show the Client page over the page area. The page under it keeps its size and
+    /// keeps running, so its API calls still reach the shelf.
+    pub(crate) fn open_client(&mut self, cx: &mut Context<Self>) {
+        self.client_open = true;
+        // Keys go to the Client page from now on, not to the page it covers.
+        self.pending_focus = Some(self.root_focus.clone());
+        cx.notify();
+    }
+
+    pub(crate) fn close_client(&mut self, cx: &mut Context<Self>) {
+        self.client_open = false;
+        cx.notify();
     }
 
     /// Open the Decoder popover, seeded from the clipboard so a copied value (the

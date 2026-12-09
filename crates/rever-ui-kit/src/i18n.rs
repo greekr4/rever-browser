@@ -25,7 +25,7 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     (
         "client.empty",
         "No API calls yet. Browse a site and its API is collected here.",
-        "아직 API 호출이 없습니다. 사이트를 둘러보면 API가 여기에 모입니다.",
+        "No API calls yet. Browse a site and its API is collected here.",
     ),
     ("client.in.body", "body", "본문"),
     ("client.in.path", "path", "경로"),
@@ -170,7 +170,7 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "Search panels and tools…",
         "패널과 도구 검색…",
     ),
-    ("panel.client", "Client", "보관함"),
+    ("panel.client", "Client", "Client"),
     (
         "port.panelNotYet",
         "This panel is not available in the Rust app yet.",

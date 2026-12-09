@@ -37,6 +37,8 @@ pub(crate) enum PaletteAction {
     ToggleScopeFilter,
     /// Open the Red Team scan dialog.
     OpenRedteam,
+    /// Open the Client page over the page area.
+    OpenClient,
 }
 
 /// The open palette: its query field and which row is selected.
@@ -93,11 +95,10 @@ pub(crate) fn tool_items(lang: Lang) -> Vec<PaletteItem> {
             label: lang.t("cmd.collaborator").to_owned(),
             keywords: "collaborator oob out-of-band listener callback 콜백 리스너",
         },
-        // A panel, listed here so the "+" menu has a row for it.
         PaletteItem {
-            action: PaletteAction::OpenPanel("client"),
+            action: PaletteAction::OpenClient,
             label: lang.t("panel.client").to_owned(),
-            keywords: "client shelf api collection postman replay send 보관함",
+            keywords: "client shelf api collection postman replay send",
         },
     ]
 }
@@ -118,9 +119,7 @@ pub(crate) fn panel_items(lang: Lang) -> Vec<PaletteItem> {
 /// Every palette entry, in display order, before the query narrows them.
 pub(crate) fn all_items(lang: Lang) -> Vec<PaletteItem> {
     let mut items = panel_items(lang);
-    // A panel among the tools already has its row above.
-    let tools = tool_items(lang).into_iter();
-    items.extend(tools.filter(|item| !matches!(item.action, PaletteAction::OpenPanel(_))));
+    items.extend(tool_items(lang));
     items.push(PaletteItem {
         action: PaletteAction::ToggleScopeFilter,
         label: lang.t("cmd.scopeFilter").to_owned(),
@@ -263,8 +262,8 @@ mod tests {
     fn every_panel_and_the_tools_get_a_palette_entry() {
         let items = all_items(Lang::En);
         let panels = all_panels().count();
-        // One row per panel plus the seven tools, scope-filter and red team.
-        assert_eq!(items.len(), panels + 9);
+        // One row per panel plus the eight tools, scope-filter and red team.
+        assert_eq!(items.len(), panels + 10);
         assert!(items.iter().any(|i| i.action == PaletteAction::OpenDecoder));
         assert!(items.iter().any(|i| i.action == PaletteAction::OpenScope));
         assert!(
@@ -277,20 +276,32 @@ mod tests {
                 .iter()
                 .any(|i| i.action == PaletteAction::OpenComparer)
         );
-        // The "+" tools menu and the palette draw from the same tool list. The menu
-        // also has a row for the Client panel, which the palette lists once.
+        // The "+" tools menu and the palette draw from the same tool list.
         assert_eq!(tool_items(Lang::En).len(), 8);
-        let client = PaletteAction::OpenPanel("client");
-        assert_eq!(items.iter().filter(|i| i.action == client).count(), 1);
     }
 
     #[test]
-    fn more_menu_has_a_row_that_opens_the_client_shelf() {
-        let row = tool_items(Lang::Ko)
-            .into_iter()
-            .find(|item| item.action == PaletteAction::OpenPanel("client"))
-            .expect("the Client row");
-        assert_eq!(row.label, "보관함");
+    fn client_row_opens_the_client_page_and_reads_the_same_in_both_languages() {
+        for lang in [Lang::En, Lang::Ko] {
+            let row = tool_items(lang)
+                .into_iter()
+                .find(|item| item.action == PaletteAction::OpenClient)
+                .expect("the Client row");
+            assert_eq!(row.label, "Client");
+        }
+    }
+
+    #[test]
+    fn client_is_not_one_of_the_bottom_panels() {
+        assert!(all_panels().all(|panel| panel != "client"));
+        let items = all_items(Lang::En);
+        assert!(
+            !items
+                .iter()
+                .any(|i| i.action == PaletteAction::OpenPanel("client"))
+        );
+        let client = PaletteAction::OpenClient;
+        assert_eq!(items.iter().filter(|i| i.action == client).count(), 1);
     }
 
     #[test]

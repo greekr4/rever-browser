@@ -4,6 +4,7 @@
 
 mod chat;
 mod chip_bar;
+mod client;
 pub(crate) mod collaborator;
 pub(crate) mod comparer;
 pub(crate) mod decoder;
@@ -275,6 +276,7 @@ impl Render for Browser {
         let shown_panel = self.panel_last.filter(|_| panel_height > 0.0);
         // The box App.tsx positions the bottom panel and the chip bar in.
         let page = self.page(&theme, cx);
+        let page = self.under_client_page(page, &theme, cx);
         let panel = shown_panel.map(|panel| self.panel(panel, &theme, cx).into_any_element());
         let chip_bar = self.chip_bar(&theme, cx).into_any_element();
         let page_box = panel_column(
