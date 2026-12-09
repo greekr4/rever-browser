@@ -1885,6 +1885,7 @@ impl Browser {
                 }
                 let _ = this.update(cx, |this, cx| {
                     this.redteam_open = false;
+                    this.set_open_panel(None, cx);
                     this.open_report_html(cx);
                 });
                 settle(5000).await;
@@ -5073,10 +5074,15 @@ impl Browser {
             None,
             false,
         );
+        // Machine findings are persisted without the scan counting them.
+        scan.findings = 2;
         scan.set_report(report);
         scan.html = self.scan_html(&scan, cx);
         self.scan = Some(scan);
         self.open_redteam(cx);
+        self.views
+            .redteam_target
+            .update(cx, |input, cx| input.set_text(target, cx));
     }
 
     /// Write the finished scan's HTML report next to the Markdown one and open it in a
