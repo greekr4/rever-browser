@@ -759,6 +759,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("scan.panel.findings", "findings", "발견"),
     (
+        "scan.panel.glmNoKey",
+        "Add a Z.ai key in the model picker to scan with GLM.",
+        "GLM으로 검사하려면 모델 선택기에서 Z.ai 키를 넣으세요.",
+    ),
+    (
         "scan.panel.help",
         "Scans the target page for APIs and secrets and writes a report.",
         "대상 페이지를 스캔해 API와 시크릿을 찾고 보고서로 남깁니다.",

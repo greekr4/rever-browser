@@ -382,7 +382,12 @@ fn prepend_revb_path(cmd: &mut Command) {
 
 /// `REVER_CLAUDE_CLI` wins; otherwise `claude` on PATH, then the usual install
 /// folders (an app started from the Finder has a minimal PATH).
-fn spawn_cli(cwd: &Path, _mcp: Option<(&str, &str)>, model: Option<&str>) -> Result<Child, String> {
+fn spawn_cli(
+    cwd: &Path,
+    _mcp: Option<(&str, &str)>,
+    model: Option<&str>,
+    env: &[(&str, String)],
+) -> Result<Child, String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let candidates = match std::env::var("REVER_CLAUDE_CLI") {
         Ok(path) if !path.is_empty() => vec![path],
@@ -398,6 +403,7 @@ fn spawn_cli(cwd: &Path, _mcp: Option<(&str, &str)>, model: Option<&str>) -> Res
         let mut cmd = Command::new(&candidate);
         cmd.args(cli_args(model))
             .current_dir(cwd)
+            .envs(env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -431,8 +437,20 @@ impl AgentSession {
         model: Option<&str>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
+        Self::spawn_with_env(cwd, mcp, model, &[], wake)
+    }
+
+    /// [`AgentSession::spawn`] with extra env for the CLI (another backend, as
+    /// [`crate::chat_agents::glm_cli_env`] gives).
+    pub fn spawn_with_env(
+        cwd: &Path,
+        mcp: Option<(&str, &str)>,
+        model: Option<&str>,
+        env: &[(&str, String)],
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(cwd).map_err(|error| format!("{}: {error}", cwd.display()))?;
-        let mut child = spawn_cli(cwd, mcp, model)?;
+        let mut child = spawn_cli(cwd, mcp, model, env)?;
         let (Some(stdin), Some(stdout), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
