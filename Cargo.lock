@@ -7540,6 +7540,7 @@ dependencies = [
  "rever-tools-traffic",
  "rever-ui-apimap",
  "rever-ui-chat",
+ "rever-ui-client",
  "rever-ui-console",
  "rever-ui-history",
  "rever-ui-kit",
@@ -7953,6 +7954,18 @@ dependencies = [
  "image",
  "rever-ui-kit",
  "rever-ui-state",
+]
+
+[[package]]
+name = "rever-ui-client"
+version = "0.0.0"
+dependencies = [
+ "gpui",
+ "rever-cli-spec",
+ "rever-core",
+ "rever-ui-kit",
+ "rever-ui-repeater",
+ "serde_json",
 ]
 
 [[package]]

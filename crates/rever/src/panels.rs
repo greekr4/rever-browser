@@ -9,6 +9,7 @@ use gpui::{App, Context, Entity, Task, prelude::*};
 use rever_core::traffic::TrafficStore;
 use rever_formats::console_format::EvalReply;
 use rever_ui_apimap::api_map_panel::{ApiMapEvent, ApiMapPanel, MapView};
+use rever_ui_client::{ClientHost, ClientPanel, ClientStore, ShelfFiles};
 use rever_ui_console::console_panel::{ConsolePanel, Evaluate};
 use rever_ui_console::exceptions_panel::ExceptionsPanel;
 use rever_ui_console::wasm_panel::{self, WasmPanel};
@@ -55,6 +56,12 @@ const APIMAP_VIEW: &str = "rev:apimap-view";
 
 /// The API map's "hide static" toggle, as the user last left it ("1" / "0").
 const APIMAP_HIDE_STATIC: &str = "rev:apimap-hide-static";
+
+/// The folder of the data dir the Client shelf keeps one file per site in.
+const CLIENT_SHELF_DIR: &str = "client-shelf";
+
+/// How long the Client shelf waits for a response.
+const NATIVE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What a widget shows for something the page engine cannot give it yet.
 const NOT_YET: &str = "not available yet";
@@ -107,19 +114,27 @@ pub(crate) struct Stores {
     pub history: Entity<HistoryStore>,
     pub bookmarks: Entity<BookmarksStore>,
     pub storage: Rc<dyn Storage>,
+    /// The Client shelf: the API of each site, read back from the data folder.
+    pub client: Entity<ClientStore>,
+    /// The request the Client shelf's editor holds, and its responses.
+    pub client_editor: Entity<RepeaterStore>,
 }
 
 impl Stores {
-    /// `persist` false keeps history, bookmarks and settings in memory only.
+    /// `persist` false keeps history, bookmarks, settings and the Client shelf in
+    /// memory only.
     pub fn new(traffic: Arc<Mutex<TrafficStore>>, persist: bool, cx: &mut App) -> Self {
         let storage = open_storage(persist);
         let boxed = || Box::new(HistoryStorage(storage.clone()));
+        let shelf_files = persist.then(|| ShelfFiles::new(data_dir().join(CLIENT_SHELF_DIR)));
         Self {
             traffic,
             traffic_state: cx.new(|_| TrafficState::default()),
             history: cx.new(|_| HistoryStore::new(boxed())),
             bookmarks: cx.new(|_| BookmarksStore::new(boxed())),
             storage: storage.clone(),
+            client: cx.new(|_| ClientStore::new(shelf_files)),
+            client_editor: cx.new(|_| RepeaterStore::new()),
         }
     }
 }
@@ -148,6 +163,7 @@ pub(crate) struct Views {
     /// Kept so "send to repeater" can load a request the panel then syncs from.
     pub repeater_store: Entity<RepeaterStore>,
     pub wsrepeater: Entity<WsRepeaterPanel>,
+    pub client: Entity<ClientPanel>,
     pub workflows: Entity<WorkflowPanel>,
     pub workflows_store: Entity<WorkflowsStore>,
 }
@@ -288,6 +304,15 @@ impl Views {
         let wsrepeater = cx.new(|cx| {
             WsRepeaterPanel::new(stores.traffic.clone(), page_sockets, lang, theme_mode, cx)
         });
+        let client = {
+            let (shelf, editor) = (stores.client.clone(), stores.client_editor.clone());
+            let traffic = stores.traffic.clone();
+            cx.new(|cx| {
+                let host = Arc::new(NativeSender);
+                // English only in both languages (owner rule), as the Red Team terminal.
+                ClientPanel::new(shelf, editor, traffic, host, Lang::En, theme_mode, cx)
+            })
+        };
         let workflows_store = cx.new(|_| {
             WorkflowsStore::new(Rc::new(WorkflowsFile {
                 path: workflows_file(),
@@ -320,6 +345,7 @@ impl Views {
             repeater,
             repeater_store,
             wsrepeater,
+            client,
             workflows,
             workflows_store,
         }
@@ -564,6 +590,64 @@ impl RepeaterSender for RepeaterBridge {
             browser: self.browser.clone(),
         }
         .send(request)
+    }
+}
+
+/// The Client shelf's sender: the request leaves this process through the probes' send
+/// path and not through the page's `fetch`. No CORS rule applies, and the captured
+/// `Cookie`, `Authorization`, `Origin`, `Referer` and `sec-*` headers go out as typed.
+/// Scope and the scan's fence still gate it, and the server certificate is verified.
+/// It does not pass the engine, so Match & Replace rules do not apply and the send
+/// does not show in Traffic. `send_raw` runs on a background thread.
+struct NativeSender;
+
+impl RepeaterSender for NativeSender {
+    fn send_raw(&self, spec: RepeaterRequestSpec) -> Result<RepeaterResponse, String> {
+        let request = rever_tools_http::replay_spec(
+            spec.url,
+            &spec.method,
+            spec.headers.entries().iter().cloned(),
+            spec.body,
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let outcome = runtime.block_on(rever_tools_http::send_verified(
+            &request,
+            NATIVE_SEND_TIMEOUT,
+        ));
+        Ok(native_response(outcome))
+    }
+}
+
+impl ClientHost for NativeSender {
+    fn sends_header(&self, name: &str) -> bool {
+        !rever_tools_http::client_owned(name)
+    }
+}
+
+/// What the native send path answered, as the repeater's editor shows a response. A
+/// send that was refused (scope), held (the fence) or failed says why in `error`.
+fn native_response(outcome: rever_tools_http::SendOutcome) -> RepeaterResponse {
+    let mut headers = rever_ui_repeater::Headers::new();
+    for (name, value) in outcome.headers {
+        // A header sent more than once keeps every value, one per line, as a capture does.
+        let value = match headers.get(&name) {
+            Some(earlier) => format!("{earlier}\n{value}"),
+            None => value,
+        };
+        headers.set(name, value);
+    }
+    RepeaterResponse {
+        status: u32::from(outcome.status),
+        status_text: String::new(),
+        headers,
+        body_byte_length: outcome.body.len() as u64,
+        body: outcome.body,
+        body_truncated: false,
+        time_ms: outcome.elapsed_ms,
+        error: outcome.error,
     }
 }
 
@@ -843,6 +927,53 @@ mod tests {
             reconnect: false,
         });
         assert!(!outcome.ok && outcome.error.as_deref() == Some("not-open:3"));
+    }
+
+    #[test]
+    fn native_response_keeps_every_value_of_a_repeated_header() {
+        let response = native_response(rever_tools_http::SendOutcome {
+            status: 200,
+            headers: vec![
+                ("set-cookie".to_owned(), "a=1".to_owned()),
+                ("content-type".to_owned(), "application/json".to_owned()),
+                ("set-cookie".to_owned(), "b=2".to_owned()),
+            ],
+            body: "{\"ok\":true}".to_owned(),
+            elapsed_ms: 12,
+            error: None,
+        });
+        assert_eq!(
+            (
+                response.status,
+                response.headers.get("set-cookie"),
+                response.headers.get("content-type"),
+                response.body_byte_length,
+                response.time_ms,
+            ),
+            (200, Some("a=1\nb=2"), Some("application/json"), 11, 12)
+        );
+    }
+
+    #[test]
+    fn native_response_of_a_fenced_send_says_why() {
+        let response = native_response(rever_tools_http::SendOutcome {
+            status: 204,
+            error: Some("fence active: request recorded, not sent".to_owned()),
+            ..rever_tools_http::SendOutcome::default()
+        });
+        assert_eq!(
+            (response.status, response.error.as_deref()),
+            (204, Some("fence active: request recorded, not sent"))
+        );
+    }
+
+    #[test]
+    fn client_shelf_editor_hides_only_headers_the_transport_writes() {
+        let shown: Vec<&str> = ["Host", "Content-Length", "Cookie", "Origin", "sec-ch-ua"]
+            .into_iter()
+            .filter(|name| NativeSender.sends_header(name))
+            .collect();
+        assert_eq!(shown, ["Cookie", "Origin", "sec-ch-ua"]);
     }
 
     #[test]

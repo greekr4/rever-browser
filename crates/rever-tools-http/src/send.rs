@@ -70,6 +70,17 @@ impl SendOutcome {
 /// state → recorded and returned as 204, not sent. Every probe must go through
 /// here so none can open its own socket and leak past the safety net.
 pub async fn send(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
+    send_gated(spec, timeout, false).await
+}
+
+/// [`send`] for a request a person sends by hand to any site: the same scope and
+/// fence gates, and the server certificate is checked. A self-signed host fails
+/// with a TLS error.
+pub async fn send_verified(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
+    send_gated(spec, timeout, true).await
+}
+
+async fn send_gated(spec: &RequestSpec, timeout: Duration, verify_tls: bool) -> SendOutcome {
     if let Some(block) = scope_block_for_url(Some(&spec.url)) {
         return SendOutcome::refused(block);
     }
@@ -103,12 +114,12 @@ pub async fn send(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
             ..SendOutcome::default()
         };
     }
-    send_unfenced(spec, timeout).await
+    send_unfenced(spec, timeout, verify_tls).await
 }
 
 /// The transport, with no scope/fence check — keep this private so the gate
 /// above is the only entry point.
-async fn send_unfenced(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
+async fn send_unfenced(spec: &RequestSpec, timeout: Duration, verify_tls: bool) -> SendOutcome {
     let started = Instant::now();
     let method = match reqwest::Method::from_bytes(spec.method.as_bytes()) {
         Ok(method) => method,
@@ -130,10 +141,11 @@ async fn send_unfenced(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
     // A client per send on purpose: a probe runs on a runtime of its own, and a
     // connection pooled across probes would outlive the runtime that drives it
     // (its next send then ends with an incomplete message).
-    // Targets are scoped / owned (loopback, lab, or an authorized host), where
-    // self-signed certs are the norm — same rationale as raw_http's AcceptAnyCert.
+    // A probe's targets are scoped / owned (loopback, lab, or an authorized host),
+    // where self-signed certs are the norm — same rationale as raw_http's
+    // AcceptAnyCert. A hand-sent request goes to any site, so it verifies.
     let client = match reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_certs(!verify_tls)
         .redirect(reqwest::redirect::Policy::limited(20))
         .timeout(timeout)
         .build()
@@ -293,6 +305,148 @@ mod tests {
         let out = send(&spec("https://evil.test/x", "GET"), Duration::from_secs(1)).await;
         rever_scope::scope::clear_scope();
         assert_eq!((out.status, sent_on_this_thread()), (0, before + 1));
+    }
+
+    /// A throwaway self-signed certificate for 127.0.0.1 and its key, DER in
+    /// base64. It signs nothing outside this test.
+    const TEST_CERT: &str = "MIIBfTCCASKgAwIBAgIUOCgOTw70H5wRk4mmb9ZjCCpkH2IwCgYIKoZIzj0EAwIwFTETMBEGA1UEAwwKcmV2ZXItdGVzdDAgFw0yNjEyMDkwMjE4NDdaGA8yMTI2MTExNTAyMTg0N1owFTETMBEGA1UEAwwKcmV2ZXItdGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABMdPrFvr/wA8QOQIcTc4SDCh6NN+Oi/upY7PMif0fFxXhTpnPkEyRi9W5CWS9ErrXMNyoS5Y0rPsXHYcFjuxxyKjTjBMMB0GA1UdDgQWBBR22IB4yQP5bH7p4PL8rGogAFrF1TAPBgNVHRMBAf8EBTADAQH/MBoGA1UdEQQTMBGHBH8AAAGCCWxvY2FsaG9zdDAKBggqhkjOPQQDAgNJADBGAiEA9IX4GgMgt0otCe0fSP+4dP16dXBH94TWma3eGiBaZLQCIQCELBXgkfcZ5wElHqSQEDXFRRlbMTo00oJ/hkTHjL3FLw==";
+    const TEST_KEY: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg1ztLTQyZnDiUmSxTIojj7VOSziJ7VwN7dEfICEDs+iyhRANCAATHT6xb6/8APEDkCHE3OEgwoejTfjov7qWOzzIn9HxcV4U6Zz5BMkYvVuQlkvRK61zDcqEuWNKz7Fx2HBY7scci";
+
+    /// An HTTPS server on loopback with the self-signed certificate. It answers
+    /// 200 to every connection whose handshake completes.
+    async fn self_signed_server() -> u16 {
+        use base64::Engine as _;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let der = |text: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .unwrap()
+        };
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(der(TEST_KEY));
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der(TEST_CERT).into()], key.into())
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                // A client that rejects the certificate ends the handshake.
+                let Ok(mut tls) = acceptor.accept(socket).await else {
+                    continue;
+                };
+                let mut request = [0u8; 2048];
+                let _ = tls.read(&mut request).await;
+                let _ = tls
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = tls.shutdown().await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn verified_send_refuses_self_signed_certificate_that_probe_send_accepts() {
+        let _serial = serial();
+        let port = self_signed_server().await;
+        let request = spec(&format!("https://127.0.0.1:{port}/x"), "GET");
+
+        let verified = send_verified(&request, Duration::from_secs(5)).await;
+        assert_eq!(verified.status, 0);
+        assert!(verified.error.is_some());
+
+        let probe = send(&request, Duration::from_secs(5)).await;
+        assert_eq!((probe.status, probe.body.as_str()), (200, "ok"));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn verified_send_keeps_the_fence() {
+        let _serial = serial();
+        rever_scope::fence::acquire_fence();
+        let out = send_verified(
+            &spec("https://api.example.com/x", "DELETE"),
+            Duration::from_secs(1),
+        )
+        .await;
+        rever_scope::fence::release_fence();
+        assert_eq!(out.status, 204);
+        assert!(
+            out.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("recorded, not sent")
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn hand_sent_request_carries_session_headers_and_needs_no_cors_reply() {
+        let _serial = serial();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let read = std::io::Read::read(&mut socket, &mut request).unwrap();
+            // No Access-Control-Allow-* header: a page on another origin could not
+            // read this reply through `fetch`.
+            std::io::Write::write_all(
+                &mut socket,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            )
+            .unwrap();
+            String::from_utf8_lossy(&request[..read]).to_lowercase()
+        });
+        let typed = [
+            ("Host", "captured.example"),
+            ("Cookie", "sid=abc"),
+            ("Authorization", "Bearer t0ken"),
+            ("Origin", "https://app.example.com"),
+            ("Referer", "https://app.example.com/page"),
+            ("sec-fetch-mode", "cors"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let request = crate::request_spec::replay_spec(
+            format!("http://127.0.0.1:{port}/api/items"),
+            "post",
+            typed,
+            Some("{\"a\":1}".to_owned()),
+        );
+        let out = send_verified(&request, Duration::from_secs(5)).await;
+        let received = server.join().unwrap();
+        assert_eq!((out.status, out.body.as_str()), (200, "ok"));
+        for line in [
+            "post /api/items http/1.1",
+            "cookie: sid=abc",
+            "authorization: bearer t0ken",
+            "origin: https://app.example.com",
+            "referer: https://app.example.com/page",
+            "sec-fetch-mode: cors",
+            &format!("host: 127.0.0.1:{port}"),
+        ] {
+            assert!(received.contains(line), "{line} is missing in:\n{received}");
+        }
+        assert!(!received.contains("captured.example"), "{received}");
     }
 
     #[test]

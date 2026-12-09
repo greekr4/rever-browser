@@ -39,7 +39,7 @@ pub struct RequestSpec {
 /// Headers `reqwest` sets itself; a stale captured copy would contradict the
 /// request it builds. Everything else (Cookie, Authorization, User-Agent,
 /// Referer, Origin, sec-*) is kept — it carries the session the probe needs.
-fn client_owned(name: &str) -> bool {
+pub fn client_owned(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -61,6 +61,29 @@ fn keep_client_safe(headers: &Headers) -> Headers {
         .filter(|(name, _)| !client_owned(name))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
+}
+
+/// A request typed into an editor, made ready for [`crate::send`]: the method in
+/// upper case, and without the headers the client writes itself.
+pub fn replay_spec(
+    url: String,
+    method: &str,
+    headers: impl IntoIterator<Item = (String, String)>,
+    body: Option<String>,
+) -> RequestSpec {
+    RequestSpec {
+        url,
+        method: if method.is_empty() {
+            "GET".to_owned()
+        } else {
+            method.to_uppercase()
+        },
+        headers: headers
+            .into_iter()
+            .filter(|(name, _)| !client_owned(name))
+            .collect(),
+        body,
+    }
 }
 
 /// Remove every header whose name case-insensitively equals `name`.
@@ -272,6 +295,42 @@ mod tests {
         assert!(!spec.headers.contains_key("Host"));
         assert!(!spec.headers.contains_key("Content-Length"));
         assert_eq!(spec.body.as_deref(), Some("{\"a\":1}"));
+    }
+
+    #[test]
+    fn replay_spec_keeps_session_headers_and_drops_client_owned_ones() {
+        let typed = [
+            ("Host", "captured.example"),
+            ("content-length", "999"),
+            ("Accept-Encoding", "identity"),
+            ("Proxy-Authorization", "Basic x"),
+            ("Cookie", "sid=abc"),
+            ("Authorization", "Bearer t"),
+            ("Origin", "https://app.example.com"),
+            ("sec-fetch-mode", "cors"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let spec = replay_spec(
+            "https://api.example.com/x".to_owned(),
+            "post",
+            typed,
+            Some("{}".to_owned()),
+        );
+        let names: Vec<&str> = spec.headers.keys().map(String::as_str).collect();
+        assert_eq!(
+            (spec.method.as_str(), names, spec.body.as_deref()),
+            (
+                "POST",
+                vec!["Cookie", "Authorization", "Origin", "sec-fetch-mode"],
+                Some("{}")
+            )
+        );
+    }
+
+    #[test]
+    fn replay_spec_without_method_is_get() {
+        let spec = replay_spec("https://x.test/a".to_owned(), "", [], None);
+        assert_eq!(spec.method, "GET");
     }
 
     #[test]

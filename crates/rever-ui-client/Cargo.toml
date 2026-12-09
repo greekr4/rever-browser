@@ -1,0 +1,21 @@
+[package]
+name = "rever-ui-client"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The Client shelf panel: the API of each site, kept on disk and replayed natively"
+
+[dependencies]
+gpui = { workspace = true }
+rever-ui-kit = { path = "../rever-ui-kit" }
+# The capture store the shelf reads its calls from.
+rever-core = { path = "../rever-core" }
+# The shelf's data, and the compiler that groups captured calls into endpoints.
+rever-cli-spec = { path = "../rever-cli-spec" }
+# The editor the shelf embeds: RepeaterPanel, RepeaterStore and the RepeaterSender trait.
+rever-ui-repeater = { path = "../rever-ui-repeater" }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+# TestAppContext: clicks are tested against a real window tree.
+gpui = { workspace = true, features = ["test-support"] }

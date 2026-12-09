@@ -31,6 +31,7 @@ rever-tools-probe = { path = "../rever-tools-probe" }
 rever-ui-storage = { path = "../rever-ui-storage" }
 rever-ui-apimap = { path = "../rever-ui-apimap" }
 rever-ui-repeater = { path = "../rever-ui-repeater" }
+rever-ui-client = { path = "../rever-ui-client" }
 rever-ui-workflows = { path = "../rever-ui-workflows" }
 rever-cli-spec = { path = "../rever-cli-spec" }
 rever-cookie-import = { path = "../rever-cookie-import" }
