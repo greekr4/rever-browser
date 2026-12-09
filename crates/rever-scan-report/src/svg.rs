@@ -118,8 +118,8 @@ pub(crate) fn map(out: &mut String, root: &str, endpoints: &[EndpointRow], badge
             "#4a8fff"
         };
         let color = method_color(&ep.method);
-        // The pieces sit apart with no-break spaces and the row ends in a break:
-        // Servo drops plain spaces between positioned boxes from a copy.
+        // The pieces and the rows sit apart with no-break spaces: Servo drops plain
+        // spaces and line breaks between positioned boxes from a copy.
         // Only the method is a link: releasing a drag over the path then selects it
         // instead of jumping away.
         out.push_str(&format!(
@@ -151,7 +151,7 @@ pub(crate) fn map(out: &mut String, root: &str, endpoints: &[EndpointRow], badge
         out.push_str(&format!(
             "<span class=\"bar\" style=\"left:{};width:{};background:{color}\"></span>&nbsp;\
              <span class=\"n\" style=\"right:{}\">{}</span>&nbsp;\
-             <span class=\"codes\" style=\"right:{};color:{code_color}\">{}</span><br></div>\n",
+             <span class=\"codes\" style=\"right:{};color:{code_color}\">{}</span>&nbsp;</div>\n",
             of_row(bar_x - x),
             of_row((BAR_W * ep.calls as f32 / max).max(2.0)),
             of_row(116.0),
