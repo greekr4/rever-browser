@@ -266,6 +266,63 @@ pub(crate) fn revb_script() -> Option<PathBuf> {
     revb_script_from(&std::env::current_exe().ok()?)
 }
 
+/// `path` as one single-quoted sh word: a quote inside it would end the string early.
+fn sh_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+/// `<versions>/v*/bin` of an nvm install, newest version first.
+fn nvm_bins(versions: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<(Vec<u64>, PathBuf)> = std::fs::read_dir(versions)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let version = name
+                .strip_prefix('v')?
+                .split('.')
+                .map(|part| part.parse().ok())
+                .collect::<Option<Vec<u64>>>()?;
+            Some((version, entry.path().join("bin")))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, bin)| bin).collect()
+}
+
+/// Folders a `node` may be in. A packaged app launched from Finder gets
+/// `/usr/bin:/bin` and no login-shell PATH, so its own PATH comes first, then the
+/// usual install folders, then volta and each nvm version, newest first.
+fn node_dirs(path: Option<&std::ffi::OsStr>, home: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = path
+        .map(|path| std::env::split_paths(path).collect())
+        .unwrap_or_default();
+    dirs.extend(
+        rever_agent::acp_detect::extra_dirs()
+            .into_iter()
+            .map(PathBuf::from),
+    );
+    dirs.push(home.join(".volta").join("bin"));
+    dirs.extend(nvm_bins(&home.join(".nvm").join("versions").join("node")));
+    dirs
+}
+
+/// The first executable `node` in `dirs`.
+fn find_node(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter().map(|dir| dir.join("node")).find(|node| {
+        node.is_file() && rever_agent::acp_detect::is_executable(&node.to_string_lossy())
+    })
+}
+
+/// The shim's text. `node` by its absolute path when one was found: the shell
+/// the agent's CLI runs has the app's minimal PATH, where a bare `node` failed
+/// every `revb` call with exit 127 (2026-12-09). Bare `node` stays the fallback.
+fn shim_body(script: &Path, node: Option<&Path>) -> String {
+    let node = node.map_or_else(|| "node".to_owned(), sh_quote);
+    format!("#!/bin/sh\nexec {node} {} \"$@\"\n", sh_quote(script))
+}
+
 /// Write a `revb` shim that runs `script` into `<data_dir>/bin`, returning the
 /// directory to put first on a child's PATH. The shim is what lets the agent's
 /// CLI reach the tools with no install step — the app's own PATH is minimal.
@@ -275,9 +332,14 @@ pub(crate) fn write_revb_shim(script: &Path, data_dir: &Path) -> Option<PathBuf>
         return None;
     }
     let shim = dir.join("revb");
-    // A single quote inside the path would end the sh's string early.
-    let escaped = script.display().to_string().replace('\'', "'\\''");
-    let body = format!("#!/bin/sh\nexec node '{escaped}' \"$@\"\n");
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let node = find_node(&node_dirs(std::env::var_os("PATH").as_deref(), &home));
+    if node.is_none() {
+        eprintln!("[agent] node was not found; the revb shim falls back to the PATH");
+    }
+    let body = shim_body(script, node.as_deref());
     let stale = std::fs::read_to_string(&shim).map_or(true, |old| old != body);
     if stale {
         #[cfg(unix)]
@@ -638,6 +700,69 @@ mod tests {
         assert_eq!(
             revb_script_from(&exe).unwrap().to_string_lossy(),
             script.to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shim_runs_node_by_its_absolute_path_when_one_was_found() {
+        let body = shim_body(
+            Path::new("/App/Resources/bin/revb.mjs"),
+            Some(Path::new("/opt/homebrew/bin/node")),
+        );
+        assert_eq!(
+            body,
+            "#!/bin/sh\nexec '/opt/homebrew/bin/node' '/App/Resources/bin/revb.mjs' \"$@\"\n"
+        );
+    }
+
+    #[test]
+    fn shim_falls_back_to_a_bare_node_and_quotes_a_quote_in_the_path() {
+        let body = shim_body(Path::new("/it's/revb.mjs"), None);
+        assert_eq!(body, "#!/bin/sh\nexec node '/it'\\''s/revb.mjs' \"$@\"\n");
+    }
+
+    #[test]
+    fn nvm_versions_are_tried_newest_first_by_number() {
+        let dir = std::env::temp_dir().join(format!("rever-nvm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for version in ["v9.11.2", "v20.20.2", "v24.12.0", "not-a-version"] {
+            std::fs::create_dir_all(dir.join(version).join("bin")).unwrap();
+        }
+        let bins = nvm_bins(&dir);
+        assert_eq!(
+            bins,
+            vec![
+                dir.join("v24.12.0/bin"),
+                dir.join("v20.20.2/bin"),
+                dir.join("v9.11.2/bin"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_node_takes_the_first_executable_node() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rever-node-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (plain, runnable) = (dir.join("plain"), dir.join("runnable"));
+        for folder in [&plain, &runnable] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("node"), "").unwrap();
+        }
+        std::fs::set_permissions(
+            runnable.join("node"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::set_permissions(plain.join("node"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let missing = dir.join("missing");
+        assert_eq!(
+            find_node(&[missing, plain, runnable.clone()]),
+            Some(runnable.join("node"))
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

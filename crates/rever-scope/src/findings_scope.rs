@@ -21,19 +21,22 @@ pub fn canonical_origin_key(key: Option<&str>) -> Option<String> {
     Some(LOOPBACK_KEY.replace(key, "localhost$1").into_owned())
 }
 
-/// `/^https?:\/\//i`
-fn is_http_url(url: &str) -> bool {
+/// `/^(https?|wss?):\/\//i`: a WebSocket URL belongs to the site of its
+/// http(s) twin (ws → http, wss → https share host, port and default ports).
+fn is_web_url(url: &str) -> bool {
     let starts_with = |prefix: &str| {
         url.as_bytes()
             .get(..prefix.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
     };
-    starts_with("http://") || starts_with("https://")
+    ["http://", "https://", "ws://", "wss://"]
+        .iter()
+        .any(|prefix| starts_with(prefix))
 }
 
-/// Scope key of an http(s) URL (localhost:8080 → "localhost:8080"); None otherwise.
+/// Scope key of an http(s) or ws(s) URL (localhost:8080 → "localhost:8080"); None otherwise.
 pub fn origin_of(url: Option<&str>) -> Option<String> {
-    let url = url.filter(|u| is_http_url(u))?;
+    let url = url.filter(|u| is_web_url(u))?;
     canonical_origin_key(scope_key(url).as_deref())
 }
 
@@ -170,6 +173,22 @@ mod tests {
         assert_eq!(
             origin_of(Some("http://[::1]:1337/")).as_deref(),
             Some("localhost:1337")
+        );
+    }
+
+    #[test]
+    fn websocket_url_takes_the_origin_of_its_http_twin() {
+        assert_eq!(
+            origin_of(Some("ws://localhost:8080/_next/webpack-hmr")).as_deref(),
+            Some("localhost:8080")
+        );
+        assert_eq!(
+            origin_of(Some("wss://api.careernote.io/live")).as_deref(),
+            Some("careernote.io")
+        );
+        assert_eq!(
+            origin_of(Some("WS://127.0.0.1:8099/ws")).as_deref(),
+            Some("localhost:8099")
         );
     }
 

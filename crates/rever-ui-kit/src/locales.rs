@@ -719,6 +719,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "중지 — 지금까지 발견으로 보고서 작성",
     ),
     (
+        "scan.log.toolsUnavailable",
+        "Tools unavailable: a worker could not run revb",
+        "도구 실행 불가: 워커가 revb를 실행하지 못했습니다",
+    ),
+    (
         "scan.notify.done",
         "Scan complete — {n} findings",
         "스캔 완료 — 발견 {n}건",
@@ -790,6 +795,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "_— 스캔 중지됨 (부분 결과)_",
     ),
     ("scan.report.title", "Red Team Report", "레드팀 보고서"),
+    (
+        "scan.report.toolsUnavailable",
+        "⚠ Scan incomplete: the workers could not run their tools (revb could not start node). 0 findings here does not mean the site is clean.",
+        "⚠ 도구 실행 불가로 스캔 미완료. 워커가 도구를 실행하지 못했습니다 (revb가 node를 찾지 못함). 발견 0건은 취약점 없음을 뜻하지 않습니다.",
+    ),
     ("scan.risk.caution", "Caution", "Caution"),
     ("scan.risk.danger", "Danger", "Danger"),
     ("scan.risk.safe", "Safe", "Safe"),

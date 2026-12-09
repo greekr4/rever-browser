@@ -561,8 +561,9 @@ pub fn probe_confirmed(result: &str) -> bool {
     fields.get("brokenAuth") == Some(&Value::Bool(true))
 }
 
-/// What makes two requests the same thing to probe: the method, the path and the
-/// names of the query parameters.
+/// What makes two requests the same thing to probe: the method, the host and
+/// path, and the names of the query parameters. The host keeps a front end's
+/// `/api/x` on :8080 apart from its API's `/api/x` on :3000.
 fn endpoint_key(method: &str, url: &str) -> (String, String, Vec<String>) {
     let url = without_cache_busters(url);
     let query = url
@@ -575,7 +576,19 @@ fn endpoint_key(method: &str, url: &str) -> (String, String, Vec<String>) {
         .map(|pair| pair.split('=').next().unwrap_or(pair).to_owned())
         .collect();
     names.sort();
-    (method.to_ascii_uppercase(), path_of(&url), names)
+    let host = url::Url::parse(&url)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .host_str()
+                .map(|host| format!("{host}:{}", parsed.port_or_known_default().unwrap_or(0)))
+        })
+        .unwrap_or_default();
+    (
+        method.to_ascii_uppercase(),
+        format!("{host}{}", path_of(&url)),
+        names,
+    )
 }
 
 /// The API endpoints to probe, as `METHOD URL`: the site's XHR and Fetch calls and
@@ -597,7 +610,7 @@ pub fn api_endpoints(captured: &[CapturedRequest], site: &str, cap: usize) -> Ve
             // A WebSocket handshake is an endpoint worth probing: websocket_probe
             // reads it offline and (loopback / lab) tries one cross-origin upgrade.
             || request.resource_type == "WebSocket";
-        if !is_api || scope_key(&request.url).as_deref() != Some(site) {
+        if !is_api || !on_site(request, site) {
             continue;
         }
         let key = endpoint_key(&request.method, &request.url);
@@ -959,6 +972,10 @@ pub struct CapturedRequest {
     /// fronting Server): the narrow signal that a desync is even possible, so
     /// `http_smuggling_probe` attaches only where a proxy chain fronts the origin.
     pub response_proxy: bool,
+    /// The site key of the page that sent the request, from its `Origin` header or
+    /// else its `Referer`: what tells a dev front end's call to its own API on
+    /// another loopback port from an unrelated loopback app.
+    pub initiator: Option<String>,
 }
 
 impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
@@ -1022,16 +1039,40 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
                     .collect();
                 rever_tools_probe::is_smuggling_candidate(&pairs)
             }),
+            initiator: request.request_headers.as_ref().and_then(|headers| {
+                ["origin", "referer"].iter().find_map(|wanted| {
+                    headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+                        .and_then(|(_, value)| scope_key(value))
+                })
+            }),
         }
     }
 }
 
+/// Whether `request` belongs to the scanned `site`: a request to the site itself,
+/// or, when the site is a loopback app, a request its own pages sent to another
+/// loopback port (a dev front end on :8080 calling its API on :3000). Only
+/// loopback widens: the fence sends active probes to loopback and lab hosts only,
+/// and a public site keeps its registrable-domain scope.
+fn on_site(request: &CapturedRequest, site: &str) -> bool {
+    let is_loopback_site = site == "localhost" || site.starts_with("localhost:");
+    scope_key(&request.url).as_deref() == Some(site)
+        || (is_loopback_site
+            && is_loopback_host(&request.url)
+            && request.initiator.as_deref() == Some(site))
+}
+
 /// Hosts the app actually talked to on this site's connections — the store
-/// opens the follow-up scope for them deterministically.
-pub fn connected_hosts<'a>(urls: impl IntoIterator<Item = &'a str>, site: &str) -> Vec<String> {
-    urls.into_iter()
-        .filter(|url| scope_key(url).as_deref() == Some(site))
-        .filter_map(|url| {
+/// opens the follow-up scope for them deterministically. For a loopback site that
+/// includes the other loopback ports its pages called ([`on_site`]).
+pub fn connected_hosts(captured: &[CapturedRequest], site: &str) -> Vec<String> {
+    captured
+        .iter()
+        .filter(|request| on_site(request, site))
+        .filter_map(|request| {
+            let url = request.url.as_str();
             url.split("://")
                 .nth(1)
                 .and_then(|rest| rest.split('/').next())
@@ -1727,6 +1768,17 @@ struct TurnOutcome {
     /// one refused by the dedup/noise gate ("not saved") never inflates the count
     /// past what the report persists to `findings.json`.
     pending_finding: Option<String>,
+    /// The last tool call was a `revb` call whose result has not come back yet.
+    pending_cli: bool,
+}
+
+/// A `revb` call's result that says the tools could not run at all: the shim's
+/// `node` (or `revb` itself) was not found, so the shell answered exit 127.
+fn tools_unreachable(result: &str) -> bool {
+    result.contains("Exit code 127")
+        || result.contains("node: not found")
+        || result.contains("command not found: node")
+        || result.contains("revb: command not found")
 }
 
 struct Turn {
@@ -1856,6 +1908,9 @@ pub struct ScanRun {
     /// Phases and workers that did not do what they were for, so a scan that
     /// quietly did nothing does not read as a clean one.
     pub warnings: u32,
+    /// A worker's `revb` call could not start (exit 127): every model session is
+    /// blind, so the report says the scan is incomplete instead of reading clean.
+    tools_unavailable: bool,
     /// Workers running at once. Starts at [`MAX_PARALLEL`]; it is halved while the
     /// model's API refuses workers for rate limits.
     parallel: usize,
@@ -1919,6 +1974,7 @@ impl ScanRun {
             opened: Vec::new(),
             findings: 0,
             warnings: 0,
+            tools_unavailable: false,
             parallel: *MAX_PARALLEL,
             pause_until: None,
             tool_cards: String::new(),
@@ -2086,6 +2142,39 @@ impl ScanRun {
         ));
     }
 
+    /// The app saved `added` machine-probe findings: they count as findings like a
+    /// model's `finding_add`, or the panel shows 0 beside a report that lists them.
+    pub fn machine_findings_saved(&mut self, added: usize) {
+        self.findings = self
+            .findings
+            .saturating_add(u32::try_from(added).unwrap_or(u32::MAX));
+    }
+
+    /// Log the first `revb` call that could not start, once per scan.
+    fn mark_tools_unavailable(&mut self, result: &str, tab: Option<String>) {
+        if self.tools_unavailable {
+            return;
+        }
+        self.tools_unavailable = true;
+        self.warnings += 1;
+        let detail: String = result
+            .lines()
+            .last()
+            .unwrap_or(result)
+            .chars()
+            .take(160)
+            .collect();
+        self.trace(format!("tools unavailable: {detail}"));
+        self.log(
+            LineKind::Error,
+            format!(
+                "{}: {detail}",
+                Lang::detect().t("scan.log.toolsUnavailable")
+            ),
+            tab,
+        );
+    }
+
     pub fn set_tool_cards(&mut self, cards: String) {
         self.tool_cards = cards;
     }
@@ -2178,12 +2267,16 @@ impl ScanRun {
                     // what made "발견 N" disagree with an empty report: a worker
                     // cut off at its deadline, or refused by the dedup/noise gate,
                     // persisted nothing yet still bumped the count.
+                    turn.outcome.pending_cli = !calls.is_empty();
                     if let Some((_, args)) = calls.iter().find(|(tool, _)| tool == "finding_add") {
                         turn.outcome.pending_finding =
                             Some(finding_title(args.as_ref()).unwrap_or_default());
                     }
                 }
                 AgentEvent::ToolResult(_, result) => {
+                    if std::mem::take(&mut turn.outcome.pending_cli) && tools_unreachable(&result) {
+                        self.mark_tools_unavailable(&result, turn.label.clone());
+                    }
                     if let Some(title) = turn.outcome.pending_finding.take()
                         && finding_saved(&result)
                     {
@@ -2372,8 +2465,7 @@ impl ScanRun {
                     None,
                 );
                 // Scope follow for the hosts the app really talked to.
-                let hosts =
-                    connected_hosts(captured.iter().map(|request| request.url.as_str()), &site);
+                let hosts = connected_hosts(captured, &site);
                 if !hosts.is_empty() {
                     self.log(
                         LineKind::Phase,
@@ -2749,7 +2841,14 @@ impl ScanRun {
     pub fn set_report(&mut self, report: Result<String, String>) -> Vec<ScanAction> {
         match report {
             Ok(report) => {
-                self.report = report;
+                self.report = if self.tools_unavailable {
+                    format!(
+                        "> {}\n\n{report}",
+                        Lang::detect().t("scan.report.toolsUnavailable")
+                    )
+                } else {
+                    report
+                };
                 let warnings = if self.warnings > 0 {
                     format!(" ({} warning(s))", self.warnings)
                 } else {
@@ -2851,6 +2950,7 @@ mod tests {
             request_content_type: None,
             cache_poison_relevant: false,
             response_proxy: false,
+            initiator: None,
         }
     }
 
@@ -4480,15 +4580,78 @@ mod tests {
     #[test]
     fn collects_only_same_site_connected_hosts() {
         let site = scope_key("https://app.test/").unwrap();
-        let urls = [
-            "https://api.app.test/v1/x".to_owned(),
-            "https://cdn.other.com/lib.js".to_owned(),
-            "https://app.test:8080/ws".to_owned(),
+        let store = [
+            api_call("1", "GET", "https://api.app.test/v1/x", Some(200)),
+            api_call("2", "GET", "https://cdn.other.com/lib.js", Some(200)),
+            api_call("3", "GET", "https://app.test:8080/ws", Some(200)),
         ];
         assert_eq!(
-            connected_hosts(urls.iter().map(String::as_str), &site),
+            connected_hosts(&store, &site),
             vec!["api.app.test".to_owned(), "app.test:8080".to_owned()]
         );
+    }
+
+    /// A call the page at `from` sent to `url`, as its `Origin` header names it.
+    fn called_from(id: &str, url: &str, from: &str) -> CapturedRequest {
+        CapturedRequest {
+            initiator: scope_key(from),
+            ..api_call(id, "GET", url, Some(200))
+        }
+    }
+
+    #[test]
+    fn a_loopback_site_takes_in_the_api_its_pages_called_on_another_port() {
+        let site = scope_key("http://localhost:8080/").unwrap();
+        let store = [
+            called_from(
+                "1",
+                "http://localhost:3000/v1/users/me",
+                "http://localhost:8080",
+            ),
+            called_from(
+                "2",
+                "http://127.0.0.1:3000/v1/jobs?page=1",
+                "http://localhost:8080/my",
+            ),
+            // Another loopback app no page of the site called.
+            api_call("3", "GET", "http://localhost:5188/api/doc", Some(200)),
+            // Called from another loopback app, not from the scanned one.
+            called_from(
+                "4",
+                "http://localhost:3000/v1/admin",
+                "http://localhost:8090",
+            ),
+            // The same path on the site itself stays its own endpoint.
+            api_call("5", "GET", "http://localhost:8080/v1/users/me", Some(200)),
+        ];
+        assert_eq!(
+            api_endpoints(&store, &site, 30),
+            vec![
+                "GET http://localhost:3000/v1/users/me".to_owned(),
+                "GET http://127.0.0.1:3000/v1/jobs?page=1".to_owned(),
+                "GET http://localhost:8080/v1/users/me".to_owned(),
+            ]
+        );
+        assert_eq!(
+            connected_hosts(&store, &site),
+            vec![
+                "127.0.0.1:3000".to_owned(),
+                "localhost:3000".to_owned(),
+                "localhost:8080".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_public_site_does_not_take_in_a_loopback_call_its_pages_made() {
+        let site = scope_key("https://app.test/").unwrap();
+        let store = [called_from(
+            "1",
+            "http://localhost:3000/v1/x",
+            "https://app.test/",
+        )];
+        assert!(api_endpoints(&store, &site, 30).is_empty());
+        assert!(connected_hosts(&store, &site).is_empty());
     }
 
     #[test]
@@ -4644,6 +4807,55 @@ mod tests {
             ],
         );
         assert_eq!(turn.outcome.finding_adds, 0);
+    }
+
+    /// The exact result a worker's `revb` call got on 2026-12-09 when the app's
+    /// PATH had no `node` for the shim.
+    const NODE_MISSING: &str = "Exit code 127\n/Users/u/Library/Application Support/rever-browser/bin/revb: line 2: exec: node: not found";
+
+    #[test]
+    fn a_revb_call_that_cannot_start_marks_the_report_incomplete() {
+        let mut scan = ScanRun::new("http://localhost:8080/", 1, "full");
+        let mut turn = turn_with(None, Instant::now());
+        scan.apply_events(
+            &mut turn,
+            vec![
+                finding_add_call("XSS in q"),
+                AgentEvent::ToolResult("Bash".to_owned(), NODE_MISSING.to_owned()),
+            ],
+        );
+        scan.set_report(Ok("No findings recorded yet for localhost:8080.".to_owned()));
+        assert!(
+            scan.report.starts_with("> ")
+                && scan.report.contains("No findings recorded yet")
+                && scan.report.lines().next()
+                    != Some("No findings recorded yet for localhost:8080."),
+            "{}",
+            scan.report
+        );
+        assert_eq!(scan.warnings, 1);
+    }
+
+    #[test]
+    fn a_failing_command_that_is_not_a_revb_call_leaves_the_report_alone() {
+        let mut scan = ScanRun::new("http://localhost:8080/", 1, "full");
+        let mut turn = turn_with(None, Instant::now());
+        scan.apply_events(
+            &mut turn,
+            vec![
+                AgentEvent::ToolCall("Bash".to_owned(), json!({ "command": "which foo" })),
+                AgentEvent::ToolResult("Bash".to_owned(), "Exit code 127".to_owned()),
+            ],
+        );
+        scan.set_report(Ok("report".to_owned()));
+        assert_eq!(scan.report, "report");
+    }
+
+    #[test]
+    fn saved_machine_findings_count_toward_the_panel_total() {
+        let mut scan = ScanRun::new("http://localhost:8080/", 1, "full");
+        scan.machine_findings_saved(2);
+        assert_eq!(scan.findings, 2);
     }
 
     fn turn_with(limit: Option<Duration>, started: Instant) -> Turn {
@@ -4975,6 +5187,7 @@ mod tests {
             request_content_type: None,
             cache_poison_relevant: false,
             response_proxy: false,
+            initiator: None,
         }
     }
 
