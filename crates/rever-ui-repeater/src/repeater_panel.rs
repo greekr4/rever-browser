@@ -176,7 +176,10 @@ struct HeaderRow {
 
 /// The narrowest the request or the response is drawn, and so the narrowest the
 /// border between them can be dragged to leave either.
-const MIN_PANE_W: f32 = 200.0;
+const MIN_PANE_W: f32 = 240.0;
+/// The narrowest the URL field is drawn. The least pane width leaves it more than
+/// this next to the method select, so the start of the address can always be read.
+const MIN_URL_W: f32 = 120.0;
 /// The narrowest the panel shows both columns whole.
 pub const MIN_PANEL_WIDTH: f32 = 2.0 * MIN_PANE_W;
 /// The strip over the border between the two that takes the drag.
@@ -623,7 +626,7 @@ impl RepeaterPanel {
                     .child(
                         field_box("repeater-url", t)
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(MIN_URL_W))
                             .px(px(8.0))
                             .py(px(4.0))
                             .font_family(MONO)
@@ -1366,6 +1369,24 @@ mod tests {
             "request {request}"
         );
         assert!((response - MIN_PANE_W).abs() < 0.5, "response {response}");
+    }
+
+    #[gpui::test]
+    fn narrow_request_column_still_shows_the_url_field(cx: &mut TestAppContext) {
+        let stage = open(cx, Ok(ok_response()), true);
+        // Down to a window narrower than the two panes at their least width.
+        for window in [1200.0, 2.0 * MIN_PANE_W, 300.0] {
+            stage.cx.simulate_resize(gpui::size(px(window), px(600.0)));
+            stage.cx.run_until_parked();
+            let mut width = |selector| {
+                let bounds = stage.cx.debug_bounds(selector).expect(selector);
+                f32::from(bounds.size.width)
+            };
+            let (method, url) = (width("repeater-method"), width("repeater-url"));
+            assert!(url >= MIN_URL_W, "window {window}: url {url}");
+            // The field and the select are both inside the request column.
+            assert!(method + url < width("repeater-request"), "window {window}");
+        }
     }
 
     #[gpui::test]
