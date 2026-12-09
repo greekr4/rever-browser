@@ -359,6 +359,10 @@ impl Browser {
                 .child(target_row)
                 .child(intensity_row)
                 .child(risk_row)
+                .children(
+                    self.redteam_notice
+                        .map(|key| div().text_color(rgb(CRT_VULN)).child(lang.t(key))),
+                )
                 .into_any_element()
         };
 

@@ -142,6 +142,28 @@ pub fn spawn_agent(
     )))
 }
 
+/// The env that points a Claude Code CLI at Z.ai's Anthropic endpoint, the way a Coding
+/// Plan key is meant to be used. `model` is the picker's GLM model; `default` and `None`
+/// mean GLM's own default. Every Claude alias, the background one too, maps to it, and
+/// the user's Anthropic key is blanked so it is never sent to Z.ai.
+pub fn glm_cli_env(key: &str, model: Option<&str>) -> Vec<(&'static str, String)> {
+    let model = model
+        .filter(|model| *model != "default")
+        .unwrap_or(ApiConfig::GLM.default_model);
+    vec![
+        (
+            "ANTHROPIC_BASE_URL",
+            "https://api.z.ai/api/anthropic".to_owned(),
+        ),
+        ("ANTHROPIC_AUTH_TOKEN", key.to_owned()),
+        ("ANTHROPIC_API_KEY", String::new()),
+        ("ANTHROPIC_MODEL", model.to_owned()),
+        ("ANTHROPIC_DEFAULT_OPUS_MODEL", model.to_owned()),
+        ("ANTHROPIC_DEFAULT_SONNET_MODEL", model.to_owned()),
+        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", model.to_owned()),
+    ]
+}
+
 /// What stands between this machine and an agent. A missing piece is found by looking
 /// for it (a binary, a login file, a key), not by starting the agent.
 // shortcut: presence only, so a broken install or a mistyped key reads "ready" until
@@ -248,6 +270,38 @@ impl ModelPickerHost for PickerHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glm_cli_env_points_every_model_at_zai() {
+        let env = glm_cli_env("k", Some("glm-5.2"));
+        let get = |name| {
+            env.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(
+            get("ANTHROPIC_BASE_URL"),
+            Some("https://api.z.ai/api/anthropic")
+        );
+        assert_eq!(get("ANTHROPIC_AUTH_TOKEN"), Some("k"));
+        assert_eq!(get("ANTHROPIC_API_KEY"), Some(""));
+        for name in [
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        ] {
+            assert_eq!(get(name), Some("glm-5.2"), "{name}");
+        }
+    }
+
+    #[test]
+    fn glm_cli_env_falls_back_to_the_glm_default() {
+        for model in [None, Some("default")] {
+            let env = glm_cli_env("k", model);
+            assert!(env.contains(&("ANTHROPIC_MODEL", "glm-5.3".to_owned())));
+        }
+    }
 
     #[test]
     fn finds_agent_by_stored_id() {

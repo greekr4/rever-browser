@@ -1502,6 +1502,12 @@ pub(crate) struct Browser {
     pub scan_spaces_due: bool,
     /// The model the scan's CLI sessions run on (None = the CLI's own default).
     pub redteam_model: Option<(String, String)>,
+    /// Whose model `redteam_model` is: Claude Code, or GLM run through the same CLI.
+    pub redteam_agent: AcpAgentId,
+    /// The extra env the running scan's CLI sessions start with (GLM's backend).
+    pub redteam_cli_env: Vec<(&'static str, String)>,
+    /// A one-line reason the last Start did not start (a locale key).
+    pub redteam_notice: Option<&'static str>,
     /// The scan dialog's model chip.
     pub scan_model_picker: Entity<ModelPicker>,
     /// The running (or just-finished) scan orchestrator, when there is one.
@@ -2414,9 +2420,12 @@ impl Browser {
                     ..
                 } = event
                 {
-                    // Scan workers are Claude CLI sessions; other agents' models do not apply.
-                    if *agent_id == AcpAgentId::ClaudeCode {
+                    // Scan workers are Claude CLI sessions, which GLM can back too;
+                    // other agents' models do not apply.
+                    if matches!(agent_id, AcpAgentId::ClaudeCode | AcpAgentId::Glm) {
+                        this.redteam_agent = *agent_id;
                         this.redteam_model = Some((model_id.to_owned(), name.to_owned()));
+                        this.redteam_notice = None;
                         cx.notify();
                     }
                 }
@@ -2571,6 +2580,9 @@ impl Browser {
             model_picker,
             scan_model_picker,
             redteam_model: None,
+            redteam_agent: AcpAgentId::ClaudeCode,
+            redteam_cli_env: Vec::new(),
+            redteam_notice: None,
             model_store,
             chat_agent,
             chat_model,
@@ -5142,6 +5154,18 @@ impl Browser {
             .unwrap_or(self.redteam_pages)
             .clamp(1, 200);
         self.redteam_pages = pages;
+        self.redteam_notice = None;
+        self.redteam_cli_env = Vec::new();
+        if self.redteam_agent == AcpAgentId::Glm {
+            // Without a key every worker would fail the same way; say it once instead.
+            let Some(key) = crate::api_keys::api_key(crate::api_keys::ApiProvider::Glm) else {
+                self.redteam_notice = Some("scan.panel.glmNoKey");
+                cx.notify();
+                return;
+            };
+            let model = self.redteam_model.as_ref().map(|(id, _)| id.as_str());
+            self.redteam_cli_env = crate::chat_agents::glm_cli_env(&key, model);
+        }
         // Fresh-scan guarantee: findings persist per site, which cannot tell two
         // apps on the same origin apart — drop this site's old findings first.
         // (The TS also cleared the target host's cookies; the Rust auth bootstrap
@@ -5165,8 +5189,11 @@ impl Browser {
             crate::scan::orchestrator_intensity(self.redteam_intensity),
         );
         // Every session calls the tools through `revb`, so it gets their signatures
-        // up front instead of spending turns on looking them up.
-        scan.set_tool_cards(crate::scan::tool_cards(&tool_registry().defs()));
+        // up front instead of spending turns on looking them up. GLM sessions go
+        // without: the cards cost every request input tokens on a metered plan.
+        if self.redteam_agent != AcpAgentId::Glm {
+            scan.set_tool_cards(crate::scan::tool_cards(&tool_registry().defs()));
+        }
         self.scan = Some(scan);
         self.redteam_running = true;
         self.redteam_log_open = true;
@@ -5277,6 +5304,9 @@ impl Browser {
             .map(|mcp| (mcp.url.clone(), mcp.auth_header.clone()));
         // The scan's own model choice, when there is one.
         let model = self.redteam_model.as_ref().map(|(id, _)| id.clone());
+        // `default` is the picker's name for "whatever the CLI is set to".
+        let model = model.filter(|model| model != "default");
+        let env = self.redteam_cli_env.clone();
         let wake = self.wake.clone();
         let mut spawn = move |prompt: &str| {
             let _ = prompt;
@@ -5284,9 +5314,15 @@ impl Browser {
             let mcp = mcp
                 .as_ref()
                 .map(|(url, auth)| (url.as_str(), auth.as_str()));
-            crate::agent::AgentSession::spawn(&scratch, mcp, model.as_deref(), move || {
-                let _ = wake.unbounded_send(());
-            })
+            crate::agent::AgentSession::spawn_with_env(
+                &scratch,
+                mcp,
+                model.as_deref(),
+                &env,
+                move || {
+                    let _ = wake.unbounded_send(());
+                },
+            )
         };
         // What the store holds: for the discovery scope follow-up, and so each
         // probe is told the id of the request it works on.
@@ -6115,14 +6151,14 @@ fn picker_props(browser: &WeakEntity<Browser>, cx: &App) -> ModelPickerProps {
 
 /// The scan dialog's model chip: the scan's own choice over the CLI's models.
 fn scan_picker_props(browser: &WeakEntity<Browser>, cx: &App) -> ModelPickerProps {
-    let ((model_name, chip_name), running) = browser
+    let (agent_id, (model_name, chip_name), running) = browser
         .read_with(cx, |this, _| {
-            let names = model_names(this, AcpAgentId::ClaudeCode, this.redteam_model.as_ref());
-            (names, this.redteam_running)
+            let names = model_names(this, this.redteam_agent, this.redteam_model.as_ref());
+            (this.redteam_agent, names, this.redteam_running)
         })
-        .unwrap_or(((None, None), false));
+        .unwrap_or((AcpAgentId::ClaudeCode, (None, None), false));
     ModelPickerProps {
-        agent_id: AcpAgentId::ClaudeCode,
+        agent_id,
         model_name,
         chip_name,
         // A running scan already spawned its sessions on a model.
