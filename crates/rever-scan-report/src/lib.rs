@@ -98,7 +98,7 @@ pub fn render(input: &ReportInput) -> String {
     out.push_str(
         "<section id=\"map\">\n<h2>API map</h2>\n<p class=\"note\">Site and host on the left. \
          Path branches in the middle. One row per endpoint on the right. A thicker line means \
-         more calls. Click a row to jump to the endpoint.</p>\n",
+         more calls. Click a method to jump to the endpoint.</p>\n",
     );
     if input.endpoints.is_empty() {
         out.push_str(&format!("<p class=\"note\">{NO_ENDPOINTS}</p>\n"));
@@ -458,9 +458,16 @@ h2 { margin:0 0 4px; font-size:17px; }
 .tile b { display:block; font-size:22px; font-weight:600; }
 .tile span { color:var(--dim); font-size:12px; }
 figure.map { margin:0; border:1px solid var(--line); border-radius:8px; padding:8px; overflow-x:auto; }
-svg { display:block; width:100%; height:auto; font-family:Menlo, Consolas, "Liberation Mono", monospace; font-size:12px; }
-.row { cursor:pointer; }
-.row:hover .path { text-decoration:underline; }
+.mapbox { position:relative; min-width:760px; }
+.mapbox svg { display:block; width:100%; height:auto; }
+.row { position:absolute; height:28px; margin-top:-14px; white-space:nowrap; font:12px/28px Menlo, Consolas, "Liberation Mono", monospace; }
+.row > * { position:absolute; top:0; }
+.row .m { left:0; font-weight:700; }
+.row .p { overflow:hidden; text-overflow:ellipsis; }
+.row .pre { color:#9aa1ab; }
+.row .bar { top:8px; height:12px; border-radius:3px; }
+.row .n { color:#6b7280; }
+.row .issues { color:#c81e1e; font-weight:700; background:var(--bg); padding-left:6px; }
 .eps { border:1px solid var(--line); border-radius:8px; overflow:hidden; }
 .host { padding:8px 12px; font-weight:600; font-size:13px; border-top:1px solid var(--line); }
 .tag { padding:8px 12px; background:var(--soft); font-weight:600; font-size:13px; border-top:1px solid var(--line); }

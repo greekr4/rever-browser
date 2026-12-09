@@ -160,7 +160,7 @@ fn endpoint_text_and_summary_are_escaped() {
 #[test]
 fn map_has_one_row_per_endpoint() {
     let html = render(&input(shop_rows(), ""));
-    assert_eq!(html.matches("<a class=\"row\"").count(), 9);
+    assert_eq!(html.matches("<div class=\"row\"").count(), 9);
 }
 
 #[test]
@@ -240,7 +240,7 @@ fn a_finding_on_an_endpoint_url_badges_its_card_and_row() {
         html.matches("<span class=\"sev high\">high</span>").count(),
         1
     );
-    assert_eq!(html.matches(">1 finding</text>").count(), 1);
+    assert_eq!(html.matches(">1 finding</span>").count(), 1);
 }
 
 #[test]
@@ -268,7 +268,7 @@ fn two_hundred_endpoints_stay_under_the_size_cap() {
         })
         .collect();
     let html = render(&input(endpoints, &"- finding line\n".repeat(400)));
-    assert_eq!(html.matches("<a class=\"row\"").count(), 200);
+    assert_eq!(html.matches("<div class=\"row\"").count(), 200);
     assert!(html.len() < 512_000, "report is {} bytes", html.len());
 }
 
@@ -297,4 +297,48 @@ fn a_finding_url_matches_a_colon_id_template() {
     }))];
     let html = render(&report);
     assert!(html.contains("<span class=\"sev medium\">medium</span>"));
+}
+
+fn svg_part(html: &str) -> &str {
+    let start = html.find("<svg").expect("the map has an svg");
+    let end = html[start..].find("</svg>").expect("the svg is closed") + start;
+    &html[start..end]
+}
+
+#[test]
+fn map_rows_are_html_text_outside_the_svg() {
+    // Servo paints inline SVG as one picture: text in it cannot be selected or copied,
+    // and links in it cannot be clicked.
+    let html = render(&input(shop_rows(), ""));
+    let svg = svg_part(&html);
+    assert!(!svg.contains("<a"), "a row link is inside the svg");
+    assert!(!svg.contains("/api/cart/remove"), "a row path is svg text");
+    let rest = html.replacen(svg, "", 1);
+    assert!(rest.contains("href=\"#ep-2\""));
+    assert!(rest.contains("/remove</span>"));
+}
+
+#[test]
+fn map_rows_sit_in_percent_of_the_scaled_svg() {
+    let html = render(&input(shop_rows(), ""));
+    let row = html
+        .split("<div class=\"row\" style=\"")
+        .nth(1)
+        .expect("a map row");
+    assert!(row.starts_with("left:"), "{}", &row[..60]);
+    let style = &row[..row.find('"').unwrap()];
+    assert!(!style.contains("px"), "row placed in pixels: {style}");
+}
+
+#[test]
+fn map_row_copies_as_words() {
+    // Copied text joins the row's pieces with spaces, not "3200".
+    let html = render(&input(shop_rows(), ""));
+    let row = html.split("<div class=\"row\"").nth(1).expect("a map row");
+    let row = &row[..row.find("</div>").unwrap()];
+    let text: String = row
+        .split('<')
+        .filter_map(|part| part.split_once('>').map(|(_, t)| t))
+        .collect();
+    assert_eq!(text, "GET /api/cart 3 200");
 }

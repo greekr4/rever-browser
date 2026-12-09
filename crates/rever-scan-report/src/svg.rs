@@ -1,5 +1,7 @@
-//! The API map as inline SVG, on the coordinates the app's tree map uses.
-//! Colors, widths and the font are attributes: Servo ignores `fill`, `stroke` and
+//! The API map, on the coordinates the app's tree map uses. Links and nodes are inline
+//! SVG; the endpoint rows are HTML laid over it, because Servo paints inline SVG as one
+//! picture whose text cannot be selected, copied or clicked.
+//! SVG colors, widths and the font are attributes: Servo ignores `fill`, `stroke` and
 //! `font-family` from CSS on SVG.
 
 use std::collections::HashMap;
@@ -31,10 +33,13 @@ pub(crate) fn map(out: &mut String, root: &str, endpoints: &[EndpointRow], badge
         .collect();
     let height = PAD + ROW * leaves.len().max(1) as f32;
     let lay = layout(&leaves, root, &HashMap::new(), WIDTH, height);
+    let h = lay.content_height;
+    // The svg scales to the page width; the rows laid over it are placed in percent of
+    // its drawn size so they follow it.
     out.push_str(&format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" font-family=\"Menlo, Consolas, monospace\" font-size=\"12\" viewBox=\"0 0 {WIDTH} {:.0}\" role=\"img\" aria-label=\"API map of {}\">\n",
-        lay.content_height,
-        esc(root)
+        "<div class=\"mapbox\">\n\
+         <svg xmlns=\"http://www.w3.org/2000/svg\" font-family=\"Menlo, Consolas, monospace\" font-size=\"12\" viewBox=\"0 0 {WIDTH} {h:.0}\" role=\"img\" aria-label=\"API map of {}\">\n",
+        esc(root),
     ));
     for link in &lay.links {
         let [a, c1, c2, b] = curve(link.from, link.to);
@@ -88,6 +93,7 @@ pub(crate) fn map(out: &mut String, root: &str, endpoints: &[EndpointRow], badge
         }
         out.push_str("</g>\n");
     }
+    out.push_str("</svg>\n");
     let max = endpoints.iter().map(|e| e.calls).max().unwrap_or(0).max(1) as f32;
     let bar_x = WIDTH - 200.0;
     for r in &lay.rows {
@@ -96,41 +102,37 @@ pub(crate) fn map(out: &mut String, root: &str, endpoints: &[EndpointRow], badge
             continue;
         };
         let (ep, badge) = (&endpoints[leaf], badges[leaf]);
-        let (x, y) = (lay.leaf_x, r.y + 4.0);
+        let x = lay.leaf_x;
+        // Offsets inside the row, in percent of the row's width.
+        let of_row = |v: f32| pct(v, WIDTH - x);
         let split = ep
             .path
             .char_indices()
             .nth(prefix_chars)
             .map_or(ep.path.len(), |(i, _)| i);
         let (prefix, rest) = ep.path.split_at(split);
-        let rest = clip(rest, PATH_CHARS.saturating_sub(prefix_chars));
         let codes: Vec<String> = ep.statuses.iter().take(3).map(u16::to_string).collect();
-        let code_fill = if ep.statuses.iter().any(|s| *s >= 400) {
+        let code_color = if ep.statuses.iter().any(|s| *s >= 400) {
             "#e5484d"
         } else {
             "#4a8fff"
         };
+        let color = method_color(&ep.method);
+        // Only the method is a link: releasing a drag over the path then selects it
+        // instead of jumping away.
         out.push_str(&format!(
-            "<a class=\"row\" href=\"#ep-{leaf}\"><title>{} {}</title>\
-             <text fill=\"{}\" font-weight=\"700\" x=\"{x:.0}\" y=\"{y:.0}\">{}</text>\
-             <text x=\"{:.0}\" y=\"{y:.0}\"><tspan fill=\"#9aa1ab\">{}</tspan><tspan class=\"path\" fill=\"#1c1c1e\">{}</tspan></text>\
-             <rect x=\"{bar_x:.0}\" y=\"{:.0}\" width=\"{:.0}\" height=\"12\" rx=\"3\" fill=\"{}\"/>\
-             <text fill=\"#6b7280\" x=\"{:.0}\" y=\"{y:.0}\" text-anchor=\"end\">{}</text>\
-             <text fill=\"{code_fill}\" x=\"{:.0}\" y=\"{y:.0}\" text-anchor=\"end\">{}</text>",
+            "<div class=\"row\" style=\"left:{};top:{};width:{}\">\
+             <a class=\"m\" href=\"#ep-{leaf}\" style=\"color:{color}\">{}</a> \
+             <span class=\"p\" style=\"left:{};max-width:{}\" title=\"{}\"><span class=\"pre\">{}</span>{}</span>",
+            pct(x, WIDTH),
+            pct(r.y, h),
+            pct(WIDTH - x, WIDTH),
             esc(&ep.method),
+            of_row(56.0),
+            of_row(PATH_CHARS as f32 * CHAR_W),
             esc(&ep.path),
-            method_color(&ep.method),
-            esc(&ep.method),
-            x + 56.0,
             esc(prefix),
-            esc(&rest),
-            r.y - 6.0,
-            (BAR_W * ep.calls as f32 / max).max(2.0),
-            method_color(&ep.method),
-            WIDTH - 116.0,
-            ep.calls,
-            WIDTH - 12.0,
-            codes.join(" "),
+            esc(rest),
         ));
         if badge.issues > 0 {
             let word = if badge.issues == 1 {
@@ -139,14 +141,29 @@ pub(crate) fn map(out: &mut String, root: &str, endpoints: &[EndpointRow], badge
                 "findings"
             };
             out.push_str(&format!(
-                "<text fill=\"#c81e1e\" font-weight=\"700\" x=\"{:.0}\" y=\"{y:.0}\" text-anchor=\"end\">{} {word}</text>",
-                bar_x - 8.0,
+                " <span class=\"issues\" style=\"right:{}\">{} {word}</span>",
+                of_row(WIDTH - bar_x + 8.0),
                 badge.issues
             ));
         }
-        out.push_str("</a>\n");
+        out.push_str(&format!(
+            "<span class=\"bar\" style=\"left:{};width:{};background:{color}\"></span> \
+             <span class=\"n\" style=\"right:{}\">{}</span> \
+             <span class=\"codes\" style=\"right:{};color:{code_color}\">{}</span></div>\n",
+            of_row(bar_x - x),
+            of_row((BAR_W * ep.calls as f32 / max).max(2.0)),
+            of_row(116.0),
+            ep.calls,
+            of_row(12.0),
+            codes.join(" "),
+        ));
     }
-    out.push_str("</svg>\n");
+    out.push_str("</div>\n");
+}
+
+/// `part` as a percentage of `whole`, for a CSS length.
+fn pct(part: f32, whole: f32) -> String {
+    format!("{:.3}%", 100.0 * part / whole)
 }
 
 /// The first `max` characters, ending in an ellipsis when cut.
