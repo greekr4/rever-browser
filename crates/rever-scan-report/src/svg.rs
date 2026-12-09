@@ -1,5 +1,6 @@
 //! The API map as inline SVG, on the coordinates the app's tree map uses.
-//! Colors and widths are attributes: some engines ignore `fill` and `stroke` from CSS.
+//! Colors, widths and the font are attributes: Servo ignores `fill`, `stroke` and
+//! `font-family` from CSS on SVG.
 
 use std::collections::HashMap;
 
@@ -31,7 +32,7 @@ pub(crate) fn map(out: &mut String, root: &str, endpoints: &[EndpointRow], badge
     let height = PAD + ROW * leaves.len().max(1) as f32;
     let lay = layout(&leaves, root, &HashMap::new(), WIDTH, height);
     out.push_str(&format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {WIDTH} {:.0}\" role=\"img\" aria-label=\"API map of {}\">\n",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" font-family=\"Menlo, Consolas, monospace\" font-size=\"12\" viewBox=\"0 0 {WIDTH} {:.0}\" role=\"img\" aria-label=\"API map of {}\">\n",
         lay.content_height,
         esc(root)
     ));

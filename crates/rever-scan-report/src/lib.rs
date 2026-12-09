@@ -389,7 +389,8 @@ fn points_at(f: &Finding, ep: &EndpointRow) -> bool {
     host.eq_ignore_ascii_case(&ep.host) && path_matches(&ep.path, path)
 }
 
-/// `/api/order/{id0}/cancel` matches `/api/order/42/cancel`.
+/// `/api/order/{id0}/cancel` (shelf) and `/api/order/:id/cancel` (map) match
+/// `/api/order/42/cancel`.
 fn path_matches(template: &str, path: &str) -> bool {
     fn segs(p: &str) -> Vec<&str> {
         p.split('/').filter(|s| !s.is_empty()).collect()
@@ -398,7 +399,7 @@ fn path_matches(template: &str, path: &str) -> bool {
     t.len() == p.len()
         && t.iter()
             .zip(&p)
-            .all(|(t, p)| t == p || (t.starts_with('{') && t.ends_with('}')))
+            .all(|(t, p)| t == p || *t == ":id" || (t.starts_with('{') && t.ends_with('}')))
 }
 
 fn plural(n: usize, one: &'static str, many: &'static str) -> &'static str {

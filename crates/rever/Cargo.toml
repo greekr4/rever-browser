@@ -10,6 +10,8 @@ rever-core = { path = "../rever-core" }
 rever-analysis = { path = "../rever-analysis" }
 # The capture-not-send fence the request hook enforces.
 rever-scope = { path = "../rever-scope" }
+# The scan's HTML report: overview, API map, endpoints and findings in one file.
+rever-scan-report = { path = "../rever-scan-report" }
 rever-agent = { path = "../rever-agent" }
 # The overlay that draws what the agent does on the page (cursor, highlights, sweeps).
 rever-inject = { path = "../rever-inject" }

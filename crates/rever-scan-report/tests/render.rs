@@ -277,3 +277,24 @@ fn page_forbids_scripts_and_network() {
     let html = render(&input(shop_rows(), ""));
     assert!(html.contains("content=\"default-src 'none'; style-src 'unsafe-inline'"));
 }
+
+#[test]
+fn map_sets_its_font_as_an_attribute() {
+    // Servo ignores CSS fonts on SVG text and falls back to a serif face.
+    let html = render(&input(shop_rows(), ""));
+    assert!(html.contains("<svg xmlns=\"http://www.w3.org/2000/svg\" font-family=\"Menlo"));
+}
+
+#[test]
+fn a_finding_url_matches_a_colon_id_template() {
+    let mut report = input(vec![row("GET", "/api/product/:id")], "");
+    report.findings = vec![finding(json!({
+        "title": "t",
+        "severity": "medium",
+        "category": "vuln",
+        "status": "candidate",
+        "url": "http://127.0.0.1:8780/api/product/7",
+    }))];
+    let html = render(&report);
+    assert!(html.contains("<span class=\"sev medium\">medium</span>"));
+}

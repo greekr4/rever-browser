@@ -424,6 +424,11 @@ impl Browser {
                         ),
                     )
                     .child(
+                        action_btn("redteam-html", lang.t("scan.panel.html")).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.open_report_html(cx)),
+                        ),
+                    )
+                    .child(
                         action_btn("redteam-send", lang.t("scan.panel.sendChat")).on_click(
                             cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.send_report_to_chat(&draft_text, window, cx);

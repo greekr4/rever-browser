@@ -7525,6 +7525,7 @@ dependencies = [
  "rever-core",
  "rever-formats",
  "rever-inject",
+ "rever-scan-report",
  "rever-scope",
  "rever-tool-profile",
  "rever-tools-api",

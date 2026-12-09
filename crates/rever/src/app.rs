@@ -4948,6 +4948,7 @@ impl Browser {
         }
         let lang = self.lang;
         let mode = self.theme_mode;
+        let browser = cx.weak_entity();
         let bounds = Bounds::centered(None, size(px(760.0), px(880.0)), cx);
         let window = cx
             .open_window(
@@ -4963,7 +4964,7 @@ impl Browser {
                 |_, cx| {
                     cx.new(|_| {
                         crate::shell::report::ReportWindow::new(
-                            &target, findings, fenced, &report, lang, mode,
+                            &target, findings, fenced, &report, lang, mode, browser,
                         )
                     })
                 },
@@ -4971,6 +4972,52 @@ impl Browser {
             .expect("could not open the report window");
         self.redteam_report_win = Some(window);
         cx.notify();
+    }
+
+    /// The finished scan's HTML report: the endpoints it saw joined with the Client
+    /// shelf, and the findings of its site. No model call.
+    fn scan_html(&self, scan: &crate::scan::ScanRun, cx: &Context<Self>) -> String {
+        use rever_scope::findings_scope::{filter_by_origin, resolve_export_scope};
+        let target = scan.target();
+        let scope = resolve_export_scope(Some(target), None, false).scope;
+        let findings = filter_by_origin(
+            rever_tools_redteam::findings::list_findings(&self.tool_context),
+            scope.as_deref(),
+            false,
+        );
+        let meta = crate::scan_report::report_meta(
+            target,
+            scan.intensity(),
+            scan.pages_seen(),
+            scan.elapsed_secs(),
+            scan.fenced(),
+            now_ms(),
+        );
+        let input = crate::scan_report::report_input(
+            meta,
+            target,
+            &scan.endpoints.sorted(),
+            self.stores.client.read(cx).shelf().sites(),
+            findings,
+            scan.report.clone(),
+        );
+        rever_scan_report::render(&input)
+    }
+
+    /// Write the finished scan's HTML report next to the Markdown one and open it in a
+    /// tab: a rever tab loads `file://` pages.
+    pub fn open_report_html(&mut self, cx: &mut Context<Self>) {
+        let Some(scan) = self.scan.as_ref().filter(|scan| !scan.html.is_empty()) else {
+            return;
+        };
+        match crate::shell::report::save_report_html(scan.target(), &scan.html) {
+            Ok(path) => {
+                if let Ok(url) = Url::from_file_path(&path) {
+                    self.open_tab_from_menu(url.as_str(), cx);
+                }
+            }
+            Err(error) => eprintln!("[report] could not write the HTML report: {error}"),
+        }
     }
 
     /// Ask the running scan to stop; its next pump jumps to the report.
@@ -4998,6 +5045,10 @@ impl Browser {
         let Some(mut scan) = self.scan.take() else {
             return;
         };
+        // The HTML report's map: what the pages called while the scan ran.
+        if scan.running() {
+            scan.endpoints.apply(&self.stores.traffic.lock().unwrap());
+        }
         let scratch = data_dir().join("agent-scratch");
         let mcp = self
             .mcp
@@ -5044,6 +5095,9 @@ impl Browser {
                 false,
             );
             actions.extend(scan.set_report(report));
+            if !scan.report.is_empty() {
+                scan.html = self.scan_html(&scan, cx);
+            }
         }
         for action in actions {
             match action {

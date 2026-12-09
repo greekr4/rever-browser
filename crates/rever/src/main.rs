@@ -28,6 +28,7 @@ mod panels;
 mod permissions;
 mod profile_windows;
 mod scan;
+mod scan_report;
 mod setup_host;
 mod shell;
 mod shot;
