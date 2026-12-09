@@ -12,5 +12,5 @@ mod ui;
 pub mod ws_repeater_panel;
 
 pub use repeater::{Headers, HistoryEntry, RepeaterRequestSpec, RepeaterResponse, RepeaterStore};
-pub use repeater_panel::{RepeaterPanel, RepeaterSender};
+pub use repeater_panel::{MIN_PANEL_WIDTH, RepeaterPanel, RepeaterSender};
 pub use ws_repeater_panel::WsRepeaterPanel;

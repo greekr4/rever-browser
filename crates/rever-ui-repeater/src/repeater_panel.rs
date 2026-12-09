@@ -174,8 +174,11 @@ struct HeaderRow {
     _subscriptions: [Subscription; 2],
 }
 
-/// The narrowest the border can be dragged to leave the request or the response.
+/// The narrowest the request or the response is drawn, and so the narrowest the
+/// border between them can be dragged to leave either.
 const MIN_PANE_W: f32 = 200.0;
+/// The narrowest the panel shows both columns whole.
+pub const MIN_PANEL_WIDTH: f32 = 2.0 * MIN_PANE_W;
 /// The strip over the border between the two that takes the drag.
 const HANDLE_W: f32 = 6.0;
 
@@ -906,16 +909,14 @@ impl Render for RepeaterPanel {
             );
         };
         let request_width = store.request_width();
-        // The strip over the border: on the request's edge once dragged, else mid-row.
         let handle = clickable("repeater-resize")
             .absolute()
             .top_0()
             .bottom_0()
             .w(px(HANDLE_W))
-            .map(|handle| match request_width {
-                Some(width) => handle.left(px(width - HANDLE_W / 2.0)),
-                None => handle.left(relative(0.5)).ml(px(-HANDLE_W / 2.0)),
-            })
+            // Inside the request column, on its right edge: where the border is drawn,
+            // whatever width the row leaves the column.
+            .right_0()
             .cursor_col_resize()
             .hover(|style| style.bg(gpui::rgba(0x4a8fff66)))
             .on_drag(PaneDrag, |_, _, _, cx| cx.new(|_| gpui::Empty));
@@ -927,7 +928,9 @@ impl Render for RepeaterPanel {
                     .relative()
                     .flex()
                     .on_drag_move(cx.listener(|this, event: &DragMoveEvent<PaneDrag>, _, cx| {
-                        let x = f32::from(event.event.position.x - event.bounds.left());
+                        // The strip is taken to be held by its middle.
+                        let x = f32::from(event.event.position.x - event.bounds.left())
+                            + HANDLE_W / 2.0;
                         let width = dragged_request_width(x, f32::from(event.bounds.size.width));
                         this.store.update(cx, |store, cx| {
                             store.set_request_width(width);
@@ -936,10 +939,23 @@ impl Render for RepeaterPanel {
                     }))
                     .child(
                         self.request_editor(active, &t, cx)
-                            .when_some(request_width, |pane, width| pane.flex_none().w(px(width))),
+                            .debug_selector(|| "repeater-request".into())
+                            .relative()
+                            .min_w(px(MIN_PANE_W))
+                            // The dragged width is the basis: `flex_none` alone keeps
+                            // the zero basis of `flex_1` and closes the column. It may
+                            // still shrink, so in a row that got narrower the response
+                            // keeps its least width.
+                            .when_some(request_width, |pane, width| {
+                                pane.flex_none().flex_shrink().flex_basis(px(width))
+                            })
+                            .child(handle),
                     )
-                    .child(self.response_viewer(store, &t, cx))
-                    .child(handle),
+                    .child(
+                        self.response_viewer(store, &t, cx)
+                            .debug_selector(|| "repeater-response".into())
+                            .min_w(px(MIN_PANE_W)),
+                    ),
             )
             .when(!store.history().is_empty(), |root| {
                 root.child(self.history_strip(store.history(), &t, cx))
@@ -1225,6 +1241,15 @@ mod tests {
             self.cx.debug_bounds(selector).is_some()
         }
 
+        /// The widths the request and the response columns are drawn at.
+        fn pane_widths(&mut self) -> (f32, f32) {
+            let mut width = |selector| {
+                let bounds = self.cx.debug_bounds(selector).expect(selector);
+                f32::from(bounds.size.width)
+            };
+            (width("repeater-request"), width("repeater-response"))
+        }
+
         fn active(&mut self) -> RepeaterRequestSpec {
             self.store
                 .read_with(self.cx, |store, _| store.active().cloned())
@@ -1298,6 +1323,7 @@ mod tests {
         };
         // Not dragged yet: the two columns share the row.
         assert_eq!(width(&mut stage), None);
+        let before = stage.pane_widths().0;
         let from = stage
             .cx
             .debug_bounds("repeater-resize")
@@ -1314,11 +1340,32 @@ mod tests {
         let to = gpui::point(from.x - px(100.0), from.y);
         stage.cx.simulate_mouse_up(to, left, none);
         stage.cx.run_until_parked();
+        // The border moved by what the pointer moved.
         let dragged = width(&mut stage).expect("the dragged width");
+        // Within the line the border itself is drawn on.
+        assert!((dragged - (before - 100.0)).abs() <= 1.0, "{dragged}");
+        // The request column is drawn at that width and the response has the rest.
+        let (request, response) = stage.pane_widths();
+        assert!((request - dragged).abs() < 0.5, "request {request}");
+        assert!(response >= MIN_PANE_W, "response {response}");
+    }
+
+    #[gpui::test]
+    fn narrow_row_keeps_request_and_response_at_their_least_width(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        // A width dragged in a wide window, then the window gets narrow.
+        stage.store.update(stage.cx, |store, cx| {
+            store.set_request_width(900.0);
+            cx.notify();
+        });
+        stage.cx.simulate_resize(gpui::size(px(700.0), px(600.0)));
+        stage.cx.run_until_parked();
+        let (request, response) = stage.pane_widths();
         assert!(
-            (dragged - (f32::from(from.x) - 100.0)).abs() < 0.5,
-            "{dragged}"
+            (request - (700.0 - MIN_PANE_W)).abs() < 0.5,
+            "request {request}"
         );
+        assert!((response - MIN_PANE_W).abs() < 0.5, "response {response}");
     }
 
     #[gpui::test]
