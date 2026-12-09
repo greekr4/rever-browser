@@ -340,5 +340,6 @@ fn map_row_copies_as_words() {
         .split('<')
         .filter_map(|part| part.split_once('>').map(|(_, t)| t))
         .collect();
-    assert_eq!(text, "GET /api/cart 3 200");
+    assert_eq!(text.replace("&nbsp;", " "), "GET /api/cart 3 200");
+    assert!(row.ends_with("<br>"), "a copied row does not end its line");
 }

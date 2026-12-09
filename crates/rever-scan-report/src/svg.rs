@@ -118,11 +118,13 @@ pub(crate) fn map(out: &mut String, root: &str, endpoints: &[EndpointRow], badge
             "#4a8fff"
         };
         let color = method_color(&ep.method);
+        // The pieces sit apart with no-break spaces and the row ends in a break:
+        // Servo drops plain spaces between positioned boxes from a copy.
         // Only the method is a link: releasing a drag over the path then selects it
         // instead of jumping away.
         out.push_str(&format!(
             "<div class=\"row\" style=\"left:{};top:{};width:{}\">\
-             <a class=\"m\" href=\"#ep-{leaf}\" style=\"color:{color}\">{}</a> \
+             <a class=\"m\" href=\"#ep-{leaf}\" style=\"color:{color}\">{}</a>&nbsp;\
              <span class=\"p\" style=\"left:{};max-width:{}\" title=\"{}\"><span class=\"pre\">{}</span>{}</span>",
             pct(x, WIDTH),
             pct(r.y, h),
@@ -141,15 +143,15 @@ pub(crate) fn map(out: &mut String, root: &str, endpoints: &[EndpointRow], badge
                 "findings"
             };
             out.push_str(&format!(
-                " <span class=\"issues\" style=\"right:{}\">{} {word}</span>",
+                "&nbsp;<span class=\"issues\" style=\"right:{}\">{} {word}</span>",
                 of_row(WIDTH - bar_x + 8.0),
                 badge.issues
             ));
         }
         out.push_str(&format!(
-            "<span class=\"bar\" style=\"left:{};width:{};background:{color}\"></span> \
-             <span class=\"n\" style=\"right:{}\">{}</span> \
-             <span class=\"codes\" style=\"right:{};color:{code_color}\">{}</span></div>\n",
+            "<span class=\"bar\" style=\"left:{};width:{};background:{color}\"></span>&nbsp;\
+             <span class=\"n\" style=\"right:{}\">{}</span>&nbsp;\
+             <span class=\"codes\" style=\"right:{};color:{code_color}\">{}</span><br></div>\n",
             of_row(bar_x - x),
             of_row((BAR_W * ep.calls as f32 / max).max(2.0)),
             of_row(116.0),
