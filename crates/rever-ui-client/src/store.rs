@@ -56,6 +56,8 @@ pub struct ClientStore {
     /// Id of the saved request the user picked in that site. An endpoint and a saved
     /// request are never picked together.
     saved: Option<String>,
+    /// The widths the user dragged the site column and the endpoint column to.
+    columns: Option<(f32, f32)>,
 }
 
 impl ClientStore {
@@ -71,6 +73,16 @@ impl ClientStore {
 
     pub fn shelf(&self) -> &Shelf {
         &self.shelf
+    }
+
+    /// The widths of the site column and the endpoint column, once the user dragged a
+    /// border. Kept here so a theme or language change does not reset them.
+    pub fn columns(&self) -> Option<(f32, f32)> {
+        self.columns
+    }
+
+    pub fn set_columns(&mut self, sites: f32, endpoints: f32) {
+        self.columns = Some((sites, endpoints));
     }
 
     /// The sites in list order: the ones of the page in front first.

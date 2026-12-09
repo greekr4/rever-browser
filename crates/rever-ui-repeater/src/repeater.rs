@@ -172,11 +172,22 @@ pub struct RepeaterStore {
     history: Vec<HistoryEntry>,
     loading: bool,
     error: Option<String>,
+    /// The width the user dragged the request column to. `None` shares the row
+    /// evenly with the response. Kept here so a theme or language change keeps it.
+    request_width: Option<f32>,
 }
 
 impl RepeaterStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn request_width(&self) -> Option<f32> {
+        self.request_width
+    }
+
+    pub fn set_request_width(&mut self, width: f32) {
+        self.request_width = Some(width);
     }
 
     pub fn active(&self) -> Option<&RepeaterRequestSpec> {

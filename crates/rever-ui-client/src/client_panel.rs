@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, Div, ElementId, Entity, FontWeight, Rgba, SharedString, Stateful,
-    Subscription, Window, div, prelude::*, px, rgb,
+    ClickEvent, Context, Div, DragMoveEvent, ElementId, Entity, FontWeight, Rgba, SharedString,
+    Stateful, Subscription, Window, div, prelude::*, px, rgb,
 };
 use rever_cli_spec::cli_spec::CliCommand;
 use rever_cli_spec::shelf::{SavedRequest, ShelfEndpoint, ShelfRequest, ShelfSite};
@@ -29,6 +29,40 @@ const ENDPOINTS_W: f32 = 360.0;
 const METHOD_W: f32 = 52.0;
 /// The tallest the saved list and the parameter table grow before they scroll.
 const SECTION_MAX_H: f32 = 160.0;
+/// The narrowest a border can be dragged to leave a list column and the editor.
+const MIN_COLUMN_W: f32 = 120.0;
+const MIN_EDITOR_W: f32 = 280.0;
+/// The strip over a column border that takes the drag.
+const HANDLE_W: f32 = 6.0;
+
+/// The column border being dragged, named by the column on its left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Border {
+    Sites,
+    Endpoints,
+}
+
+/// What a dragged border carries: which one it is.
+struct ColumnDrag(Border);
+
+/// The widths of the site column and the endpoint column once `border` is dragged to
+/// `x`, measured from the panel's left edge. The other list column keeps its width and
+/// the editor gives or takes the room, down to its least width.
+fn dragged_columns(
+    border: Border,
+    x: f32,
+    (sites, endpoints): (f32, f32),
+    panel: f32,
+) -> (f32, f32) {
+    let within = |width: f32, other: f32| {
+        let most = (panel - other - MIN_EDITOR_W).max(MIN_COLUMN_W);
+        width.clamp(MIN_COLUMN_W, most)
+    };
+    match border {
+        Border::Sites => (within(x, endpoints), endpoints),
+        Border::Endpoints => (sites, within(x - sites, sites)),
+    }
+}
 
 /// What the shelf asks of the app: the transport its editor sends through
 /// ([`RepeaterSender::send_raw`]), which is this process and not the page, so no CORS
@@ -293,7 +327,36 @@ impl ClientPanel {
         })
     }
 
+    /// A column border is being dragged: `x` is the pointer, from the panel's left edge.
+    fn drag_column(&mut self, border: Border, x: f32, panel: f32, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            let now = store.columns().unwrap_or((SITES_W, ENDPOINTS_W));
+            let (sites, endpoints) = dragged_columns(border, x, now, panel);
+            store.set_columns(sites, endpoints);
+            cx.notify();
+        });
+    }
+
     // ── rendering ───────────────────────────────────────────────────────────
+
+    /// The strip over the right border of a column: dragging it resizes the column.
+    /// Drawn after the columns, so it is over both of the ones it sits between.
+    fn resize_handle(border: Border, left: f32, cx: &Context<Self>) -> Stateful<Div> {
+        clickable(match border {
+            Border::Sites => "client-resize-sites",
+            Border::Endpoints => "client-resize-endpoints",
+        })
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(left - HANDLE_W / 2.0))
+        .w(px(HANDLE_W))
+        .cursor_col_resize()
+        .hover(|style| style.bg(gpui::rgba(0x4a8fff66)))
+        .on_drag(ColumnDrag(border), |_, _, _, cx| cx.new(|_| gpui::Empty))
+        // A press on the strip is not a click on the row under it.
+        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
+    }
 
     fn column(width: f32, theme: &Theme) -> Div {
         div()
@@ -428,10 +491,11 @@ impl ClientPanel {
         sites: &[&ShelfSite],
         current: &ShelfSite,
         picked: Option<&SavedRequest>,
+        widths: (f32, f32),
         theme: &Theme,
         cx: &Context<Self>,
     ) -> Div {
-        Self::column(SITES_W, theme)
+        Self::column(widths.0, theme)
             .child(
                 clickable("client-sites")
                     .flex_1()
@@ -644,6 +708,7 @@ impl ClientPanel {
         site: &ShelfSite,
         picked: Option<&ShelfEndpoint>,
         can_save: bool,
+        widths: (f32, f32),
         theme: &Theme,
         cx: &Context<Self>,
     ) -> Div {
@@ -656,7 +721,7 @@ impl ClientPanel {
             })
             .replace("{n}", &site.endpoints.len().to_string());
         let groups = site.grouped(self.search.read(cx).text());
-        Self::column(ENDPOINTS_W, theme)
+        Self::column(widths.1, theme)
             .child(
                 div()
                     .flex_none()
@@ -748,12 +813,21 @@ impl Render for ClientPanel {
         let root = div()
             .size_full()
             .min_h_0()
+            .relative()
             .flex()
             .bg(theme.bg)
             .text_color(theme.text)
             .font_family(SANS)
-            .text_size(px(12.0));
+            .text_size(px(12.0))
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<ColumnDrag>, _, cx| {
+                    let border = event.drag(cx).0;
+                    let x = f32::from(event.event.position.x - event.bounds.left());
+                    this.drag_column(border, x, f32::from(event.bounds.size.width), cx);
+                }),
+            );
         let store = self.store.read(cx);
+        let widths = store.columns().unwrap_or((SITES_W, ENDPOINTS_W));
         let sites = store.sites();
         let Some(current) = store.current_site() else {
             return root.child(Self::note(
@@ -763,8 +837,15 @@ impl Render for ClientPanel {
             ));
         };
         let can_save = self.editor_store.read(cx).active().is_some();
-        root.child(self.site_column(&sites, current, store.selected_saved(), &theme, cx))
-            .child(self.endpoint_column(current, store.selected_endpoint(), can_save, &theme, cx))
+        root.child(self.site_column(&sites, current, store.selected_saved(), widths, &theme, cx))
+            .child(self.endpoint_column(
+                current,
+                store.selected_endpoint(),
+                can_save,
+                widths,
+                &theme,
+                cx,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -772,6 +853,12 @@ impl Render for ClientPanel {
                     .min_h_0()
                     .child(self.editor.clone()),
             )
+            .child(Self::resize_handle(Border::Sites, widths.0, cx))
+            .child(Self::resize_handle(
+                Border::Endpoints,
+                widths.0 + widths.1,
+                cx,
+            ))
     }
 }
 
@@ -830,6 +917,30 @@ mod tests {
 
         fn shown(&mut self, selector: &'static str) -> bool {
             self.cx.debug_bounds(selector).is_some()
+        }
+
+        /// Presses on the element, moves the pointer `dx` to the right and lets go.
+        fn drag(&mut self, selector: &'static str, dx: f32) {
+            let from = self
+                .cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is not on screen"))
+                .center();
+            let (left, none) = (gpui::MouseButton::Left, Modifiers::default());
+            self.cx.simulate_mouse_down(from, left, none);
+            // The first move starts the drag; the next ones are the drag.
+            for step in [dx / 2.0, dx] {
+                let to = gpui::point(from.x + px(step), from.y);
+                self.cx.simulate_mouse_move(to, left, none);
+                self.cx.run_until_parked();
+            }
+            let to = gpui::point(from.x + px(dx), from.y);
+            self.cx.simulate_mouse_up(to, left, none);
+            self.cx.run_until_parked();
+        }
+
+        fn columns(&mut self) -> Option<(f32, f32)> {
+            self.store.read_with(self.cx, |store, _| store.columns())
         }
 
         fn refresh(&mut self, page_url: &str) {
@@ -1217,6 +1328,47 @@ mod tests {
         stage.click("client-save");
         assert!(stage.shown("client-notice"));
         assert!(stage.saved().is_empty());
+    }
+
+    #[test]
+    fn dragged_border_moves_its_column_and_keeps_room_for_the_others() {
+        let start = (SITES_W, ENDPOINTS_W);
+        assert_eq!(
+            dragged_columns(Border::Sites, 260.0, start, 1200.0),
+            (260.0, ENDPOINTS_W)
+        );
+        assert_eq!(
+            dragged_columns(Border::Endpoints, 700.0, start, 1200.0),
+            (SITES_W, 500.0)
+        );
+        // A column does not close.
+        assert_eq!(
+            dragged_columns(Border::Sites, 10.0, start, 1200.0),
+            (MIN_COLUMN_W, ENDPOINTS_W)
+        );
+        assert_eq!(
+            dragged_columns(Border::Endpoints, 150.0, start, 1200.0),
+            (SITES_W, MIN_COLUMN_W)
+        );
+        // The editor keeps its least width.
+        assert_eq!(
+            dragged_columns(Border::Endpoints, 1190.0, start, 1200.0),
+            (SITES_W, 1200.0 - SITES_W - MIN_EDITOR_W)
+        );
+        assert_eq!(
+            dragged_columns(Border::Sites, 1190.0, start, 1200.0),
+            (1200.0 - ENDPOINTS_W - MIN_EDITOR_W, ENDPOINTS_W)
+        );
+    }
+
+    #[gpui::test]
+    fn dragging_a_column_border_resizes_that_column(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call()]);
+        assert_eq!(stage.columns(), None);
+        stage.drag("client-resize-sites", 60.0);
+        assert_eq!(stage.columns(), Some((SITES_W + 60.0, ENDPOINTS_W)));
+        stage.drag("client-resize-endpoints", -80.0);
+        assert_eq!(stage.columns(), Some((SITES_W + 60.0, ENDPOINTS_W - 80.0)));
     }
 
     #[gpui::test]
