@@ -1205,6 +1205,146 @@ fn ui_shot_apimap_requests() -> Vec<RequestPatch> {
     ]
 }
 
+/// API calls of one site for the `--ui-shot` Client tab. Some paths are longer than a
+/// narrow endpoint column.
+fn ui_shot_client_requests() -> Vec<RequestPatch> {
+    let fetch = |id: &str, method: &str, path: &str| RequestPatch {
+        request_id: id.to_owned(),
+        url: Some(format!("https://api.careers.test{path}")),
+        method: Some(method.to_owned()),
+        resource_type: Some("Fetch".to_owned()),
+        status: Some(200),
+        ..RequestPatch::default()
+    };
+    vec![
+        fetch("cl1", "GET", "/v1/organizations/acme/members"),
+        fetch(
+            "cl2",
+            "GET",
+            "/v1/organizations/acme/portfolios/2026/sections/experience/attachments",
+        ),
+        fetch("cl3", "POST", "/v1/organizations/acme/invitations"),
+        fetch("cl4", "GET", "/v1/users/me/notification-settings"),
+        fetch("cl5", "POST", "/v1/auth/session/refresh"),
+        fetch("cl6", "GET", "/v1/resumes"),
+    ]
+}
+
+/// The request the `--ui-shot` Client tab loads. `long` gives it more headers and a
+/// longer body than its pane is high.
+fn ui_shot_client_request(long: bool) -> rever_ui_repeater::RepeaterRequestSpec {
+    let mut headers = rever_ui_repeater::Headers::new();
+    headers.set("accept", "application/json");
+    headers.set("content-type", "application/json");
+    let mut body = String::from("{\"email\": \"new.member@careers.test\", \"role\": \"editor\"}");
+    if long {
+        for at in 1..=14 {
+            headers.set(
+                format!("x-trace-part-{at}"),
+                format!("0af7651916cd43dd8448eb211c80319c-{at}"),
+            );
+        }
+        let fields: Vec<String> = (1..=38)
+            .map(|at| format!("  \"field_{at}\": \"value {at}\""))
+            .collect();
+        body = format!("{{\n{}\n}}", fields.join(",\n"));
+    }
+    rever_ui_repeater::RepeaterRequestSpec {
+        url: "https://api.careers.test/v1/organizations/acme/invitations".into(),
+        method: "POST".into(),
+        headers,
+        body: Some(body),
+    }
+}
+
+/// An answer for the `--ui-shot` Client tab.
+fn ui_shot_client_response(
+    status: u32,
+    status_text: &str,
+    content_type: &str,
+    body: String,
+) -> rever_ui_repeater::RepeaterResponse {
+    let mut headers = rever_ui_repeater::Headers::new();
+    headers.set("content-type", content_type);
+    rever_ui_repeater::RepeaterResponse {
+        status,
+        status_text: status_text.into(),
+        headers,
+        body_byte_length: body.len() as u64,
+        body,
+        time_ms: 61,
+        ..Default::default()
+    }
+}
+
+/// Drags over a read only field of the response in the preview run: from one
+/// (column and line) to another. The window gets native mouse events (down then
+/// drags then up) with a frame between them. What ends up selected is printed.
+async fn ui_shot_drag(
+    this: &WeakEntity<Browser>,
+    cx: &mut gpui::AsyncApp,
+    headers: bool,
+    from: (f32, f32),
+    to: (f32, f32),
+) {
+    use crate::shot::MouseStep;
+    let field = |this: &Browser, cx: &App| {
+        let editor = this.views.client.read(cx).editor().read(cx);
+        if headers {
+            editor.response_headers().clone()
+        } else {
+            editor.response_text().clone()
+        }
+    };
+    let middle = ((from.0 + to.0) / 2.0, to.1);
+    let steps = [
+        (MouseStep::Down, from),
+        (MouseStep::Drag, middle),
+        (MouseStep::Drag, to),
+        (MouseStep::Up, to),
+    ];
+    for (step, (column, line)) in steps {
+        let bounds = this.update(cx, |this, cx| field(this, cx).read(cx).bounds());
+        let Ok(Some(bounds)) = bounds else {
+            return;
+        };
+        // The glyphs of the 11px monospace font are 6.6px wide on 13px lines.
+        let x = f32::from(bounds.left()) + 6.6 * column;
+        let y = f32::from(bounds.top()) + 13.0 * (line + 0.5);
+        // Sent between two updates: the window calls back into the app.
+        crate::shot::send_mouse(step, f64::from(x), f64::from(y));
+        cx.background_executor()
+            .timer(Duration::from_millis(150))
+            .await;
+    }
+    let _ = this.update(cx, |this, cx| {
+        let selected = field(this, cx).read(cx).selected_text();
+        println!("[ui-shot] selected by a drag: {selected:?}");
+    });
+}
+
+/// A JSON body longer and wider than the box of its tree.
+fn ui_shot_client_json() -> String {
+    let members: Vec<String> = (1..=60)
+        .map(|at| format!("{{\"id\":{at},\"name\":\"Member {at}\"}}"))
+        .collect();
+    format!(
+        "{{\"next\":\"https://api.careers.test/v1/organizations/acme/members?cursor=0af7651916cd43dd8448eb211c80319c&limit=60\",\"total\":60,\"members\":[{}]}}",
+        members.join(",")
+    )
+}
+
+/// An HTML error page longer and wider than the box of a raw body.
+fn ui_shot_client_html() -> String {
+    let rows: Vec<String> = (1..=40)
+        .map(|at| format!("<li>upstream {at} did not answer in time: gateway.careers.test:{} (attempt {at} of 40, last error connection reset by peer)</li>", 8000 + at))
+        .collect();
+    format!(
+        "<html>\n<head><title>400 Bad Request</title></head>\n<body>\n<center><h1>400 Bad Request</h1></center>\n<ul>\n{}\n</ul>\n<hr><center>openresty</center>\n</body>\n</html>",
+        rows.join("\n")
+    )
+}
+
 /// A sample rule set for the `--ui-shot` Match & Replace editor.
 fn ui_shot_match_replace_rules() -> Vec<rever_scope::match_replace::MatchReplaceRule> {
     use rever_scope::match_replace::{MatchKind, MatchReplaceRule};
@@ -1856,6 +1996,133 @@ impl Browser {
                     settle(900).await;
                     report_shot(&dir, &format!("apimap-on-{suffix}.png"));
                 }
+                // The Client tab: one site with its endpoints and a request in the editor.
+                let _ = this.update(cx, |this, cx| {
+                    this.theme_mode = ThemeMode::Light;
+                    this.rebuild_views(cx);
+                    this.set_open_panel(None, cx);
+                    {
+                        let mut store = this
+                            .stores
+                            .traffic
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for (at, patch) in ui_shot_client_requests().into_iter().enumerate() {
+                            store.upsert(patch, 2000 + at as u64);
+                        }
+                    }
+                    this.views.client.update(cx, |panel, cx| {
+                        panel.refresh("https://api.careers.test/", cx)
+                    });
+                    this.stores.client.update(cx, |store, cx| {
+                        let picked = store.current_site().and_then(|site| {
+                            let endpoint = site.endpoints.iter().find(|endpoint| {
+                                endpoint.command.path.ends_with("/invitations")
+                            })?;
+                            Some(endpoint.command.name.clone())
+                        });
+                        if let Some(name) = picked {
+                            store.select_endpoint(&name);
+                        }
+                        cx.notify();
+                    });
+                    this.stores.client_editor.update(cx, |editor, cx| {
+                        editor.load_request(
+                            ui_shot_client_request(false),
+                            "POST /v1/organizations/acme/invitations",
+                        );
+                        cx.notify();
+                    });
+                    this.open_client(cx);
+                });
+                settle(1200).await;
+                report_shot(&dir, "client-default.png");
+                // The endpoint column at its least width: the rows scroll sideways.
+                let _ = this.update(cx, |this, cx| {
+                    this.stores.client.update(cx, |store, cx| {
+                        store.set_columns(200.0, 120.0);
+                        cx.notify();
+                    });
+                });
+                settle(800).await;
+                report_shot(&dir, "client-endpoints-narrow.png");
+                // A request with more headers and a longer body than its pane is high.
+                let _ = this.update(cx, |this, cx| {
+                    this.stores.client.update(cx, |store, cx| {
+                        store.set_columns(200.0, 360.0);
+                        cx.notify();
+                    });
+                    this.stores.client_editor.update(cx, |editor, cx| {
+                        editor.set_active(ui_shot_client_request(true));
+                        cx.notify();
+                    });
+                });
+                settle(800).await;
+                report_shot(&dir, "client-request-long.png");
+                // A JSON answer and then a raw one: each longer and wider than its box.
+                for (name, status, text, content_type, body) in [
+                    (
+                        "client-response-json.png",
+                        200,
+                        "OK",
+                        "application/json",
+                        ui_shot_client_json(),
+                    ),
+                    (
+                        "client-response-raw.png",
+                        400,
+                        "Bad Request",
+                        "text/html",
+                        ui_shot_client_html(),
+                    ),
+                ] {
+                    let _ = this.update(cx, |this, cx| {
+                        this.stores.client_editor.update(cx, |editor, cx| {
+                            editor.set_active(ui_shot_client_request(false));
+                            if let Some(request) = editor.begin_send() {
+                                let answer =
+                                    ui_shot_client_response(status, text, content_type, body);
+                                editor.finish_send(request, Ok(answer), now_ms());
+                            }
+                            cx.notify();
+                        });
+                    });
+                    settle(800).await;
+                    report_shot(&dir, name);
+                    if content_type != "application/json" {
+                        continue;
+                    }
+                    let editor = |this: &Browser, cx: &App| {
+                        this.views.client.read(cx).editor().clone()
+                    };
+                    // A drag over the body field: from the value of `next` on the
+                    // second line (`  "next": "https…`) into the line under it.
+                    ui_shot_drag(&this, cx, false, (11.0, 1.0), (16.0, 2.0)).await;
+                    report_shot(&dir, "client-response-text-selected.png");
+                    // The headers opened and a drag over the value of the first one
+                    // (`content-type: application/json`).
+                    let _ = this.update(cx, |this, cx| {
+                        editor(this, cx).update(cx, |editor, cx| {
+                            editor.show_response_headers(true, cx)
+                        });
+                    });
+                    settle(400).await;
+                    ui_shot_drag(&this, cx, true, (14.0, 0.0), (30.0, 0.0)).await;
+                    report_shot(&dir, "client-response-headers-selected.png");
+                    // The same body as a tree.
+                    let _ = this.update(cx, |this, cx| {
+                        editor(this, cx).update(cx, |editor, cx| {
+                            editor.show_response_headers(false, cx);
+                            editor.show_response_tree(true, cx);
+                        });
+                    });
+                    settle(400).await;
+                    report_shot(&dir, "client-response-json-tree.png");
+                    let _ = this.update(cx, |this, cx| {
+                        editor(this, cx)
+                            .update(cx, |editor, cx| editor.show_response_tree(false, cx));
+                    });
+                }
                 // The Red Team dialog in its Green CRT skin (banner + config rows).
                 let _ = this.update(cx, |this, cx| {
                     this.theme_mode = ThemeMode::Dark;
@@ -2295,7 +2562,12 @@ impl Browser {
             composing: None,
             preedit: Default::default(),
             closed_tabs: Vec::new(),
-            chat_scroll: gpui::ScrollHandle::new(),
+            chat_scroll: {
+                // The conversation that came back is shown from its newest line.
+                let scroll = gpui::ScrollHandle::new();
+                scroll.scroll_to_bottom();
+                scroll
+            },
             model_picker,
             scan_model_picker,
             redteam_model: None,
@@ -5302,6 +5574,11 @@ impl Browser {
         self.chat_collapsed = !self.chat_collapsed;
         self.chat_expanded = false;
         self.chat_slide = Some((Instant::now(), self.chat_drawn));
+        // A folded panel is drawn with no width and loses its place in the
+        // conversation: it opens on the newest line, not on the first.
+        if !self.chat_collapsed {
+            self.chat_scroll.scroll_to_bottom();
+        }
         let storage = self.stores.storage.as_ref();
         if let Err(error) = self
             .chat_collapsed_store
@@ -5320,6 +5597,7 @@ impl Browser {
             let _ = self
                 .chat_collapsed_store
                 .set_collapsed(self.stores.storage.as_ref(), false);
+            self.chat_scroll.scroll_to_bottom();
         }
         cx.notify();
     }

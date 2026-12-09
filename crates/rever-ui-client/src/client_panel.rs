@@ -14,6 +14,7 @@ use rever_cli_spec::shelf::{SavedRequest, ShelfEndpoint, ShelfRequest, ShelfSite
 use rever_core::secret_scan::{is_sensitive_header, mask};
 use rever_core::traffic::{StoredRequest, TrafficStore};
 use rever_ui_kit::i18n::Lang;
+use rever_ui_kit::scrollbar::{BAR, Scroll};
 use rever_ui_kit::text_input::TextInput;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 use rever_ui_repeater::{RepeaterPanel, RepeaterRequestSpec, RepeaterSender, RepeaterStore};
@@ -29,10 +30,14 @@ const ENDPOINTS_W: f32 = 360.0;
 const METHOD_W: f32 = 52.0;
 /// The tallest the saved list and the parameter table grow before they scroll.
 const SECTION_MAX_H: f32 = 160.0;
-/// The narrowest a border can be dragged to leave a list column and the editor.
+/// The narrowest a list column and the editor are drawn, and so the narrowest a
+/// border can be dragged to leave them.
 const MIN_COLUMN_W: f32 = 120.0;
-const MIN_EDITOR_W: f32 = 280.0;
-/// The strip over a column border that takes the drag.
+const MIN_EDITOR_W: f32 = rever_ui_repeater::MIN_PANEL_WIDTH;
+/// The narrowest the page lays its columns out. A window narrower than this scrolls
+/// the page sideways instead of cutting the response off.
+const MIN_PAGE_W: f32 = 2.0 * MIN_COLUMN_W + MIN_EDITOR_W;
+/// The strip at the right edge of a column that takes the drag.
 const HANDLE_W: f32 = 6.0;
 
 /// The column border being dragged, named by the column on its left.
@@ -45,23 +50,10 @@ enum Border {
 /// What a dragged border carries: which one it is.
 struct ColumnDrag(Border);
 
-/// The widths of the site column and the endpoint column once `border` is dragged to
-/// `x`, measured from the panel's left edge. The other list column keeps its width and
-/// the editor gives or takes the room, down to its least width.
-fn dragged_columns(
-    border: Border,
-    x: f32,
-    (sites, endpoints): (f32, f32),
-    panel: f32,
-) -> (f32, f32) {
-    let within = |width: f32, other: f32| {
-        let most = (panel - other - MIN_EDITOR_W).max(MIN_COLUMN_W);
-        width.clamp(MIN_COLUMN_W, most)
-    };
-    match border {
-        Border::Sites => (within(x, endpoints), endpoints),
-        Border::Endpoints => (sites, within(x - sites, sites)),
-    }
+/// The width of a column whose right border is dragged to `x`, measured from the
+/// column's left edge, in a row `room` wide that keeps `rest` for what is on its right.
+fn dragged_width(x: f32, room: f32, rest: f32) -> f32 {
+    x.clamp(MIN_COLUMN_W, (room - rest).max(MIN_COLUMN_W))
 }
 
 /// What the shelf asks of the app: the transport its editor sends through
@@ -162,6 +154,9 @@ pub struct ClientPanel {
     lang: Lang,
     theme_mode: ThemeMode,
     search: Entity<TextInput>,
+    /// The sideways scroll of the whole page and the scroll of the endpoint list.
+    page_scroll: Scroll,
+    list_scroll: Scroll,
     /// The editor holds a request built from the structure: the picked endpoint's
     /// captured call is no longer in the capture.
     skeleton: bool,
@@ -199,6 +194,8 @@ impl ClientPanel {
             lang,
             theme_mode,
             search,
+            page_scroll: Default::default(),
+            list_scroll: Default::default(),
             skeleton: false,
             notice: None,
             _subscriptions: subscriptions,
@@ -207,6 +204,11 @@ impl ClientPanel {
 
     /// Traffic arrived: take the new API calls in. `page_url` is the page in front,
     /// whose sites are listed first.
+    /// The request editor of the page.
+    pub fn editor(&self) -> &Entity<RepeaterPanel> {
+        &self.editor
+    }
+
     pub fn refresh(&mut self, page_url: &str, cx: &mut Context<Self>) {
         let traffic = self.traffic.clone();
         self.store.update(cx, |store, cx| {
@@ -327,21 +329,42 @@ impl ClientPanel {
         })
     }
 
-    /// A column border is being dragged: `x` is the pointer, from the panel's left edge.
-    fn drag_column(&mut self, border: Border, x: f32, panel: f32, cx: &mut Context<Self>) {
+    /// The right border of a column is dragged to `width` from the column's left edge.
+    fn drag_column(&mut self, border: Border, width: f32, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| {
-            let now = store.columns().unwrap_or((SITES_W, ENDPOINTS_W));
-            let (sites, endpoints) = dragged_columns(border, x, now, panel);
-            store.set_columns(sites, endpoints);
+            let (sites, endpoints) = store.columns().unwrap_or((SITES_W, ENDPOINTS_W));
+            match border {
+                Border::Sites => store.set_columns(width, endpoints),
+                Border::Endpoints => store.set_columns(sites, width),
+            }
             cx.notify();
         });
     }
 
     // ── rendering ───────────────────────────────────────────────────────────
 
-    /// The strip over the right border of a column: dragging it resizes the column.
-    /// Drawn after the columns, so it is over both of the ones it sits between.
-    fn resize_handle(border: Border, left: f32, cx: &Context<Self>) -> Stateful<Div> {
+    /// What the row that holds the column of `border` does while a border is dragged:
+    /// the pointer is the new right edge of that column, and `rest` is the room the
+    /// row keeps for what is right of it.
+    fn column_drag(
+        border: Border,
+        rest: f32,
+        cx: &Context<Self>,
+    ) -> impl Fn(&DragMoveEvent<ColumnDrag>, &mut Window, &mut gpui::App) + 'static {
+        cx.listener(move |this, event: &DragMoveEvent<ColumnDrag>, _, cx| {
+            if event.drag(cx).0 != border {
+                return;
+            }
+            // The strip is taken to be held by its middle.
+            let x = f32::from(event.event.position.x - event.bounds.left()) + HANDLE_W / 2.0;
+            let room = f32::from(event.bounds.size.width);
+            this.drag_column(border, dragged_width(x, room, rest), cx);
+        })
+    }
+
+    /// The strip at the right edge of a column: dragging it resizes the column. It is
+    /// a child of the column, so it is where the column is drawn.
+    fn resize_handle(border: Border, cx: &Context<Self>) -> Stateful<Div> {
         clickable(match border {
             Border::Sites => "client-resize-sites",
             Border::Endpoints => "client-resize-endpoints",
@@ -349,7 +372,8 @@ impl ClientPanel {
         .absolute()
         .top_0()
         .bottom_0()
-        .left(px(left - HANDLE_W / 2.0))
+        // Over the column's own border line, so the strip ends where the column does.
+        .right(px(-1.0))
         .w(px(HANDLE_W))
         .cursor_col_resize()
         .hover(|style| style.bg(gpui::rgba(0x4a8fff66)))
@@ -358,10 +382,15 @@ impl ClientPanel {
         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
     }
 
+    /// A list column. Its width is the basis and not a fixed width: in a row that got
+    /// narrower it gives way, down to its least width, before the editor does.
     fn column(width: f32, theme: &Theme) -> Div {
         div()
-            .w(px(width))
+            .relative()
             .flex_none()
+            .flex_shrink()
+            .flex_basis(px(width))
+            .min_w(px(MIN_COLUMN_W))
             .min_h_0()
             .h_full()
             .flex()
@@ -563,10 +592,11 @@ impl ClientPanel {
                     .child(command.method.clone()),
             )
             .child(
+                // Never cut: the list scrolls sideways for a path wider than the column.
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
+                    .flex_grow()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .font_family(MONO)
                     .text_size(px(11.0))
                     .child(command.path.clone()),
@@ -749,13 +779,18 @@ impl ClientPanel {
             .child(
                 div()
                     .flex_none()
+                    .flex()
                     .px(px(10.0))
                     .pb(px(6.0))
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
                         // The field's own line is 20px; the box adds padding and a border.
+                        // Its width is the row's: the input inside has none of its own,
+                        // and a box left to its content showed one letter of the hint.
                         clickable("client-search")
+                            .flex_1()
+                            .min_w_0()
                             .h(px(23.0))
                             .px(px(8.0))
                             .flex()
@@ -778,27 +813,50 @@ impl ClientPanel {
                 ))
             })
             .child(
-                clickable("client-endpoints")
+                // Around the list and not in it: the bar stays put while the rows scroll.
+                div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .when(groups.is_empty(), |list| {
-                        list.child(Self::note(
-                            "client-no-match",
-                            self.lang.t("client.noMatch"),
-                            theme.text_dim,
-                        ))
-                    })
-                    .children(groups.into_iter().map(|(tag, endpoints)| {
-                        div().child(Self::heading(tag.to_owned(), theme)).children(
-                            endpoints.into_iter().map(|endpoint| {
-                                let selected = picked.is_some_and(|picked| {
-                                    picked.command.name == endpoint.command.name
-                                });
-                                self.endpoint_row(endpoint, selected, theme, cx)
-                            }),
-                        )
-                    })),
+                    .flex()
+                    .flex_col()
+                    .child(
+                        clickable("client-endpoints")
+                            .flex_1()
+                            .min_h_0()
+                            // Both ways: down the list, and sideways for rows wider than the
+                            // column. A row of items kept at the top, so the list inside is as
+                            // tall and as wide as its rows and not as the column.
+                            .overflow_scroll()
+                            .track_scroll(&self.list_scroll.handle)
+                            .flex()
+                            .items_start()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .min_w_full()
+                                    .pb(px(BAR))
+                                    .when(groups.is_empty(), |list| {
+                                        list.child(Self::note(
+                                            "client-no-match",
+                                            self.lang.t("client.noMatch"),
+                                            theme.text_dim,
+                                        ))
+                                    })
+                                    .children(groups.into_iter().map(|(tag, endpoints)| {
+                                        div().child(Self::heading(tag.to_owned(), theme)).children(
+                                            endpoints.into_iter().map(|endpoint| {
+                                                let selected = picked.is_some_and(|picked| {
+                                                    picked.command.name == endpoint.command.name
+                                                });
+                                                self.endpoint_row(endpoint, selected, theme, cx)
+                                            }),
+                                        )
+                                    })),
+                            ),
+                    )
+                    .child(self.list_scroll.x_bar(theme))
+                    .child(self.list_scroll.y_bar(theme)),
             )
             .when_some(picked, |column, endpoint| {
                 column.child(self.parameter_table(&endpoint.command, theme))
@@ -810,55 +868,84 @@ impl ClientPanel {
 impl Render for ClientPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::resolve(self.theme_mode, window.appearance());
-        let root = div()
+        let page = div()
             .size_full()
             .min_h_0()
             .relative()
-            .flex()
             .bg(theme.bg)
             .text_color(theme.text)
             .font_family(SANS)
-            .text_size(px(12.0))
-            .on_drag_move(
-                cx.listener(|this, event: &DragMoveEvent<ColumnDrag>, _, cx| {
-                    let border = event.drag(cx).0;
-                    let x = f32::from(event.event.position.x - event.bounds.left());
-                    this.drag_column(border, x, f32::from(event.bounds.size.width), cx);
-                }),
-            );
+            .text_size(px(12.0));
         let store = self.store.read(cx);
         let widths = store.columns().unwrap_or((SITES_W, ENDPOINTS_W));
         let sites = store.sites();
         let Some(current) = store.current_site() else {
-            return root.child(Self::note(
+            return page.child(Self::note(
                 "client-empty",
                 self.lang.t("client.empty"),
                 theme.text_dim,
             ));
         };
         let can_save = self.editor_store.read(cx).active().is_some();
-        root.child(self.site_column(&sites, current, store.selected_saved(), widths, &theme, cx))
-            .child(self.endpoint_column(
-                current,
-                store.selected_endpoint(),
-                can_save,
-                widths,
-                &theme,
+        let columns = div()
+            .h_full()
+            .w_full()
+            .min_w(px(MIN_PAGE_W))
+            .flex()
+            .on_drag_move(Self::column_drag(
+                Border::Sites,
+                MIN_COLUMN_W + MIN_EDITOR_W,
                 cx,
             ))
             .child(
+                self.site_column(&sites, current, store.selected_saved(), widths, &theme, cx)
+                    .debug_selector(|| "client-column-sites".into())
+                    .child(Self::resize_handle(Border::Sites, cx)),
+            )
+            .child(
+                // The endpoints and the editor share what the sites leave, so the
+                // endpoint border is measured inside this row.
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(MIN_COLUMN_W + MIN_EDITOR_W))
                     .min_h_0()
-                    .child(self.editor.clone()),
-            )
-            .child(Self::resize_handle(Border::Sites, widths.0, cx))
-            .child(Self::resize_handle(
-                Border::Endpoints,
-                widths.0 + widths.1,
-                cx,
-            ))
+                    .flex()
+                    .on_drag_move(Self::column_drag(Border::Endpoints, MIN_EDITOR_W, cx))
+                    .child(
+                        self.endpoint_column(
+                            current,
+                            store.selected_endpoint(),
+                            can_save,
+                            widths,
+                            &theme,
+                            cx,
+                        )
+                        .debug_selector(|| "client-column-endpoints".into())
+                        .child(Self::resize_handle(Border::Endpoints, cx)),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "client-editor".into())
+                            .flex_1()
+                            .min_w(px(MIN_EDITOR_W))
+                            .min_h_0()
+                            // A flex box and not a plain one: in a plain box that grows
+                            // with its row the URL text was drawn at the least width of
+                            // its field and the rest of the field stayed blank.
+                            .flex()
+                            .child(self.editor.clone()),
+                    ),
+            );
+        // A window too narrow for the columns at their least widths scrolls them
+        // sideways. Only a sideways move of the wheel does: a move down is for the
+        // lists inside.
+        let mut scroll = clickable("client-page")
+            .size_full()
+            .overflow_x_scroll()
+            .track_scroll(&self.page_scroll.handle);
+        scroll.style().restrict_scroll_to_axis = Some(true);
+        page.child(scroll.child(columns))
+            .child(self.page_scroll.x_bar(&theme))
     }
 }
 
@@ -941,6 +1028,15 @@ mod tests {
 
         fn columns(&mut self) -> Option<(f32, f32)> {
             self.store.read_with(self.cx, |store, _| store.columns())
+        }
+
+        /// The width the element is drawn at.
+        fn width(&mut self, selector: &'static str) -> f32 {
+            let bounds = self
+                .cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is not on screen"));
+            f32::from(bounds.size.width)
         }
 
         fn refresh(&mut self, page_url: &str) {
@@ -1331,34 +1427,14 @@ mod tests {
     }
 
     #[test]
-    fn dragged_border_moves_its_column_and_keeps_room_for_the_others() {
-        let start = (SITES_W, ENDPOINTS_W);
-        assert_eq!(
-            dragged_columns(Border::Sites, 260.0, start, 1200.0),
-            (260.0, ENDPOINTS_W)
-        );
-        assert_eq!(
-            dragged_columns(Border::Endpoints, 700.0, start, 1200.0),
-            (SITES_W, 500.0)
-        );
+    fn dragged_border_moves_its_column_and_keeps_room_for_the_rest() {
+        assert_eq!(dragged_width(260.0, 1200.0, 520.0), 260.0);
         // A column does not close.
-        assert_eq!(
-            dragged_columns(Border::Sites, 10.0, start, 1200.0),
-            (MIN_COLUMN_W, ENDPOINTS_W)
-        );
-        assert_eq!(
-            dragged_columns(Border::Endpoints, 150.0, start, 1200.0),
-            (SITES_W, MIN_COLUMN_W)
-        );
-        // The editor keeps its least width.
-        assert_eq!(
-            dragged_columns(Border::Endpoints, 1190.0, start, 1200.0),
-            (SITES_W, 1200.0 - SITES_W - MIN_EDITOR_W)
-        );
-        assert_eq!(
-            dragged_columns(Border::Sites, 1190.0, start, 1200.0),
-            (1200.0 - ENDPOINTS_W - MIN_EDITOR_W, ENDPOINTS_W)
-        );
+        assert_eq!(dragged_width(10.0, 1200.0, 520.0), MIN_COLUMN_W);
+        // What is right of it keeps its room.
+        assert_eq!(dragged_width(1190.0, 1200.0, 520.0), 680.0);
+        // A row with no room to give still leaves the column its least width.
+        assert_eq!(dragged_width(300.0, 500.0, 520.0), MIN_COLUMN_W);
     }
 
     #[gpui::test]
@@ -1369,6 +1445,239 @@ mod tests {
         assert_eq!(stage.columns(), Some((SITES_W + 60.0, ENDPOINTS_W)));
         stage.drag("client-resize-endpoints", -80.0);
         assert_eq!(stage.columns(), Some((SITES_W + 60.0, ENDPOINTS_W - 80.0)));
+    }
+
+    #[gpui::test]
+    fn url_text_is_as_wide_as_its_box_at_every_editor_width(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call()]);
+        stage.cx.simulate_resize(gpui::size(px(1020.0), px(700.0)));
+        stage.cx.run_until_parked();
+        stage.click("client-endpoint-post-users");
+        for endpoints in [ENDPOINTS_W, MIN_COLUMN_W, ENDPOINTS_W] {
+            stage.store.update(stage.cx, |store, cx| {
+                store.set_columns(SITES_W, endpoints);
+                cx.notify();
+            });
+            stage.cx.run_until_parked();
+            let field = stage.cx.debug_bounds("repeater-url").unwrap();
+            let text = stage.cx.debug_bounds("repeater-url-text").unwrap();
+            // The box has 8px of padding and a 1px border on each side.
+            assert_eq!(
+                text.size.width,
+                field.size.width - px(18.0),
+                "endpoint column {endpoints}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn columns_are_drawn_at_their_dragged_widths(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call()]);
+        stage.drag("client-resize-sites", 60.0);
+        stage.drag("client-resize-endpoints", -80.0);
+        assert_eq!(stage.width("client-column-sites"), SITES_W + 60.0);
+        assert_eq!(stage.width("client-column-endpoints"), ENDPOINTS_W - 80.0);
+        assert!(stage.width("client-editor") >= MIN_EDITOR_W);
+    }
+
+    #[gpui::test]
+    fn narrow_window_keeps_the_editor_and_the_columns_at_their_least_width(
+        cx: &mut TestAppContext,
+    ) {
+        let mut stage = open(cx, vec![users_call()]);
+        // Widths dragged in a wide window, then the window gets narrow.
+        stage.store.update(stage.cx, |store, cx| {
+            store.set_columns(500.0, 600.0);
+            cx.notify();
+        });
+        stage.cx.simulate_resize(gpui::size(px(900.0), px(600.0)));
+        stage.cx.run_until_parked();
+        let sites = stage.width("client-column-sites");
+        let endpoints = stage.width("client-column-endpoints");
+        let editor = stage.width("client-editor");
+        assert!(sites >= MIN_COLUMN_W, "sites {sites}");
+        assert!(endpoints >= MIN_COLUMN_W, "endpoints {endpoints}");
+        assert!(editor >= MIN_EDITOR_W, "editor {editor}");
+        assert!(
+            sites + endpoints + editor <= 900.5,
+            "row {sites} {endpoints} {editor}"
+        );
+    }
+
+    #[gpui::test]
+    fn border_dragged_in_a_narrow_window_follows_the_pointer(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call()]);
+        stage.store.update(stage.cx, |store, cx| {
+            store.set_columns(500.0, 600.0);
+            cx.notify();
+        });
+        stage.cx.simulate_resize(gpui::size(px(900.0), px(600.0)));
+        stage.cx.run_until_parked();
+        // The columns are drawn narrower than they are stored: a border moves by what
+        // the pointer moved and not by the stored widths.
+        let sites = stage.width("client-column-sites");
+        stage.drag("client-resize-sites", -100.0);
+        assert_eq!(stage.width("client-column-sites"), sites - 100.0);
+        let endpoints = stage.width("client-column-endpoints");
+        stage.drag("client-resize-endpoints", -20.0);
+        assert_eq!(stage.width("client-column-endpoints"), endpoints - 20.0);
+        assert!(stage.width("client-editor") >= MIN_EDITOR_W);
+    }
+
+    #[gpui::test]
+    fn request_border_dragged_inside_the_page_keeps_both_panes_open(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call()]);
+        stage.click("client-endpoint-post-users");
+        stage.drag("repeater-resize", -90.0);
+        let request = stage.width("repeater-request");
+        let response = stage.width("repeater-response");
+        assert!(
+            request >= rever_ui_repeater::MIN_PANEL_WIDTH / 2.0,
+            "request {request}"
+        );
+        assert!(
+            response >= rever_ui_repeater::MIN_PANEL_WIDTH / 2.0,
+            "response {response}"
+        );
+        assert!(
+            (request + response - stage.width("client-editor")).abs() < 0.5,
+            "{request} and {response}"
+        );
+    }
+
+    #[gpui::test]
+    fn endpoint_rows_wider_than_the_column_scroll_sideways(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call(), orders_call()]);
+        // In a wide column a row fills the list, so the status stays at the right edge.
+        let list = stage.width("client-endpoints");
+        assert_eq!(stage.width("client-endpoint-post-users"), list);
+        stage.store.update(stage.cx, |store, cx| {
+            store.set_columns(SITES_W, MIN_COLUMN_W);
+            cx.notify();
+        });
+        stage.cx.run_until_parked();
+        // In a narrow one it is laid out whole, wider than the list, and every row is
+        // as wide as the widest.
+        let list = stage.width("client-endpoints");
+        let row = stage.width("client-endpoint-post-users");
+        assert!(row > list, "row {row} in a list of {list}");
+        assert_eq!(stage.width("client-endpoint-get-orders"), row);
+    }
+
+    #[gpui::test]
+    fn wheel_moves_the_endpoint_list_sideways_and_down(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call(), orders_call()]);
+        stage.store.update(stage.cx, |store, cx| {
+            store.set_columns(SITES_W, MIN_COLUMN_W);
+            cx.notify();
+        });
+        stage.cx.simulate_resize(gpui::size(px(1200.0), px(150.0)));
+        stage.cx.run_until_parked();
+        let row = |stage: &mut Stage<'_>| {
+            stage
+                .cx
+                .debug_bounds("client-endpoint-post-users")
+                .unwrap()
+                .origin
+        };
+        let list = stage.cx.debug_bounds("client-endpoints").unwrap();
+        let wheel = |stage: &mut Stage<'_>, x: f32, y: f32| {
+            stage.cx.simulate_event(gpui::ScrollWheelEvent {
+                position: list.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(x), px(y))),
+                ..Default::default()
+            });
+            stage.cx.run_until_parked();
+        };
+        let start = row(&mut stage);
+        wheel(&mut stage, -30.0, 0.0);
+        assert_eq!(row(&mut stage), gpui::point(start.x - px(30.0), start.y));
+        wheel(&mut stage, 0.0, -10.0);
+        assert_eq!(
+            row(&mut stage),
+            gpui::point(start.x - px(30.0), start.y - px(10.0))
+        );
+    }
+
+    #[gpui::test]
+    fn window_narrower_than_the_columns_scrolls_the_page_sideways(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call()]);
+        stage.cx.simulate_resize(gpui::size(px(500.0), px(600.0)));
+        stage.cx.run_until_parked();
+        // The columns keep their least widths: the page is wider than the window.
+        assert_eq!(stage.width("client-page"), 500.0);
+        assert!(stage.width("client-editor") >= MIN_EDITOR_W);
+        let sites = stage.cx.debug_bounds("client-column-sites").unwrap();
+        let editor = stage.cx.debug_bounds("client-editor").unwrap();
+        assert_eq!(f32::from(editor.right() - sites.left()), MIN_PAGE_W);
+        // A sideways move of the wheel brings the rest into view. A move down does not
+        // move the page.
+        let wheel = |stage: &mut Stage<'_>, x: f32, y: f32| {
+            stage.cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(px(480.0), px(590.0)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(x), px(y))),
+                ..Default::default()
+            });
+            stage.cx.run_until_parked();
+        };
+        wheel(&mut stage, 0.0, -50.0);
+        let left =
+            |stage: &mut Stage<'_>| stage.cx.debug_bounds("client-column-sites").unwrap().left();
+        assert_eq!(left(&mut stage), sites.left());
+        wheel(&mut stage, -100.0, 0.0);
+        assert_eq!(left(&mut stage), sites.left() - px(100.0));
+        // And it stops at the end of the page.
+        wheel(&mut stage, -5_000.0, 0.0);
+        let editor = stage.cx.debug_bounds("client-editor").unwrap();
+        assert_eq!(f32::from(editor.right()), 500.0);
+    }
+
+    #[gpui::test]
+    fn dragging_the_bar_under_the_endpoint_list_scrolls_it_sideways(cx: &mut TestAppContext) {
+        let stage = open(cx, vec![users_call(), orders_call()]);
+        stage.store.update(stage.cx, |store, cx| {
+            store.set_columns(SITES_W, MIN_COLUMN_W);
+            cx.notify();
+        });
+        stage.cx.run_until_parked();
+        let list = stage.cx.debug_bounds("client-endpoints").unwrap();
+        let row = stage.cx.debug_bounds("client-endpoint-post-users").unwrap();
+        assert!(row.right() > list.right());
+        // The thumb starts at the left end of the bar along the bottom of the list.
+        let from = gpui::point(list.left() + px(6.0), list.bottom() - px(BAR / 2.0));
+        let (button, none) = (gpui::MouseButton::Left, Modifiers::default());
+        stage.cx.simulate_mouse_down(from, button, none);
+        for dx in [20.0, 400.0] {
+            let to = gpui::point(from.x + px(dx), from.y);
+            stage.cx.simulate_mouse_move(to, button, none);
+            stage.cx.run_until_parked();
+        }
+        stage.cx.simulate_mouse_up(from, button, none);
+        stage.cx.run_until_parked();
+        // Dragged past the end: the last of the row is at the edge of the list.
+        let row = stage.cx.debug_bounds("client-endpoint-post-users").unwrap();
+        assert_eq!(row.right(), list.right());
+    }
+
+    #[gpui::test]
+    fn endpoint_list_taller_than_its_column_still_scrolls_down(cx: &mut TestAppContext) {
+        let stage = open(cx, vec![users_call(), orders_call()]);
+        let row = stage.cx.debug_bounds("client-endpoint-get-orders").unwrap();
+        stage.cx.simulate_resize(gpui::size(px(1200.0), px(150.0)));
+        stage.cx.run_until_parked();
+        // The rows keep their height and run past the end of the list.
+        let list = stage.cx.debug_bounds("client-endpoints").unwrap();
+        let short = stage.cx.debug_bounds("client-endpoint-get-orders").unwrap();
+        assert_eq!(short.size.height, row.size.height);
+        assert!(short.bottom() > list.bottom(), "{short:?} in {list:?}");
+    }
+
+    #[gpui::test]
+    fn search_field_is_as_wide_as_its_column(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call()]);
+        // The column less its border line and the 10px of padding on each side.
+        let room = stage.width("client-column-endpoints") - 1.0 - 20.0;
+        assert_eq!(stage.width("client-search"), room);
     }
 
     #[gpui::test]

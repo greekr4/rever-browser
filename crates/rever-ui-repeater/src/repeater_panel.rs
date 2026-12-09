@@ -15,8 +15,9 @@ use gpui::{
     relative,
 };
 use rever_ui_kit::i18n::Lang;
+use rever_ui_kit::scrollbar::Scroll;
 use rever_ui_kit::theme::{Theme, ThemeMode};
-use rever_ui_traffic::json_view::JsonView;
+use rever_ui_traffic::json_view::{JsonView, parse_json, stringify_pretty};
 
 use crate::repeater::{
     Headers, HistoryEntry, RepeaterRequestSpec, RepeaterResponse, RepeaterStore,
@@ -26,6 +27,10 @@ use crate::ui::{
     ButtonKind, LINE_HEIGHT, MONO, SANS, Tokens, button, clickable, empty, field_box, select_box,
     select_menu, select_option, tooltip,
 };
+
+/// A body longer than this stays in the viewer that draws only what is in view: a
+/// text field shapes its whole text.
+const TEXT_FIELD_MAX_BYTES: usize = 100_000;
 
 pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
@@ -174,8 +179,14 @@ struct HeaderRow {
     _subscriptions: [Subscription; 2],
 }
 
-/// The narrowest the border can be dragged to leave the request or the response.
-const MIN_PANE_W: f32 = 200.0;
+/// The narrowest the request or the response is drawn, and so the narrowest the
+/// border between them can be dragged to leave either.
+const MIN_PANE_W: f32 = 240.0;
+/// The narrowest the URL field is drawn. The least pane width leaves it more than
+/// this next to the method select, so the start of the address can always be read.
+const MIN_URL_W: f32 = 120.0;
+/// The narrowest the panel shows both columns whole.
+pub const MIN_PANEL_WIDTH: f32 = 2.0 * MIN_PANE_W;
 /// The strip over the border between the two that takes the drag.
 const HANDLE_W: f32 = 6.0;
 
@@ -201,6 +212,16 @@ pub struct RepeaterPanel {
     headers_open: bool,
     /// The viewer of the newest response's body, with the `ts` of the entry it shows.
     body_view: Option<(u64, Entity<JsonView>)>,
+    /// The headers and the body of the newest response in fields like the one of
+    /// the request body but read only: a drag selects their text and Cmd+C copies it.
+    response_headers: Entity<TextArea>,
+    response_text: Entity<TextArea>,
+    /// The body parsed as JSON: it can be shown as a tree too.
+    response_is_json: bool,
+    /// The tree is shown in place of the text field.
+    response_tree: bool,
+    request_scroll: Scroll,
+    response_scroll: Scroll,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -214,10 +235,15 @@ impl RepeaterPanel {
     ) -> Self {
         let url = cx.new(|cx| TextArea::single_line("", cx));
         let body = cx.new(|cx| TextArea::new(body_placeholder(""), cx));
+        let response_headers = cx.new(TextArea::read_only);
+        let response_text = cx.new(TextArea::read_only);
         let subscriptions = vec![
             cx.observe(&store, |this, _, cx| this.sync_from_store(cx)),
             cx.observe(&url, |this, _, cx| this.on_field_edited(cx)),
             cx.observe(&body, |this, _, cx| this.on_field_edited(cx)),
+            // Their boxes are as high as their text: draw again when that changes.
+            cx.observe(&response_headers, |_, _, cx| cx.notify()),
+            cx.observe(&response_text, |_, _, cx| cx.notify()),
         ];
         let mut panel = Self {
             store,
@@ -230,6 +256,12 @@ impl RepeaterPanel {
             method_open: false,
             headers_open: false,
             body_view: None,
+            response_headers,
+            response_text,
+            response_is_json: false,
+            response_tree: false,
+            request_scroll: Scroll::default(),
+            response_scroll: Scroll::default(),
             _subscriptions: subscriptions,
         };
         panel.sync_from_store(cx);
@@ -268,6 +300,7 @@ impl RepeaterPanel {
             self.body_view = None;
         } else if self.body_view.as_ref().map(|(ts, _)| *ts) != latest_ts {
             self.body_view = self.new_body_view(cx);
+            self.fill_response_fields(cx);
         }
 
         let Some(active) = self.store.read(cx).active().cloned() else {
@@ -294,6 +327,72 @@ impl RepeaterPanel {
             set_field(&row.value, value, cx);
         }
         cx.notify();
+    }
+
+    /// The field that shows the body of the newest response.
+    pub fn response_text(&self) -> &Entity<TextArea> {
+        &self.response_text
+    }
+
+    /// The field that shows the headers of the newest response once they are opened.
+    pub fn response_headers(&self) -> &Entity<TextArea> {
+        &self.response_headers
+    }
+
+    /// Opens or closes the headers of the response: what a click on their caption does.
+    pub fn show_response_headers(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.headers_open = open;
+        cx.notify();
+    }
+
+    /// Shows the body of a JSON response as a tree or as text: what the two buttons
+    /// over it do.
+    pub fn show_response_tree(&mut self, tree: bool, cx: &mut Context<Self>) {
+        self.response_tree = tree;
+        cx.notify();
+    }
+
+    /// Writes the newest response into its two fields. A JSON body is printed with
+    /// an indent and any other body is shown as it came.
+    fn fill_response_fields(&mut self, cx: &mut Context<Self>) {
+        let Some((headers, body, is_json)) = self.store.read(cx).history().first().map(|latest| {
+            let response = &latest.response;
+            if response.body.len() > TEXT_FIELD_MAX_BYTES {
+                return (headers_text(&response.headers), String::new(), false);
+            }
+            let json = parse_json(&response.body, response.headers.get("content-type"));
+            let body = json
+                .as_ref()
+                .map_or_else(|| response.body.clone(), stringify_pretty);
+            (headers_text(&response.headers), body, json.is_some())
+        }) else {
+            return;
+        };
+        self.response_is_json = is_json;
+        self.response_headers
+            .update(cx, |field, cx| field.set_text(headers, cx));
+        self.response_text
+            .update(cx, |field, cx| field.set_text(body, cx));
+    }
+
+    /// The box of a read only field: as high as its text.
+    fn read_only_box(
+        selector: &'static str,
+        field: &Entity<TextArea>,
+        t: &Tokens,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        clickable(selector)
+            .w_full()
+            .h(field.read(cx).content_height().max(px(LINE_HEIGHT)) + px(18.0))
+            .flex()
+            .flex_col()
+            .p(px(8.0))
+            .bg(t.theme.bg)
+            .border_1()
+            .border_color(t.theme.border)
+            .rounded(px(4.0))
+            .child(field.clone())
     }
 
     fn new_body_view(&self, cx: &mut Context<Self>) -> Option<(u64, Entity<JsonView>)> {
@@ -437,14 +536,23 @@ impl RepeaterPanel {
             .line_height(px(LINE_HEIGHT))
             .child(div().flex_none().opacity(0.6).child("source:"))
             .child(
+                // A label longer than its room scrolls sideways instead of being cut. The
+                // text is an item kept at its own width, so the line knows how far.
                 clickable("repeater-source")
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .overflow_x_scroll()
+                    .flex()
                     .font_family(MONO)
                     .opacity(0.8)
                     .tooltip(tooltip(label.clone(), t))
-                    .child(label),
+                    .child(
+                        div()
+                            .debug_selector(|| "repeater-source-text".into())
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .child(label),
+                    ),
             )
             .child(
                 button(
@@ -620,25 +728,32 @@ impl RepeaterPanel {
                     .child(
                         field_box("repeater-url", t)
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(MIN_URL_W))
                             .px(px(8.0))
                             .py(px(4.0))
                             .font_family(MONO)
                             .text_size(px(11.0))
                             .line_height(px(LINE_HEIGHT))
-                            .child(self.url.clone()),
+                            // A box of its own so a test can see how wide the text is
+                            // drawn: the field has no selector.
+                            .child(
+                                div()
+                                    .debug_selector(|| "repeater-url-text".into())
+                                    .child(self.url.clone()),
+                            ),
                     ),
             )
-            .child(
+            .child(Self::scrolled(
+                &self.request_scroll,
+                t,
+                // The room above the caption is padding and not its margin: a margin
+                // of the first child is left out of what the pane scrolls.
                 clickable("repeater-request-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
                     .px(px(10.0))
+                    .pt(px(8.0))
                     .pb(px(10.0))
                     .child(
                         div()
-                            .mt(px(8.0))
                             .mb(px(4.0))
                             .flex()
                             .items_center()
@@ -668,11 +783,12 @@ impl RepeaterPanel {
                     .child(self.header_table(t, cx))
                     .child(Self::caption("Body".to_owned()).mt(px(12.0)).mb(px(4.0)))
                     .child(
-                        // The `<textarea>`: 120px high with its padding and border, the
-                        // text scrolling inside.
+                        // The `<textarea>`: 120px high with its padding and border. A
+                        // longer text makes the box as high as it is. The pane then
+                        // scrolls and its bar shows how much there is.
                         clickable("repeater-body")
                             .w_full()
-                            .h(px(120.0))
+                            .h(self.body.read(cx).content_height().max(px(102.0)) + px(18.0))
                             .flex()
                             .flex_col()
                             .p(px(8.0))
@@ -686,7 +802,24 @@ impl RepeaterPanel {
                             .line_height(px(LINE_HEIGHT))
                             .child(self.body.clone()),
                     ),
+            ))
+    }
+
+    /// A pane that scrolls down and the bar that shows it along its right edge.
+    fn scrolled(scroll: &Scroll, t: &Tokens, area: gpui::Stateful<Div>) -> Div {
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                area.flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll.handle),
             )
+            .child(scroll.y_bar(&t.theme))
     }
 
     /// The newest response: status line, collapsible headers, body.
@@ -737,20 +870,49 @@ impl RepeaterPanel {
                     )
                     .when(open, |details| {
                         details.child(
-                            div()
-                                .debug_selector(|| "repeater-response-headers-text".into())
-                                .mt(px(4.0))
-                                .p(px(8.0))
-                                .bg(t.theme.bg)
-                                .border_1()
-                                .border_color(t.theme.border)
-                                .rounded(px(4.0))
-                                .child(headers_text(&response.headers)),
+                            Self::read_only_box(
+                                "repeater-response-headers-text",
+                                &self.response_headers,
+                                t,
+                                cx,
+                            )
+                            .mt(px(4.0)),
                         )
                     }),
             );
+        let in_field = response.body.len() <= TEXT_FIELD_MAX_BYTES;
+        let tree = self.response_tree && self.response_is_json;
+        let mode = |id: &'static str, label: &'static str, active: bool, to_tree: bool| {
+            let kind = if active {
+                ButtonKind::Plain
+            } else {
+                ButtonKind::Ghost
+            };
+            button(id, label, kind, true, t).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    this.response_tree = to_tree;
+                    cx.notify();
+                },
+            ))
+        };
         let block = match &self.body_view {
-            Some((_, view)) if !response.body.is_empty() => block.child(view.clone()),
+            Some((_, view)) if !response.body.is_empty() => block
+                .when(in_field && self.response_is_json, |block| {
+                    block.child(
+                        div()
+                            .flex()
+                            .gap(px(4.0))
+                            .mb(px(4.0))
+                            .child(mode("repeater-response-text", "Text", !tree, false))
+                            .child(mode("repeater-response-tree", "Tree", tree, true)),
+                    )
+                })
+                .child(if in_field && !tree {
+                    Self::read_only_box("repeater-response-body", &self.response_text, t, cx)
+                        .into_any_element()
+                } else {
+                    view.clone().into_any_element()
+                }),
             _ => block.child(div().opacity(0.5).child("(empty)")),
         };
         block.when(response.body_truncated, |block| {
@@ -778,11 +940,10 @@ impl RepeaterPanel {
             .flex()
             .flex_col()
             .child(Self::section_title("Response", t))
-            .child(
+            .child(Self::scrolled(
+                &self.response_scroll,
+                t,
                 clickable("repeater-response-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
                     .p(px(10.0))
                     .when(loading, |area| area.child(note(0.6, "Sending…")))
                     .when(!loading && latest.is_none() && error.is_none(), |area| {
@@ -803,7 +964,7 @@ impl RepeaterPanel {
                     .when_some(latest.filter(|_| !loading), |area, latest| {
                         area.child(self.response_block(latest, t, cx))
                     }),
-            )
+            ))
     }
 
     /// `HistoryStrip`
@@ -906,16 +1067,14 @@ impl Render for RepeaterPanel {
             );
         };
         let request_width = store.request_width();
-        // The strip over the border: on the request's edge once dragged, else mid-row.
         let handle = clickable("repeater-resize")
             .absolute()
             .top_0()
             .bottom_0()
             .w(px(HANDLE_W))
-            .map(|handle| match request_width {
-                Some(width) => handle.left(px(width - HANDLE_W / 2.0)),
-                None => handle.left(relative(0.5)).ml(px(-HANDLE_W / 2.0)),
-            })
+            // Inside the request column, on its right edge: where the border is drawn,
+            // whatever width the row leaves the column.
+            .right_0()
             .cursor_col_resize()
             .hover(|style| style.bg(gpui::rgba(0x4a8fff66)))
             .on_drag(PaneDrag, |_, _, _, cx| cx.new(|_| gpui::Empty));
@@ -927,7 +1086,9 @@ impl Render for RepeaterPanel {
                     .relative()
                     .flex()
                     .on_drag_move(cx.listener(|this, event: &DragMoveEvent<PaneDrag>, _, cx| {
-                        let x = f32::from(event.event.position.x - event.bounds.left());
+                        // The strip is taken to be held by its middle.
+                        let x = f32::from(event.event.position.x - event.bounds.left())
+                            + HANDLE_W / 2.0;
                         let width = dragged_request_width(x, f32::from(event.bounds.size.width));
                         this.store.update(cx, |store, cx| {
                             store.set_request_width(width);
@@ -936,10 +1097,23 @@ impl Render for RepeaterPanel {
                     }))
                     .child(
                         self.request_editor(active, &t, cx)
-                            .when_some(request_width, |pane, width| pane.flex_none().w(px(width))),
+                            .debug_selector(|| "repeater-request".into())
+                            .relative()
+                            .min_w(px(MIN_PANE_W))
+                            // The dragged width is the basis: `flex_none` alone keeps
+                            // the zero basis of `flex_1` and closes the column. It may
+                            // still shrink, so in a row that got narrower the response
+                            // keeps its least width.
+                            .when_some(request_width, |pane, width| {
+                                pane.flex_none().flex_shrink().flex_basis(px(width))
+                            })
+                            .child(handle),
                     )
-                    .child(self.response_viewer(store, &t, cx))
-                    .child(handle),
+                    .child(
+                        self.response_viewer(store, &t, cx)
+                            .debug_selector(|| "repeater-response".into())
+                            .min_w(px(MIN_PANE_W)),
+                    ),
             )
             .when(!store.history().is_empty(), |root| {
                 root.child(self.history_strip(store.history(), &t, cx))
@@ -955,6 +1129,7 @@ mod tests {
     use rever_core::traffic::StoredRequest;
 
     use super::*;
+    use rever_ui_kit::scrollbar::BAR;
 
     fn headers(entries: &[(&str, &str)]) -> Headers {
         entries.iter().copied().collect()
@@ -1225,6 +1400,15 @@ mod tests {
             self.cx.debug_bounds(selector).is_some()
         }
 
+        /// The widths the request and the response columns are drawn at.
+        fn pane_widths(&mut self) -> (f32, f32) {
+            let mut width = |selector| {
+                let bounds = self.cx.debug_bounds(selector).expect(selector);
+                f32::from(bounds.size.width)
+            };
+            (width("repeater-request"), width("repeater-response"))
+        }
+
         fn active(&mut self) -> RepeaterRequestSpec {
             self.store
                 .read_with(self.cx, |store, _| store.active().cloned())
@@ -1298,6 +1482,7 @@ mod tests {
         };
         // Not dragged yet: the two columns share the row.
         assert_eq!(width(&mut stage), None);
+        let before = stage.pane_widths().0;
         let from = stage
             .cx
             .debug_bounds("repeater-resize")
@@ -1314,11 +1499,284 @@ mod tests {
         let to = gpui::point(from.x - px(100.0), from.y);
         stage.cx.simulate_mouse_up(to, left, none);
         stage.cx.run_until_parked();
+        // The border moved by what the pointer moved.
         let dragged = width(&mut stage).expect("the dragged width");
+        // Within the line the border itself is drawn on.
+        assert!((dragged - (before - 100.0)).abs() <= 1.0, "{dragged}");
+        // The request column is drawn at that width and the response has the rest.
+        let (request, response) = stage.pane_widths();
+        assert!((request - dragged).abs() < 0.5, "request {request}");
+        assert!(response >= MIN_PANE_W, "response {response}");
+    }
+
+    #[gpui::test]
+    fn narrow_row_keeps_request_and_response_at_their_least_width(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        // A width dragged in a wide window, then the window gets narrow.
+        stage.store.update(stage.cx, |store, cx| {
+            store.set_request_width(900.0);
+            cx.notify();
+        });
+        stage.cx.simulate_resize(gpui::size(px(700.0), px(600.0)));
+        stage.cx.run_until_parked();
+        let (request, response) = stage.pane_widths();
         assert!(
-            (dragged - (f32::from(from.x) - 100.0)).abs() < 0.5,
-            "{dragged}"
+            (request - (700.0 - MIN_PANE_W)).abs() < 0.5,
+            "request {request}"
         );
+        assert!((response - MIN_PANE_W).abs() < 0.5, "response {response}");
+    }
+
+    #[gpui::test]
+    fn narrow_request_column_still_shows_the_url_field(cx: &mut TestAppContext) {
+        let stage = open(cx, Ok(ok_response()), true);
+        // Down to a window narrower than the two panes at their least width.
+        for window in [1200.0, 2.0 * MIN_PANE_W, 300.0] {
+            stage.cx.simulate_resize(gpui::size(px(window), px(600.0)));
+            stage.cx.run_until_parked();
+            let mut width = |selector| {
+                let bounds = stage.cx.debug_bounds(selector).expect(selector);
+                f32::from(bounds.size.width)
+            };
+            let (method, url) = (width("repeater-method"), width("repeater-url"));
+            assert!(url >= MIN_URL_W, "window {window}: url {url}");
+            // The field and the select are both inside the request column.
+            assert!(method + url < width("repeater-request"), "window {window}");
+        }
+    }
+
+    /// Presses the thumb of the bar along the right edge of `selector` and drags it
+    /// down past the end of its track.
+    fn drag_bar_down(stage: &mut Stage<'_>, selector: &'static str) {
+        let area = stage.cx.debug_bounds(selector).expect(selector);
+        let from = gpui::point(area.right() - px(BAR / 2.0), area.top() + px(6.0));
+        let (button, none) = (gpui::MouseButton::Left, Modifiers::default());
+        stage.cx.simulate_mouse_down(from, button, none);
+        for dy in [20.0, 2000.0] {
+            let to = gpui::point(from.x, from.y + px(dy));
+            stage.cx.simulate_mouse_move(to, button, none);
+            stage.cx.run_until_parked();
+        }
+        stage.cx.simulate_mouse_up(from, button, none);
+        stage.cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn request_pane_shorter_than_its_fields_scrolls_by_its_bar(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        stage.cx.simulate_resize(gpui::size(px(700.0), px(260.0)));
+        stage.cx.run_until_parked();
+        let area = stage.cx.debug_bounds("repeater-request-scroll").unwrap();
+        let body = stage.cx.debug_bounds("repeater-body").unwrap();
+        assert!(body.bottom() > area.bottom(), "{body:?} in {area:?}");
+        drag_bar_down(&mut stage, "repeater-request-scroll");
+        // Dragged past the end: the body ends at the padding of the pane.
+        let body = stage.cx.debug_bounds("repeater-body").unwrap();
+        assert_eq!(body.bottom() + px(10.0), area.bottom());
+    }
+
+    #[gpui::test]
+    fn body_longer_than_its_box_makes_the_request_pane_longer(cx: &mut TestAppContext) {
+        let stage = open(cx, Ok(ok_response()), true);
+        let lines = vec!["{\"line\": true}"; 40].join("\n");
+        stage.panel.update(stage.cx, |panel, cx| {
+            panel.patch(cx, |request| request.body = Some(lines));
+        });
+        stage.cx.run_until_parked();
+        // Every line is laid out: the pane and not the box is what scrolls.
+        let body = stage.cx.debug_bounds("repeater-body").unwrap();
+        assert_eq!(body.size.height, px(40.0 * LINE_HEIGHT + 18.0));
+        // A short text again: the box is back at its least height.
+        stage.panel.update(stage.cx, |panel, cx| {
+            panel.patch(cx, |request| request.body = Some("{}".into()));
+        });
+        stage.cx.run_until_parked();
+        let body = stage.cx.debug_bounds("repeater-body").unwrap();
+        assert_eq!(body.size.height, px(120.0));
+    }
+
+    #[gpui::test]
+    fn response_pane_shorter_than_the_response_scrolls_by_its_bar(cx: &mut TestAppContext) {
+        let items: Vec<String> = (0..400).map(|i| i.to_string()).collect();
+        let long = RepeaterResponse {
+            body: format!("[{}]", items.join(",")),
+            ..ok_response()
+        };
+        let mut stage = open(cx, Ok(long), true);
+        stage.click("repeater-send");
+        stage.cx.simulate_resize(gpui::size(px(700.0), px(300.0)));
+        stage.cx.run_until_parked();
+        let area = stage.cx.debug_bounds("repeater-response-scroll").unwrap();
+        let body = stage.cx.debug_bounds("repeater-response-body").unwrap();
+        assert!(body.bottom() > area.bottom(), "{body:?} in {area:?}");
+        drag_bar_down(&mut stage, "repeater-response-scroll");
+        // The box of the body ends at the padding of the pane.
+        let body = stage.cx.debug_bounds("repeater-response-body").unwrap();
+        assert_eq!(body.bottom() + px(10.0), area.bottom());
+    }
+
+    /// Drags over the columns `from` to `to` of line `line` (the first is 0) of a field.
+    /// Every glyph of the test font is 0.6 em wide: 6.6px at 11px.
+    fn drag_in_field(
+        stage: &mut Stage<'_>,
+        field: &Entity<TextArea>,
+        line: f32,
+        from: f32,
+        to: f32,
+    ) {
+        let bounds = field
+            .read_with(stage.cx, |field, _| field.bounds())
+            .expect("the field is painted");
+        let at = |column: f32| {
+            gpui::point(
+                bounds.left() + px(6.6 * column),
+                bounds.top() + px(LINE_HEIGHT * (line + 0.5)),
+            )
+        };
+        let (button, none) = (gpui::MouseButton::Left, Modifiers::default());
+        stage.cx.simulate_mouse_down(at(from + 0.1), button, none);
+        // A frame between the moves: a real drag is drawn while it goes on.
+        for column in [(from + to) / 2.0, to - 0.1] {
+            stage.cx.simulate_mouse_move(at(column), button, none);
+            stage.cx.run_until_parked();
+        }
+        stage.cx.simulate_mouse_up(at(to - 0.1), button, none);
+        stage.cx.run_until_parked();
+    }
+
+    fn clipboard(stage: &mut Stage<'_>) -> Option<String> {
+        stage.cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    #[gpui::test]
+    fn response_body_is_a_text_field_that_a_drag_selects_and_cmd_c_copies(cx: &mut TestAppContext) {
+        let response = RepeaterResponse {
+            body: r#"{"id":"abc-123"}"#.to_owned(),
+            ..ok_response()
+        };
+        let mut stage = open(cx, Ok(response), true);
+        stage.click("repeater-send");
+        let field = stage
+            .panel
+            .read_with(stage.cx, |panel, _| panel.response_text.clone());
+        assert_eq!(
+            field.read_with(stage.cx, |field, _| field.text().to_owned()),
+            "{\n  \"id\": \"abc-123\"\n}"
+        );
+        // The second line reads `  "id": "abc-123"`: the value is its columns 9 to 16.
+        drag_in_field(&mut stage, &field, 1.0, 9.0, 16.0);
+        stage.cx.simulate_keystrokes("cmd-c");
+        assert_eq!(clipboard(&mut stage), Some("abc-123".to_owned()));
+        // The field only shows the body: a key changes nothing.
+        stage.cx.simulate_input("x");
+        stage.cx.simulate_keystrokes("backspace");
+        assert_eq!(
+            field.read_with(stage.cx, |field, _| field.text().to_owned()),
+            "{\n  \"id\": \"abc-123\"\n}"
+        );
+    }
+
+    #[gpui::test]
+    fn response_headers_open_in_a_text_field_that_a_drag_selects_and_cmd_c_copies(
+        cx: &mut TestAppContext,
+    ) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        stage.click("repeater-send");
+        stage.click("repeater-response-headers");
+        let field = stage
+            .panel
+            .read_with(stage.cx, |panel, _| panel.response_headers.clone());
+        // The line reads `content-type: application/json`.
+        drag_in_field(&mut stage, &field, 0.0, 14.0, 30.0);
+        stage.cx.simulate_keystrokes("cmd-c");
+        assert_eq!(clipboard(&mut stage), Some("application/json".to_owned()));
+    }
+
+    #[gpui::test]
+    fn tree_button_shows_the_json_tree_and_text_button_the_field_again(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        stage.click("repeater-send");
+        assert!(stage.shown("repeater-response-body"));
+        assert!(!stage.shown("json-tree"));
+        stage.click("repeater-response-tree");
+        assert!(stage.shown("json-tree"));
+        assert!(
+            stage
+                .panel
+                .read_with(stage.cx, |panel, _| panel.response_tree)
+        );
+        stage.click("repeater-response-text");
+        assert!(
+            !stage
+                .panel
+                .read_with(stage.cx, |panel, _| panel.response_tree)
+        );
+    }
+
+    #[gpui::test]
+    fn body_that_is_not_json_is_shown_as_it_came_with_no_tree_button(cx: &mut TestAppContext) {
+        let response = RepeaterResponse {
+            headers: headers(&[("content-type", "text/html")]),
+            body: "<h1>400 Bad Request</h1>\n".to_owned(),
+            ..ok_response()
+        };
+        let mut stage = open(cx, Ok(response), true);
+        stage.click("repeater-send");
+        assert!(!stage.shown("repeater-response-tree"));
+        let text = stage.panel.read_with(stage.cx, |panel, cx| {
+            panel.response_text.read(cx).text().to_owned()
+        });
+        assert_eq!(text, "<h1>400 Bad Request</h1>\n");
+    }
+
+    #[gpui::test]
+    fn body_too_long_for_a_text_field_keeps_the_viewer(cx: &mut TestAppContext) {
+        let response = RepeaterResponse {
+            headers: headers(&[("content-type", "text/plain")]),
+            body: "x".repeat(TEXT_FIELD_MAX_BYTES + 1),
+            ..ok_response()
+        };
+        let mut stage = open(cx, Ok(response), true);
+        stage.click("repeater-send");
+        assert!(stage.shown("json-raw"));
+        assert!(!stage.shown("repeater-response-body"));
+    }
+
+    #[gpui::test]
+    fn url_text_is_as_wide_as_its_box_after_the_pane_gets_wider(cx: &mut TestAppContext) {
+        let stage = open(cx, Ok(ok_response()), true);
+        for window in [2.0 * MIN_PANE_W, 700.0, 1200.0, 500.0, 900.0] {
+            stage.cx.simulate_resize(gpui::size(px(window), px(600.0)));
+            stage.cx.run_until_parked();
+            let field = stage.cx.debug_bounds("repeater-url").unwrap();
+            let text = stage.cx.debug_bounds("repeater-url-text").unwrap();
+            // The box has 8px of padding and a 1px border on each side.
+            assert_eq!(
+                text.size.width,
+                field.size.width - px(18.0),
+                "window {window}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn source_line_longer_than_its_room_scrolls_sideways(cx: &mut TestAppContext) {
+        let stage = open(cx, Ok(ok_response()), true);
+        stage.cx.simulate_resize(gpui::size(px(300.0), px(600.0)));
+        stage.cx.run_until_parked();
+        let room = stage.cx.debug_bounds("repeater-source").unwrap();
+        let text = stage.cx.debug_bounds("repeater-source-text").unwrap();
+        // The whole label is laid out, not cut to the room it has.
+        assert!(text.size.width > room.size.width, "{text:?} in {room:?}");
+        // The line has one way to go, so a plain wheel moves it too.
+        stage.cx.simulate_event(gpui::ScrollWheelEvent {
+            position: room.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-20.0))),
+            ..Default::default()
+        });
+        stage.cx.run_until_parked();
+        let moved = stage.cx.debug_bounds("repeater-source-text").unwrap();
+        assert_eq!(moved.left(), text.left() - px(20.0));
     }
 
     #[gpui::test]
