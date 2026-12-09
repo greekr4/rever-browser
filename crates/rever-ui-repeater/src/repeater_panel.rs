@@ -17,7 +17,7 @@ use gpui::{
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::scrollbar::Scroll;
 use rever_ui_kit::theme::{Theme, ThemeMode};
-use rever_ui_traffic::json_view::JsonView;
+use rever_ui_traffic::json_view::{JsonView, parse_json, stringify_pretty};
 
 use crate::repeater::{
     Headers, HistoryEntry, RepeaterRequestSpec, RepeaterResponse, RepeaterStore,
@@ -27,6 +27,10 @@ use crate::ui::{
     ButtonKind, LINE_HEIGHT, MONO, SANS, Tokens, button, clickable, empty, field_box, select_box,
     select_menu, select_option, tooltip,
 };
+
+/// A body longer than this stays in the viewer that draws only what is in view: a
+/// text field shapes its whole text.
+const TEXT_FIELD_MAX_BYTES: usize = 100_000;
 
 pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
@@ -208,6 +212,14 @@ pub struct RepeaterPanel {
     headers_open: bool,
     /// The viewer of the newest response's body, with the `ts` of the entry it shows.
     body_view: Option<(u64, Entity<JsonView>)>,
+    /// The headers and the body of the newest response in fields like the one of
+    /// the request body but read only: a drag selects their text and Cmd+C copies it.
+    response_headers: Entity<TextArea>,
+    response_text: Entity<TextArea>,
+    /// The body parsed as JSON: it can be shown as a tree too.
+    response_is_json: bool,
+    /// The tree is shown in place of the text field.
+    response_tree: bool,
     request_scroll: Scroll,
     response_scroll: Scroll,
     _subscriptions: Vec<Subscription>,
@@ -223,10 +235,15 @@ impl RepeaterPanel {
     ) -> Self {
         let url = cx.new(|cx| TextArea::single_line("", cx));
         let body = cx.new(|cx| TextArea::new(body_placeholder(""), cx));
+        let response_headers = cx.new(TextArea::read_only);
+        let response_text = cx.new(TextArea::read_only);
         let subscriptions = vec![
             cx.observe(&store, |this, _, cx| this.sync_from_store(cx)),
             cx.observe(&url, |this, _, cx| this.on_field_edited(cx)),
             cx.observe(&body, |this, _, cx| this.on_field_edited(cx)),
+            // Their boxes are as high as their text: draw again when that changes.
+            cx.observe(&response_headers, |_, _, cx| cx.notify()),
+            cx.observe(&response_text, |_, _, cx| cx.notify()),
         ];
         let mut panel = Self {
             store,
@@ -239,6 +256,10 @@ impl RepeaterPanel {
             method_open: false,
             headers_open: false,
             body_view: None,
+            response_headers,
+            response_text,
+            response_is_json: false,
+            response_tree: false,
             request_scroll: Scroll::default(),
             response_scroll: Scroll::default(),
             _subscriptions: subscriptions,
@@ -279,6 +300,7 @@ impl RepeaterPanel {
             self.body_view = None;
         } else if self.body_view.as_ref().map(|(ts, _)| *ts) != latest_ts {
             self.body_view = self.new_body_view(cx);
+            self.fill_response_fields(cx);
         }
 
         let Some(active) = self.store.read(cx).active().cloned() else {
@@ -307,9 +329,70 @@ impl RepeaterPanel {
         cx.notify();
     }
 
-    /// The viewer of the newest response body when one is shown.
-    pub fn response_view(&self) -> Option<&Entity<JsonView>> {
-        self.body_view.as_ref().map(|(_, view)| view)
+    /// The field that shows the body of the newest response.
+    pub fn response_text(&self) -> &Entity<TextArea> {
+        &self.response_text
+    }
+
+    /// The field that shows the headers of the newest response once they are opened.
+    pub fn response_headers(&self) -> &Entity<TextArea> {
+        &self.response_headers
+    }
+
+    /// Opens or closes the headers of the response: what a click on their caption does.
+    pub fn show_response_headers(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.headers_open = open;
+        cx.notify();
+    }
+
+    /// Shows the body of a JSON response as a tree or as text: what the two buttons
+    /// over it do.
+    pub fn show_response_tree(&mut self, tree: bool, cx: &mut Context<Self>) {
+        self.response_tree = tree;
+        cx.notify();
+    }
+
+    /// Writes the newest response into its two fields. A JSON body is printed with
+    /// an indent and any other body is shown as it came.
+    fn fill_response_fields(&mut self, cx: &mut Context<Self>) {
+        let Some((headers, body, is_json)) = self.store.read(cx).history().first().map(|latest| {
+            let response = &latest.response;
+            if response.body.len() > TEXT_FIELD_MAX_BYTES {
+                return (headers_text(&response.headers), String::new(), false);
+            }
+            let json = parse_json(&response.body, response.headers.get("content-type"));
+            let body = json
+                .as_ref()
+                .map_or_else(|| response.body.clone(), stringify_pretty);
+            (headers_text(&response.headers), body, json.is_some())
+        }) else {
+            return;
+        };
+        self.response_is_json = is_json;
+        self.response_headers
+            .update(cx, |field, cx| field.set_text(headers, cx));
+        self.response_text
+            .update(cx, |field, cx| field.set_text(body, cx));
+    }
+
+    /// The box of a read only field: as high as its text.
+    fn read_only_box(
+        selector: &'static str,
+        field: &Entity<TextArea>,
+        t: &Tokens,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        clickable(selector)
+            .w_full()
+            .h(field.read(cx).content_height().max(px(LINE_HEIGHT)) + px(18.0))
+            .flex()
+            .flex_col()
+            .p(px(8.0))
+            .bg(t.theme.bg)
+            .border_1()
+            .border_color(t.theme.border)
+            .rounded(px(4.0))
+            .child(field.clone())
     }
 
     fn new_body_view(&self, cx: &mut Context<Self>) -> Option<(u64, Entity<JsonView>)> {
@@ -787,20 +870,49 @@ impl RepeaterPanel {
                     )
                     .when(open, |details| {
                         details.child(
-                            div()
-                                .debug_selector(|| "repeater-response-headers-text".into())
-                                .mt(px(4.0))
-                                .p(px(8.0))
-                                .bg(t.theme.bg)
-                                .border_1()
-                                .border_color(t.theme.border)
-                                .rounded(px(4.0))
-                                .child(headers_text(&response.headers)),
+                            Self::read_only_box(
+                                "repeater-response-headers-text",
+                                &self.response_headers,
+                                t,
+                                cx,
+                            )
+                            .mt(px(4.0)),
                         )
                     }),
             );
+        let in_field = response.body.len() <= TEXT_FIELD_MAX_BYTES;
+        let tree = self.response_tree && self.response_is_json;
+        let mode = |id: &'static str, label: &'static str, active: bool, to_tree: bool| {
+            let kind = if active {
+                ButtonKind::Plain
+            } else {
+                ButtonKind::Ghost
+            };
+            button(id, label, kind, true, t).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    this.response_tree = to_tree;
+                    cx.notify();
+                },
+            ))
+        };
         let block = match &self.body_view {
-            Some((_, view)) if !response.body.is_empty() => block.child(view.clone()),
+            Some((_, view)) if !response.body.is_empty() => block
+                .when(in_field && self.response_is_json, |block| {
+                    block.child(
+                        div()
+                            .flex()
+                            .gap(px(4.0))
+                            .mb(px(4.0))
+                            .child(mode("repeater-response-text", "Text", !tree, false))
+                            .child(mode("repeater-response-tree", "Tree", tree, true)),
+                    )
+                })
+                .child(if in_field && !tree {
+                    Self::read_only_box("repeater-response-body", &self.response_text, t, cx)
+                        .into_any_element()
+                } else {
+                    view.clone().into_any_element()
+                }),
             _ => block.child(div().opacity(0.5).child("(empty)")),
         };
         block.when(response.body_truncated, |block| {
@@ -1495,36 +1607,139 @@ mod tests {
         stage.cx.simulate_resize(gpui::size(px(700.0), px(300.0)));
         stage.cx.run_until_parked();
         let area = stage.cx.debug_bounds("repeater-response-scroll").unwrap();
-        let tree = stage.cx.debug_bounds("json-tree").unwrap();
-        assert!(tree.bottom() > area.bottom(), "{tree:?} in {area:?}");
+        let body = stage.cx.debug_bounds("repeater-response-body").unwrap();
+        assert!(body.bottom() > area.bottom(), "{body:?} in {area:?}");
         drag_bar_down(&mut stage, "repeater-response-scroll");
-        // The box of the tree (its padding and border) ends at the padding of the pane.
-        let tree = stage.cx.debug_bounds("json-tree").unwrap();
-        assert_eq!(tree.bottom() + px(21.0), area.bottom());
+        // The box of the body ends at the padding of the pane.
+        let body = stage.cx.debug_bounds("repeater-response-body").unwrap();
+        assert_eq!(body.bottom() + px(10.0), area.bottom());
+    }
+
+    /// Drags over the columns `from` to `to` of line `line` (the first is 0) of a field.
+    /// Every glyph of the test font is 0.6 em wide: 6.6px at 11px.
+    fn drag_in_field(
+        stage: &mut Stage<'_>,
+        field: &Entity<TextArea>,
+        line: f32,
+        from: f32,
+        to: f32,
+    ) {
+        let bounds = field
+            .read_with(stage.cx, |field, _| field.bounds())
+            .expect("the field is painted");
+        let at = |column: f32| {
+            gpui::point(
+                bounds.left() + px(6.6 * column),
+                bounds.top() + px(LINE_HEIGHT * (line + 0.5)),
+            )
+        };
+        let (button, none) = (gpui::MouseButton::Left, Modifiers::default());
+        stage.cx.simulate_mouse_down(at(from + 0.1), button, none);
+        // A frame between the moves: a real drag is drawn while it goes on.
+        for column in [(from + to) / 2.0, to - 0.1] {
+            stage.cx.simulate_mouse_move(at(column), button, none);
+            stage.cx.run_until_parked();
+        }
+        stage.cx.simulate_mouse_up(at(to - 0.1), button, none);
+        stage.cx.run_until_parked();
+    }
+
+    fn clipboard(stage: &mut Stage<'_>) -> Option<String> {
+        stage.cx.read_from_clipboard().and_then(|item| item.text())
     }
 
     #[gpui::test]
-    fn dragging_over_a_value_of_the_response_and_cmd_c_copies_it(cx: &mut TestAppContext) {
+    fn response_body_is_a_text_field_that_a_drag_selects_and_cmd_c_copies(cx: &mut TestAppContext) {
         let response = RepeaterResponse {
             body: r#"{"id":"abc-123"}"#.to_owned(),
             ..ok_response()
         };
         let mut stage = open(cx, Ok(response), true);
         stage.click("repeater-send");
-        // The line reads `"id": "abc-123"` and the value is its bytes 7 to 14.
-        let line = stage.cx.debug_bounds("json-line-1").unwrap();
-        let cell = line.size.width / 15.0;
-        let (from, to) = (
-            gpui::point(line.left() + cell * 7.0 + px(1.0), line.center().y),
-            gpui::point(line.left() + cell * 14.0 - px(1.0), line.center().y),
+        let field = stage
+            .panel
+            .read_with(stage.cx, |panel, _| panel.response_text.clone());
+        assert_eq!(
+            field.read_with(stage.cx, |field, _| field.text().to_owned()),
+            "{\n  \"id\": \"abc-123\"\n}"
         );
-        let (button, none) = (gpui::MouseButton::Left, gpui::Modifiers::none());
-        stage.cx.simulate_mouse_down(from, button, none);
-        stage.cx.simulate_mouse_move(to, button, none);
-        stage.cx.simulate_mouse_up(to, button, none);
+        // The second line reads `  "id": "abc-123"`: the value is its columns 9 to 16.
+        drag_in_field(&mut stage, &field, 1.0, 9.0, 16.0);
         stage.cx.simulate_keystrokes("cmd-c");
-        let copied = stage.cx.read_from_clipboard().and_then(|item| item.text());
-        assert_eq!(copied, Some("abc-123".to_owned()));
+        assert_eq!(clipboard(&mut stage), Some("abc-123".to_owned()));
+        // The field only shows the body: a key changes nothing.
+        stage.cx.simulate_input("x");
+        stage.cx.simulate_keystrokes("backspace");
+        assert_eq!(
+            field.read_with(stage.cx, |field, _| field.text().to_owned()),
+            "{\n  \"id\": \"abc-123\"\n}"
+        );
+    }
+
+    #[gpui::test]
+    fn response_headers_open_in_a_text_field_that_a_drag_selects_and_cmd_c_copies(
+        cx: &mut TestAppContext,
+    ) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        stage.click("repeater-send");
+        stage.click("repeater-response-headers");
+        let field = stage
+            .panel
+            .read_with(stage.cx, |panel, _| panel.response_headers.clone());
+        // The line reads `content-type: application/json`.
+        drag_in_field(&mut stage, &field, 0.0, 14.0, 30.0);
+        stage.cx.simulate_keystrokes("cmd-c");
+        assert_eq!(clipboard(&mut stage), Some("application/json".to_owned()));
+    }
+
+    #[gpui::test]
+    fn tree_button_shows_the_json_tree_and_text_button_the_field_again(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        stage.click("repeater-send");
+        assert!(stage.shown("repeater-response-body"));
+        assert!(!stage.shown("json-tree"));
+        stage.click("repeater-response-tree");
+        assert!(stage.shown("json-tree"));
+        assert!(
+            stage
+                .panel
+                .read_with(stage.cx, |panel, _| panel.response_tree)
+        );
+        stage.click("repeater-response-text");
+        assert!(
+            !stage
+                .panel
+                .read_with(stage.cx, |panel, _| panel.response_tree)
+        );
+    }
+
+    #[gpui::test]
+    fn body_that_is_not_json_is_shown_as_it_came_with_no_tree_button(cx: &mut TestAppContext) {
+        let response = RepeaterResponse {
+            headers: headers(&[("content-type", "text/html")]),
+            body: "<h1>400 Bad Request</h1>\n".to_owned(),
+            ..ok_response()
+        };
+        let mut stage = open(cx, Ok(response), true);
+        stage.click("repeater-send");
+        assert!(!stage.shown("repeater-response-tree"));
+        let text = stage.panel.read_with(stage.cx, |panel, cx| {
+            panel.response_text.read(cx).text().to_owned()
+        });
+        assert_eq!(text, "<h1>400 Bad Request</h1>\n");
+    }
+
+    #[gpui::test]
+    fn body_too_long_for_a_text_field_keeps_the_viewer(cx: &mut TestAppContext) {
+        let response = RepeaterResponse {
+            headers: headers(&[("content-type", "text/plain")]),
+            body: "x".repeat(TEXT_FIELD_MAX_BYTES + 1),
+            ..ok_response()
+        };
+        let mut stage = open(cx, Ok(response), true);
+        stage.click("repeater-send");
+        assert!(stage.shown("json-raw"));
+        assert!(!stage.shown("repeater-response-body"));
     }
 
     #[gpui::test]

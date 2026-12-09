@@ -1277,8 +1277,51 @@ fn ui_shot_client_response(
     }
 }
 
-/// The first value of the JSON body: the selection capture marks it.
-const UI_SHOT_CLIENT_NEXT: &str = "https://api.careers.test/v1/organizations/acme/members?cursor=0af7651916cd43dd8448eb211c80319c&limit=60";
+/// Drags over a read only field of the response in the preview run: from one
+/// (column and line) to another. The window gets native mouse events (down then
+/// drags then up) with a frame between them. What ends up selected is printed.
+async fn ui_shot_drag(
+    this: &WeakEntity<Browser>,
+    cx: &mut gpui::AsyncApp,
+    headers: bool,
+    from: (f32, f32),
+    to: (f32, f32),
+) {
+    use crate::shot::MouseStep;
+    let field = |this: &Browser, cx: &App| {
+        let editor = this.views.client.read(cx).editor().read(cx);
+        if headers {
+            editor.response_headers().clone()
+        } else {
+            editor.response_text().clone()
+        }
+    };
+    let middle = ((from.0 + to.0) / 2.0, to.1);
+    let steps = [
+        (MouseStep::Down, from),
+        (MouseStep::Drag, middle),
+        (MouseStep::Drag, to),
+        (MouseStep::Up, to),
+    ];
+    for (step, (column, line)) in steps {
+        let bounds = this.update(cx, |this, cx| field(this, cx).read(cx).bounds());
+        let Ok(Some(bounds)) = bounds else {
+            return;
+        };
+        // The glyphs of the 11px monospace font are 6.6px wide on 13px lines.
+        let x = f32::from(bounds.left()) + 6.6 * column;
+        let y = f32::from(bounds.top()) + 13.0 * (line + 0.5);
+        // Sent between two updates: the window calls back into the app.
+        crate::shot::send_mouse(step, f64::from(x), f64::from(y));
+        cx.background_executor()
+            .timer(Duration::from_millis(150))
+            .await;
+    }
+    let _ = this.update(cx, |this, cx| {
+        let selected = field(this, cx).read(cx).selected_text();
+        println!("[ui-shot] selected by a drag: {selected:?}");
+    });
+}
 
 /// A JSON body longer and wider than the box of its tree.
 fn ui_shot_client_json() -> String {
@@ -1286,7 +1329,7 @@ fn ui_shot_client_json() -> String {
         .map(|at| format!("{{\"id\":{at},\"name\":\"Member {at}\"}}"))
         .collect();
     format!(
-        "{{\"next\":\"{UI_SHOT_CLIENT_NEXT}\",\"total\":60,\"members\":[{}]}}",
+        "{{\"next\":\"https://api.careers.test/v1/organizations/acme/members?cursor=0af7651916cd43dd8448eb211c80319c&limit=60\",\"total\":60,\"members\":[{}]}}",
         members.join(",")
     )
 }
@@ -2049,18 +2092,36 @@ impl Browser {
                     if content_type != "application/json" {
                         continue;
                     }
-                    // The same tree after a drag over the value of `next`: the line
-                    // reads `"next": "https…",` and the value starts at byte 9.
+                    let editor = |this: &Browser, cx: &App| {
+                        this.views.client.read(cx).editor().clone()
+                    };
+                    // A drag over the body field: from the value of `next` on the
+                    // second line (`  "next": "https…`) into the line under it.
+                    ui_shot_drag(&this, cx, false, (11.0, 1.0), (16.0, 2.0)).await;
+                    report_shot(&dir, "client-response-text-selected.png");
+                    // The headers opened and a drag over the value of the first one
+                    // (`content-type: application/json`).
                     let _ = this.update(cx, |this, cx| {
-                        let editor = this.views.client.read(cx).editor().clone();
-                        if let Some(view) = editor.read(cx).response_view().cloned() {
-                            view.update(cx, |view, cx| {
-                                view.select(1, 9..9 + UI_SHOT_CLIENT_NEXT.len(), cx)
-                            });
-                        }
+                        editor(this, cx).update(cx, |editor, cx| {
+                            editor.show_response_headers(true, cx)
+                        });
                     });
                     settle(400).await;
-                    report_shot(&dir, "client-response-json-selected.png");
+                    ui_shot_drag(&this, cx, true, (14.0, 0.0), (30.0, 0.0)).await;
+                    report_shot(&dir, "client-response-headers-selected.png");
+                    // The same body as a tree.
+                    let _ = this.update(cx, |this, cx| {
+                        editor(this, cx).update(cx, |editor, cx| {
+                            editor.show_response_headers(false, cx);
+                            editor.show_response_tree(true, cx);
+                        });
+                    });
+                    settle(400).await;
+                    report_shot(&dir, "client-response-json-tree.png");
+                    let _ = this.update(cx, |this, cx| {
+                        editor(this, cx)
+                            .update(cx, |editor, cx| editor.show_response_tree(false, cx));
+                    });
                 }
                 // The Red Team dialog in its Green CRT skin (banner + config rows).
                 let _ = this.update(cx, |this, cx| {
