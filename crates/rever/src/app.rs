@@ -2124,7 +2124,7 @@ impl Browser {
                     });
                 }
                 // The spaces grid with an agent at work in the shown space: its tile
-                // carries the agent's status line, Take over and Stop.
+                // carries the agent's status line and Stop.
                 for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
                     let _ = this.update(cx, |this, cx| {
                         this.theme_mode = mode;

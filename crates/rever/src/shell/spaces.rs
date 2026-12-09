@@ -267,13 +267,6 @@ impl Browser {
                             .gap(px(6.0))
                             .text_size(px(11.0))
                             .child(agent_line(theme))
-                            .child(pill("space-take-over", "spaces.takeOver").on_click(
-                                cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    this.stop_agent_in(id, cx);
-                                    this.leave_spaces(id, window, cx);
-                                }),
-                            ))
                             .child(
                                 pill("space-stop", "spaces.stop")
                                     .text_color(theme.status_error)
