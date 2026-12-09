@@ -6,10 +6,12 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use url::Url;
+use serde_json::{Map, Value};
+use url::{Url, form_urlencoded};
 
 use crate::cli_spec::{
-    CapturedCall, CliBody, CliCommand, CliEffect, CliParam, CompileOptions, Record, compile_cli,
+    CapturedCall, CliBody, CliCommand, CliEffect, CliParam, CliParamKind, CompileOptions, Record,
+    compile_cli,
 };
 
 pub const SHELF_VERSION: u32 = 1;
@@ -65,6 +67,71 @@ impl ShelfEndpoint {
     /// The capture may have dropped it since.
     pub fn example_request_id(&self) -> Option<&str> {
         self.command.evidence_request_ids.last().map(String::as_str)
+    }
+
+    /// A request to start from when no captured call is at hand: the path template on
+    /// the base URL, every known query field without a value, and a body holding every
+    /// known field at the empty value of its kind.
+    pub fn skeleton(&self, base_url: &str) -> ShelfRequest {
+        let command = &self.command;
+        let empty_pairs = |fields: &Record<CliParam>| {
+            let mut pairs = form_urlencoded::Serializer::new(String::new());
+            for name in fields.keys() {
+                pairs.append_pair(name, "");
+            }
+            pairs.finish()
+        };
+        let mut url = format!("{base_url}{}", command.path);
+        if !command.query.is_empty() {
+            url.push('?');
+            url.push_str(&empty_pairs(&command.query));
+        }
+        let filled = |fields: &Option<Record<CliParam>>| fields.clone().filter(|f| !f.is_empty());
+        let json = command.body.as_ref().and_then(|body| filled(&body.json));
+        let form = command.body.as_ref().and_then(|body| filled(&body.form));
+        let (content_type, body) = if let Some(fields) = json {
+            let object: Map<String, Value> = fields
+                .iter()
+                .map(|(name, param)| {
+                    let empty = match param.kind {
+                        CliParamKind::String => Value::from(""),
+                        CliParamKind::Int => Value::from(0),
+                        CliParamKind::Bool => Value::from(false),
+                    };
+                    (name.clone(), empty)
+                })
+                .collect();
+            (
+                Some("application/json"),
+                Some(Value::Object(object).to_string()),
+            )
+        } else if let Some(fields) = form {
+            (
+                Some("application/x-www-form-urlencoded"),
+                Some(empty_pairs(&fields)),
+            )
+        } else {
+            (None, None)
+        };
+        ShelfRequest {
+            url,
+            method: command.method.clone(),
+            headers: content_type
+                .map(|value| ("Content-Type".to_owned(), value.to_owned()))
+                .into_iter()
+                .collect(),
+            body,
+        }
+    }
+
+    /// Whether every word of `query` is in the method, the path or the tag.
+    fn matches(&self, query: &str) -> bool {
+        let text =
+            format!("{} {} {}", self.command.method, self.command.path, self.tag).to_lowercase();
+        query
+            .to_lowercase()
+            .split_whitespace()
+            .all(|word| text.contains(word))
     }
 
     fn merge(&mut self, newer: CliCommand) {
@@ -177,6 +244,19 @@ impl ShelfSite {
                     .is_some_and(|rest| rest.ends_with('.')))
     }
 
+    /// The endpoints `query` matches, grouped by tag in the order the tags first appear.
+    /// An empty query keeps every endpoint.
+    pub fn grouped(&self, query: &str) -> Vec<(&str, Vec<&ShelfEndpoint>)> {
+        let mut groups: Vec<(&str, Vec<&ShelfEndpoint>)> = Vec::new();
+        for endpoint in self.endpoints.iter().filter(|e| e.matches(query)) {
+            match groups.iter_mut().find(|(tag, _)| *tag == endpoint.tag) {
+                Some((_, group)) => group.push(endpoint),
+                None => groups.push((&endpoint.tag, vec![endpoint])),
+            }
+        }
+        groups
+    }
+
     /// Takes one compiled command in: a new endpoint, or more evidence for a known one.
     fn absorb(&mut self, mut command: CliCommand, status: &HashMap<&str, u16>, now: u64) {
         let seen = u32::try_from(command.evidence_request_ids.len()).unwrap_or(u32::MAX);
@@ -283,6 +363,67 @@ impl Shelf {
         let mut sites: Vec<&ShelfSite> = self.sites.iter().collect();
         sites.sort_by_key(|site| (!site.serves(page_host), site.title.as_str()));
         sites
+    }
+
+    /// Keeps `request`, with its header and body values, in the site of its URL's
+    /// origin, making the site when the shelf has none yet. `endpoint` is the command
+    /// name it was edited from. Answers the site's base URL and the new request's id.
+    /// `Err` when the URL is not an http or https address.
+    pub fn save_request(
+        &mut self,
+        request: ShelfRequest,
+        endpoint: Option<&str>,
+        now: u64,
+    ) -> Result<(String, String), String> {
+        const NOT_HTTP: &str = "the URL is not an http or https address";
+        let url = Url::parse(&request.url).map_err(|_| NOT_HTTP)?;
+        let origin = http_origin(&request.url).ok_or(NOT_HTTP)?;
+        let index = match self.sites.iter().position(|site| site.base_url == origin) {
+            Some(index) => index,
+            None => {
+                self.sites.push(ShelfSite::new(&origin, now));
+                self.sites.len() - 1
+            }
+        };
+        let site = &mut self.sites[index];
+        let mut serial = site.saved.len();
+        let id = loop {
+            let id = format!("{now:x}-{serial}");
+            if site.saved.iter().all(|saved| saved.id != id) {
+                break id;
+            }
+            serial += 1;
+        };
+        site.saved.push(SavedRequest {
+            id: id.clone(),
+            // The path without its query: a query value can be a secret, and the name
+            // is shown in the list.
+            name: format!("{} {}", request.method, url.path()),
+            endpoint: endpoint
+                .filter(|name| site.endpoints.iter().any(|e| e.command.name == *name))
+                .map(str::to_owned),
+            request,
+            created_at: now,
+            updated_at: now,
+        });
+        site.updated_at = now;
+        Ok((origin, id))
+    }
+
+    /// Drops one saved request. A site left with no endpoint and no saved request goes
+    /// with it. False when there was no such request.
+    pub fn remove_saved(&mut self, base_url: &str, id: &str) -> bool {
+        let Some(index) = self.sites.iter().position(|site| site.base_url == base_url) else {
+            return false;
+        };
+        let site = &mut self.sites[index];
+        let before = site.saved.len();
+        site.saved.retain(|saved| saved.id != id);
+        let removed = site.saved.len() != before;
+        if site.saved.is_empty() && site.endpoints.is_empty() {
+            self.sites.remove(index);
+        }
+        removed
     }
 
     /// Takes in captured calls the shelf has not seen. The caller passes each call once,
@@ -519,6 +660,232 @@ mod tests {
         ]
         .map(tag_of);
         assert_eq!(tags, ["users", "orders", "photos", "root", "root", "Cart"]);
+    }
+
+    #[test]
+    fn skeleton_of_a_json_endpoint_has_every_field_at_its_empty_value() {
+        let mut shelf = Shelf::default();
+        let mut post = call("1", "POST", "https://a.test/todos/7?draft=true&tag=a+b");
+        post.request_post_data = Some(r#"{"title":"milk","done":true,"count":3}"#.to_owned());
+        shelf.ingest(&[post], 1_000);
+        let skeleton = shelf.sites()[0].endpoints[0].skeleton("https://a.test");
+        let headers: Vec<(&str, &str)> = skeleton
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            (
+                skeleton.method.as_str(),
+                skeleton.url.as_str(),
+                headers,
+                skeleton.body.as_deref(),
+            ),
+            (
+                "POST",
+                "https://a.test/todos/{id0}?draft=&tag=",
+                vec![("Content-Type", "application/json")],
+                Some(r#"{"title":"","done":false,"count":0}"#),
+            )
+        );
+    }
+
+    #[test]
+    fn skeleton_of_a_form_endpoint_lists_its_fields_and_a_get_has_no_body() {
+        let mut shelf = Shelf::default();
+        let mut login = call("1", "POST", "https://a.test/session");
+        login.request_headers = Some(
+            [(
+                "Content-Type".to_owned(),
+                "application/x-www-form-urlencoded".to_owned(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        login.request_post_data = Some("user=kim&remember=true".to_owned());
+        shelf.ingest(&[login, call("2", "GET", "https://a.test/items")], 1_000);
+        let site = &shelf.sites()[0];
+        let form = site.endpoints[0].skeleton(&site.base_url);
+        assert_eq!(
+            (
+                form.headers.get("Content-Type").map(String::as_str),
+                form.body.as_deref()
+            ),
+            (
+                Some("application/x-www-form-urlencoded"),
+                Some("user=&remember=")
+            )
+        );
+        let get = site.endpoints[1].skeleton(&site.base_url);
+        assert_eq!(
+            (get.url.as_str(), get.headers.len(), get.body),
+            ("https://a.test/items", 0, None)
+        );
+    }
+
+    #[test]
+    fn endpoints_are_grouped_by_tag_and_filtered_by_every_query_word() {
+        let mut shelf = Shelf::default();
+        shelf.ingest(
+            &[
+                call("1", "GET", "https://a.test/api/users/7"),
+                call("2", "GET", "https://a.test/api/orders"),
+                call("3", "POST", "https://a.test/api/users"),
+                call("4", "GET", "https://a.test/api/users/7/orders"),
+            ],
+            1_000,
+        );
+        let site = &shelf.sites()[0];
+        let shape = |query: &str| -> Vec<(String, Vec<String>)> {
+            site.grouped(query)
+                .into_iter()
+                .map(|(tag, group)| {
+                    let rows = group
+                        .iter()
+                        .map(|e| format!("{} {}", e.command.method, e.command.path))
+                        .collect();
+                    (tag.to_owned(), rows)
+                })
+                .collect()
+        };
+        assert_eq!(
+            shape(""),
+            [
+                (
+                    "users".to_owned(),
+                    vec![
+                        "GET /api/users/{id0}".to_owned(),
+                        "POST /api/users".to_owned(),
+                        "GET /api/users/{id0}/orders".to_owned(),
+                    ]
+                ),
+                ("orders".to_owned(), vec!["GET /api/orders".to_owned()]),
+            ]
+        );
+        assert_eq!(
+            shape("GET orders"),
+            [
+                ("orders".to_owned(), vec!["GET /api/orders".to_owned()]),
+                (
+                    "users".to_owned(),
+                    vec!["GET /api/users/{id0}/orders".to_owned()]
+                ),
+            ]
+        );
+        assert!(shape("delete").is_empty());
+    }
+
+    fn request(method: &str, url: &str) -> ShelfRequest {
+        ShelfRequest {
+            url: url.to_owned(),
+            method: method.to_owned(),
+            headers: [("Cookie".to_owned(), "sid=abc".to_owned())]
+                .into_iter()
+                .collect(),
+            body: None,
+        }
+    }
+
+    #[test]
+    fn saved_request_keeps_its_values_and_is_named_without_its_query() {
+        let mut shelf = Shelf::default();
+        shelf.ingest(&[call("1", "GET", "https://a.test/users/7")], 1_000);
+        let (base_url, id) = shelf
+            .save_request(
+                request("GET", "https://a.test/users/42?token=SECRET"),
+                Some("get-users-id0"),
+                2_000,
+            )
+            .unwrap();
+        let site = shelf.site(&base_url).unwrap();
+        let saved = &site.saved[0];
+        assert_eq!(
+            (
+                base_url.as_str(),
+                saved.id.as_str(),
+                saved.name.as_str(),
+                saved.endpoint.as_deref(),
+                saved.request.headers.get("Cookie").map(String::as_str),
+                saved.created_at,
+                site.updated_at,
+            ),
+            (
+                "https://a.test",
+                id.as_str(),
+                "GET /users/42",
+                Some("get-users-id0"),
+                Some("sid=abc"),
+                2_000,
+                2_000,
+            )
+        );
+    }
+
+    #[test]
+    fn saving_twice_gives_two_requests_with_different_ids() {
+        let mut shelf = Shelf::default();
+        let first = shelf.save_request(request("GET", "https://a.test/x"), None, 2_000);
+        let second = shelf.save_request(request("GET", "https://a.test/x"), None, 2_000);
+        assert_ne!(first.unwrap().1, second.unwrap().1);
+        assert_eq!(shelf.sites()[0].saved.len(), 2);
+    }
+
+    #[test]
+    fn saving_for_an_unknown_origin_makes_its_site_and_drops_an_unknown_endpoint_name() {
+        let mut shelf = Shelf::default();
+        shelf
+            .save_request(
+                request("POST", "http://localhost:8099/login"),
+                Some("gone"),
+                2_000,
+            )
+            .unwrap();
+        let site = &shelf.sites()[0];
+        assert_eq!(
+            (
+                site.title.as_str(),
+                site.endpoints.len(),
+                &site.saved[0].endpoint
+            ),
+            ("localhost:8099", 0, &None)
+        );
+    }
+
+    #[test]
+    fn request_without_an_http_url_is_not_saved() {
+        let mut shelf = Shelf::default();
+        assert!(
+            shelf
+                .save_request(request("GET", "/users"), None, 2_000)
+                .is_err()
+        );
+        assert!(
+            shelf
+                .save_request(request("GET", "file:///etc/hosts"), None, 2_000)
+                .is_err()
+        );
+        assert!(shelf.sites().is_empty());
+    }
+
+    #[test]
+    fn removing_the_last_saved_request_of_a_site_without_endpoints_removes_the_site() {
+        let mut shelf = Shelf::default();
+        shelf.ingest(&[call("1", "GET", "https://kept.test/x")], 1_000);
+        let (kept, kept_id) = shelf
+            .save_request(request("GET", "https://kept.test/x"), None, 2_000)
+            .unwrap();
+        let (bare, bare_id) = shelf
+            .save_request(request("GET", "https://bare.test/x"), None, 2_000)
+            .unwrap();
+        assert!(!shelf.remove_saved(&bare, "no-such-id"));
+        assert!(shelf.remove_saved(&bare, &bare_id));
+        assert!(shelf.remove_saved(&kept, &kept_id));
+        let left: Vec<(&str, usize)> = shelf
+            .sites()
+            .iter()
+            .map(|site| (site.title.as_str(), site.saved.len()))
+            .collect();
+        assert_eq!(left, [("kept.test", 0)]);
     }
 
     #[test]
