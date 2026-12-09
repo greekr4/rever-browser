@@ -9,9 +9,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    Axis, Bounds, DispatchPhase, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Rgba, ScrollHandle, Size, canvas, fill, point, prelude::*, px,
-    size,
+    Axis, Bounds, DispatchPhase, HitboxBehavior, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollHandle, Size, canvas, fill, point,
+    prelude::*, px, size,
 };
 
 use crate::theme::Theme;
@@ -24,29 +24,87 @@ const MIN_THUMB: f32 = 24.0;
 /// How far from the start of a thumb the pointer holds it while it is dragged.
 type Grab = Rc<Cell<Option<Pixels>>>;
 
-/// The scroll of one div and where each of its bars is held. Kept by the view: a drag
-/// lasts over many frames.
+/// What a bar reads and moves: the scroll handle of a div or the state of a list.
+/// Offsets are zero at the start and negative further on as a scroll handle has them.
+pub trait Scrolled: Clone + 'static {
+    fn view(&self) -> Size<Pixels>;
+    fn furthest(&self) -> Size<Pixels>;
+    fn scrolled(&self) -> Point<Pixels>;
+    fn scroll_to(&self, offset: Point<Pixels>);
+    /// The thumb was taken hold of or let go.
+    fn held(&self, _held: bool) {}
+}
+
+impl Scrolled for ScrollHandle {
+    fn view(&self) -> Size<Pixels> {
+        self.bounds().size
+    }
+
+    fn furthest(&self) -> Size<Pixels> {
+        self.max_offset()
+    }
+
+    fn scrolled(&self) -> Point<Pixels> {
+        self.offset()
+    }
+
+    fn scroll_to(&self, offset: Point<Pixels>) {
+        self.set_offset(offset);
+    }
+}
+
+impl Scrolled for ListState {
+    fn view(&self) -> Size<Pixels> {
+        self.viewport_bounds().size
+    }
+
+    fn furthest(&self) -> Size<Pixels> {
+        self.max_offset_for_scrollbar()
+    }
+
+    fn scrolled(&self) -> Point<Pixels> {
+        self.scroll_px_offset_for_scrollbar()
+    }
+
+    fn scroll_to(&self, offset: Point<Pixels>) {
+        self.set_offset_from_scrollbar(offset);
+    }
+
+    // A list measures its items as they come into view. Its length is held still
+    // during a drag so the thumb stays under the pointer.
+    fn held(&self, held: bool) {
+        if held {
+            self.scrollbar_drag_started();
+        } else {
+            self.scrollbar_drag_ended();
+        }
+    }
+}
+
+/// The scroll of one div or list and where each of its bars is held. Kept by the view:
+/// a drag lasts over many frames.
 #[derive(Clone, Default)]
-pub struct Scroll {
+pub struct Scroll<H = ScrollHandle> {
     /// What the div tracks: `div().track_scroll(&scroll.handle)`.
-    pub handle: ScrollHandle,
+    pub handle: H,
     held_x: Grab,
     held_y: Grab,
 }
 
-impl Scroll {
-    /// For a div that already has a handle: a uniform list is one.
-    pub fn of(handle: ScrollHandle) -> Self {
+impl<H: Scrolled> Scroll<H> {
+    /// For what already has a handle: a uniform list has one and a list has its state.
+    pub fn of(handle: H) -> Self {
         Self {
             handle,
-            ..Self::default()
+            held_x: Grab::default(),
+            held_y: Grab::default(),
         }
     }
 
     /// The bar along the bottom edge of the parent. The parent has to be positioned.
     /// The bar shows only while the content is wider than the div. Dragging its thumb
     /// scrolls the div.
-    pub fn x_bar(&self, theme: &Theme) -> impl IntoElement + use<> {
+    pub fn x_bar(&self, theme: &Theme) -> impl IntoElement + use<H> {
         bar(Axis::Horizontal, &self.handle, &self.held_x, theme)
             .left_0()
             .right_0()
@@ -55,7 +113,7 @@ impl Scroll {
     }
 
     /// The bar along the right edge of the parent: for content taller than the div.
-    pub fn y_bar(&self, theme: &Theme) -> impl IntoElement + use<> {
+    pub fn y_bar(&self, theme: &Theme) -> impl IntoElement + use<H> {
         bar(Axis::Vertical, &self.handle, &self.held_y, theme)
             .top_0()
             .bottom_0()
@@ -100,7 +158,7 @@ fn along_size(axis: Axis, size: Size<Pixels>) -> Pixels {
 
 fn bar(
     axis: Axis,
-    handle: &ScrollHandle,
+    handle: &impl Scrolled,
     grab: &Grab,
     theme: &Theme,
 ) -> gpui::Canvas<Option<(Bounds<Pixels>, gpui::Hitbox, f32)>> {
@@ -111,9 +169,9 @@ fn bar(
     };
     canvas(
         move |track, window, _| {
-            let view = f32::from(along_size(axis, measured.bounds().size));
-            let max = f32::from(along_size(axis, measured.max_offset()));
-            let at = -f32::from(along_point(axis, measured.offset()));
+            let view = f32::from(along_size(axis, measured.view()));
+            let max = f32::from(along_size(axis, measured.furthest()));
+            let at = -f32::from(along_point(axis, measured.scrolled()));
             let (start, length) = thumb(f32::from(along_size(axis, track.size)), view, max, at)?;
             let bounds = match axis {
                 Axis::Horizontal => Bounds::new(
@@ -135,7 +193,7 @@ fn bar(
                 return;
             };
             window.paint_quad(fill(thumb, color).corner_radii(px(BAR / 2.0)));
-            let held = grab.clone();
+            let (held, taken) = (grab.clone(), scrolled.clone());
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble
                     && event.button == MouseButton::Left
@@ -144,17 +202,19 @@ fn bar(
                     held.set(Some(
                         along_point(axis, event.position) - along_point(axis, thumb.origin),
                     ));
+                    taken.held(true);
                     cx.stop_propagation();
                 }
             });
             // On the window and not on the thumb: the drag follows the pointer anywhere.
-            let held = grab.clone();
+            let (held, let_go) = (grab.clone(), scrolled.clone());
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
                 let Some(at) = held.get().filter(|_| phase == DispatchPhase::Capture) else {
                     return;
                 };
                 if event.pressed_button != Some(MouseButton::Left) {
                     held.set(None);
+                    scrolled.held(false);
                     return;
                 }
                 let start =
@@ -165,16 +225,16 @@ fn bar(
                     f32::from(along_size(axis, thumb.size)),
                     max,
                 ));
-                let now = scrolled.offset();
-                scrolled.set_offset(match axis {
+                let now = scrolled.scrolled();
+                scrolled.scroll_to(match axis {
                     Axis::Horizontal => point(to, now.y),
                     Axis::Vertical => point(now.x, to),
                 });
                 window.refresh();
             });
             window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
-                if phase == DispatchPhase::Capture {
-                    grab.set(None);
+                if phase == DispatchPhase::Capture && grab.take().is_some() {
+                    let_go.held(false);
                 }
             });
         },

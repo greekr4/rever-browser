@@ -583,8 +583,9 @@ pub struct JsonView {
     /// What the list of the tree scrolls by and the same scroll with its bars.
     tree_list: UniformListScrollHandle,
     tree_scroll: Scroll,
-    /// The scroll of the one block of a short raw text.
+    /// The scroll of the one block of a short raw text and of the list of a long one.
     raw_scroll: Scroll,
+    raw_list_scroll: Scroll<ListState>,
     lang: Lang,
     theme_mode: ThemeMode,
 }
@@ -612,12 +613,17 @@ impl JsonView {
         };
         let tree_list = UniformListScrollHandle::new();
         let tree_scroll = Scroll::of(tree_list.0.borrow().base_handle.clone());
+        // Every piece is measured once: the bar then shows the whole length and not
+        // only the pieces that were in view.
+        let raw_list =
+            ListState::new(raw_pieces.len(), ListAlignment::Top, px(200.0)).measure_all();
         let mut view = Self {
             tree_list,
             tree_scroll,
             raw_scroll: Scroll::default(),
+            raw_list_scroll: Scroll::of(raw_list.clone()),
+            raw_list,
             raw,
-            raw_list: ListState::new(raw_pieces.len(), ListAlignment::Top, px(200.0)),
             raw_pieces,
             text,
             parsed,
@@ -700,7 +706,10 @@ impl JsonView {
 
     /// The plain block: the whole text, wrapped, as high as it needs up to the cap.
     fn raw_block(&self, t: &Tokens, cx: &Context<Self>) -> Div {
+        // The bars are in the padding of the box and not in what scrolls: there they
+        // would scroll away.
         let block = clickable("json-raw")
+            .relative()
             .w_full()
             .p(px(PADDING))
             .bg(t.theme.bg)
@@ -708,34 +717,48 @@ impl JsonView {
             .border_color(t.theme.border)
             .rounded(px(4.0));
         if self.raw_pieces.is_empty() {
-            // The bar is beside the block and not in it: it would scroll away.
-            return div()
-                .relative()
+            // Lines are drawn as they came (`white-space: pre`): a long one scrolls
+            // sideways. The one inner child keeps the width of the longest line.
+            let text = div()
+                .id("json-raw-text")
+                .max_h(px(MAX_CONTENT_HEIGHT))
+                .overflow_scroll()
+                .track_scroll(&self.raw_scroll.handle)
+                .flex()
+                .items_start()
+                .font_family(MONO)
+                .text_size(px(11.0))
+                .line_height(px(RAW_LINE_HEIGHT))
                 .child(
-                    block
-                        .max_h(px(MAX_CONTENT_HEIGHT + 2.0 * PADDING + 2.0))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.raw_scroll.handle)
-                        .font_family(MONO)
-                        .text_size(px(11.0))
-                        .line_height(px(RAW_LINE_HEIGHT))
+                    div()
+                        .flex_none()
+                        .min_w_full()
+                        .whitespace_nowrap()
                         .child(self.raw.clone()),
-                )
-                .child(self.raw_scroll.y_bar(&t.theme));
+                );
+            return div().child(
+                block
+                    .child(text)
+                    .child(self.raw_scroll.x_bar(&t.theme))
+                    .child(self.raw_scroll.y_bar(&t.theme)),
+            );
         }
-        // A text this long always fills the cap, so the list takes it whole.
-        // shortcut: this list scrolls by item and not by a scroll handle and so has no
-        // bar. Give it one if bodies this long are read here often.
+        // A text this long always fills the cap: the list takes it whole.
+        // shortcut: a list cannot scroll sideways so these pieces still wrap at the
+        // width of the box. Draw them line by line if that gets in the way.
+        let theme = t.theme;
         let t = *t;
         div().child(
-            block.child(
-                list(
-                    self.raw_list.clone(),
-                    cx.processor(move |this, index: usize, _, _| this.raw_piece(index, &t)),
+            block
+                .child(
+                    list(
+                        self.raw_list.clone(),
+                        cx.processor(move |this, index: usize, _, _| this.raw_piece(index, &t)),
+                    )
+                    .w_full()
+                    .h(px(MAX_CONTENT_HEIGHT)),
                 )
-                .w_full()
-                .h(px(MAX_CONTENT_HEIGHT)),
-            ),
+                .child(self.raw_list_scroll.y_bar(&theme)),
         )
     }
 
@@ -1599,6 +1622,36 @@ mod tests {
         });
         assert!(max > px(0.0));
         assert_eq!(scrolled, -max);
+    }
+
+    #[gpui::test]
+    fn raw_line_wider_than_its_box_is_kept_whole_and_scrolls_by_its_bar(cx: &mut TestAppContext) {
+        let (view, cx) = open(&format!("<title>{}</title>", "x".repeat(2000)), cx);
+        // One line as it came: it is not broken into several at the width of the box.
+        let raw = cx.debug_bounds("json-raw").unwrap();
+        let one_line = px(RAW_LINE_HEIGHT + 2.0 * PADDING + 2.0);
+        assert!((raw.size.height - one_line).abs() < px(1.0), "{raw:?}");
+        let from = point(raw.left() + px(7.0), raw.bottom() - px(1.0 + BAR / 2.0));
+        drag_thumb(from, point(px(4000.0), px(0.0)), cx);
+        let (scrolled, max) = view.read_with(cx, |view, _| {
+            let handle = &view.raw_scroll.handle;
+            (handle.offset().x, handle.max_offset().width)
+        });
+        assert!(max > px(0.0));
+        assert_eq!(scrolled, -max);
+    }
+
+    #[gpui::test]
+    fn dragging_the_bar_beside_a_very_long_raw_text_scrolls_through_it(cx: &mut TestAppContext) {
+        let lines: Vec<String> = (0..40_000).map(|i| format!("line {i}")).collect();
+        let (view, cx) = open(&lines.join("\n"), cx);
+        let count = view.read_with(cx, |view, _| view.raw_pieces.len());
+        let raw = cx.debug_bounds("json-raw").unwrap();
+        let from = point(raw.right() - px(1.0 + BAR / 2.0), raw.top() + px(7.0));
+        drag_thumb(from, point(px(0.0), px(2000.0)), cx);
+        // Dragged to the end of the track: the last piece is the one in view.
+        let top = view.read_with(cx, |view, _| view.raw_list.logical_scroll_top());
+        assert_eq!(top.item_ix, count - 1);
     }
 
     #[gpui::test]
