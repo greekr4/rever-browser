@@ -91,7 +91,7 @@ const NEW_TAB_URL: &str = "https://www.google.com";
 pub(crate) const PANEL_GROUPS: &[&[&str]] = &[
     &["traffic", "apimap", "websocket", "wasm"],
     &["console", "exceptions"],
-    &["repeater", "wsrepeater", "storage"],
+    &["repeater", "wsrepeater", "client", "storage"],
     &["history", "workflows"],
 ];
 
@@ -112,6 +112,7 @@ pub(crate) fn panel_title_key(panel: &str) -> &'static str {
         "exceptions" => "panel.exceptions",
         "repeater" => "panel.repeater",
         "wsrepeater" => "panel.wsrepeater",
+        "client" => "panel.client",
         "storage" => "panel.storage",
         "history" => "panel.history",
         _ => "panel.workflows",
@@ -2648,6 +2649,11 @@ impl Browser {
                 .update(cx, |panel, cx| panel.refresh(cx));
             self.views.apimap.update(cx, |panel, cx| panel.refresh(cx));
             self.views.wasm.update(cx, |panel, cx| panel.refresh(cx));
+            // The Client shelf collects while its panel is closed too.
+            let page_url = self.tabs[self.active].url.clone();
+            self.views
+                .client
+                .update(cx, |panel, cx| panel.refresh(&page_url, cx));
         }
         // The agent's macro tools write the workflows file from the MCP server's
         // thread: the panel reads it again when the file has changed.
@@ -3223,6 +3229,7 @@ impl Browser {
             "websocket" => store.web_socket_count(),
             "wasm" => self.views.wasm.read(cx).modules().len(),
             "history" => self.stores.history.read(cx).entries().len(),
+            "client" => self.stores.client.read(cx).shelf().sites().len(),
             _ => 0,
         }
     }
