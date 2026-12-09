@@ -578,10 +578,11 @@ impl ClientPanel {
                     .child(command.method.clone()),
             )
             .child(
+                // Never cut: the list scrolls sideways for a path wider than the column.
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
+                    .flex_grow()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .font_family(MONO)
                     .text_size(px(11.0))
                     .child(command.path.clone()),
@@ -764,13 +765,18 @@ impl ClientPanel {
             .child(
                 div()
                     .flex_none()
+                    .flex()
                     .px(px(10.0))
                     .pb(px(6.0))
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
                         // The field's own line is 20px; the box adds padding and a border.
+                        // Its width is the row's: the input inside has none of its own,
+                        // and a box left to its content showed one letter of the hint.
                         clickable("client-search")
+                            .flex_1()
+                            .min_w_0()
                             .h(px(23.0))
                             .px(px(8.0))
                             .flex()
@@ -796,24 +802,34 @@ impl ClientPanel {
                 clickable("client-endpoints")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .when(groups.is_empty(), |list| {
-                        list.child(Self::note(
-                            "client-no-match",
-                            self.lang.t("client.noMatch"),
-                            theme.text_dim,
-                        ))
-                    })
-                    .children(groups.into_iter().map(|(tag, endpoints)| {
-                        div().child(Self::heading(tag.to_owned(), theme)).children(
-                            endpoints.into_iter().map(|endpoint| {
-                                let selected = picked.is_some_and(|picked| {
-                                    picked.command.name == endpoint.command.name
-                                });
-                                self.endpoint_row(endpoint, selected, theme, cx)
-                            }),
-                        )
-                    })),
+                    // Both ways: down the list, and sideways for rows wider than the
+                    // column. A row of items kept at the top, so the list inside is as
+                    // tall and as wide as its rows and not as the column.
+                    .overflow_scroll()
+                    .flex()
+                    .items_start()
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w_full()
+                            .when(groups.is_empty(), |list| {
+                                list.child(Self::note(
+                                    "client-no-match",
+                                    self.lang.t("client.noMatch"),
+                                    theme.text_dim,
+                                ))
+                            })
+                            .children(groups.into_iter().map(|(tag, endpoints)| {
+                                div().child(Self::heading(tag.to_owned(), theme)).children(
+                                    endpoints.into_iter().map(|endpoint| {
+                                        let selected = picked.is_some_and(|picked| {
+                                            picked.command.name == endpoint.command.name
+                                        });
+                                        self.endpoint_row(endpoint, selected, theme, cx)
+                                    }),
+                                )
+                            })),
+                    ),
             )
             .when_some(picked, |column, endpoint| {
                 column.child(self.parameter_table(&endpoint.command, theme))
@@ -1459,6 +1475,46 @@ mod tests {
             (request + response - stage.width("client-editor")).abs() < 0.5,
             "{request} and {response}"
         );
+    }
+
+    #[gpui::test]
+    fn endpoint_rows_wider_than_the_column_scroll_sideways(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call(), orders_call()]);
+        // In a wide column a row fills the list, so the status stays at the right edge.
+        let list = stage.width("client-endpoints");
+        assert_eq!(stage.width("client-endpoint-post-users"), list);
+        stage.store.update(stage.cx, |store, cx| {
+            store.set_columns(SITES_W, MIN_COLUMN_W);
+            cx.notify();
+        });
+        stage.cx.run_until_parked();
+        // In a narrow one it is laid out whole, wider than the list, and every row is
+        // as wide as the widest.
+        let list = stage.width("client-endpoints");
+        let row = stage.width("client-endpoint-post-users");
+        assert!(row > list, "row {row} in a list of {list}");
+        assert_eq!(stage.width("client-endpoint-get-orders"), row);
+    }
+
+    #[gpui::test]
+    fn endpoint_list_taller_than_its_column_still_scrolls_down(cx: &mut TestAppContext) {
+        let stage = open(cx, vec![users_call(), orders_call()]);
+        let row = stage.cx.debug_bounds("client-endpoint-get-orders").unwrap();
+        stage.cx.simulate_resize(gpui::size(px(1200.0), px(150.0)));
+        stage.cx.run_until_parked();
+        // The rows keep their height and run past the end of the list.
+        let list = stage.cx.debug_bounds("client-endpoints").unwrap();
+        let short = stage.cx.debug_bounds("client-endpoint-get-orders").unwrap();
+        assert_eq!(short.size.height, row.size.height);
+        assert!(short.bottom() > list.bottom(), "{short:?} in {list:?}");
+    }
+
+    #[gpui::test]
+    fn search_field_is_as_wide_as_its_column(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call()]);
+        // The column less its border line and the 10px of padding on each side.
+        let room = stage.width("client-column-endpoints") - 1.0 - 20.0;
+        assert_eq!(stage.width("client-search"), room);
     }
 
     #[gpui::test]
