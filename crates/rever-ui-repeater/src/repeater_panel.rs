@@ -15,6 +15,7 @@ use gpui::{
     relative,
 };
 use rever_ui_kit::i18n::Lang;
+use rever_ui_kit::scrollbar::Scroll;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 use rever_ui_traffic::json_view::JsonView;
 
@@ -207,6 +208,8 @@ pub struct RepeaterPanel {
     headers_open: bool,
     /// The viewer of the newest response's body, with the `ts` of the entry it shows.
     body_view: Option<(u64, Entity<JsonView>)>,
+    request_scroll: Scroll,
+    response_scroll: Scroll,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -236,6 +239,8 @@ impl RepeaterPanel {
             method_open: false,
             headers_open: false,
             body_view: None,
+            request_scroll: Scroll::default(),
+            response_scroll: Scroll::default(),
             _subscriptions: subscriptions,
         };
         panel.sync_from_store(cx);
@@ -644,16 +649,17 @@ impl RepeaterPanel {
                             .child(self.url.clone()),
                     ),
             )
-            .child(
+            .child(Self::scrolled(
+                &self.request_scroll,
+                t,
+                // The room above the caption is padding and not its margin: a margin
+                // of the first child is left out of what the pane scrolls.
                 clickable("repeater-request-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
                     .px(px(10.0))
+                    .pt(px(8.0))
                     .pb(px(10.0))
                     .child(
                         div()
-                            .mt(px(8.0))
                             .mb(px(4.0))
                             .flex()
                             .items_center()
@@ -683,11 +689,12 @@ impl RepeaterPanel {
                     .child(self.header_table(t, cx))
                     .child(Self::caption("Body".to_owned()).mt(px(12.0)).mb(px(4.0)))
                     .child(
-                        // The `<textarea>`: 120px high with its padding and border, the
-                        // text scrolling inside.
+                        // The `<textarea>`: 120px high with its padding and border. A
+                        // longer text makes the box as high as it is. The pane then
+                        // scrolls and its bar shows how much there is.
                         clickable("repeater-body")
                             .w_full()
-                            .h(px(120.0))
+                            .h(self.body.read(cx).content_height().max(px(102.0)) + px(18.0))
                             .flex()
                             .flex_col()
                             .p(px(8.0))
@@ -701,7 +708,24 @@ impl RepeaterPanel {
                             .line_height(px(LINE_HEIGHT))
                             .child(self.body.clone()),
                     ),
+            ))
+    }
+
+    /// A pane that scrolls down and the bar that shows it along its right edge.
+    fn scrolled(scroll: &Scroll, t: &Tokens, area: gpui::Stateful<Div>) -> Div {
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                area.flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll.handle),
             )
+            .child(scroll.y_bar(&t.theme))
     }
 
     /// The newest response: status line, collapsible headers, body.
@@ -793,11 +817,10 @@ impl RepeaterPanel {
             .flex()
             .flex_col()
             .child(Self::section_title("Response", t))
-            .child(
+            .child(Self::scrolled(
+                &self.response_scroll,
+                t,
                 clickable("repeater-response-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
                     .p(px(10.0))
                     .when(loading, |area| area.child(note(0.6, "Sending…")))
                     .when(!loading && latest.is_none() && error.is_none(), |area| {
@@ -818,7 +841,7 @@ impl RepeaterPanel {
                     .when_some(latest.filter(|_| !loading), |area, latest| {
                         area.child(self.response_block(latest, t, cx))
                     }),
-            )
+            ))
     }
 
     /// `HistoryStrip`
@@ -983,6 +1006,7 @@ mod tests {
     use rever_core::traffic::StoredRequest;
 
     use super::*;
+    use rever_ui_kit::scrollbar::BAR;
 
     fn headers(entries: &[(&str, &str)]) -> Headers {
         entries.iter().copied().collect()
@@ -1396,6 +1420,76 @@ mod tests {
             // The field and the select are both inside the request column.
             assert!(method + url < width("repeater-request"), "window {window}");
         }
+    }
+
+    /// Presses the thumb of the bar along the right edge of `selector` and drags it
+    /// down past the end of its track.
+    fn drag_bar_down(stage: &mut Stage<'_>, selector: &'static str) {
+        let area = stage.cx.debug_bounds(selector).expect(selector);
+        let from = gpui::point(area.right() - px(BAR / 2.0), area.top() + px(6.0));
+        let (button, none) = (gpui::MouseButton::Left, Modifiers::default());
+        stage.cx.simulate_mouse_down(from, button, none);
+        for dy in [20.0, 2000.0] {
+            let to = gpui::point(from.x, from.y + px(dy));
+            stage.cx.simulate_mouse_move(to, button, none);
+            stage.cx.run_until_parked();
+        }
+        stage.cx.simulate_mouse_up(from, button, none);
+        stage.cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn request_pane_shorter_than_its_fields_scrolls_by_its_bar(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        stage.cx.simulate_resize(gpui::size(px(700.0), px(260.0)));
+        stage.cx.run_until_parked();
+        let area = stage.cx.debug_bounds("repeater-request-scroll").unwrap();
+        let body = stage.cx.debug_bounds("repeater-body").unwrap();
+        assert!(body.bottom() > area.bottom(), "{body:?} in {area:?}");
+        drag_bar_down(&mut stage, "repeater-request-scroll");
+        // Dragged past the end: the body ends at the padding of the pane.
+        let body = stage.cx.debug_bounds("repeater-body").unwrap();
+        assert_eq!(body.bottom() + px(10.0), area.bottom());
+    }
+
+    #[gpui::test]
+    fn body_longer_than_its_box_makes_the_request_pane_longer(cx: &mut TestAppContext) {
+        let stage = open(cx, Ok(ok_response()), true);
+        let lines = vec!["{\"line\": true}"; 40].join("\n");
+        stage.panel.update(stage.cx, |panel, cx| {
+            panel.patch(cx, |request| request.body = Some(lines));
+        });
+        stage.cx.run_until_parked();
+        // Every line is laid out: the pane and not the box is what scrolls.
+        let body = stage.cx.debug_bounds("repeater-body").unwrap();
+        assert_eq!(body.size.height, px(40.0 * LINE_HEIGHT + 18.0));
+        // A short text again: the box is back at its least height.
+        stage.panel.update(stage.cx, |panel, cx| {
+            panel.patch(cx, |request| request.body = Some("{}".into()));
+        });
+        stage.cx.run_until_parked();
+        let body = stage.cx.debug_bounds("repeater-body").unwrap();
+        assert_eq!(body.size.height, px(120.0));
+    }
+
+    #[gpui::test]
+    fn response_pane_shorter_than_the_response_scrolls_by_its_bar(cx: &mut TestAppContext) {
+        let items: Vec<String> = (0..400).map(|i| i.to_string()).collect();
+        let long = RepeaterResponse {
+            body: format!("[{}]", items.join(",")),
+            ..ok_response()
+        };
+        let mut stage = open(cx, Ok(long), true);
+        stage.click("repeater-send");
+        stage.cx.simulate_resize(gpui::size(px(700.0), px(300.0)));
+        stage.cx.run_until_parked();
+        let area = stage.cx.debug_bounds("repeater-response-scroll").unwrap();
+        let tree = stage.cx.debug_bounds("json-tree").unwrap();
+        assert!(tree.bottom() > area.bottom(), "{tree:?} in {area:?}");
+        drag_bar_down(&mut stage, "repeater-response-scroll");
+        // The box of the tree (its padding and border) ends at the padding of the pane.
+        let tree = stage.cx.debug_bounds("json-tree").unwrap();
+        assert_eq!(tree.bottom() + px(21.0), area.bottom());
     }
 
     #[gpui::test]

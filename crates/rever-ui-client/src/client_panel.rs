@@ -6,20 +6,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, Div, DragMoveEvent, ElementId, Entity, FontWeight, Rgba, ScrollHandle,
-    SharedString, Stateful, Subscription, Window, div, prelude::*, px, rgb,
+    ClickEvent, Context, Div, DragMoveEvent, ElementId, Entity, FontWeight, Rgba, SharedString,
+    Stateful, Subscription, Window, div, prelude::*, px, rgb,
 };
 use rever_cli_spec::cli_spec::CliCommand;
 use rever_cli_spec::shelf::{SavedRequest, ShelfEndpoint, ShelfRequest, ShelfSite};
 use rever_core::secret_scan::{is_sensitive_header, mask};
 use rever_core::traffic::{StoredRequest, TrafficStore};
 use rever_ui_kit::i18n::Lang;
+use rever_ui_kit::scrollbar::{BAR, Scroll};
 use rever_ui_kit::text_input::TextInput;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 use rever_ui_repeater::{RepeaterPanel, RepeaterRequestSpec, RepeaterSender, RepeaterStore};
 
 use crate::store::ClientStore;
-use crate::x_scrollbar::{BAR_H, Grab, x_scrollbar};
 
 /// Stands in for the CSS `ui-monospace, monospace`.
 const MONO: &str = ".AppleSystemUIFontMonospaced";
@@ -154,10 +154,9 @@ pub struct ClientPanel {
     lang: Lang,
     theme_mode: ThemeMode,
     search: Entity<TextInput>,
-    /// The sideways scroll of the whole page and of the endpoint list, each with where
-    /// its scrollbar is held while dragged.
-    page_scroll: (ScrollHandle, Grab),
-    list_scroll: (ScrollHandle, Grab),
+    /// The sideways scroll of the whole page and the scroll of the endpoint list.
+    page_scroll: Scroll,
+    list_scroll: Scroll,
     /// The editor holds a request built from the structure: the picked endpoint's
     /// captured call is no longer in the capture.
     skeleton: bool,
@@ -376,13 +375,6 @@ impl ClientPanel {
         .on_drag(ColumnDrag(border), |_, _, _, cx| cx.new(|_| gpui::Empty))
         // A press on the strip is not a click on the row under it.
         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
-    }
-
-    fn thumb_color(theme: &Theme) -> Rgba {
-        Rgba {
-            a: 0.45,
-            ..theme.text_dim
-        }
     }
 
     /// A list column. Its width is the basis and not a fixed width: in a row that got
@@ -831,14 +823,14 @@ impl ClientPanel {
                             // column. A row of items kept at the top, so the list inside is as
                             // tall and as wide as its rows and not as the column.
                             .overflow_scroll()
-                            .track_scroll(&self.list_scroll.0)
+                            .track_scroll(&self.list_scroll.handle)
                             .flex()
                             .items_start()
                             .child(
                                 div()
                                     .flex_none()
                                     .min_w_full()
-                                    .pb(px(BAR_H))
+                                    .pb(px(BAR))
                                     .when(groups.is_empty(), |list| {
                                         list.child(Self::note(
                                             "client-no-match",
@@ -858,11 +850,8 @@ impl ClientPanel {
                                     })),
                             ),
                     )
-                    .child(x_scrollbar(
-                        &self.list_scroll.0,
-                        &self.list_scroll.1,
-                        Self::thumb_color(theme),
-                    )),
+                    .child(self.list_scroll.x_bar(theme))
+                    .child(self.list_scroll.y_bar(theme)),
             )
             .when_some(picked, |column, endpoint| {
                 column.child(self.parameter_table(&endpoint.command, theme))
@@ -944,13 +933,10 @@ impl Render for ClientPanel {
         let mut scroll = clickable("client-page")
             .size_full()
             .overflow_x_scroll()
-            .track_scroll(&self.page_scroll.0);
+            .track_scroll(&self.page_scroll.handle);
         scroll.style().restrict_scroll_to_axis = Some(true);
-        page.child(scroll.child(columns)).child(x_scrollbar(
-            &self.page_scroll.0,
-            &self.page_scroll.1,
-            Self::thumb_color(&theme),
-        ))
+        page.child(scroll.child(columns))
+            .child(self.page_scroll.x_bar(&theme))
     }
 }
 
@@ -1626,7 +1612,7 @@ mod tests {
         let row = stage.cx.debug_bounds("client-endpoint-post-users").unwrap();
         assert!(row.right() > list.right());
         // The thumb starts at the left end of the bar along the bottom of the list.
-        let from = gpui::point(list.left() + px(6.0), list.bottom() - px(BAR_H / 2.0));
+        let from = gpui::point(list.left() + px(6.0), list.bottom() - px(BAR / 2.0));
         let (button, none) = (gpui::MouseButton::Left, Modifiers::default());
         stage.cx.simulate_mouse_down(from, button, none);
         for dx in [20.0, 400.0] {

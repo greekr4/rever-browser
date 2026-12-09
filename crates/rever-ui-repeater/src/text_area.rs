@@ -926,11 +926,12 @@ impl Element for TextElement {
 
         let rows = std::mem::take(&mut prepaint.rows);
         let (content_height, is_placeholder) = (prepaint.content_height, prepaint.is_placeholder);
-        self.input.update(cx, |input, cx| {
-            // A parent that sizes the field by its text has to lay out again.
-            if input.content_height != content_height {
-                cx.notify();
-            }
+        let resized = self.input.update(cx, |input, _| {
+            // The parent has to lay out again only when the text stops fitting the
+            // field or leaves room in a field it filled.
+            let resized = input.content_height != content_height
+                && (content_height > bounds.size.height
+                    || input.content_height >= bounds.size.height);
             // The placeholder's lines are not the text's: nothing to hit-test against.
             input.last_lines = if is_placeholder { Vec::new() } else { lines };
             input.last_rows = rows;
@@ -941,7 +942,14 @@ impl Element for TextElement {
             input.scroll_y = scroll_y;
             input.scroll_x = scroll_x;
             input.reveal_cursor = false;
+            resized
         });
+        if resized {
+            // A notify from inside a paint is dropped: it is sent once the frame is
+            // done.
+            let input = self.input.clone();
+            cx.defer(move |cx| input.update(cx, |_, cx| cx.notify()));
+        }
     }
 }
 
