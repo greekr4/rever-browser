@@ -249,7 +249,7 @@ impl ClientPanel {
         cx.notify();
     }
 
-    /// "Save to shelf": keeps the request now in the editor, values included.
+    /// "Save request": keeps the request now in the editor, values included.
     fn save(&mut self, cx: &mut Context<Self>) {
         let Some(request) = self.editor_store.read(cx).active().map(shelf_request) else {
             return;
