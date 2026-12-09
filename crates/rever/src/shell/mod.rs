@@ -34,7 +34,7 @@ use rever_ui_kit::theme::Theme;
 
 pub(crate) use self::chat::{CHAT_MIN_WIDTH, CHAT_WIDTH};
 use self::chat::{CHAT_SLIDE, chat_panel_width, slide_width};
-use crate::app::{Browser, Layout};
+use crate::app::{Browser, Layout, TabKind};
 
 /// The bookmark star of App.tsx's address bar.
 const STAR: &str = "12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2";
@@ -275,8 +275,10 @@ impl Render for Browser {
         // A panel that is sliding shut is drawn until it is gone.
         let shown_panel = self.panel_last.filter(|_| panel_height > 0.0);
         // The box App.tsx positions the bottom panel and the chip bar in.
-        let page = self.page(&theme, cx);
-        let page = self.under_client_page(page, &theme, cx);
+        let page = match self.tabs[self.active].kind {
+            TabKind::Web => self.page(&theme, cx),
+            TabKind::Client => self.client_page(&theme),
+        };
         let panel = shown_panel.map(|panel| self.panel(panel, &theme, cx).into_any_element());
         let chip_bar = self.chip_bar(&theme, cx).into_any_element();
         let page_box = panel_column(

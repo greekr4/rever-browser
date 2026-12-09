@@ -9,7 +9,7 @@ use gpui::{
 use rever_ui_kit::theme::Theme;
 
 use super::{icon, icon_button};
-use crate::app::{Browser, Layout};
+use crate::app::{Browser, Layout, TabKind};
 use crate::engine::TabId;
 use crate::memory::{megabytes, page_bytes};
 
@@ -397,6 +397,7 @@ impl Browser {
             })
             .child(match tab.favicon.clone() {
                 Some(favicon) => img(favicon).size(px(16.0)).flex_none().into_any_element(),
+                None if tab.kind == TabKind::Client => icon("client", 16.0, dim).into_any_element(),
                 None => icon("globe", 16.0, dim).into_any_element(),
             })
             // The title, unless the tab is too narrow and shows its favicon only.

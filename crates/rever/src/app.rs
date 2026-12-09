@@ -688,8 +688,19 @@ impl PageFrame {
     }
 }
 
+/// What a tab shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TabKind {
+    /// A web page, drawn by the engine.
+    Web,
+    /// The Client shelf, drawn by the app. It has no page in the engine and no
+    /// address, so the engine calls and the saved session pass it by.
+    Client,
+}
+
 pub(crate) struct Tab {
     pub id: TabId,
+    pub kind: TabKind,
     /// The space whose tab strip holds this tab.
     pub space: SpaceId,
     pub title: SharedString,
@@ -711,6 +722,7 @@ impl Tab {
     fn new(id: TabId, space: SpaceId, url: String, title: SharedString) -> Self {
         Self {
             id,
+            kind: TabKind::Web,
             space,
             title,
             url,
@@ -721,6 +733,65 @@ impl Tab {
             agent_acted: None,
         }
     }
+
+    /// The Client tab. `id` is a reserved one that never gets a page.
+    fn client(id: TabId, space: SpaceId) -> Self {
+        Self {
+            kind: TabKind::Client,
+            ..Self::new(id, space, String::new(), "Client".into())
+        }
+    }
+
+    /// No page in the engine: asleep, or a tab the app draws itself. There is nothing
+    /// to paint, measure or put to sleep.
+    fn dormant(&self) -> bool {
+        self.asleep || self.kind != TabKind::Web
+    }
+
+    /// An address was typed on a tab the app draws: it becomes a page tab that is
+    /// asleep, so waking it opens `url`.
+    fn become_page(&mut self, url: &Url) {
+        self.kind = TabKind::Web;
+        self.url = url.to_string();
+        self.title = "".into();
+        self.asleep = true;
+    }
+}
+
+/// The page tab in front: the shown tab, or under a tab the app draws the page tab
+/// that was used last.
+fn front_web_tab(tabs: &[Tab], active: usize) -> Option<usize> {
+    let web = |index: &usize| tabs[*index].kind == TabKind::Web;
+    Some(active)
+        .filter(|index| *index < tabs.len())
+        .filter(web)
+        .or_else(|| {
+            (0..tabs.len())
+                .filter(web)
+                .max_by_key(|index| tabs[*index].used)
+        })
+}
+
+/// The open page tabs as the next start reads them. A tab the app draws is left out:
+/// it has no address to open again.
+fn session_json(tabs: &[Tab], active: usize) -> String {
+    let saved: Vec<SessionTab> = tabs
+        .iter()
+        .filter(|tab| tab.kind == TabKind::Web)
+        .map(|tab| SessionTab {
+            id: tab.id.0.to_string(),
+            url: tab.url.clone(),
+            title: tab.title.to_string(),
+            web_contents_id: None,
+            initial_url: String::new(),
+            proxy: None,
+            partition: None,
+            profile_id: None,
+        })
+        .collect();
+    let shown =
+        front_web_tab(tabs, active).map_or(String::new(), |index| tabs[index].id.0.to_string());
+    serialize_tabs(&saved, &shown)
 }
 
 pub(crate) struct ChatLine {
@@ -1335,8 +1406,8 @@ pub(crate) struct Browser {
     pub space: SpaceId,
     next_space: u32,
     saved_spaces: String,
-    /// The Client page is open: the shelf drawn over the whole page area.
-    pub client_open: bool,
+    /// The Client tab was asked for where no window was at hand: the pump opens it.
+    client_tab_due: bool,
     /// The grid view is open: every space as a tile, in place of the page.
     pub spaces_open: bool,
     pub spaces_focus: FocusHandle,
@@ -2131,7 +2202,7 @@ impl Browser {
             space,
             next_space,
             saved_spaces: String::new(),
-            client_open: false,
+            client_tab_due: false,
             spaces_open: false,
             spaces_focus: cx.focus_handle(),
             spaces_zoom: None,
@@ -2380,7 +2451,7 @@ impl Browser {
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             if !sleeps(
                 index == active,
-                tab.asleep,
+                tab.dormant(),
                 tab.used.elapsed(),
                 working,
                 after,
@@ -2431,7 +2502,7 @@ impl Browser {
             .iter()
             .map(|tab| TabState {
                 shown: tab.id == shown,
-                asleep: tab.asleep,
+                asleep: tab.dormant(),
                 agent: self.agent_on(tab),
                 idle: tab.used.elapsed(),
             })
@@ -2651,8 +2722,10 @@ impl Browser {
                 .update(cx, |panel, cx| panel.refresh(cx));
             self.views.apimap.update(cx, |panel, cx| panel.refresh(cx));
             self.views.wasm.update(cx, |panel, cx| panel.refresh(cx));
-            // The Client shelf collects while its page is closed too.
-            let page_url = self.tabs[self.active].url.clone();
+            // The Client shelf collects while its tab is closed too. On the Client tab
+            // the page in front is the one that was used last.
+            let page_url = front_web_tab(&self.tabs, self.active)
+                .map_or(String::new(), |index| self.tabs[index].url.clone());
             self.views
                 .client
                 .update(cx, |panel, cx| panel.refresh(&page_url, cx));
@@ -2668,6 +2741,12 @@ impl Browser {
                 store.reload();
                 cx.notify();
             });
+        }
+        if self.client_tab_due {
+            self.client_tab_due = false;
+            self.show_client_tab(window, cx);
+            // As below: a notify from here does not by itself schedule a frame.
+            window.refresh();
         }
         if self.scan_spaces_due && !self.spaces_open {
             self.scan_spaces_due = false;
@@ -2769,9 +2848,17 @@ impl Browser {
         let Ok(url) = Url::parse(&normalize_address(input)) else {
             return;
         };
-        self.engine.load(self.active_id(), url);
-        // The address bar leads to a page, so the page is what shows.
-        self.client_open = false;
+        if self.tabs[self.active].kind == TabKind::Web {
+            self.engine.load(self.active_id(), url);
+        } else {
+            // An address typed on the Client tab turns that tab into the page.
+            self.tabs[self.active].become_page(&url);
+            self.wake_tab(self.active);
+            // The page was not drawn under the Client tab: its area is measured again.
+            self.page_bounds.set(Bounds::default());
+            self.update_painting();
+            self.save_session();
+        }
         cx.notify();
     }
 
@@ -2848,8 +2935,6 @@ impl Browser {
         if index >= self.tabs.len() {
             return;
         }
-        // Picking a tab shows its page, as it would from any other page.
-        self.client_open = false;
         // The tab being left is idle from now on. When it was just closed there is
         // none: `active` still names its place, which may be past the end.
         if let Some(left) = self.tabs.get_mut(self.active) {
@@ -2865,6 +2950,10 @@ impl Browser {
             entry.shown = Some(shown);
         }
         self.wake_tab(index);
+        if self.tabs[index].kind != TabKind::Web {
+            // Keys go to the tab the app draws, not to the page that was shown.
+            window.focus(&self.root_focus);
+        }
         let url = self.tabs[index].url.clone();
         self.views
             .address
@@ -2880,21 +2969,7 @@ impl Browser {
 
     /// Remember the open tabs for the next start. Written only when they changed.
     fn save_session(&mut self) {
-        let tabs: Vec<SessionTab> = self
-            .tabs
-            .iter()
-            .map(|tab| SessionTab {
-                id: tab.id.0.to_string(),
-                url: tab.url.clone(),
-                title: tab.title.to_string(),
-                web_contents_id: None,
-                initial_url: String::new(),
-                proxy: None,
-                partition: None,
-                profile_id: None,
-            })
-            .collect();
-        let saved = serialize_tabs(&tabs, &self.active_id().0.to_string());
+        let saved = session_json(&self.tabs, self.active);
         if saved != self.saved_session {
             if let Err(error) = self.stores.storage.set(TABS_KEY, &saved) {
                 eprintln!("rever: the open tabs were not saved: {error}");
@@ -3402,18 +3477,25 @@ impl Browser {
         }
     }
 
-    /// Show the Client page over the page area. The page under it keeps its size and
-    /// keeps running, so its API calls still reach the shelf.
+    /// Open the Client tab. The menu and the palette have no window at hand, so the
+    /// pump does it (as it opens the grid view for a scan).
     pub(crate) fn open_client(&mut self, cx: &mut Context<Self>) {
-        self.client_open = true;
-        // Keys go to the Client page from now on, not to the page it covers.
-        self.pending_focus = Some(self.root_focus.clone());
+        self.client_tab_due = true;
+        let _ = self.wake.unbounded_send(());
         cx.notify();
     }
 
-    pub(crate) fn close_client(&mut self, cx: &mut Context<Self>) {
-        self.client_open = false;
-        cx.notify();
+    /// Show the Client tab: the one that is open, in whichever space, or a new one at
+    /// the end of this space's tabs. The pages keep running in their own tabs, so
+    /// their API calls still reach the shelf.
+    fn show_client_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.tabs.iter().position(|tab| tab.kind == TabKind::Client);
+        let index = open.unwrap_or_else(|| {
+            self.tabs
+                .push(Tab::client(self.engine.reserve(), self.space));
+            self.tabs.len() - 1
+        });
+        self.select_tab(index, window, cx);
     }
 
     /// Open the Decoder popover, seeded from the clipboard so a copied value (the
@@ -5907,6 +5989,76 @@ mod tests {
     use super::*;
 
     const LONG: Duration = Duration::from_secs(3600);
+
+    fn web_tab(id: u32, url: &str) -> Tab {
+        Tab::new(TabId(id), SpaceId(1), url.to_owned(), "".into())
+    }
+
+    /// A page tab, the Client tab, a page tab: the first page tab was used last.
+    fn tabs_around_the_client_tab() -> Vec<Tab> {
+        let mut tabs = vec![
+            web_tab(1, "https://a.test/"),
+            Tab::client(TabId(2), SpaceId(1)),
+            web_tab(3, "https://b.test/"),
+        ];
+        tabs[0].used += Duration::from_secs(5);
+        tabs
+    }
+
+    #[test]
+    fn client_tab_has_no_page_to_wake_paint_or_put_to_sleep() {
+        let tab = Tab::client(TabId(7), SpaceId(1));
+        assert_eq!(
+            (tab.kind, tab.url.as_str(), tab.title.as_ref()),
+            (TabKind::Client, "", "Client")
+        );
+        // Not asleep (a sleeping tab is drawn faint and woken when picked), yet it is
+        // skipped wherever a page is closed, painted or measured.
+        assert!(!tab.asleep);
+        assert!(tab.dormant());
+        assert!(!sleeps(
+            false,
+            tab.dormant(),
+            LONG,
+            false,
+            Duration::from_secs(1)
+        ));
+        assert!(!web_tab(1, "https://a.test/").dormant());
+    }
+
+    #[test]
+    fn client_tab_is_left_out_of_the_saved_session() {
+        let tabs = tabs_around_the_client_tab();
+        // The Client tab is the one shown when the session is saved.
+        let saved = session_json(&tabs, 1);
+        let (pages, active) = start_pages(None, Some(&saved));
+        let urls: Vec<&str> = pages.iter().map(|(url, _)| url.as_str()).collect();
+        assert_eq!(urls, ["https://a.test/", "https://b.test/"]);
+        // The next start shows the page that was in front of it.
+        assert_eq!(active, 0);
+        let saved = session_json(&tabs, 2);
+        assert_eq!(start_pages(None, Some(&saved)).1, 1);
+    }
+
+    #[test]
+    fn page_in_front_is_the_shown_page_or_the_one_used_last() {
+        let tabs = tabs_around_the_client_tab();
+        assert_eq!(front_web_tab(&tabs, 2), Some(2));
+        assert_eq!(front_web_tab(&tabs, 1), Some(0));
+        assert_eq!(front_web_tab(&[Tab::client(TabId(1), SpaceId(1))], 0), None);
+    }
+
+    #[test]
+    fn address_typed_on_the_client_tab_turns_it_into_a_page_tab() {
+        let mut tab = Tab::client(TabId(7), SpaceId(1));
+        tab.become_page(&Url::parse("https://a.test/x").unwrap());
+        assert_eq!(
+            (tab.kind, tab.url.as_str(), tab.title.as_ref()),
+            (TabKind::Web, "https://a.test/x", "")
+        );
+        // Asleep, so that waking it opens the page.
+        assert!(tab.asleep);
+    }
 
     fn queue_of(texts: &[&str]) -> (Vec<QueuedMessage>, u64) {
         let mut queue = Vec::new();
