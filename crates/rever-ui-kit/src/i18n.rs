@@ -249,7 +249,6 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "Predictability: high",
         "예측 가능성 높음",
     ),
-    ("spaces.agent", "Agent working", "에이전트 작업 중"),
     ("spaces.count", "{n} Spaces", "스페이스 {n}개"),
     ("spaces.stop", "Stop", "중지"),
     ("spaces.tabs", "{n} tabs", "탭 {n}개"),
