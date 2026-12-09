@@ -400,10 +400,15 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
         let mut added = 0usize;
         for item in items {
             let origin = canonical_origin_key(origin_of(Some(&item.url)).as_deref());
+            let url = mask_pii(&item.url);
             let exists = findings.iter().any(|f| {
                 f.0.get("machineCheck").and_then(Value::as_str) == Some(item.check.as_str())
                     && f.0.get("category").and_then(Value::as_str) == Some(item.category.as_str())
                     && canonical_origin_key(f.0.get("origin").and_then(Value::as_str)) == origin
+                    // Two rows with no origin are not one site: a legacy origin-less
+                    // row once swallowed every later site's firing of the same check.
+                    && (origin.is_some()
+                        || f.0.get("url").and_then(Value::as_str) == Some(url.as_str()))
             });
             if exists {
                 continue;
@@ -414,7 +419,7 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
             f.insert("severity".into(), json!(item.severity));
             f.insert("category".into(), json!(item.category));
             f.insert("body".into(), json!(mask_pii(&item.body)));
-            f.insert("url".into(), json!(mask_pii(&item.url)));
+            f.insert("url".into(), json!(url));
             f.insert("evidenceIds".into(), json!([]));
             f.insert(
                 "status".into(),
@@ -1375,6 +1380,43 @@ mod tests {
     // A machine check that fired must persist as a candidate without a model
     // session, and persisting the same firing again must not duplicate it — the
     // deterministic result survives a 240s worker kill without flooding the store.
+    // A legacy websocket row stored with no origin (ws:// URLs had none) must not
+    // swallow another site's websocket firing, and that firing must land on its
+    // own site so the scan's scoped report shows it.
+    #[tokio::test]
+    async fn origin_less_legacy_row_does_not_swallow_another_sites_machine_finding() {
+        let dir = TempDir::new();
+        let legacy = json!([{
+            "id": "legacy-ws",
+            "title": "Machine probe candidate: websocket (GET /ws)",
+            "severity": "medium",
+            "category": "vuln",
+            "body": "legacy",
+            "url": "ws://127.0.0.1:8099/ws",
+            "evidenceIds": [],
+            "status": "candidate",
+            "machineCheck": "websocket",
+            "tags": ["machine-probe", "websocket"],
+            "createdAt": 1
+        }]);
+        std::fs::write(dir.path().join(STORE_FILE), legacy.to_string()).unwrap();
+        let ctx = dir.ctx(Some("http://localhost:8080/"));
+        let hmr = MachineFinding {
+            url: "ws://localhost:8080/_next/webpack-hmr".to_owned(),
+            title: "Machine probe fired: websocket (GET /_next/webpack-hmr)".to_owned(),
+            body: "Deterministic machine probe websocket fired with vulnerable=true.".to_owned(),
+            category: "vuln".to_owned(),
+            severity: "medium".to_owned(),
+            check: "websocket".to_owned(),
+            tags: vec!["machine-probe".to_owned(), "websocket".to_owned()],
+            confirmed: false,
+        };
+
+        assert_eq!(persist_machine_findings(&ctx, vec![hmr]), 1);
+        let report = export_findings(&ctx, Some("http://localhost:8080/"), None, false).unwrap();
+        assert!(report.contains("webpack-hmr"), "{report}");
+    }
+
     #[tokio::test]
     async fn machine_findings_persist_once_and_are_idempotent() {
         let dir = TempDir::new();

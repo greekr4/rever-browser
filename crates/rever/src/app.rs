@@ -5073,10 +5073,11 @@ impl Browser {
                 // Deterministic machine-probe hits persist to the same store as
                 // finding_add (atomic rename), idempotently, with no model session.
                 crate::scan::ScanAction::PersistFindings(items) => {
-                    rever_tools_redteam::findings::persist_machine_findings(
+                    let added = rever_tools_redteam::findings::persist_machine_findings(
                         &self.tool_context,
                         items,
                     );
+                    scan.machine_findings_saved(added);
                 }
                 // The probes are tool calls; a thread runs them and the outcomes
                 // wake the scan.
