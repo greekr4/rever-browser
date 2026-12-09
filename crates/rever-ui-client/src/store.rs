@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 
 use rever_cli_spec::cli_spec::CapturedCall;
-use rever_cli_spec::shelf::{Shelf, ShelfEndpoint, ShelfSite};
+use rever_cli_spec::shelf::{SavedRequest, Shelf, ShelfEndpoint, ShelfRequest, ShelfSite};
 use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
 
 use crate::shelf_files::ShelfFiles;
@@ -53,6 +53,9 @@ pub struct ClientStore {
     site: Option<String>,
     /// Command name of the endpoint the user picked in that site.
     endpoint: Option<String>,
+    /// Id of the saved request the user picked in that site. An endpoint and a saved
+    /// request are never picked together.
+    saved: Option<String>,
 }
 
 impl ClientStore {
@@ -96,6 +99,7 @@ impl ClientStore {
         if self.site.as_deref() != Some(base_url) {
             self.site = Some(base_url.to_owned());
             self.endpoint = None;
+            self.saved = None;
         }
     }
 
@@ -113,6 +117,64 @@ impl ClientStore {
         // The list's first site shows without a pick: picking in it picks the site too.
         self.site = self.current_site().map(|site| site.base_url.clone());
         self.endpoint = Some(name.to_owned());
+        self.saved = None;
+    }
+
+    /// The picked saved request, while the site in view still has it.
+    pub fn selected_saved(&self) -> Option<&SavedRequest> {
+        let id = self.saved.as_deref()?;
+        self.current_site()?
+            .saved
+            .iter()
+            .find(|saved| saved.id == id)
+    }
+
+    /// Picks a saved request of the site in view by its id.
+    pub fn select_saved(&mut self, id: &str) {
+        self.site = self.current_site().map(|site| site.base_url.clone());
+        self.saved = Some(id.to_owned());
+        self.endpoint = None;
+    }
+
+    /// Writes the site's file, or deletes it when the shelf no longer has the site.
+    fn write(&self, base_url: &str) -> Result<(), String> {
+        let Some(files) = &self.files else {
+            return Ok(());
+        };
+        match self.shelf.site(base_url) {
+            Some(site) => files.save(site),
+            None => files.remove(base_url),
+        }
+        .map_err(|error| error.to_string())
+    }
+
+    /// Keeps `request` with its header and body values in the site of its URL and
+    /// brings that site into view. This is the one place values reach the disk, and
+    /// only on the user's Save. `Err` says why it was not saved: the list then does
+    /// not show it either.
+    pub fn save_request(&mut self, request: ShelfRequest, now: u64) -> Result<String, String> {
+        let endpoint = self
+            .selected_endpoint()
+            .map(|endpoint| endpoint.command.name.clone())
+            .or_else(|| self.selected_saved()?.endpoint.clone());
+        let (base_url, id) = self.shelf.save_request(request, endpoint.as_deref(), now)?;
+        if let Err(error) = self.write(&base_url) {
+            // Memory and disk agree: what was not written is not listed as saved.
+            self.shelf.remove_saved(&base_url, &id);
+            return Err(error);
+        }
+        if self.current_site().map(|site| site.base_url.as_str()) != Some(&base_url) {
+            self.select_site(&base_url);
+        }
+        Ok(id)
+    }
+
+    /// Deletes a saved request, from the file too.
+    pub fn remove_saved(&mut self, base_url: &str, id: &str) -> Result<(), String> {
+        if !self.shelf.remove_saved(base_url, id) {
+            return Ok(());
+        }
+        self.write(base_url)
     }
 
     /// The answered API calls of the capture this store has not handed out before.
@@ -298,6 +360,137 @@ pub(crate) mod tests {
         assert_eq!(store.selected_endpoint().unwrap().command.path, "/y");
         store.select_site("https://b.test");
         assert!(store.selected_endpoint().is_none());
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rever-ui-client-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn request(url: &str) -> ShelfRequest {
+        ShelfRequest {
+            url: url.to_owned(),
+            method: "GET".to_owned(),
+            headers: [("Authorization".to_owned(), "Bearer t0ken".to_owned())]
+                .into_iter()
+                .collect(),
+            body: None,
+        }
+    }
+
+    #[test]
+    fn saved_request_is_on_disk_with_its_values_and_comes_back() {
+        let dir = temp_dir("saved");
+        let traffic = capture(vec![answered(
+            "1",
+            "GET",
+            "https://api.test/users/1",
+            "XHR",
+        )]);
+        let mut store = ClientStore::new(Some(ShelfFiles::new(&dir)));
+        store.ingest(&traffic, 5_000);
+        // Before a save the file holds the structure only.
+        let file = dir.join("https_api.test.json");
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("t0ken"));
+
+        store.select_endpoint("get-users-id0");
+        let id = store
+            .save_request(request("https://api.test/users/9"), 6_000)
+            .unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("t0ken"));
+
+        let reloaded = ClientStore::new(Some(ShelfFiles::new(&dir)));
+        let saved = &reloaded.shelf().sites()[0].saved[0];
+        assert_eq!(
+            (
+                saved.id.as_str(),
+                saved.name.as_str(),
+                saved.endpoint.as_deref(),
+                saved
+                    .request
+                    .headers
+                    .get("Authorization")
+                    .map(String::as_str),
+            ),
+            (
+                id.as_str(),
+                "GET /users/9",
+                Some("get-users-id0"),
+                Some("Bearer t0ken"),
+            )
+        );
+    }
+
+    #[test]
+    fn saving_for_another_origin_brings_that_site_into_view() {
+        let traffic = capture(vec![answered(
+            "1",
+            "GET",
+            "https://api.test/users/1",
+            "XHR",
+        )]);
+        let mut store = ClientStore::new(None);
+        store.ingest(&traffic, 5_000);
+        store
+            .save_request(request("https://other.test/x"), 6_000)
+            .unwrap();
+        assert_eq!(store.current_site().unwrap().title, "other.test");
+    }
+
+    #[test]
+    fn request_that_could_not_be_written_is_not_listed_as_saved() {
+        let dir = temp_dir("save-fails");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The site's file does not read, so the store refuses to write over it.
+        std::fs::write(dir.join("https_api.test.json"), "{ not json").unwrap();
+        let mut store = ClientStore::new(Some(ShelfFiles::new(&dir)));
+        assert!(
+            store
+                .save_request(request("https://api.test/x"), 6_000)
+                .is_err()
+        );
+        assert!(store.shelf().sites().is_empty());
+        assert!(store.save_request(request("not a url"), 6_000).is_err());
+    }
+
+    #[test]
+    fn removed_saved_request_leaves_the_file_and_an_emptied_site_loses_its_file() {
+        let dir = temp_dir("remove-saved");
+        let mut store = ClientStore::new(Some(ShelfFiles::new(&dir)));
+        let id = store
+            .save_request(request("https://bare.test/x"), 6_000)
+            .unwrap();
+        let file = dir.join("https_bare.test.json");
+        assert!(file.exists());
+        store.select_saved(&id);
+        assert!(store.selected_saved().is_some());
+        store.remove_saved("https://bare.test", &id).unwrap();
+        assert!(!file.exists());
+        assert!(store.selected_saved().is_none());
+    }
+
+    #[test]
+    fn picking_a_saved_request_drops_the_picked_endpoint_and_the_other_way_round() {
+        let traffic = capture(vec![answered(
+            "1",
+            "GET",
+            "https://api.test/users/1",
+            "XHR",
+        )]);
+        let mut store = ClientStore::new(None);
+        store.ingest(&traffic, 5_000);
+        store.select_endpoint("get-users-id0");
+        let id = store
+            .save_request(request("https://api.test/users/9"), 6_000)
+            .unwrap();
+        store.select_saved(&id);
+        assert!(store.selected_endpoint().is_none());
+        store.select_endpoint("get-users-id0");
+        assert!(store.selected_saved().is_none());
     }
 
     #[test]
