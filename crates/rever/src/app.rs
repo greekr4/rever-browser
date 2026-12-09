@@ -2295,7 +2295,12 @@ impl Browser {
             composing: None,
             preedit: Default::default(),
             closed_tabs: Vec::new(),
-            chat_scroll: gpui::ScrollHandle::new(),
+            chat_scroll: {
+                // The conversation that came back is shown from its newest line.
+                let scroll = gpui::ScrollHandle::new();
+                scroll.scroll_to_bottom();
+                scroll
+            },
             model_picker,
             scan_model_picker,
             redteam_model: None,
@@ -5302,6 +5307,11 @@ impl Browser {
         self.chat_collapsed = !self.chat_collapsed;
         self.chat_expanded = false;
         self.chat_slide = Some((Instant::now(), self.chat_drawn));
+        // A folded panel is drawn with no width and loses its place in the
+        // conversation: it opens on the newest line, not on the first.
+        if !self.chat_collapsed {
+            self.chat_scroll.scroll_to_bottom();
+        }
         let storage = self.stores.storage.as_ref();
         if let Err(error) = self
             .chat_collapsed_store
@@ -5320,6 +5330,7 @@ impl Browser {
             let _ = self
                 .chat_collapsed_store
                 .set_collapsed(self.stores.storage.as_ref(), false);
+            self.chat_scroll.scroll_to_bottom();
         }
         cx.notify();
     }
