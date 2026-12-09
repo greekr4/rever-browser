@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, MouseButton, MouseDownEvent,
-    Rgba, SharedString, Subscription, Window, deferred, div, prelude::*, px, relative,
+    AnyElement, App, ClickEvent, Context, Div, DragMoveEvent, Entity, FontWeight, MouseButton,
+    MouseDownEvent, Rgba, SharedString, Subscription, Window, deferred, div, prelude::*, px,
+    relative,
 };
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
@@ -171,6 +172,20 @@ struct HeaderRow {
     key: Entity<TextArea>,
     value: Entity<TextArea>,
     _subscriptions: [Subscription; 2],
+}
+
+/// The narrowest the border can be dragged to leave the request or the response.
+const MIN_PANE_W: f32 = 200.0;
+/// The strip over the border between the two that takes the drag.
+const HANDLE_W: f32 = 6.0;
+
+/// What the dragged border between the request and the response carries.
+struct PaneDrag;
+
+/// The request column's width once the border is dragged to `x`, measured from the
+/// left edge of a row that is `row` wide.
+fn dragged_request_width(x: f32, row: f32) -> f32 {
+    x.clamp(MIN_PANE_W, (row - MIN_PANE_W).max(MIN_PANE_W))
 }
 
 pub struct RepeaterPanel {
@@ -890,14 +905,41 @@ impl Render for RepeaterPanel {
                 empty(self.lang.t("repeater.empty"), &t).debug_selector(|| "repeater-empty".into()),
             );
         };
+        let request_width = store.request_width();
+        // The strip over the border: on the request's edge once dragged, else mid-row.
+        let handle = clickable("repeater-resize")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(HANDLE_W))
+            .map(|handle| match request_width {
+                Some(width) => handle.left(px(width - HANDLE_W / 2.0)),
+                None => handle.left(relative(0.5)).ml(px(-HANDLE_W / 2.0)),
+            })
+            .cursor_col_resize()
+            .hover(|style| style.bg(gpui::rgba(0x4a8fff66)))
+            .on_drag(PaneDrag, |_, _, _, cx| cx.new(|_| gpui::Empty));
         root.child(self.toolbar(store, &t, cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
+                    .relative()
                     .flex()
-                    .child(self.request_editor(active, &t, cx))
-                    .child(self.response_viewer(store, &t, cx)),
+                    .on_drag_move(cx.listener(|this, event: &DragMoveEvent<PaneDrag>, _, cx| {
+                        let x = f32::from(event.event.position.x - event.bounds.left());
+                        let width = dragged_request_width(x, f32::from(event.bounds.size.width));
+                        this.store.update(cx, |store, cx| {
+                            store.set_request_width(width);
+                            cx.notify();
+                        });
+                    }))
+                    .child(
+                        self.request_editor(active, &t, cx)
+                            .when_some(request_width, |pane, width| pane.flex_none().w(px(width))),
+                    )
+                    .child(self.response_viewer(store, &t, cx))
+                    .child(handle),
             )
             .when(!store.history().is_empty(), |root| {
                 root.child(self.history_strip(store.history(), &t, cx))
@@ -1235,6 +1277,48 @@ mod tests {
             stage.load();
         }
         stage
+    }
+
+    #[test]
+    fn dragged_border_leaves_both_columns_their_least_width() {
+        assert_eq!(dragged_request_width(450.0, 1000.0), 450.0);
+        assert_eq!(dragged_request_width(20.0, 1000.0), MIN_PANE_W);
+        assert_eq!(dragged_request_width(990.0, 1000.0), 1000.0 - MIN_PANE_W);
+        // A row too narrow for two columns keeps the request at its least width.
+        assert_eq!(dragged_request_width(150.0, 300.0), MIN_PANE_W);
+    }
+
+    #[gpui::test]
+    fn dragging_the_border_resizes_request_and_response(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        let width = |stage: &mut Stage<'_>| {
+            stage
+                .store
+                .read_with(stage.cx, |store, _| store.request_width())
+        };
+        // Not dragged yet: the two columns share the row.
+        assert_eq!(width(&mut stage), None);
+        let from = stage
+            .cx
+            .debug_bounds("repeater-resize")
+            .expect("the border handle")
+            .center();
+        let (left, none) = (MouseButton::Left, Modifiers::default());
+        stage.cx.simulate_mouse_down(from, left, none);
+        // The first move starts the drag; the next one is the drag.
+        for step in [-50.0, -100.0] {
+            let to = gpui::point(from.x + px(step), from.y);
+            stage.cx.simulate_mouse_move(to, left, none);
+            stage.cx.run_until_parked();
+        }
+        let to = gpui::point(from.x - px(100.0), from.y);
+        stage.cx.simulate_mouse_up(to, left, none);
+        stage.cx.run_until_parked();
+        let dragged = width(&mut stage).expect("the dragged width");
+        assert!(
+            (dragged - (f32::from(from.x) - 100.0)).abs() < 0.5,
+            "{dragged}"
+        );
     }
 
     #[gpui::test]

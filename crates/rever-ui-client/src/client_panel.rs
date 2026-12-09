@@ -1,19 +1,22 @@
-//! The Client shelf panel: the sites on the left, the endpoints of the site in view in
-//! the middle, and on the right the repeater's editor, which sends through the host's
-//! native transport instead of the page's `fetch`.
+//! The Client shelf panel: the sites and the saved requests on the left, the endpoints
+//! of the site in view in the middle, and on the right the repeater's editor, which
+//! sends through the host's native transport instead of the page's `fetch`.
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, Div, ElementId, Entity, FontWeight, Rgba, SharedString, Stateful,
-    Subscription, Window, div, prelude::*, px, rgb,
+    ClickEvent, Context, Div, DragMoveEvent, ElementId, Entity, FontWeight, Rgba, SharedString,
+    Stateful, Subscription, Window, div, prelude::*, px, rgb,
 };
-use rever_cli_spec::shelf::{ShelfEndpoint, ShelfSite};
+use rever_cli_spec::cli_spec::CliCommand;
+use rever_cli_spec::shelf::{SavedRequest, ShelfEndpoint, ShelfRequest, ShelfSite};
+use rever_core::secret_scan::{is_sensitive_header, mask};
 use rever_core::traffic::{StoredRequest, TrafficStore};
 use rever_ui_kit::i18n::Lang;
+use rever_ui_kit::text_input::TextInput;
 use rever_ui_kit::theme::{Theme, ThemeMode};
-use rever_ui_repeater::{RepeaterPanel, RepeaterSender, RepeaterStore};
+use rever_ui_repeater::{RepeaterPanel, RepeaterRequestSpec, RepeaterSender, RepeaterStore};
 
 use crate::store::ClientStore;
 
@@ -24,6 +27,42 @@ const SANS: &str = ".SystemUIFont";
 const SITES_W: f32 = 200.0;
 const ENDPOINTS_W: f32 = 360.0;
 const METHOD_W: f32 = 52.0;
+/// The tallest the saved list and the parameter table grow before they scroll.
+const SECTION_MAX_H: f32 = 160.0;
+/// The narrowest a border can be dragged to leave a list column and the editor.
+const MIN_COLUMN_W: f32 = 120.0;
+const MIN_EDITOR_W: f32 = 280.0;
+/// The strip over a column border that takes the drag.
+const HANDLE_W: f32 = 6.0;
+
+/// The column border being dragged, named by the column on its left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Border {
+    Sites,
+    Endpoints,
+}
+
+/// What a dragged border carries: which one it is.
+struct ColumnDrag(Border);
+
+/// The widths of the site column and the endpoint column once `border` is dragged to
+/// `x`, measured from the panel's left edge. The other list column keeps its width and
+/// the editor gives or takes the room, down to its least width.
+fn dragged_columns(
+    border: Border,
+    x: f32,
+    (sites, endpoints): (f32, f32),
+    panel: f32,
+) -> (f32, f32) {
+    let within = |width: f32, other: f32| {
+        let most = (panel - other - MIN_EDITOR_W).max(MIN_COLUMN_W);
+        width.clamp(MIN_COLUMN_W, most)
+    };
+    match border {
+        Border::Sites => (within(x, endpoints), endpoints),
+        Border::Endpoints => (sites, within(x - sites, sites)),
+    }
+}
 
 /// What the shelf asks of the app: the transport its editor sends through
 /// ([`RepeaterSender::send_raw`]), which is this process and not the page, so no CORS
@@ -62,6 +101,58 @@ fn clickable(id: impl Into<SharedString>) -> Stateful<Div> {
         .debug_selector(move || selector.to_string())
 }
 
+fn editor_request(request: &ShelfRequest) -> RepeaterRequestSpec {
+    RepeaterRequestSpec {
+        url: request.url.clone(),
+        method: request.method.clone(),
+        headers: request
+            .headers
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+        body: request.body.clone(),
+    }
+}
+
+fn shelf_request(request: &RepeaterRequestSpec) -> ShelfRequest {
+    ShelfRequest {
+        url: request.url.clone(),
+        method: request.method.clone(),
+        headers: request.headers.entries().iter().cloned().collect(),
+        body: request.body.clone(),
+    }
+}
+
+/// The headers of a saved request that carry a credential, with the value masked: the
+/// list shows that a credential is stored, never the credential.
+pub fn masked_credentials(request: &ShelfRequest) -> Vec<String> {
+    request
+        .headers
+        .iter()
+        .filter(|(name, _)| is_sensitive_header(name))
+        .map(|(name, value)| format!("{name}: {}", mask(value)))
+        .collect()
+}
+
+/// The rows of the parameter table: the string key of where a field goes, its name,
+/// its kind, and whether the endpoint needs it.
+fn parameter_rows(command: &CliCommand) -> Vec<(&'static str, &str, String, bool)> {
+    let body = command.body.as_ref();
+    [
+        ("client.in.path", Some(&command.params)),
+        ("client.in.query", Some(&command.query)),
+        ("client.in.body", body.and_then(|body| body.json.as_ref())),
+        ("client.in.body", body.and_then(|body| body.form.as_ref())),
+    ]
+    .into_iter()
+    .flat_map(|(place, fields)| {
+        fields.into_iter().flatten().map(move |(name, param)| {
+            (place, name.as_str(), param.kind.to_string(), param.required)
+        })
+    })
+    .collect()
+}
+
 pub struct ClientPanel {
     store: Entity<ClientStore>,
     editor_store: Entity<RepeaterStore>,
@@ -70,9 +161,13 @@ pub struct ClientPanel {
     host: Arc<dyn ClientHost>,
     lang: Lang,
     theme_mode: ThemeMode,
-    /// The picked endpoint's captured call is no longer in the capture.
-    example_gone: bool,
-    _subscription: Subscription,
+    search: Entity<TextInput>,
+    /// The editor holds a request built from the structure: the picked endpoint's
+    /// captured call is no longer in the capture.
+    skeleton: bool,
+    /// Why the last Save or delete did not reach the disk.
+    notice: Option<String>,
+    _subscriptions: [Subscription; 2],
 }
 
 impl ClientPanel {
@@ -90,7 +185,11 @@ impl ClientPanel {
             let (editor_store, sender) = (editor_store.clone(), host.clone());
             cx.new(|cx| RepeaterPanel::new(editor_store, sender, lang, theme_mode, cx))
         };
-        let subscription = cx.observe(&store, |_, _, cx| cx.notify());
+        let search = cx.new(|cx| TextInput::new(lang.t("client.search"), cx));
+        let subscriptions = [
+            cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.observe(&search, |_, _, cx| cx.notify()),
+        ];
         Self {
             store,
             editor_store,
@@ -99,8 +198,10 @@ impl ClientPanel {
             host,
             lang,
             theme_mode,
-            example_gone: false,
-            _subscription: subscription,
+            search,
+            skeleton: false,
+            notice: None,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -123,26 +224,84 @@ impl ClientPanel {
         });
     }
 
-    /// Picks an endpoint and loads its newest captured call into the editor.
+    /// Picks an endpoint and loads a request for it into the editor: its newest
+    /// captured call, or a skeleton built from the structure when the capture no longer
+    /// holds one (after a restart, or once the call scrolled out).
     fn pick_endpoint(&mut self, name: &str, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| {
             store.select_endpoint(name);
             cx.notify();
         });
-        let example = self
-            .store
-            .read(cx)
-            .selected_endpoint()
-            .and_then(ShelfEndpoint::example_request_id)
-            .and_then(|id| self.example(id));
-        self.example_gone = example.is_none();
+        let (example, skeleton) = {
+            let store = self.store.read(cx);
+            let endpoint = store.selected_endpoint();
+            let example = endpoint
+                .and_then(ShelfEndpoint::example_request_id)
+                .and_then(|id| self.example(id));
+            let skeleton = endpoint.zip(store.current_site()).map(|(endpoint, site)| {
+                let command = &endpoint.command;
+                (
+                    editor_request(&endpoint.skeleton(&site.base_url)),
+                    format!("{} {}", command.method, command.path),
+                )
+            });
+            (example, skeleton)
+        };
+        self.skeleton = example.is_none() && skeleton.is_some();
+        self.notice = None;
         self.editor_store.update(cx, |editor, cx| {
-            match &example {
-                Some(request) => editor.load_from_traffic(&request.request_id, Some(request)),
-                None => editor.clear(),
+            match (example, skeleton) {
+                (Some(request), _) => editor.load_from_traffic(&request.request_id, Some(&request)),
+                (None, Some((request, label))) => editor.load_request(request, &label),
+                (None, None) => editor.clear(),
             }
             cx.notify();
         });
+        cx.notify();
+    }
+
+    /// Picks a saved request and loads it, values included, into the editor.
+    fn pick_saved(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.select_saved(id);
+            cx.notify();
+        });
+        let picked = self
+            .store
+            .read(cx)
+            .selected_saved()
+            .map(|saved| (editor_request(&saved.request), saved.name.clone()));
+        let Some((request, label)) = picked else {
+            return;
+        };
+        self.skeleton = false;
+        self.notice = None;
+        self.editor_store.update(cx, |editor, cx| {
+            editor.load_request(request, &label);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// "Save request": keeps the request now in the editor, values included.
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.editor_store.read(cx).active().map(shelf_request) else {
+            return;
+        };
+        let saved = self.store.update(cx, |store, cx| {
+            cx.notify();
+            store.save_request(request, now_ms())
+        });
+        self.notice = saved.err();
+        cx.notify();
+    }
+
+    fn delete_saved(&mut self, base_url: &str, id: &str, cx: &mut Context<Self>) {
+        let removed = self.store.update(cx, |store, cx| {
+            cx.notify();
+            store.remove_saved(base_url, id)
+        });
+        self.notice = removed.err();
         cx.notify();
     }
 
@@ -168,61 +327,201 @@ impl ClientPanel {
         })
     }
 
+    /// A column border is being dragged: `x` is the pointer, from the panel's left edge.
+    fn drag_column(&mut self, border: Border, x: f32, panel: f32, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            let now = store.columns().unwrap_or((SITES_W, ENDPOINTS_W));
+            let (sites, endpoints) = dragged_columns(border, x, now, panel);
+            store.set_columns(sites, endpoints);
+            cx.notify();
+        });
+    }
+
     // ── rendering ───────────────────────────────────────────────────────────
 
-    fn column(id: &'static str, width: f32, theme: &Theme) -> Stateful<Div> {
-        clickable(id)
+    /// The strip over the right border of a column: dragging it resizes the column.
+    /// Drawn after the columns, so it is over both of the ones it sits between.
+    fn resize_handle(border: Border, left: f32, cx: &Context<Self>) -> Stateful<Div> {
+        clickable(match border {
+            Border::Sites => "client-resize-sites",
+            Border::Endpoints => "client-resize-endpoints",
+        })
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(left - HANDLE_W / 2.0))
+        .w(px(HANDLE_W))
+        .cursor_col_resize()
+        .hover(|style| style.bg(gpui::rgba(0x4a8fff66)))
+        .on_drag(ColumnDrag(border), |_, _, _, cx| cx.new(|_| gpui::Empty))
+        // A press on the strip is not a click on the row under it.
+        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
+    }
+
+    fn column(width: f32, theme: &Theme) -> Div {
+        div()
             .w(px(width))
             .flex_none()
             .min_h_0()
             .h_full()
-            .overflow_y_scroll()
+            .flex()
+            .flex_col()
             .border_r_1()
             .border_color(theme.border)
     }
 
-    fn site_list(
+    /// A small heading over a group of rows.
+    fn heading(text: impl Into<SharedString>, theme: &Theme) -> Div {
+        div()
+            .flex_none()
+            .px(px(10.0))
+            .pt(px(6.0))
+            .pb(px(2.0))
+            .text_size(px(10.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text_dim)
+            .child(text.into())
+    }
+
+    fn note(selector: &'static str, text: impl Into<SharedString>, color: Rgba) -> Div {
+        div()
+            .debug_selector(move || selector.into())
+            .flex_none()
+            .px(px(10.0))
+            .py(px(6.0))
+            .text_size(px(11.0))
+            .text_color(color)
+            .child(text.into())
+    }
+
+    fn site_row(
         &self,
-        sites: &[&ShelfSite],
-        current: Option<&ShelfSite>,
+        site: &ShelfSite,
+        selected: bool,
         theme: &Theme,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let hover = theme.chrome_hover;
-        Self::column("client-sites", SITES_W, theme)
+        let base_url = site.base_url.clone();
+        clickable(format!("client-site-{}", site.title))
+            .px(px(10.0))
+            .py(px(5.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .when(selected, |row| row.bg(theme.surface_3))
+            .hover(move |style| style.bg(hover))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_site(&base_url, cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(site.title.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_dim)
+                    .child(site.endpoints.len().to_string()),
+            )
+    }
+
+    fn saved_row(
+        &self,
+        site: &ShelfSite,
+        saved: &SavedRequest,
+        selected: bool,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let (hover, danger) = (theme.chrome_hover, theme.status_error);
+        let (id, base_url) = (saved.id.clone(), site.base_url.clone());
+        let delete_id = saved.id.clone();
+        clickable(format!("client-saved-{}", saved.id))
+            .px(px(10.0))
             .py(px(4.0))
-            .children(sites.iter().map(|site| {
-                let selected = current.is_some_and(|current| current.base_url == site.base_url);
-                let base_url = site.base_url.clone();
-                clickable(format!("client-site-{}", site.title))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .cursor_pointer()
-                    .when(selected, |row| row.bg(theme.surface_3))
-                    .hover(move |style| style.bg(hover))
-                    .on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.pick_site(&base_url, cx)
-                        }),
-                    )
+            .flex()
+            .items_start()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .when(selected, |row| row.bg(theme.surface_3))
+            .hover(move |style| style.bg(hover))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_saved(&id, cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
                             .truncate()
-                            .child(site.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
+                            .font_family(MONO)
                             .text_size(px(11.0))
-                            .text_color(theme.text_dim)
-                            .child(site.endpoints.len().to_string()),
+                            .child(saved.name.clone()),
                     )
-            }))
+                    .children(masked_credentials(&saved.request).into_iter().map(|line| {
+                        div()
+                            .truncate()
+                            .font_family(MONO)
+                            .text_size(px(10.0))
+                            .text_color(theme.text_dim)
+                            .child(line)
+                    })),
+            )
+            .child(
+                clickable(format!("client-saved-delete-{}", saved.id))
+                    .flex_none()
+                    .px(px(4.0))
+                    .rounded(px(4.0))
+                    .text_color(theme.text_dim)
+                    .hover(move |style| style.bg(hover).text_color(danger))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        // The row under the button must not load what is being deleted.
+                        cx.stop_propagation();
+                        this.delete_saved(&base_url, &delete_id, cx);
+                    }))
+                    .child("✕"),
+            )
+    }
+
+    fn site_column(
+        &self,
+        sites: &[&ShelfSite],
+        current: &ShelfSite,
+        picked: Option<&SavedRequest>,
+        widths: (f32, f32),
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> Div {
+        Self::column(widths.0, theme)
+            .child(
+                clickable("client-sites")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .py(px(4.0))
+                    .children(sites.iter().map(|site| {
+                        self.site_row(site, site.base_url == current.base_url, theme, cx)
+                    })),
+            )
+            .when(!current.saved.is_empty(), |column| {
+                column.child(
+                    clickable("client-saved")
+                        .flex_none()
+                        .max_h(px(SECTION_MAX_H))
+                        .overflow_y_scroll()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .pb(px(4.0))
+                        .child(Self::heading(self.lang.t("client.saved"), theme))
+                        .children(current.saved.iter().map(|saved| {
+                            let selected = picked.is_some_and(|picked| picked.id == saved.id);
+                            self.saved_row(current, saved, selected, theme, cx)
+                        })),
+                )
+            })
     }
 
     fn endpoint_row(
@@ -291,13 +590,128 @@ impl ClientPanel {
             )
     }
 
-    fn endpoint_list(
+    /// The fields of the picked endpoint: where each goes, its name and its kind, then
+    /// the top-level keys of the response.
+    fn parameter_table(&self, command: &CliCommand, theme: &Theme) -> Stateful<Div> {
+        let cell = |width: f32, text: SharedString, color: Rgba| {
+            div()
+                .w(px(width))
+                .flex_none()
+                .truncate()
+                .text_color(color)
+                .child(text)
+        };
+        clickable("client-parameters")
+            .flex_none()
+            .max_h(px(SECTION_MAX_H))
+            .overflow_y_scroll()
+            .border_t_1()
+            .border_color(theme.border)
+            .py(px(4.0))
+            .font_family(MONO)
+            .text_size(px(11.0))
+            .children(
+                parameter_rows(command)
+                    .into_iter()
+                    .map(|(place, name, kind, required)| {
+                        let name: SharedString = name.to_owned().into();
+                        let selector = format!("client-parameter-{name}");
+                        div()
+                            .debug_selector(move || selector)
+                            .px(px(10.0))
+                            .py(px(1.0))
+                            .flex()
+                            .gap(px(8.0))
+                            .child(cell(44.0, self.lang.t(place).into(), theme.text_dim))
+                            .child(div().flex_1().min_w_0().truncate().child(name))
+                            .child(cell(48.0, kind.into(), theme.text_2))
+                            .when(required, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(theme.status_warn)
+                                        .child(self.lang.t("client.required")),
+                                )
+                            })
+                    }),
+            )
+            .when(!command.response_pointers.is_empty(), |table| {
+                let keys: Vec<&str> = command
+                    .response_pointers
+                    .iter()
+                    .map(|pointer| pointer.trim_start_matches('/'))
+                    .collect();
+                table.child(
+                    div()
+                        .debug_selector(|| "client-response-keys".into())
+                        .px(px(10.0))
+                        .py(px(1.0))
+                        .flex()
+                        .gap(px(8.0))
+                        .child(cell(44.0, self.lang.t("client.out").into(), theme.text_dim))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(theme.text_2)
+                                .child(keys.join(" ")),
+                        ),
+                )
+            })
+    }
+
+    fn save_bar(&self, can_save: bool, theme: &Theme, cx: &Context<Self>) -> Div {
+        let hover = theme.chrome_hover;
+        div()
+            .flex_none()
+            .px(px(10.0))
+            .py(px(6.0))
+            .border_t_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                clickable("client-save")
+                    .flex_none()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(theme.surface_3)
+                    .text_size(px(12.0))
+                    .child(self.lang.t("client.save"))
+                    .map(|button| {
+                        if !can_save {
+                            return button.opacity(0.42);
+                        }
+                        button
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx)))
+                    }),
+            )
+            .when_some(self.notice.as_deref(), |bar, notice| {
+                bar.child(
+                    div()
+                        .debug_selector(|| "client-notice".into())
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.0))
+                        .text_color(theme.status_error)
+                        .child(self.lang.t("client.notSaved").replace("{error}", notice)),
+                )
+            })
+    }
+
+    fn endpoint_column(
         &self,
         site: &ShelfSite,
         picked: Option<&ShelfEndpoint>,
+        can_save: bool,
+        widths: (f32, f32),
         theme: &Theme,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Div {
         let count = self
             .lang
             .t(if site.endpoints.len() == 1 {
@@ -306,16 +720,16 @@ impl ClientPanel {
                 "apimap.endpoints"
             })
             .replace("{n}", &site.endpoints.len().to_string());
-        Self::column("client-endpoints", ENDPOINTS_W, theme)
+        let groups = site.grouped(self.search.read(cx).text());
+        Self::column(widths.1, theme)
             .child(
                 div()
+                    .flex_none()
                     .px(px(10.0))
                     .py(px(6.0))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .border_b_1()
-                    .border_color(theme.border)
                     .child(
                         div()
                             .flex_1()
@@ -332,22 +746,64 @@ impl ClientPanel {
                             .child(count),
                     ),
             )
-            .when(self.example_gone && picked.is_some(), |list| {
-                list.child(
-                    div()
-                        .debug_selector(|| "client-no-example".into())
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .text_size(px(11.0))
-                        .text_color(theme.text_dim)
-                        .child(self.lang.t("client.noExample")),
-                )
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(10.0))
+                    .pb(px(6.0))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        // The field's own line is 20px; the box adds padding and a border.
+                        clickable("client-search")
+                            .h(px(23.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .bg(theme.bg)
+                            .border_1()
+                            .border_color(theme.border_2)
+                            .rounded(px(3.0))
+                            .text_size(px(11.0))
+                            .font_family(MONO)
+                            .child(self.search.clone()),
+                    ),
+            )
+            .when(self.skeleton && picked.is_some(), |column| {
+                column.child(Self::note(
+                    "client-skeleton",
+                    self.lang.t("client.skeleton"),
+                    theme.text_dim,
+                ))
             })
-            .children(site.endpoints.iter().map(|endpoint| {
-                let selected =
-                    picked.is_some_and(|picked| picked.command.name == endpoint.command.name);
-                self.endpoint_row(endpoint, selected, theme, cx)
-            }))
+            .child(
+                clickable("client-endpoints")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .when(groups.is_empty(), |list| {
+                        list.child(Self::note(
+                            "client-no-match",
+                            self.lang.t("client.noMatch"),
+                            theme.text_dim,
+                        ))
+                    })
+                    .children(groups.into_iter().map(|(tag, endpoints)| {
+                        div().child(Self::heading(tag.to_owned(), theme)).children(
+                            endpoints.into_iter().map(|endpoint| {
+                                let selected = picked.is_some_and(|picked| {
+                                    picked.command.name == endpoint.command.name
+                                });
+                                self.endpoint_row(endpoint, selected, theme, cx)
+                            }),
+                        )
+                    })),
+            )
+            .when_some(picked, |column, endpoint| {
+                column.child(self.parameter_table(&endpoint.command, theme))
+            })
+            .child(self.save_bar(can_save, theme, cx))
     }
 }
 
@@ -357,28 +813,39 @@ impl Render for ClientPanel {
         let root = div()
             .size_full()
             .min_h_0()
+            .relative()
             .flex()
             .bg(theme.bg)
             .text_color(theme.text)
             .font_family(SANS)
-            .text_size(px(12.0));
+            .text_size(px(12.0))
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<ColumnDrag>, _, cx| {
+                    let border = event.drag(cx).0;
+                    let x = f32::from(event.event.position.x - event.bounds.left());
+                    this.drag_column(border, x, f32::from(event.bounds.size.width), cx);
+                }),
+            );
         let store = self.store.read(cx);
+        let widths = store.columns().unwrap_or((SITES_W, ENDPOINTS_W));
         let sites = store.sites();
         let Some(current) = store.current_site() else {
-            return root.child(
-                div()
-                    .debug_selector(|| "client-empty".into())
-                    .flex_1()
-                    .px(px(12.0))
-                    .py(px(24.0))
-                    .text_center()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_dim)
-                    .child(self.lang.t("client.empty")),
-            );
+            return root.child(Self::note(
+                "client-empty",
+                self.lang.t("client.empty"),
+                theme.text_dim,
+            ));
         };
-        root.child(self.site_list(&sites, Some(current), &theme, cx))
-            .child(self.endpoint_list(current, store.selected_endpoint(), &theme, cx))
+        let can_save = self.editor_store.read(cx).active().is_some();
+        root.child(self.site_column(&sites, current, store.selected_saved(), widths, &theme, cx))
+            .child(self.endpoint_column(
+                current,
+                store.selected_endpoint(),
+                can_save,
+                widths,
+                &theme,
+                cx,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -386,6 +853,12 @@ impl Render for ClientPanel {
                     .min_h_0()
                     .child(self.editor.clone()),
             )
+            .child(Self::resize_handle(Border::Sites, widths.0, cx))
+            .child(Self::resize_handle(
+                Border::Endpoints,
+                widths.0 + widths.1,
+                cx,
+            ))
     }
 }
 
@@ -393,9 +866,10 @@ impl Render for ClientPanel {
 mod tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use rever_core::traffic::RequestPatch;
-    use rever_ui_repeater::{RepeaterRequestSpec, RepeaterResponse};
+    use rever_ui_repeater::RepeaterResponse;
 
     use super::*;
+    use crate::shelf_files::ShelfFiles;
     use crate::store::tests::{answered, capture};
 
     /// The transport: records what was sent and answers 200.
@@ -423,6 +897,7 @@ mod tests {
 
     struct Stage<'a> {
         panel: Entity<ClientPanel>,
+        store: Entity<ClientStore>,
         editor_store: Entity<RepeaterStore>,
         traffic: Arc<Mutex<TrafficStore>>,
         host: Arc<FakeHost>,
@@ -444,6 +919,30 @@ mod tests {
             self.cx.debug_bounds(selector).is_some()
         }
 
+        /// Presses on the element, moves the pointer `dx` to the right and lets go.
+        fn drag(&mut self, selector: &'static str, dx: f32) {
+            let from = self
+                .cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is not on screen"))
+                .center();
+            let (left, none) = (gpui::MouseButton::Left, Modifiers::default());
+            self.cx.simulate_mouse_down(from, left, none);
+            // The first move starts the drag; the next ones are the drag.
+            for step in [dx / 2.0, dx] {
+                let to = gpui::point(from.x + px(step), from.y);
+                self.cx.simulate_mouse_move(to, left, none);
+                self.cx.run_until_parked();
+            }
+            let to = gpui::point(from.x + px(dx), from.y);
+            self.cx.simulate_mouse_up(to, left, none);
+            self.cx.run_until_parked();
+        }
+
+        fn columns(&mut self) -> Option<(f32, f32)> {
+            self.store.read_with(self.cx, |store, _| store.columns())
+        }
+
         fn refresh(&mut self, page_url: &str) {
             self.panel
                 .update(self.cx, |panel, cx| panel.refresh(page_url, cx));
@@ -454,6 +953,35 @@ mod tests {
             self.editor_store
                 .read_with(self.cx, |store, _| store.active().cloned())
         }
+
+        fn clear_editor(&mut self) {
+            self.editor_store.update(self.cx, |store, cx| {
+                store.clear();
+                cx.notify();
+            });
+            self.cx.run_until_parked();
+        }
+
+        fn source_label(&mut self) -> Option<String> {
+            self.editor_store
+                .read_with(self.cx, |store, _| store.source_label().map(str::to_owned))
+        }
+
+        /// The saved requests of the site in view, as (id, name).
+        fn saved(&mut self) -> Vec<(String, String)> {
+            self.store.read_with(self.cx, |store, _| {
+                let saved = store.current_site().map(|site| site.saved.as_slice());
+                saved
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|saved| (saved.id.clone(), saved.name.clone()))
+                    .collect()
+            })
+        }
+
+        fn saved_names(&mut self) -> Vec<String> {
+            self.saved().into_iter().map(|(_, name)| name).collect()
+        }
     }
 
     fn users_call() -> RequestPatch {
@@ -461,27 +989,36 @@ mod tests {
             request_headers: Some(
                 [
                     ("Host", "api.test"),
-                    ("Cookie", "sid=abc"),
+                    ("Cookie", "sid=abcdefghijklmnop"),
                     ("Origin", "https://app.test"),
                 ]
                 .into_iter()
                 .map(|(name, value)| (name.to_owned(), value.to_owned()))
                 .collect(),
             ),
-            request_post_data: Some("{\"name\":\"kim\"}".to_owned()),
-            ..answered("1", "POST", "https://api.test/users", "XHR")
+            request_post_data: Some("{\"name\":\"kim\",\"admin\":false}".to_owned()),
+            response_body: Some("{\"id\":7,\"name\":\"kim\"}".to_owned()),
+            ..answered("1", "POST", "https://api.test/users?notify=true", "XHR")
         }
     }
 
-    fn open(cx: &mut TestAppContext, patches: Vec<RequestPatch>) -> Stage<'_> {
+    fn orders_call() -> RequestPatch {
+        answered("2", "GET", "https://api.test/orders", "XHR")
+    }
+
+    fn open_with(
+        cx: &mut TestAppContext,
+        patches: Vec<RequestPatch>,
+        files: Option<ShelfFiles>,
+    ) -> Stage<'_> {
         cx.update(rever_ui_kit::text_input::bind_keys);
         let traffic = Arc::new(capture(patches));
         let host = Arc::new(FakeHost::default());
-        let store = cx.new(|_| ClientStore::new(None));
+        let store = cx.new(|_| ClientStore::new(files));
         let editor_store = cx.new(|_| RepeaterStore::new());
         let (panel, cx) = cx.add_window_view({
-            let (editor_store, traffic, host) =
-                (editor_store.clone(), traffic.clone(), host.clone());
+            let (store, editor_store) = (store.clone(), editor_store.clone());
+            let (traffic, host) = (traffic.clone(), host.clone());
             move |_, cx| {
                 ClientPanel::new(
                     store,
@@ -496,6 +1033,7 @@ mod tests {
         });
         let mut stage = Stage {
             panel,
+            store,
             editor_store,
             traffic,
             host,
@@ -503,6 +1041,10 @@ mod tests {
         };
         stage.refresh("https://app.test/");
         stage
+    }
+
+    fn open(cx: &mut TestAppContext, patches: Vec<RequestPatch>) -> Stage<'_> {
+        open_with(cx, patches, None)
     }
 
     #[gpui::test]
@@ -528,6 +1070,8 @@ mod tests {
         assert!(stage.shown("client-endpoint-post-users"));
         assert!(stage.shown("client-endpoint-get-users-id0"));
         assert!(!stage.shown("client-endpoint-get-ping"));
+        // No request is saved yet, so the saved list is not drawn.
+        assert!(!stage.shown("client-saved"));
     }
 
     #[gpui::test]
@@ -544,8 +1088,8 @@ mod tests {
         assert!(stage.shown("client-endpoint-get-ping"));
         // gpui keeps the bounds of earlier frames, so "no longer shown" is read off the
         // store: the site in view is the picked one.
-        let in_view = stage.panel.read_with(stage.cx, |panel, cx| {
-            panel.store.read(cx).current_site().unwrap().title.clone()
+        let in_view = stage.store.read_with(stage.cx, |store, _| {
+            store.current_site().unwrap().title.clone()
         });
         assert_eq!(in_view, "other.test");
     }
@@ -566,16 +1110,66 @@ mod tests {
             ),
             (
                 "POST",
-                "https://api.test/users",
+                "https://api.test/users?notify=true",
                 &[
-                    ("Cookie".to_owned(), "sid=abc".to_owned()),
+                    ("Cookie".to_owned(), "sid=abcdefghijklmnop".to_owned()),
                     ("Origin".to_owned(), "https://app.test".to_owned()),
                 ][..],
-                Some("{\"name\":\"kim\"}"),
+                Some("{\"name\":\"kim\",\"admin\":false}"),
             )
         );
-        assert!(!stage.shown("client-no-example"));
+        assert!(!stage.shown("client-skeleton"));
         assert!(stage.shown("repeater-send"));
+    }
+
+    #[gpui::test]
+    fn picked_endpoint_lists_its_fields_and_response_keys(cx: &mut TestAppContext) {
+        let mut stage = open(
+            cx,
+            vec![
+                users_call(),
+                answered("2", "GET", "https://api.test/users/7", "XHR"),
+            ],
+        );
+        assert!(!stage.shown("client-parameters"));
+        stage.click("client-endpoint-post-users");
+        for selector in [
+            "client-parameter-notify",
+            "client-parameter-name",
+            "client-parameter-admin",
+            "client-response-keys",
+        ] {
+            assert!(stage.shown(selector), "{selector}");
+        }
+        assert!(!stage.shown("client-parameter-id0"));
+        stage.click("client-endpoint-get-users-id0");
+        assert!(stage.shown("client-parameter-id0"));
+    }
+
+    #[test]
+    fn parameter_rows_name_place_kind_and_required_path_fields() {
+        let mut shelf = rever_cli_spec::shelf::Shelf::default();
+        shelf.ingest(
+            &[rever_cli_spec::cli_spec::CapturedCall {
+                request_id: "1".to_owned(),
+                method: "PUT".to_owned(),
+                url: "https://a.test/users/7?page=2".to_owned(),
+                status: Some(200),
+                request_post_data: Some("{\"name\":\"kim\",\"admin\":false}".to_owned()),
+                ..Default::default()
+            }],
+            1_000,
+        );
+        let rows = parameter_rows(&shelf.sites()[0].endpoints[0].command);
+        assert_eq!(
+            rows,
+            [
+                ("client.in.path", "id0", "string".to_owned(), true),
+                ("client.in.query", "page", "int".to_owned(), false),
+                ("client.in.body", "name", "string".to_owned(), false),
+                ("client.in.body", "admin", "bool".to_owned(), false),
+            ]
+        );
     }
 
     #[gpui::test]
@@ -594,35 +1188,194 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(
             (sent[0].url.as_str(), sent[0].headers.get("Cookie")),
-            ("https://api.test/users?dry=1", Some("sid=abc"))
+            ("https://api.test/users?dry=1", Some("sid=abcdefghijklmnop"))
         );
         assert!(stage.shown("repeater-status"));
     }
 
     #[gpui::test]
-    fn endpoint_whose_call_left_the_capture_says_so_and_clears_the_editor(cx: &mut TestAppContext) {
-        let mut stage = open(
-            cx,
-            vec![
-                users_call(),
-                answered("2", "GET", "https://api.test/users/7", "XHR"),
-            ],
-        );
-        stage.click("client-endpoint-post-users");
+    fn endpoint_whose_call_left_the_capture_loads_a_skeleton(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call()]);
         stage.traffic.lock().unwrap().clear();
-        stage.click("client-endpoint-get-users-id0");
-        assert!(stage.shown("client-no-example"));
+        stage.click("client-endpoint-post-users");
+        assert!(stage.shown("client-skeleton"));
+        let active = stage.active().expect("a skeleton is loaded");
+        assert_eq!(
+            (
+                active.method.as_str(),
+                active.url.as_str(),
+                active.headers.get("Content-Type"),
+                active.body.as_deref(),
+            ),
+            (
+                "POST",
+                "https://api.test/users?notify=",
+                Some("application/json"),
+                Some("{\"name\":\"\",\"admin\":false}"),
+            )
+        );
+        assert_eq!(stage.source_label().as_deref(), Some("POST /users"));
+    }
+
+    #[gpui::test]
+    fn typing_in_the_search_field_filters_the_endpoints(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call(), orders_call()]);
+        let tags = |stage: &mut Stage<'_>| -> Vec<String> {
+            stage.panel.read_with(stage.cx, |panel, cx| {
+                let store = panel.store.read(cx);
+                let site = store.current_site().unwrap();
+                site.grouped(panel.search.read(cx).text())
+                    .into_iter()
+                    .map(|(tag, _)| tag.to_owned())
+                    .collect()
+            })
+        };
+        assert_eq!(tags(&mut stage), ["users", "orders"]);
+        stage.click("client-search");
+        stage.cx.simulate_input("ORDERS");
+        stage.cx.run_until_parked();
+        assert_eq!(tags(&mut stage), ["orders"]);
+        assert!(!stage.shown("client-no-match"));
+        stage.cx.simulate_input("zzz");
+        stage.cx.run_until_parked();
+        assert!(stage.shown("client-no-match"));
+    }
+
+    #[gpui::test]
+    fn save_keeps_the_editor_request_and_its_row_loads_it_back(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call(), orders_call()]);
+        // Nothing is in the editor: Save does nothing.
+        stage.click("client-save");
+        assert!(stage.saved().is_empty());
+
+        stage.click("client-endpoint-post-users");
+        stage.click("client-save");
+        assert_eq!(stage.saved_names(), ["POST /users"]);
+        assert!(stage.shown("client-saved"));
+
+        // Another endpoint replaces the editor's request; the saved row brings it back.
+        stage.click("client-endpoint-get-orders");
+        assert_eq!(stage.active().unwrap().method, "GET");
+        let row: &'static str = format!("client-saved-{}", stage.saved()[0].0).leak();
+        // The row's left part, clear of the delete button.
+        let bounds = stage.cx.debug_bounds(row).expect("the saved row");
+        let name = gpui::point(bounds.left() + px(20.0), bounds.top() + px(8.0));
+        stage.cx.simulate_click(name, Modifiers::default());
+        stage.cx.run_until_parked();
+        let active = stage.active().unwrap();
+        assert_eq!(
+            (
+                active.url.as_str(),
+                active.headers.get("Cookie"),
+                active.body.as_deref(),
+            ),
+            (
+                "https://api.test/users?notify=true",
+                Some("sid=abcdefghijklmnop"),
+                Some("{\"name\":\"kim\",\"admin\":false}"),
+            )
+        );
+        assert_eq!(stage.source_label().as_deref(), Some("POST /users"));
+    }
+
+    #[gpui::test]
+    fn delete_button_removes_the_saved_request_without_loading_it(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call()]);
+        stage.click("client-endpoint-post-users");
+        stage.click("client-save");
+        let delete: &'static str = format!("client-saved-delete-{}", stage.saved()[0].0).leak();
+        stage.clear_editor();
+        stage.click(delete);
+        assert!(stage.saved().is_empty());
+        // The click did not reach the row under the button.
         assert_eq!(stage.active(), None);
+    }
+
+    #[test]
+    fn saved_list_masks_credential_headers_and_shows_no_other_header() {
+        let request = ShelfRequest {
+            url: "https://api.test/users".to_owned(),
+            method: "GET".to_owned(),
+            headers: [
+                ("Accept", "application/json"),
+                ("Cookie", "sid=abcdefghijklmnop"),
+                ("Authorization", "Bearer abc"),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect(),
+            body: None,
+        };
+        assert_eq!(
+            masked_credentials(&request),
+            ["Cookie: sid=…mnop (20 chars)", "Authorization: ****"]
+        );
+    }
+
+    #[gpui::test]
+    fn failed_save_says_why_and_lists_nothing(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "rever-ui-client-test-{}-panel-save-fails",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The site's file does not read, so nothing is written over it.
+        std::fs::write(dir.join("https_api.test.json"), "{ not json").unwrap();
+        let mut stage = open_with(cx, vec![users_call()], Some(ShelfFiles::new(&dir)));
+        stage.click("client-endpoint-post-users");
+        assert!(!stage.shown("client-notice"));
+        stage.click("client-save");
+        assert!(stage.shown("client-notice"));
+        assert!(stage.saved().is_empty());
+    }
+
+    #[test]
+    fn dragged_border_moves_its_column_and_keeps_room_for_the_others() {
+        let start = (SITES_W, ENDPOINTS_W);
+        assert_eq!(
+            dragged_columns(Border::Sites, 260.0, start, 1200.0),
+            (260.0, ENDPOINTS_W)
+        );
+        assert_eq!(
+            dragged_columns(Border::Endpoints, 700.0, start, 1200.0),
+            (SITES_W, 500.0)
+        );
+        // A column does not close.
+        assert_eq!(
+            dragged_columns(Border::Sites, 10.0, start, 1200.0),
+            (MIN_COLUMN_W, ENDPOINTS_W)
+        );
+        assert_eq!(
+            dragged_columns(Border::Endpoints, 150.0, start, 1200.0),
+            (SITES_W, MIN_COLUMN_W)
+        );
+        // The editor keeps its least width.
+        assert_eq!(
+            dragged_columns(Border::Endpoints, 1190.0, start, 1200.0),
+            (SITES_W, 1200.0 - SITES_W - MIN_EDITOR_W)
+        );
+        assert_eq!(
+            dragged_columns(Border::Sites, 1190.0, start, 1200.0),
+            (1200.0 - ENDPOINTS_W - MIN_EDITOR_W, ENDPOINTS_W)
+        );
+    }
+
+    #[gpui::test]
+    fn dragging_a_column_border_resizes_that_column(cx: &mut TestAppContext) {
+        let mut stage = open(cx, vec![users_call()]);
+        assert_eq!(stage.columns(), None);
+        stage.drag("client-resize-sites", 60.0);
+        assert_eq!(stage.columns(), Some((SITES_W + 60.0, ENDPOINTS_W)));
+        stage.drag("client-resize-endpoints", -80.0);
+        assert_eq!(stage.columns(), Some((SITES_W + 60.0, ENDPOINTS_W - 80.0)));
     }
 
     #[gpui::test]
     fn new_traffic_adds_endpoints_while_the_panel_is_open(cx: &mut TestAppContext) {
         let mut stage = open(cx, vec![users_call()]);
         assert!(!stage.shown("client-endpoint-get-orders"));
-        stage.traffic.lock().unwrap().upsert(
-            answered("9", "GET", "https://api.test/orders", "XHR"),
-            9_000,
-        );
+        stage.traffic.lock().unwrap().upsert(orders_call(), 9_000);
         stage.refresh("https://app.test/");
         assert!(stage.shown("client-endpoint-get-orders"));
     }

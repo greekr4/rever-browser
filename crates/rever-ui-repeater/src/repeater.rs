@@ -172,11 +172,22 @@ pub struct RepeaterStore {
     history: Vec<HistoryEntry>,
     loading: bool,
     error: Option<String>,
+    /// The width the user dragged the request column to. `None` shares the row
+    /// evenly with the response. Kept here so a theme or language change keeps it.
+    request_width: Option<f32>,
 }
 
 impl RepeaterStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn request_width(&self) -> Option<f32> {
+        self.request_width
+    }
+
+    pub fn set_request_width(&mut self, width: f32) {
+        self.request_width = Some(width);
     }
 
     pub fn active(&self) -> Option<&RepeaterRequestSpec> {
@@ -233,6 +244,17 @@ impl RepeaterStore {
 
     pub fn set_active(&mut self, request: RepeaterRequestSpec) {
         self.active = Some(request);
+    }
+
+    /// Loads a request that is not in the capture, such as one the user saved. `label`
+    /// is what the toolbar shows as its source.
+    pub fn load_request(&mut self, request: RepeaterRequestSpec, label: &str) {
+        self.active = Some(request);
+        self.source_request_id = None;
+        self.source_label = Some(label.to_owned());
+        self.load_nonce += 1;
+        self.history.clear();
+        self.error = None;
     }
 
     /// The first half of `send`: the request to hand to `repeater:send-raw`, or nothing
@@ -326,6 +348,32 @@ mod tests {
     }
 
     // ── Headers ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn loading_saved_request_sets_its_label_and_drops_earlier_history() {
+        let mut store = RepeaterStore::new();
+        store.load_from_traffic("r1", Some(&stored("POST", "https://x.test/a")));
+        let sent = store.begin_send().unwrap();
+        store.finish_send(sent, Ok(RepeaterResponse::default()), 1);
+        let nonce = store.load_nonce();
+
+        let request = RepeaterRequestSpec {
+            url: "https://x.test/saved".into(),
+            method: "GET".into(),
+            ..RepeaterRequestSpec::default()
+        };
+        store.load_request(request.clone(), "GET /saved");
+        assert_eq!(
+            (
+                store.active(),
+                store.source_request_id(),
+                store.source_label(),
+                store.history().len(),
+                store.load_nonce(),
+            ),
+            (Some(&request), None, Some("GET /saved"), 0, nonce + 1)
+        );
+    }
 
     #[test]
     fn headers_keep_insertion_order_and_same_key_updates_value_in_place() {
