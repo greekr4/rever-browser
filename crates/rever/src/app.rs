@@ -1277,13 +1277,16 @@ fn ui_shot_client_response(
     }
 }
 
+/// The first value of the JSON body: the selection capture marks it.
+const UI_SHOT_CLIENT_NEXT: &str = "https://api.careers.test/v1/organizations/acme/members?cursor=0af7651916cd43dd8448eb211c80319c&limit=60";
+
 /// A JSON body longer and wider than the box of its tree.
 fn ui_shot_client_json() -> String {
     let members: Vec<String> = (1..=60)
         .map(|at| format!("{{\"id\":{at},\"name\":\"Member {at}\"}}"))
         .collect();
     format!(
-        "{{\"next\":\"https://api.careers.test/v1/organizations/acme/members?cursor=0af7651916cd43dd8448eb211c80319c&limit=60\",\"total\":60,\"members\":[{}]}}",
+        "{{\"next\":\"{UI_SHOT_CLIENT_NEXT}\",\"total\":60,\"members\":[{}]}}",
         members.join(",")
     )
 }
@@ -2043,6 +2046,21 @@ impl Browser {
                     });
                     settle(800).await;
                     report_shot(&dir, name);
+                    if content_type != "application/json" {
+                        continue;
+                    }
+                    // The same tree after a drag over the value of `next`: the line
+                    // reads `"next": "https…",` and the value starts at byte 9.
+                    let _ = this.update(cx, |this, cx| {
+                        let editor = this.views.client.read(cx).editor().clone();
+                        if let Some(view) = editor.read(cx).response_view().cloned() {
+                            view.update(cx, |view, cx| {
+                                view.select(1, 9..9 + UI_SHOT_CLIENT_NEXT.len(), cx)
+                            });
+                        }
+                    });
+                    settle(400).await;
+                    report_shot(&dir, "client-response-json-selected.png");
                 }
                 // The Red Team dialog in its Green CRT skin (banner + config rows).
                 let _ = this.update(cx, |this, cx| {

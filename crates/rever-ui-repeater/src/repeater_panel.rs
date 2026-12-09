@@ -307,6 +307,11 @@ impl RepeaterPanel {
         cx.notify();
     }
 
+    /// The viewer of the newest response body when one is shown.
+    pub fn response_view(&self) -> Option<&Entity<JsonView>> {
+        self.body_view.as_ref().map(|(_, view)| view)
+    }
+
     fn new_body_view(&self, cx: &mut Context<Self>) -> Option<(u64, Entity<JsonView>)> {
         let (ts, body, content_type) = {
             let latest = self.store.read(cx).history().first()?;
@@ -1496,6 +1501,30 @@ mod tests {
         // The box of the tree (its padding and border) ends at the padding of the pane.
         let tree = stage.cx.debug_bounds("json-tree").unwrap();
         assert_eq!(tree.bottom() + px(21.0), area.bottom());
+    }
+
+    #[gpui::test]
+    fn dragging_over_a_value_of_the_response_and_cmd_c_copies_it(cx: &mut TestAppContext) {
+        let response = RepeaterResponse {
+            body: r#"{"id":"abc-123"}"#.to_owned(),
+            ..ok_response()
+        };
+        let mut stage = open(cx, Ok(response), true);
+        stage.click("repeater-send");
+        // The line reads `"id": "abc-123"` and the value is its bytes 7 to 14.
+        let line = stage.cx.debug_bounds("json-line-1").unwrap();
+        let cell = line.size.width / 15.0;
+        let (from, to) = (
+            gpui::point(line.left() + cell * 7.0 + px(1.0), line.center().y),
+            gpui::point(line.left() + cell * 14.0 - px(1.0), line.center().y),
+        );
+        let (button, none) = (gpui::MouseButton::Left, gpui::Modifiers::none());
+        stage.cx.simulate_mouse_down(from, button, none);
+        stage.cx.simulate_mouse_move(to, button, none);
+        stage.cx.simulate_mouse_up(to, button, none);
+        stage.cx.simulate_keystrokes("cmd-c");
+        let copied = stage.cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied, Some("abc-123".to_owned()));
     }
 
     #[gpui::test]

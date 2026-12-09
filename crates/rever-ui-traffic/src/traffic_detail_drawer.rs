@@ -800,6 +800,32 @@ mod tests {
     }
 
     #[gpui::test]
+    fn dragging_over_a_value_of_the_response_body_and_cmd_c_copies_it(cx: &mut TestAppContext) {
+        cx.update(rever_ui_kit::text_input::bind_keys);
+        // No request body: the response body is the only tree in the drawer.
+        let exchange = RequestPatch {
+            request_post_data: None,
+            ..json_exchange()
+        };
+        let (_, _, cx) = open(Some(exchange), cx);
+        click("body", cx);
+        // The line reads `"ok": true` and the value is its bytes 6 to 10.
+        let line = cx.debug_bounds("json-line-1").unwrap();
+        let cell = line.size.width / 10.0;
+        let (from, to) = (
+            gpui::point(line.left() + cell * 6.0 + gpui::px(1.0), line.center().y),
+            gpui::point(line.right() + gpui::px(20.0), line.center().y),
+        );
+        let (button, none) = (gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(from, button, none);
+        cx.simulate_mouse_move(to, button, none);
+        cx.simulate_mouse_up(to, button, none);
+        cx.simulate_keystrokes("cmd-c");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied, Some("true".to_owned()));
+    }
+
+    #[gpui::test]
     fn builds_no_viewer_when_body_missing_or_errored(cx: &mut TestAppContext) {
         let patch = RequestPatch {
             request_post_data: Some(String::new()),

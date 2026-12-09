@@ -13,12 +13,14 @@ use std::ops::Range;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, Div, ListAlignment,
-    ListHorizontalSizingBehavior, ListState, Rgba, SharedString, Stateful, UniformListScrollHandle,
-    Window, div, list, prelude::*, px, rgba, uniform_list,
+    AnyElement, ClickEvent, ClipboardItem, Context, Div, FocusHandle, HighlightStyle,
+    ListAlignment, ListHorizontalSizingBehavior, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Stateful, StyledText, TextLayout,
+    UniformListScrollHandle, Window, div, list, point, prelude::*, px, rgba, uniform_list,
 };
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::scrollbar::Scroll;
+use rever_ui_kit::text_input::Copy;
 use rever_ui_kit::theme::ThemeMode;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
@@ -491,17 +493,28 @@ fn closed_summary(lang: Lang, open: char, close: char, count: usize, is_array: b
     format!("{open} … {} {close}", with_count(lang, key, count))
 }
 
-/// A row as one line of text, as it reads on screen.
-pub fn row_text(row: &Row, lang: Lang) -> String {
-    let label = match &row.label {
-        Some(Label::Index(index)) => format!("{index}: "),
-        Some(Label::Name(name)) => format!("{}: ", quote(name)),
-        None => String::new(),
-    };
-    let comma = if row.comma { "," } else { "" };
-    match &row.kind {
-        RowKind::Scalar { text, .. } => format!("{label}{text}{comma}"),
-        RowKind::Open { bracket } => format!("▾ {label}{bracket}"),
+/// What a stretch of a row is drawn as: it picks the color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ink {
+    Punct,
+    Key,
+    Value(ScalarKind),
+}
+
+/// The text of a row after its caret, in stretches of one color each.
+fn row_parts(row: &Row, lang: Lang) -> Vec<(Ink, String)> {
+    let mut parts = Vec::new();
+    match &row.label {
+        Some(Label::Index(index)) => parts.push((Ink::Punct, format!("{index}: "))),
+        Some(Label::Name(name)) => {
+            parts.push((Ink::Key, quote(name)));
+            parts.push((Ink::Punct, ": ".to_owned()));
+        }
+        None => {}
+    }
+    parts.push(match &row.kind {
+        RowKind::Scalar { kind, text } => (Ink::Value(*kind), text.clone()),
+        RowKind::Open { bracket } | RowKind::Close { bracket } => (Ink::Punct, bracket.to_string()),
         RowKind::Closed {
             open,
             close,
@@ -509,10 +522,93 @@ pub fn row_text(row: &Row, lang: Lang) -> String {
             is_array,
         } => {
             let summary = closed_summary(lang, *open, *close, *count, *is_array);
-            format!("▸ {label}{summary}{comma}")
+            (Ink::Punct, summary)
         }
-        RowKind::More(n) => with_count(lang, "json.more", *n),
-        RowKind::Close { bracket } => format!("{bracket}{comma}"),
+        RowKind::More(n) => (Ink::Punct, with_count(lang, "json.more", *n)),
+    });
+    if row.comma {
+        parts.push((Ink::Punct, ",".to_owned()));
+    }
+    parts
+}
+
+/// The text of a row after its caret: what a drag over the row selects from.
+fn line_text(row: &Row, lang: Lang) -> String {
+    row_parts(row, lang)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect()
+}
+
+/// A row as one line of text, as it reads on screen.
+pub fn row_text(row: &Row, lang: Lang) -> String {
+    let caret = match row.kind {
+        RowKind::Open { .. } => "▾ ",
+        RowKind::Closed { .. } => "▸ ",
+        _ => "",
+    };
+    format!("{caret}{}", line_text(row, lang))
+}
+
+/// One end of a selection: a row of the tree and a byte of its line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Caret {
+    row: usize,
+    at: usize,
+}
+
+/// The bytes of the line of `row` (`len` long) that lie between `lo` and `hi`.
+fn selected_range(row: usize, len: usize, lo: Caret, hi: Caret) -> Range<usize> {
+    if row < lo.row || row > hi.row {
+        return 0..0;
+    }
+    let start = if row == lo.row { lo.at.min(len) } else { 0 };
+    let end = if row == hi.row { hi.at.min(len) } else { len };
+    start..end.max(start)
+}
+
+/// The text between `lo` and `hi` as it reads on screen. A line that is taken
+/// from its start keeps its indent (two spaces a level) when it is not the first.
+fn selected_text(rows: &[Row], lang: Lang, lo: Caret, hi: Caret) -> String {
+    let lines = rows
+        .iter()
+        .enumerate()
+        .skip(lo.row)
+        .take(hi.row - lo.row + 1);
+    lines
+        .map(|(index, row)| {
+            let line = line_text(row, lang);
+            let range = selected_range(index, line.len(), lo, hi);
+            let indent = if index > lo.row {
+                (row.pad / INDENT) as usize * 2
+            } else {
+                0
+            };
+            let text = line.get(range).unwrap_or_default();
+            format!("{}{text}", " ".repeat(indent))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The byte of `text` that the pointer is closest to: the boundary before the
+/// glyph under it or the one after it once the pointer is past its middle.
+fn index_at(layout: &TextLayout, text: &str, position: Point<Pixels>) -> usize {
+    // Only the sideways position counts: the row is already known.
+    let position = point(position.x, layout.bounds().center().y);
+    let at = match layout.index_for_position(position) {
+        Ok(at) => at,
+        Err(at) => return at.min(text.len()),
+    };
+    let next = (at + 1..text.len())
+        .find(|&index| text.is_char_boundary(index))
+        .unwrap_or(text.len());
+    match (
+        layout.position_for_index(at),
+        layout.position_for_index(next),
+    ) {
+        (Some(before), Some(after)) if position.x - before.x > after.x - position.x => next,
+        _ => at,
     }
 }
 
@@ -586,6 +682,12 @@ pub struct JsonView {
     /// The scroll of the one block of a short raw text and of the list of a long one.
     raw_scroll: Scroll,
     raw_list_scroll: Scroll<ListState>,
+    /// Where a drag over the tree began while its button is still down.
+    pressed: Option<Caret>,
+    /// The text a drag selected: its first end and its last. Cmd+C copies it.
+    selection: Option<(Caret, Caret)>,
+    /// Made at the first draw: the tree takes the keyboard when it is pressed.
+    focus: Option<FocusHandle>,
     lang: Lang,
     theme_mode: ThemeMode,
 }
@@ -632,6 +734,9 @@ impl JsonView {
             flags: OpenFlags::new(),
             rows: Vec::new(),
             widest: 0,
+            pressed: None,
+            selection: None,
+            focus: None,
             lang,
             theme_mode,
         };
@@ -648,10 +753,60 @@ impl JsonView {
             .map(|value| flatten(value, &self.flags))
             .unwrap_or_default();
         self.widest = widest_row(&self.rows, self.lang);
+        self.drop_selection();
+    }
+
+    /// The rows changed or left the screen: a selection would point at other text.
+    fn drop_selection(&mut self) {
+        self.pressed = None;
+        self.selection = None;
+    }
+
+    fn press(&mut self, caret: Caret, cx: &mut Context<Self>) {
+        self.pressed = Some(caret);
+        if self.selection.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn drag_to(&mut self, caret: Caret, cx: &mut Context<Self>) {
+        let Some(from) = self.pressed else {
+            return;
+        };
+        let selection = (from != caret).then_some((from.min(caret), from.max(caret)));
+        if self.selection != selection {
+            self.selection = selection;
+            cx.notify();
+        }
+    }
+
+    fn release(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.pressed = None;
+    }
+
+    fn copy_selection(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((lo, hi)) = self.selection {
+            let text = selected_text(&self.rows, self.lang, lo, hi);
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Selects the bytes `range` of the line of `row`: what a drag over them does.
+    pub fn select(&mut self, row: usize, range: Range<usize>, cx: &mut Context<Self>) {
+        let (lo, hi) = (
+            Caret {
+                row,
+                at: range.start,
+            },
+            Caret { row, at: range.end },
+        );
+        self.selection = Some((lo, hi));
+        cx.notify();
     }
 
     fn set_pretty(&mut self, pretty: bool, cx: &mut Context<Self>) {
         self.pretty = pretty;
+        self.drop_selection();
         if pretty && self.rows.is_empty() {
             self.rebuild();
         }
@@ -796,10 +951,11 @@ impl JsonView {
     }
 
     fn render_row(&self, index: usize, row: &Row, t: &Tokens, cx: &Context<Self>) -> AnyElement {
-        let span = |color: Rgba, text: String| div().flex_none().text_color(color).child(text);
-        let punct = t.json_punct;
         let mut line = div()
             .id(("json-row", index))
+            // As wide as the list at the least: a drag that passes the blank end of
+            // a short line still follows the pointer.
+            .min_w_full()
             .h(px(ROW_HEIGHT))
             .pl(px(row.pad))
             .flex()
@@ -817,63 +973,85 @@ impl JsonView {
                 clickable(("json-caret", index))
                     .flex_none()
                     .cursor_pointer()
-                    .text_color(punct)
+                    .text_color(t.json_punct)
                     .child(if open { "▾ " } else { "▸ " })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_node_open(&path, !open, cx)
                     })),
             );
         }
-        match &row.label {
-            Some(Label::Index(index)) => {
-                line = line.child(span(punct, format!("{index}: ")));
+
+        // One text for the whole line: a drag is measured against its layout.
+        let parts = row_parts(row, self.lang);
+        let text: SharedString = line_text(row, self.lang).into();
+        let selected = self
+            .selection
+            .map_or(0..0, |(lo, hi)| selected_range(index, text.len(), lo, hi));
+        let mut runs = Vec::new();
+        let mut start = 0;
+        for (ink, part) in &parts {
+            let color = match ink {
+                Ink::Punct => t.json_punct,
+                Ink::Key => t.json_key,
+                Ink::Value(ScalarKind::Null) => t.json_null,
+                Ink::Value(ScalarKind::String) => t.json_string,
+                Ink::Value(ScalarKind::Number) => t.json_number,
+                Ink::Value(ScalarKind::Bool) => t.json_bool,
+            };
+            let end = start + part.len();
+            let (from, to) = (
+                selected.start.clamp(start, end),
+                selected.end.clamp(start, end),
+            );
+            for (range, marked) in [(start..from, false), (from..to, true), (to..end, false)] {
+                if !range.is_empty() {
+                    let style = HighlightStyle {
+                        color: Some(color.into()),
+                        background_color: marked.then(|| t.accent_border.into()),
+                        ..Default::default()
+                    };
+                    runs.push((range, style));
+                }
             }
-            Some(Label::Name(name)) => {
-                line = line
-                    .child(span(t.json_key, quote(name)))
-                    .child(span(punct, ": ".to_owned()));
-            }
-            None => {}
+            start = end;
         }
-        let comma = |line: Stateful<Div>| {
-            line.when(row.comma, |line| line.child(span(punct, ",".to_owned())))
+        let styled = StyledText::new(text.clone()).with_highlights(runs);
+        let layout = styled.layout().clone();
+        let caret_at = move |position: Point<Pixels>| Caret {
+            row: index,
+            at: index_at(&layout, &text, position),
         };
-        let line = match &row.kind {
-            RowKind::Scalar { kind, text } => {
-                let color = match kind {
-                    ScalarKind::Null => t.json_null,
-                    ScalarKind::String => t.json_string,
-                    ScalarKind::Number => t.json_number,
-                    ScalarKind::Bool => t.json_bool,
-                };
-                comma(line.child(span(color, text.clone())))
-            }
-            RowKind::Open { bracket } => line.child(span(punct, bracket.to_string())),
-            RowKind::Closed {
-                open,
-                close,
-                count,
-                is_array,
-            } => {
+
+        let holder = match &row.kind {
+            RowKind::Closed { .. } => {
                 let path = row.path.clone();
-                let summary = closed_summary(self.lang, *open, *close, *count, *is_array);
-                comma(
-                    line.child(
-                        clickable(("json-summary", index))
-                            .flex_none()
-                            .cursor_pointer()
-                            .text_color(punct)
-                            .child(summary)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.set_node_open(&path, true, cx)
-                            })),
-                    ),
-                )
+                clickable(("json-summary", index))
+                    .cursor_pointer()
+                    // A drag over the line selected its text: that is not a click.
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if this.selection.is_none() {
+                            this.set_node_open(&path, true, cx)
+                        }
+                    }))
             }
-            RowKind::More(n) => line.child(span(punct, with_count(self.lang, "json.more", *n))),
-            RowKind::Close { bracket } => comma(line.child(span(punct, bracket.to_string()))),
+            _ => clickable(("json-line", index)).cursor_text(),
         };
-        line.into_any_element()
+        let press = caret_at.clone();
+        line.child(holder.flex_none().child(styled))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.press(press(event.position), cx)
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if event.dragging() {
+                    this.drag_to(caret_at(event.position), cx)
+                } else {
+                    this.pressed = None;
+                }
+            }))
+            .into_any_element()
     }
 }
 
@@ -930,10 +1108,18 @@ impl Render for JsonView {
         .debug_selector(|| "json-tree".into())
         .w_full()
         .h(px(content));
+        let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         // The box is a wrapper: the list counts its own padding twice when it
         // places rows. Its padding is also where the bars are.
         let tree = div()
             .relative()
+            // Pressed it takes the keyboard. The key context is the one of the
+            // text fields so their Cmd+C binding copies the selection here too.
+            .track_focus(&focus)
+            .key_context("TextInput")
+            .on_action(cx.listener(Self::copy_selection))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
             .w_full()
             .p(px(PADDING))
             .bg(t.theme.bg)
@@ -1467,6 +1653,114 @@ mod tests {
         );
         click("json-caret-0", cx);
         assert_eq!(shown(&view, cx), ["▸ { … 2 keys }"]);
+    }
+
+    #[test]
+    fn selection_copies_the_text_between_its_two_ends() {
+        let rows = flatten(&parse(r#"{"id":"abc-123","n":[1,2]}"#), &OpenFlags::new());
+        let (lo, hi) = (Caret { row: 1, at: 7 }, Caret { row: 1, at: 14 });
+        assert_eq!(selected_text(&rows, Lang::En, lo, hi), "abc-123");
+        // Lines after the first keep the indent they are drawn with.
+        let (lo, hi) = (Caret { row: 2, at: 0 }, Caret { row: 4, at: 4 });
+        assert_eq!(
+            selected_text(&rows, Lang::En, lo, hi),
+            "\"n\": [\n    0: 1,\n    1: 2"
+        );
+    }
+
+    /// Drags over the bytes `range` of the line found by `selector`.
+    fn drag_over(
+        selector: &'static str,
+        range: Range<usize>,
+        len: usize,
+        cx: &mut VisualTestContext,
+    ) {
+        let line = cx.debug_bounds(selector).expect("the line is drawn");
+        let cell = line.size.width / len as f32;
+        let at = |index: usize, nudge: f32| {
+            point(
+                line.left() + cell * index as f32 + px(nudge),
+                line.center().y,
+            )
+        };
+        let (button, none) = (gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(at(range.start, 1.0), button, none);
+        cx.simulate_mouse_move(at(range.end, -1.0), button, none);
+        cx.simulate_mouse_up(at(range.end, -1.0), button, none);
+        cx.run_until_parked();
+    }
+
+    fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    #[gpui::test]
+    fn dragging_over_a_value_selects_it_and_cmd_c_copies_it(cx: &mut TestAppContext) {
+        cx.update(rever_ui_kit::text_input::bind_keys);
+        let (view, cx) = open(r#"{"id":"abc-123","n":7}"#, cx);
+        // The line reads `"id": "abc-123",` and the value is its bytes 7 to 14.
+        drag_over("json-line-1", 7..14, 16, cx);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selection),
+            Some((Caret { row: 1, at: 7 }, Caret { row: 1, at: 14 }))
+        );
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(clipboard(cx), Some("abc-123".to_owned()));
+    }
+
+    #[gpui::test]
+    fn dragging_up_over_two_lines_copies_both(cx: &mut TestAppContext) {
+        cx.update(rever_ui_kit::text_input::bind_keys);
+        let (_, cx) = open(r#"{"id":"abc-123","n":7}"#, cx);
+        let from = cx.debug_bounds("json-line-2").unwrap();
+        let to = cx.debug_bounds("json-line-1").unwrap();
+        let (button, none) = (gpui::MouseButton::Left, Modifiers::none());
+        // From past the end of `"n": 7` up to before the start of the line above.
+        cx.simulate_mouse_down(
+            point(from.right() + px(40.0), from.center().y),
+            button,
+            none,
+        );
+        cx.simulate_mouse_move(point(to.left() - px(4.0), to.center().y), button, none);
+        cx.simulate_mouse_up(point(to.left() - px(4.0), to.center().y), button, none);
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(
+            clipboard(cx),
+            Some("\"id\": \"abc-123\",\n  \"n\": 7".to_owned())
+        );
+    }
+
+    #[gpui::test]
+    fn click_without_a_drag_drops_the_selection(cx: &mut TestAppContext) {
+        cx.update(rever_ui_kit::text_input::bind_keys);
+        let (view, cx) = open(r#"{"id":"abc-123","n":7}"#, cx);
+        drag_over("json-line-1", 7..14, 16, cx);
+        click("json-line-2", cx);
+        assert_eq!(view.read_with(cx, |view, _| view.selection), None);
+        cx.write_to_clipboard(ClipboardItem::new_string("before".to_owned()));
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(clipboard(cx), Some("before".to_owned()));
+    }
+
+    #[gpui::test]
+    fn moving_over_the_tree_after_the_button_is_up_selects_nothing(cx: &mut TestAppContext) {
+        let (view, cx) = open(r#"{"id":"abc-123","n":7}"#, cx);
+        click("json-line-1", cx);
+        let to = cx.debug_bounds("json-line-2").unwrap().center();
+        cx.simulate_mouse_move(to, gpui::MouseButton::Left, Modifiers::none());
+        assert_eq!(view.read_with(cx, |view, _| view.selection), None);
+    }
+
+    #[gpui::test]
+    fn dragging_inside_a_closed_line_selects_and_does_not_open_it(cx: &mut TestAppContext) {
+        let (view, cx) = open(r#"{"a":{"b":[1,2]}}"#, cx);
+        // The line reads `"b": [ … 2 items ]`.
+        drag_over("json-summary-2", 1..2, 20, cx);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selection),
+            Some((Caret { row: 2, at: 1 }, Caret { row: 2, at: 2 }))
+        );
+        assert_eq!(shown(&view, cx).len(), 5);
     }
 
     #[gpui::test]

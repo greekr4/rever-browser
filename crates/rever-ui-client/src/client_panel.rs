@@ -204,6 +204,11 @@ impl ClientPanel {
 
     /// Traffic arrived: take the new API calls in. `page_url` is the page in front,
     /// whose sites are listed first.
+    /// The request editor of the page.
+    pub fn editor(&self) -> &Entity<RepeaterPanel> {
+        &self.editor
+    }
+
     pub fn refresh(&mut self, page_url: &str, cx: &mut Context<Self>) {
         let traffic = self.traffic.clone();
         self.store.update(cx, |store, cx| {
