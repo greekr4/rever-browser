@@ -1,0 +1,192 @@
+use rever_tools_redteam::findings::MachineFinding;
+use serde_json::Value;
+
+use super::checks::severity_of_check;
+use super::endpoints::path_of;
+
+/// The title of a finding a `revb call finding_add` was given, when it has one.
+pub(super) fn finding_title(args: Option<&Value>) -> Option<String> {
+    ["title", "name"]
+        .iter()
+        .find_map(|key| args?.get(*key)?.as_str())
+        .map(str::to_owned)
+}
+
+/// A `revb` tool call, said as a line of terminal activity: what the scan is
+/// doing, not the raw tool name (the log read as "Bash / browser_navigate"
+/// before). English, no em dash.
+pub(super) fn tool_action(tool: &str, args: Option<&Value>) -> String {
+    let field = |key: &str| args.and_then(|a| a.get(key)).and_then(Value::as_str);
+    let target = field("url")
+        .or_else(|| field("path"))
+        .map(str::to_owned)
+        .or_else(|| field("param").map(|p| format!("param {p}")))
+        .or_else(|| field("requestId").map(|id| format!("req {id}")));
+    let with = |verb: &str| match &target {
+        Some(t) => format!("{verb} {t}"),
+        None => verb.to_owned(),
+    };
+    match tool {
+        "browser_navigate" => with("navigating"),
+        "browser_click" => with("clicking"),
+        "browser_type" | "browser_fill" => with("typing into"),
+        "browser_tabs" => "listing tabs".to_owned(),
+        "list_requests" => "listing captured requests".to_owned(),
+        "replay_request" => with("replaying"),
+        "raw_http" | "grpc_call" => with("sending a crafted request to"),
+        "security_inspect" => "inspecting the response".to_owned(),
+        "scan_secrets" => "scanning the response for secrets".to_owned(),
+        "finding_add" => "recording a finding".to_owned(),
+        "finding_list" => "reviewing the findings so far".to_owned(),
+        t if t.ends_with("_probe") || t.ends_with("_test") => {
+            let name = t.trim_end_matches("_probe").trim_end_matches("_test");
+            match &target {
+                Some(tg) => format!("probing {name} ({tg})"),
+                None => format!("probing {name}"),
+            }
+        }
+        other => with(&other.replace('_', " ")),
+    }
+}
+
+/// A bare shell command the worker ran itself, trimmed to one short line so the
+/// log shows `$ <command>` instead of a blank "Bash".
+pub(super) fn shell_summary(command: &str) -> String {
+    let one = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > 60 {
+        format!("{}...", one.chars().take(57).collect::<String>())
+    } else {
+        one
+    }
+}
+
+/// Whether a `finding_add` result shows the store actually saved a new finding.
+/// A real save returns a JSON object carrying the new finding's `"id"`; the
+/// dedup and noise gates return a plain `not saved: …` string, and a validation
+/// error carries neither. A worker cut off at its deadline produces no result at
+/// all, so its finding is simply never tallied. The tally thus matches the set
+/// the report reads back from `findings.json`.
+pub(super) fn finding_saved(result: &str) -> bool {
+    result.contains("\"id\"") && !result.contains("not saved")
+}
+
+/// A finding for a machine check built straight from the probe result so the
+/// scan records it without a model session. It is a hit (`vulnerable=true`) or a
+/// candidate the probe reported without one.
+/// `confirmed` means the probe actively proved impact (see `probe_confirmed`):
+/// the finding is persisted Confirmed, with no model session needed.
+pub(super) fn machine_finding(
+    check: &'static str,
+    method: &str,
+    url: &str,
+    evidence: &str,
+    fired: bool,
+    confirmed: bool,
+) -> MachineFinding {
+    let path = path_of(url);
+    let summary: String = evidence.chars().take(400).collect();
+    // A candidate keeps the rank its own finding rows gave it: an unconfirmed
+    // report must not borrow the check's full severity.
+    let severity = match (fired, row_severity(evidence)) {
+        (true, _) | (false, None) => severity_of_check(check),
+        (false, Some(severity)) => severity,
+    };
+    let state = if confirmed {
+        "confirmed"
+    } else if fired {
+        "fired"
+    } else {
+        "candidate"
+    };
+    let close = if confirmed {
+        "Confirmed: the probe actively proved impact (verdict=confirmed over a raw socket / guarded send), so no model session is needed."
+    } else {
+        "Unconfirmed: a model must reproduce and prove impact to confirm (candidate)."
+    };
+    MachineFinding {
+        url: url.to_owned(),
+        title: format!("Machine probe {state}: {check} ({method} {path})"),
+        body: format!(
+            "Deterministic machine probe {check} {}.\nTarget: {method} {url}\nEvidence: {summary}\n{close}",
+            if fired {
+                "fired with vulnerable=true"
+            } else {
+                "reported a candidate with vulnerable=false"
+            }
+        ),
+        category: "vuln".to_owned(),
+        severity: severity.to_owned(),
+        check: check.to_owned(),
+        tags: vec!["machine-probe".to_owned(), check.to_owned()],
+        confirmed,
+    }
+}
+
+/// The severity the probe's own finding rows name when it is a known rank.
+fn row_severity(evidence: &str) -> Option<&'static str> {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(evidence) else {
+        return None;
+    };
+    let rows = fields.get("findings")?.as_array()?;
+    rows.iter()
+        .find_map(|row| match row.get("severity")?.as_str()? {
+            "critical" => Some("critical"),
+            "high" => Some("high"),
+            "medium" => Some("medium"),
+            "low" => Some("low"),
+            _ => None,
+        })
+}
+
+/// A short log tag for a page URL: its last path segment (the host when the
+/// path is empty), so worker lines read `[items]` instead of the full URL.
+pub(super) fn short_tag(url: &str) -> String {
+    // The URL parser percent-encodes non-ASCII; undo the hex pairs for display.
+    let decode = |text: &str| {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == b'%' && at + 3 <= bytes.len() {
+                let hex = std::str::from_utf8(&bytes[at + 1..at + 3]).unwrap_or("");
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    out.push(byte);
+                    at += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[at]);
+            at += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let parsed = url::Url::parse(url).ok();
+    let segment = parsed
+        .as_ref()
+        .and_then(|url| url.path().split('/').rfind(|s| !s.is_empty()))
+        .map(decode);
+    let tag = segment
+        .or_else(|| parsed.map(|url| url.host_str().unwrap_or_default().to_owned()))
+        .unwrap_or_else(|| url.split(['?', '#']).next().unwrap_or(url).to_owned());
+    let mut chars: Vec<char> = tag.chars().collect();
+    if chars.len() > 15 {
+        chars.truncate(15);
+        chars.push('…');
+    }
+    chars.into_iter().collect()
+}
+
+/// A tile label: `host + path` (the TS grid's `loc`), rooted paths kept.
+pub(crate) fn short_loc(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(parsed) => {
+            let path = parsed.path();
+            format!(
+                "{}{}",
+                parsed.host_str().unwrap_or_default(),
+                if path == "/" { "" } else { path }
+            )
+        }
+        Err(_) => url.split(['?', '#']).next().unwrap_or(url).to_owned(),
+    }
+}
