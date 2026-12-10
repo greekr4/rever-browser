@@ -15,3 +15,8 @@ indexmap = { version = "2", features = ["serde"] }
 regex = "1"
 # WHATWG URL parsing, standing in for JavaScript's `new URL()` and URLSearchParams.
 url = "2"
+
+[dev-dependencies]
+# The tests of the tool spec: rstest runs one table of kinds, proptest generates name lists and integers.
+rstest = "0.29"
+proptest = "1.12"

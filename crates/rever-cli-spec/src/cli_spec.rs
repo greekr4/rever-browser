@@ -985,11 +985,11 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
     })
 }
 
-fn json_fields(command: &CliCommand) -> Option<&Record<CliParam>> {
+pub(crate) fn json_fields(command: &CliCommand) -> Option<&Record<CliParam>> {
     command.body.as_ref()?.json.as_ref()
 }
 
-fn form_fields(command: &CliCommand) -> Option<&Record<CliParam>> {
+pub(crate) fn form_fields(command: &CliCommand) -> Option<&Record<CliParam>> {
     command.body.as_ref()?.form.as_ref()
 }
 
@@ -1217,8 +1217,12 @@ pub fn export_curl(data: &CliData) -> String {
         let form = form_fields(command).filter(|fields| !fields.is_empty());
         let extra = if let Some(json) = json {
             let pairs: Vec<String> = json
-                .keys()
-                .map(|name| format!("\"{name}\":\"${name}\""))
+                .iter()
+                .map(|(name, param)| match param.kind {
+                    // Without quotes the flag has to hold a number or a bool.
+                    CliParamKind::Int | CliParamKind::Bool => format!("\"{name}\":${name}"),
+                    CliParamKind::String => format!("\"{name}\":\"${name}\""),
+                })
                 .collect();
             format!(
                 " -H 'content-type: application/json' --data '{{{}}}'",
@@ -1275,8 +1279,40 @@ fn set_pair(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
     }
 }
 
+/// One field of a JSON body, at the type its kind says. The TypeScript sends every
+/// flag as a string, and an API that checks types answers 400 to a number in quotes.
+/// So an int flag that reads as an integer goes out as a number and a bool flag as
+/// `true` or `false`. Text that does not read as its kind goes out as it was. `007`
+/// stays a string that way, since JSON has no such number.
+fn json_field(kind: CliParamKind, text: &str) -> Value {
+    match kind {
+        CliParamKind::String => Value::String(text.to_owned()),
+        CliParamKind::Bool => match text {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => Value::String(text.to_owned()),
+        },
+        CliParamKind::Int => json_integer(text).map_or_else(
+            || Value::String(text.to_owned()),
+            |number| Value::Number(number.into()),
+        ),
+    }
+}
+
+/// The integer `text` writes as JSON: digits with a leading minus, no leading
+/// zero, and inside `i64`.
+fn json_integer(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let zero_padded = digits.len() > 1 && digits.starts_with('0');
+    if digits.is_empty() || zero_padded || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 /// Err is `missing <flag>`, or the message of the error the TypeScript throws
-/// when the base URL does not parse.
+/// when the base URL does not parse. A JSON body holds an int or bool flag as
+/// a number or a bool, and every other flag as a string.
 pub fn build_cli_request(
     base_url: &str,
     command: &CliCommand,
@@ -1326,7 +1362,15 @@ pub fn build_cli_request(
     let form = form_fields(command).filter(|fields| !fields.is_empty());
     let mut body = None;
     if let Some(json) = json {
-        let payload = js_key_order(filled(json)?);
+        let payload: Record<Value> = js_key_order(filled(json)?)
+            .into_iter()
+            .map(|(name, text)| {
+                let kind = json
+                    .get(&name)
+                    .map_or(CliParamKind::String, |param| param.kind);
+                (name, json_field(kind, &text))
+            })
+            .collect();
         if !payload.is_empty() {
             body = serde_json::to_string(&payload).ok();
         }
@@ -1656,6 +1700,8 @@ pub fn build_extract_expression(spec: &ExtractSpec) -> String {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+    use rstest::rstest;
     use serde_json::json;
 
     use super::*;
@@ -2727,7 +2773,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
             "curl -sS -A \"$UA\" -X GET \"$BASE/orders/$id0?page=$page&a%20b=$a b\"",
             "",
             "# post-items  POST /items  write",
-            "curl -sS -A \"$UA\" -X POST \"$BASE/items\" -H 'content-type: application/json' --data '{\"title\":\"$title\",\"n\":\"$n\"}'",
+            "curl -sS -A \"$UA\" -X POST \"$BASE/items\" -H 'content-type: application/json' --data '{\"title\":\"$title\",\"n\":$n}'",
             "",
             "# post-login  POST /login  write",
             "curl -sS -A \"$UA\" -X POST \"$BASE/login\" --data 'user%20name=$user name&ok=$ok'",
@@ -2739,6 +2785,29 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
             "",
         ];
         assert_eq!(export_curl(&shop()), expected.join("\n"));
+    }
+
+    #[test]
+    fn curl_export_leaves_quotes_off_int_and_bool_json_flags_only() {
+        let command = CliCommand {
+            body: Some(CliBody {
+                json: Some(record([
+                    ("qty", optional(CliParamKind::Int)),
+                    ("gift", optional(CliParamKind::Bool)),
+                    ("note", optional(CliParamKind::String)),
+                ])),
+                form: None,
+            }),
+            ..command("post-items", "POST", "/items")
+        };
+        let data = CliData {
+            commands: vec![command],
+            ..shop()
+        };
+        assert!(
+            export_curl(&data)
+                .contains("--data '{\"qty\":$qty,\"gift\":$gift,\"note\":\"$note\"}'")
+        );
     }
 
     fn built(url: &str, method: &str, body: Option<&str>) -> Result<BuiltCliRequest, String> {
@@ -2774,7 +2843,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
             built(
                 "https://shop.example/items",
                 "POST",
-                Some(r#"{"title":"Hat \"L\"","n":"2"}"#)
+                Some(r#"{"title":"Hat \"L\"","n":2}"#)
             )
         );
         assert_eq!(
@@ -2859,6 +2928,164 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
                 &strings([("page", "2"), ("a b", "new")])
             ),
             built("https://shop.example/p?page=2&z=%25zz&a+b=new", "GET", None)
+        );
+    }
+
+    #[test]
+    fn json_body_holds_each_flag_at_the_type_of_its_kind() {
+        let command = CliCommand {
+            body: Some(CliBody {
+                json: Some(record([
+                    ("qty", param(CliParamKind::Int, true)),
+                    ("gift", optional(CliParamKind::Bool)),
+                    ("note", optional(CliParamKind::String)),
+                ])),
+                form: None,
+            }),
+            ..command("post-items", "POST", "/items")
+        };
+        let built = build_cli_request(
+            "https://shop.example",
+            &command,
+            &strings([("qty", "2"), ("gift", "true"), ("note", "2")]),
+        )
+        .expect("builds");
+        // A string flag keeps its text, even where the text reads as a number or a bool.
+        assert_eq!(
+            built.body.as_deref(),
+            Some(r#"{"qty":2,"gift":true,"note":"2"}"#)
+        );
+    }
+
+    #[test]
+    fn json_body_leaves_an_optional_flag_without_a_value_out() {
+        let command = CliCommand {
+            body: Some(CliBody {
+                json: Some(record([
+                    ("qty", param(CliParamKind::Int, true)),
+                    ("gift", optional(CliParamKind::Bool)),
+                ])),
+                form: None,
+            }),
+            ..command("post-items", "POST", "/items")
+        };
+        let built = build_cli_request("https://shop.example", &command, &strings([("qty", "2")]))
+            .expect("builds");
+        assert_eq!(built.body.as_deref(), Some(r#"{"qty":2}"#));
+    }
+
+    #[rstest]
+    #[case::integer(CliParamKind::Int, "2", r#"{"f":2}"#)]
+    #[case::negative(CliParamKind::Int, "-7", r#"{"f":-7}"#)]
+    #[case::smallest(
+        CliParamKind::Int,
+        "-9223372036854775808",
+        r#"{"f":-9223372036854775808}"#
+    )]
+    #[case::zero(CliParamKind::Int, "0", r#"{"f":0}"#)]
+    #[case::zero_padded(CliParamKind::Int, "007", r#"{"f":"007"}"#)]
+    #[case::decimal(CliParamKind::Int, "2.5", r#"{"f":"2.5"}"#)]
+    #[case::too_large(
+        CliParamKind::Int,
+        "9223372036854775808",
+        r#"{"f":"9223372036854775808"}"#
+    )]
+    #[case::padded_with_space(CliParamKind::Int, " 2", r#"{"f":" 2"}"#)]
+    #[case::plus_sign(CliParamKind::Int, "+5", r#"{"f":"+5"}"#)]
+    #[case::true_flag(CliParamKind::Bool, "true", r#"{"f":true}"#)]
+    #[case::false_flag(CliParamKind::Bool, "false", r#"{"f":false}"#)]
+    #[case::one_as_bool(CliParamKind::Bool, "1", r#"{"f":"1"}"#)]
+    #[case::spelled_differently(CliParamKind::Bool, "True", r#"{"f":"True"}"#)]
+    #[case::digits_as_string(CliParamKind::String, "12", r#"{"f":"12"}"#)]
+    #[case::bool_as_string(CliParamKind::String, "true", r#"{"f":"true"}"#)]
+    fn json_body_field_goes_out_at_the_type_of_its_kind(
+        #[case] kind: CliParamKind,
+        #[case] text: &str,
+        #[case] body: &str,
+    ) {
+        let command = CliCommand {
+            body: Some(CliBody {
+                json: Some(record([("f", optional(kind))])),
+                form: None,
+            }),
+            ..command("post-items", "POST", "/items")
+        };
+        let built = build_cli_request("https://shop.example", &command, &strings([("f", text)]));
+        assert_eq!(
+            built.ok().and_then(|built| built.body),
+            Some(body.to_owned())
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn int_flag_goes_out_as_its_number_in_the_json_body(number: i64) {
+            let command = CliCommand {
+                body: Some(CliBody {
+                    json: Some(record([("f", optional(CliParamKind::Int))])),
+                    form: None,
+                }),
+                ..command("post-items", "POST", "/items")
+            };
+            let built = build_cli_request(
+                "https://shop.example",
+                &command,
+                &strings([("f", &number.to_string())]),
+            );
+            let body = built
+                .ok()
+                .and_then(|built| built.body)
+                .and_then(|body| serde_json::from_str::<Value>(&body).ok());
+            prop_assert_eq!(body, Some(json!({ "f": number })));
+        }
+    }
+
+    #[test]
+    fn typed_json_body_leaves_path_and_query_values_as_text() {
+        let command = CliCommand {
+            params: record([("id0", param(CliParamKind::String, true))]),
+            query: record([("page", optional(CliParamKind::Int))]),
+            body: Some(CliBody {
+                json: Some(record([("qty", optional(CliParamKind::Int))])),
+                form: None,
+            }),
+            ..command("put-items-id0", "PUT", "/items/{id0}")
+        };
+        assert_eq!(
+            build_cli_request(
+                "https://shop.example",
+                &command,
+                &strings([("id0", "7 a"), ("page", "2"), ("qty", "3")])
+            ),
+            built(
+                "https://shop.example/items/7%20a?page=2",
+                "PUT",
+                Some(r#"{"qty":3}"#)
+            )
+        );
+    }
+
+    #[test]
+    fn nested_values_of_a_captured_json_body_are_string_flags() {
+        // The compiler keeps a scalar only, so an array or an object goes out as text.
+        let data = compile(&[post(
+            "p",
+            "https://shop.example/api/items",
+            r#"{"tags":["a","b"],"meta":{"x":1},"qty":2}"#,
+        )]);
+        let built = build_cli_request(
+            "https://shop.example",
+            &data.commands[0],
+            &strings([
+                ("tags", r#"["a","b"]"#),
+                ("meta", r#"{"x":1}"#),
+                ("qty", "3"),
+            ]),
+        )
+        .expect("builds");
+        assert_eq!(
+            built.body.as_deref(),
+            Some(r#"{"tags":"[\"a\",\"b\"]","meta":"{\"x\":1}","qty":3}"#)
         );
     }
 
