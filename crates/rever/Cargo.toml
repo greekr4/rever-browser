@@ -36,6 +36,8 @@ rever-ui-repeater = { path = "../rever-ui-repeater" }
 rever-ui-client = { path = "../rever-ui-client" }
 rever-ui-workflows = { path = "../rever-ui-workflows" }
 rever-cli-spec = { path = "../rever-cli-spec" }
+# `rever mcp serve` and `rever api call`: the two subcommands that run before the window opens.
+rever-api-export = { path = "../rever-api-export" }
 rever-cookie-import = { path = "../rever-cookie-import" }
 # Only `time`: the promise-poll in bridge.rs sleeps between page reads on the
 # MCP server's tokio runtime (no new dependency — tokio is already in the tree).

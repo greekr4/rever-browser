@@ -1,0 +1,26 @@
+[package]
+name = "rever-api-export"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The API bundle (api.json) and the two runners of its endpoints: rever mcp serve and rever api call"
+
+[dependencies]
+rever-cli-spec = { path = "../rever-cli-spec" }
+# send_verified: the one send path, which checks the server certificate.
+rever-tools-http = { path = "../rever-tools-http" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+url = "2"
+thiserror = "2"
+# The runtime rmcp's stdio transport needs.
+tokio = { version = "1", features = ["rt", "io-std"] }
+# The official Rust SDK of the Model Context Protocol. Only the stdio server: no
+# HTTP transport, no macros.
+rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io"] }
+
+[dev-dependencies]
+# The tests are the MCP client: they talk to the server over an in-memory pipe.
+rmcp = { version = "3.13", default-features = false, features = ["client", "transport-async-rw"] }
+tokio = { version = "1", features = ["macros", "io-util", "net", "rt", "time"] }
+rstest = "0.29"
