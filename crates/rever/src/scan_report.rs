@@ -5,7 +5,7 @@
 use rever_analysis::endpoints::site_of;
 use rever_cli_spec::shelf::{ShelfEndpoint, ShelfSite};
 use rever_core::address::normalize_address;
-use rever_scan_report::{EndpointRow, ReportInput, ReportMeta};
+use rever_scan_report::{EndpointRow, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
 
@@ -83,6 +83,8 @@ pub(crate) fn report_input(
         findings,
         findings_markdown,
         summary_missing: None,
+        kind: ReportKind::RedTeam,
+        mcp: None,
     }
 }
 

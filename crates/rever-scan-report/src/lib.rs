@@ -1,14 +1,18 @@
 //! The HTML report of one scan. Pure: it takes a [`ReportInput`] and returns one
 //! self-contained HTML string. No script, no network, no file IO.
 //!
+//! A report is for a Red Team scan or for an API scan ([`ReportKind`]).
+//!
 //! Every string from the scan (paths, hosts, summaries, findings) is untrusted: a
 //! scanned page can steer what a model writes. Text is escaped and the findings
 //! Markdown goes through [`markdown`], which shows raw HTML as text and keeps only
 //! web and mail links.
 
+mod export;
 mod markdown;
 mod svg;
 
+use rever_cli_spec::cli_spec::CliCommand;
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_scope::findings_dedupe::is_scan_noise;
 use rever_tools_redteam::findings::{Finding, ReportBucket, report_bucket};
@@ -51,6 +55,31 @@ pub struct EndpointRow {
     pub summary: Option<Summary>,
 }
 
+/// Which scan a report is for. It picks the overview tiles and the last sections. It
+/// also picks the heading and the table of contents that go with them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReportKind {
+    /// The Red Team scan. The report ends with the security findings.
+    #[default]
+    RedTeam,
+    /// The API scan. The report ends with the CLI export and MCP export sections. A tool
+    /// is named after its command cut to 64 characters. A clash after the cut is settled
+    /// by order: list the endpoints in the order of the bundle the server reads.
+    ApiScan,
+}
+
+/// What the report of an API scan says about its MCP export. The report reads the
+/// tools themselves off its endpoints. These are the three things it cannot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpInfo {
+    /// How many endpoints the server serves as tools.
+    pub tools: usize,
+    /// The command that attaches the server to an MCP client. It is shown as it is.
+    pub attach: String,
+    /// Whether `api.json` lets write commands run.
+    pub writes: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReportInput {
     pub meta: ReportMeta,
@@ -60,6 +89,11 @@ pub struct ReportInput {
     pub findings_markdown: String,
     /// Why no summary was made, shown above the endpoint cards when none has one.
     pub summary_missing: Option<String>,
+    /// Which scan the report is for. A Red Team report ignores [`Self::mcp`].
+    pub kind: ReportKind,
+    /// The MCP export of an API scan report. `None` when there is none yet: the
+    /// report still lists the tools and says where the attach command comes from.
+    pub mcp: Option<McpInfo>,
 }
 
 /// The findings that point at one endpoint.
@@ -86,14 +120,20 @@ pub fn render(input: &ReportInput) -> String {
         .map(|ep| badge(ep, &findings))
         .collect();
     let target = esc(&input.meta.target);
+    let name = report_name(input.kind);
+    // Only a report with the export sections carries their style rules.
+    let export_css = match input.kind {
+        ReportKind::RedTeam => "",
+        ReportKind::ApiScan => export::CSS,
+    };
     let mut out = String::with_capacity(16_384 + input.endpoints.len() * 2_048);
     out.push_str(&format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\">\n\
-         <title>rever scan report {target}</title>\n<style>{CSS}</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
+         <title>{name} {target}</title>\n<style>{CSS}{export_css}</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
     ));
-    header(&mut out, &input.meta);
+    header(&mut out, &input.meta, input.kind);
     overview(&mut out, input, &findings);
     out.push_str(
         "<section id=\"map\">\n<h2>API map</h2>\n<p class=\"note\">Site and host on the left. \
@@ -109,48 +149,81 @@ pub fn render(input: &ReportInput) -> String {
     }
     out.push_str("</section>\n");
     endpoints(&mut out, input, &badges);
+    match input.kind {
+        ReportKind::RedTeam => findings_section(&mut out, &input.findings_markdown),
+        ReportKind::ApiScan => export::sections(&mut out, input),
+    }
+    footer(&mut out, input.kind);
+    out
+}
+
+/// The last section of a Red Team report: the Markdown findings as the scan wrote them.
+fn findings_section(out: &mut String, markdown: &str) {
     out.push_str(
         "<section id=\"findings\" class=\"findings\">\n<h2>Security findings</h2>\n\
          <p class=\"note\">This part is the Markdown report the scan already writes. \
          It is rendered here unchanged in content.</p>\n<div class=\"md\">\n",
     );
-    if input.findings_markdown.trim().is_empty() {
+    if markdown.trim().is_empty() {
         out.push_str("<p>No findings were recorded.</p>\n");
     } else {
-        out.push_str(&markdown::to_html(&input.findings_markdown));
+        out.push_str(&markdown::to_html(markdown));
     }
-    out.push_str(
-        "</div>\n</section>\n<footer>\n<p>Generated by rever. The API map and the endpoint \
-         table come from what the pages called during the scan. Findings come from the scan \
-         store. Summaries are model inferences from path and field names. No captured value \
-         is in this file.</p>\n</footer>\n</div>\n</body>\n</html>\n",
-    );
-    out
+    out.push_str("</div>\n</section>\n");
 }
 
-fn header(out: &mut String, meta: &ReportMeta) {
+fn footer(out: &mut String, kind: ReportKind) {
+    let findings = match kind {
+        ReportKind::RedTeam => " Findings come from the scan store.",
+        ReportKind::ApiScan => "",
+    };
+    out.push_str(&format!(
+        "<footer>\n<p>Generated by rever. The API map and the endpoint table come from what the \
+         pages called during the scan.{findings} Summaries are model inferences from path and \
+         field names. No captured value is in this file.</p>\n</footer>\n</div>\n</body>\n</html>\n"
+    ));
+}
+
+/// What the page calls itself: its title and its heading.
+fn report_name(kind: ReportKind) -> &'static str {
+    match kind {
+        ReportKind::RedTeam => "rever scan report",
+        ReportKind::ApiScan => "rever API scan report",
+    }
+}
+
+fn header(out: &mut String, meta: &ReportMeta, kind: ReportKind) {
     let secs = meta.duration_secs;
     let duration = match secs / 3600 {
         0 => format!("{}:{:02}", secs / 60, secs % 60),
         h => format!("{h}:{:02}:{:02}", secs / 60 % 60, secs % 60),
     };
     let fence = if meta.fenced { "on" } else { "off" };
+    // An API scan has one purpose of its own; a Red Team scan has a level.
+    let kind_line = match kind {
+        ReportKind::RedTeam => format!("Intensity {}", esc(&meta.intensity)),
+        ReportKind::ApiScan => "Purpose API Scan".to_owned(),
+    };
+    let last_links = match kind {
+        ReportKind::RedTeam => "<a href=\"#findings\">Findings</a>",
+        ReportKind::ApiScan => "<a href=\"#cli\">CLI export</a><a href=\"#mcp\">MCP export</a>",
+    };
     out.push_str(&format!(
-        "<header class=\"top\">\n<h1>rever scan report <span class=\"mono\">{}</span></h1>\n\
-         <div class=\"meta\"><span>Generated {}</span><span>Intensity {}</span>\
+        "<header class=\"top\">\n<h1>{} <span class=\"mono\">{}</span></h1>\n\
+         <div class=\"meta\"><span>Generated {}</span><span>{kind_line}</span>\
          <span>Pages {}</span><span>Duration {duration}</span><span>Safety fence {fence}</span>",
+        report_name(kind),
         esc(&meta.target),
         esc(&meta.generated_at),
-        esc(&meta.intensity),
         meta.pages,
     ));
     if let Some(model) = &meta.summary_model {
         out.push_str(&format!("<span>Summaries by {}</span>", esc(model)));
     }
-    out.push_str(
+    out.push_str(&format!(
         "</div>\n<nav class=\"toc\"><a href=\"#overview\">Overview</a><a href=\"#map\">API map</a>\
-         <a href=\"#endpoints\">Endpoints</a><a href=\"#findings\">Findings</a></nav>\n</header>\n",
-    );
+         <a href=\"#endpoints\">Endpoints</a>{last_links}</nav>\n</header>\n"
+    ));
 }
 
 fn overview(out: &mut String, input: &ReportInput, findings: &[&Finding]) {
@@ -159,36 +232,55 @@ fn overview(out: &mut String, input: &ReportInput, findings: &[&Finding]) {
     let mut hosts: Vec<&str> = eps.iter().map(|e| e.host.as_str()).collect();
     hosts.sort_unstable();
     hosts.dedup();
-    let (mut confirmed, mut candidate, mut recon) = (0, 0, 0);
-    // shortcut: counts skip the duplicate-endpoint merge the Markdown report does, so recon
-    // can read higher than its section; share the merged list if that ever confuses anyone.
-    for f in findings {
-        match bucket(f) {
-            ReportBucket::Confirmed => confirmed += 1,
-            ReportBucket::Candidate => candidate += 1,
-            ReportBucket::Recon => recon += 1,
+    let (note, middle): (&str, Vec<(String, &str)>) = match input.kind {
+        ReportKind::RedTeam => {
+            let (mut confirmed, mut candidate, mut recon) = (0, 0, 0);
+            // shortcut: counts skip the duplicate-endpoint merge the Markdown report does, so
+            // recon can read higher than its section; share the merged list if that ever
+            // confuses anyone.
+            for f in findings {
+                match bucket(f) {
+                    ReportBucket::Confirmed => confirmed += 1,
+                    ReportBucket::Candidate => candidate += 1,
+                    ReportBucket::Recon => recon += 1,
+                }
+            }
+            (
+                " Findings are split the way the Markdown report splits them.",
+                vec![
+                    (confirmed.to_string(), "Confirmed"),
+                    (candidate.to_string(), "To verify"),
+                    (recon.to_string(), "Recon"),
+                ],
+            )
         }
-    }
+        ReportKind::ApiScan => {
+            let (reads, writes) = export::effect_counts(eps);
+            let mut tiles = vec![(reads.to_string(), "Reads"), (writes.to_string(), "Writes")];
+            // Without an export there is no count the report could vouch for.
+            if let Some(mcp) = &input.mcp {
+                tiles.push((mcp.tools.to_string(), "MCP tools"));
+            }
+            ("", tiles)
+        }
+    };
     let summarized = eps.iter().filter(|e| e.summary.is_some()).count();
     out.push_str(&format!(
         "<section id=\"overview\">\n<h2>Overview</h2>\n<p class=\"note\">The site made {calls} \
-         API {} to {} {}. Findings are split the way the Markdown report splits them.</p>\n\
-         <div class=\"tiles\">\n",
+         API {} to {} {}.{note}</p>\n<div class=\"tiles\">\n",
         plural(calls, "call", "calls"),
         hosts.len(),
         plural(hosts.len(), "host", "hosts"),
     ));
-    let tiles = [
+    let mut tiles = vec![
         (eps.len().to_string(), "Endpoints"),
         (calls.to_string(), "Calls"),
-        (confirmed.to_string(), "Confirmed"),
-        (candidate.to_string(), "To verify"),
-        (recon.to_string(), "Recon"),
-        (
-            format!("{summarized} / {}", eps.len()),
-            "Endpoints summarized",
-        ),
     ];
+    tiles.extend(middle);
+    tiles.push((
+        format!("{summarized} / {}", eps.len()),
+        "Endpoints summarized",
+    ));
     for (value, label) in tiles {
         out.push_str(&format!(
             "<div class=\"tile\"><b>{value}</b><span>{label}</span></div>\n"
@@ -206,20 +298,22 @@ fn endpoints(out: &mut String, input: &ReportInput, badges: &[Badge]) {
         ));
         return;
     }
-    if eps.iter().any(|e| e.summary.is_some()) {
-        out.push_str(
-            "<p class=\"note\">A summary is what the model read from the path and the field \
-             names. It is an inference and not a fact read from the site.</p>\n",
-        );
+    let note = if eps.iter().any(|e| e.summary.is_some()) {
+        "A summary is what the model read from the path and the field names. It is an \
+         inference and not a fact read from the site."
+            .to_owned()
     } else {
         match &input.summary_missing {
-            Some(reason) => out.push_str(&format!(
-                "<p class=\"note\">No summaries. {}</p>\n",
-                esc(reason)
-            )),
-            None => out.push_str("<p class=\"note\">No summaries were made.</p>\n"),
+            Some(reason) => format!("No summaries. {}", esc(reason)),
+            None => "No summaries were made.".to_owned(),
         }
-    }
+    };
+    let names_note = if input.kind == ReportKind::ApiScan && eps.iter().any(|e| e.shelf.is_some()) {
+        " The blue name is the command in the CLI export and the tool name in the MCP export."
+    } else {
+        ""
+    };
+    out.push_str(&format!("<p class=\"note\">{note}{names_note}</p>\n"));
     let mut order: Vec<usize> = (0..eps.len()).collect();
     order.sort_by(|&a, &b| (&eps[a].host, tag(&eps[a])).cmp(&(&eps[b].host, tag(&eps[b]))));
     let many_hosts = order.iter().any(|&i| eps[i].host != eps[order[0]].host);
@@ -238,7 +332,7 @@ fn endpoints(out: &mut String, input: &ReportInput, badges: &[Badge]) {
             out.push_str(&format!("<div class=\"tag\">{}</div>\n", esc(group.1)));
         }
         last = Some(group);
-        card(out, i, ep, badges[i]);
+        card(out, i, ep, badges[i], input.kind);
     }
     out.push_str("</div>\n</section>\n");
 }
@@ -247,7 +341,7 @@ fn tag(e: &EndpointRow) -> &str {
     e.shelf.as_ref().map_or("other", |s| s.tag.as_str())
 }
 
-fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge) {
+fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge, kind: ReportKind) {
     let method = esc(&ep.method);
     out.push_str(&format!(
         "<article class=\"ep\" id=\"ep-{i}\">\n<div>\n<div class=\"line\">\
@@ -277,6 +371,13 @@ fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge) {
     }
     out.push_str("</div>\n");
     if let Some(shelf) = &ep.shelf {
+        // Only an API scan's report has an export that names the command.
+        if kind == ReportKind::ApiScan {
+            out.push_str(&format!(
+                "<span class=\"tool\">{}</span>\n",
+                esc(&shelf.command.name)
+            ));
+        }
         params(out, shelf);
     }
     out.push_str("</div>\n");
@@ -302,19 +403,7 @@ fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge) {
 
 fn params(out: &mut String, shelf: &ShelfEndpoint) {
     let c = &shelf.command;
-    let mut chips = Vec::new();
-    let fields = [("path", Some(&c.params)), ("query", Some(&c.query))];
-    let body = c.body.iter().flat_map(|b| [&b.json, &b.form]);
-    let fields = fields.into_iter().chain(body.map(|f| ("body", f.as_ref())));
-    for (kind, map) in fields {
-        for (name, param) in map.into_iter().flatten() {
-            chips.push(format!(
-                "<span class=\"chip\"><b>{kind}</b>{} {}</span>",
-                esc(name),
-                param.kind
-            ));
-        }
-    }
+    let mut chips = flag_chips(c);
     for name in &c.session_headers {
         chips.push(format!(
             "<span class=\"chip\"><b>session</b>{}</span>",
@@ -330,6 +419,25 @@ fn params(out: &mut String, shelf: &ShelfEndpoint) {
     if !chips.is_empty() {
         out.push_str(&format!("<div class=\"params\">{}</div>\n", chips.concat()));
     }
+}
+
+/// The flags of a command as chips: path then query then body. A card shows them next
+/// to its session headers and response keys. The export tables show them alone.
+pub(crate) fn flag_chips(c: &CliCommand) -> Vec<String> {
+    let body = c.body.iter().flat_map(|b| [&b.json, &b.form]);
+    [("path", Some(&c.params)), ("query", Some(&c.query))]
+        .into_iter()
+        .chain(body.map(|fields| ("body", fields.as_ref())))
+        .flat_map(|(kind, fields)| {
+            fields.into_iter().flatten().map(move |(name, param)| {
+                format!(
+                    "<span class=\"chip\"><b>{kind}</b>{} {}</span>",
+                    esc(name),
+                    param.kind
+                )
+            })
+        })
+        .collect()
 }
 
 fn tags(f: &Finding) -> Vec<&str> {
