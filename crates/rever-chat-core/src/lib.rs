@@ -8,7 +8,6 @@ pub mod acp_permission;
 pub mod format_error;
 pub mod provider_notice;
 pub mod red_team_mode;
-pub mod redteam_categories;
 pub mod session_grants;
 
 #[cfg(test)]
