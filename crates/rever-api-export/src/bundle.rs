@@ -41,8 +41,8 @@ impl JsonType {
         }
     }
 
-    /// The type a flag goes out as: the one the capture held, or else the one its
-    /// kind says. The compiler read that kind off the captured value's text.
+    /// The type a flag goes out as: the one the bundle states, or else the one its
+    /// kind says. The compiler keeps the captured JSON type as that kind.
     pub fn of(captured: Option<Self>, kind: CliParamKind) -> Self {
         captured.unwrap_or(match kind {
             CliParamKind::String => Self::String,
@@ -67,9 +67,8 @@ pub struct Summary {
 #[serde(rename_all = "camelCase")]
 pub struct ApiEndpoint {
     pub command: CliCommand,
-    /// The JSON type each captured body field had, when the capture kept it. A field
-    /// left out takes the type its `kind` says, which the compiler read off the
-    /// value's text.
+    /// The JSON type each captured body field had. A field left out, as in a bundle
+    /// edited by hand, takes the type its `kind` says.
     #[serde(
         default,
         rename = "jsonTypes",
@@ -224,9 +223,9 @@ impl ApiBundle {
                         evidence_request_ids: Vec::new(),
                         ..endpoint.command.clone()
                     },
-                    // The shelf keeps the kind the compiler read off each value's
-                    // text, and no type the capture held.
-                    json_types: Record::new(),
+                    // The compiler keeps the JSON type the capture held as the kind of
+                    // each body field, so the bundle states it for every one.
+                    json_types: json_types(&endpoint.command),
                     tag: endpoint.tag.clone(),
                     calls: endpoint.calls,
                     last_status: endpoint.last_status,
@@ -376,6 +375,19 @@ fn sentence(line: String) -> Option<String> {
     } else {
         Some(format!("{line}."))
     }
+}
+
+/// The JSON type of each JSON body field of `command`, from the kind the compiler
+/// gave it off the capture.
+fn json_types(command: &CliCommand) -> Record<JsonType> {
+    command
+        .body
+        .as_ref()
+        .and_then(|body| body.json.as_ref())
+        .into_iter()
+        .flatten()
+        .map(|(name, param)| (name.clone(), JsonType::of(None, param.kind)))
+        .collect()
 }
 
 /// What a call of the endpoint does, and whether the bundle lets it.
@@ -672,6 +684,40 @@ mod tests {
                     false,
                     Auth::default(),
                 )
+            );
+        }
+
+        #[test]
+        fn json_types_hold_the_captured_type_of_every_body_field() {
+            let mut shelf = Shelf::default();
+            shelf.ingest(
+                &[CapturedCall {
+                    request_id: "1".to_owned(),
+                    method: "POST".to_owned(),
+                    url: "https://a.test/orders".to_owned(),
+                    resource_type: Some("XHR".to_owned()),
+                    status: Some(200),
+                    request_post_data: Some(
+                        r#"{"zip":"01234","count":7,"price":2.5,"done":true}"#.to_owned(),
+                    ),
+                    ..CapturedCall::default()
+                }],
+                1_000,
+            );
+            let bundle = ApiBundle::from_site(&shelf.sites()[0], &Record::new());
+            let types: Vec<(&str, JsonType)> = bundle.endpoints[0]
+                .json_types
+                .iter()
+                .map(|(name, kind)| (name.as_str(), *kind))
+                .collect();
+            assert_eq!(
+                types,
+                [
+                    ("zip", JsonType::String),
+                    ("count", JsonType::Number),
+                    ("price", JsonType::Number),
+                    ("done", JsonType::Bool),
+                ]
             );
         }
 
