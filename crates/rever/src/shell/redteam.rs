@@ -387,6 +387,42 @@ impl Browser {
                     "scan.log.writesLocal"
                 }
             });
+            // The Explore box. Model workers press through the first pages and the
+            // scan stops being free of tokens. Off by default and only for local targets.
+            let explorable =
+                api && crate::scan::can_explore(self.views.redteam_target.read(cx).text().trim());
+            let explore_on = self.scan_explore && explorable;
+            let explore_row = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("apiscan-explore")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_color(rgb(if explore_on { CRT_FG } else { CRT_DIM }))
+                        .when(explorable, |toggle| {
+                            toggle.cursor_pointer().on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    this.scan_explore = !this.scan_explore;
+                                    cx.notify();
+                                },
+                            ))
+                        })
+                        .child(if explore_on { "[x]" } else { "[ ]" })
+                        .child(lang.t("scan.panel.explore")),
+                )
+                // The workers spawn on the scan's model.
+                .when(explore_on, |row| row.child(self.scan_model_picker.clone()))
+                .when(!explorable, |row| {
+                    row.child(
+                        div()
+                            .text_color(rgb(CRT_DIM))
+                            .child(lang.t("scan.panel.exploreLocal")),
+                    )
+                });
             let risk_row = div()
                 .flex()
                 .items_center()
@@ -455,6 +491,7 @@ impl Browser {
                 .child(target_row)
                 // An API scan runs no model, so it has no level and no model to pick.
                 .when(!api, |rows| rows.child(intensity_row))
+                .when(api, |rows| rows.child(explore_row))
                 .child(risk_row)
                 .children(
                     self.redteam_notice

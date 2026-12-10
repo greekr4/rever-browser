@@ -1228,9 +1228,10 @@ pub(crate) struct Browser {
     pub redteam_notice: Option<&'static str>,
     /// What the next scan is for: the dialog's Purpose row.
     pub redteam_purpose: crate::scan::ScanPurpose,
-    /// While an API scan holds the write fence: the scope it replaced, put back at
-    /// the end.
-    pub scan_fence: Option<Vec<String>>,
+    /// What an API scan holds while it runs. Given back at its end.
+    pub scan_fence: Option<crate::app::redteam::ScanHold>,
+    /// The API scan explores its pages with model workers: the dialog's Explore box.
+    pub scan_explore: bool,
     /// The API scan's export carries the user's sign-in (`secrets.json`).
     pub scan_sign_in: bool,
     /// What the last export of the API scan did, shown under its buttons.
@@ -1244,6 +1245,9 @@ pub(crate) struct Browser {
     pub scan: Option<crate::scan::ScanRun>,
     /// URLs of the tabs the scan opened; closed when it finishes.
     pub scan_tabs: Vec<String>,
+    /// The same tabs by id and the windows its explore workers opened. A tab whose
+    /// page moved on is closed by its id.
+    pub scan_tab_ids: Vec<TabId>,
     /// Dialog width; the bottom-right corner drags it. The height follows the content.
     pub redteam_w: f32,
     /// While the corner is dragged: (pointer x, width) at start.
@@ -2337,6 +2341,7 @@ impl Browser {
             scan_spaces_due: false,
             scan: None,
             scan_tabs: Vec::new(),
+            scan_tab_ids: Vec::new(),
             redteam_w: 720.0,
             redteam_size_drag: None,
             select: None,
@@ -2365,6 +2370,7 @@ impl Browser {
             redteam_notice: None,
             redteam_purpose: crate::scan::ScanPurpose::default(),
             scan_fence: None,
+            scan_explore: false,
             scan_sign_in: false,
             scan_export_notice: None,
             scan_mcp: None,
@@ -2582,6 +2588,16 @@ impl Browser {
                 }
                 EngineEvent::Closed(id) => closed.push(id),
                 EngineEvent::Opened(id) => {
+                    // A window an explore worker's click opened closes with the scan.
+                    // shortcut: a window the user opens meanwhile closes too. Tell
+                    // them apart by the opener when that shows up.
+                    if self
+                        .scan
+                        .as_ref()
+                        .is_some_and(|scan| scan.running() && scan.explores())
+                    {
+                        self.scan_tab_ids.push(id);
+                    }
                     self.tabs
                         .push(Tab::new(id, self.space, String::new(), "".into()));
                     opened = true;
@@ -2773,10 +2789,12 @@ impl Browser {
         if self.close_scan_tabs {
             self.close_scan_tabs = false;
             let urls = std::mem::take(&mut self.scan_tabs);
+            let ids = std::mem::take(&mut self.scan_tab_ids);
             let mut index = self.tabs.len();
             while index > 0 {
                 index -= 1;
-                if self.tabs.len() > 1 && urls.contains(&self.tabs[index].url) {
+                let tab = &self.tabs[index];
+                if self.tabs.len() > 1 && (urls.contains(&tab.url) || ids.contains(&tab.id)) {
                     self.close_tab(index, window, cx);
                 }
             }
