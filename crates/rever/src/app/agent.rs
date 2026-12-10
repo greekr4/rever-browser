@@ -13,7 +13,8 @@ use crate::chat_agents;
 use super::chat::{
     ChatLine, MODEL_NAME_STORAGE_KEY, MODEL_STORAGE_KEY, Reveal, apply_agent_event, shows_end,
 };
-use super::{Browser, SpaceId, Tab, agent_on_tab, data_dir};
+use super::space::SpaceId;
+use super::{Browser, Tab, agent_on_tab, data_dir};
 
 impl Browser {
     /// Whether an agent is at work in `tab`: the badge on its tab and its space.
