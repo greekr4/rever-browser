@@ -12,6 +12,8 @@ rever-ui-kit = { path = "../rever-ui-kit" }
 rever-core = { path = "../rever-core" }
 # The shelf's data, and the compiler that groups captured calls into endpoints.
 rever-cli-spec = { path = "../rever-cli-spec" }
+# The bundle folder the Export MCP button writes.
+rever-api-export = { path = "../rever-api-export" }
 # The editor the shelf embeds: RepeaterPanel, RepeaterStore and the RepeaterSender trait.
 rever-ui-repeater = { path = "../rever-ui-repeater" }
 serde_json = { version = "1", features = ["preserve_order"] }
