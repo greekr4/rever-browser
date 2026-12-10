@@ -1,0 +1,363 @@
+//! The MCP face of a bundle: one tool per endpoint, served by the official Rust
+//! SDK over stdin and stdout. A tool that fails answers `isError`, which the model
+//! reads and can act on. Only the name of a tool the server does not have is a
+//! protocol error.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use rmcp::service::QuitReason;
+use rmcp::{
+    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
+    },
+    service::{MaybeSendFuture, RequestContext, ServerInitializeError},
+    transport::IntoTransport,
+};
+
+use crate::bundle::{ApiBundle, ToolSpec};
+use crate::call::{Credentials, Runner, Transport, flags};
+
+/// The bundle as an MCP server.
+pub struct ApiServer {
+    runner: Arc<Runner>,
+    tools: Vec<ToolSpec>,
+}
+
+impl ApiServer {
+    /// A server of the [`MAX_TOOLS`](crate::bundle::MAX_TOOLS) endpoints with the
+    /// most calls, as [`ApiBundle::tools`] lists them.
+    pub fn new(bundle: ApiBundle, credentials: Credentials, transport: Arc<dyn Transport>) -> Self {
+        let runner = Arc::new(Runner::new(bundle, credentials, transport));
+        let tools = runner.bundle().tools();
+        Self { runner, tools }
+    }
+
+    /// The tools the server lists, in bundle order.
+    pub fn tools(&self) -> &[ToolSpec] {
+        &self.tools
+    }
+}
+
+impl ServerHandler for ApiServer {
+    fn get_info(&self) -> ServerConfig {
+        let bundle = self.runner.bundle();
+        let writes = if bundle.writes {
+            "A tool of a write endpoint changes the site."
+        } else {
+            "A tool of a write endpoint answers that writes are off, because the bundle does not set \"writes\": true."
+        };
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("rever-api", env!("CARGO_PKG_VERSION")))
+            .with_instructions(format!(
+                "Every tool calls one endpoint of {} and answers with the HTTP status and the body. {writes}",
+                bundle.title
+            ))
+    }
+
+    fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListToolsResult, McpError>> + MaybeSendFuture + '_ {
+        std::future::ready(Ok(ListToolsResult::with_all_items(
+            self.tools.iter().map(tool).collect(),
+        )))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        // A tool the server does not have is a protocol error. Calling again
+        // with other arguments cannot fix that.
+        let Some(tool) = self.tools.iter().find(|tool| tool.name == request.name) else {
+            return Err(McpError::invalid_params(
+                format!("Unknown tool: {}", request.name),
+                None,
+            ));
+        };
+        let endpoint = &self.runner.bundle().endpoints[tool.endpoint];
+        let called = match request.arguments.as_ref().map(flags).transpose() {
+            Err(error) => Err(error),
+            Ok(arguments) => {
+                self.runner
+                    .call(endpoint, &arguments.unwrap_or_default())
+                    .await
+            }
+        };
+        Ok(match called {
+            Ok(answer) => CallToolResult::success(vec![ContentBlock::text(answer)]).into(),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]).into(),
+        })
+    }
+}
+
+/// A tool as `tools/list` shows it.
+fn tool(spec: &ToolSpec) -> Tool {
+    // The server cannot prove that a write only adds, so a tool that is not a
+    // read is marked destructive.
+    let mut annotations = ToolAnnotations::default();
+    annotations.read_only_hint = spec.read_only.then_some(true);
+    annotations.destructive_hint = (!spec.read_only).then_some(true);
+    annotations.open_world_hint = Some(true);
+    Tool::new(
+        spec.name.clone(),
+        spec.description.clone(),
+        spec.input_schema.as_object().cloned().unwrap_or_default(),
+    )
+    .with_annotations(annotations)
+}
+
+/// Why the server did not start, or stopped without the client closing it.
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error(transparent)]
+    Start(#[from] Box<ServerInitializeError>),
+    #[error("the server task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
+}
+
+impl ServeError {
+    /// The client closed the connection before it said which protocol it speaks.
+    /// Nothing failed on this side.
+    pub fn closed_before_start(&self) -> bool {
+        matches!(
+            self,
+            Self::Start(error) if matches!(error.as_ref(), ServerInitializeError::ConnectionClosed(_))
+        )
+    }
+}
+
+/// Serves `server` on `transport` until the client closes it.
+pub async fn serve<T, E, A>(server: ApiServer, transport: T) -> Result<QuitReason, ServeError>
+where
+    T: IntoTransport<RoleServer, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let running = server.serve(transport).await.map_err(Box::new)?;
+    Ok(running.waiting().await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use rmcp::model::{ClientCapabilities, ClientConfig, ErrorCode, ProtocolVersion};
+    use rmcp::service::{ClientLifecycleMode, RunningService};
+    use rmcp::{ClientHandler, ClientServiceExt, RoleClient, ServiceError, service::QuitReason};
+    use serde_json::json;
+    use tokio::io::duplex;
+    use tokio::task::JoinHandle;
+
+    use super::*;
+    use crate::call::Reply;
+    use crate::test_support::{Fake, bundle as fixture, ok};
+
+    type Client = RunningService<RoleClient, ()>;
+    type Serving = JoinHandle<Result<QuitReason, ServeError>>;
+
+    /// The server of `bundle` on one end of an in-memory pipe, and what it answers.
+    fn serving(bundle: ApiBundle, reply: Reply) -> (tokio::io::DuplexStream, Serving, Arc<Fake>) {
+        let (client_side, server_side) = duplex(64 * 1024);
+        let fake = Arc::new(Fake::answering(reply));
+        let server = tokio::spawn(serve(
+            ApiServer::new(bundle, Credentials::None, fake.clone()),
+            server_side,
+        ));
+        (client_side, server, fake)
+    }
+
+    /// The server of the fixture with a client on the legacy `initialize` handshake.
+    async fn connected(reply: Reply) -> (Client, Serving, Arc<Fake>) {
+        let (client_side, server, fake) = serving(fixture(), reply);
+        let client = ().serve(client_side).await.expect("the client starts");
+        (client, server, fake)
+    }
+
+    async fn finish(client: Client, server: Serving) {
+        client.cancel().await.expect("the client closes");
+        assert!(matches!(
+            server.await.expect("the server task"),
+            Ok(QuitReason::Closed)
+        ));
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text(text) => text.text.as_str(),
+                other => panic!("not text: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn tools_list_shows_every_tool_with_its_schema_and_annotations() {
+        let (client, server, _) = connected(ok("")).await;
+        let listed = client.list_tools(None).await.expect("lists the tools");
+        let names: Vec<&str> = listed.tools.iter().map(|tool| tool.name.as_ref()).collect();
+        assert_eq!(names, ["get-api-product-id0", "post-api-items"]);
+
+        let (read, write) = (&listed.tools[0], &listed.tools[1]);
+        assert_eq!(read.input_schema["required"], json!(["id0"]));
+        assert_eq!(
+            (
+                read.annotations.as_ref().and_then(|a| a.read_only_hint),
+                read.annotations.as_ref().and_then(|a| a.destructive_hint),
+                write.annotations.as_ref().and_then(|a| a.read_only_hint),
+                write.annotations.as_ref().and_then(|a| a.destructive_hint),
+            ),
+            (Some(true), None, None, Some(true))
+        );
+        assert_eq!(
+            read.description.as_deref(),
+            Some(
+                "Fetches one product by id. Every request carries a sig query. Read. GET /api/product/{id0}."
+            )
+        );
+        finish(client, server).await;
+    }
+
+    #[tokio::test]
+    async fn a_read_tool_answers_the_status_and_the_body() {
+        let (client, server, fake) = connected(ok(r#"{"id":7}"#)).await;
+        let arguments = json!({ "id0": "7", "sig": "abc" });
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("get-api-product-id0")
+                    .with_arguments(arguments.as_object().expect("an object").clone()),
+            )
+            .await
+            .expect("the call is answered");
+        assert_eq!(
+            (result.is_error, text(&result).as_str()),
+            (Some(false), "HTTP 200\n{\"id\":7}")
+        );
+        assert_eq!(
+            fake.sent()[0].url,
+            "https://api.shop.test/api/product/7?sig=abc"
+        );
+        finish(client, server).await;
+    }
+
+    #[tokio::test]
+    async fn a_write_tool_answers_that_writes_are_off() {
+        let (client, server, fake) = connected(ok("")).await;
+        let result = client
+            .call_tool(CallToolRequestParams::new("post-api-items"))
+            .await
+            .expect("the call is answered");
+        assert_eq!(
+            (result.is_error, text(&result).as_str()),
+            (
+                Some(true),
+                "writes disabled for this CLI. Set \"writes\": true in the bundle to allow it."
+            )
+        );
+        assert!(fake.sent().is_empty());
+        finish(client, server).await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_path_flag_is_a_tool_error() {
+        let (client, server, _) = connected(ok("")).await;
+        let result = client
+            .call_tool(CallToolRequestParams::new("get-api-product-id0"))
+            .await
+            .expect("the call is answered");
+        assert_eq!(
+            (result.is_error, text(&result).as_str()),
+            (Some(true), "missing id0")
+        );
+        finish(client, server).await;
+    }
+
+    #[tokio::test]
+    async fn a_client_that_closes_before_it_speaks_is_not_a_failure_of_the_server() {
+        let (client_side, server_side) = duplex(1024);
+        drop(client_side);
+        let error = serve(
+            ApiServer::new(fixture(), Credentials::None, Arc::new(Fake::default())),
+            server_side,
+        )
+        .await
+        .expect_err("the server does not start");
+        assert!(error.closed_before_start(), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_tool_is_a_protocol_error() {
+        let (client, server, _) = connected(ok("")).await;
+        let error = client
+            .call_tool(CallToolRequestParams::new("nope"))
+            .await
+            .expect_err("no such tool");
+        let ServiceError::McpError(error) = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(
+            (error.code, error.message.as_ref()),
+            (ErrorCode::INVALID_PARAMS, "Unknown tool: nope")
+        );
+        finish(client, server).await;
+    }
+
+    #[tokio::test]
+    async fn a_client_of_the_2026_07_28_protocol_needs_no_handshake() {
+        let (client_side, server, _) = serving(fixture(), ok("{}"));
+        #[derive(Clone, Default)]
+        struct Stateless;
+        impl ClientHandler for Stateless {}
+        let client = Stateless
+            .serve_with_lifecycle(
+                client_side,
+                ClientLifecycleMode::Discover {
+                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                },
+            )
+            .await
+            .expect("the client starts");
+        let agreed = client.peer_info().map(|info| info.protocol_version.clone());
+        assert_eq!(agreed, Some(ProtocolVersion::V_2026_07_28));
+        assert_eq!(client.list_tools(None).await.expect("lists").tools.len(), 2);
+        client.cancel().await.expect("the client closes");
+        assert!(matches!(
+            server.await.expect("the server task"),
+            Ok(QuitReason::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_client_from_before_the_stateless_protocol_is_served() {
+        let (client_side, server, _) = serving(fixture(), ok("{}"));
+        /// A client of the 2025-06-18 protocol, which has no `server/discover`.
+        #[derive(Clone, Default)]
+        struct OldClient;
+        impl ClientHandler for OldClient {
+            fn get_info(&self) -> ClientConfig {
+                ClientConfig::new(
+                    ClientCapabilities::default(),
+                    Implementation::new("old-client", "1.0"),
+                )
+                .with_protocol_version(ProtocolVersion::V_2025_06_18)
+            }
+        }
+        let client = OldClient
+            .serve(client_side)
+            .await
+            .expect("the client starts");
+        let agreed = client.peer_info().map(|info| info.protocol_version.clone());
+        assert_eq!(agreed, Some(ProtocolVersion::V_2025_06_18));
+        assert_eq!(client.list_tools(None).await.expect("lists").tools.len(), 2);
+        client.cancel().await.expect("the client closes");
+        assert!(matches!(
+            server.await.expect("the server task"),
+            Ok(QuitReason::Closed)
+        ));
+    }
+}

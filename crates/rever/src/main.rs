@@ -1,12 +1,15 @@
 //! rever: a GPUI interface around Servo page views.
 //!
 //! Usage: rever [--panel=NAME] [--say=TEXT] [--self-check=DIR] [--ui-shot=DIR] [URL]
+//!        rever mcp serve <api.json> | rever api call <api.json> <command> [--flag value ...]
 //!   --panel=NAME      start with a bottom panel open (traffic, console, ...).
 //!   --say=TEXT        send a chat message 2 seconds after start (port harness).
 //!   --self-check=DIR  after 8 seconds write DIR/frame.png (the page as handed to the
 //!                     interface) and DIR/state.json, then quit. Used by the port harness.
 //!   --ui-shot=DIR     offscreen, write preview PNGs of the chip bar, command palette
 //!                     and decoder in light and dark themes to DIR, then quit.
+//!   mcp serve, api call
+//!                     run an API bundle and exit before any window opens.
 //!
 //! `app` holds the window's state, `panels` the panel crates' views and what they need
 //! from the app, `shell` draws the window.
@@ -34,6 +37,8 @@ mod shell;
 mod shot;
 mod storage_host;
 mod workflow_agents;
+
+use std::ffi::OsString;
 
 use app::{Browser, Launch};
 use gpui::{
@@ -82,6 +87,11 @@ fn start_with_compact_allocator() {
 fn main() {
     #[cfg(target_os = "macos")]
     start_with_compact_allocator();
+    // `rever mcp serve` and `rever api call` answer and exit before any window opens.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) = rever_api_export::cli::run(&args) {
+        std::process::exit(code);
+    }
     // No URL: the app opens what the last run left open.
     let mut url = None;
     let (mut self_check, mut open_panel, mut say) = (None, None, None);

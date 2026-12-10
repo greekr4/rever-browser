@@ -569,7 +569,9 @@ fn trim_dash(text: &str) -> &str {
     text.strip_suffix('-').unwrap_or(text)
 }
 
-fn slug_site(host: &str) -> String {
+/// The site name of a `host[:port]`: lowercase letters and digits with a dash
+/// between the rest, or `site` when nothing is left.
+pub fn slug_site(host: &str) -> String {
     let slug = dash_slug(host);
     if slug.is_empty() {
         "site".to_owned()
