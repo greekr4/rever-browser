@@ -196,7 +196,15 @@ impl Browser {
     /// the write fence until the scan ends, with the target's site added to the scope
     /// the fence reads.
     fn start_api_scan(&mut self, target: &str, pages: u32, cx: &mut Context<Self>) {
-        let scan = crate::scan::ScanRun::api_scan(target, pages);
+        let mut scan = crate::scan::ScanRun::api_scan(target, pages);
+        // The shelf takes in what the capture holds before the scan starts, so a call
+        // from before it (a Red Team sweep's) is not dated inside it.
+        let ingested = now_ms();
+        let traffic = self.stores.traffic.clone();
+        self.stores
+            .client
+            .update(cx, |store, _| store.ingest(&traffic, ingested));
+        scan.since_ms = ingested + 1;
         if scan.holds_fence() && self.scan_fence.is_none() {
             let before = rever_scope::scope::get_scope().domains;
             if let Some(site) = rever_scope::scope::scope_key(scan.target()) {
@@ -322,8 +330,8 @@ impl Browser {
             return rever_scan_report::render(&crate::scan_report::api_report_input(
                 meta,
                 target,
-                &scan.endpoints.sorted(),
-                self.stores.client.read(cx).shelf().sites(),
+                &crate::scan_report::api_seen(scan.endpoints.sorted(), scan.since_ms),
+                &self.api_shelf(scan, cx),
                 self.scan_mcp.clone(),
             ));
         }
@@ -516,10 +524,7 @@ impl Browser {
                 ),
                 // An API scan's Markdown report is its map.
                 ScanPurpose::ApiScan => Ok(crate::scan_report::api_map_markdown(
-                    crate::scan_report::api_site(
-                        self.stores.client.read(cx).shelf().sites(),
-                        scan.target(),
-                    ),
+                    crate::scan_report::api_site(&self.api_shelf(&scan, cx), scan.target()),
                 )),
             };
             actions.extend(scan.set_report(report));
@@ -658,6 +663,16 @@ impl Browser {
         .detach();
     }
 
+    /// The Client shelf as the API scan `scan` reads it: what the pages called, without
+    /// what a Red Team sweep of the site left there.
+    fn api_shelf(
+        &self,
+        scan: &crate::scan::ScanRun,
+        cx: &Context<Self>,
+    ) -> Vec<rever_cli_spec::shelf::ShelfSite> {
+        crate::scan_report::api_shelf(self.stores.client.read(cx).shelf().sites(), scan.since_ms)
+    }
+
     /// `Copy map`: the finished API scan's map as Markdown, on the clipboard and saved
     /// as `apiscan-<host>-<date>.md`.
     pub fn copy_api_map(&mut self, cx: &mut Context<Self>) {
@@ -679,9 +694,7 @@ impl Browser {
             return;
         };
         let target = scan.target().to_owned();
-        let Some(site) =
-            crate::scan_report::api_site(self.stores.client.read(cx).shelf().sites(), &target)
-                .cloned()
+        let Some(site) = crate::scan_report::api_site(&self.api_shelf(scan, cx), &target).cloned()
         else {
             self.scan_export_notice = Some(
                 self.lang

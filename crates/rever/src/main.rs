@@ -89,7 +89,7 @@ fn main() {
     start_with_compact_allocator();
     // `rever mcp serve` and `rever api call` answer and exit before any window opens.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if let Some(code) = rever_api_export::cli::run(&args) {
+    if let Some(code) = rever_api_export::cli::run(&args, env!("CARGO_PKG_VERSION")) {
         std::process::exit(code);
     }
     // No URL: the app opens what the last run left open.

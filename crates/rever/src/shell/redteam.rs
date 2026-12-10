@@ -405,16 +405,24 @@ impl Browser {
                 )
                 .children(fence_key.map(|key| div().text_color(rgb(CRT_DIM)).child(lang.t(key))));
 
-            let purpose_chip = |id: &'static str, purpose: ScanPurpose, key: &'static str| {
+            // Two buttons side by side, one per purpose. The labels are names and stay
+            // in English in every language.
+            let purpose_button = |id: &'static str, purpose: ScanPurpose, label: &'static str| {
                 let on = self.redteam_purpose == purpose;
                 div()
                     .id(id)
-                    .px(px(10.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
+                    .flex_1()
+                    .flex()
+                    .justify_center()
+                    .py(px(6.0))
+                    .rounded(px(6.0))
                     .border_1()
                     .border_color(rgb(if on { CRT_GREEN } else { CRT_EDGE }))
-                    .when(on, |chip| chip.bg(rgb(CRT_PANEL_2)))
+                    .when(on, |button| {
+                        button
+                            .bg(rgb(CRT_PANEL_2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
                     .text_color(rgb(if on { CRT_FG } else { CRT_DIM }))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
@@ -422,26 +430,20 @@ impl Browser {
                         this.redteam_purpose = purpose;
                         cx.notify();
                     }))
-                    .child(lang.t(key))
+                    .child(label)
             };
             let purpose_row = div()
                 .flex()
-                .items_center()
                 .gap(px(8.0))
-                .child(
-                    div()
-                        .text_color(rgb(CRT_DIM))
-                        .child(lang.t("scan.panel.purpose")),
-                )
-                .child(purpose_chip(
-                    "scan-purpose-api",
-                    ScanPurpose::ApiScan,
-                    "scan.panel.purpose.apiScan",
-                ))
-                .child(purpose_chip(
+                .child(purpose_button(
                     "scan-purpose-redteam",
                     ScanPurpose::RedTeam,
-                    "scan.panel.purpose.redTeam",
+                    "Red Team",
+                ))
+                .child(purpose_button(
+                    "scan-purpose-api",
+                    ScanPurpose::ApiScan,
+                    "API Scan",
                 ));
 
             div()

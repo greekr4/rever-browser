@@ -18,6 +18,17 @@ pub const KIND: &str = "rever-api";
 /// The most endpoints served as tools. Past it the ones with fewer calls stay in
 /// the bundle and out of the tool list, which costs the client its context.
 pub const MAX_TOOLS: usize = 64;
+
+/// Whether rever's own path sweep could have sent the calls of `command`: a GET of a
+/// sweep path with no query and no body. The sweep fetches inside the page, so the
+/// capture cannot tell these calls from the page's own; a page call that carries a
+/// query or a body is not one of them.
+pub fn swept(command: &CliCommand) -> bool {
+    command.method.eq_ignore_ascii_case("GET")
+        && command.query.is_empty()
+        && command.body.is_none()
+        && rever_core::sweep::is_sweep_path(&command.path)
+}
 /// The most characters of one line of a model-written summary.
 const SUMMARY_LINE_MAX: usize = 200;
 
@@ -235,8 +246,9 @@ impl ApiBundle {
         }
     }
 
-    /// The endpoints served as tools: the [`MAX_TOOLS`] with the most calls, in
-    /// bundle order as the report lists them. A tool is named after its command cut
+    /// The endpoints served as tools: the [`MAX_TOOLS`] the pages called, most called
+    /// first, with what the sweep could have sent ([`swept`]) last, in bundle order
+    /// as the report lists them. A tool is named after its command cut
     /// to 64 characters, and names come from the whole list of endpoints, so an
     /// endpoint keeps its name whether or not the cap leaves it out. A card that
     /// shows a tool name has to list the endpoints in bundle order too.
@@ -244,7 +256,10 @@ impl ApiBundle {
         let names = tool_names(self.endpoints.iter().map(|endpoint| &endpoint.command));
         let mut listed: Vec<usize> = (0..self.endpoints.len()).collect();
         // A stable sort, so endpoints seen as often keep the bundle order.
-        listed.sort_by_key(|&index| std::cmp::Reverse(self.endpoints[index].calls));
+        listed.sort_by_key(|&index| {
+            let endpoint = &self.endpoints[index];
+            (swept(&endpoint.command), std::cmp::Reverse(endpoint.calls))
+        });
         listed.truncate(MAX_TOOLS);
         listed.sort_unstable();
         listed
@@ -418,7 +433,7 @@ fn input_schema_of(endpoint: &ApiEndpoint) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rever_cli_spec::cli_spec::CapturedCall;
+    use rever_cli_spec::cli_spec::{CapturedCall, CliParam};
     use rever_cli_spec::shelf::Shelf;
     use rstest::rstest;
 
@@ -834,6 +849,34 @@ mod tests {
                 (tools.len(), first, last),
                 (64, Some("get-r36"), Some("get-r99"))
             );
+        }
+
+        #[test]
+        fn a_page_call_is_a_tool_before_busier_paths_of_the_sweep() {
+            let mut bundle = bundle_of(65, |n| if n == 64 { 1 } else { 3 });
+            for (n, endpoint) in bundle.endpoints.iter_mut().enumerate().take(64) {
+                endpoint.command.path = format!("/__rever_absent_z{n}z");
+                endpoint.command.query = Record::new();
+                endpoint.command.body = None;
+            }
+            let tools = bundle.tools();
+            assert!(names(&tools).contains(&"get-r64"), "{:?}", names(&tools));
+        }
+
+        #[test]
+        fn a_sweep_path_called_with_a_query_is_not_swept() {
+            let mut command = bundle().endpoints[0].command.clone();
+            command.method = "GET".to_owned();
+            command.path = "/status".to_owned();
+            command.body = None;
+            command.query = Record::new();
+            let bare = swept(&command);
+            let param = CliParam {
+                kind: CliParamKind::String,
+                required: false,
+            };
+            command.query.insert("q".to_owned(), param);
+            assert_eq!((bare, swept(&command)), (true, false));
         }
 
         #[test]

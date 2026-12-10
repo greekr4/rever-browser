@@ -7,6 +7,7 @@
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
+use rever_core::sweep::{ABSENT_MARKER, WORDLIST as DEFAULT_WORDLIST};
 use rever_scope::scope::scope_block_for_url;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
@@ -20,82 +21,6 @@ use crate::{pretty, schema};
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// The whole path sweep is bounded, as the TypeScript's `Date.now() + 120_000`.
 const SWEEP_BUDGET: Duration = Duration::from_secs(120);
-
-const DEFAULT_WORDLIST: &[&str] = &[
-    // VCS / backups
-    ".git/HEAD",
-    ".git/config",
-    ".svn/entries",
-    ".hg/store",
-    ".bzr/branch/last-revision",
-    // Editor swap files
-    ".index.php.swp",
-    ".index.html.swp",
-    ".bak",
-    ".old",
-    "~",
-    // Environment / config
-    ".env",
-    ".env.local",
-    ".env.production",
-    "config.php",
-    "config.json",
-    "composer.json",
-    "composer.lock",
-    "package.json",
-    "package-lock.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "docker-compose.yml",
-    "Dockerfile",
-    "wp-config.php",
-    // Server status / debug
-    "server-status",
-    "server-info",
-    "phpinfo.php",
-    "info.php",
-    "test.php",
-    "debug.php",
-    // Ops / dev / health
-    "healthcheck",
-    "healthcheck-dev",
-    "health",
-    "healthz",
-    "livez",
-    "readyz",
-    "status",
-    "metrics",
-    "actuator",
-    "actuator/health",
-    "debug",
-    "api",
-    "api/health",
-    "internal",
-    "dev",
-    // Common admin paths
-    "admin/",
-    "administrator/",
-    "wp-admin/",
-    "phpmyadmin/",
-    // Admin and internal API routes: no page links to them
-    "api/admin",
-    "api/admin/report",
-    "api/admin/users",
-    "api/admin/stats",
-    "api/v1/admin",
-    "admin/report",
-    "admin/stats",
-    "api/internal",
-    // Sourcemap leaks
-    "main.js.map",
-    "app.js.map",
-    "bundle.js.map",
-    // Robots / sitemap
-    "robots.txt",
-    "sitemap.xml",
-    "security.txt",
-    ".well-known/security.txt",
-];
 
 const LFI_TEMPLATES: &[&str] = &[
     // php://filter source disclosure variants
@@ -189,7 +114,7 @@ impl Tool for PathProbe {
 
             // Learn the "absent" response so a real hidden path is one whose
             // status differs from it.
-            let baseline_url = format!("{base}__rever_absent_{}", random_nonce());
+            let baseline_url = format!("{base}{ABSENT_MARKER}{}", random_nonce());
             let baseline_status = fetch_status(ctx, &baseline_url).await;
 
             // shortcut: probes sequentially (the `concurrency` arg is accepted
