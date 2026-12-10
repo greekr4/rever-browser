@@ -1,6 +1,8 @@
 use rever_cli_spec::cli_spec::{CliCommand, CliEffect, CliParam, CliParamKind, Record};
 use rever_cli_spec::shelf::ShelfEndpoint;
-use rever_scan_report::{EndpointRow, ReportInput, ReportMeta, Summary, render};
+use rever_scan_report::{
+    EndpointRow, McpInfo, ReportInput, ReportKind, ReportMeta, Summary, render,
+};
 use rever_tools_redteam::findings::Finding;
 use serde_json::json;
 
@@ -74,6 +76,7 @@ fn shop_rows() -> Vec<EndpointRow> {
     .collect()
 }
 
+// `kind` is left to its default on purpose: these are the reports of a Red Team scan.
 fn input(endpoints: Vec<EndpointRow>, markdown: &str) -> ReportInput {
     ReportInput {
         meta: ReportMeta {
@@ -89,7 +92,21 @@ fn input(endpoints: Vec<EndpointRow>, markdown: &str) -> ReportInput {
         findings: Vec::new(),
         findings_markdown: markdown.to_owned(),
         summary_missing: None,
+        ..Default::default()
     }
+}
+
+/// The report of an API scan whose MCP export serves every endpoint as a tool.
+fn api_input(endpoints: Vec<EndpointRow>) -> ReportInput {
+    let mut report = input(endpoints, "");
+    report.kind = ReportKind::ApiScan;
+    report.mcp = Some(McpInfo {
+        tools: report.endpoints.len(),
+        attach: "claude mcp add --transport stdio api-shop-test -- rever mcp serve api.json"
+            .to_owned(),
+        writes: false,
+    });
+    report
 }
 
 fn finding(fields: serde_json::Value) -> Finding {
@@ -341,4 +358,230 @@ fn map_row_copies_as_words() {
         .filter_map(|part| part.split_once('>').map(|(_, t)| t))
         .collect();
     assert_eq!(text.replace("&nbsp;", " "), "GET /api/cart 3 200 ");
+}
+
+#[test]
+fn a_report_input_is_a_red_team_report_by_default() {
+    let default = ReportInput::default();
+    assert_eq!(default.kind, ReportKind::RedTeam);
+    assert!(default.mcp.is_none());
+}
+
+#[test]
+fn red_team_report_keeps_the_findings_section_and_has_no_export() {
+    let html = render(&input(shop_rows(), ""));
+    assert!(html.contains("<section id=\"findings\" class=\"findings\">"));
+    assert!(html.contains("<a href=\"#findings\">Findings</a>"));
+    assert!(!html.contains("id=\"cli\""));
+    assert!(!html.contains("id=\"mcp\""));
+    // The export sections bring their own style rules. A Red Team file does not carry them.
+    assert!(!html.contains("table.list"));
+}
+
+#[test]
+fn api_report_ends_with_the_export_sections_and_has_no_findings() {
+    let html = render(&api_input(shop_rows()));
+    assert!(html.contains("<section id=\"cli\">\n<h2>CLI export</h2>"));
+    assert!(html.contains("<section id=\"mcp\">\n<h2>MCP export</h2>"));
+    assert!(!html.contains("id=\"findings\""));
+    assert!(!html.contains("Findings"));
+}
+
+#[test]
+fn api_report_header_names_the_purpose_and_links_to_the_export_sections() {
+    let html = render(&api_input(shop_rows()));
+    assert!(
+        html.contains("<h1>rever API scan report <span class=\"mono\">127.0.0.1:8780</span></h1>")
+    );
+    assert!(html.contains("<span>Purpose API Scan</span>"));
+    assert!(html.contains("<a href=\"#cli\">CLI export</a><a href=\"#mcp\">MCP export</a>"));
+}
+
+#[test]
+fn api_report_overview_counts_reads_writes_and_mcp_tools() {
+    // The shop has four GET endpoints and five POST ones.
+    let mut report = api_input(shop_rows());
+    report.mcp.as_mut().unwrap().tools = 7;
+    let html = render(&report);
+    assert!(html.contains("<p class=\"note\">The site made 27 API calls to 1 host.</p>"));
+    assert!(html.contains("<b>4</b><span>Reads</span>"));
+    assert!(html.contains("<b>5</b><span>Writes</span>"));
+    assert!(html.contains("<b>7</b><span>MCP tools</span>"));
+    assert!(!html.contains("Confirmed"));
+}
+
+#[test]
+fn api_report_lists_every_command_in_both_tables() {
+    let html = render(&api_input(shop_rows()));
+    // A path may break after each slash. That keeps the table column narrow.
+    let cart = "<td class=\"m\"><span class=\"method GET\">GET</span> /api/<wbr>cart</td>";
+    assert_eq!(
+        html.matches(cart).count(),
+        2,
+        "the CLI table and the MCP table"
+    );
+    let remove =
+        "<td class=\"m\"><span class=\"method POST\">POST</span> /api/<wbr>cart/<wbr>remove</td>";
+    assert_eq!(html.matches(remove).count(), 2);
+}
+
+#[test]
+fn api_report_cli_table_shows_flags_session_headers_and_none() {
+    let mut rows = shop_rows();
+    rows[6].shelf.as_mut().unwrap().command.session_headers = vec!["x-csrf-token".to_owned()];
+    let html = render(&api_input(rows));
+    assert!(html.contains(
+        "<td class=\"m\"><span class=\"method POST\">POST</span> /api/<wbr>order/<wbr>{id0}/<wbr>cancel</td>\
+         <td><span class=\"chip\"><b>path</b>id0 string</span></td><td class=\"m\">x-<wbr>csrf-<wbr>token</td><td>write</td>"
+    ));
+    assert!(html.contains(
+        "<span class=\"method GET\">GET</span> /api/<wbr>cart</td>\
+         <td><span class=\"dim\">none</span></td><td class=\"m\"><span class=\"dim\">none</span></td><td>read</td>"
+    ));
+}
+
+#[test]
+fn api_report_tool_table_shows_the_description_the_agent_reads() {
+    let mut rows = shop_rows();
+    rows[0].summary = Some(Summary {
+        purpose: "장바구니를 가져온다".to_owned(),
+        detail: "입력 없음".to_owned(),
+    });
+    let html = render(&api_input(rows));
+    assert!(html.contains("<td>장바구니를 가져온다. 입력 없음. Read. GET /api/cart.</td>"));
+    assert!(html.contains(
+        "<td>Observed POST 3 time(s). Write. Off until writes are enabled. POST /api/cart.</td>"
+    ));
+}
+
+#[test]
+fn api_report_rules_count_the_reads_and_the_writes() {
+    let html = render(&api_input(shop_rows()));
+    assert!(html.contains("<p><b>Reads</b> 4 tools answer at once.</p>"));
+    assert!(html.contains(
+        "<p><b>Writes</b> 5 tools answer with an error until <code>\"writes\": true</code> is set in api.json.</p>"
+    ));
+}
+
+#[test]
+fn api_report_of_allowed_writes_says_the_writes_are_on() {
+    let mut report = api_input(shop_rows());
+    report.mcp.as_mut().unwrap().writes = true;
+    let html = render(&report);
+    assert!(html.contains("<td>Observed POST 3 time(s). Write. POST /api/cart.</td>"));
+    assert!(html.contains(
+        "<p><b>Writes</b> 5 tools run. <code>\"writes\": true</code> is set in api.json.</p>"
+    ));
+    assert!(html.contains("# writes: on\n"));
+}
+
+#[test]
+fn api_report_says_when_only_the_most_called_endpoints_are_tools() {
+    let mut report = api_input(shop_rows());
+    report.mcp.as_mut().unwrap().tools = 4;
+    let html = render(&report);
+    assert!(html.contains("4 of these 9 endpoints are served as tools"));
+}
+
+#[test]
+fn api_report_shows_the_attach_command() {
+    let html = render(&api_input(shop_rows()));
+    assert!(html.contains(
+        "<pre class=\"script\">claude mcp add --transport stdio api-shop-test -- rever mcp serve api.json</pre>"
+    ));
+}
+
+#[test]
+fn api_report_without_an_mcp_export_lists_the_tools_and_no_attach_command() {
+    let mut report = api_input(shop_rows());
+    report.mcp = None;
+    let html = render(&report);
+    assert!(html.contains("<section id=\"mcp\">\n<h2>MCP export</h2>"));
+    assert!(!html.contains("MCP tools"));
+    assert!(!html.contains("claude mcp add"));
+    assert!(html.contains("Export MCP"));
+}
+
+#[test]
+fn api_report_cards_name_the_command() {
+    let mut rows = shop_rows();
+    rows[0].shelf.as_mut().unwrap().command.name = "get-api-cart".to_owned();
+    let html = render(&api_input(rows));
+    assert!(html.contains("<span class=\"tool\">get-api-cart</span>"));
+    assert_eq!(
+        html.matches("<td class=\"m\">get-<wbr>api-<wbr>cart</td>")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn api_report_without_compiled_commands_says_so() {
+    let mut rows = shop_rows();
+    for ep in &mut rows {
+        ep.shelf = None;
+    }
+    let html = render(&api_input(rows));
+    assert!(html.contains("No command was compiled"));
+    assert!(!html.contains("<table class=\"list\">"));
+    assert!(!html.contains("<pre class=\"script\">"));
+}
+
+#[test]
+fn api_report_escapes_names_flags_headers_and_the_attach_command() {
+    let mut ep = row("GET", "/api/<b>&\"x");
+    let command = &mut ep.shelf.as_mut().unwrap().command;
+    command.name = "get-<script>alert(1)</script>".to_owned();
+    command.query = [(
+        "q<\"&".to_owned(),
+        CliParam {
+            kind: CliParamKind::Int,
+            required: false,
+        },
+    )]
+    .into_iter()
+    .collect();
+    command.session_headers = vec!["x-<csrf>\"&".to_owned()];
+    ep.summary = Some(Summary {
+        purpose: "<img src=x onerror=alert(1)> & \"quoted\"".to_owned(),
+        detail: String::new(),
+    });
+    let mut report = api_input(vec![ep]);
+    report.mcp.as_mut().unwrap().attach =
+        "claude mcp add --transport stdio <site> \"&\" -- rever mcp serve /Users/you/<api.json>"
+            .to_owned();
+    let html = render(&report);
+
+    assert!(!html.contains("<script"), "a tool name got through");
+    assert!(!html.contains("<img"), "a summary got through");
+    assert!(
+        !html.contains("<site>") && !html.contains("<api.json>"),
+        "the attach command got through"
+    );
+    assert!(!html.contains("<csrf>"), "a session header got through");
+    assert!(!html.contains("<b>&"), "a path got through");
+    // The text is still there as text. The name is on the card and in the `rever api call`
+    // example and in the curl script. The two tables add a break after each slash and hyphen.
+    assert_eq!(
+        html.matches("&lt;script&gt;alert(1)&lt;/script&gt;")
+            .count(),
+        3
+    );
+    assert_eq!(
+        html.matches("get-<wbr>&lt;script&gt;alert(1)&lt;/<wbr>script&gt;")
+            .count(),
+        2
+    );
+    assert_eq!(html.matches("q&lt;&quot;&amp; int").count(), 3);
+    // The card's chip and the CLI table's cell.
+    assert_eq!(html.matches("&lt;csrf&gt;&quot;&amp;").count(), 2);
+    assert!(html.contains("<td class=\"m\">x-<wbr>&lt;csrf&gt;&quot;&amp;</td>"));
+    assert!(
+        html.contains(
+            "&lt;site&gt; &quot;&amp;&quot; -- rever mcp serve /Users/you/&lt;api.json&gt;"
+        )
+    );
+    assert!(
+        html.contains("curl -sS -A &quot;$UA&quot; -X GET &quot;$BASE/api/&lt;b&gt;&amp;&quot;x?")
+    );
 }

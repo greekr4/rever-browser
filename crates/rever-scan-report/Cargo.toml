@@ -3,7 +3,7 @@ name = "rever-scan-report"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "The HTML report a scan writes: overview, API map, endpoints and findings in one file"
+description = "The HTML report a scan writes in one file: overview and API map and endpoints. A Red Team scan ends with findings and an API scan with the CLI and MCP export"
 
 [dependencies]
 rever-cli-spec = { path = "../rever-cli-spec" }
