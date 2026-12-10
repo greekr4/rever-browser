@@ -33,6 +33,8 @@ const MARKDOWN: &str = "text/markdown";
 pub struct ApiServer {
     runner: Arc<Runner>,
     tools: Vec<ToolSpec>,
+    /// The version the server names itself with: the rever that serves it.
+    version: String,
 }
 
 impl ApiServer {
@@ -41,7 +43,19 @@ impl ApiServer {
     pub fn new(bundle: ApiBundle, credentials: Credentials, transport: Arc<dyn Transport>) -> Self {
         let runner = Arc::new(Runner::new(bundle, credentials, transport));
         let tools = runner.bundle().tools();
-        Self { runner, tools }
+        Self {
+            runner,
+            tools,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }
+    }
+
+    /// The server named with `version`, the version of the rever binary that runs it
+    /// (this crate is not versioned).
+    #[must_use]
+    pub fn with_version(mut self, version: &str) -> Self {
+        version.clone_into(&mut self.version);
+        self
     }
 
     /// The tools the server lists, in bundle order.
@@ -64,7 +78,7 @@ impl ServerHandler for ApiServer {
                 .enable_tools()
                 .build(),
         )
-            .with_server_info(Implementation::new("rever-api", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new("rever-api", self.version.clone()))
             .with_instructions(format!(
                 "Every tool calls one endpoint of {} and answers with the HTTP status and the body. {writes} The resource {MAP_URI} lists every endpoint.",
                 bundle.title
@@ -412,6 +426,13 @@ mod tests {
             (Some(true), "missing id0")
         );
         finish(client, server).await;
+    }
+
+    #[test]
+    fn the_server_names_itself_with_the_version_of_its_rever() {
+        let server = ApiServer::new(fixture(), Credentials::None, Arc::new(Fake::default()))
+            .with_version("0.3.2");
+        assert_eq!(server.get_info().server_info.version, "0.3.2");
     }
 
     #[tokio::test]

@@ -6,10 +6,11 @@
 //! report's tool names are the ones the exported server serves.
 
 use rever_analysis::endpoints::site_of;
-use rever_api_export::bundle::{ApiBundle, Auth, AuthMode};
+use rever_api_export::bundle::{ApiBundle, Auth, AuthMode, swept};
 use rever_cli_spec::cli_spec::{CliData, Record, describe_cli};
 use rever_cli_spec::shelf::{ShelfEndpoint, ShelfSite};
 use rever_core::address::normalize_address;
+use rever_core::sweep::{ABSENT_MARKER, is_sweep_path};
 use rever_core::traffic::StoredRequest;
 use rever_scan_report::{EndpointRow, McpInfo, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
@@ -163,6 +164,46 @@ pub(crate) fn api_site<'a>(shelf: &'a [ShelfSite], target: &str) -> Option<&'a S
     used.filter(|s| site_of(&s.base_url).as_ref() == Some(&site))
         .rev()
         .max_by_key(|s| s.endpoints.len())
+}
+
+/// Whether a record an API scan reads is a call a page made. The Client shelf keeps
+/// every fetch a page sent, and rever's path sweep (a Red Team tool) fetches inside
+/// the page, so the shelf of a site a Red Team scan swept holds the sweep's paths
+/// too. The sweep's absent baseline is never a page call. A path the sweep sends
+/// (`swept`) is one only when a page called it during this scan, that is at or after
+/// `since`: an API scan sends nothing of its own. The status does not count: a real
+/// API answers 404 or 405 too.
+fn page_call(path: &str, swept: bool, last_seen: u64, since: u64) -> bool {
+    !path.contains(ABSENT_MARKER) && (!swept || last_seen >= since)
+}
+
+/// The shelf as an API scan that started at `since` reads it: each site with only
+/// the endpoints the pages called ([`page_call`]).
+pub(crate) fn api_shelf(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
+    shelf
+        .iter()
+        .map(|site| ShelfSite {
+            endpoints: site
+                .endpoints
+                .iter()
+                .filter(|e| page_call(&e.command.path, swept(&e.command), e.last_seen, since))
+                .cloned()
+                .collect(),
+            ..site.clone()
+        })
+        .collect()
+}
+
+/// What an API scan that started at `since` saw of the capture, without what the
+/// pages did not call ([`page_call`]). The capture can still hold a Red Team sweep
+/// from before the scan.
+pub(crate) fn api_seen(seen: Vec<ApiEndpoint>, since: u64) -> Vec<ApiEndpoint> {
+    seen.into_iter()
+        .filter(|ep| {
+            let swept = ep.method.eq_ignore_ascii_case("GET") && is_sweep_path(&ep.path);
+            page_call(&ep.path, swept, ep.last_seen, since)
+        })
+        .collect()
 }
 
 /// An API scan's report input. Its rows are the endpoints of [`api_site`] in shelf
@@ -492,6 +533,80 @@ mod tests {
                 ),
                 ..StoredRequest::default()
             }
+        }
+
+        /// The shelf endpoint `path`, last seen at `at`.
+        fn seen_at(path: &str, at: u64) -> ShelfEndpoint {
+            ShelfEndpoint {
+                last_seen: at,
+                ..structure("GET", path)
+            }
+        }
+
+        /// The paths of the one site of `shelf` an API scan started at 100 reads.
+        fn kept(endpoints: Vec<ShelfEndpoint>) -> Vec<String> {
+            let shelf = api_shelf(&[site(ORIGIN, endpoints)], 100);
+            shelf[0]
+                .endpoints
+                .iter()
+                .map(|e| e.command.path.clone())
+                .collect()
+        }
+
+        #[test]
+        fn an_api_scan_leaves_out_the_sweep_absent_baseline_even_when_new() {
+            assert!(kept(vec![seen_at("/__rever_absent_z1a2b3z", 200)]).is_empty());
+        }
+
+        #[test]
+        fn an_api_scan_leaves_out_a_sweep_path_from_before_the_scan() {
+            assert!(kept(vec![seen_at("/.env", 50), seen_at("/phpinfo.php", 50)]).is_empty());
+        }
+
+        #[test]
+        fn an_api_scan_keeps_a_sweep_path_a_page_called_during_the_scan() {
+            assert_eq!(kept(vec![seen_at("/health", 100)]), ["/health"]);
+        }
+
+        #[test]
+        fn an_api_scan_keeps_an_api_the_pages_called_before_the_scan() {
+            assert_eq!(
+                kept(vec![seen_at("/api/admin/impersonate", 50)]),
+                ["/api/admin/impersonate"]
+            );
+        }
+
+        #[test]
+        fn an_api_scan_keeps_an_api_that_answered_404() {
+            let missing = ShelfEndpoint {
+                last_status: 404,
+                ..seen_at("/api/me", 50)
+            };
+            assert_eq!(kept(vec![missing]), ["/api/me"]);
+        }
+
+        #[test]
+        fn an_api_scan_keeps_a_sweep_path_a_page_posted_to() {
+            let mut login = seen_at("/admin", 50);
+            login.command.method = "POST".to_owned();
+            assert_eq!(kept(vec![login]), ["/admin"]);
+        }
+
+        #[test]
+        fn an_api_scan_drops_a_sweep_path_the_capture_held_before_it() {
+            let before = ApiEndpoint {
+                last_seen: 50,
+                ..seen(ORIGIN, "GET", "/.env")
+            };
+            let page = ApiEndpoint {
+                last_seen: 50,
+                ..seen(ORIGIN, "GET", "/api/me")
+            };
+            let paths: Vec<String> = api_seen(vec![before, page], 100)
+                .into_iter()
+                .map(|ep| ep.path)
+                .collect();
+            assert_eq!(paths, ["/api/me"]);
         }
 
         #[test]

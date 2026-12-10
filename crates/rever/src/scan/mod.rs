@@ -482,6 +482,9 @@ pub struct ScanRun {
     /// The API endpoints the pages called while the scan ran. It outlives the
     /// capture's ring, so endpoints of the first pages stay in the HTML report.
     pub endpoints: rever_ui_apimap::api_map_panel::EndpointMap,
+    /// Epoch milliseconds the API scan started at: a page call recorded before it may
+    /// be a Red Team sweep's (`scan_report::api_shelf`). 0 for a Red Team scan.
+    pub since_ms: u64,
     pub log: Vec<ScanLine>,
     /// One tile per opened tab: what its worker is doing (the tab grid).
     pub tabs: Vec<ScanTab>,
@@ -540,6 +543,7 @@ impl ScanRun {
             report: String::new(),
             html: String::new(),
             endpoints: Default::default(),
+            since_ms: 0,
             log: Vec::new(),
             tabs: Vec::new(),
             started: std::time::Instant::now(),
@@ -575,9 +579,11 @@ impl ScanRun {
         let site = rever_analysis::endpoints::site_of(&rever_core::address::normalize_address(
             &self.target,
         ));
-        self.endpoints
-            .sorted()
-            .iter()
+        let mut seen = self.endpoints.sorted();
+        if self.purpose == ScanPurpose::ApiScan {
+            seen = crate::scan_report::api_seen(seen, self.since_ms);
+        }
+        seen.iter()
             .filter(|ep| site.is_some() && rever_analysis::endpoints::site_of(&ep.origin) == site)
             .count()
     }

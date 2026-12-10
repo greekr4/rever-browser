@@ -87,8 +87,9 @@ pub struct Output {
 }
 
 /// Runs `rever mcp …` and `rever api …` and answers their exit code. `None` when
-/// the arguments are none of them, so the app starts as usual.
-pub fn run(args: &[OsString]) -> Option<i32> {
+/// the arguments are none of them, so the app starts as usual. `version` is the
+/// version of the rever binary, which the MCP server names itself with.
+pub fn run(args: &[OsString], version: &str) -> Option<i32> {
     let words: Vec<&str> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
     match Command::parse(&words) {
         Ok(None) => None,
@@ -96,11 +97,11 @@ pub fn run(args: &[OsString]) -> Option<i32> {
             eprintln!("{usage}");
             Some(2)
         }
-        Ok(Some(command)) => Some(execute(command)),
+        Ok(Some(command)) => Some(execute(command, version)),
     }
 }
 
-fn execute(command: Command) -> i32 {
+fn execute(command: Command, version: &str) -> i32 {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -112,7 +113,7 @@ fn execute(command: Command) -> i32 {
         }
     };
     match command {
-        Command::Serve { bundle } => serve(&runtime, &bundle),
+        Command::Serve { bundle } => serve(&runtime, &bundle, version),
         Command::Call {
             bundle,
             command,
@@ -129,7 +130,7 @@ fn execute(command: Command) -> i32 {
 
 /// `rever mcp serve`: the server runs under an MCP client, which talks to it over
 /// stdin and stdout until it closes them.
-fn serve(runtime: &tokio::runtime::Runtime, bundle: &Path) -> i32 {
+fn serve(runtime: &tokio::runtime::Runtime, bundle: &Path, version: &str) -> i32 {
     // A terminal on stdin means no client started the server. It would then wait
     // for a first line forever.
     if std::io::stdin().is_terminal() {
@@ -145,7 +146,7 @@ fn serve(runtime: &tokio::runtime::Runtime, bundle: &Path) -> i32 {
         Ok(opened) => opened,
         Err(error) => return print(failed(format!("rever mcp: {error}"))),
     };
-    let server = ApiServer::new(bundle, credentials, Arc::new(Verified));
+    let server = ApiServer::new(bundle, credentials, Arc::new(Verified)).with_version(version);
     match runtime.block_on(mcp::serve(server, stdio())) {
         Ok(_) => 0,
         Err(error) if error.closed_before_start() => 0,
