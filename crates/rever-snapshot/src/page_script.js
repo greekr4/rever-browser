@@ -737,6 +737,16 @@ function (command, arg) {
       case 'focus':
         if (el.focus) el.focus()
         return { ok: true }
+      case 'click':
+        scrollIntoViewIfNeeded(el)
+        el.click()
+        return { ok: true }
+      case 'submit': {
+        const form = el.form || el.closest('form')
+        if (!form) return { error: 'ref is not inside a <form>. Click its submit button instead' }
+        form.requestSubmit()
+        return { ok: true }
+      }
       case 'setValue': {
         const view = viewOf(el)
         const fire = (type) => el.dispatchEvent(new view.Event(type, { bubbles: true }))

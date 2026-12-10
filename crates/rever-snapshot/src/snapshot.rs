@@ -1090,6 +1090,11 @@ pub enum RefAction {
     Text,
     /// Choose the options of a `<select>` whose value or label is listed.
     Select(Vec<String>),
+    /// Scroll into view and `el.click()`. It reaches a background tab where
+    /// `Browser::input` cannot. The event is untrusted (`isTrusted` false).
+    Click,
+    /// `requestSubmit()` the form the element belongs to.
+    Submit,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1377,6 +1382,8 @@ impl Snapshotter {
             RefAction::SetValue(text) => ("setValue", text.into()),
             RefAction::Text => ("text", Value::Null),
             RefAction::Select(values) => ("select", values.into()),
+            RefAction::Click => ("click", Value::Null),
+            RefAction::Submit => ("submit", Value::Null),
         };
         run_action(browser, &chain, target, name, value).await
     }
@@ -2649,6 +2656,24 @@ mod tests {
                 "(\"act\", {\"ref\":\"r1\",\"action\":\"focus\",\"value\":null})",
                 "(\"act\", {\"ref\":\"r1\",\"action\":\"setValue\",\"value\":\"say \\\"hi\\\"\"})",
                 "(\"act\", {\"ref\":\"r1\",\"action\":\"text\",\"value\":null})",
+            ]
+        );
+    }
+
+    #[test]
+    fn click_and_submit_pass_their_action_names_to_script() {
+        let (snapshotter, browser) = ready();
+        let browser = browser.with_actions([json!({ "ok": true }), json!({ "ok": true })]);
+
+        block_on(snapshotter.act_on_ref(&browser, "r1", RefAction::Click)).unwrap();
+        block_on(snapshotter.act_on_ref(&browser, "r1", RefAction::Submit)).unwrap();
+
+        let calls = browser.calls();
+        assert_eq!(
+            calls[calls.len() - 2..],
+            [
+                "(\"act\", {\"ref\":\"r1\",\"action\":\"click\",\"value\":null})",
+                "(\"act\", {\"ref\":\"r1\",\"action\":\"submit\",\"value\":null})",
             ]
         );
     }
