@@ -47,6 +47,9 @@ const BLOCKS_CAP: usize = 1000;
 
 struct State {
     holders: usize,
+    /// Holders of the strict fence. It holds writes to any host and not only to the
+    /// scope. An API scan takes it while model workers click through pages.
+    strict: usize,
     blocks: VecDeque<FenceBlock>,
     // Extra lab targets — non-loopback hosts the user owns and has explicitly
     // marked safe to mutate (e.g. an authorized staging domain), via the
@@ -57,6 +60,7 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     holders: 0,
+    strict: 0,
     blocks: VecDeque::new(),
     lab_hosts: Vec::new(),
 });
@@ -140,6 +144,39 @@ pub fn is_fence_active() -> bool {
     lock(&STATE).holders > 0
 }
 
+/// Hold writes to every host while model workers act on pages. A click can post to
+/// a host outside the scope (a payment provider) and the plain fence lets that go.
+/// The IP guard does not follow it: a LAN target would lose its own reads.
+pub fn acquire_strict_fence() {
+    let mut state = lock(&STATE);
+    if state.holders == 0 && state.strict == 0 {
+        state.blocks.clear();
+    }
+    state.strict += 1;
+}
+
+pub fn release_strict_fence() {
+    let mut state = lock(&STATE);
+    state.strict = state.strict.saturating_sub(1);
+}
+
+pub fn is_strict_fence_active() -> bool {
+    lock(&STATE).strict > 0
+}
+
+/// Why the request hook answers this request with a 204 instead of sending it.
+/// The plain fence holds writes inside an active scope. The strict fence holds
+/// them anywhere. Loopback and lab hosts pass either way ([`fence_reason`]).
+pub fn hold_reason(method: &str, url: &str) -> Option<FenceReason> {
+    use crate::scope::{get_scope, scope_block_for_url};
+    let scoped =
+        is_fence_active() && get_scope().enabled && scope_block_for_url(Some(url)).is_none();
+    if !scoped && !is_strict_fence_active() {
+        return None;
+    }
+    fence_reason(method, url)
+}
+
 /// Whether this request mutates server state (so the fence must hold it).
 pub fn fence_reason(method: &str, url: &str) -> Option<FenceReason> {
     // Disposable lab target (loopback by default, or explicitly marked): allow
@@ -209,6 +246,9 @@ mod tests {
         // Drain any holders left by a test so the ref-count starts clean.
         while is_fence_active() {
             release_fence();
+        }
+        while is_strict_fence_active() {
+            release_strict_fence();
         }
         clear_lab_hosts();
         crate::scope::clear_scope();
@@ -365,5 +405,42 @@ mod tests {
         acquire_fence(); // fresh session clears
         assert_eq!(get_fence_blocks().len(), 0);
         release_fence();
+    }
+
+    #[test]
+    fn the_plain_fence_holds_writes_inside_the_scope_only() {
+        let _clean = isolated(reset);
+        crate::scope::set_scope(&["shop.test"]);
+        acquire_fence();
+        assert_eq!(
+            hold_reason("POST", "https://api.shop.test/cart"),
+            Some(FenceReason::Mutation)
+        );
+        assert_eq!(hold_reason("POST", "https://pay.example.com/charge"), None);
+    }
+
+    #[test]
+    fn the_strict_fence_holds_writes_to_any_host_but_loopback_and_lab() {
+        let _clean = isolated(reset);
+        crate::scope::set_scope(&["127.0.0.1:8099"]);
+        acquire_strict_fence();
+        assert_eq!(
+            hold_reason("POST", "https://pay.example.com/charge"),
+            Some(FenceReason::Mutation)
+        );
+        assert_eq!(
+            hold_reason("POST", "http://127.0.0.1:8099/api/review"),
+            None
+        );
+        assert_eq!(hold_reason("GET", "https://pay.example.com/status"), None);
+        release_strict_fence();
+        assert_eq!(hold_reason("POST", "https://pay.example.com/charge"), None);
+    }
+
+    #[test]
+    fn nothing_is_held_without_a_fence() {
+        let _clean = isolated(reset);
+        crate::scope::set_scope(&["shop.test"]);
+        assert_eq!(hold_reason("POST", "https://shop.test/cart"), None);
     }
 }

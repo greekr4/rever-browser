@@ -18,6 +18,16 @@ use crate::scan::ScanPurpose;
 use super::chat::model_names;
 use super::{Browser, data_dir, now_ms, tool_registry};
 
+/// What an API scan holds while it runs and gives back when it ends.
+pub struct ScanHold {
+    /// The scope the scan replaced.
+    scope: Vec<String>,
+    /// The write fence of a public target.
+    fence: bool,
+    /// The strict fence and the tool allow list of an exploring scan.
+    explore: bool,
+}
+
 impl Browser {
     /// Answer a RendererBridge request (only "scan:launch" is defined): arm the
     /// Red Team dialog with the payload and open it; an autostart (loopback)
@@ -147,18 +157,15 @@ impl Browser {
         self.redteam_notice = None;
         self.redteam_cli_env = Vec::new();
         if self.redteam_purpose == ScanPurpose::ApiScan {
-            self.start_api_scan(&target, pages, cx);
+            let explore = self.scan_explore && crate::scan::can_explore(&target);
+            if explore && !self.set_scan_cli_env(cx) {
+                return;
+            }
+            self.start_api_scan(&target, pages, explore, cx);
             return;
         }
-        if self.redteam_agent == AcpAgentId::Glm {
-            // Without a key every worker would fail the same way; say it once instead.
-            let Some(key) = crate::api_keys::api_key(crate::api_keys::ApiProvider::Glm) else {
-                self.redteam_notice = Some("scan.panel.glmNoKey");
-                cx.notify();
-                return;
-            };
-            let model = self.redteam_model.as_ref().map(|(id, _)| id.as_str());
-            self.redteam_cli_env = crate::chat_agents::glm_cli_env(&key, model);
+        if !self.set_scan_cli_env(cx) {
+            return;
         }
         // Fresh-scan guarantee: findings persist per site, which cannot tell two
         // apps on the same origin apart — drop this site's old findings first.
@@ -175,6 +182,7 @@ impl Browser {
         self.scan_spaces_due = true;
         let _ = self.wake.unbounded_send(());
         self.scan_tabs.clear();
+        self.scan_tab_ids.clear();
         self.ws_probed.clear();
         let mut scan = crate::scan::ScanRun::new(
             &target,
@@ -192,11 +200,30 @@ impl Browser {
         self.run_scan(cx);
     }
 
-    /// Start an API scan: no model session and nothing cleared. A public target holds
-    /// the write fence until the scan ends, with the target's site added to the scope
-    /// the fence reads.
-    fn start_api_scan(&mut self, target: &str, pages: u32, cx: &mut Context<Self>) {
+    /// The scan sessions' environment for the picked agent. False when GLM is
+    /// picked without a key. The dialog then says so once instead of every worker
+    /// failing the same way.
+    fn set_scan_cli_env(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.redteam_agent != AcpAgentId::Glm {
+            return true;
+        }
+        let Some(key) = crate::api_keys::api_key(crate::api_keys::ApiProvider::Glm) else {
+            self.redteam_notice = Some("scan.panel.glmNoKey");
+            cx.notify();
+            return false;
+        };
+        let model = self.redteam_model.as_ref().map(|(id, _)| id.as_str());
+        self.redteam_cli_env = crate::chat_agents::glm_cli_env(&key, model);
+        true
+    }
+
+    /// Start an API scan with nothing cleared. A public target holds the write fence
+    /// until the scan ends. An exploring scan of a local target holds the strict
+    /// fence and the explore tool list. Either one adds the target's site to the
+    /// scope. A worker then cannot navigate off it.
+    fn start_api_scan(&mut self, target: &str, pages: u32, explore: bool, cx: &mut Context<Self>) {
         let mut scan = crate::scan::ScanRun::api_scan(target, pages);
+        scan.set_explore(explore);
         // The shelf takes in what the capture holds before the scan starts, so a call
         // from before it (a Red Team sweep's) is not dated inside it.
         let ingested = now_ms();
@@ -205,15 +232,38 @@ impl Browser {
             .client
             .update(cx, |store, _| store.ingest(&traffic, ingested));
         scan.since_ms = ingested + 1;
-        if scan.holds_fence() && self.scan_fence.is_none() {
-            let before = rever_scope::scope::get_scope().domains;
+        let (fence, explore) = (scan.holds_fence(), scan.explores());
+        if (fence || explore) && self.scan_fence.is_none() {
+            let scope = rever_scope::scope::get_scope().domains;
             if let Some(site) = rever_scope::scope::scope_key(scan.target()) {
                 rever_scope::scope::add_scope_hosts(&[site]);
             }
-            rever_scope::fence::acquire_fence();
-            self.scan_fence = Some(before);
+            if fence {
+                rever_scope::fence::acquire_fence();
+            }
+            if explore {
+                rever_scope::fence::acquire_strict_fence();
+                *crate::agent::SCAN_TOOL_ALLOW
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(crate::scan::EXPLORE_TOOLS);
+            }
+            self.scan_fence = Some(ScanHold {
+                scope,
+                fence,
+                explore,
+            });
+        }
+        if explore {
+            // Each worker gets its seven tools up front. GLM goes without as in Red Team.
+            if self.redteam_agent != AcpAgentId::Glm {
+                scan.set_tool_cards(crate::scan::explore_tool_cards(&tool_registry().defs()));
+            }
+            self.scan_spaces_due = true;
+            let _ = self.wake.unbounded_send(());
         }
         self.scan_tabs.clear();
+        self.scan_tab_ids.clear();
         self.ws_probed.clear();
         self.scan_mcp = None;
         self.scan_export_notice = None;
@@ -619,12 +669,21 @@ impl Browser {
         cx.notify();
     }
 
-    /// Let go of the write fence an API scan held and put the scope back as it was.
+    /// Let go of what an API scan held and put the scope back as it was.
     fn release_scan_fence(&mut self) {
-        if let Some(before) = self.scan_fence.take() {
+        let Some(hold) = self.scan_fence.take() else {
+            return;
+        };
+        if hold.fence {
             rever_scope::fence::release_fence();
-            rever_scope::scope::set_scope(&before);
         }
+        if hold.explore {
+            rever_scope::fence::release_strict_fence();
+            *crate::agent::SCAN_TOOL_ALLOW
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        rever_scope::scope::set_scope(&hold.scope);
     }
 
     /// Read the links of the page in the scan's tab once it had a moment to settle, and
@@ -828,6 +887,9 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let tab = opened.as_ref().ok().copied();
+        if let Some(id) = tab.and_then(|tab| self.tabs.get(tab)).map(|tab| tab.id) {
+            self.scan_tab_ids.push(id);
+        }
         if let Some(scan) = self.scan.as_mut() {
             scan.tab_opened(url, opened.ok());
         }

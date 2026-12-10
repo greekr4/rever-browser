@@ -41,8 +41,8 @@ use endpoints::{api_endpoints, capture_note, connected_hosts, merge_query_endpoi
 use log::{finding_saved, finding_title, machine_finding, shell_summary, short_tag, tool_action};
 use probes::{Probe, ProbePlan, probe_candidate, probe_confirmed, probe_fired, probe_plan};
 use prompts::{
-    PROBE_PROMPT, alt_tenant_prompt, auth_prompt, discovery_prompt, escalate_prompt, level_line,
-    path_probe_prompt, throwaway_pass, throwaway_user, worker_prompt,
+    PROBE_PROMPT, alt_tenant_prompt, auth_prompt, discovery_prompt, escalate_prompt,
+    explore_prompt, level_line, path_probe_prompt, throwaway_pass, throwaway_user, worker_prompt,
 };
 
 /// How many workers start at once. The TypeScript pool capped at 8, but eight sessions
@@ -88,6 +88,42 @@ const QUIET_MIN: Duration = Duration::from_secs(3);
 const QUIET_STILL: Duration = Duration::from_secs(2);
 /// The longest an API scan watches its tabs after the last one opened.
 const QUIET_CAP: Duration = Duration::from_secs(30);
+
+/// Pages an exploring API scan gives a model worker. The target comes first.
+const EXPLORE_PAGES: usize = 5;
+/// How long one explore worker may act on its page.
+const EXPLORE_DEADLINE: Duration = Duration::from_secs(3 * 60);
+/// Explore workers at once. Each one paints its tab (about 120MB of GPU memory)
+/// and runs a CLI child next to it. Four passed the API limit in 2026-11-30 but
+/// five pages take two rounds at three or four alike. So three keeps the memory down.
+const EXPLORE_PARALLEL: usize = 3;
+/// Page actions one explore worker may take. Its session ends on the result of the last.
+const EXPLORE_ACTION_CAP: u8 = 12;
+/// The only tools an explore worker may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
+pub const EXPLORE_TOOLS: &[&str] = &[
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_select_option",
+    "browser_navigate",
+    "list_requests",
+    "list_endpoints",
+];
+/// The tools of [`EXPLORE_TOOLS`] that act on the page and count toward the cap.
+const EXPLORE_ACTIONS: &[&str] = &[
+    "browser_click",
+    "browser_type",
+    "browser_select_option",
+    "browser_navigate",
+];
+
+/// Whether an API scan of `target` may explore its pages with model workers. Only a
+/// loopback or lab host for now: the fence passes their writes and a public host
+/// waits for the token budget.
+pub fn can_explore(target: &str) -> bool {
+    let address = rever_core::address::normalize_address(target);
+    is_loopback_host(&address) || rever_scope::fence::is_lab_host(&address)
+}
 
 /// What a scan is for. Both share the dialog, the phase machine and the tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -280,7 +316,16 @@ const SCAN_TOOLS: &[&str] = &[
 /// looking them up was a third of all calls and the first five turns of every worker.
 /// A tool the registry does not have is left out.
 pub fn tool_cards(defs: &[ToolDef]) -> String {
-    let lines: Vec<String> = SCAN_TOOLS
+    cards_of(SCAN_TOOLS, defs)
+}
+
+/// [`tool_cards`] for an explore worker: its seven tools only.
+pub fn explore_tool_cards(defs: &[ToolDef]) -> String {
+    cards_of(EXPLORE_TOOLS, defs)
+}
+
+fn cards_of(names: &[&str], defs: &[ToolDef]) -> String {
+    let lines: Vec<String> = names
         .iter()
         .filter_map(|name| defs.iter().find(|def| def.name == *name))
         .map(|def| format!("- {}", def.signature()))
@@ -332,6 +377,8 @@ struct Turn {
     started: Instant,
     /// Only the pooled workers are capped; the sequential phases are not.
     limit: Option<Duration>,
+    /// Page actions an explore worker took ([`EXPLORE_ACTIONS`]).
+    actions: u8,
 }
 
 impl Turn {
@@ -359,8 +406,16 @@ impl Turn {
             stopped: false,
             started: Instant::now(),
             limit,
+            actions: 0,
         });
         Ok(())
+    }
+
+    /// End the turn because the scan says so. Dropping the session kills the CLI.
+    fn cut(&mut self) {
+        self.session = None;
+        self.stopped = true;
+        self.done = true;
     }
 
     fn over_deadline(&self) -> bool {
@@ -496,6 +551,8 @@ pub struct ScanRun {
     links_set: bool,
     /// When the API scan's tabs count as done.
     quiet: Option<Quiet>,
+    /// The API scan explores its first pages with model workers ([`can_explore`]).
+    explore: bool,
 }
 
 /// How the orchestrator spawns sessions: (prompt, label) → a live session.
@@ -551,6 +608,7 @@ impl ScanRun {
             links_asked: false,
             links_set: false,
             quiet: None,
+            explore: false,
         }
     }
 
@@ -567,6 +625,17 @@ impl ScanRun {
 
     pub fn purpose(&self) -> ScanPurpose {
         self.purpose
+    }
+
+    /// Explore the pages with model workers. Only an API scan of a target that
+    /// [`can_explore`] takes it. Anything else stays without a model.
+    pub fn set_explore(&mut self, on: bool) {
+        self.explore = on && self.purpose == ScanPurpose::ApiScan && can_explore(&self.target);
+    }
+
+    /// Whether the scan explores its pages with model workers.
+    pub fn explores(&self) -> bool {
+        self.explore
     }
 
     /// Whether this scan holds writes back while it runs: an API scan of a public host.
@@ -902,6 +971,13 @@ impl ScanRun {
                     // cut off at its deadline, or refused by the dedup/noise gate,
                     // persisted nothing yet still bumped the count.
                     turn.outcome.pending_cli = !calls.is_empty();
+                    if self.explore {
+                        let acts = calls
+                            .iter()
+                            .filter(|(tool, _)| EXPLORE_ACTIONS.contains(&tool.as_str()))
+                            .count();
+                        turn.actions = turn.actions.saturating_add(acts as u8);
+                    }
                     if let Some((_, args)) = calls.iter().find(|(tool, _)| tool == "finding_add") {
                         turn.outcome.pending_finding =
                             Some(finding_title(args.as_ref()).unwrap_or_default());
@@ -919,6 +995,9 @@ impl ScanRun {
                             self.log(LineKind::Finding, title, turn.label.clone());
                         }
                     }
+                    if self.explore && !turn.done {
+                        self.check_explore(turn, &result);
+                    }
                 }
                 // A worker has nobody to ask: what its own rules do not allow is refused.
                 AgentEvent::Permission(ask) => (ask.answer)(RequestPermissionResponse {
@@ -931,6 +1010,27 @@ impl ScanRun {
                 }
             }
         }
+    }
+
+    /// End an explore worker that used its actions or left the site. `result` is
+    /// what its last tool call returned: an action's result starts its snapshot
+    /// with a `url:` line.
+    fn check_explore(&mut self, turn: &mut Turn, result: &str) {
+        let site = scope_key(&self.target);
+        let left = result
+            .lines()
+            .find_map(|line| line.strip_prefix("url: "))
+            .and_then(|url| scope_key(url.trim()))
+            .filter(|key| Some(key) != site.as_ref());
+        let why = if let Some(key) = left {
+            format!("Left the site for {key}. The worker stopped")
+        } else if turn.actions >= EXPLORE_ACTION_CAP {
+            format!("{EXPLORE_ACTION_CAP} actions taken. The worker stopped")
+        } else {
+            return;
+        };
+        self.log(LineKind::Phase, why, turn.label.clone());
+        turn.cut();
     }
 
     /// Advance the scan one tick. `spawn` creates a CLI session for a prompt;
@@ -1117,8 +1217,12 @@ impl ScanRun {
                 self.enter_workers(spawn, captured, &mut actions);
             }
             Phase::Workers if self.purpose == ScanPurpose::ApiScan => {
+                self.pump_pool(spawn, captured);
                 let calls = self.endpoints.sorted().iter().map(|ep| ep.count).sum();
-                if self.api_settled(Instant::now(), calls) {
+                if self.pool.is_empty()
+                    && self.queue.is_empty()
+                    && self.api_settled(Instant::now(), calls)
+                {
                     self.start_report();
                 }
             }
@@ -1209,6 +1313,10 @@ impl ScanRun {
                 }
             }
             self.findings += turn.outcome.finding_adds;
+            // The calls the last action set off get their quiet seconds too.
+            if let Some(quiet) = self.quiet.as_mut() {
+                quiet.restart(Instant::now());
+            }
             if let Some(url) = &turn.url {
                 self.trace(format!(
                     "worker done {named} findings={}{}",
@@ -1244,7 +1352,12 @@ impl ScanRun {
         if self.pause_until.is_some_and(|until| Instant::now() < until) {
             return;
         }
-        while self.pool.len() < self.parallel {
+        let parallel = if self.explore {
+            self.parallel.min(EXPLORE_PARALLEL)
+        } else {
+            self.parallel
+        };
+        while self.pool.len() < parallel {
             // A page worker starts once the app opened its tab, so it can be told the index.
             let ready =
                 |job: &Job| self.phase != Phase::Workers || self.tab_of.contains_key(&job.url);
@@ -1258,6 +1371,8 @@ impl ScanRun {
             let tab = self.tab_of.get(url).copied();
             let limit = Some(if self.phase == Phase::ProbeWorkers {
                 PROBE_DEADLINE
+            } else if self.explore {
+                EXPLORE_DEADLINE
             } else {
                 WORKER_DEADLINE
             });
@@ -1289,6 +1404,12 @@ impl ScanRun {
                             .map_or(String::new(), |note| format!("{note}\n")),
                     ),
                     Some(method.to_owned()),
+                )
+            } else if self.explore {
+                let site = scope_key(&self.target).unwrap_or_default();
+                (
+                    explore_prompt(tab.unwrap_or_default(), url, &site),
+                    Some(short_tag(url)),
                 )
             } else {
                 (
@@ -1389,6 +1510,16 @@ impl ScanRun {
             format!("Watching the traffic of {} tab(s)", self.links.len()),
             None,
         );
+        if self.explore {
+            let pages = self.links.len().min(EXPLORE_PAGES);
+            self.queue
+                .extend(self.links.iter().take(pages).cloned().map(Job::new));
+            self.log(
+                LineKind::Phase,
+                format!("Exploring {pages} page(s) with model workers"),
+                None,
+            );
+        }
         self.trace("phase workers");
         self.quiet = Some(Quiet::new(Instant::now()));
         self.phase = Phase::Workers;
@@ -1622,6 +1753,7 @@ impl ScanRun {
                     limit,
                     job: None,
                     stopped: false,
+                    actions: 0,
                 };
                 if let Some(session) = turn.session.as_mut() {
                     let _ = session.send(&prompt);
@@ -3605,6 +3737,7 @@ mod tests {
             limit,
             job: None,
             stopped: false,
+            actions: 0,
         }
     }
 
@@ -4239,5 +4372,256 @@ mod api_scan_tests {
     #[test]
     fn a_red_team_scan_never_holds_the_write_fence() {
         assert!(!ScanRun::new("https://shop.example.com/", 5, "full").holds_fence());
+    }
+
+    mod explore {
+        use serde_json::json;
+
+        use super::*;
+        use crate::agent::PermissionAsk;
+
+        const LAB: &str = "http://127.0.0.1:8099/";
+
+        fn lab_page(n: usize) -> String {
+            format!("{LAB}p{n}")
+        }
+
+        /// An exploring API scan of the lab whose target tab is open at index 0 and
+        /// whose links were asked for.
+        fn exploring(pages: u32) -> ScanRun {
+            let mut scan = ScanRun::api_scan(LAB, pages);
+            scan.set_explore(true);
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(LAB, Some(0));
+            pump(&mut scan, &mut spawned);
+            scan
+        }
+
+        /// A worker on `url` that has not ended.
+        fn live_turn(url: &str) -> Turn {
+            let mut turn = Turn {
+                session: None,
+                label: None,
+                url: Some(url.to_owned()),
+                job: Some(Job::new(url.to_owned())),
+                outcome: TurnOutcome::default(),
+                failed: None,
+                done: false,
+                stopped: false,
+                started: Instant::now(),
+                limit: Some(EXPLORE_DEADLINE),
+                actions: 0,
+            };
+            turn.label = Some(short_tag(url));
+            turn
+        }
+
+        fn action(tool: &str, url: &str) -> Vec<AgentEvent> {
+            vec![
+                AgentEvent::ToolCall(
+                    "Bash".to_owned(),
+                    json!({ "command": format!("revb call {tool} '{{\"tab\":0,\"ref\":\"r1\"}}'") }),
+                ),
+                AgentEvent::ToolResult(
+                    "Bash".to_owned(),
+                    format!("clicked r1\n\n--- snapshot ---\nurl: {url}\ntitle: x\n"),
+                ),
+            ]
+        }
+
+        #[test]
+        fn the_explore_queue_takes_five_pages_with_the_target_first() {
+            let mut scan = exploring(8);
+            let links: Vec<String> = (1..8).map(lab_page).collect();
+            scan.set_links(&serde_json::to_string(&links).unwrap());
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            let mut expected = vec![LAB.to_owned()];
+            expected.extend((1..5).map(lab_page));
+            assert_eq!(
+                scan.queue
+                    .iter()
+                    .map(|job| job.url.clone())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+
+        #[test]
+        fn a_site_with_fewer_links_explores_each_page_once() {
+            let mut scan = exploring(8);
+            scan.set_links(&serde_json::to_string(&[lab_page(1)]).unwrap());
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            assert_eq!(scan.queue.len(), 2);
+        }
+
+        #[test]
+        fn a_public_target_is_not_explored() {
+            let mut scan = ScanRun::api_scan(TARGET, 8);
+            scan.set_explore(true);
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(TARGET, Some(0));
+            pump(&mut scan, &mut spawned);
+            scan.set_links(r#"["https://shop.example.test/cart"]"#);
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened("https://shop.example.test/cart", Some(1));
+            pump(&mut scan, &mut spawned);
+            assert_eq!((scan.explores(), scan.queue.len(), spawned), (false, 0, 0));
+        }
+
+        #[test]
+        fn a_scan_without_explore_starts_no_worker_on_the_lab() {
+            let mut scan = ScanRun::api_scan(LAB, 8);
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(LAB, Some(0));
+            pump(&mut scan, &mut spawned);
+            scan.set_links(&serde_json::to_string(&[lab_page(1)]).unwrap());
+            pump(&mut scan, &mut spawned);
+            assert_eq!((scan.queue.len(), spawned), (0, 0));
+        }
+
+        #[test]
+        fn a_worker_gets_the_explore_prompt_and_its_cap() {
+            let mut scan = exploring(8);
+            scan.set_links("");
+            let asked = std::cell::RefCell::new(Vec::new());
+            let mut spawn = |prompt: &str| -> Result<AgentSession, String> {
+                asked.borrow_mut().push(prompt.to_owned());
+                Err("no session in a test".to_owned())
+            };
+            // The first pump enters the workers phase. The second starts the pool.
+            scan.pump(&mut spawn, &[]);
+            scan.pump(&mut spawn, &[]);
+            let asked = asked.borrow();
+            assert_eq!(asked.len(), 1);
+            assert!(asked[0].starts_with("탭 0 이 이 페이지다(URL http://127.0.0.1:8099/)"));
+            assert!(asked[0].contains("DONE <"));
+            assert!(!asked[0].contains("finding_add 로 기록"));
+        }
+
+        #[test]
+        fn the_pool_holds_three_explore_workers_at_most() {
+            let mut scan = exploring(8);
+            scan.set_links(&serde_json::to_string(&[lab_page(1)]).unwrap());
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.queue.clear();
+            for n in 2..5 {
+                scan.pool.push(live_turn(&lab_page(n)));
+            }
+            scan.queue.push_back(Job::new(lab_page(1)));
+            scan.tab_opened(&lab_page(1), Some(1));
+            pump(&mut scan, &mut spawned);
+            assert_eq!((spawned, scan.queue.len()), (0, 1));
+        }
+
+        #[test]
+        fn the_report_waits_for_the_pool_to_empty() {
+            let mut scan = exploring(8);
+            scan.set_links("");
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.queue.clear();
+            scan.pool.push(live_turn(LAB));
+            let long_ago = Instant::now()
+                .checked_sub(QUIET_CAP * 2)
+                .expect("the clock runs past a minute");
+            scan.quiet = Some(Quiet::new(long_ago));
+            let running = pump(&mut scan, &mut spawned);
+            let still = scan.phase == Phase::Workers;
+            scan.pool[0].done = true;
+            pump(&mut scan, &mut spawned);
+            scan.quiet = Some(Quiet::new(long_ago));
+            pump(&mut scan, &mut spawned);
+            assert_eq!(
+                (running, still, pump(&mut scan, &mut spawned)),
+                (vec![], true, vec![ScanAction::ExportReport])
+            );
+        }
+
+        #[test]
+        fn the_twelfth_action_ends_the_session() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            for _ in 0..11 {
+                scan.apply_events(&mut turn, action("browser_click", LAB));
+            }
+            let after_eleven = turn.done;
+            scan.apply_events(&mut turn, action("browser_type", LAB));
+            assert_eq!(
+                (after_eleven, turn.done, turn.stopped, turn.failed.is_none()),
+                (false, true, true, true)
+            );
+        }
+
+        #[test]
+        fn reads_do_not_count_as_actions() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            for _ in 0..20 {
+                scan.apply_events(&mut turn, action("browser_snapshot", LAB));
+            }
+            assert_eq!((turn.actions, turn.done), (0, false));
+        }
+
+        #[test]
+        fn a_worker_that_leaves_the_site_is_stopped() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            scan.apply_events(
+                &mut turn,
+                action("browser_click", "http://127.0.0.1:8099/next"),
+            );
+            let stayed = turn.done;
+            scan.apply_events(
+                &mut turn,
+                action("browser_click", "https://pay.example.com/x"),
+            );
+            assert_eq!((stayed, turn.done), (false, true));
+            assert!(
+                scan.log
+                    .iter()
+                    .any(|line| line.text.contains("example.com"))
+            );
+        }
+
+        #[test]
+        fn a_tool_outside_the_list_is_refused() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let told = answer.clone();
+            scan.apply_events(
+                &mut turn,
+                vec![AgentEvent::Permission(PermissionAsk {
+                    request: json!({ "toolCall": { "rawInput": { "command": "revb call sqli_probe '{}'" } } }),
+                    answer: Box::new(move |reply| *told.lock().unwrap() = Some(reply)),
+                })],
+            );
+            let reply = answer.lock().unwrap().take().expect("answered");
+            assert!(matches!(reply.outcome, RequestPermissionOutcome::Cancelled));
+        }
+
+        #[test]
+        fn the_explore_tools_are_the_seven_of_the_design() {
+            assert_eq!(EXPLORE_TOOLS.len(), 7);
+            assert!(
+                EXPLORE_ACTIONS
+                    .iter()
+                    .all(|tool| EXPLORE_TOOLS.contains(tool))
+            );
+            for attack in [
+                "sqli_probe",
+                "noauth_probe",
+                "browser_evaluate",
+                "finding_add",
+            ] {
+                assert!(!EXPLORE_TOOLS.contains(&attack));
+            }
+        }
     }
 }

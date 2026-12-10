@@ -20,7 +20,9 @@ use rever_agent::claude_cli_protocol::{
 };
 use rever_chat_core::acp_permission::RequestPermissionResponse;
 use rever_tool_profile::risky_tools::is_risky_tool_request;
-use rever_tool_profile::risky_tools::{is_own_cli, own_cli_parts, part_revb_command};
+use rever_tool_profile::risky_tools::{
+    is_own_cli, own_cli_calls, own_cli_parts, part_revb_command,
+};
 use serde_json::{Value, json};
 
 use rever_core::paths::user_data_dir;
@@ -112,6 +114,21 @@ impl Outbox {
 /// mutations with a synthetic 204. Chat turns cannot run concurrently with a
 /// scan, so the global cannot leak into an ordinary turn.
 pub static REDTEAM_SCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The only tools a scan's workers may call while it is set. An exploring API scan
+/// puts its seven page tools here: its workers run without `REDTEAM_SCAN` and the
+/// probe tools would otherwise pass as not risky. A call outside the list asks for
+/// permission and the scan refuses it. Chat turns do not run with a scan.
+pub static SCAN_TOOL_ALLOW: Mutex<Option<&'static [&'static str]>> = Mutex::new(None);
+
+/// Whether `command` is `revb` tool calls or reads only and every tool it calls is
+/// in `allow`.
+fn allow_list_allows(command: &str, allow: &[&str]) -> bool {
+    scan_allows(command)
+        && own_cli_calls(command)
+            .iter()
+            .all(|(tool, _)| allow.contains(&tool.as_str()))
+}
 
 /// Why a scan refused a tool call. A scan has nobody to ask, so the model is told
 /// the rule and corrects its command in the next turn instead of guessing.
@@ -230,6 +247,12 @@ fn auto_allowed(request: &Value) -> bool {
         return false;
     }
     if REDTEAM_SCAN.load(std::sync::atomic::Ordering::Relaxed) && !scan_allows(command) {
+        return false;
+    }
+    let allow = *SCAN_TOOL_ALLOW
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if allow.is_some_and(|allow| !allow_list_allows(command, allow)) {
         return false;
     }
     let risky = is_risky_tool_request(&to_permission_request(SESSION_ID, request));
@@ -880,5 +903,28 @@ mod tests {
             "Read",
             json!({ "file_path": "/etc/passwd" })
         )));
+    }
+
+    #[test]
+    fn an_allow_list_refuses_every_tool_outside_it() {
+        let allow: &[&str] = &["browser_snapshot", "browser_click", "list_requests"];
+        assert!(allow_list_allows(
+            "revb call browser_click '{\"tab\":2,\"ref\":\"r3\"}'",
+            allow
+        ));
+        assert!(allow_list_allows("revb describe browser_click", allow));
+        assert!(!allow_list_allows(
+            "revb call sqli_probe '{\"url\":\"http://x/\"}'",
+            allow
+        ));
+        assert!(!allow_list_allows(
+            "revb call browser_evaluate '{\"tab\":2,\"script\":\"fetch(1)\"}'",
+            allow
+        ));
+        assert!(!allow_list_allows(
+            "revb call list_requests '{}' && revb call noauth_probe '{}'",
+            allow
+        ));
+        assert!(!allow_list_allows("revb run x.mjs", allow));
     }
 }

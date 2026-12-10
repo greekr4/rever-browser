@@ -763,6 +763,12 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("scan.panel.copy", "Copy", "복사"),
     ("scan.panel.copyMap", "Copy map", "Copy map"),
     ("scan.panel.endpoints", "endpoints", "엔드포인트"),
+    ("scan.panel.explore", "Explore", "Explore"),
+    (
+        "scan.panel.exploreLocal",
+        "Explore runs on local and lab targets only.",
+        "Explore는 로컬과 lab 대상에서만 켤 수 있습니다.",
+    ),
     ("scan.panel.exportCli", "Export CLI", "Export CLI"),
     ("scan.panel.exportMcp", "Export MCP", "Export MCP"),
     (

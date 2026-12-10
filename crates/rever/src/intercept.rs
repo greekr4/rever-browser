@@ -22,7 +22,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use rever_core::traffic::{self, RequestPatch};
-use rever_scope::{fence, ip_guard, match_replace, scope};
+use rever_scope::{fence, ip_guard, match_replace};
 use rever_tools_api::tool::{BoxFuture, unsupported};
 use rever_tools_debug::intercept::{
     ContinueRequest, FulfillRequest, InterceptEngine, InterceptRule, InterceptState, Mode,
@@ -192,12 +192,9 @@ pub fn on_load(
         // The fence comes before any rule: while a crawl holds it, a request that
         // would change server state gets an empty 204 here and is only recorded.
         // As in the TypeScript, only for a request inside the scope that was set:
-        // the crawl's own report draws the same line.
-        if fence::is_fence_active()
-            && scope::get_scope().enabled
-            && scope::scope_block_for_url(Some(&url)).is_none()
-            && let Some(reason) = fence::fence_reason(load.request.method.as_str(), &url)
-        {
+        // the crawl's own report draws the same line. The strict fence of an
+        // exploring scan holds the writes outside the scope too.
+        if let Some(reason) = fence::hold_reason(load.request.method.as_str(), &url) {
             fence::record_fence_block(load.request.method.as_str(), &url, reason);
             noted(Some(204));
             let held_back = Decision::Fulfill {
