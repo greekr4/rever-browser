@@ -7,22 +7,35 @@
 //! `rever_snapshot::Snapshotter` finds the element and its point, and
 //! [`HumanInput`] moves, presses and types through `Browser::input`.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rever_core::traffic::ListFilter;
-use rever_snapshot::snapshot::{RefEntry, RefPoint, Snapshotter, point_for_selector};
+use rever_snapshot::snapshot::{RefAction, RefEntry, RefPoint, Snapshotter, point_for_selector};
 use rever_tools_api::tool::ToolContext;
 use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::cdp_eval::fire;
 use crate::human_input::{HumanInput, Mouse, Point};
-use crate::{js_str, lock, now_ms, sleep_ms, utf16_len, utf16_prefix};
+use crate::{Tab, js_str, lock, now_ms, sleep_ms, utf16_len, utf16_prefix};
 
 pub(crate) fn snapshotter(ctx: &ToolContext) -> Arc<Snapshotter> {
     ctx.state::<Snapshotter>()
+}
+
+/// The snapshotter that holds the refs of `tab`. Without a tab it is the active
+/// tab's one. Refs are per tab so workers on different tabs do not overwrite them.
+/// shortcut: keyed by tab index so a tab closed mid-scan shifts later tabs onto
+/// stale refs. Key by `TabInfo.id` (the webview id) when that bites.
+pub(crate) fn snapshotter_for(ctx: &ToolContext, tab: Option<usize>) -> Arc<Snapshotter> {
+    let Some(index) = tab else {
+        return snapshotter(ctx);
+    };
+    let tabs = ctx.state::<Mutex<HashMap<usize, Arc<Snapshotter>>>>();
+    lock(&tabs).entry(index).or_default().clone()
 }
 
 fn human(ctx: &ToolContext) -> Arc<HumanInput> {
@@ -45,9 +58,56 @@ fn selector_element(selector: &str) -> String {
 }
 
 fn entry(ctx: &ToolContext, r: &str) -> Result<RefEntry, String> {
-    snapshotter(ctx)
+    entry_of(&snapshotter(ctx), r)
+}
+
+fn entry_of(snapshotter: &Snapshotter, r: &str) -> Result<RefEntry, String> {
+    snapshotter
         .ref_entry(r)
         .ok_or_else(|| format!("unknown ref \"{r}\" — call browser_snapshot first"))
+}
+
+/// `button "Save"`: what a ref is, for the result line of a background tab action.
+fn described(entry: &RefEntry) -> String {
+    if entry.name.is_empty() {
+        entry.role.clone()
+    } else {
+        format!("{} \"{}\"", entry.role, utf16_prefix(&entry.name, 32))
+    }
+}
+
+/// Click a ref of a background tab from script. `Browser::input` reaches only
+/// the active tab. Returns what was clicked.
+pub(crate) async fn click_ref_in(ctx: &ToolContext, tab: &Tab, r: &str) -> Result<String, String> {
+    let snapshotter = snapshotter_for(ctx, Some(tab.index));
+    let entry = entry_of(&snapshotter, r)?;
+    snapshotter
+        .act_on_ref(tab.browser.as_ref(), r, RefAction::Click)
+        .await?;
+    Ok(described(&entry))
+}
+
+/// Put text into a ref of a background tab from script. With `submit` its form
+/// is submitted. Returns what was typed into.
+pub(crate) async fn type_ref_in(
+    ctx: &ToolContext,
+    tab: &Tab,
+    r: &str,
+    text: &str,
+    submit: bool,
+) -> Result<String, String> {
+    let snapshotter = snapshotter_for(ctx, Some(tab.index));
+    let entry = entry_of(&snapshotter, r)?;
+    let browser = tab.browser.as_ref();
+    snapshotter
+        .act_on_ref(browser, r, RefAction::SetValue(text.to_owned()))
+        .await?;
+    if submit {
+        snapshotter
+            .act_on_ref(browser, r, RefAction::Submit)
+            .await?;
+    }
+    Ok(described(&entry))
 }
 
 /// `AI click "Save"`: the action and the start of the element's name.
@@ -438,8 +498,14 @@ const IN_FLIGHT_LOOKBACK_MS: u64 = 10_000;
 /// count is read off the traffic store: a recent request without a completion
 /// time is still in flight.
 pub(crate) async fn wait_for_settle(ctx: &ToolContext, opts: Settle) {
+    wait_for_settle_in(ctx, opts, None).await;
+}
+
+/// [`wait_for_settle`] counting only the requests of the tab with this webview id.
+pub(crate) async fn wait_for_settle_in(ctx: &ToolContext, opts: Settle, tab_id: Option<u64>) {
     sleep_ms(opts.min_wait_ms as f64).await;
     let filter = ListFilter {
+        tab_id,
         since: Some(now_ms().saturating_sub(IN_FLIGHT_LOOKBACK_MS)),
         limit: Some(500),
         ..ListFilter::default()

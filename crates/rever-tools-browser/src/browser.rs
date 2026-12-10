@@ -20,15 +20,15 @@ use serde_json::{Value, json};
 
 use crate::cdp_eval::{eval_in_page, visualize};
 use crate::gestures::{
-    Settle, click_ref, click_ref_with, click_selector, drag_ref, draw_on_ref, hover_ref,
-    hover_selector, navigate_history, page_url, snapshotter, type_ref, type_selector,
-    upload_to_ref, wait_for_settle,
+    Settle, click_ref, click_ref_in, click_ref_with, click_selector, drag_ref, draw_on_ref,
+    hover_ref, hover_selector, navigate_history, page_url, snapshotter, snapshotter_for, type_ref,
+    type_ref_in, type_selector, upload_to_ref, wait_for_settle, wait_for_settle_in,
 };
 use crate::human_input::{HumanInput, Mouse, Point, named_keys};
 use crate::markdown;
 use crate::{
-    js_number, js_round, js_space, js_str, lock, no_tab, now_ms, pretty, schema, tab_schema,
-    utf16_len, utf16_prefix,
+    Tab, js_number, js_round, js_space, js_str, lock, no_tab, now_ms, pretty, schema, tab_schema,
+    tab_target, utf16_len, utf16_prefix,
 };
 
 pub fn register(registry: &mut ToolRegistry) {
@@ -93,21 +93,35 @@ const ACTION_WINDOW_MS: u64 = 500;
 /// tool response — saves the agent a separate browser_snapshot round-trip
 /// and makes the previous snapshot's refs explicitly stale.
 pub(crate) async fn snapshot_after(ctx: &ToolContext, action_result: &str) -> String {
+    snapshot_after_in(ctx, None, action_result).await
+}
+
+/// [`snapshot_after`] for the tab named, or for the active tab without one.
+pub(crate) async fn snapshot_after_in(
+    ctx: &ToolContext,
+    tab: Option<&Tab>,
+    action_result: &str,
+) -> String {
     // Capture before the settle wait so requests the action kicks off *during*
     // settling are included; the lookback absorbs any that raced just ahead.
     let since = now_ms().saturating_sub(ACTION_WINDOW_MS);
+    // The store is shared by every tab. A named tab's webview id narrows the wait
+    // and the requests to it. The active tab's handle does not say which tab it is.
+    let tab_id = match tab {
+        Some(tab) => webview_id(ctx, tab.index).await,
+        None => None,
+    };
+    let browser = tab.map_or(&ctx.browser, |tab| &tab.browser);
     let outcome: Result<String, String> = async {
-        wait_for_settle(ctx, Settle::default()).await;
-        let snap = snapshotter(ctx)
-            .take_snapshot(ctx.browser.as_ref(), SnapshotOptions::default())
+        wait_for_settle_in(ctx, Settle::default(), tab_id).await;
+        let snap = snapshotter_for(ctx, tab.map(|tab| tab.index))
+            .take_snapshot(browser.as_ref(), SnapshotOptions::default())
             .await?;
         let triggered = {
             let traffic = lock(&ctx.traffic);
             let windows = ctx.state::<Mutex<ActionWindows>>();
             let mut windows = lock(&windows);
-            // The store is shared by every tab, but `Browser` does not say which
-            // one it drives, so requests are not narrowed to a tab.
-            let triggered = windows.collect_triggered_requests(&traffic, since, None, now_ms());
+            let triggered = windows.collect_triggered_requests(&traffic, since, tab_id, now_ms());
             format_triggered_requests(&triggered, since, MAX_TRIGGERED)
         };
         Ok(format!(
@@ -120,6 +134,12 @@ pub(crate) async fn snapshot_after(ctx: &ToolContext, action_result: &str) -> St
     }
     .await;
     outcome.unwrap_or_else(|e| format!("{action_result}\n\n[auto-snapshot failed: {e}]"))
+}
+
+/// The webview id of the tab at `index`, which captured requests are stamped with.
+async fn webview_id(ctx: &ToolContext, index: usize) -> Option<u64> {
+    let tabs = ctx.browser.tabs().await.ok()?;
+    tabs.get(index).map(|tab| tab.id).filter(|&id| id != 0)
 }
 
 /// Trailing note telling the agent what the viewport filter left out.
@@ -264,12 +284,13 @@ tool!(
         )
     ),
     |ctx, args| {
-        no_tab(args)?;
+        let tab = tab_target(ctx, args)?;
+        let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
         let opts = SnapshotOptions {
             full: args.opt_bool("full").unwrap_or(false),
         };
-        let snap = snapshotter(ctx)
-            .take_snapshot(ctx.browser.as_ref(), opts)
+        let snap = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.index))
+            .take_snapshot(browser.as_ref(), opts)
             .await?;
         let mut text = format!(
             "url: {}\ntitle: {}\n\n{}{}",
@@ -279,7 +300,7 @@ tool!(
             filter_note(&snap.stats)
         );
         if args.opt_bool("markdown").unwrap_or(false) {
-            text.push_str(&markdown::markdown_section(ctx.browser.as_ref()).await);
+            text.push_str(&markdown::markdown_section(browser.as_ref()).await);
         }
         Ok(budgeted(ctx, text))
     }
@@ -299,10 +320,13 @@ tool!(
         )
     ),
     |ctx, args| {
-        no_tab(args)?;
         let r = args.str("ref");
-        click_ref(ctx, r).await?;
-        Ok(snapshot_after(ctx, &format!("clicked {r}")).await)
+        let Some(tab) = tab_target(ctx, args)? else {
+            click_ref(ctx, r).await?;
+            return Ok(snapshot_after(ctx, &format!("clicked {r}")).await);
+        };
+        let what = click_ref_in(ctx, &tab, r).await?;
+        Ok(snapshot_after_in(ctx, Some(&tab), &format!("clicked {r} ({what})")).await)
     }
 );
 
@@ -346,11 +370,15 @@ tool!(
         )
     ),
     |ctx, args| {
-        no_tab(args)?;
         let (r, submit) = (args.str("ref"), args.opt_bool("submit").unwrap_or(false));
-        type_ref(ctx, r, args.str("text"), submit).await?;
         let suffix = if submit { " + submit" } else { "" };
-        Ok(snapshot_after(ctx, &format!("typed into {r}{suffix}")).await)
+        let Some(tab) = tab_target(ctx, args)? else {
+            type_ref(ctx, r, args.str("text"), submit).await?;
+            return Ok(snapshot_after(ctx, &format!("typed into {r}{suffix}")).await);
+        };
+        let what = type_ref_in(ctx, &tab, r, args.str("text"), submit).await?;
+        let action = format!("typed into {r} ({what}){suffix}");
+        Ok(snapshot_after_in(ctx, Some(&tab), &action).await)
     }
 );
 
@@ -1013,6 +1041,8 @@ impl Tool for BrowserScreenshot {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rever_core::traffic::RequestPatch;
     use rever_tools_api::tool::{Input, unsupported};
 
@@ -1299,6 +1329,200 @@ mod tests {
         );
         assert!(rest.ends_with(") ---\n#42 POST 201 https://a.test/api/save?x=1"));
         assert_eq!(presses(&browser).len(), 2);
+    }
+
+    /// The active tab path is what the chat agent and a person's view rely on:
+    /// pinned so a `tab` branch cannot reorder it.
+    #[tokio::test(start_paused = true)]
+    async fn click_and_type_without_tab_keep_their_command_order() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        snapshot(&browser, &ctx).await;
+        call(&BrowserClick, &ctx, json!({ "ref": "r1" }))
+            .await
+            .unwrap();
+        let click = (browser.calls(), presses(&browser));
+        browser.calls.lock().unwrap().clear();
+        browser.inputs.lock().unwrap().clear();
+        let args = json!({ "ref": "r1", "text": "hi", "submit": true });
+        call(&BrowserType, &ctx, args).await.unwrap();
+        let typed = (browser.calls(), presses(&browser));
+
+        let (point, capture, set_refs) = (
+            "script:(\"act\", {\"ref\":\"r1\",\"action\":\"point\",\"value\":null})",
+            "script:(\"capture\", {\"maxShadowDepth\":5,\"maxScannedElements\":10000,\"maxFrameDepth\":5,\"maxFrames\":24})",
+            "script:(\"setRefs\", {\"r1\":10})",
+        );
+        let focus = "script:(\"act\", {\"ref\":\"r1\",\"action\":\"focus\",\"value\":null})";
+        let (down, up) = (
+            Input::MouseDown { x: 100.0, y: 50.0 },
+            Input::MouseUp { x: 100.0, y: 50.0 },
+        );
+        assert_eq!(click.0, [point, capture, set_refs]);
+        assert_eq!(click.1, [down.clone(), up.clone()]);
+        assert_eq!(typed.0, [point, focus, capture, set_refs]);
+        let keys = [
+            Input::Text {
+                text: "h".to_owned(),
+            },
+            Input::Text {
+                text: "i".to_owned(),
+            },
+            Input::Key {
+                key: "Enter".to_owned(),
+            },
+        ];
+        assert_eq!(typed.1, [[down, up].as_slice(), &keys].concat());
+    }
+
+    fn button_page(url: &str, name: &str) -> Value {
+        json!({
+            "meta": { "url": url, "title": name },
+            "nodes": [
+                { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": name }, "childIds": ["2"] },
+                { "nodeId": "2", "role": { "value": "button" }, "name": { "value": name }, "backendDOMNodeId": 10 }
+            ]
+        })
+    }
+
+    /// The active tab 0 (webview 7) and two background tabs: tab 1 (webview 8)
+    /// shows "Save" and tab 2 (webview 9) shows "Delete".
+    fn background_tabs() -> (Arc<FakeBrowser>, [Arc<FakeBrowser>; 2], ToolContext) {
+        let page = |url: &str, name: &str| {
+            let browser = FakeBrowser::new();
+            *browser.capture.lock().unwrap() = Some(button_page(url, name));
+            Arc::new(browser)
+        };
+        let tabs = [
+            page("https://b.test/", "Save"),
+            page("https://c.test/", "Delete"),
+        ];
+        let browser = FakeBrowser {
+            tab_pages: vec![
+                Arc::new(FakeBrowser::new()),
+                tabs[0].clone(),
+                tabs[1].clone(),
+            ],
+            ..FakeBrowser::new()
+        };
+        *browser.tabs.lock().unwrap() = [7, 8, 9]
+            .map(|id| TabInfo {
+                id,
+                active: id == 7,
+                ..TabInfo::default()
+            })
+            .into();
+        let (browser, ctx) = context(browser);
+        (browser, tabs, ctx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refs_of_one_tab_do_not_mix_with_another() {
+        let (browser, [one, two], ctx) = background_tabs();
+        let snap = |tab: u64| call(&BrowserSnapshot, &ctx, json!({ "tab": tab }));
+        assert!(snap(1).await.unwrap().contains("button \"Save\" [ref=r1]"));
+        assert!(
+            snap(2)
+                .await
+                .unwrap()
+                .contains("button \"Delete\" [ref=r1]")
+        );
+
+        // Tab 2's snapshot did not overwrite tab 1's r1.
+        let click = |tab: u64| call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": tab }));
+        let text = click(1).await.unwrap();
+        assert!(text.starts_with("clicked r1 (button \"Save\")\n"), "{text}");
+        let text = click(2).await.unwrap();
+        assert!(
+            text.starts_with("clicked r1 (button \"Delete\")\n"),
+            "{text}"
+        );
+        assert!(
+            one.calls()
+                .iter()
+                .any(|c| c.contains("\"action\":\"click\""))
+        );
+        assert!(
+            two.calls()
+                .iter()
+                .any(|c| c.contains("\"action\":\"click\""))
+        );
+
+        // The active tab was never snapshotted: its refs are its own.
+        assert_eq!(
+            call(&BrowserClick, &ctx, json!({ "ref": "r1" })).await,
+            Err("unknown ref \"r1\" — call browser_snapshot first".to_owned())
+        );
+        assert!(browser.calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn click_in_tab_runs_script_through_tab_handle_not_input() {
+        let (browser, [one, two], ctx) = background_tabs();
+        call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+            .await
+            .unwrap();
+        one.calls.lock().unwrap().clear();
+        for (id, tab_id) in [("41", 8), ("42", 9)] {
+            let patch = RequestPatch {
+                request_id: id.to_owned(),
+                url: Some(format!("https://b.test/api/{id}")),
+                method: Some("POST".to_owned()),
+                resource_type: Some("XHR".to_owned()),
+                tab_id: Some(tab_id),
+                started_at: Some(now_ms()),
+                completed_at: Some(now_ms()),
+                status: Some(201),
+                ..RequestPatch::default()
+            };
+            lock(&ctx.traffic).upsert(patch, now_ms());
+        }
+
+        let text = call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": 1 }))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            one.calls(),
+            [
+                "script:(\"act\", {\"ref\":\"r1\",\"action\":\"click\",\"value\":null})",
+                "script:(\"capture\", {\"maxShadowDepth\":5,\"maxScannedElements\":10000,\"maxFrameDepth\":5,\"maxFrames\":24})",
+                "script:(\"setRefs\", {\"r1\":10})",
+            ]
+        );
+        assert!(browser.inputs().is_empty() && one.inputs().is_empty());
+        assert!(browser.calls().is_empty() && two.calls().is_empty());
+        // Only the request of tab 1's webview is credited to the click.
+        assert!(
+            text.ends_with(") ---\n#41 POST 201 https://b.test/api/41"),
+            "{text}"
+        );
+        assert!(!text.contains("#42"), "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn type_in_tab_sets_value_then_submits_its_form() {
+        let (browser, [one, _], ctx) = background_tabs();
+        call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+            .await
+            .unwrap();
+        one.calls.lock().unwrap().clear();
+
+        let args = json!({ "ref": "r1", "text": "hi", "submit": true, "tab": 1 });
+        let text = call(&BrowserType, &ctx, args).await.unwrap();
+
+        assert!(
+            text.starts_with("typed into r1 (button \"Save\") + submit\n"),
+            "{text}"
+        );
+        let calls = one.calls();
+        assert_eq!(
+            calls[..2],
+            [
+                "script:(\"act\", {\"ref\":\"r1\",\"action\":\"setValue\",\"value\":\"hi\"})",
+                "script:(\"act\", {\"ref\":\"r1\",\"action\":\"submit\",\"value\":null})",
+            ]
+        );
+        assert!(browser.inputs().is_empty() && one.inputs().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

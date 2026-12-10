@@ -86,9 +86,8 @@ pub(crate) fn tab_schema(description: &str) -> Value {
 }
 
 /// `Browser` addresses the one tab the agent works in, so a call that names
-/// another tab by index cannot be routed. Used by the snapshot/interaction
-/// tools, whose ref map is still per-process (a background tab needs a per-tab
-/// snapshotter — see docs/port-progress.md A).
+/// another tab by index cannot be routed. Used by the interaction tools that
+/// still need `Browser::input`, which reaches only the active tab.
 pub(crate) fn no_tab(args: &Args) -> Result<(), String> {
     match args.0.get("tab") {
         Some(_) => Err(unsupported("driving a tab by index")),
@@ -96,18 +95,33 @@ pub(crate) fn no_tab(args: &Args) -> Result<(), String> {
     }
 }
 
-/// The browser handle a tool should drive: the tab the `tab` arg names (via
-/// `for_tab`, without switching the user's tab), or the active tab when absent.
-/// For the snapshotter-free tools (evaluate, screenshot).
-pub(crate) fn tab_browser(ctx: &ToolContext, args: &Args) -> Result<Arc<dyn Browser>, String> {
+/// A tab named by the `tab` arg and the handle that drives it without switching
+/// the user's tab.
+pub(crate) struct Tab {
+    pub index: usize,
+    pub browser: Arc<dyn Browser>,
+}
+
+/// The tab the `tab` arg names (through `for_tab`). `None` when the arg is absent.
+pub(crate) fn tab_target(ctx: &ToolContext, args: &Args) -> Result<Option<Tab>, String> {
     match args.0.get("tab").and_then(Value::as_i64) {
-        None => Ok(ctx.browser.clone()),
-        Some(index) if index >= 0 => ctx
-            .browser
-            .for_tab(index as usize)
-            .ok_or_else(|| unsupported("driving a tab by index")),
+        None => Ok(None),
+        Some(index) if index >= 0 => {
+            let index = index as usize;
+            let browser = ctx
+                .browser
+                .for_tab(index)
+                .ok_or_else(|| unsupported("driving a tab by index"))?;
+            Ok(Some(Tab { index, browser }))
+        }
         Some(_) => Err("tab index must be >= 0".to_owned()),
     }
+}
+
+/// The browser handle a tool should drive: the tab the `tab` arg names, or the
+/// active tab when absent. For the snapshotter-free tools (evaluate, screenshot).
+pub(crate) fn tab_browser(ctx: &ToolContext, args: &Args) -> Result<Arc<dyn Browser>, String> {
+    Ok(tab_target(ctx, args)?.map_or_else(|| ctx.browser.clone(), |tab| tab.browser))
 }
 
 /// A panic in another call must not take the tool state down with it.
@@ -522,6 +536,8 @@ pub(crate) mod test_support {
         pub capture: Mutex<Option<Value>>,
         pub url: Mutex<String>,
         pub fail_input: bool,
+        /// What `for_tab` hands out, by tab index.
+        pub tab_pages: Vec<Arc<FakeBrowser>>,
     }
 
     /// A page with one button, which a snapshot hands the ref `r1`.
@@ -670,6 +686,11 @@ pub(crate) mod test_support {
                 });
                 Ok(tabs.len() - 1)
             })
+        }
+
+        fn for_tab(&self, index: usize) -> Option<Arc<dyn Browser>> {
+            let page = self.tab_pages.get(index)?.clone();
+            Some(page)
         }
 
         fn input(&self, input: Input) -> BoxFuture<'_, Result<(), String>> {
