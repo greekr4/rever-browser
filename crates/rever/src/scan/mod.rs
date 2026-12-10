@@ -9,7 +9,7 @@
 //! asks for them with a [`ScanAction`] and the app does it.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use rever_chat_core::acp_permission::{RequestPermissionOutcome, RequestPermissionResponse};
@@ -19,7 +19,7 @@ use rever_tool_profile::risky_tools::own_cli_calls;
 use rever_tools_api::tool::ToolDef;
 use rever_tools_redteam::findings::MachineFinding;
 use rever_ui_kit::i18n::Lang;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::agent::{AgentEvent, AgentSession};
 
@@ -28,17 +28,16 @@ mod endpoints;
 /// Measures the machine probes against the loopback vuln lab.
 #[cfg(test)]
 mod lab;
+mod probes;
 
 pub(crate) use endpoints::{CapturedRequest, ws_candidates};
+pub(crate) use probes::{ProbeOutcomes, run_probes};
 
-use checks::{
-    CHECKS, MACHINE_CHECKS, checklist_for, checklist_keeping, has_id_param, is_auth_endpoint,
-    is_redirect_param, needs_model_probe, query_pairs, severity_of_check,
-};
+use checks::{MACHINE_CHECKS, checklist_for, checklist_keeping, severity_of_check};
 use endpoints::{
-    CACHE_BUSTERS, api_endpoints, capture_note, captures_of, connected_hosts,
-    merge_query_endpoints, parse_links, path_of,
+    api_endpoints, capture_note, connected_hosts, merge_query_endpoints, parse_links, path_of,
 };
+use probes::{Probe, ProbePlan, probe_candidate, probe_confirmed, probe_fired, probe_plan};
 
 /// How many workers start at once. The TypeScript pool capped at 8, but eight sessions
 /// at once hit the model API's rate limits in the 2026-11-25 measurement and again on
@@ -77,382 +76,6 @@ const PROBE_CAP: usize = 30;
 const AUTH_DEADLINE: Duration = Duration::from_secs(3 * 60);
 const ALT_TENANT_DEADLINE: Duration = Duration::from_secs(3 * 60);
 const DISCOVERY_DEADLINE: Duration = Duration::from_secs(5 * 60);
-
-/// What the probes the app ran came to, one per probe.
-pub type ProbeOutcomes = Vec<Result<String, String>>;
-
-/// One endpoint's part of the list of probes the app runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ProbePlan {
-    endpoint: String,
-    indices: Vec<usize>,
-    /// It has a check the machine cannot run, so it gets a model probe anyway.
-    judged: bool,
-}
-
-/// One probe the scan runs as it is: a tool, what it is given, and the check and
-/// severity the checklist names for it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Probe {
-    /// The `METHOD URL` this probe belongs to.
-    pub endpoint: String,
-    pub tool: &'static str,
-    pub args: Value,
-    pub check: &'static str,
-    pub severity: &'static str,
-}
-
-/// The names of the parameters in a request body: the keys of a JSON object, or
-/// the fields of a form. A multipart body has no field a probe can mark (they
-/// rewrite `name=value` pairs), and a body of any other kind has no fields.
-fn body_params(body: &str) -> Vec<String> {
-    if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(body) {
-        return fields.into_iter().map(|(key, _)| key).collect();
-    }
-    if body.starts_with("--") && body.contains("Content-Disposition: form-data") {
-        return Vec::new();
-    }
-    body.split('&')
-        .filter_map(|pair| pair.split('=').next())
-        .filter(|name| is_field_name(name))
-        .map(str::to_owned)
-        .collect()
-}
-
-/// Whether `name` can be the name of a form field: a token written with the
-/// characters a field name is written with. A fragment of a body that is not a
-/// form (an XML prolog, a sentence, a JSON array) is not one.
-fn is_field_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 100
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-[]%~+$!'()*,;".contains(&byte))
-}
-
-/// The probes a machine can run for one endpoint, each once: the checks whose tool
-/// takes a captured request and a parameter and says yes or no. A file path, a URL
-/// and a stored write need judgement and stay with a model session.
-/// A `eyJ…`-shaped 3-segment JWT anywhere in `text` (the header segment starts
-/// with the base64url of `{"`). The signature segment may be empty (alg:none).
-fn contains_jwt(text: &str) -> bool {
-    text.match_indices("eyJ").any(|(at, _)| {
-        let token = text[at..]
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
-            .next()
-            .unwrap_or("");
-        let mut segs = token.split('.');
-        matches!(
-            (segs.next(), segs.next(), segs.next(), segs.next()),
-            (Some(header), Some(payload), Some(_), None) if header.len() >= 3 && !payload.is_empty()
-        )
-    })
-}
-
-/// Whether the request carries a JWT the machine can analyze offline: an
-/// `Authorization: Bearer eyJ…` header, or an `eyJ…` token in the URL or body.
-fn request_has_jwt(url: &str, body: Option<&str>, authorization: Option<&str>) -> bool {
-    contains_jwt(url) || body.is_some_and(contains_jwt) || authorization.is_some_and(contains_jwt)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one capture-derived relevance signal per narrow probe (cors/jwt/graphql/csrf/cache/xxe/smuggling); grouping them into a struct would only move the same fields"
-)]
-pub fn probes_for(
-    endpoint: &str,
-    method: &str,
-    url: &str,
-    request_id: &str,
-    body: Option<&str>,
-    cors_relevant: bool,
-    authorization: Option<&str>,
-    graphql_relevant: bool,
-    csrf_relevant: bool,
-    cache_relevant: bool,
-    xml_relevant: bool,
-    smuggling_relevant: bool,
-) -> Vec<Probe> {
-    let mut probes = Vec::new();
-    let mut add = |tool: &'static str, args: Value, check: &'static str| {
-        if let Some(known) = CHECKS.iter().find(|c| c.id == check) {
-            probes.push(Probe {
-                endpoint: endpoint.to_owned(),
-                tool,
-                args,
-                check,
-                severity: known.severity,
-            });
-        }
-    };
-    let with = |param: Option<&str>| {
-        let mut args = json!({ "requestId": request_id });
-        if let Some(param) = param {
-            args["param"] = json!(param);
-        }
-        args
-    };
-    // A WebSocket handshake gets only websocket_probe: the generic request probes
-    // below do not apply to an upgrade, and this keeps the attach narrow.
-    if rever_tools_probe::is_websocket_handshake(url) {
-        add("websocket_probe", with(None), "websocket");
-        return probes;
-    }
-    add("noauth_probe", with(None), "broken_auth");
-    if has_id_param(url) {
-        add("idor_probe", with(None), "idor");
-    }
-    // Only where the captured response carried a CORS grant, so token-less /
-    // same-origin-only endpoints stay clear and the invariant tests hold.
-    if cors_relevant {
-        add("cors_probe", with(None), "cors");
-    }
-    // Only where a token is actually present, so token-less endpoints stay clear.
-    if request_has_jwt(url, body, authorization) {
-        add("jwt_probe", with(None), "jwt");
-    }
-    // Only where the capture looks like GraphQL (a /graphql path or an operation
-    // body), so plain REST endpoints stay clear and the invariant tests hold.
-    if graphql_relevant {
-        add("graphql_probe", with(None), "graphql");
-    }
-    // Only where the request looks like OAuth2/OIDC, so plain endpoints stay clear.
-    if rever_tools_probe::is_oauth_endpoint(url, body) {
-        add("oauth_probe", with(None), "oauth");
-    }
-    // Only single-use state-changing endpoints, so plain reads stay clear.
-    if rever_tools_probe::is_race_sensitive(method, url, body) {
-        add("race_probe", with(None), "race");
-    }
-    // Only auth/reset-style endpoints, where a poisoned Host reaches a reset link.
-    if is_auth_endpoint(url) {
-        add("host_header_probe", with(None), "host_header");
-    }
-    // Only multipart/form-data uploads that carry a file part, so plain forms and
-    // reads stay clear. Matched on the body shape (headers are not passed here).
-    if rever_tools_probe::is_multipart_file_upload(method, body) {
-        add("file_upload_probe", with(None), "file_upload");
-    }
-    // Only state-changing form requests that carry cookies, so cookie-less reads
-    // and JSON APIs (CSRF-resistant) stay clear and the invariant tests hold.
-    if csrf_relevant {
-        add("csrf_probe", with(None), "csrf");
-    }
-    // Only cacheable GET responses, or ones that already reflect an unkeyed
-    // header, so plain non-cacheable endpoints stay clear.
-    if method.eq_ignore_ascii_case("GET") && cache_relevant {
-        add("cache_poison_probe", with(None), "cache_poison");
-    }
-    // Only where the request accepts XML / SOAP, so JSON / form / plain endpoints
-    // stay clear and the invariant tests hold.
-    if xml_relevant {
-        add("xxe_probe", with(None), "xxe");
-    }
-    // Only endpoints fronted by a proxy / CDN chain (offline signals in the
-    // captured response), where a front-end / back-end desync is even possible.
-    if smuggling_relevant {
-        add("http_smuggling_probe", with(None), "http_smuggling");
-    }
-    // URL-bearing params whose value is a server-fetched URL get the narrow,
-    // in-band ssrf_probe. A relative value (open-redirect territory) is excluded
-    // by the value check inside ssrf_url_params.
-    let ssrf_names = rever_tools_probe::ssrf_url_params(url, body);
-    let query = query_pairs(url)
-        .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| !CACHE_BUSTERS.contains(&name.as_str()));
-    let form = body
-        .filter(|_| {
-            matches!(
-                method.to_ascii_uppercase().as_str(),
-                "POST" | "PUT" | "PATCH"
-            )
-        })
-        .map(body_params)
-        .unwrap_or_default();
-    for param in query {
-        for (tool, check) in [
-            ("payload_probe", "xss"),
-            ("crlf_test", "crlf"),
-            ("sqli_probe", "sqli"),
-            ("nosqli_probe", "nosqli"),
-            ("cmd_probe", "cmdi"),
-        ] {
-            add(tool, with(Some(&param)), check);
-        }
-        if is_redirect_param(&param) {
-            add("open_redirect_probe", with(Some(&param)), "open_redirect");
-        }
-        if ssrf_names.contains(&param) {
-            add("ssrf_probe", with(Some(&param)), "ssrf");
-        }
-    }
-    for param in form {
-        for (tool, check) in [
-            ("payload_probe", "xss"),
-            ("crlf_test", "crlf"),
-            ("ssti_probe", "ssti"),
-            ("sqli_probe", "sqli"),
-            ("nosqli_probe", "nosqli"),
-            ("cmd_probe", "cmdi"),
-        ] {
-            add(tool, with(Some(&param)), check);
-        }
-        if is_redirect_param(&param) {
-            add("open_redirect_probe", with(Some(&param)), "open_redirect");
-        }
-        if ssrf_names.contains(&param) {
-            add("ssrf_probe", with(Some(&param)), "ssrf");
-        }
-    }
-    probes
-}
-
-/// The probes the machine runs for one endpoint, and whether it also has a check
-/// that needs a model. Its first capture (a successful one when there is one)
-/// decides every relevance signal.
-pub fn probe_plan(endpoint: &str, captured: &[CapturedRequest]) -> (Vec<Probe>, bool) {
-    let (method, url) = endpoint.split_once(' ').unwrap_or(("GET", endpoint));
-    let probes = match captures_of(method, url, captured).first() {
-        None => probes_for(
-            endpoint, method, url, "", None, false, None, false, false, false, false, false,
-        ),
-        Some(request) => {
-            let body = request.body.as_deref();
-            probes_for(
-                endpoint,
-                method,
-                url,
-                &request.request_id,
-                body,
-                request.response_acao.is_some(),
-                request.authorization.as_deref(),
-                rever_tools_probe::is_graphql_endpoint(url, body),
-                rever_tools_probe::is_csrf_candidate(
-                    method,
-                    request.content_type.as_deref(),
-                    request.has_cookie,
-                ),
-                request.cache_poison_relevant,
-                rever_tools_probe::is_xml_endpoint(request.content_type.as_deref(), body),
-                request.response_proxy,
-            )
-        }
-    };
-    (probes, needs_model_probe(method, url))
-}
-
-/// Runs the probes as tool calls, four at a time: a probe mostly waits on its
-/// socket. `done` hears of each probe as it ends, with its index in `probes`, how
-/// long it took and how many requests it sent. The outcomes come back in the
-/// order given.
-pub fn run_probes(
-    probes: &[Probe],
-    context: &Arc<rever_tools_api::tool::ToolContext>,
-    registry: fn() -> rever_tools_api::tool::ToolRegistry,
-    done: impl Fn(usize, u64, u64) + Sync,
-) -> ProbeOutcomes {
-    let registry = registry();
-    let piece_len = probes.len().div_ceil(4).max(1);
-    let mut slots: Vec<Option<Result<String, String>>> = probes.iter().map(|_| None).collect();
-    std::thread::scope(|scope| {
-        let pieces = probes.chunks(piece_len).zip(slots.chunks_mut(piece_len));
-        for (at, (piece, piece_slots)) in pieces.enumerate() {
-            let (registry, context, done) = (&registry, context, &done);
-            scope.spawn(move || {
-                for (offset, (probe, slot)) in piece.iter().zip(piece_slots.iter_mut()).enumerate()
-                {
-                    let started = Instant::now();
-                    let sent = rever_tools_http::sent_on_this_thread();
-                    let outcome = match registry.find(probe.tool) {
-                        Some(tool) => run_probe(&tool, context, probe.args.clone()),
-                        None => Err(format!("no tool named {}", probe.tool)),
-                    };
-                    done(
-                        at * piece_len + offset,
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        rever_tools_http::sent_on_this_thread() - sent,
-                    );
-                    *slot = Some(outcome);
-                }
-            });
-        }
-    });
-    slots
-        .into_iter()
-        .map(|slot| slot.unwrap_or_else(|| Err("the probe did not run".to_owned())))
-        .collect()
-}
-
-/// One probe tool called in this process, the way the control server calls it. The
-/// probe tools wait on sockets with timers, so they get a runtime that has them.
-fn run_probe(
-    tool: &Arc<dyn rever_tools_api::tool::Tool>,
-    context: &Arc<rever_tools_api::tool::ToolContext>,
-    args: serde_json::Value,
-) -> Result<String, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let result = runtime.block_on(tool.call(context, args));
-    let text = result
-        .content
-        .into_iter()
-        .map(|content| match content {
-            rever_tools_api::utils::Content::Text { text } => text,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if result.is_error { Err(text) } else { Ok(text) }
-}
-
-/// Whether a probe's result says it fired: its JSON holds a `true`. `None` for a
-/// result that is not such a JSON (the tool refused, or failed). `ok` and `sent`
-/// say the tool ran. race_probe's `fired` says its burst was sent and not that a
-/// race was found: its verdict is `vulnerable`.
-pub fn probe_fired(result: &str) -> Option<bool> {
-    let Value::Object(fields) = serde_json::from_str::<Value>(result).ok()? else {
-        return None;
-    };
-    Some(fields.iter().any(|(key, value)| {
-        *value == Value::Bool(true) && !matches!(key.as_str(), "ok" | "sent" | "fired")
-    }))
-}
-
-/// Whether a probe's result is a deterministic candidate: it did not fire but it
-/// carries finding rows marked `candidate` that it asks to have recorded. A model
-/// worker used to record those rows; a machine check has no model to read them.
-pub fn probe_candidate(result: &str) -> bool {
-    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(result) else {
-        return false;
-    };
-    fields.get("vulnerable") == Some(&Value::Bool(false))
-        && fields.get("findings").is_some_and(|rows| {
-            rows.as_array().is_some_and(|rows| {
-                rows.iter()
-                    .any(|row| row.get("status").and_then(Value::as_str) == Some("candidate"))
-            })
-        })
-}
-
-/// Whether a probe's result says it ACTIVELY PROVED impact, not just read an
-/// offline signal — so the scan can persist it Confirmed without a model session.
-/// Two shapes carry that proof: the probes that fold an active send into a
-/// top-level `verdict` (csrf, ssrf, open_redirect) report `verdict:"confirmed"`
-/// only when their guarded send reproduced the vuln (and then `vulnerable` is
-/// true); noauth_probe / idor_probe prove over a raw socket and report
-/// `brokenAuth:true` only in that proven case. An offline-only or production
-/// (capture-not-send) run leaves `verdict:"candidate"` and is not promoted.
-pub fn probe_confirmed(result: &str) -> bool {
-    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(result) else {
-        return false;
-    };
-    if fields.get("verdict").and_then(Value::as_str) == Some("confirmed") {
-        return fields.get("vulnerable") == Some(&Value::Bool(true));
-    }
-    fields.get("brokenAuth") == Some(&Value::Bool(true))
-}
 
 /// The title of a finding a `revb call finding_add` was given, when it has one.
 fn finding_title(args: Option<&Value>) -> Option<String> {
@@ -2031,8 +1654,11 @@ impl ScanRun {
 
 #[cfg(test)]
 mod tests {
-    use super::checks::checks_for;
+    use super::checks::{checks_for, is_auth_endpoint, needs_model_probe};
+    use super::endpoints::captures_of;
+    use super::probes::{body_params, probes_for};
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn extracts_only_same_site_page_links_excluding_assets() {
