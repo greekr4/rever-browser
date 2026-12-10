@@ -27,6 +27,12 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "No API calls yet. Browse a site and its API is collected here.",
         "No API calls yet. Browse a site and its API is collected here.",
     ),
+    ("client.export", "Export MCP", "Export MCP"),
+    (
+        "client.exported",
+        "Exported {n} endpoint(s). The command to attach the server is on the clipboard.",
+        "Exported {n} endpoint(s). The command to attach the server is on the clipboard.",
+    ),
     ("client.in.body", "body", "body"),
     ("client.in.path", "path", "path"),
     ("client.in.query", "query", "query"),
@@ -34,6 +40,11 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "client.noMatch",
         "No endpoint matches.",
         "No endpoint matches.",
+    ),
+    (
+        "client.notExported",
+        "Not exported: {error}",
+        "Not exported: {error}",
     ),
     (
         "client.notSaved",

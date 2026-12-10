@@ -7726,6 +7726,7 @@ name = "rever-api-export"
 version = "0.0.0"
 dependencies = [
  "rever-cli-spec",
+ "rever-core",
  "rever-tools-http",
  "rmcp",
  "rstest",
@@ -8123,6 +8124,7 @@ name = "rever-ui-client"
 version = "0.0.0"
 dependencies = [
  "gpui",
+ "rever-api-export",
  "rever-cli-spec",
  "rever-core",
  "rever-ui-kit",

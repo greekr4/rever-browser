@@ -7,6 +7,8 @@ description = "The API bundle (api.json) and the two runners of its endpoints: r
 
 [dependencies]
 rever-cli-spec = { path = "../rever-cli-spec" }
+# The export folder is named after the UTC day.
+rever-core = { path = "../rever-core" }
 # send_verified: the one send path, which checks the server certificate.
 rever-tools-http = { path = "../rever-tools-http" }
 serde = { version = "1", features = ["derive"] }

@@ -2,13 +2,15 @@
 //! of the site in view in the middle, and on the right the repeater's editor, which
 //! sends through the host's native transport instead of the page's `fetch`.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, Div, DragMoveEvent, ElementId, Entity, FontWeight, Rgba, SharedString,
-    Stateful, Subscription, Window, div, prelude::*, px, rgb,
+    ClickEvent, ClipboardItem, Context, Div, DragMoveEvent, ElementId, Entity, FontWeight, Rgba,
+    SharedString, Stateful, Subscription, Window, div, prelude::*, px, rgb,
 };
+use rever_api_export::folder::Export;
 use rever_cli_spec::cli_spec::CliCommand;
 use rever_cli_spec::shelf::{SavedRequest, ShelfEndpoint, ShelfRequest, ShelfSite};
 use rever_core::secret_scan::{is_sensitive_header, mask};
@@ -50,6 +52,15 @@ enum Border {
 /// What a dragged border carries: which one it is.
 struct ColumnDrag(Border);
 
+/// The line the save bar shows after Save or Export: why it did not reach the disk,
+/// or what an export wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Notice {
+    NotSaved(String),
+    NotExported(String),
+    Exported { endpoints: usize },
+}
+
 /// The width of a column whose right border is dragged to `x`, measured from the
 /// column's left edge, in a row `room` wide that keeps `rest` for what is on its right.
 fn dragged_width(x: f32, room: f32, rest: f32) -> f32 {
@@ -64,6 +75,27 @@ pub trait ClientHost: RepeaterSender {
     /// `Content-Length` and a few more itself, so the editor leaves those out: an edit
     /// to one would change nothing.
     fn sends_header(&self, name: &str) -> bool;
+
+    /// The folder an export is written under. The app keeps its reports in
+    /// `~/Downloads`, and an export goes to a folder of its own in it.
+    fn exports_dir(&self) -> PathBuf {
+        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads")
+    }
+
+    /// Shows `path` where the user keeps files, selected in its folder. Finder on
+    /// macOS. Other systems have no file manager the app knows, so nothing is shown.
+    fn reveal(&self, path: &Path) {
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .spawn()
+                .ok();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = path;
+    }
 }
 
 /// The API map's method colors.
@@ -160,8 +192,9 @@ pub struct ClientPanel {
     /// The editor holds a request built from the structure: the picked endpoint's
     /// captured call is no longer in the capture.
     skeleton: bool,
-    /// Why the last Save or delete did not reach the disk.
-    notice: Option<String>,
+    /// Why the last Save, delete or Export did not reach the disk, or what the last
+    /// Export wrote.
+    notice: Option<Notice>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -294,7 +327,7 @@ impl ClientPanel {
             cx.notify();
             store.save_request(request, now_ms())
         });
-        self.notice = saved.err();
+        self.notice = saved.err().map(Notice::NotSaved);
         cx.notify();
     }
 
@@ -303,7 +336,31 @@ impl ClientPanel {
             cx.notify();
             store.remove_saved(base_url, id)
         });
-        self.notice = removed.err();
+        self.notice = removed.err().map(Notice::NotSaved);
+        cx.notify();
+    }
+
+    /// "Export MCP": the bundle folder of the site in view, the command that attaches
+    /// it to Claude Code on the clipboard, and the folder shown in the file manager.
+    fn export(&mut self, cx: &mut Context<Self>) {
+        let Some(site) = self.store.read(cx).current_site().cloned() else {
+            return;
+        };
+        // The server is this app. Only a broken process has no path of its own, and
+        // the command is then the bare `rever`.
+        let rever = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rever"));
+        let export = Export::of_site(&site, now_ms(), &self.host.exports_dir(), &rever);
+        let bundle = export.api_json();
+        self.notice = Some(match export.write() {
+            Ok(()) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(export.files.attach_command));
+                self.host.reveal(&bundle);
+                Notice::Exported {
+                    endpoints: site.endpoints.len(),
+                }
+            }
+            Err(error) => Notice::NotExported(error.to_string()),
+        });
         cx.notify();
     }
 
@@ -690,8 +747,25 @@ impl ClientPanel {
             })
     }
 
-    fn save_bar(&self, can_save: bool, theme: &Theme, cx: &Context<Self>) -> Div {
+    fn save_bar(&self, can_save: bool, can_export: bool, theme: &Theme, cx: &Context<Self>) -> Div {
         let hover = theme.chrome_hover;
+        let notice = match self.notice.as_ref() {
+            Some(Notice::NotSaved(error)) => (
+                self.lang.t("client.notSaved").replace("{error}", error),
+                theme.status_error,
+            ),
+            Some(Notice::NotExported(error)) => (
+                self.lang.t("client.notExported").replace("{error}", error),
+                theme.status_error,
+            ),
+            Some(Notice::Exported { endpoints }) => (
+                self.lang
+                    .t("client.exported")
+                    .replace("{n}", &endpoints.to_string()),
+                theme.text_dim,
+            ),
+            None => (String::new(), theme.text_dim),
+        };
         div()
             .flex_none()
             .px(px(10.0))
@@ -699,6 +773,9 @@ impl ClientPanel {
             .border_t_1()
             .border_color(theme.border)
             .flex()
+            // A column too narrow for both buttons puts Export under Save instead of
+            // letting it run into the editor.
+            .flex_wrap()
             .items_center()
             .gap(px(8.0))
             .child(
@@ -720,17 +797,40 @@ impl ClientPanel {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx)))
                     }),
             )
-            .when_some(self.notice.as_deref(), |bar, notice| {
-                bar.child(
-                    div()
-                        .debug_selector(|| "client-notice".into())
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(11.0))
-                        .text_color(theme.status_error)
-                        .child(self.lang.t("client.notSaved").replace("{error}", notice)),
-                )
-            })
+            .child(
+                // Takes the room between the buttons, so Export stays at the right end.
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(self.notice.is_some(), |line| {
+                        line.child(
+                            div()
+                                .debug_selector(|| "client-notice".into())
+                                .text_size(px(11.0))
+                                .text_color(notice.1)
+                                .child(notice.0),
+                        )
+                    }),
+            )
+            .child(
+                clickable("client-export")
+                    .flex_none()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(theme.surface_3)
+                    .text_size(px(12.0))
+                    .child(self.lang.t("client.export"))
+                    .map(|button| {
+                        if !can_export {
+                            return button.opacity(0.42);
+                        }
+                        button
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export(cx)))
+                    }),
+            )
     }
 
     fn endpoint_column(
@@ -861,7 +961,7 @@ impl ClientPanel {
             .when_some(picked, |column, endpoint| {
                 column.child(self.parameter_table(&endpoint.command, theme))
             })
-            .child(self.save_bar(can_save, theme, cx))
+            .child(self.save_bar(can_save, !site.endpoints.is_empty(), theme, cx))
     }
 }
 
@@ -952,6 +1052,7 @@ impl Render for ClientPanel {
 #[cfg(test)]
 mod tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use rever_api_export::bundle::ApiBundle;
     use rever_core::traffic::RequestPatch;
     use rever_ui_repeater::RepeaterResponse;
 
@@ -959,10 +1060,14 @@ mod tests {
     use crate::shelf_files::ShelfFiles;
     use crate::store::tests::{answered, capture};
 
-    /// The transport: records what was sent and answers 200.
+    /// The transport: records what was sent and answers 200. An export goes to
+    /// `exports_dir`, which a test sets to a folder of its own, and every folder it is
+    /// asked to show is remembered instead: no test opens Finder.
     #[derive(Default)]
     struct FakeHost {
         sent: Mutex<Vec<RepeaterRequestSpec>>,
+        exports_dir: PathBuf,
+        revealed: Mutex<Vec<PathBuf>>,
     }
 
     impl RepeaterSender for FakeHost {
@@ -979,6 +1084,14 @@ mod tests {
     impl ClientHost for FakeHost {
         fn sends_header(&self, name: &str) -> bool {
             !name.eq_ignore_ascii_case("host")
+        }
+
+        fn exports_dir(&self) -> PathBuf {
+            self.exports_dir.clone()
+        }
+
+        fn reveal(&self, path: &Path) {
+            self.revealed.lock().unwrap().push(path.to_owned());
         }
     }
 
@@ -1063,6 +1176,38 @@ mod tests {
                 .read_with(self.cx, |store, _| store.source_label().map(str::to_owned))
         }
 
+        /// What is on the clipboard.
+        fn clipboard(&mut self) -> Option<String> {
+            self.cx.read_from_clipboard().and_then(|item| item.text())
+        }
+
+        /// The folders the panel asked the file manager to show.
+        fn revealed(&self) -> Vec<PathBuf> {
+            self.host.revealed.lock().unwrap().clone()
+        }
+
+        fn notice(&mut self) -> Option<Notice> {
+            self.panel
+                .read_with(self.cx, |panel, _| panel.notice.clone())
+        }
+
+        /// The one folder exported for the site that the folder is named after.
+        /// The name has the site as the bundle spells it, with dashes for the rest.
+        fn exported(&self, site: &str) -> PathBuf {
+            let prefix = format!("rever-api-{site}-");
+            let mut folders: Vec<PathBuf> = std::fs::read_dir(&self.host.exports_dir)
+                .expect("the export folder is there")
+                .map(|entry| entry.expect("an entry").path())
+                .filter(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+                })
+                .collect();
+            folders.sort();
+            assert_eq!(folders.len(), 1, "one folder for {site}");
+            folders[0].clone()
+        }
+
         /// The saved requests of the site in view, as (id, name).
         fn saved(&mut self) -> Vec<(String, String)> {
             self.store.read_with(self.cx, |store, _| {
@@ -1102,14 +1247,23 @@ mod tests {
         answered("2", "GET", "https://api.test/orders", "XHR")
     }
 
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rever-ui-client-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
     fn open_with(
         cx: &mut TestAppContext,
         patches: Vec<RequestPatch>,
         files: Option<ShelfFiles>,
+        host: Arc<FakeHost>,
     ) -> Stage<'_> {
         cx.update(rever_ui_kit::text_input::bind_keys);
         let traffic = Arc::new(capture(patches));
-        let host = Arc::new(FakeHost::default());
         let store = cx.new(|_| ClientStore::new(files));
         let editor_store = cx.new(|_| RepeaterStore::new());
         let (panel, cx) = cx.add_window_view({
@@ -1140,7 +1294,20 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext, patches: Vec<RequestPatch>) -> Stage<'_> {
-        open_with(cx, patches, None)
+        open_with(cx, patches, None, Arc::default())
+    }
+
+    /// The panel over `patches`, exporting into `dir`.
+    fn open_exporting(
+        cx: &mut TestAppContext,
+        patches: Vec<RequestPatch>,
+        dir: impl Into<PathBuf>,
+    ) -> Stage<'_> {
+        let host = FakeHost {
+            exports_dir: dir.into(),
+            ..FakeHost::default()
+        };
+        open_with(cx, patches, None, Arc::new(host))
     }
 
     #[gpui::test]
@@ -1418,12 +1585,209 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // The site's file does not read, so nothing is written over it.
         std::fs::write(dir.join("https_api.test.json"), "{ not json").unwrap();
-        let mut stage = open_with(cx, vec![users_call()], Some(ShelfFiles::new(&dir)));
+        let mut stage = open_with(
+            cx,
+            vec![users_call()],
+            Some(ShelfFiles::new(&dir)),
+            Arc::default(),
+        );
         stage.click("client-endpoint-post-users");
         assert!(!stage.shown("client-notice"));
         stage.click("client-save");
         assert!(stage.shown("client-notice"));
         assert!(stage.saved().is_empty());
+    }
+
+    /// The files of `folder`, sorted by name.
+    fn exported_files(folder: &Path) -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = std::fs::read_dir(folder)
+            .expect("the folder is there")
+            .map(|entry| {
+                let path = entry.expect("an entry").path();
+                let text = std::fs::read_to_string(&path).expect("the file is there");
+                (
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    text,
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn command_names(bundle: &ApiBundle) -> Vec<&str> {
+        bundle
+            .endpoints
+            .iter()
+            .map(|endpoint| endpoint.command.name.as_str())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn export_writes_the_bundle_folder_of_the_site_in_view(cx: &mut TestAppContext) {
+        let mut stage = open_exporting(
+            cx,
+            vec![
+                users_call(),
+                orders_call(),
+                answered("3", "GET", "https://other.test/ping", "XHR"),
+            ],
+            temp_dir("export"),
+        );
+        stage.click("client-export");
+        let folder = stage.exported("api-test");
+        let names: Vec<String> = exported_files(&folder)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["README.md", "api.curl.sh", "api.json", "mcp.json"]);
+        let bundle = ApiBundle::load(&folder.join("api.json")).expect("the bundle reads back");
+        assert_eq!(command_names(&bundle), ["post-users", "get-orders"]);
+    }
+
+    #[gpui::test]
+    fn export_follows_the_site_picked_in_the_list(cx: &mut TestAppContext) {
+        let mut stage = open_exporting(
+            cx,
+            vec![
+                users_call(),
+                answered("3", "GET", "https://other.test/ping", "XHR"),
+            ],
+            temp_dir("export-picked"),
+        );
+        stage.click("client-site-other.test");
+        stage.click("client-export");
+        let bundle = ApiBundle::load(&stage.exported("other-test").join("api.json"))
+            .expect("the bundle reads back");
+        assert_eq!(command_names(&bundle), ["get-ping"]);
+    }
+
+    #[gpui::test]
+    fn export_leaves_the_sign_in_and_the_values_of_the_capture_out(cx: &mut TestAppContext) {
+        let mut stage = open_exporting(cx, vec![users_call()], temp_dir("export-plain"));
+        // A saved request keeps its values. The export must not carry them either.
+        stage.click("client-endpoint-post-users");
+        stage.click("client-save");
+        stage.click("client-export");
+        let files = exported_files(&stage.exported("api-test"));
+        assert!(
+            files
+                .iter()
+                .all(|(_, text)| !text.contains("abcdefghijklmnop") && !text.contains("kim")),
+            "{files:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn export_puts_the_attach_command_on_the_clipboard_and_shows_the_folder(
+        cx: &mut TestAppContext,
+    ) {
+        let mut stage = open_exporting(cx, vec![users_call()], temp_dir("export-clipboard"));
+        stage.click("client-export");
+        let bundle = stage.exported("api-test").join("api.json");
+        let tail = format!(" mcp serve '{}'", bundle.display());
+        assert_eq!(
+            (
+                stage.clipboard().is_some_and(|text| {
+                    text.starts_with("claude mcp add --transport stdio rever-api-api-test -- ")
+                        && text.ends_with(&tail)
+                }),
+                stage.revealed(),
+            ),
+            (true, vec![bundle])
+        );
+    }
+
+    #[gpui::test]
+    fn export_reports_how_many_endpoints_it_wrote(cx: &mut TestAppContext) {
+        let mut stage = open_exporting(
+            cx,
+            vec![users_call(), orders_call()],
+            temp_dir("export-count"),
+        );
+        assert_eq!(stage.notice(), None);
+        stage.click("client-export");
+        assert_eq!(stage.notice(), Some(Notice::Exported { endpoints: 2 }));
+    }
+
+    #[gpui::test]
+    fn export_that_cannot_be_written_says_why_and_shows_nothing(cx: &mut TestAppContext) {
+        let dir = temp_dir("export-fails");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A file where the parent of the export folder should be.
+        std::fs::write(dir.join("file"), "not a folder").unwrap();
+        let mut stage = open_exporting(cx, vec![users_call()], dir.join("file"));
+        assert!(!stage.shown("client-notice"));
+        stage.click("client-export");
+        // The line names the folder it could not make and why.
+        let said_why = match stage.notice().as_ref() {
+            Some(Notice::NotExported(message)) => {
+                message.starts_with(&format!("{}/", dir.join("file").display()))
+                    && message.contains("rever-api-api-test-")
+                    && message.ends_with(": Not a directory (os error 20)")
+            }
+            _ => false,
+        };
+        assert_eq!(
+            (
+                stage.shown("client-notice"),
+                said_why,
+                stage.clipboard(),
+                stage.revealed().len(),
+            ),
+            (true, true, None, 0),
+            "{:?}",
+            stage.notice()
+        );
+    }
+
+    #[gpui::test]
+    fn a_site_without_endpoints_has_nothing_to_export(cx: &mut TestAppContext) {
+        let dir = temp_dir("export-empty");
+        let mut stage = open_exporting(cx, vec![users_call()], dir.clone());
+        // A saved request makes a site with no endpoint and brings it into view.
+        stage.store.update(stage.cx, |store, cx| {
+            store
+                .save_request(
+                    ShelfRequest {
+                        url: "https://bare.test/x".to_owned(),
+                        method: "GET".to_owned(),
+                        headers: Default::default(),
+                        body: None,
+                    },
+                    6_000,
+                )
+                .expect("saves");
+            cx.notify();
+        });
+        stage.cx.run_until_parked();
+        stage.click("client-export");
+        assert_eq!(
+            (
+                dir.exists(),
+                stage.notice(),
+                stage.clipboard(),
+                stage.revealed().len(),
+            ),
+            (false, None, None, 0)
+        );
+    }
+
+    #[gpui::test]
+    fn export_button_stays_whole_in_a_narrow_endpoint_column(cx: &mut TestAppContext) {
+        let mut stage = open_exporting(cx, vec![users_call()], temp_dir("export-narrow"));
+        let wide = stage.width("client-export");
+        stage.store.update(stage.cx, |store, cx| {
+            store.set_columns(SITES_W, MIN_COLUMN_W);
+            cx.notify();
+        });
+        stage.cx.run_until_parked();
+        let column = stage.cx.debug_bounds("client-column-endpoints").unwrap();
+        let button = stage.cx.debug_bounds("client-export").unwrap();
+        assert!(
+            f32::from(button.size.width) == wide && button.right() <= column.right(),
+            "button {button:?} in column {column:?}"
+        );
     }
 
     #[test]
