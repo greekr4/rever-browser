@@ -17,6 +17,7 @@ use std::time::Duration;
 use rever_ui_kit::theme::Theme;
 
 use crate::app::Browser;
+use crate::scan::ScanPurpose;
 
 /// Marker for the dialog's header move-drag.
 struct RedteamDrag;
@@ -70,14 +71,25 @@ const BANNER_RT: [&str; 6] = [
     "#    # ###### #####           ##   ###### #    # #    #",
 ];
 
+/// "API SCAN", the banner's second line for an API scan (steel blue).
+const BANNER_API: [&str; 6] = [
+    " ####  #####  ######          #####  ####   ####  #    #",
+    "#    # #    #   ##           #      #    # #    # ##   #",
+    "#    # #    #   ##            ####  #      #    # # #  #",
+    "###### #####    ##                # #      ###### #  # #",
+    "#    # #        ##           #    # #    # #    # #   ##",
+    "#    # #      ######          ####   ####  #    # #    #",
+];
+
 /// `MM:SS`, the log's timestamp and the stats row's clock.
 fn mmss(secs: u32) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
 /// The ASCII banner with only its first `visible` lines printed (the rest not
-/// yet typed). `visible >= 14` shows the whole thing.
-fn banner(visible: usize) -> Div {
+/// yet typed). `visible >= 14` shows the whole thing. An API scan's second word is
+/// API SCAN in blue in place of the red RED TEAM.
+fn banner(visible: usize, api: bool) -> Div {
     let mut col = div()
         .flex()
         .flex_col()
@@ -109,14 +121,19 @@ fn banner(visible: usize) -> Div {
             );
         }
     }
-    // REDTEAM's first row carries the vertical gap between the two words.
-    for (i, line) in BANNER_RT.iter().enumerate() {
+    // The second word's first row carries the vertical gap between the two words.
+    let (second, color) = if api {
+        (BANNER_API, CRT_INFO)
+    } else {
+        (BANNER_RT, CRT_VULN)
+    };
+    for (i, line) in second.iter().enumerate() {
         if BANNER_R.len() + i < visible {
             col = col.child(
                 div()
                     .whitespace_nowrap()
                     .when(i == 0, |row| row.mt(px(6.0)))
-                    .text_color(rgb(CRT_VULN))
+                    .text_color(rgb(color))
                     .child(*line),
             );
         }
@@ -151,6 +168,11 @@ impl Browser {
         // means "fenced", not "clean". Surfaced as a header badge and a notice.
         let fenced = scan.is_some_and(|scan| scan.fenced());
         let findings = scan.map_or(0, |scan| scan.findings);
+        // The dialog wears the purpose of the scan on screen, or of the next one.
+        let api = match scan.filter(|_| running) {
+            Some(scan) => scan.purpose() == ScanPurpose::ApiScan,
+            None => self.redteam_purpose == ScanPurpose::ApiScan,
+        };
 
         let (risk_color, risk_key) = self.risk(self.redteam_intensity, theme);
 
@@ -199,7 +221,11 @@ impl Browser {
                     .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(CRT_GREEN))
-                    .child("▌ rever redteam"),
+                    .child(if api {
+                        "▌ rever api scan"
+                    } else {
+                        "▌ rever redteam"
+                    }),
             )
             .when(running, |header| {
                 header.child(
@@ -237,7 +263,12 @@ impl Browser {
         // ── Config (idle or after a finished run) / stats (while running) ──────
         let top: AnyElement = if running {
             let (pages_seen, findings, elapsed) = scan.map_or((0, 0, 0), |scan| {
-                (scan.pages_seen(), scan.findings, scan.elapsed_secs())
+                let count = if api {
+                    scan.site_endpoints() as u32
+                } else {
+                    scan.findings
+                };
+                (scan.pages_seen(), count, scan.elapsed_secs())
             });
             let stat = |dim: &str, value: String| {
                 div()
@@ -262,7 +293,14 @@ impl Browser {
                     lang.t("scan.panel.pages"),
                     format!("{pages_seen}/{}", self.redteam_pages),
                 ))
-                .child(stat(lang.t("scan.panel.findings"), findings.to_string()))
+                .child(stat(
+                    lang.t(if api {
+                        "scan.panel.endpoints"
+                    } else {
+                        "scan.panel.findings"
+                    }),
+                    findings.to_string(),
+                ))
                 .child(div().text_color(rgb(CRT_DIM)).child(mmss(elapsed)))
                 .child(div().flex_1())
                 .child(
@@ -334,6 +372,21 @@ impl Browser {
                 // The scan's model chip; the sessions spawn on this model.
                 .child(self.scan_model_picker.clone());
 
+            // An API scan reads only. Whether the page's own writes are held depends on
+            // the target, so the row says which while the target is typed.
+            let (risk_color, risk_key) = if api {
+                (rgb(0x5f_d0_7a).into(), "scan.risk.readOnly")
+            } else {
+                (risk_color, risk_key)
+            };
+            let fence_key = api.then(|| {
+                let target = self.views.redteam_target.read(cx).text();
+                if crate::scan::holds_write_fence(target.trim()) {
+                    "scan.log.writesHeld"
+                } else {
+                    "scan.log.writesLocal"
+                }
+            });
             let risk_row = div()
                 .flex()
                 .items_center()
@@ -349,15 +402,57 @@ impl Browser {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(risk_color)
                         .child(lang.t(risk_key)),
-                );
+                )
+                .children(fence_key.map(|key| div().text_color(rgb(CRT_DIM)).child(lang.t(key))));
+
+            let purpose_chip = |id: &'static str, purpose: ScanPurpose, key: &'static str| {
+                let on = self.redteam_purpose == purpose;
+                div()
+                    .id(id)
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(rgb(if on { CRT_GREEN } else { CRT_EDGE }))
+                    .when(on, |chip| chip.bg(rgb(CRT_PANEL_2)))
+                    .text_color(rgb(if on { CRT_FG } else { CRT_DIM }))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.redteam_purpose = purpose;
+                        cx.notify();
+                    }))
+                    .child(lang.t(key))
+            };
+            let purpose_row = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_color(rgb(CRT_DIM))
+                        .child(lang.t("scan.panel.purpose")),
+                )
+                .child(purpose_chip(
+                    "scan-purpose-api",
+                    ScanPurpose::ApiScan,
+                    "scan.panel.purpose.apiScan",
+                ))
+                .child(purpose_chip(
+                    "scan-purpose-redteam",
+                    ScanPurpose::RedTeam,
+                    "scan.panel.purpose.redTeam",
+                ));
 
             div()
                 .flex()
                 .flex_none()
                 .flex_col()
                 .gap(px(10.0))
+                .child(purpose_row)
                 .child(target_row)
-                .child(intensity_row)
+                // An API scan runs no model, so it has no level and no model to pick.
+                .when(!api, |rows| rows.child(intensity_row))
                 .child(risk_row)
                 .children(
                     self.redteam_notice
@@ -369,6 +464,9 @@ impl Browser {
         // ── The finished report: open it in its own window, or hand it over ───
         let actions: Option<AnyElement> = if !running {
             scan.map(|scan| {
+                if scan.purpose() == ScanPurpose::ApiScan {
+                    return self.api_scan_actions(cx);
+                }
                 if scan.report.is_empty() {
                     return div()
                         .text_color(rgb(CRT_DIM))
@@ -633,39 +731,41 @@ impl Browser {
         // once each time the dialog is opened and then stands fully printed;
         // reopening the dialog replays it.
         let total = BANNER_R.len() + BANNER_RT.len();
-        let banner_el: AnyElement = banner(total)
+        let banner_el: AnyElement = banner(total, api)
             .with_animation(
                 "redteam-banner",
                 Animation::new(Duration::from_millis(1600)),
-                move |_, delta| banner(((delta * total as f32).ceil() as usize).max(1)),
+                move |_, delta| banner(((delta * total as f32).ceil() as usize).max(1), api),
             )
             .into_any_element();
 
         // Fenced run with nothing found: say plainly that 0 is "fenced off", not clean.
-        let fence_notice: Option<AnyElement> = (fenced && findings == 0).then(|| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .p(px(8.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(theme.status_warn)
-                .bg(theme.surface_3)
-                .text_size(px(11.0))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.status_warn)
-                        .child(format!("🛡 {}", lang.t("scan.panel.fenced"))),
-                )
-                .child(
-                    div()
-                        .text_color(theme.text_dim)
-                        .child(lang.t("scan.panel.fencedNote")),
-                )
-                .into_any_element()
-        });
+        let red_team_scan = scan.is_some_and(|scan| scan.purpose() == ScanPurpose::RedTeam);
+        let fence_notice: Option<AnyElement> =
+            (red_team_scan && fenced && findings == 0).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(theme.status_warn)
+                    .bg(theme.surface_3)
+                    .text_size(px(11.0))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.status_warn)
+                            .child(format!("🛡 {}", lang.t("scan.panel.fenced"))),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.text_dim)
+                            .child(lang.t("scan.panel.fencedNote")),
+                    )
+                    .into_any_element()
+            });
 
         let dialog = div()
             .absolute()
@@ -747,5 +847,88 @@ impl Browser {
                     .on_drag(RedteamResize, |_, _, _, cx| cx.new(|_| gpui::Empty)),
             );
         Some(dialog.into_any_element())
+    }
+    /// What a finished API scan offers: its HTML report, the two exports and its map,
+    /// the sign-in choice for the exports, and what the last export did.
+    fn api_scan_actions(&self, cx: &Context<Self>) -> AnyElement {
+        let lang = self.lang;
+        let hover = rgb(CRT_HOVER);
+        let button = |id: &'static str, key: &'static str| {
+            div()
+                .id(id)
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(rgb(CRT_EDGE))
+                .text_size(px(12.0))
+                .text_color(rgb(CRT_FG))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .child(lang.t(key))
+        };
+        let sign_in = self.scan_sign_in;
+        let buttons = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id("apiscan-report")
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(CRT_GREEN))
+                    .text_color(rgb(CRT_BG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .hover(move |s| s.opacity(0.9))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_report_html(cx)))
+                    .child(lang.t("scan.panel.report")),
+            )
+            .child(
+                button("apiscan-export-cli", "scan.panel.exportCli").on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.export_api_scan(true, cx)),
+                ),
+            )
+            .child(
+                button("apiscan-export-mcp", "scan.panel.exportMcp").on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.export_api_scan(false, cx)),
+                ),
+            )
+            .child(
+                button("apiscan-copy-map", "scan.panel.copyMap")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_api_map(cx))),
+            )
+            .child(
+                div()
+                    .id("apiscan-sign-in")
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(if sign_in { CRT_FG } else { CRT_DIM }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.scan_sign_in = !this.scan_sign_in;
+                        cx.notify();
+                    }))
+                    .child(if sign_in { "[x]" } else { "[ ]" })
+                    .child(lang.t("scan.panel.signIn")),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .pt(px(2.0))
+            .child(buttons)
+            .children(self.scan_export_notice.clone().map(|notice| {
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(CRT_DIM))
+                    .child(notice)
+            }))
+            .into_any_element()
     }
 }

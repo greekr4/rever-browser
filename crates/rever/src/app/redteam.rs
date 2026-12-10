@@ -13,6 +13,7 @@ use rever_ui_state::constants::AcpAgentId;
 use url::Url;
 
 use crate::bridge;
+use crate::scan::ScanPurpose;
 
 use super::chat::model_names;
 use super::{Browser, data_dir, now_ms, tool_registry};
@@ -51,6 +52,11 @@ impl Browser {
             "full" | "redteam" => "redteam",
             _ => "readonly",
         };
+        // "api" starts an API scan; anything else is the Red Team scan it always was.
+        let purpose = match payload.get("purpose").and_then(serde_json::Value::as_str) {
+            Some("api" | "apiScan" | "api_scan") => ScanPurpose::ApiScan,
+            _ => ScanPurpose::RedTeam,
+        };
         let autostart = payload
             .get("autostart")
             .and_then(serde_json::Value::as_bool)
@@ -68,6 +74,7 @@ impl Browser {
             .redteam_pages
             .update(cx, |input, cx| input.set_text(pages.to_string(), cx));
         self.redteam_intensity = intensity;
+        self.redteam_purpose = purpose;
         self.redteam_pages = pages;
         self.redteam_open = true;
         let phase = if autostart {
@@ -139,6 +146,10 @@ impl Browser {
         self.redteam_pages = pages;
         self.redteam_notice = None;
         self.redteam_cli_env = Vec::new();
+        if self.redteam_purpose == ScanPurpose::ApiScan {
+            self.start_api_scan(&target, pages, cx);
+            return;
+        }
         if self.redteam_agent == AcpAgentId::Glm {
             // Without a key every worker would fail the same way; say it once instead.
             let Some(key) = crate::api_keys::api_key(crate::api_keys::ApiProvider::Glm) else {
@@ -178,6 +189,32 @@ impl Browser {
             scan.set_tool_cards(crate::scan::tool_cards(&tool_registry().defs()));
         }
         self.scan = Some(scan);
+        self.run_scan(cx);
+    }
+
+    /// Start an API scan: no model session and nothing cleared. A public target holds
+    /// the write fence until the scan ends, with the target's site added to the scope
+    /// the fence reads.
+    fn start_api_scan(&mut self, target: &str, pages: u32, cx: &mut Context<Self>) {
+        let scan = crate::scan::ScanRun::api_scan(target, pages);
+        if scan.holds_fence() && self.scan_fence.is_none() {
+            let before = rever_scope::scope::get_scope().domains;
+            if let Some(site) = rever_scope::scope::scope_key(scan.target()) {
+                rever_scope::scope::add_scope_hosts(&[site]);
+            }
+            rever_scope::fence::acquire_fence();
+            self.scan_fence = Some(before);
+        }
+        self.scan_tabs.clear();
+        self.ws_probed.clear();
+        self.scan_mcp = None;
+        self.scan_export_notice = None;
+        self.scan = Some(scan);
+        self.run_scan(cx);
+    }
+
+    /// Show the new scan in the dialog and pump it once a second until it ends.
+    fn run_scan(&mut self, cx: &mut Context<Self>) {
         self.redteam_running = true;
         self.redteam_log_open = true;
         // A new scan starts pinned to the newest line.
@@ -272,6 +309,24 @@ impl Browser {
     fn scan_html(&self, scan: &crate::scan::ScanRun, cx: &Context<Self>) -> String {
         use rever_scope::findings_scope::{filter_by_origin, resolve_export_scope};
         let target = scan.target();
+        if scan.purpose() == ScanPurpose::ApiScan {
+            let mut meta = crate::scan_report::report_meta(
+                target,
+                scan.intensity(),
+                scan.pages_seen(),
+                scan.elapsed_secs(),
+                scan.fenced(),
+                now_ms(),
+            );
+            meta.intensity = "Read only".to_owned();
+            return rever_scan_report::render(&crate::scan_report::api_report_input(
+                meta,
+                target,
+                &scan.endpoints.sorted(),
+                self.stores.client.read(cx).shelf().sites(),
+                self.scan_mcp.clone(),
+            ));
+        }
         let scope = resolve_export_scope(Some(target), None, false).scope;
         let findings = filter_by_origin(
             rever_tools_redteam::findings::list_findings(&self.tool_context),
@@ -355,7 +410,11 @@ impl Browser {
         let Some(scan) = self.scan.as_ref().filter(|scan| !scan.html.is_empty()) else {
             return;
         };
-        match crate::shell::report::save_report_html(scan.target(), &scan.html) {
+        let prefix = match scan.purpose() {
+            ScanPurpose::RedTeam => "redteam",
+            ScanPurpose::ApiScan => "apiscan",
+        };
+        match crate::shell::report::save_report_html(prefix, scan.target(), &scan.html) {
             Ok(path) => {
                 if let Ok(url) = Url::from_file_path(&path) {
                     self.open_tab_from_menu(url.as_str(), cx);
@@ -390,9 +449,15 @@ impl Browser {
         let Some(mut scan) = self.scan.take() else {
             return;
         };
-        // The HTML report's map: what the pages called while the scan ran.
+        // The HTML report's map: what the pages called while the scan ran. The shelf
+        // takes the calls in here too: the frame handler that feeds it stops while the
+        // window is covered, and the capture's ring moves on.
         if scan.running() {
             scan.endpoints.apply(&self.stores.traffic.lock().unwrap());
+            let traffic = self.stores.traffic.clone();
+            self.stores
+                .client
+                .update(cx, |store, _| store.ingest(&traffic, now_ms()));
         }
         let scratch = data_dir().join("agent-scratch");
         let mcp = self
@@ -442,12 +507,21 @@ impl Browser {
             .iter()
             .any(|action| matches!(action, crate::scan::ScanAction::ExportReport))
         {
-            let report = rever_tools_redteam::findings::export_findings(
-                &self.tool_context,
-                Some(scan.target()),
-                None,
-                false,
-            );
+            let report = match scan.purpose() {
+                ScanPurpose::RedTeam => rever_tools_redteam::findings::export_findings(
+                    &self.tool_context,
+                    Some(scan.target()),
+                    None,
+                    false,
+                ),
+                // An API scan's Markdown report is its map.
+                ScanPurpose::ApiScan => Ok(crate::scan_report::api_map_markdown(
+                    crate::scan_report::api_site(
+                        self.stores.client.read(cx).shelf().sites(),
+                        scan.target(),
+                    ),
+                )),
+            };
             actions.extend(scan.set_report(report));
             // Built at every scan end, findings or not: the owner reads this one.
             scan.html = self.scan_html(&scan, cx);
@@ -504,6 +578,7 @@ impl Browser {
                 // Closing needs the window (image teardown); the wake loop
                 // picks the flag up right after this pump.
                 crate::scan::ScanAction::CloseScanTabs => self.close_scan_tabs = true,
+                crate::scan::ScanAction::CollectLinks(tab) => self.collect_scan_links(tab, cx),
             }
         }
         let was_running = self.redteam_running;
@@ -523,6 +598,7 @@ impl Browser {
         let finished_with_html = finished && !scan.html.is_empty();
         if !scan.running() {
             crate::agent::REDTEAM_SCAN.store(false, Ordering::Relaxed);
+            self.release_scan_fence();
         }
         self.scan = Some(scan);
         if finished_with_html {
@@ -534,6 +610,198 @@ impl Browser {
             // (black, off-screen); opening on a later turn works.
             let browser = cx.entity();
             cx.defer(move |cx| browser.update(cx, |this, cx| this.open_report_window(cx)));
+        }
+        cx.notify();
+    }
+
+    /// Let go of the write fence an API scan held and put the scope back as it was.
+    fn release_scan_fence(&mut self) {
+        if let Some(before) = self.scan_fence.take() {
+            rever_scope::fence::release_fence();
+            rever_scope::scope::set_scope(&before);
+        }
+    }
+
+    /// Read the links of the page in the scan's tab once it had a moment to settle, and
+    /// hand them to the scan. A page that answers nothing leaves the scan its target.
+    fn collect_scan_links(&mut self, tab: usize, cx: &mut Context<Self>) {
+        let commands = self.tool_tx.clone();
+        let wake = self.wake.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2500))
+                .await;
+            let (answer, answered) = oneshot::channel();
+            let sent = commands.unbounded_send(bridge::Command::Evaluate(
+                Some(tab),
+                "JSON.stringify(Array.from(document.querySelectorAll('a[href]'), a => a.href))"
+                    .to_owned(),
+                answer,
+            ));
+            let _ = wake.unbounded_send(());
+            let text = if sent.is_ok() {
+                match answered.await.ok().and_then(Result::ok) {
+                    Some(serde_json::Value::String(text)) => text,
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(scan) = this.scan.as_mut() {
+                    scan.set_links(&text);
+                }
+                this.pump_scan(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// `Copy map`: the finished API scan's map as Markdown, on the clipboard and saved
+    /// as `apiscan-<host>-<date>.md`.
+    pub fn copy_api_map(&mut self, cx: &mut Context<Self>) {
+        let Some(scan) = self.scan.as_ref().filter(|scan| !scan.report.is_empty()) else {
+            return;
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(scan.report.clone()));
+        if let Err(error) = crate::shell::report::save_api_map(scan.target(), &scan.report) {
+            eprintln!("[report] could not write the API map: {error}");
+        }
+    }
+
+    /// `Export CLI` or `Export MCP`: write the API scan's bundle folder to
+    /// `~/Downloads/rever-api-<site>-<date>/`, copy the line that uses it and show it
+    /// in Finder. With Include my sign-in the folder carries `secrets.json`, which
+    /// needs the tab's cookies first.
+    pub fn export_api_scan(&mut self, cli: bool, cx: &mut Context<Self>) {
+        let Some(scan) = self.scan.as_ref() else {
+            return;
+        };
+        let target = scan.target().to_owned();
+        let Some(site) =
+            crate::scan_report::api_site(self.stores.client.read(cx).shelf().sites(), &target)
+                .cloned()
+        else {
+            self.scan_export_notice = Some(
+                self.lang
+                    .t("scan.panel.notExported")
+                    .replace("{error}", "no API endpoint was seen"),
+            );
+            cx.notify();
+            return;
+        };
+        let captured: Vec<rever_core::traffic::StoredRequest> = self
+            .stores
+            .traffic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list(&ListFilter {
+                limit: Some(500),
+                ..ListFilter::default()
+            })
+            .into_iter()
+            .cloned()
+            .collect();
+        let generator = format!("rever {}", env!("CARGO_PKG_VERSION"));
+        let bundle = crate::scan_report::api_bundle(&site, &captured, &generator);
+        if !self.scan_sign_in {
+            self.finish_api_export(bundle, None, cli, cx);
+            return;
+        }
+        let mut session: Vec<String> = site
+            .endpoints
+            .iter()
+            .flat_map(|endpoint| endpoint.command.session_headers.iter().cloned())
+            .collect();
+        session.sort();
+        session.dedup();
+        let (answer, cookies) = oneshot::channel();
+        let _ = self
+            .tool_tx
+            .unbounded_send(bridge::Command::Cookies(site.base_url.clone(), answer));
+        let _ = self.wake.unbounded_send(());
+        cx.spawn(async move |this, cx| {
+            let cookie = cookies.await.ok().and_then(Result::ok).map(|jar| {
+                jar.iter()
+                    .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            });
+            let sign_in = rever_api_export::folder::SignIn {
+                headers: crate::scan_report::sign_in_headers(
+                    &captured,
+                    &site.base_url,
+                    &session,
+                    cookie,
+                ),
+                captured_at: now_ms(),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.finish_api_export(bundle, Some(sign_in), cli, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_api_export(
+        &mut self,
+        bundle: rever_api_export::bundle::ApiBundle,
+        sign_in: Option<rever_api_export::folder::SignIn>,
+        cli: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let tools = bundle.tools().len();
+        let rever = std::env::current_exe().unwrap_or_else(|_| "rever".into());
+        let downloads =
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+        let export = rever_api_export::folder::Export::of_bundle(
+            bundle,
+            now_ms(),
+            &downloads,
+            &rever,
+            sign_in,
+        );
+        if let Err(error) = export.write() {
+            self.scan_export_notice = Some(
+                self.lang
+                    .t("scan.panel.notExported")
+                    .replace("{error}", &error.to_string()),
+            );
+            cx.notify();
+            return;
+        }
+        let (line, shown) = if cli {
+            (
+                export.files.call_command.clone(),
+                export.dir.join(rever_api_export::folder::API_CURL_SH),
+            )
+        } else {
+            (export.files.attach_command.clone(), export.api_json())
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(line));
+        #[cfg(target_os = "macos")]
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&shown)
+            .spawn()
+            .ok();
+        #[cfg(not(target_os = "macos"))]
+        let _ = shown;
+        self.scan_export_notice = Some(
+            self.lang
+                .t("scan.panel.exported")
+                .replace("{path}", &export.dir.display().to_string()),
+        );
+        // The report shows the attach command once there is a folder it points at.
+        self.scan_mcp = Some(rever_scan_report::McpInfo {
+            tools,
+            attach: export.files.attach_command.clone(),
+            writes: false,
+        });
+        if let Some(mut scan) = self.scan.take() {
+            scan.html = self.scan_html(&scan, cx);
+            self.scan = Some(scan);
         }
         cx.notify();
     }

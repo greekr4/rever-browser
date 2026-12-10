@@ -1,13 +1,27 @@
 //! The scan's HTML report: the endpoints the scan saw, joined with the Client shelf's
 //! structure and handed to `rever_scan_report`. There is no summary yet, so each card
 //! shows the compiler's description in its place.
+//!
+//! An API scan's report and its export come from one shelf site, [`api_site`], so the
+//! report's tool names are the ones the exported server serves.
 
 use rever_analysis::endpoints::site_of;
+use rever_api_export::bundle::{ApiBundle, Auth, AuthMode};
+use rever_cli_spec::cli_spec::{CliData, Record, describe_cli};
 use rever_cli_spec::shelf::{ShelfEndpoint, ShelfSite};
 use rever_core::address::normalize_address;
-use rever_scan_report::{EndpointRow, ReportInput, ReportKind, ReportMeta};
+use rever_core::traffic::StoredRequest;
+use rever_scan_report::{EndpointRow, McpInfo, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
+
+/// The credential headers a sign-in carries, each with the environment variable a
+/// runner reads it from when the export does not carry it.
+const CREDENTIALS: [(&str, &str); 3] = [
+    ("cookie", "REVER_API_COOKIE"),
+    ("authorization", "REVER_API_AUTHORIZATION"),
+    ("x-api-key", "REVER_API_X_API_KEY"),
+];
 
 /// The header of the report. `target` is what was typed into the dialog.
 pub(crate) fn report_meta(
@@ -130,6 +144,190 @@ fn shelf_rows(shelf: &[ShelfSite], target: &str) -> Vec<EndpointRow> {
         summary: None,
     });
     rows.collect()
+}
+
+/// The shelf site an API scan of `target` maps and exports: the target's origin when
+/// the shelf saw an endpoint there, or else the site of the same registrable domain
+/// with the most endpoints (a page on `shop.test` that calls `api.shop.test`).
+pub(crate) fn api_site<'a>(shelf: &'a [ShelfSite], target: &str) -> Option<&'a ShelfSite> {
+    let target = normalize_address(target);
+    let origin = url::Url::parse(&target)
+        .ok()
+        .map(|url| url.origin().ascii_serialization());
+    let site = site_of(&target).filter(|site| !site.is_empty())?;
+    let used = shelf.iter().filter(|s| !s.endpoints.is_empty());
+    if let Some(exact) = used.clone().find(|s| Some(&s.base_url) == origin.as_ref()) {
+        return Some(exact);
+    }
+    // `max_by_key` keeps the last of equals; the first listed should win.
+    used.filter(|s| site_of(&s.base_url).as_ref() == Some(&site))
+        .rev()
+        .max_by_key(|s| s.endpoints.len())
+}
+
+/// An API scan's report input. Its rows are the endpoints of [`api_site`] in shelf
+/// order, which is the order of the exported bundle, with what the scan saw of each.
+/// The scan's other endpoints of the target's site follow, without a command.
+pub(crate) fn api_report_input(
+    meta: ReportMeta,
+    target: &str,
+    seen: &[ApiEndpoint],
+    shelf: &[ShelfSite],
+    mcp: Option<McpInfo>,
+) -> ReportInput {
+    let site = api_site(shelf, target);
+    let mut endpoints: Vec<EndpointRow> = site
+        .into_iter()
+        .flat_map(|site| {
+            site.endpoints.iter().map(move |e| {
+                let saw = seen.iter().find(|ep| {
+                    joined(std::slice::from_ref(site), ep).is_some_and(|j| std::ptr::eq(j, e))
+                });
+                EndpointRow {
+                    host: saw.map_or_else(|| site.title.clone(), host_of),
+                    method: e.command.method.clone(),
+                    path: e.command.path.clone(),
+                    calls: saw.map_or(e.calls as usize, |ep| ep.count),
+                    statuses: saw.map_or_else(
+                        || Some(e.last_status).filter(|s| *s > 0).into_iter().collect(),
+                        |ep| ep.statuses.clone(),
+                    ),
+                    shelf: Some(e.clone()),
+                    summary: None,
+                }
+            })
+        })
+        .collect();
+    let target_site = site_of(&normalize_address(target)).filter(|site| !site.is_empty());
+    let unjoined = seen.iter().filter(|ep| {
+        target_site.is_some()
+            && site_of(&ep.origin) == target_site
+            && site.is_none_or(|site| {
+                ep.origin != site.base_url || joined(std::slice::from_ref(site), ep).is_none()
+            })
+    });
+    endpoints.extend(unjoined.map(|ep| EndpointRow {
+        host: host_of(ep),
+        method: ep.method.clone(),
+        path: ep.path.clone(),
+        calls: ep.count,
+        statuses: ep.statuses.clone(),
+        shelf: None,
+        summary: None,
+    }));
+    ReportInput {
+        meta,
+        endpoints,
+        findings: Vec::new(),
+        findings_markdown: String::new(),
+        summary_missing: None,
+        kind: ReportKind::ApiScan,
+        mcp,
+    }
+}
+
+/// What `Copy map` copies and what the scan's Markdown report holds: every command of
+/// the API site with its request, effect and flags.
+pub(crate) fn api_map_markdown(site: Option<&ShelfSite>) -> String {
+    let Some(site) = site.filter(|site| !site.endpoints.is_empty()) else {
+        return "# API map\n\nNo API endpoint was seen during the scan.\n".to_owned();
+    };
+    let data = CliData {
+        site: rever_cli_spec::cli_spec::slug_site(&site.title),
+        title: site.title.clone(),
+        base_url: site.base_url.clone(),
+        commands: site.endpoints.iter().map(|e| e.command.clone()).collect(),
+        writes: false,
+    };
+    format!(
+        "# API map of {}\n\n{} endpoint(s).\n\n```\n{}\n```\n",
+        site.title,
+        site.endpoints.len(),
+        describe_cli(&data, None)
+    )
+}
+
+/// The bundle an API scan exports: the site's endpoints, writes off, and the sign-in
+/// named the way the export carries it. Without the user's sign-in, a site whose
+/// captured calls sent a credential gets an `env` sign-in for each one it sent.
+pub(crate) fn api_bundle(
+    site: &ShelfSite,
+    captured: &[StoredRequest],
+    generator: &str,
+) -> ApiBundle {
+    let mut bundle = ApiBundle::from_site(site, &Record::new());
+    bundle.generator = generator.to_owned();
+    let sent = credentials_sent(captured, &site.base_url);
+    if !sent.is_empty() {
+        bundle.auth = Auth {
+            mode: AuthMode::Env,
+            env: Some(
+                CREDENTIALS
+                    .iter()
+                    .filter(|(name, _)| sent.contains(name))
+                    .map(|(name, variable)| ((*name).to_owned(), (*variable).to_owned()))
+                    .collect(),
+            ),
+            file: None,
+        };
+    }
+    bundle
+}
+
+/// The credential headers the captured calls to `origin` sent.
+fn credentials_sent(captured: &[StoredRequest], origin: &str) -> Vec<&'static str> {
+    CREDENTIALS
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| of_origin(captured, origin).any(|row| header(row, name).is_some()))
+        .collect()
+}
+
+/// The user's sign-in for `origin`: the newest captured value of each credential header
+/// and of each session header the commands name, and `cookie` from the tab's cookie
+/// jar when it has one (a page's request is captured before its cookies are added).
+pub(crate) fn sign_in_headers(
+    captured: &[StoredRequest],
+    origin: &str,
+    session_headers: &[String],
+    cookie: Option<String>,
+) -> Record<String> {
+    let names = CREDENTIALS
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .chain(session_headers.iter().map(|name| name.to_lowercase()));
+    let mut headers: Record<String> = Record::new();
+    for name in names {
+        if headers.contains_key(&name) {
+            continue;
+        }
+        if let Some(value) = of_origin(captured, origin).find_map(|row| header(row, &name)) {
+            headers.insert(name, value.to_owned());
+        }
+    }
+    if let Some(cookie) = cookie.filter(|cookie| !cookie.is_empty()) {
+        headers.insert("cookie".to_owned(), cookie);
+    }
+    headers
+}
+
+/// The captured calls to `origin`, newest first as the store lists them.
+fn of_origin<'a>(
+    captured: &'a [StoredRequest],
+    origin: &'a str,
+) -> impl Iterator<Item = &'a StoredRequest> + 'a {
+    captured.iter().filter(move |row| {
+        url::Url::parse(&row.url).is_ok_and(|url| url.origin().ascii_serialization() == origin)
+    })
+}
+
+/// The value of the request header `name` (any case), when it is not empty.
+fn header<'a>(row: &'a StoredRequest, name: &str) -> Option<&'a str> {
+    row.request_headers
+        .iter()
+        .flatten()
+        .find(|(key, value)| key.eq_ignore_ascii_case(name) && !value.is_empty())
+        .map(|(_, value)| value.as_str())
 }
 
 #[cfg(test)]
@@ -275,5 +473,216 @@ mod tests {
         let html = rever_scan_report::render(&input(&[seen(ORIGIN, "GET", "/api/cart")], &shelf));
         assert!(html.contains("No summaries were made."));
         assert!(html.contains("Observed GET /api/cart"));
+    }
+
+    mod api_scan {
+        use super::*;
+
+        const API: &str = "http://api.127.0.0.1.nip.io";
+
+        fn request(url: &str, headers: &[(&str, &str)]) -> StoredRequest {
+            StoredRequest {
+                url: url.to_owned(),
+                method: "GET".to_owned(),
+                request_headers: Some(
+                    headers
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect(),
+                ),
+                ..StoredRequest::default()
+            }
+        }
+
+        #[test]
+        fn the_api_site_is_the_target_origin_when_it_has_endpoints() {
+            let shelf = [
+                site("http://other.test", vec![structure("GET", "/a")]),
+                site(ORIGIN, vec![structure("GET", "/api/cart")]),
+            ];
+            assert_eq!(
+                api_site(&shelf, ORIGIN).map(|s| s.base_url.as_str()),
+                Some(ORIGIN)
+            );
+        }
+
+        #[test]
+        fn the_api_site_falls_back_to_the_busiest_site_of_the_same_domain() {
+            let shelf = [
+                site("https://shop.test", Vec::new()),
+                site("https://static.shop.test", vec![structure("GET", "/a")]),
+                site(
+                    "https://api.shop.test",
+                    vec![structure("GET", "/a"), structure("GET", "/b")],
+                ),
+                site(
+                    "https://elsewhere.test",
+                    vec![
+                        structure("GET", "/a"),
+                        structure("GET", "/b"),
+                        structure("GET", "/c"),
+                    ],
+                ),
+            ];
+            assert_eq!(
+                api_site(&shelf, "https://shop.test/").map(|s| s.base_url.as_str()),
+                Some("https://api.shop.test")
+            );
+        }
+
+        #[test]
+        fn rows_follow_the_shelf_order_with_what_the_scan_saw() {
+            let shelf = [site(
+                ORIGIN,
+                vec![
+                    structure("POST", "/api/cart"),
+                    structure("GET", "/api/product/{id0}"),
+                ],
+            )];
+            let input = api_report_input(
+                ReportMeta::default(),
+                ORIGIN,
+                &[
+                    seen(ORIGIN, "GET", "/api/product/:id"),
+                    seen(ORIGIN, "GET", "/api/unknown"),
+                ],
+                &shelf,
+                None,
+            );
+            let rows: Vec<(&str, &str, usize, bool)> = input
+                .endpoints
+                .iter()
+                .map(|r| {
+                    (
+                        r.method.as_str(),
+                        r.path.as_str(),
+                        r.calls,
+                        r.shelf.is_some(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    ("POST", "/api/cart", 9, true),
+                    ("GET", "/api/product/{id0}", 4, true),
+                    ("GET", "/api/unknown", 4, false),
+                ]
+            );
+        }
+
+        #[test]
+        fn the_api_report_is_of_its_kind_and_carries_no_finding() {
+            let input = api_report_input(ReportMeta::default(), ORIGIN, &[], &[], None);
+            assert_eq!((input.kind, input.findings.len()), (ReportKind::ApiScan, 0));
+        }
+
+        #[test]
+        fn the_api_report_names_its_tools_as_the_bundle_does() {
+            let named = |name: &str, path: &str| {
+                let mut endpoint = structure("GET", path);
+                endpoint.command.name = name.to_owned();
+                endpoint
+            };
+            // Two names that clash once cut to 64 characters: order picks the suffix.
+            let long = "get-".to_owned() + &"a".repeat(70);
+            let shelf = [site(
+                ORIGIN,
+                vec![
+                    named(&format!("{long}-1"), "/a/1"),
+                    named(&format!("{long}-2"), "/a/2"),
+                ],
+            )];
+            let html = rever_scan_report::render(&api_report_input(
+                ReportMeta::default(),
+                ORIGIN,
+                &[],
+                &shelf,
+                None,
+            ))
+            .replace("<wbr>", "");
+            let bundle = api_bundle(&shelf[0], &[], "rever test");
+            for tool in bundle.tools() {
+                assert!(html.contains(&tool.name), "{} is missing", tool.name);
+            }
+        }
+
+        #[test]
+        fn the_map_lists_every_command_of_the_site() {
+            let shelf = site(ORIGIN, vec![structure("GET", "/api/cart")]);
+            let map = api_map_markdown(Some(&shelf));
+            assert!(
+                map.starts_with("# API map of 127.0.0.1:8780") && map.contains("GET /api/cart"),
+                "{map}"
+            );
+        }
+
+        #[test]
+        fn the_map_of_nothing_says_so() {
+            assert!(api_map_markdown(None).contains("No API endpoint was seen"));
+        }
+
+        #[test]
+        fn a_bundle_without_a_captured_credential_needs_no_sign_in() {
+            let shelf = site(ORIGIN, vec![structure("GET", "/api/cart")]);
+            let bundle = api_bundle(
+                &shelf,
+                &[request(&format!("{ORIGIN}/api/cart"), &[])],
+                "rever 1.0",
+            );
+            assert_eq!(
+                (bundle.auth.mode, bundle.generator.as_str()),
+                (AuthMode::None, "rever 1.0")
+            );
+        }
+
+        #[test]
+        fn a_bundle_names_a_variable_for_each_credential_the_site_was_sent() {
+            let shelf = site(ORIGIN, vec![structure("GET", "/api/cart")]);
+            let captured = [
+                request(
+                    &format!("{ORIGIN}/api/cart"),
+                    &[("Authorization", "Bearer x")],
+                ),
+                request(&format!("{API}/x"), &[("Cookie", "sid=1")]),
+            ];
+            let env = api_bundle(&shelf, &captured, "")
+                .auth
+                .env
+                .unwrap_or_default();
+            let named: Vec<(&str, &str)> =
+                env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            assert_eq!(named, [("authorization", "REVER_API_AUTHORIZATION")]);
+        }
+
+        #[test]
+        fn a_sign_in_takes_the_newest_value_of_each_header_of_the_origin() {
+            let captured = [
+                request(
+                    &format!("{ORIGIN}/a"),
+                    &[("Authorization", "Bearer new"), ("X-CSRF-Token", "t1")],
+                ),
+                request(&format!("{ORIGIN}/b"), &[("Authorization", "Bearer old")]),
+                request(&format!("{API}/c"), &[("x-api-key", "other-origin")]),
+            ];
+            let headers = sign_in_headers(
+                &captured,
+                ORIGIN,
+                &["x-csrf-token".to_owned()],
+                Some("sid=1".to_owned()),
+            );
+            let got: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    ("authorization", "Bearer new"),
+                    ("x-csrf-token", "t1"),
+                    ("cookie", "sid=1"),
+                ]
+            );
+        }
     }
 }

@@ -16,15 +16,26 @@ pub(crate) fn save_report_markdown(
     target: &str,
     report: &str,
 ) -> std::io::Result<std::path::PathBuf> {
-    save_report(target, "md", report)
+    save_report("redteam", target, "md", report)
 }
 
-/// The HTML report, as `~/Downloads/redteam-<host>-<date>.html` beside the `.md`.
-pub(crate) fn save_report_html(target: &str, html: &str) -> std::io::Result<std::path::PathBuf> {
-    save_report(target, "html", html)
+/// A scan's HTML report, as `~/Downloads/<prefix>-<host>-<date>.html` beside the `.md`.
+/// The prefix names the scan: `redteam` or `apiscan`.
+pub(crate) fn save_report_html(
+    prefix: &str,
+    target: &str,
+    html: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    save_report(prefix, target, "html", html)
+}
+
+/// An API scan's map, as `~/Downloads/apiscan-<host>-<date>.md`.
+pub(crate) fn save_api_map(target: &str, map: &str) -> std::io::Result<std::path::PathBuf> {
+    save_report("apiscan", target, "md", map)
 }
 
 fn save_report(
+    prefix: &str,
     target: &str,
     extension: &str,
     content: &str,
@@ -38,7 +49,7 @@ fn save_report(
         .unwrap_or_else(|| "report".to_owned());
     let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
         .join("Downloads")
-        .join(format!("redteam-{host}-{date}.{extension}"));
+        .join(format!("{prefix}-{host}-{date}.{extension}"));
     std::fs::write(&path, content)?;
     Ok(path)
 }

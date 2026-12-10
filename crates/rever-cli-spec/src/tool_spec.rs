@@ -227,9 +227,9 @@ mod tests {
     #[case::string(json!("Hat"), "string")]
     #[case::integer(json!(2), "integer")]
     #[case::boolean(json!(true), "boolean")]
-    // The kind comes from the value's text, so a quoted number or bool is typed by its text.
-    #[case::quoted_number(json!("7"), "integer")]
-    #[case::quoted_bool(json!("true"), "boolean")]
+    // The kind is the captured JSON type, so a quoted number or bool stays a string.
+    #[case::quoted_number(json!("7"), "string")]
+    #[case::quoted_bool(json!("true"), "string")]
     fn json_flag_takes_the_type_of_its_kind(#[case] value: Value, #[case] expected: &str) {
         let captured = CapturedCall {
             request_post_data: Some(json!({ "f": value }).to_string()),

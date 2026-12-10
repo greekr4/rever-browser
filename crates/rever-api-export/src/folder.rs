@@ -1,5 +1,6 @@
 //! The bundle folder: `api.json` beside the curl script, the MCP client entry and a
-//! README. [`Export::of_site`] builds every file as text and writes nothing.
+//! README, and the user's sign-in when they include it. [`Export::of_site`] and
+//! [`Export::of_bundle`] build every file as text and write nothing.
 //! [`Export::write`] is the only IO.
 
 use std::fs;
@@ -12,13 +13,17 @@ use rever_core::time::to_iso_string;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::bundle::{ApiBundle, MAX_TOOLS};
+use crate::bundle::{ApiBundle, Auth, AuthMode, MAX_TOOLS};
 
 /// The name of each file of the folder.
 pub const API_JSON: &str = "api.json";
 pub const API_CURL_SH: &str = "api.curl.sh";
 pub const MCP_JSON: &str = "mcp.json";
 pub const README_MD: &str = "README.md";
+/// The sign-in file, written only when the user includes their sign-in.
+pub const SECRETS_JSON: &str = "secrets.json";
+/// Keeps the sign-in file out of git when the folder sits in a project.
+pub const GITIGNORE: &str = ".gitignore";
 
 /// The User-Agent the curl script sends until the user changes it to their own.
 const UA: &str = "rever-api";
@@ -41,6 +46,8 @@ pub struct ExportFiles {
     pub readme: String,
     /// The line that attaches the server to Claude Code.
     pub attach_command: String,
+    /// A line that calls the first endpoint from a terminal.
+    pub call_command: String,
 }
 
 /// One export: the folder it goes to and what it holds.
@@ -49,6 +56,36 @@ pub struct Export {
     /// `root/rever-api-<site>-<date>`, absolute.
     pub dir: PathBuf,
     pub files: ExportFiles,
+    /// `secrets.json`, when the export carries the user's sign-in.
+    pub secrets: Option<SecretText>,
+}
+
+/// The user's sign-in for one origin: the credential header values a call sends.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignIn {
+    /// Header name (lower case) to its value.
+    pub headers: Record<String>,
+    /// Epoch milliseconds of the capture.
+    pub captured_at: u64,
+}
+
+/// Text that holds a credential. It never shows in a debug print.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretText(pub String);
+
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretText(<hidden>)")
+    }
+}
+
+impl std::fmt::Debug for SignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignIn")
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("captured_at", &self.captured_at)
+            .finish()
+    }
 }
 
 impl Export {
@@ -58,7 +95,37 @@ impl Export {
     /// The bundle is [`ApiBundle::from_site`]: every endpoint, no sign-in and writes
     /// off.
     pub fn of_site(site: &ShelfSite, now: u64, root: &Path, rever: &Path) -> Self {
-        let bundle = ApiBundle::from_site(site, &Record::new());
+        Self::of_bundle(
+            ApiBundle::from_site(site, &Record::new()),
+            now,
+            root,
+            rever,
+            None,
+        )
+    }
+
+    /// The export of a filled `bundle`. With a `sign_in` the bundle reads it from
+    /// `secrets.json` in the folder, and the folder carries that file. Nothing is
+    /// written.
+    pub fn of_bundle(
+        mut bundle: ApiBundle,
+        now: u64,
+        root: &Path,
+        rever: &Path,
+        sign_in: Option<SignIn>,
+    ) -> Self {
+        let secrets = sign_in.map(|sign_in| {
+            bundle.auth = Auth {
+                mode: AuthMode::File,
+                env: None,
+                file: Some(SECRETS_JSON.to_owned()),
+            };
+            SecretText(pretty(&json!({
+                "origin": bundle.base_url,
+                "capturedAt": to_iso_string(sign_in.captured_at).unwrap_or_default(),
+                "headers": sign_in.headers,
+            })))
+        });
         let day = utc_day(now);
         let dir = absolute(root.join(format!("rever-api-{}-{day}", bundle.site)));
         let api_json = dir.join(API_JSON);
@@ -71,7 +138,9 @@ impl Export {
                 mcp_json: pretty(&mcp_json(&bundle, &api_json, rever)),
                 readme: readme(&bundle, &day, rever, &api_json, &attach),
                 attach_command: attach,
+                call_command: call_command(&bundle, &api_json, rever),
             },
+            secrets,
         }
     }
 
@@ -86,6 +155,14 @@ impl Export {
         for (name, text) in self.files.entries() {
             let path = self.dir.join(name);
             fs::write(&path, text).map_err(|error| failed(&path, error))?;
+        }
+        // Without a sign-in a `secrets.json` already in the folder is the user's and stays.
+        if let Some(SecretText(text)) = &self.secrets {
+            let secrets = self.dir.join(SECRETS_JSON);
+            write_private(&secrets, text).map_err(|error| failed(&secrets, error))?;
+            let ignore = self.dir.join(GITIGNORE);
+            fs::write(&ignore, format!("{SECRETS_JSON}\n"))
+                .map_err(|error| failed(&ignore, error))?;
         }
         Ok(())
     }
@@ -106,6 +183,27 @@ impl ExportFiles {
             (README_MD, self.readme.as_str()),
         ]
     }
+}
+
+/// Writes `text` to a file only its owner can read. The mode is set before the text
+/// goes in, so a file that was readable by others never holds it.
+#[cfg(unix)]
+fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(text.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    fs::write(path, text)
 }
 
 fn failed(path: &Path, error: io::Error) -> WriteError {
@@ -146,7 +244,7 @@ fn pretty(value: &impl Serialize) -> String {
 }
 
 /// The commands of the bundle as the curl export lists them.
-fn cli_data(bundle: &ApiBundle) -> CliData {
+pub(crate) fn cli_data(bundle: &ApiBundle) -> CliData {
     CliData {
         site: bundle.site.clone(),
         title: bundle.title.clone(),
@@ -204,6 +302,19 @@ fn attach_command(bundle: &ApiBundle, api_json: &Path, rever: &Path) -> String {
     )
 }
 
+/// `rever api call` of the first endpoint, the line the CLI export copies.
+fn call_command(bundle: &ApiBundle, api_json: &Path, rever: &Path) -> String {
+    let command = bundle
+        .endpoints
+        .first()
+        .map_or("<command>", |endpoint| endpoint.command.name.as_str());
+    format!(
+        "{} api call {} {command}",
+        quoted(&rever.to_string_lossy()),
+        quoted(&api_json.to_string_lossy()),
+    )
+}
+
 /// `text` in single quotes, which a POSIX shell reads as it is whatever `text` holds.
 /// The app's own path has a space in it, and a folder of a user can hold anything.
 fn quoted(text: &str) -> String {
@@ -214,6 +325,24 @@ fn quoted(text: &str) -> String {
 fn readme(bundle: &ApiBundle, day: &str, rever: &Path, api_json: &Path, attach: &str) -> String {
     let endpoints = bundle.endpoints.len();
     let tools = bundle.tools().len();
+    let (carried, sign_in) = if bundle.auth.mode == AuthMode::File {
+        (
+            format!(
+                "Your sign-in is in `{SECRETS_JSON}`, which only you can read. `{API_JSON}` holds names and kinds only. Leave `{SECRETS_JSON}` out when you share the folder."
+            ),
+            format!(
+                "The server reads `{SECRETS_JSON}` when it starts. It is a copy of your session: once the session ends, calls are refused with 401 or 403. Export again with Include my sign-in to replace it."
+            ),
+        )
+    } else {
+        (
+            format!(
+                "No sign-in and no captured value is in this folder. `{API_JSON}` holds names and kinds only, so the folder can be shared."
+            ),
+            "This folder carries no sign-in. A call that needs one is usually refused with 401 or 403."
+                .to_owned(),
+        )
+    };
     let capped = if tools < endpoints {
         format!(
             " A tool is one endpoint. Past {MAX_TOOLS} the least called ones stay in `{API_JSON}` and out of the tool list."
@@ -227,7 +356,7 @@ fn readme(bundle: &ApiBundle, day: &str, rever: &Path, api_json: &Path, attach: 
 Rever Browser wrote this folder on {day} (UTC) from the API calls it saw pages make to {base}.
 Endpoints: {endpoints}. MCP tools: {tools}.{capped}
 
-No sign-in and no captured value is in this folder. `{API_JSON}` holds names and kinds only, so the folder can be shared.
+{carried}
 
 ## The files
 
@@ -268,7 +397,7 @@ The commands are the `name` fields of `{API_JSON}`. `{API_CURL_SH}` holds the sa
 
 ## Sign-in
 
-This folder carries no sign-in. A call that needs one is usually refused with 401 or 403.
+{sign_in}
 
 To send one, change `auth` in `{API_JSON}` and name one variable per credential header:
 
@@ -570,6 +699,15 @@ mod tests {
         }
 
         #[test]
+        fn call_command_runs_the_first_endpoint_from_a_terminal() {
+            let files = export(&shelf_site(), Path::new(ROOT)).files;
+            assert_eq!(
+                files.call_command,
+                format!("'{REVER}' api call '{BUNDLE}' post-todos-id0")
+            );
+        }
+
+        #[test]
         fn readme_names_the_files_and_how_to_attach_the_server() {
             let files = export(&shelf_site(), Path::new(ROOT)).files;
             for text in [
@@ -686,6 +824,104 @@ mod tests {
                 ),
                 (scratch.0.join("file").join(FOLDER), true)
             );
+        }
+    }
+
+    mod sign_in {
+        use super::*;
+
+        fn signed(root: &Path) -> Export {
+            Export::of_bundle(
+                ApiBundle::from_site(&shelf_site(), &Record::new()),
+                DAY,
+                root,
+                Path::new(REVER),
+                Some(SignIn {
+                    headers: [("cookie".to_owned(), "sid=SECRET".to_owned())]
+                        .into_iter()
+                        .collect(),
+                    captured_at: DAY,
+                }),
+            )
+        }
+
+        #[test]
+        fn api_json_names_the_sign_in_file_and_holds_no_value() {
+            let api_json = signed(Path::new(ROOT)).files.api_json;
+            let bundle = ApiBundle::from_json(&api_json).expect("the bundle reads back");
+            assert_eq!(
+                (
+                    bundle.auth.mode,
+                    bundle.auth.file.as_deref(),
+                    api_json.contains("SECRET")
+                ),
+                (AuthMode::File, Some(SECRETS_JSON), false)
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn the_sign_in_file_is_readable_by_its_owner_only() {
+            use std::os::unix::fs::PermissionsExt;
+            let scratch = Scratch::new();
+            signed(&scratch.0).write().expect("writes");
+            let mode = fs::metadata(scratch.0.join(FOLDER).join(SECRETS_JSON))
+                .expect("the file is there")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        #[test]
+        fn the_folder_keeps_the_sign_in_file_out_of_git() {
+            let scratch = Scratch::new();
+            signed(&scratch.0).write().expect("writes");
+            assert_eq!(
+                fs::read_to_string(scratch.0.join(FOLDER).join(GITIGNORE)).expect("reads"),
+                "secrets.json\n"
+            );
+        }
+
+        #[test]
+        fn the_runner_reads_the_written_sign_in() {
+            let scratch = Scratch::new();
+            let export = signed(&scratch.0);
+            export.write().expect("writes");
+            let bundle = ApiBundle::load(&export.api_json()).expect("loads");
+            let credentials =
+                crate::call::Credentials::load(&bundle.auth, &export.dir, |_| None).expect("reads");
+            assert_eq!(
+                credentials,
+                crate::call::Credentials::Headers(
+                    [("cookie".to_owned(), "sid=SECRET".to_owned())]
+                        .into_iter()
+                        .collect()
+                )
+            );
+        }
+
+        #[test]
+        fn an_export_without_a_sign_in_writes_neither_file() {
+            let scratch = Scratch::new();
+            export(&shelf_site(), &scratch.0).write().expect("writes");
+            assert_eq!(
+                listed(&scratch.0.join(FOLDER)),
+                ["README.md", "api.curl.sh", "api.json", "mcp.json"]
+            );
+        }
+
+        #[test]
+        fn readme_says_where_the_sign_in_is() {
+            let readme = signed(Path::new(ROOT)).files.readme;
+            assert!(
+                readme.contains("Your sign-in is in `secrets.json`"),
+                "{readme}"
+            );
+        }
+
+        #[test]
+        fn a_debug_print_never_shows_the_sign_in() {
+            assert!(!format!("{:?}", signed(Path::new(ROOT))).contains("SECRET"));
         }
     }
 }

@@ -7686,6 +7686,7 @@ dependencies = [
  "rever-ui-traffic",
  "rever-ui-websocket",
  "rever-ui-workflows",
+ "rstest",
  "rustls",
  "serde",
  "serde_json",

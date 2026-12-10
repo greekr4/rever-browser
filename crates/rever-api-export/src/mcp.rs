@@ -1,5 +1,5 @@
-//! The MCP face of a bundle: one tool per endpoint, served by the official Rust
-//! SDK over stdin and stdout. A tool that fails answers `isError`, which the model
+//! The MCP face of a bundle: one tool per endpoint and one resource, `api://map`,
+//! served by the official Rust SDK over stdin and stdout. A tool that fails answers `isError`, which the model
 //! reads and can act on. Only the name of a tool the server does not have is a
 //! protocol error.
 
@@ -11,15 +11,23 @@ use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
-        ToolAnnotations,
+        ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
+        ServerConfig, Tool, ToolAnnotations,
     },
     service::{MaybeSendFuture, RequestContext, ServerInitializeError},
     transport::IntoTransport,
 };
 
+use rever_cli_spec::cli_spec::describe_cli;
+
 use crate::bundle::{ApiBundle, ToolSpec};
 use crate::call::{Credentials, Runner, Transport, flags};
+use crate::folder::cli_data;
+
+/// The one resource: the whole API as Markdown, which an agent reads once.
+pub const MAP_URI: &str = "api://map";
+const MARKDOWN: &str = "text/markdown";
 
 /// The bundle as an MCP server.
 pub struct ApiServer {
@@ -50,10 +58,15 @@ impl ServerHandler for ApiServer {
         } else {
             "A tool of a write endpoint answers that writes are off, because the bundle does not set \"writes\": true."
         };
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_resources()
+                .enable_tools()
+                .build(),
+        )
             .with_server_info(Implementation::new("rever-api", env!("CARGO_PKG_VERSION")))
             .with_instructions(format!(
-                "Every tool calls one endpoint of {} and answers with the HTTP status and the body. {writes}",
+                "Every tool calls one endpoint of {} and answers with the HTTP status and the body. {writes} The resource {MAP_URI} lists every endpoint.",
                 bundle.title
             ))
     }
@@ -66,6 +79,37 @@ impl ServerHandler for ApiServer {
         std::future::ready(Ok(ListToolsResult::with_all_items(
             self.tools.iter().map(tool).collect(),
         )))
+    }
+
+    fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListResourcesResult, McpError>> + MaybeSendFuture + '_ {
+        let bundle = self.runner.bundle();
+        std::future::ready(Ok(ListResourcesResult::with_all_items(vec![
+            Resource::new(MAP_URI, "map")
+                .with_title(format!("API map of {}", bundle.title))
+                .with_description("Every endpoint of the API with its request, effect and flags.")
+                .with_mime_type(MARKDOWN),
+        ])))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        if request.uri != MAP_URI {
+            return Err(McpError::resource_not_found(
+                format!("Unknown resource: {}", request.uri),
+                None,
+            ));
+        }
+        Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(map(self.runner.bundle()), MAP_URI).with_mime_type(MARKDOWN),
+        ])
+        .into())
     }
 
     async fn call_tool(
@@ -95,6 +139,40 @@ impl ServerHandler for ApiServer {
             Err(error) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]).into(),
         })
     }
+}
+
+/// `api://map`: every command of the bundle as `describe` lists it, and what a model
+/// wrote about the endpoints that have a summary.
+pub fn map(bundle: &ApiBundle) -> String {
+    let mut text = format!(
+        "# API map of {}\n\n{}. {} endpoint(s). Writes are {}.\n\n```\n{}\n```\n",
+        bundle.title,
+        bundle.base_url,
+        bundle.endpoints.len(),
+        if bundle.writes { "on" } else { "off" },
+        describe_cli(&cli_data(bundle), None),
+    );
+    let summaries: Vec<String> = bundle
+        .endpoints
+        .iter()
+        .filter_map(|endpoint| {
+            let summary = endpoint.summary.as_ref()?;
+            Some(format!(
+                "- `{}`: {}",
+                endpoint.command.name,
+                one_line(&summary.purpose)
+            ))
+        })
+        .collect();
+    if !summaries.is_empty() {
+        text.push_str(&format!("\n## What they do\n\n{}\n", summaries.join("\n")));
+    }
+    text
+}
+
+/// Model-written text on one line, so it cannot open a section of its own.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A tool as `tools/list` shows it.
@@ -221,6 +299,65 @@ mod tests {
             )
         );
         finish(client, server).await;
+    }
+
+    #[tokio::test]
+    async fn resources_list_shows_the_map() {
+        let (client, server, _) = connected(ok("")).await;
+        let listed = client
+            .list_resources(None)
+            .await
+            .expect("lists the resources");
+        let uris: Vec<(&str, Option<&str>)> = listed
+            .resources
+            .iter()
+            .map(|resource| (resource.uri.as_str(), resource.mime_type.as_deref()))
+            .collect();
+        assert_eq!(uris, [(MAP_URI, Some(MARKDOWN))]);
+        finish(client, server).await;
+    }
+
+    #[tokio::test]
+    async fn the_map_lists_every_endpoint_as_markdown() {
+        let (client, server, _) = connected(ok("")).await;
+        let read = client
+            .read_resource(ReadResourceRequestParams::new(MAP_URI))
+            .await
+            .expect("reads the map");
+        let text = match read.contents.first() {
+            Some(ResourceContents::TextResourceContents { text, .. }) => text.clone(),
+            other => panic!("not text: {other:?}"),
+        };
+        for line in [
+            "# API map of",
+            "get-api-product-id0",
+            "post-api-items",
+            "Writes are off.",
+        ] {
+            assert!(text.contains(line), "{line} is missing from:\n{text}");
+        }
+        finish(client, server).await;
+    }
+
+    #[tokio::test]
+    async fn an_unknown_resource_is_a_protocol_error() {
+        let (client, server, _) = connected(ok("")).await;
+        let error = client
+            .read_resource(ReadResourceRequestParams::new("api://other"))
+            .await
+            .expect_err("refused");
+        assert!(error.to_string().contains("Unknown resource"), "{error}");
+        finish(client, server).await;
+    }
+
+    #[test]
+    fn the_map_keeps_a_summary_on_one_line() {
+        let mut bundle = fixture();
+        bundle.endpoints[1].summary = Some(crate::bundle::Summary {
+            purpose: "Adds\n# an item".to_owned(),
+            detail: String::new(),
+        });
+        assert!(map(&bundle).contains("- `post-api-items`: Adds # an item"));
     }
 
     #[tokio::test]

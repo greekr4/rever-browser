@@ -491,6 +491,17 @@ fn json_object(text: &str) -> Option<Record<Box<RawValue>>> {
     serde_json::from_str(text).ok().map(js_key_order)
 }
 
+/// The kind of a JSON body field: the type the capture held, whatever its text reads
+/// as. A quoted `"7"` is a string and every JSON number is an int flag. A null, an
+/// object or an array is a string flag, as its empty text always was.
+fn json_kind(raw: &RawValue) -> CliParamKind {
+    match raw.get().as_bytes().first() {
+        Some(b't' | b'f') => CliParamKind::Bool,
+        Some(b'-' | b'0'..=b'9') => CliParamKind::Int,
+        _ => CliParamKind::String,
+    }
+}
+
 /// `String(value)` for a JSON scalar. None for null, objects and arrays.
 fn json_scalar_text(raw: &RawValue) -> Option<String> {
     let text = raw.get();
@@ -710,12 +721,25 @@ fn add_fields<K: AsRef<str>, V: AsRef<str>>(
     target: &mut Record<CliParamKind>,
     fields: impl IntoIterator<Item = (K, V)>,
 ) {
-    for (key, value) in fields {
+    add_kinds(
+        target,
+        fields
+            .into_iter()
+            .map(|(key, value)| (key, param_kind(value.as_ref()))),
+    );
+}
+
+/// Adds each field `target` lacks at the kind given. A field it has keeps its kind.
+fn add_kinds<K: AsRef<str>>(
+    target: &mut Record<CliParamKind>,
+    fields: impl IntoIterator<Item = (K, CliParamKind)>,
+) {
+    for (key, kind) in fields {
         let key = key.as_ref();
         if key.is_empty() || secret_field(key) || target.contains_key(key) {
             continue;
         }
-        target.insert(key.to_owned(), param_kind(value.as_ref()));
+        target.insert(key.to_owned(), kind);
     }
 }
 
@@ -737,8 +761,9 @@ fn effect_for(method: &str, template: &str, name: &str, raw: &str) -> CliEffect 
 /// The fields of a captured request body.
 enum PostBody {
     Form(Vec<(String, String)>),
-    /// Top-level entries of a JSON object. A null, object or array value is None.
-    Json(Vec<(String, Option<String>)>),
+    /// Top-level entries of a JSON object: the text of each value (None for a null,
+    /// an object or an array) and the kind its JSON type gives.
+    Json(Vec<(String, Option<String>, CliParamKind)>),
     /// Empty, or a body that is not a field map.
     Other,
 }
@@ -767,7 +792,7 @@ fn read_post(post: &str, headers: Option<&Record<String>>) -> PostBody {
         Some(entries) => PostBody::Json(
             entries
                 .iter()
-                .map(|(key, raw)| (key.clone(), json_scalar_text(raw)))
+                .map(|(key, raw)| (key.clone(), json_scalar_text(raw), json_kind(raw)))
                 .collect(),
         ),
         None => PostBody::Other,
@@ -803,11 +828,9 @@ fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url) {
     cluster.raw_for_effect.push_str(post);
     match read_post(post, headers) {
         PostBody::Form(pairs) => add_fields(&mut cluster.form_body, pairs),
-        PostBody::Json(entries) => add_fields(
+        PostBody::Json(entries) => add_kinds(
             &mut cluster.json_body,
-            entries
-                .into_iter()
-                .map(|(key, value)| (key, value.unwrap_or_default())),
+            entries.into_iter().map(|(key, _, kind)| (key, kind)),
         ),
         // A body that is not a field map stays out of the flags.
         PostBody::Other => {}
@@ -1098,7 +1121,7 @@ pub fn captured_flag_values(command: &CliCommand, calls: &[CapturedFlagSource]) 
                 }
             }
             PostBody::Json(entries) => {
-                for (key, value) in entries {
+                for (key, value, _) in entries {
                     if let Some(value) = value {
                         take(&key, &value);
                     }
@@ -1283,9 +1306,10 @@ fn set_pair(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
 
 /// One field of a JSON body, at the type its kind says. The TypeScript sends every
 /// flag as a string, and an API that checks types answers 400 to a number in quotes.
-/// So an int flag that reads as an integer goes out as a number and a bool flag as
-/// `true` or `false`. Text that does not read as its kind goes out as it was. `007`
-/// stays a string that way, since JSON has no such number.
+/// The kind of a JSON field is the type the capture held, so an int flag goes out as
+/// the JSON number its text writes (a decimal too) and a bool flag as `true` or
+/// `false`. Text that does not read as its kind goes out as it was. `007` stays a
+/// string that way, since JSON has no such number.
 fn json_field(kind: CliParamKind, text: &str) -> Value {
     match kind {
         CliParamKind::String => Value::String(text.to_owned()),
@@ -1294,22 +1318,12 @@ fn json_field(kind: CliParamKind, text: &str) -> Value {
             "false" => Value::Bool(false),
             _ => Value::String(text.to_owned()),
         },
-        CliParamKind::Int => json_integer(text).map_or_else(
-            || Value::String(text.to_owned()),
-            |number| Value::Number(number.into()),
-        ),
+        CliParamKind::Int => match serde_json::from_str::<serde_json::Number>(text) {
+            // The JSON reader skips spaces around a number, and a flag with them is text.
+            Ok(number) if text.trim() == text => Value::Number(number),
+            _ => Value::String(text.to_owned()),
+        },
     }
-}
-
-/// The integer `text` writes as JSON: digits with a leading minus, no leading
-/// zero, and inside `i64`.
-fn json_integer(text: &str) -> Option<i64> {
-    let digits = text.strip_prefix('-').unwrap_or(text);
-    let zero_padded = digits.len() > 1 && digits.starts_with('0');
-    if digits.is_empty() || zero_padded || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
 }
 
 /// Err is `missing <flag>`, or the message of the error the TypeScript throws
@@ -2453,16 +2467,59 @@ mod tests {
             keys(json),
             ["0", "1", "i", "big", "f", "t", "st", "nul", "o", "k"]
         );
-        // String(5.0) is "5" and String(1e3) is "1000", but String(1e21) is "1e+21".
+        // A JSON body field keeps the type the capture held: every number is a number
+        // and a quoted "true" is a string.
         assert_eq!(kind(json, "i"), Some(CliParamKind::Int));
         assert_eq!(kind(json, "k"), Some(CliParamKind::Int));
-        assert_eq!(kind(json, "big"), Some(CliParamKind::String));
-        assert_eq!(kind(json, "f"), Some(CliParamKind::String));
+        assert_eq!(kind(json, "big"), Some(CliParamKind::Int));
+        assert_eq!(kind(json, "f"), Some(CliParamKind::Int));
         assert_eq!(kind(json, "t"), Some(CliParamKind::Bool));
-        assert_eq!(kind(json, "st"), Some(CliParamKind::Bool));
+        assert_eq!(kind(json, "st"), Some(CliParamKind::String));
         assert_eq!(kind(json, "nul"), Some(CliParamKind::String));
         assert_eq!(kind(json, "o"), Some(CliParamKind::String));
         assert!(json.values().all(|param| !param.required));
+    }
+
+    #[test]
+    fn json_body_flag_keeps_the_captured_type_so_a_quoted_number_stays_a_string() {
+        let data = compile(&[post(
+            "k",
+            "https://t.example/k",
+            r#"{"zip":"01234","count":7,"done":true,"id":"42"}"#,
+        )]);
+        let json = json_fields(&data.commands[0]).expect("json body");
+        let kinds: Vec<(&str, CliParamKind)> = json
+            .iter()
+            .map(|(name, param)| (name.as_str(), param.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("zip", CliParamKind::String),
+                ("count", CliParamKind::Int),
+                ("done", CliParamKind::Bool),
+                ("id", CliParamKind::String),
+            ]
+        );
+    }
+
+    #[test]
+    fn compiled_json_body_round_trips_the_captured_types_through_the_request() {
+        let data = compile(&[post(
+            "k",
+            "https://t.example/k",
+            r#"{"zip":"01234","count":7,"done":true}"#,
+        )]);
+        let built = build_cli_request(
+            "https://t.example",
+            &data.commands[0],
+            &strings([("zip", "01234"), ("count", "7"), ("done", "true")]),
+        )
+        .expect("builds");
+        assert_eq!(
+            built.body.as_deref(),
+            Some(r#"{"zip":"01234","count":7,"done":true}"#)
+        );
     }
 
     #[test]
@@ -2986,11 +3043,12 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     )]
     #[case::zero(CliParamKind::Int, "0", r#"{"f":0}"#)]
     #[case::zero_padded(CliParamKind::Int, "007", r#"{"f":"007"}"#)]
-    #[case::decimal(CliParamKind::Int, "2.5", r#"{"f":"2.5"}"#)]
-    #[case::too_large(
+    // An int flag is a field the capture held as a JSON number, so any JSON number goes.
+    #[case::decimal(CliParamKind::Int, "2.5", r#"{"f":2.5}"#)]
+    #[case::past_i64(
         CliParamKind::Int,
         "9223372036854775808",
-        r#"{"f":"9223372036854775808"}"#
+        r#"{"f":9223372036854775808}"#
     )]
     #[case::padded_with_space(CliParamKind::Int, " 2", r#"{"f":" 2"}"#)]
     #[case::plus_sign(CliParamKind::Int, "+5", r#"{"f":"+5"}"#)]
