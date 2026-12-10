@@ -1226,6 +1226,18 @@ pub(crate) struct Browser {
     pub redteam_cli_env: Vec<(&'static str, String)>,
     /// A one-line reason the last Start did not start (a locale key).
     pub redteam_notice: Option<&'static str>,
+    /// What the next scan is for: the dialog's Purpose row.
+    pub redteam_purpose: crate::scan::ScanPurpose,
+    /// While an API scan holds the write fence: the scope it replaced, put back at
+    /// the end.
+    pub scan_fence: Option<Vec<String>>,
+    /// The API scan's export carries the user's sign-in (`secrets.json`).
+    pub scan_sign_in: bool,
+    /// What the last export of the API scan did, shown under its buttons.
+    pub scan_export_notice: Option<String>,
+    /// The MCP export of the finished API scan, once it was written: its report
+    /// shows the attach command.
+    pub scan_mcp: Option<rever_scan_report::McpInfo>,
     /// The scan dialog's model chip.
     pub scan_model_picker: Entity<ModelPicker>,
     /// The running (or just-finished) scan orchestrator, when there is one.
@@ -2351,6 +2363,11 @@ impl Browser {
             redteam_agent: AcpAgentId::ClaudeCode,
             redteam_cli_env: Vec::new(),
             redteam_notice: None,
+            redteam_purpose: crate::scan::ScanPurpose::default(),
+            scan_fence: None,
+            scan_sign_in: false,
+            scan_export_notice: None,
+            scan_mcp: None,
             model_store,
             chat_agent,
             chat_model,

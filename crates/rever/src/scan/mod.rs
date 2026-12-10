@@ -82,6 +82,95 @@ const PROBE_CAP: usize = 30;
 const AUTH_DEADLINE: Duration = Duration::from_secs(3 * 60);
 const ALT_TENANT_DEADLINE: Duration = Duration::from_secs(3 * 60);
 const DISCOVERY_DEADLINE: Duration = Duration::from_secs(5 * 60);
+/// An API scan's tabs are watched at least this long after the last one opened.
+const QUIET_MIN: Duration = Duration::from_secs(3);
+/// How long the call count has to stay the same before the tabs count as quiet.
+const QUIET_STILL: Duration = Duration::from_secs(2);
+/// The longest an API scan watches its tabs after the last one opened.
+const QUIET_CAP: Duration = Duration::from_secs(30);
+
+/// What a scan is for. Both share the dialog, the phase machine and the tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScanPurpose {
+    /// Find vulnerabilities: model workers per page, probes, escalation.
+    #[default]
+    RedTeam,
+    /// Map the API the pages call. No model session: the pages open as tabs and the
+    /// scan ends when their traffic goes quiet.
+    ApiScan,
+}
+
+/// Whether an API scan of `target` holds writes back while it runs. A public host
+/// does. A loopback or lab host does not, and neither does a private address: the
+/// IP guard under the same fence would answer every request to it with a 204.
+/// shortcut: only an IP literal, a name with no dot and the local suffixes count as
+/// private. A public-looking name that resolves to a private address still gets the
+/// fence; resolve the name first if LAN targets with real names show up.
+pub fn holds_write_fence(target: &str) -> bool {
+    let address = rever_core::address::normalize_address(target);
+    if is_loopback_host(&address) || rever_scope::fence::is_lab_host(&address) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(&address) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => !rever_scope::ip_guard::is_forbidden_ip(ip.into()),
+        Some(url::Host::Ipv6(ip)) => !rever_scope::ip_guard::is_forbidden_ip(ip.into()),
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            let local = [".local", ".lan", ".internal", ".home.arpa", ".localhost"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix));
+            name.contains('.') && !local
+        }
+        None => false,
+    }
+}
+
+/// When an API scan's tabs are done: the traffic they make has gone quiet.
+#[derive(Clone, Copy, Debug)]
+struct Quiet {
+    /// When the last tab opened.
+    since: Instant,
+    /// The call count seen last, and when it last changed.
+    calls: usize,
+    changed: Instant,
+}
+
+impl Quiet {
+    fn new(at: Instant) -> Self {
+        Self {
+            since: at,
+            calls: 0,
+            changed: at,
+        }
+    }
+
+    /// Another tab opened: the watch starts again from it.
+    fn restart(&mut self, at: Instant) {
+        self.since = at;
+        self.changed = at;
+    }
+
+    /// Whether the tabs are done at `now`, with `calls` API calls counted so far.
+    /// `waiting` is true while a tab has not opened yet. Done when every tab is open,
+    /// the last one opened [`QUIET_MIN`] ago and the count stood still for
+    /// [`QUIET_STILL`]. Or when the last tab opened [`QUIET_CAP`] ago, whatever else.
+    fn settled(&mut self, now: Instant, calls: usize, waiting: bool) -> bool {
+        if calls != self.calls {
+            self.calls = calls;
+            self.changed = now;
+        }
+        let open_for = now.saturating_duration_since(self.since);
+        if open_for >= QUIET_CAP {
+            return true;
+        }
+        !waiting
+            && open_for >= QUIET_MIN
+            && now.saturating_duration_since(self.changed) >= QUIET_STILL
+    }
+}
 
 // ── Orchestrator ─────────────────────────────────────────────────────────────
 
@@ -299,6 +388,8 @@ impl Turn {
 
 #[derive(Debug, PartialEq)]
 enum Phase {
+    /// The API scan's first phase: open the target, then read its links.
+    ApiDiscover,
     Auth,
     /// The attacker tenant for BOLA cross-checks (redteam only, authed).
     AltTenant,
@@ -333,9 +424,13 @@ pub enum ScanAction {
     PersistFindings(Vec<MachineFinding>),
     /// The scan finished; close the tabs it opened for its pages.
     CloseScanTabs,
+    /// Read the links of the page in this tab (its index in `browser_tabs`) and hand
+    /// them back with [`ScanRun::set_links`]. An API scan finds its pages this way.
+    CollectLinks(usize),
 }
 
 pub struct ScanRun {
+    purpose: ScanPurpose,
     target: String,
     pages: u32,
     /// "readonly" | "probe" | "full" (full = the original "redteam").
@@ -392,6 +487,12 @@ pub struct ScanRun {
     pub tabs: Vec<ScanTab>,
     started: std::time::Instant,
     stop: bool,
+    /// The API scan asked the app for the target's links.
+    links_asked: bool,
+    /// The API scan has its pages: the next pump opens their tabs.
+    links_set: bool,
+    /// When the API scan's tabs count as done.
+    quiet: Option<Quiet>,
 }
 
 /// How the orchestrator spawns sessions: (prompt, label) → a live session.
@@ -412,6 +513,7 @@ impl ScanRun {
     pub fn new(target: &str, pages: u32, intensity: &str) -> Self {
         let aggressive = is_loopback_host(target);
         Self {
+            purpose: ScanPurpose::RedTeam,
             target: target.trim().to_owned(),
             pages,
             intensity: intensity.to_owned(),
@@ -442,7 +544,62 @@ impl ScanRun {
             tabs: Vec::new(),
             started: std::time::Instant::now(),
             stop: false,
+            links_asked: false,
+            links_set: false,
+            quiet: None,
         }
+    }
+
+    /// An API scan: read only, no model session. It opens the target, reads its
+    /// links, opens up to `pages` pages of the site as tabs and ends when their
+    /// traffic goes quiet. Probes and escalation never open on the "readonly" level.
+    pub fn api_scan(target: &str, pages: u32) -> Self {
+        Self {
+            purpose: ScanPurpose::ApiScan,
+            phase: Phase::ApiDiscover,
+            ..Self::new(target, pages, "readonly")
+        }
+    }
+
+    pub fn purpose(&self) -> ScanPurpose {
+        self.purpose
+    }
+
+    /// Whether this scan holds writes back while it runs: an API scan of a public host.
+    pub fn holds_fence(&self) -> bool {
+        self.purpose == ScanPurpose::ApiScan && holds_write_fence(&self.target)
+    }
+
+    /// The API endpoints of the target's site the scan saw so far.
+    pub fn site_endpoints(&self) -> usize {
+        let site = rever_analysis::endpoints::site_of(&rever_core::address::normalize_address(
+            &self.target,
+        ));
+        self.endpoints
+            .sorted()
+            .iter()
+            .filter(|ep| site.is_some() && rever_analysis::endpoints::site_of(&ep.origin) == site)
+            .count()
+    }
+
+    /// The API scan's pages, as the app read the target's links: a JSON array of URLs
+    /// somewhere in `text`. The target comes first and keeps its tab. Pages of other
+    /// sites and files are left out, and at most `pages` are kept. Text with no
+    /// array leaves the target alone.
+    pub fn set_links(&mut self, text: &str) {
+        if self.phase != Phase::ApiDiscover || self.links_set {
+            return;
+        }
+        let site = scope_key(&self.target).unwrap_or_default();
+        let mut links = vec![self.target.clone()];
+        links.extend(
+            parse_links(text, &site, self.pages as usize + 1)
+                .into_iter()
+                .filter(|link| *link != self.target),
+        );
+        links.truncate((self.pages as usize).max(1));
+        self.links = links;
+        self.links_set = true;
     }
 
     pub fn running(&self) -> bool {
@@ -471,8 +628,12 @@ impl ScanRun {
 
     /// The target is not a loopback/lab host, so the safety fence held the active
     /// exploit probes off. A run like this finding nothing is "fenced", not clean.
+    /// An API scan is fenced when it holds writes back.
     pub fn fenced(&self) -> bool {
-        !self.aggressive
+        match self.purpose {
+            ScanPurpose::RedTeam => !self.aggressive,
+            ScanPurpose::ApiScan => self.holds_fence(),
+        }
     }
 
     pub fn stop(&mut self) {
@@ -509,11 +670,21 @@ impl ScanRun {
         match tab {
             Some(tab) => {
                 self.tab_of.insert(url.to_owned(), tab);
+                if self.purpose == ScanPurpose::ApiScan {
+                    self.mark_tile(url, TabStatus::Inspecting, 0);
+                    if let Some(quiet) = self.quiet.as_mut() {
+                        quiet.restart(Instant::now());
+                    }
+                }
             }
             None => {
                 self.queue.retain(|job| job.url != url);
                 self.mark_tile(url, TabStatus::Failed, 0);
                 self.unanswered("open tab", Some(format!("{url}: the tab was not opened")));
+                // Without the target's tab an API scan has no page to read links from.
+                if self.phase == Phase::ApiDiscover {
+                    self.start_report();
+                }
             }
         }
     }
@@ -821,6 +992,11 @@ impl ScanRun {
             return actions;
         }
 
+        if self.phase == Phase::ApiDiscover {
+            self.pump_api_discover(&mut actions);
+            return actions;
+        }
+
         // 3. The very first pump starts the auth bootstrap.
         if self.phase == Phase::Auth && self.turn.is_none() && self.pool.is_empty() {
             if self.fenced() {
@@ -933,6 +1109,12 @@ impl ScanRun {
                     actions.push(ScanAction::AddScopeHosts(hosts));
                 }
                 self.enter_workers(spawn, captured, &mut actions);
+            }
+            Phase::Workers if self.purpose == ScanPurpose::ApiScan => {
+                let calls = self.endpoints.sorted().iter().map(|ep| ep.count).sum();
+                if self.api_settled(Instant::now(), calls) {
+                    self.start_report();
+                }
             }
             Phase::Workers => {
                 self.pump_pool(spawn, captured);
@@ -1143,6 +1325,90 @@ impl ScanRun {
         }
     }
 
+    /// The API scan before its pages: open the target, ask for its links once the tab
+    /// is open, then open the other pages and watch them.
+    fn pump_api_discover(&mut self, actions: &mut Vec<ScanAction>) {
+        if self.opened.is_empty() {
+            let lang = Lang::detect();
+            self.log(
+                LineKind::Phase,
+                lang.t(if self.holds_fence() {
+                    "scan.log.writesHeld"
+                } else {
+                    "scan.log.writesLocal"
+                }),
+                None,
+            );
+            self.log(
+                LineKind::Phase,
+                format!("API discovery: {}", self.target),
+                None,
+            );
+            self.trace("phase api-discover");
+            let target = self.target.clone();
+            actions.push(ScanAction::OpenTab(target.clone()));
+            self.opened.push(target.clone());
+            self.tabs.push(ScanTab {
+                url: target,
+                status: TabStatus::Opening,
+                findings: 0,
+            });
+            return;
+        }
+        if self.links_set {
+            self.enter_api_workers(actions);
+            return;
+        }
+        if !self.links_asked
+            && let Some(&tab) = self.tab_of.get(&self.target)
+        {
+            self.links_asked = true;
+            actions.push(ScanAction::CollectLinks(tab));
+        }
+    }
+
+    /// Open a tab for every page but the target, which has one, and watch them all.
+    fn enter_api_workers(&mut self, actions: &mut Vec<ScanAction>) {
+        for url in self.links.iter().skip(1).cloned().collect::<Vec<_>>() {
+            actions.push(ScanAction::OpenTab(url.clone()));
+            self.opened.push(url.clone());
+            self.tabs.push(ScanTab {
+                url,
+                status: TabStatus::Opening,
+                findings: 0,
+            });
+        }
+        self.log(
+            LineKind::Phase,
+            format!("Watching the traffic of {} tab(s)", self.links.len()),
+            None,
+        );
+        self.trace("phase workers");
+        self.quiet = Some(Quiet::new(Instant::now()));
+        self.phase = Phase::Workers;
+    }
+
+    /// Whether the API scan's tabs are done at `now`, with `calls` API calls counted.
+    /// The tabs that opened are marked done when they are.
+    fn api_settled(&mut self, now: Instant, calls: usize) -> bool {
+        let waiting = self
+            .tabs
+            .iter()
+            .any(|tile| tile.status == TabStatus::Opening);
+        let Some(quiet) = self.quiet.as_mut() else {
+            return false;
+        };
+        if !quiet.settled(now, calls, waiting) {
+            return false;
+        }
+        for tile in &mut self.tabs {
+            if tile.status == TabStatus::Inspecting {
+                tile.status = TabStatus::Done;
+            }
+        }
+        true
+    }
+
     /// Update one tile of the tab grid (no-op for unknown URLs).
     fn mark_tile(&mut self, url: &str, status: TabStatus, findings: u32) {
         if let Some(tile) = self.tabs.iter_mut().find(|tile| tile.url == url) {
@@ -1311,11 +1577,13 @@ impl ScanRun {
                 } else {
                     String::new()
                 };
-                self.log(
-                    LineKind::Phase,
-                    format!("Done: {} finding(s){warnings}", self.findings),
-                    None,
-                );
+                let done = match self.purpose {
+                    ScanPurpose::RedTeam => format!("Done: {} finding(s){warnings}", self.findings),
+                    ScanPurpose::ApiScan => {
+                        format!("Done: {} endpoint(s){warnings}", self.site_endpoints())
+                    }
+                };
+                self.log(LineKind::Phase, done, None);
                 self.trace(format!(
                     "done findings={} warnings={}",
                     self.findings, self.warnings
@@ -3729,5 +3997,241 @@ mod tests {
         assert!(scan.queue.is_empty());
         assert_eq!(scan.tabs[0].status, TabStatus::Failed);
         assert_eq!(scan.warnings, 1);
+    }
+}
+
+#[cfg(test)]
+mod api_scan_tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    const TARGET: &str = "https://shop.example.test/";
+
+    /// Pumps `scan` with a spawner that counts the sessions it was asked for and
+    /// starts none.
+    fn pump(scan: &mut ScanRun, spawned: &mut usize) -> Vec<ScanAction> {
+        let mut spawn = |_: &str| -> Result<AgentSession, String> {
+            *spawned += 1;
+            Err("no session in a test".to_owned())
+        };
+        scan.pump(&mut spawn, &[])
+    }
+
+    /// An API scan whose target tab is open at index 3 and whose links were asked for.
+    fn asked_for_links() -> ScanRun {
+        let mut scan = ScanRun::api_scan(TARGET, 4);
+        let mut spawned = 0;
+        pump(&mut scan, &mut spawned);
+        scan.tab_opened(TARGET, Some(3));
+        pump(&mut scan, &mut spawned);
+        scan
+    }
+
+    #[test]
+    fn a_red_team_scan_keeps_its_purpose() {
+        assert_eq!(
+            ScanRun::new(TARGET, 5, "full").purpose(),
+            ScanPurpose::RedTeam
+        );
+    }
+
+    #[test]
+    fn an_api_scan_is_read_only() {
+        let scan = ScanRun::api_scan(TARGET, 5);
+        assert_eq!(
+            (scan.purpose(), scan.intensity()),
+            (ScanPurpose::ApiScan, "readonly")
+        );
+    }
+
+    #[test]
+    fn an_api_scan_starts_by_opening_the_target_tab() {
+        let mut scan = ScanRun::api_scan(TARGET, 5);
+        let mut spawned = 0;
+        assert_eq!(
+            pump(&mut scan, &mut spawned),
+            [ScanAction::OpenTab(TARGET.to_owned())]
+        );
+    }
+
+    #[test]
+    fn an_api_scan_asks_for_the_links_once_the_target_tab_is_open() {
+        let mut scan = ScanRun::api_scan(TARGET, 5);
+        let mut spawned = 0;
+        pump(&mut scan, &mut spawned);
+        let before = pump(&mut scan, &mut spawned);
+        scan.tab_opened(TARGET, Some(3));
+        let asked = pump(&mut scan, &mut spawned);
+        let again = pump(&mut scan, &mut spawned);
+        assert_eq!(
+            (before, asked, again),
+            (vec![], vec![ScanAction::CollectLinks(3)], vec![])
+        );
+    }
+
+    #[test]
+    fn links_open_the_pages_of_the_site_but_not_the_target_again() {
+        let mut scan = asked_for_links();
+        scan.set_links(
+            r#"["https://shop.example.test/","https://shop.example.test/cart","https://other.test/x","https://shop.example.test/logo.png","https://shop.example.test/me"]"#,
+        );
+        let mut spawned = 0;
+        assert_eq!(
+            pump(&mut scan, &mut spawned),
+            [
+                ScanAction::OpenTab("https://shop.example.test/cart".to_owned()),
+                ScanAction::OpenTab("https://shop.example.test/me".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn links_are_cut_to_the_page_budget_with_the_target_first() {
+        let mut scan = ScanRun::api_scan(TARGET, 2);
+        scan.set_links(r#"["https://shop.example.test/a","https://shop.example.test/b"]"#);
+        assert_eq!(
+            scan.links,
+            [TARGET.to_owned(), "https://shop.example.test/a".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_page_with_no_links_leaves_the_target_alone() {
+        let mut scan = asked_for_links();
+        scan.set_links("");
+        let mut spawned = 0;
+        let opened = pump(&mut scan, &mut spawned);
+        assert_eq!(
+            (opened, scan.links.clone()),
+            (vec![], vec![TARGET.to_owned()])
+        );
+    }
+
+    #[test]
+    fn an_api_scan_never_starts_a_session() {
+        let mut scan = asked_for_links();
+        scan.set_links(r#"["https://shop.example.test/cart"]"#);
+        let mut spawned = 0;
+        pump(&mut scan, &mut spawned);
+        scan.tab_opened("https://shop.example.test/cart", Some(4));
+        for _ in 0..3 {
+            pump(&mut scan, &mut spawned);
+        }
+        assert_eq!(spawned, 0);
+    }
+
+    #[test]
+    fn an_api_scan_goes_to_its_report_when_the_traffic_settles() {
+        let mut scan = asked_for_links();
+        scan.set_links("");
+        let mut spawned = 0;
+        pump(&mut scan, &mut spawned);
+        let settled = scan.api_settled(Instant::now() + QUIET_CAP, 0);
+        scan.start_report();
+        assert_eq!(
+            (settled, pump(&mut scan, &mut spawned), scan.tabs[0].status),
+            (true, vec![ScanAction::ExportReport], TabStatus::Done)
+        );
+    }
+
+    #[test]
+    fn an_api_scan_whose_target_tab_fails_goes_to_its_report() {
+        let mut scan = ScanRun::api_scan(TARGET, 5);
+        let mut spawned = 0;
+        pump(&mut scan, &mut spawned);
+        scan.tab_opened(TARGET, None);
+        assert_eq!(pump(&mut scan, &mut spawned), [ScanAction::ExportReport]);
+    }
+
+    #[test]
+    fn a_stopped_api_scan_writes_its_report() {
+        let mut scan = asked_for_links();
+        scan.stop();
+        let mut spawned = 0;
+        pump(&mut scan, &mut spawned);
+        assert_eq!(pump(&mut scan, &mut spawned), [ScanAction::ExportReport]);
+    }
+
+    mod quiet {
+        use super::*;
+
+        fn after(start: Instant, millis: u64) -> Instant {
+            start + Duration::from_millis(millis)
+        }
+
+        #[test]
+        fn is_not_settled_before_three_seconds() {
+            let start = Instant::now();
+            let mut quiet = Quiet::new(start);
+            assert!(!quiet.settled(after(start, 2_900), 0, false));
+        }
+
+        #[test]
+        fn is_settled_after_three_seconds_of_still_traffic() {
+            let start = Instant::now();
+            let mut quiet = Quiet::new(start);
+            quiet.settled(after(start, 500), 4, false);
+            assert!(quiet.settled(after(start, 3_000), 4, false));
+        }
+
+        #[test]
+        fn new_calls_start_the_two_quiet_seconds_again() {
+            let start = Instant::now();
+            let mut quiet = Quiet::new(start);
+            quiet.settled(after(start, 2_500), 4, false);
+            let early = quiet.settled(after(start, 4_000), 4, false);
+            let late = quiet.settled(after(start, 4_500), 4, false);
+            assert_eq!((early, late), (false, true));
+        }
+
+        #[test]
+        fn a_tab_that_has_not_opened_holds_it_until_the_cap() {
+            let start = Instant::now();
+            let mut quiet = Quiet::new(start);
+            let held = quiet.settled(after(start, 10_000), 0, true);
+            let capped = quiet.settled(after(start, 30_000), 0, true);
+            assert_eq!((held, capped), (false, true));
+        }
+
+        #[test]
+        fn traffic_that_never_stops_ends_at_the_cap() {
+            let start = Instant::now();
+            let mut quiet = Quiet::new(start);
+            let mut settled = Vec::new();
+            for (step, millis) in [(1, 29_000), (2, 29_900), (3, 30_000)] {
+                settled.push(quiet.settled(after(start, millis), step, false));
+            }
+            assert_eq!(settled, [false, false, true]);
+        }
+
+        #[test]
+        fn a_tab_that_opens_later_starts_the_cap_again() {
+            let start = Instant::now();
+            let mut quiet = Quiet::new(start);
+            quiet.restart(after(start, 20_000));
+            let held = quiet.settled(after(start, 31_000), 0, true);
+            let capped = quiet.settled(after(start, 50_000), 0, true);
+            assert_eq!((held, capped), (false, true));
+        }
+    }
+
+    #[rstest]
+    #[case::public_host("https://shop.example.com/", true)]
+    #[case::public_ip("http://93.184.216.34/", true)]
+    #[case::no_scheme("shop.example.com", true)]
+    #[case::loopback_ip("http://127.0.0.1:8080/", false)]
+    #[case::localhost("http://localhost:3000/", false)]
+    #[case::lan_ip("http://192.168.0.5:3000/", false)]
+    #[case::private_ten("http://10.1.2.3/", false)]
+    #[case::single_label("http://intranet/", false)]
+    #[case::mdns_name("http://printer.local/", false)]
+    fn the_write_fence_is_held_for_a_public_host_only(#[case] target: &str, #[case] held: bool) {
+        assert_eq!(holds_write_fence(target), held);
+    }
+
+    #[test]
+    fn a_red_team_scan_never_holds_the_write_fence() {
+        assert!(!ScanRun::new("https://shop.example.com/", 5, "full").holds_fence());
     }
 }
