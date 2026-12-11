@@ -1806,6 +1806,43 @@ mod tests {
         assert!(tabs[1].calls().iter().all(|c| !c.contains("setValue")));
     }
 
+    /// The four buttons the two workers of 2026-12-11 pressed in the same order.
+    fn four_button_page() -> Value {
+        let names = ["Weekly digest", "Lookup", "Basket", "Archive"];
+        let mut nodes = vec![json!({
+            "nodeId": "1",
+            "role": { "value": "RootWebArea" },
+            "name": { "value": "Harness" },
+            "childIds": ["2", "3", "4", "5"]
+        })];
+        for (at, name) in names.iter().enumerate() {
+            nodes.push(json!({
+                "nodeId": (at + 2).to_string(),
+                "role": { "value": "button" },
+                "name": { "value": name },
+                "backendDOMNodeId": 10 + at
+            }));
+        }
+        json!({ "meta": { "url": "http://127.0.0.1:8120/", "title": "Harness" }, "nodes": nodes })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_workers_replaying_the_same_presses_press_each_button_once() {
+        let (tabs, ctx) = same_page_tabs();
+        for tab in &tabs {
+            *tab.capture.lock().unwrap() = Some(four_button_page());
+        }
+        ctx.state::<ExploreShare>().start();
+        snapshot_both(&ctx).await;
+        for r in ["r1", "r2", "r3", "r4"] {
+            let _ = tokio::join!(
+                call(&BrowserClick, &ctx, json!({ "ref": r, "tab": 1 })),
+                call(&BrowserClick, &ctx, json!({ "ref": r, "tab": 2 })),
+            );
+        }
+        assert_eq!(clicks(&tabs[0]) + clicks(&tabs[1]), 4);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_active_tab_path_ignores_a_running_share() {
         let (browser, ctx) = context(FakeBrowser::new());
