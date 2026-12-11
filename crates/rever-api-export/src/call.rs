@@ -74,11 +74,6 @@ pub enum CallError {
     /// The request builder refused the command, with its own message.
     #[error("{0}")]
     Refused(String),
-    /// The site, then the variables to set.
-    #[error(
-        "No sign-in for {0}. Set {1} in the environment or export the bundle again with your sign-in included."
-    )]
-    NoSignIn(String, String),
     /// The request was not answered. A read can be sent again.
     #[error("{0}")]
     SendFailed(String),
@@ -97,7 +92,8 @@ pub enum Credentials {
     None,
     /// A credential header and its value.
     Headers(Record<String>),
-    /// `auth.mode` is `env` and a variable is not set: their names.
+    /// `auth.mode` is `env` and a variable is not set: their names, for the hint a
+    /// 401 or a 403 gives. A call then goes without a sign-in.
     Missing(Vec<String>),
 }
 
@@ -181,7 +177,7 @@ impl Runner {
             };
             headers.push(("content-type".to_owned(), content_type.to_owned()));
         }
-        headers.extend(self.sign_in(command)?);
+        headers.extend(self.sign_in(command));
         Ok(Request {
             url: built.url,
             method: built.method,
@@ -206,22 +202,19 @@ impl Runner {
     }
 
     /// The sign-in of a request to `command`: every credential and the session
-    /// headers the command lists.
-    fn sign_in(&self, command: &CliCommand) -> Result<Vec<(String, String)>, CallError> {
-        Ok(match &self.credentials {
-            Credentials::None => Vec::new(),
+    /// headers the command lists. Without a sign-in the call still goes: the call
+    /// that signs in has none yet, a call behind none needs none, and the site
+    /// answers the others with a 401 that names what to set. Half a sign-in is
+    /// none, so a variable that is not set keeps the others home too.
+    fn sign_in(&self, command: &CliCommand) -> Vec<(String, String)> {
+        match &self.credentials {
+            Credentials::None | Credentials::Missing(_) => Vec::new(),
             Credentials::Headers(found) => found
                 .iter()
                 .filter(|(name, _)| !session_header(name) || command.session_headers.contains(name))
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect(),
-            Credentials::Missing(variables) => {
-                return Err(CallError::NoSignIn(
-                    self.bundle.title.clone(),
-                    variables.join(" and "),
-                ));
-            }
-        })
+        }
     }
 }
 
@@ -1020,7 +1013,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn an_env_sign_in_that_is_not_set_names_the_variable_and_sends_nothing() {
+        async fn an_env_sign_in_that_is_not_set_sends_the_call_without_one() {
             let credentials = Credentials::load(&fixture().auth, Path::new("."), |variable| {
                 (variable == "REVER_API_COOKIE").then(|| "sid=abc".to_owned())
             })
@@ -1029,16 +1022,24 @@ mod tests {
                 credentials,
                 Credentials::Missing(["REVER_API_AUTHORIZATION".to_owned()].into())
             );
+            // The call that signs in has no sign-in yet, and a call behind none needs
+            // none. Half a sign-in is none: the cookie that is set is not sent either.
             let (runner, fake) = runner(&fixture(), credentials, ok(""));
-            let error = runner
+            runner
                 .call(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
                 .await
-                .expect_err("no sign-in");
+                .expect("the call is sent");
+            let sent = fake.sent();
             assert_eq!(
-                failure(error),
-                "No sign-in for api.shop.test. Set REVER_API_AUTHORIZATION in the environment or export the bundle again with your sign-in included."
+                (
+                    sent.len(),
+                    sent[0]
+                        .headers
+                        .iter()
+                        .any(|(name, _)| name == "cookie" || name == "authorization"),
+                ),
+                (1, false)
             );
-            assert!(fake.sent().is_empty());
         }
 
         #[tokio::test]

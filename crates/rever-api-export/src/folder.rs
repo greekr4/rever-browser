@@ -361,7 +361,7 @@ fn readme(bundle: &ApiBundle, day: &str, rever: &Path, api_json: &Path, attach: 
         AuthMode::Env => (
             not_carried,
             format!(
-                "The site sent the headers {} with its sign-in. `{API_JSON}` names one environment variable for each: {}. Set them before you call. Until they are set, every call answers that the sign-in is missing.",
+                "The site sent the headers {} with its sign-in. `{API_JSON}` names one environment variable for each: {}. Set them before you call. A call that needs the sign-in is refused with 401 or 403 until they are set.",
                 and(&headers),
                 and(&variables)
             ),
@@ -389,7 +389,7 @@ To send one, change `auth` in `{API_JSON}` and name one variable per credential 
 "auth": { "mode": "env", "env": { "cookie": "REVER_API_COOKIE" } }
 ```
 
-The server reads the variable when it starts. Until it is set, every call answers that the sign-in is missing. Claude Code hands the server the variables of the shell Claude Code was started from, or the ones the attach command names: add `--env REVER_API_COOKIE=<value>` right after `claude mcp add`."#
+The server reads the variable when it starts. A call that needs the sign-in is refused with 401 or 403 until it is set. Claude Code hands the server the variables of the shell Claude Code was started from, or the ones the attach command names: add `--env REVER_API_COOKIE=<value>` right after `claude mcp add`."#
                 .replace("{API_JSON}", API_JSON),
         ),
     };
@@ -753,6 +753,7 @@ mod tests {
                 "`\"writes\": false`",
                 "Set it to `true`",
                 "refused with 401 or 403",
+                "A call that needs the sign-in is refused with 401 or 403 until it is set.",
                 "\"mode\": \"env\"",
                 "REVER_API_COOKIE",
                 "--env REVER_API_COOKIE=<value>",
@@ -943,6 +944,7 @@ mod tests {
                 "The site sent the headers `cookie` and `authorization` with its sign-in.",
                 "`REVER_API_COOKIE` and `REVER_API_AUTHORIZATION`",
                 "Set them before you call.",
+                "A call that needs the sign-in is refused with 401 or 403 until they are set.",
                 "--env REVER_API_COOKIE=<value> --env REVER_API_AUTHORIZATION=<value>",
             ] {
                 assert!(
