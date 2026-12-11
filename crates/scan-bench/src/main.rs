@@ -44,7 +44,8 @@ use truth::Truth;
 const USAGE: &str = "usage: scan-bench list | run <target> [--intensity redteam|probe|readonly] \
                      [--pages N] [--label NAME] [--fake] [--app PATH] [--timeout SECS] \
                      | api <site> [flags] | export <run folder> [...] | \
-                     export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]";
+                     export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL] | \
+                     rescore <run folder> [--key <ground-truth.json>]";
 const USAGE_API: &str = "usage: scan-bench api <site> [--pages N] [--no-explore] [--instance N] \
                                         [--app PATH] [--build SHA] [--timeout SECS]";
 const USAGE_EXPORT: &str =
@@ -92,6 +93,7 @@ fn main() {
             export::options(&args[1..]).and_then(|options| export::run(&options, &root))
         }
         Some("export-score") => apiscan::export_score(&args[1..]),
+        Some("rescore") => apiscan::rescore(&args[1..]),
         _ => Err(USAGE.to_owned()),
     };
     if let Err(error) = result {

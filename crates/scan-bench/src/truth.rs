@@ -182,6 +182,32 @@ pub fn canonical_path(path: &str) -> String {
         .join("/")
 }
 
+/// Whether `path` is the endpoint an answer key's `path` names: the same segments,
+/// where a `{name}` segment of the key takes any value. Query and fragment do not
+/// count.
+pub fn endpoint_matches(template: &str, path: &str) -> bool {
+    fn strip(text: &str) -> &str {
+        text.split(['?', '#']).next().unwrap_or(text)
+    }
+    let mut template = strip(template).split('/');
+    let mut path = strip(path).split('/');
+    loop {
+        match (template.next(), path.next()) {
+            (None, None) => return true,
+            (Some(expected), Some(found)) => {
+                let any = expected
+                    .strip_prefix('{')
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    .is_some_and(|name| !name.is_empty());
+                if !any && expected != found {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// What makes two listings the same endpoint: `METHOD` and the canonical path.
 pub fn endpoint_key(method: &str, path: &str) -> String {
     let path = path.split(['?', '#']).next().unwrap_or(path);
@@ -197,7 +223,6 @@ pub fn api_load(text: &str) -> Result<ApiTruth, String> {
 /// no two rows the same endpoint.
 pub fn api_check(truth: &ApiTruth) -> Result<(), String> {
     let mut ids = std::collections::BTreeSet::new();
-    let mut keys = std::collections::BTreeSet::new();
     for endpoint in &truth.endpoints {
         if endpoint.id.trim().is_empty() {
             return Err("an endpoint has no id".to_owned());
@@ -211,7 +236,17 @@ pub fn api_check(truth: &ApiTruth) -> Result<(), String> {
                 endpoint.id
             ));
         }
-        if !keys.insert(endpoint_key(&endpoint.method, &endpoint.path)) {
+        // The same endpoint under two rows: the same template, or one a template
+        // the other fills (`/users/{id}` and `/users/7`).
+        let twice = truth.endpoints.iter().any(|other| {
+            !std::ptr::eq(other, endpoint)
+                && other.method.eq_ignore_ascii_case(&endpoint.method)
+                && (endpoint_key(&other.method, &other.path)
+                    == endpoint_key(&endpoint.method, &endpoint.path)
+                    || (endpoint_matches(&other.path, &endpoint.path)
+                        && endpoint_matches(&endpoint.path, &other.path)))
+        });
+        if twice {
             return Err(format!(
                 "{}: another row is already this endpoint",
                 endpoint.id
@@ -429,6 +464,33 @@ mod tests {
             "/a/b:c",
         ] {
             assert_eq!(canonical_path(path), path);
+        }
+    }
+
+    #[test]
+    fn a_template_takes_any_value_of_its_parameter() {
+        for (template, path, same) in [
+            ("/api/products/{sku}", "/api/products/KIT-1", true),
+            (
+                "/api/products/{sku}/reviews",
+                "/api/products/LIV-2/reviews",
+                true,
+            ),
+            ("/api/cart/items/{sku}", "/api/cart/items/KIT-2", true),
+            (
+                "/api/orders/{number}/track",
+                "/api/orders/ORD-7001/track",
+                true,
+            ),
+            ("/api/users/{id}", "/api/users/7", true),
+            ("/api/users", "/api/users?x=1#top", true),
+            ("/api/products/{sku}", "/api/products/KIT-1/reviews", false),
+            ("/api/products/{sku}/reviews", "/api/products/KIT-1", false),
+            ("/api/users/{id}", "/users/7", false),
+            ("/api/users", "/api/users/7", false),
+            ("/api/users", "/api/users/7/orders", false),
+        ] {
+            assert_eq!(endpoint_matches(template, path), same, "{template} {path}");
         }
     }
 
