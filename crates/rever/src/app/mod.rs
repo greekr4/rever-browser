@@ -3802,6 +3802,17 @@ impl Browser {
                         .map_err(|error| format!("invalid URL: {error}"));
                     let _ = answer.send(loaded);
                 }
+                Command::NavigateTab(id, url, answer) => {
+                    let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
+                    let loaded = redteam::tab_position(&ids, id).and_then(|index| {
+                        let url = Url::parse(&normalize_address(&url))
+                            .map_err(|error| format!("invalid URL: {error}"))?;
+                        self.wake_tab(index);
+                        self.engine.load(id, url);
+                        Ok(())
+                    });
+                    let _ = answer.send(loaded);
+                }
                 Command::Back(answer) => {
                     self.engine.back(tab);
                     let _ = answer.send(Ok(()));

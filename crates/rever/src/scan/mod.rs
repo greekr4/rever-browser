@@ -47,7 +47,9 @@ use checks::{MACHINE_CHECKS, checklist_for, checklist_keeping};
 use endpoints::{
     api_endpoints, capture_note, connected_hosts, merge_query_endpoints, page_key, parse_links,
 };
-use log::{finding_saved, finding_title, machine_finding, shell_summary, short_tag, tool_action};
+use log::{
+    finding_saved, finding_title, machine_finding, named_tab, shell_summary, short_tag, tool_action,
+};
 use probes::{Probe, ProbePlan, probe_candidate, probe_confirmed, probe_fired, probe_plan};
 use prompts::{
     PROBE_PROMPT, alt_tenant_prompt, auth_prompt, discovery_prompt, escalate_prompt,
@@ -1000,19 +1002,12 @@ impl ScanRun {
                 }
             }
             None if self.is_loading(url) => {
-                // The scan tab that was to load the page is gone (closed, or moved
-                // by a tab closing before it): no page goes there again. The page
-                // waits for another tab.
-                let lost: Vec<usize> = self
-                    .loading
-                    .iter()
-                    .filter(|(_, loading)| *loading == url)
-                    .map(|(&slot, _)| slot)
-                    .collect();
+                // The page did not load (a bad URL, or the app did not answer): the
+                // page is dropped and its tab takes the next page.
+                self.queue.retain(|job| job.url != url);
                 self.loading.retain(|_, loading| loading != url);
-                self.slots.retain(|slot| !lost.contains(slot));
-                self.unanswered("load tab", Some(format!("{url}: the scan tab is gone")));
-                self.drop_pages_without_a_tab();
+                self.mark_tile(url, TabStatus::Failed, 0);
+                self.unanswered("load tab", Some(format!("{url}: the page did not load")));
             }
             None => {
                 self.queue.retain(|job| job.url != url);
@@ -1027,6 +1022,22 @@ impl ScanRun {
                 }
             }
         }
+    }
+
+    /// The scan tab that was to load the page `url` is gone (closed, or moved by a
+    /// tab closing before it): no page goes there again. The page waits for another
+    /// tab.
+    pub fn tab_lost(&mut self, url: &str) {
+        let lost: Vec<usize> = self
+            .loading
+            .iter()
+            .filter(|(_, loading)| *loading == url)
+            .map(|(&slot, _)| slot)
+            .collect();
+        self.loading.retain(|_, loading| loading != url);
+        self.slots.retain(|slot| !lost.contains(slot));
+        self.unanswered("load tab", Some(format!("{url}: the scan tab is gone")));
+        self.drop_pages_without_a_tab();
     }
 
     /// With every scan tab gone and none opening, a page that has no tab will never
@@ -1299,6 +1310,25 @@ impl ScanRun {
                                 "No token count from the model. The token caps cannot see this lab scan",
                                 turn.label.clone(),
                             );
+                        }
+                    }
+                    // A worker acts on its own tab only: a browser call naming another
+                    // tab, or none (the shown tab), ends it before it acts again.
+                    // shortcut: the call that names it already ran; refusing it needs
+                    // the worker's tab on the tool path.
+                    if self.explore && !turn.done {
+                        let own = turn.url.as_ref().and_then(|url| self.tab_of.get(url));
+                        let stray = calls.iter().any(|(tool, args)| {
+                            tool.starts_with("browser_") && named_tab(args.as_ref()).as_ref() != own
+                        });
+                        if stray {
+                            self.log(
+                                LineKind::Phase,
+                                "A worker named a tab that is not its own. It stopped",
+                                turn.label.clone(),
+                            );
+                            self.cut_turn(turn, "wrong_tab");
+                            continue;
                         }
                     }
                     if self.explore {
@@ -5530,9 +5560,9 @@ mod api_scan_tests {
         }
 
         #[test]
-        fn a_tab_that_could_not_load_a_page_takes_no_more_pages() {
+        fn a_scan_tab_that_is_gone_takes_no_more_pages() {
             let mut scan = loading_page_two();
-            scan.tab_opened(&lab_page(2), None);
+            scan.tab_lost(&lab_page(2));
             let mut spawned = 0;
             let next = pump(&mut scan, &mut spawned);
             assert_eq!(
@@ -5545,8 +5575,53 @@ mod api_scan_tests {
         fn when_every_scan_tab_is_gone_the_pages_left_are_dropped() {
             let mut scan = loading_page_two();
             scan.tab_opened(&lab_page(1), None);
-            scan.tab_opened(&lab_page(2), None);
+            scan.tab_lost(&lab_page(2));
             assert_eq!(queued(&scan), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_page_that_did_not_load_leaves_its_tab_to_the_next_page() {
+            let mut scan = loading_page_two();
+            scan.tab_opened(&lab_page(2), None);
+            let mut spawned = 0;
+            let next = pump(&mut scan, &mut spawned);
+            assert_eq!(
+                (next, queued(&scan)),
+                (
+                    vec![ScanAction::LoadInTab(0, lab_page(3))],
+                    vec![lab_page(1), lab_page(3)]
+                )
+            );
+        }
+
+        /// A worker's browser call on the tab `tab`.
+        fn call_on_tab(tool: &str, tab: Value) -> Vec<AgentEvent> {
+            let args = json!({ "tab": tab, "ref": "r1" });
+            vec![
+                usage(1_000, 50),
+                AgentEvent::ToolCall(
+                    "Bash".to_owned(),
+                    json!({ "command": format!("revb call {tool} '{args}'") }),
+                ),
+            ]
+        }
+
+        #[test]
+        fn a_worker_that_names_a_tab_not_its_own_is_cut() {
+            // The target's worker has tab 0.
+            let mut scan = sharing(8);
+            let cut = [
+                ("browser_snapshot", json!(0)),
+                ("browser_click", json!(1)),
+                ("browser_navigate", Value::Null),
+                ("list_requests", Value::Null),
+            ]
+            .map(|(tool, tab)| {
+                let mut turn = live_turn(LAB);
+                scan.apply_events(&mut turn, call_on_tab(tool, tab));
+                turn.done
+            });
+            assert_eq!(cut, [false, true, true, false]);
         }
 
         #[test]
