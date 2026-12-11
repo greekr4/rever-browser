@@ -4,6 +4,9 @@
 //!   cargo run -p scan-bench -- api <site> [--pages N] [--no-explore] [--instance N]
 //!   cargo run -p scan-bench -- export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]
 //!
+//! What a run folder holds, the line it writes to the scoreboard and the answer key
+//! of a copy are described in the crate's README.
+//!
 //! `<site>` is a folder of `test-fixtures/api-scan-sites` that holds a
 //! `ground-truth.json`, or the path of such a file. A run starts the copy, launches
 //! the app on its own data folder under `~/.rever-e2e/data`, scans the copy through
@@ -20,9 +23,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::truth::{ApiTruth, endpoint_key, host_of};
 use serde::Serialize;
 use serde_json::{Value, json};
-use truth::{ApiTruth, ExpectedEndpoint, endpoint_key, host_of};
 
 use crate::{
     App, Scan, Server, USAGE_API, USAGE_EXPORT, git_head, grouped, logs, logs_dir, revb,
@@ -220,14 +223,6 @@ pub fn read_run_log(text: &str) -> RunLog {
 /// or the result of its last call) to the moment its own result came back.
 fn reached_by(log: &RunLog, at: Option<i64>) -> Option<String> {
     let at = at?;
-    let events = |worker: &str| {
-        log.opened
-            .iter()
-            .map(|(name, at)| (name.as_str(), *at))
-            .chain(log.calls.iter().map(|call| (call.worker.as_str(), call.at)))
-            .filter(|(name, _)| *name == worker)
-            .filter_map(|(_, at)| at)
-    };
     // Of the actions whose window holds `at`, the one that opened last.
     let mut latest: Option<(i64, &ToolCall)> = None;
     for call in &log.calls {
@@ -237,7 +232,21 @@ fn reached_by(log: &RunLog, at: Option<i64>) -> Option<String> {
         let Some(end) = call.at else {
             continue;
         };
-        let Some(opened) = events(&call.worker).filter(|time| *time < end).max() else {
+        // The action runs from the moment its worker's previous event came back.
+        let opened = log
+            .opened
+            .iter()
+            .filter(|(worker, _)| *worker == call.worker)
+            .filter_map(|(_, at)| *at)
+            .chain(
+                log.calls
+                    .iter()
+                    .filter(|other| other.worker == call.worker)
+                    .filter_map(|other| other.at),
+            )
+            .filter(|time| *time < end)
+            .max();
+        let Some(opened) = opened else {
             continue;
         };
         if end < at || opened > at + SLACK_MS || latest.is_some_and(|(time, _)| time >= opened) {
@@ -280,7 +289,7 @@ pub struct ApiScore {
 fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> ApiScore {
     let start = log.start["ts"].as_str().and_then(epoch_ms);
     let mut wrong: Vec<String> = listed.to_vec();
-    let endpoints = truth
+    let endpoints: Vec<EndpointScore> = truth
         .endpoints
         .iter()
         .map(|expected| {
@@ -405,7 +414,12 @@ fn take_lock(lock: &Path) -> Result<(), String> {
 
 /// Write what the export lane proved for run `run` into its line of the scoreboard
 /// and into its `score.json`: `cli` and `mcp` are `ok/total`, or `None` to leave one.
-fn set_export(e2e: &Path, run: &str, cli: Option<&str>, mcp: Option<&str>) -> Result<(), String> {
+pub fn record_export(
+    e2e: &Path,
+    run: &str,
+    cli: Option<&str>,
+    mcp: Option<&str>,
+) -> Result<(), String> {
     let cli = cli.map(Export::parse).transpose()?;
     let mcp = mcp.map(Export::parse).transpose()?;
     let export = Export {
@@ -473,7 +487,7 @@ fn prune_runs(e2e: &Path) {
     let mut runs: Vec<PathBuf> = entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(is_run)
+        .filter(|path| is_run(path))
         .collect();
     runs.sort();
     let old = runs.len().saturating_sub(RUNS_KEPT);
@@ -697,7 +711,7 @@ impl Export {
 // ── the run ────────────────────────────────────────────────────────────────────
 
 /// The root of the E2E program's files: `~/.rever-e2e`.
-fn e2e_root() -> PathBuf {
+pub fn e2e_root() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".rever-e2e")
 }
 
@@ -779,6 +793,19 @@ fn scan(
     }
 }
 
+/// What the capture holds after the scan, for the export lane: a HAR without
+/// bodies, as the `har_export` tool prints it.
+fn capture(root: &Path, user_data: &Path) -> Option<String> {
+    revb(
+        root,
+        user_data,
+        "har_export",
+        &json!({ "includeBodies": false, "limit": 2000 }),
+    )
+    .ok()
+    .filter(|har| har.contains("\"log\""))
+}
+
 /// Where the app writes an API scan's HTML report: `~/Downloads/apiscan-<host>-<day>.html`,
 /// for the day of the launch and for the day after it.
 fn report_paths(url: &str, now: u64) -> [PathBuf; 2] {
@@ -847,6 +874,7 @@ fn score_run(
     scanned: Result<Scan, String>,
     stderr: &str,
     app: &Path,
+    capture: Option<&str>,
 ) -> Result<(), String> {
     let write = |name: &str, text: &str| {
         fs::write(run.dir.join(name), text)
@@ -882,6 +910,9 @@ fn score_run(
         .and_then(|hits| fs::read_to_string(key.join(hits)).ok())
         .unwrap_or_default();
     write("hits.log", &hits)?;
+    if let Some(capture) = capture {
+        write("capture.har", capture)?;
+    }
     // The report is written into the owner's Downloads. It is this instance's when
     // it was written after the launch, and belongs in the run folder.
     let mut report = false;
@@ -1030,7 +1061,7 @@ fn score_run(
         score.pages_opened,
         score.pages_done,
         score.workers,
-        score.actions,
+        score.line.actions,
         grouped(score.line.tokens),
         score.warnings
     );
@@ -1063,9 +1094,12 @@ fn yes_no(yes: bool) -> &'static str {
 pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
     let text = fs::read_to_string(&options.truth)
         .map_err(|error| format!("{}: {error}", options.truth.display()))?;
-    let truth = truth::api_load(&text)?;
-    truth::api_check(&truth)?;
-    if std::env::var("REVER_SCAN_MODEL").is_none_or(|model| model.trim().is_empty()) {
+    let truth = crate::truth::api_load(&text)?;
+    crate::truth::api_check(&truth)?;
+    if std::env::var("REVER_SCAN_MODEL")
+        .ok()
+        .is_none_or(|model| model.trim().is_empty())
+    {
         return Err("REVER_SCAN_MODEL names the model a test instance scans with".to_owned());
     }
     let site = site_name(&options.truth);
@@ -1099,8 +1133,12 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         fs::write(key.join(hits), "")
             .map_err(|error| format!("{}: {error}", key.join(hits).display()))?;
     }
-    let server = Server::start_in(key, truth.server.as_deref(), truth::host_port(&truth.url))?;
-    let app = if options.app.as_os_str().is_empty() {
+    let server = Server::start_in(
+        key,
+        truth.server.as_deref(),
+        crate::truth::host_port(&truth.url),
+    )?;
+    let binary = if options.app.as_os_str().is_empty() {
         newest_app().ok_or_else(|| {
             format!("{USAGE_API}: no app under ~/.rever-e2e/builds. Build one or pass --app")
         })?
@@ -1108,7 +1146,7 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         options.app.clone()
     };
     let launched = SystemTime::now();
-    let mut app = match App::start(&app, root, &truth.url, &data) {
+    let mut app = match App::start(&binary, root, &truth.url, &data) {
         Ok(app) => app,
         Err(error) => {
             server.stop();
@@ -1120,6 +1158,7 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
     let scanned = scan(options, root, &truth.url, &data, &mut app);
     // The scan's log ends after its last line on stderr.
     let _ = wait_settled(&scanned, &data);
+    let capture = scanned.as_ref().ok().and_then(|_| capture(root, &data));
     let stderr = app.stderr();
     app.stop();
     server.stop();
@@ -1139,7 +1178,8 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         },
         scanned,
         &stderr,
-        &app,
+        &binary,
+        capture.as_deref(),
     );
     let _ = fs::remove_dir_all(&data);
     outcome
@@ -1166,13 +1206,13 @@ pub fn export_score(args: &[String]) -> Result<(), String> {
             other => return Err(format!("{USAGE_EXPORT}: unknown argument {other}")),
         }
     }
-    set_export(&e2e_root(), &run, cli, mcp)
+    record_export(&e2e_root(), &run, cli, mcp)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use truth::api_load;
+    use crate::truth::api_load;
 
     /// 2026-12-11T09:30:00Z.
     const BASE: i64 = 1_796_895_000_000;
@@ -1454,7 +1494,7 @@ mod tests {
         .expect("score");
         write_line(&board, r#"{"run":"r1","export":{"cli":null,"mcp":null}}"#).expect("line");
         write_line(&board, r#"{"run":"r2","export":{"cli":null,"mcp":null}}"#).expect("line");
-        set_export(&scratch.0, "r1", Some("3/4"), None).expect("export written");
+        record_export(&scratch.0, "r1", Some("3/4"), None).expect("export written");
 
         let lines: Vec<Value> = fs::read_to_string(&board)
             .expect("board")
@@ -1470,8 +1510,8 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(run.join("score.json")).expect("score"))
                 .expect("json");
         assert_eq!(score["export"]["cli"], "3/4");
-        assert!(set_export(&scratch.0, "r1", Some("5/4"), None).is_err());
-        assert!(set_export(&scratch.0, "nope", Some("1/1"), None).is_err());
+        assert!(record_export(&scratch.0, "r1", Some("5/4"), None).is_err());
+        assert!(record_export(&scratch.0, "nope", Some("1/1"), None).is_err());
     }
 
     #[test]
@@ -1560,10 +1600,10 @@ mod tests {
 
     #[test]
     fn an_export_result_reads_as_ok_of_total() {
-        assert_eq!(Export::parse("3/4"), Some((3, 4)));
-        assert_eq!(Export::parse("0/0"), Some((0, 0)));
+        assert_eq!(Export::parse("3/4"), Ok((3, 4)));
+        assert_eq!(Export::parse("0/0"), Ok((0, 0)));
         for bad in ["4/3", "3", "a/b", "3/4/5", ""] {
-            assert_eq!(Export::parse(bad), None, "{bad:?}");
+            assert!(Export::parse(bad).is_err(), "{bad:?}");
         }
     }
 
@@ -1589,7 +1629,7 @@ mod tests {
 
     #[test]
     fn the_report_is_named_after_the_host_and_the_utc_day() {
-        let (today, tomorrow) = report_paths("http://127.0.0.1:8120/", 1_796_895_000);
+        let [today, tomorrow] = report_paths("http://127.0.0.1:8120/", 1_796_895_000);
         assert!(today.ends_with("Downloads/apiscan-127.0.0.1-2026-12-11.html"));
         assert!(tomorrow.ends_with("Downloads/apiscan-127.0.0.1-2026-12-12.html"));
     }

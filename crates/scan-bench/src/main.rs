@@ -21,6 +21,7 @@
 //! checkout is with `REVER_BENCH_ROOT`.
 
 mod apiscan;
+mod export;
 mod fake;
 mod logs;
 mod truth;
@@ -38,7 +39,8 @@ use truth::Truth;
 
 const USAGE: &str = "usage: scan-bench list | run <target> [--intensity redteam|probe|readonly] \
                      [--pages N] [--label NAME] [--fake] [--app PATH] [--timeout SECS] | \
-                     api <site> [flags] | export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]";
+                     api <site> [flags] | export <run folder> [flags] | \
+                     export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]";
 const USAGE_API: &str = "usage: scan-bench api <site> [--pages N] [--no-explore] [--instance N] \
                                         [--app PATH] [--build SHA] [--timeout SECS]";
 const USAGE_EXPORT: &str =
@@ -79,6 +81,7 @@ fn main() {
         Some("run") => options(&args[1..]).and_then(|options| run(&options, &root)),
         Some("api") => apiscan::api_options(&args[1..], &root)
             .and_then(|options| apiscan::run(&options, &root)),
+        Some("export") => export::export(&args[1..]),
         Some("export-score") => apiscan::export_score(&args[1..]),
         _ => Err(USAGE.to_owned()),
     };
@@ -92,7 +95,7 @@ fn main() {
 /// was built in another one.
 fn workspace_root() -> PathBuf {
     std::env::var("REVER_BENCH_ROOT").map_or_else(
-        || {
+        |_| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .ancestors()
                 .nth(2)
