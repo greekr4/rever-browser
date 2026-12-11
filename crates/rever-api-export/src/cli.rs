@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rever_cli_spec::cli_spec::Record;
+use rever_cli_spec::cli_spec::{Record, describe_cli};
 use rmcp::transport::stdio;
 
 use crate::bundle::{ApiBundle, LoadError};
@@ -25,7 +25,9 @@ const USAGE: &str = "usage:
   rever api call <api.json> <command> [--flag value ...]
     Run one command of an API bundle and print the answer.
   rever api export <site.json | capture.har> [--out <dir>] [--site <origin>]
-    Write the CLI client and the MCP server of a saved site or a HAR capture.";
+    Write the CLI client and the MCP server of a saved site or a HAR capture.
+  rever api list <api.json> [command]
+    List the commands of an API bundle with their flags, or one command.";
 
 /// What `rever` was asked to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +46,11 @@ pub enum Command {
         out: PathBuf,
         site: Option<String>,
     },
+    /// `rever api list <api.json> [command]`
+    List {
+        bundle: PathBuf,
+        command: Option<String>,
+    },
 }
 
 impl Command {
@@ -57,6 +64,14 @@ impl Command {
             ["mcp", ..] => Err(USAGE.to_owned()),
             ["api", "call", rest @ ..] => call_command(rest).map(Some),
             ["api", "export", rest @ ..] => export_command(rest).map(Some),
+            ["api", "list", bundle] => Ok(Some(Self::List {
+                bundle: bundle.into(),
+                command: None,
+            })),
+            ["api", "list", bundle, command] => Ok(Some(Self::List {
+                bundle: bundle.into(),
+                command: Some((*command).to_owned()),
+            })),
             ["api", ..] => Err(USAGE.to_owned()),
             _ => Ok(None),
         }
@@ -172,6 +187,21 @@ fn execute(command: Command, version: &str) -> i32 {
             &current_rever(),
             version,
         )),
+        Command::List { bundle, command } => print(match ApiBundle::load(&bundle) {
+            Ok(bundle) => list(&bundle, command.as_deref()),
+            Err(error) => failed(format!("rever api: {error}")),
+        }),
+    }
+}
+
+/// `rever api list`: every command of the bundle with its flags, or one command.
+pub fn list(bundle: &ApiBundle, command: Option<&str>) -> Output {
+    let listed = describe_cli(&crate::folder::cli_data(bundle), command);
+    let known = command.is_none_or(|command| bundle.endpoint(command).is_some());
+    Output {
+        stdout: format!("{}\n", listed.trim_end()),
+        code: if known { 0 } else { 1 },
+        ..Output::default()
     }
 }
 
@@ -410,6 +440,8 @@ mod tests {
         #[case::export_out_without_a_folder(&["api", "export", "a.har", "--out"][..])]
         #[case::export_site_without_an_origin(&["api", "export", "a.har", "--site"][..])]
         #[case::export_with_a_unknown_flag(&["api", "export", "a.har", "--writes"][..])]
+        #[case::list_without_a_bundle(&["api", "list"][..])]
+        #[case::list_with_more(&["api", "list", "a.json", "b", "c"][..])]
         fn a_wrong_subcommand_is_a_usage_error(#[case] words: &[&str]) {
             assert_eq!(Command::parse(words).expect_err("the usage"), USAGE);
         }
@@ -469,6 +501,78 @@ mod tests {
     fn a_bundle_that_is_not_there_is_named() {
         let error = open(Path::new("/no/such/api.json")).expect_err("no file");
         assert_eq!(error.path, PathBuf::from("/no/such/api.json"));
+    }
+
+    mod list {
+        use super::*;
+
+        #[test]
+        fn list_takes_a_bundle_and_one_command() {
+            assert_eq!(
+                Command::parse(&["api", "list", "api.json", "post-api-items"]),
+                Ok(Some(Command::List {
+                    bundle: "api.json".into(),
+                    command: Some("post-api-items".to_owned()),
+                }))
+            );
+            assert_eq!(
+                Command::parse(&["api", "list", "api.json"]),
+                Ok(Some(Command::List {
+                    bundle: "api.json".into(),
+                    command: None,
+                }))
+            );
+        }
+
+        #[test]
+        fn list_prints_every_command_with_its_flags() {
+            let output = list(&fixture(), None);
+            let lines: Vec<&str> = output.stdout.lines().collect();
+            assert_eq!(
+                (
+                    output.code,
+                    lines[..5].to_vec(),
+                    output.stdout.contains("--id0 string required path"),
+                    output.stdout.contains("--zip"),
+                ),
+                (
+                    0,
+                    vec![
+                        "api-shop-test  https://api.shop.test",
+                        "writes: off",
+                        "",
+                        "get-api-product-id0",
+                        "  GET /api/product/{id0}",
+                    ],
+                    true,
+                    true,
+                )
+            );
+        }
+
+        #[test]
+        fn list_prints_one_command_alone() {
+            let output = list(&fixture(), Some("post-api-items"));
+            assert_eq!(
+                (
+                    output.code,
+                    output
+                        .stdout
+                        .contains("post-api-items\n  POST /api/items\n"),
+                    output.stdout.contains("get-api-product-id0"),
+                ),
+                (0, true, false)
+            );
+        }
+
+        #[test]
+        fn a_command_the_bundle_does_not_have_exits_one() {
+            let output = list(&fixture(), Some("nope"));
+            assert_eq!(
+                (output.code, output.stdout.contains("Unknown action: nope"),),
+                (1, true)
+            );
+        }
     }
 
     mod export {
