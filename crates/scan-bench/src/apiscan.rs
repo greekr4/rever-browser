@@ -1161,7 +1161,7 @@ fn score_run(
             claims_refused: log.refused,
             peak_footprint_mb: scanned.peak_footprint_kb.div_ceil(1024),
             counts: counts(
-                !options.explore || is_glm(&model, &session_model),
+                score_line_model_verified(&model, &session_model),
                 &scanned.end,
             ),
             export: Export::default(),
