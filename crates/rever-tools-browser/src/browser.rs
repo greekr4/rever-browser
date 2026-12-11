@@ -1922,15 +1922,11 @@ mod tests {
         let text = navigate_tab(&ctx, 1).await;
         assert_eq!(
             (
-                parts(&text).0,
+                text.starts_with(&format!("navigated to {NEXT}\n")),
                 tabs.each_ref().map(|tab| navigated(tab)),
                 ctx.browser.page().await.unwrap().url,
             ),
-            (
-                format!("navigated to {NEXT}").as_str(),
-                [true, false],
-                "https://a.test/".to_owned(),
-            )
+            (true, [true, false], "https://a.test/".to_owned(),)
         );
     }
 
@@ -2069,8 +2065,11 @@ mod tests {
         snapshot_both(&ctx).await;
         let text = select_in(&ctx, 2).await;
         assert_eq!(
-            (parts(&text).0, tabs.each_ref().map(|tab| selects(tab))),
-            ("selected M in r1", [0, 1])
+            (
+                text.starts_with("selected M in r1\n"),
+                tabs.each_ref().map(|tab| selects(tab))
+            ),
+            (true, [0, 1])
         );
     }
 
