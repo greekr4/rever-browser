@@ -1273,7 +1273,7 @@ mod tests {
         assert_eq!(epoch_ms("2026-12-11T09:30:00Z"), Some(BASE));
         assert_eq!(epoch_ms("not a time"), None);
         assert_eq!(stamp(1_796_860_800), "20261210-000000");
-        assert_eq!(stamp(1_796_949_400), "20261211-093000");
+        assert_eq!(stamp(1_796_981_400), "20261211-093000");
     }
 
     #[test]
@@ -1380,7 +1380,7 @@ mod tests {
             Some(r#"w1 browser_click {"ref":"r5"}"#)
         );
         assert_eq!(
-            reached_by(&log, Some(BASE + 17_000)).as_deref(),
+            reached_by(&log, Some(BASE + 16_000)).as_deref(),
             Some(r#"w1 browser_type {"ref":"r2","text":"x"}"#)
         );
         // Two workers acting at once: the one that started its action later.
