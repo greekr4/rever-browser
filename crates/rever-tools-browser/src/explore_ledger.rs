@@ -11,11 +11,13 @@
 //! It lives in this crate because the browser tools claim before they act, and
 //! the app crate that runs the scan already depends on this one.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use rever_analysis::endpoint_template::template_path;
-use url::Url;
+use url::{Url, form_urlencoded};
 
 /// Pages one ledger knows at most. A page past it is refused, not tracked.
 pub const PAGE_CAP: usize = 500;
@@ -34,10 +36,14 @@ pub const CLAIM_TIMEOUT: Duration = Duration::from_secs(30);
 pub type Worker = usize;
 
 /// What makes two addresses the same page: scheme, host and port, the path with its
-/// id-like segments folded (`/product/12` and `/product/13` are one page), the
-/// sorted names of the query (values dropped) and a hash route (`#/orders` or
-/// `#!/cart`), folded the same way. A plain anchor (`#archive`) is dropped. `None`
-/// for anything but an http(s) URL.
+/// id-like segments folded (`/product/12` and `/product/13` are one page) and its
+/// trailing slash dropped, the sorted names of the query (values dropped) and a hash
+/// route (`#/orders` or `#!/cart`), folded the same way. A plain anchor (`#archive`)
+/// and an empty route (`#/`) are dropped. `None` for anything but an http(s) URL.
+///
+/// Query values are dropped on purpose: they carry ids, search terms and tokens, so
+/// keeping them would let one paged list fill [`PAGE_CAP`] and put secrets in the
+/// scan log. Screens that differ only by a query value are explored once.
 pub fn page_key(url: &str) -> Option<String> {
     let parsed = Url::parse(url).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -45,34 +51,68 @@ pub fn page_key(url: &str) -> Option<String> {
     }
     let host = parsed.host_str()?;
     let port = parsed.port_or_known_default()?;
-    let mut names: Vec<String> = parsed
-        .query_pairs()
-        .map(|(name, _)| name.into_owned())
-        .collect();
-    names.sort();
-    names.dedup();
-    let query = if names.is_empty() {
-        String::new()
-    } else {
-        format!("?{}", names.join("&"))
-    };
+    let query = query_names(parsed.query_pairs());
     let route = match parsed.fragment() {
-        Some(route) if route.starts_with('/') => format!("#{}", template_path(route)),
-        Some(route) if route.starts_with('!') => format!("#!{}", template_path(&route[1..])),
-        _ => String::new(),
+        Some(route) if route.starts_with('/') => hash_route("#", route),
+        Some(route) => route
+            .strip_prefix('!')
+            .map_or_else(String::new, |route| hash_route("#!", route)),
+        None => String::new(),
     };
     Some(format!(
         "{}://{host}:{port}{}{query}{route}",
         parsed.scheme(),
-        template_path(parsed.path())
+        path_shape(parsed.path())
     ))
 }
 
+/// `path` with its trailing slash dropped and its id-like segments folded.
+fn path_shape(path: &str) -> String {
+    let path = path.trim_end_matches('/');
+    template_path(if path.is_empty() { "/" } else { path })
+}
+
+/// `?a&b`: the sorted names of a query, each once. Empty without a name.
+fn query_names<'a>(pairs: impl Iterator<Item = (Cow<'a, str>, Cow<'a, str>)>) -> String {
+    let mut names: Vec<String> = pairs.map(|(name, _)| name.into_owned()).collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", names.join("&"))
+    }
+}
+
+/// A hash route after its `mark` (`#` or `#!`), shaped like a path and its query.
+/// Empty for the root route, which is the page itself.
+fn hash_route(mark: &str, route: &str) -> String {
+    let (path, query) = route.split_once('?').unwrap_or((route, ""));
+    let path = path_shape(path);
+    let query = query_names(form_urlencoded::parse(query.as_bytes()));
+    if path == "/" && query.is_empty() {
+        return String::new();
+    }
+    format!("{mark}{path}{query}")
+}
+
 /// The key of pressing `label` (an element's role and accessible name, as
-/// `ui_crawl::parse_actionable` gives it) on the page `page` ([`page_key`]). The
-/// label is cut to [`LABEL_BYTES`].
+/// `ui_crawl::parse_actionable` gives it) on the page `page` ([`page_key`]). A label
+/// longer than [`LABEL_BYTES`] is cut there and a hash of the whole label keeps two
+/// that differ only after the cut apart.
 pub fn action_key(page: &str, label: &str) -> String {
-    format!("{page} {}", cut_to(label, LABEL_BYTES))
+    format!("{page} {}", label_key(label))
+}
+
+/// The label part of [`action_key`].
+fn label_key(label: &str) -> Cow<'_, str> {
+    let kept = cut_to(label, LABEL_BYTES);
+    if kept.len() == label.len() {
+        return Cow::Borrowed(label);
+    }
+    let mut hasher = DefaultHasher::new();
+    label.hash(&mut hasher);
+    Cow::Owned(format!("{kept}~{:08x}", hasher.finish() as u32))
 }
 
 /// `METHOD origin/templated-path`: the key the API map counts an endpoint under
@@ -141,7 +181,8 @@ pub enum ActionClaim {
         outcome: Outcome,
         endpoints: Vec<String>,
     },
-    /// The page is at [`ACTIONS_PER_PAGE`]: go ahead, nothing is recorded.
+    /// The page is at [`ACTIONS_PER_PAGE`] or the ledger holds actions for
+    /// [`PAGE_CAP`] pages already: go ahead, nothing is recorded.
     Untracked,
 }
 
@@ -163,6 +204,8 @@ pub struct ExploreLedger {
     /// For a label pressed with a result: the first page it was pressed on. Bounded
     /// by the actions, so by their caps.
     pressed_on: HashMap<String, String>,
+    /// The pages each worker recorded a press on.
+    worked: HashSet<(String, Worker)>,
 }
 
 impl ExploreLedger {
@@ -213,6 +256,25 @@ impl ExploreLedger {
         }
     }
 
+    /// The worker ended. Each page it still holds goes to done when it recorded a
+    /// press there and back to waiting when it only passed through, so another
+    /// worker explores it. Returns the pages that wait again.
+    pub fn release_pages(&mut self, worker: Worker) -> Vec<String> {
+        let mut waiting = Vec::new();
+        for (key, state) in &mut self.pages {
+            if *state != PageState::Exploring(worker) {
+                continue;
+            }
+            if self.worked.contains(&(key.clone(), worker)) {
+                *state = PageState::Done(worker);
+            } else {
+                *state = PageState::Waiting;
+                waiting.push(key.clone());
+            }
+        }
+        waiting
+    }
+
     /// Claim pressing `label` on the page `page` ([`page_key`]) for `worker` at `now`.
     /// The worker that holds a claim wins it again. A claim with no result for
     /// [`CLAIM_TIMEOUT`] goes to whoever asks next.
@@ -243,6 +305,10 @@ impl ExploreLedger {
                     ActionClaim::Won
                 }
             };
+        }
+        // Actions are kept for as many pages as the ledger holds, no more.
+        if !self.per_page.contains_key(page) && self.per_page.len() >= PAGE_CAP {
+            return ActionClaim::Untracked;
         }
         let count = self.per_page.entry(page.to_owned()).or_default();
         if *count >= ACTIONS_PER_PAGE {
@@ -305,9 +371,10 @@ impl ExploreLedger {
                 action.endpoints.push(endpoint.clone());
             }
         }
+        self.worked.insert((page.to_owned(), worker));
         if outcome == Outcome::Pressed && !action.endpoints.is_empty() {
             self.pressed_on
-                .entry(cut_to(label, LABEL_BYTES).to_owned())
+                .entry(label_key(label).into_owned())
                 .or_insert_with(|| page.to_owned());
         }
     }
@@ -333,7 +400,7 @@ impl ExploreLedger {
                 None => None,
             };
         }
-        let other = self.pressed_on.get(cut_to(label, LABEL_BYTES))?;
+        let other = self.pressed_on.get(label_key(label).as_ref())?;
         let action = self.actions.get(&action_key(other, label))?;
         Some(format!(
             "(pressed on {}: {})",
@@ -438,6 +505,31 @@ mod tests {
     }
 
     #[test]
+    fn page_key_treats_an_empty_hash_route_as_no_route() {
+        let home = page_key("http://h/");
+        assert_eq!(
+            ["http://h/#/", "http://h/#!/", "http://h/#!"].map(page_key),
+            [home.clone(), home.clone(), home]
+        );
+    }
+
+    #[test]
+    fn page_key_drops_a_trailing_slash() {
+        assert_eq!(
+            [page_key("http://h/orders/"), page_key("http://h/#/orders/")],
+            [page_key("http://h/orders"), page_key("http://h/#/orders")]
+        );
+    }
+
+    #[test]
+    fn page_key_keeps_only_query_names_in_a_hash_route() {
+        assert_eq!(
+            page_key("http://h/#/orders?status=open&b=1"),
+            Some("http://h:80/#/orders?b&status".to_owned())
+        );
+    }
+
+    #[test]
     fn page_key_writes_the_default_port() {
         assert_eq!(page_key("http://h/"), page_key("http://h:80/"));
     }
@@ -454,11 +546,17 @@ mod tests {
     fn action_key_cuts_a_long_label_on_a_character_boundary() {
         let label = format!("button \"{}\"", "가".repeat(40));
         let key = action_key("p", &label);
-        let kept = key.strip_prefix("p ").unwrap();
+        let (kept, _) = key.strip_prefix("p ").unwrap().rsplit_once('~').unwrap();
         assert!(
             kept.len() <= LABEL_BYTES && label.starts_with(kept),
             "{kept}"
         );
+    }
+
+    #[test]
+    fn action_key_keeps_long_labels_that_differ_after_the_cut_apart() {
+        let row = |end: &str| format!("link \"{}{end}\"", "x".repeat(LABEL_BYTES));
+        assert_ne!(action_key("p", &row("1")), action_key("p", &row("2")));
     }
 
     #[test]
@@ -554,6 +652,36 @@ mod tests {
                 outcome: Outcome::Pressed,
                 endpoints: endpoints(1),
             }
+        );
+    }
+
+    #[test]
+    fn an_ended_worker_gives_back_pages_it_only_passed_through() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        let (passed, worked) = ("http://h:80/a".to_owned(), "http://h:80/b".to_owned());
+        for page in [&home(), &passed, &worked] {
+            ledger.claim_page(page, 1);
+        }
+        ledger.finish_page(&home(), 1);
+        ledger.claim_page("http://h:80/c", 2);
+        ledger.claim_action(&worked, "button \"Go\"", 1, now);
+        ledger.record_action(&worked, "button \"Go\"", 1, Outcome::Pressed, &[]);
+        let waiting = ledger.release_pages(1);
+        assert_eq!(
+            (
+                waiting,
+                [home().as_str(), &passed, &worked, "http://h:80/c"].map(|page| ledger.page(page))
+            ),
+            (
+                vec![passed.clone()],
+                [
+                    Some(PageState::Done(1)),
+                    Some(PageState::Waiting),
+                    Some(PageState::Done(1)),
+                    Some(PageState::Exploring(2)),
+                ]
+            )
         );
     }
 
@@ -723,6 +851,19 @@ mod tests {
                 None,
                 None,
             ]
+        );
+    }
+
+    #[test]
+    fn actions_on_pages_past_the_page_cap_are_untracked() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        for n in 0..PAGE_CAP {
+            ledger.claim_action(&format!("http://h:80/p{n}"), "button \"Go\"", 1, now);
+        }
+        assert_eq!(
+            ledger.claim_action("http://h:80/one-more", "button \"Go\"", 1, now),
+            ActionClaim::Untracked
         );
     }
 
