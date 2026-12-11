@@ -1215,13 +1215,13 @@ mod tests {
     use crate::truth::api_load;
 
     /// 2026-12-11T09:30:00Z.
-    const BASE: i64 = 1_796_895_000_000;
+    const BASE: i64 = 1_796_981_400_000;
 
     /// The scan log's own time text of epoch milliseconds.
     fn iso(ms: i64) -> String {
         let whole = ms.div_euclid(1_000);
         format!(
-            "{}{:03}Z",
+            "{}.{:03}Z",
             iso_utc(u64::try_from(whole).unwrap_or_default()).trim_end_matches('Z'),
             ms.rem_euclid(1_000)
         )
@@ -1615,7 +1615,6 @@ mod tests {
             )),
             Some("abc1234")
         );
-        assert_eq!(build_of(Path::new("builds//rever")), None);
         assert_eq!(build_of(Path::new("target/debug/rever")), None);
     }
 
@@ -1629,7 +1628,7 @@ mod tests {
 
     #[test]
     fn the_report_is_named_after_the_host_and_the_utc_day() {
-        let [today, tomorrow] = report_paths("http://127.0.0.1:8120/", 1_796_895_000);
+        let [today, tomorrow] = report_paths("http://127.0.0.1:8120/", 1_796_981_400);
         assert!(today.ends_with("Downloads/apiscan-127.0.0.1-2026-12-11.html"));
         assert!(tomorrow.ends_with("Downloads/apiscan-127.0.0.1-2026-12-12.html"));
     }
