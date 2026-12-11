@@ -15,8 +15,8 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rever_agent::claude_cli_protocol::{
-    TranslateState, TurnOutcome, claude_cli_args, error_response, permission_denied,
-    permission_response, to_permission_request, translate, turn_outcome, user_message,
+    TranslateState, TurnOutcome, Usage, claude_cli_args, error_response, permission_denied,
+    permission_response, to_permission_request, translate, turn_outcome, usage_of, user_message,
 };
 use rever_chat_core::acp_permission::RequestPermissionResponse;
 use rever_tool_profile::risky_tools::is_risky_tool_request;
@@ -151,6 +151,8 @@ pub enum AgentEvent {
     Failed(String),
     /// The agent waits for a yes or no before it runs a tool.
     Permission(PermissionAsk),
+    /// Tokens one model call spent. Only the Claude Code CLI reports them.
+    Usage(Usage),
 }
 
 /// The tool events one ACP update carries: `tool_call` names the call,
@@ -584,6 +586,7 @@ impl AgentSession {
                     )));
                 }
                 _ => {
+                    events.extend(usage_of(&message).map(AgentEvent::Usage));
                     for note in translate(&message, SESSION_ID, &mut self.state) {
                         let update = &note["update"];
                         if update["sessionUpdate"] == "agent_message_chunk" {

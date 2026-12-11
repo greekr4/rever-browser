@@ -329,6 +329,48 @@ pub fn translate(msg: &Value, session_id: &str, state: &mut TranslateState) -> V
     }
 }
 
+/// Tokens one model call spent, as the CLI's stream events report them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input: u64,
+    pub cache_write: u64,
+    pub cache_read: u64,
+    pub output: u64,
+}
+
+impl Usage {
+    pub fn total(&self) -> u64 {
+        self.input + self.cache_write + self.cache_read + self.output
+    }
+}
+
+/// The usage a `stream_event` carries. `message_start` gives the input side and
+/// `message_delta` the output. Each side is read from one event only, so a call
+/// is never counted twice. Every other message gives `None`.
+pub fn usage_of(msg: &Value) -> Option<Usage> {
+    if type_of(Some(msg)) != Some("stream_event") {
+        return None;
+    }
+    let ev = msg.get("event")?;
+    let count = |usage: &Value, key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    match type_of(Some(ev)) {
+        Some("message_start") => {
+            let usage = ev.pointer("/message/usage")?;
+            Some(Usage {
+                input: count(usage, "input_tokens"),
+                cache_write: count(usage, "cache_creation_input_tokens"),
+                cache_read: count(usage, "cache_read_input_tokens"),
+                output: 0,
+            })
+        }
+        Some("message_delta") => Some(Usage {
+            output: count(ev.get("usage")?, "output_tokens"),
+            ..Usage::default()
+        }),
+        _ => None,
+    }
+}
+
 /// `msg.message.content` when it is an array, else nothing.
 fn content_blocks(msg: &Value) -> &[Value] {
     msg.pointer("/message/content")
@@ -502,6 +544,40 @@ mod tests {
 
     fn upd(msg: Value) -> Vec<Value> {
         upd_with(msg, &mut TranslateState::default())
+    }
+
+    #[test]
+    fn usage_reads_input_from_message_start_and_output_from_message_delta() {
+        let start = json!({ "type": "stream_event", "event": { "type": "message_start", "message": {
+            "usage": { "input_tokens": 12, "cache_creation_input_tokens": 3000,
+                       "cache_read_input_tokens": 40000, "output_tokens": 1 } } } });
+        assert_eq!(
+            usage_of(&start),
+            Some(Usage {
+                input: 12,
+                cache_write: 3000,
+                cache_read: 40000,
+                output: 0
+            })
+        );
+        let delta = json!({ "type": "stream_event", "event": { "type": "message_delta",
+            "delta": { "stop_reason": "tool_use" },
+            "usage": { "input_tokens": 12, "output_tokens": 250 } } });
+        assert_eq!(usage_of(&delta).map(|usage| usage.total()), Some(250));
+    }
+
+    #[test]
+    fn usage_is_none_for_other_messages() {
+        let text = json!({ "type": "stream_event", "event": { "type": "content_block_delta",
+            "delta": { "type": "text_delta", "text": "hi" } } });
+        assert_eq!(usage_of(&text), None);
+        let start_without_usage =
+            json!({ "type": "stream_event", "event": { "type": "message_start", "message": {} } });
+        assert_eq!(usage_of(&start_without_usage), None);
+        assert_eq!(
+            usage_of(&json!({ "type": "result", "usage": { "output_tokens": 9 } })),
+            None
+        );
     }
 
     // ── claudeCliArgs ──

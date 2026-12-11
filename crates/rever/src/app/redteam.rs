@@ -659,6 +659,9 @@ impl Browser {
             crate::agent::REDTEAM_SCAN.store(false, Ordering::Relaxed);
             self.release_scan_fence();
         }
+        if finished && !scan.keeps_explore_opt_in() {
+            self.scan_explore = false;
+        }
         self.scan = Some(scan);
         if finished_with_html {
             // The HTML report opens in a tab of its own at every scan end.
