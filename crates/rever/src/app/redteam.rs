@@ -230,6 +230,10 @@ impl Browser {
     fn start_api_scan(&mut self, target: &str, pages: u32, explore: bool, cx: &mut Context<Self>) {
         let mut scan = crate::scan::ScanRun::api_scan(target, pages);
         scan.set_explore(explore);
+        scan.set_share(
+            self.tool_context
+                .state::<rever_tools_browser::explore_share::ExploreShare>(),
+        );
         // The shelf takes in what the capture holds before the scan starts, so a call
         // from before it (a Red Team sweep's) is not dated inside it.
         let ingested = now_ms();
@@ -691,6 +695,7 @@ impl Browser {
                 // picks the flag up right after this pump.
                 crate::scan::ScanAction::CloseScanTabs => self.close_scan_tabs = true,
                 crate::scan::ScanAction::CollectLinks(tab) => self.collect_scan_links(tab, cx),
+                crate::scan::ScanAction::LoadInTab(tab, url) => self.load_scan_tab(tab, url, cx),
             }
         }
         let was_running = self.redteam_running;
@@ -746,6 +751,24 @@ impl Browser {
         rever_scope::scope::set_scope(&hold.scope);
     }
 
+    /// Load the page into a scan tab an explore worker left and tell the scan, as an
+    /// opened tab is told.
+    fn load_scan_tab(&mut self, tab: usize, url: String, cx: &mut Context<Self>) {
+        let (answer, loaded) = oneshot::channel();
+        let _ =
+            self.tool_tx
+                .unbounded_send(bridge::Command::Navigate(Some(tab), url.clone(), answer));
+        let _ = self.wake.unbounded_send(());
+        cx.spawn(async move |this, cx| {
+            let loaded = loaded
+                .await
+                .unwrap_or_else(|_| Err("the app did not answer".to_owned()))
+                .map(|()| tab);
+            let _ = this.update(cx, |this, cx| this.scan_tab_opened(&url, loaded, cx));
+        })
+        .detach();
+    }
+
     /// Read the links of the page in the scan's tab once it had a moment to settle, and
     /// hand them to the scan. A page that answers nothing leaves the scan its target.
     fn collect_scan_links(&mut self, tab: usize, cx: &mut Context<Self>) {
@@ -774,7 +797,7 @@ impl Browser {
             };
             let _ = this.update(cx, |this, cx| {
                 if let Some(scan) = this.scan.as_mut() {
-                    scan.set_links(&text);
+                    scan.links_collected(tab, &text);
                 }
                 this.pump_scan(cx);
             });
@@ -947,7 +970,10 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let tab = opened.as_ref().ok().copied();
-        if let Some(id) = tab.and_then(|tab| self.tabs.get(tab)).map(|tab| tab.id) {
+        // A reused tab is in the list already.
+        if let Some(id) = tab.and_then(|tab| self.tabs.get(tab)).map(|tab| tab.id)
+            && !self.scan_tab_ids.contains(&id)
+        {
             self.scan_tab_ids.push(id);
         }
         if let Some(scan) = self.scan.as_mut() {
