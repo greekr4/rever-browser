@@ -1,0 +1,560 @@
+//! What the explore workers of one API scan share: the pages they visit, the
+//! elements they press and the endpoints a press set off. Two workers that open
+//! the same document or press the same button learn it here instead of doing the
+//! work twice.
+//!
+//! The ledger holds keys and small records only and every table is capped, so it
+//! stays under about 4MB however large the site is. The caller shares one ledger
+//! between workers behind a lock; each claim checks and records in one call, so
+//! two workers asking at the same moment cannot both win.
+//!
+//! It lives in this crate because the browser tools claim before they act, and
+//! the app crate that runs the scan already depends on this one.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use rever_analysis::endpoint_template::template_path;
+use url::Url;
+
+/// Pages one ledger knows at most. A page past it is refused, not tracked.
+pub const PAGE_CAP: usize = 500;
+/// Actions recorded per page at most. One worker takes 12, so this is reached only
+/// when a page is explored more than five times.
+pub const ACTIONS_PER_PAGE: usize = 64;
+/// Bytes of an element label kept in an action key.
+pub const LABEL_BYTES: usize = 80;
+/// Endpoint keys kept per action.
+pub const ENDPOINTS_PER_ACTION: usize = 8;
+/// How long a claimed action without a result holds off other workers. A worker cut
+/// off between its claim and its result leaves such a claim behind.
+pub const CLAIM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A worker, named by the scan tab it drives.
+pub type Worker = usize;
+
+/// What makes two addresses the same page: scheme, host and port, the path with its
+/// id-like segments folded (`/product/12` and `/product/13` are one page), the
+/// sorted names of the query (values dropped) and a hash route (`#/orders` or
+/// `#!/cart`), folded the same way. A plain anchor (`#archive`) is dropped. `None`
+/// for anything but an http(s) URL.
+pub fn page_key(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default()?;
+    let mut names: Vec<String> = parsed
+        .query_pairs()
+        .map(|(name, _)| name.into_owned())
+        .collect();
+    names.sort();
+    names.dedup();
+    let query = if names.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", names.join("&"))
+    };
+    let route = match parsed.fragment() {
+        Some(route) if route.starts_with('/') => format!("#{}", template_path(route)),
+        Some(route) if route.starts_with('!') => format!("#!{}", template_path(&route[1..])),
+        _ => String::new(),
+    };
+    Some(format!(
+        "{}://{host}:{port}{}{query}{route}",
+        parsed.scheme(),
+        template_path(parsed.path())
+    ))
+}
+
+/// The key of pressing `label` (an element's role and accessible name, as
+/// `ui_crawl::parse_actionable` gives it) on the page `page` ([`page_key`]). The
+/// label is cut to [`LABEL_BYTES`].
+pub fn action_key(page: &str, label: &str) -> String {
+    format!("{page} {}", cut_to(label, LABEL_BYTES))
+}
+
+/// `METHOD origin/templated-path`: the key the API map counts an endpoint under
+/// (`rever_analysis::endpoints::endpoint_key`). `None` for an unparsable URL.
+pub fn endpoint_key(method: &str, url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    Some(format!(
+        "{} {}{}",
+        method.to_ascii_uppercase(),
+        parsed.origin().ascii_serialization(),
+        template_path(parsed.path())
+    ))
+}
+
+/// `text` cut to at most `max` bytes, on a character boundary.
+fn cut_to(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Where a page is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageState {
+    /// Known (a link pointed at it) and nobody has taken it yet.
+    Waiting,
+    Exploring(Worker),
+    Done(Worker),
+}
+
+/// The answer to [`ExploreLedger::claim_page`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageClaim {
+    Won,
+    /// Another worker has it or had it.
+    Taken(PageState),
+    /// The ledger is at [`PAGE_CAP`]: the page is not tracked.
+    Full,
+}
+
+/// How a press ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Pressed,
+    /// The write fence held the request it set off.
+    Held,
+    Failed,
+}
+
+/// The answer to [`ExploreLedger::claim_action`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionClaim {
+    Won,
+    /// Another worker claimed it and has no result yet.
+    Pressing {
+        by: Worker,
+    },
+    /// Another worker pressed it: what came of it.
+    Done {
+        by: Worker,
+        outcome: Outcome,
+        endpoints: Vec<String>,
+    },
+    /// The page is at [`ACTIONS_PER_PAGE`]: go ahead, nothing is recorded.
+    Untracked,
+}
+
+#[derive(Debug)]
+struct Action {
+    worker: Worker,
+    at: Instant,
+    outcome: Option<Outcome>,
+    endpoints: Vec<String>,
+}
+
+/// The shared record of one exploring scan. See the module comment.
+#[derive(Debug, Default)]
+pub struct ExploreLedger {
+    pages: HashMap<String, PageState>,
+    actions: HashMap<String, Action>,
+    /// Actions recorded per page key.
+    per_page: HashMap<String, usize>,
+}
+
+impl ExploreLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pages the ledger knows.
+    pub fn pages(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Where the page `key` is, when the ledger knows it.
+    pub fn page(&self, key: &str) -> Option<PageState> {
+        self.pages.get(key).copied()
+    }
+
+    /// Learn of the page `key` without taking it. False when it was known already or
+    /// the ledger is full.
+    pub fn add_page(&mut self, key: &str) -> bool {
+        if self.pages.contains_key(key) || self.pages.len() >= PAGE_CAP {
+            return false;
+        }
+        self.pages.insert(key.to_owned(), PageState::Waiting);
+        true
+    }
+
+    /// Take the page `key` for `worker`. A worker may always come back to its own page.
+    pub fn claim_page(&mut self, key: &str, worker: Worker) -> PageClaim {
+        match self.pages.get(key).copied() {
+            None if self.pages.len() >= PAGE_CAP => PageClaim::Full,
+            None | Some(PageState::Waiting) => {
+                self.pages
+                    .insert(key.to_owned(), PageState::Exploring(worker));
+                PageClaim::Won
+            }
+            Some(PageState::Exploring(by) | PageState::Done(by)) if by == worker => PageClaim::Won,
+            Some(state) => PageClaim::Taken(state),
+        }
+    }
+
+    /// The worker on the page `key` is done with it.
+    pub fn finish_page(&mut self, key: &str, worker: Worker) {
+        if let Some(state) = self.pages.get_mut(key)
+            && *state == PageState::Exploring(worker)
+        {
+            *state = PageState::Done(worker);
+        }
+    }
+
+    /// Claim pressing `label` on the page `page` ([`page_key`]) for `worker` at `now`.
+    /// The worker that holds a claim wins it again. A claim with no result for
+    /// [`CLAIM_TIMEOUT`] goes to whoever asks next.
+    pub fn claim_action(
+        &mut self,
+        page: &str,
+        label: &str,
+        worker: Worker,
+        now: Instant,
+    ) -> ActionClaim {
+        let key = action_key(page, label);
+        if let Some(action) = self.actions.get_mut(&key) {
+            if action.worker == worker {
+                return ActionClaim::Won;
+            }
+            return match action.outcome {
+                Some(outcome) => ActionClaim::Done {
+                    by: action.worker,
+                    outcome,
+                    endpoints: action.endpoints.clone(),
+                },
+                None if now.saturating_duration_since(action.at) < CLAIM_TIMEOUT => {
+                    ActionClaim::Pressing { by: action.worker }
+                }
+                None => {
+                    action.worker = worker;
+                    action.at = now;
+                    ActionClaim::Won
+                }
+            };
+        }
+        let count = self.per_page.entry(page.to_owned()).or_default();
+        if *count >= ACTIONS_PER_PAGE {
+            return ActionClaim::Untracked;
+        }
+        *count += 1;
+        self.actions.insert(
+            key,
+            Action {
+                worker,
+                at: now,
+                outcome: None,
+                endpoints: Vec::new(),
+            },
+        );
+        ActionClaim::Won
+    }
+
+    /// Give back a claim that came to nothing (the element was gone), so another
+    /// worker may press it. Only the worker holding a claim without a result can.
+    pub fn release_action(&mut self, page: &str, label: &str, worker: Worker) {
+        let key = action_key(page, label);
+        let held = self
+            .actions
+            .get(&key)
+            .is_some_and(|action| action.worker == worker && action.outcome.is_none());
+        if !held {
+            return;
+        }
+        self.actions.remove(&key);
+        if let Some(count) = self.per_page.get_mut(page) {
+            *count = count.saturating_sub(1);
+        }
+    }
+
+    /// Record how `worker`'s press of `label` ended and the endpoints it set off,
+    /// at most [`ENDPOINTS_PER_ACTION`] of them, each once. Only the worker holding
+    /// the claim can.
+    pub fn record_action(
+        &mut self,
+        page: &str,
+        label: &str,
+        worker: Worker,
+        outcome: Outcome,
+        endpoints: &[String],
+    ) {
+        let Some(action) = self.actions.get_mut(&action_key(page, label)) else {
+            return;
+        };
+        if action.worker != worker {
+            return;
+        }
+        action.outcome = Some(outcome);
+        action.endpoints.clear();
+        for endpoint in endpoints {
+            if action.endpoints.len() >= ENDPOINTS_PER_ACTION {
+                break;
+            }
+            if !action.endpoints.contains(endpoint) {
+                action.endpoints.push(endpoint.clone());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOME: &str = "http://127.0.0.1:8120/";
+
+    fn home() -> String {
+        page_key(HOME).unwrap()
+    }
+
+    fn endpoints(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("GET http://h/api/{i}")).collect()
+    }
+
+    #[test]
+    fn page_key_drops_a_plain_anchor() {
+        assert_eq!(page_key("http://127.0.0.1:8120/#archive"), page_key(HOME));
+    }
+
+    #[test]
+    fn page_key_keeps_hash_routes_apart() {
+        let routes = ["http://h/#/orders", "http://h/#!/cart", "http://h/"].map(page_key);
+        assert_eq!(
+            routes,
+            [
+                Some("http://h:80/#/orders".to_owned()),
+                Some("http://h:80/#!/cart".to_owned()),
+                Some("http://h:80/".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn page_key_folds_ids_in_a_hash_route() {
+        assert_eq!(
+            page_key("http://h/#/orders/12"),
+            page_key("http://h/#/orders/13")
+        );
+    }
+
+    #[test]
+    fn page_key_folds_ids_and_query_values() {
+        assert_eq!(
+            page_key("https://shop.test/product/12?b=2&a=1"),
+            Some("https://shop.test:443/product/:id?a&b".to_owned())
+        );
+        assert_eq!(
+            page_key("https://shop.test/product/13?a=9&b=1&a=3"),
+            page_key("https://shop.test/product/12?b=2&a=1")
+        );
+    }
+
+    #[test]
+    fn page_key_writes_the_default_port() {
+        assert_eq!(page_key("http://h/"), page_key("http://h:80/"));
+    }
+
+    #[test]
+    fn page_key_is_none_for_anything_but_http() {
+        assert_eq!(
+            ["about:blank", "file:///etc/hosts", "not a url"].map(page_key),
+            [None, None, None]
+        );
+    }
+
+    #[test]
+    fn action_key_cuts_a_long_label_on_a_character_boundary() {
+        let label = format!("button \"{}\"", "가".repeat(40));
+        let key = action_key("p", &label);
+        let kept = key.strip_prefix("p ").unwrap();
+        assert!(
+            kept.len() <= LABEL_BYTES && label.starts_with(kept),
+            "{kept}"
+        );
+    }
+
+    #[test]
+    fn endpoint_key_matches_the_api_map_key() {
+        assert_eq!(
+            endpoint_key("get", "http://127.0.0.1:8120/api/users/42?x=1"),
+            Some("GET http://127.0.0.1:8120/api/users/:id".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_waiting_page_goes_to_the_first_worker_that_claims_it() {
+        let mut ledger = ExploreLedger::new();
+        ledger.add_page(&home());
+        assert_eq!(
+            [ledger.claim_page(&home(), 1), ledger.claim_page(&home(), 2)],
+            [PageClaim::Won, PageClaim::Taken(PageState::Exploring(1))]
+        );
+    }
+
+    #[test]
+    fn a_worker_may_return_to_its_own_page_after_finishing_it() {
+        let mut ledger = ExploreLedger::new();
+        ledger.claim_page(&home(), 1);
+        ledger.finish_page(&home(), 1);
+        assert_eq!(
+            (ledger.claim_page(&home(), 1), ledger.page(&home())),
+            (PageClaim::Won, Some(PageState::Done(1)))
+        );
+    }
+
+    #[test]
+    fn a_finished_page_is_taken_for_other_workers() {
+        let mut ledger = ExploreLedger::new();
+        ledger.claim_page(&home(), 1);
+        ledger.finish_page(&home(), 1);
+        assert_eq!(
+            ledger.claim_page(&home(), 2),
+            PageClaim::Taken(PageState::Done(1))
+        );
+    }
+
+    #[test]
+    fn the_ledger_refuses_pages_past_its_cap() {
+        let mut ledger = ExploreLedger::new();
+        for page in 0..PAGE_CAP + 100 {
+            ledger.add_page(&format!("http://h:80/p{page}"));
+        }
+        assert_eq!(
+            (ledger.pages(), ledger.claim_page("http://h:80/late", 1)),
+            (PAGE_CAP, PageClaim::Full)
+        );
+    }
+
+    #[test]
+    fn adding_a_known_page_changes_nothing() {
+        let mut ledger = ExploreLedger::new();
+        ledger.claim_page(&home(), 1);
+        assert_eq!(
+            (ledger.add_page(&home()), ledger.page(&home())),
+            (false, Some(PageState::Exploring(1)))
+        );
+    }
+
+    #[test]
+    fn a_second_claim_of_an_action_names_the_worker_pressing_it() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        let first = ledger.claim_action(&home(), "button \"Archive\"", 1, now);
+        let second = ledger.claim_action(&home(), "button \"Archive\"", 2, now);
+        assert_eq!(
+            (first, second),
+            (ActionClaim::Won, ActionClaim::Pressing { by: 1 })
+        );
+    }
+
+    #[test]
+    fn a_finished_action_hands_its_endpoints_to_the_next_worker() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        ledger.claim_action(&home(), "button \"Lookup\"", 1, now);
+        ledger.record_action(
+            &home(),
+            "button \"Lookup\"",
+            1,
+            Outcome::Pressed,
+            &endpoints(1),
+        );
+        assert_eq!(
+            ledger.claim_action(&home(), "button \"Lookup\"", 2, now),
+            ActionClaim::Done {
+                by: 1,
+                outcome: Outcome::Pressed,
+                endpoints: endpoints(1),
+            }
+        );
+    }
+
+    #[test]
+    fn the_same_label_on_another_page_is_another_action() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        ledger.claim_action(&home(), "link \"Orders\"", 1, now);
+        assert_eq!(
+            ledger.claim_action("http://127.0.0.1:8120/cart", "link \"Orders\"", 2, now),
+            ActionClaim::Won
+        );
+    }
+
+    #[test]
+    fn a_claim_without_a_result_goes_to_the_next_worker_after_the_timeout() {
+        let mut ledger = ExploreLedger::new();
+        let then = Instant::now();
+        ledger.claim_action(&home(), "button \"Archive\"", 1, then);
+        let later = then + CLAIM_TIMEOUT;
+        assert_eq!(
+            (
+                ledger.claim_action(&home(), "button \"Archive\"", 2, later),
+                ledger.claim_action(&home(), "button \"Archive\"", 1, later),
+            ),
+            (ActionClaim::Won, ActionClaim::Pressing { by: 2 })
+        );
+    }
+
+    #[test]
+    fn a_released_action_can_be_claimed_by_another_worker() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        ledger.claim_action(&home(), "button \"Archive\"", 1, now);
+        ledger.release_action(&home(), "button \"Archive\"", 1);
+        assert_eq!(
+            ledger.claim_action(&home(), "button \"Archive\"", 2, now),
+            ActionClaim::Won
+        );
+    }
+
+    #[test]
+    fn only_the_claiming_worker_can_release_or_record() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        ledger.claim_action(&home(), "button \"Archive\"", 1, now);
+        ledger.release_action(&home(), "button \"Archive\"", 2);
+        ledger.record_action(&home(), "button \"Archive\"", 2, Outcome::Failed, &[]);
+        assert_eq!(
+            ledger.claim_action(&home(), "button \"Archive\"", 3, now),
+            ActionClaim::Pressing { by: 1 }
+        );
+    }
+
+    #[test]
+    fn actions_past_the_page_cap_are_untracked() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        for n in 0..ACTIONS_PER_PAGE {
+            ledger.claim_action(&home(), &format!("button \"b{n}\""), 1, now);
+        }
+        assert_eq!(
+            ledger.claim_action(&home(), "button \"one more\"", 1, now),
+            ActionClaim::Untracked
+        );
+    }
+
+    #[test]
+    fn recorded_endpoints_are_kept_once_and_capped() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        let mut seen = endpoints(ENDPOINTS_PER_ACTION + 4);
+        seen.insert(1, seen[0].clone());
+        ledger.claim_action(&home(), "button \"All\"", 1, now);
+        ledger.record_action(&home(), "button \"All\"", 1, Outcome::Pressed, &seen);
+        let ActionClaim::Done {
+            endpoints: kept, ..
+        } = ledger.claim_action(&home(), "button \"All\"", 2, now)
+        else {
+            panic!("the action has a result");
+        };
+        assert_eq!(kept, endpoints(ENDPOINTS_PER_ACTION));
+    }
+}

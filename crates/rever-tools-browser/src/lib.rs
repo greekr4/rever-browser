@@ -42,6 +42,7 @@ macro_rules! tool {
 pub mod bridge;
 pub mod browser;
 pub mod cdp_eval;
+pub mod explore_ledger;
 pub mod gestures;
 pub mod human_input;
 pub mod markdown;
