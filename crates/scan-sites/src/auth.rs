@@ -31,7 +31,11 @@ pub fn issue(user: &str, role: &str, seconds: i64) -> String {
 
 /// The claims of the bearer token of a request that carries a valid one.
 pub fn caller(request: &Request) -> Option<Value> {
-    let token = request.header("authorization")?.strip_prefix("Bearer ")?;
+    verify(request.header("authorization")?.strip_prefix("Bearer ")?)
+}
+
+/// The claims of a token whose signature holds and that did not expire.
+pub fn verify(token: &str) -> Option<Value> {
     let (signed, signature) = token.rsplit_once('.')?;
     if URL_SAFE_NO_PAD.decode(signature).ok()? != sign(signed) {
         return None;

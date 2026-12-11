@@ -32,8 +32,11 @@ cargo run -p scan-sites -- check
 - `POST /__reset` brings the data back and empties the hit log. A `GET` on it changes
   nothing. No page names the path.
 - Every copy answers `POST /api/auth/login` with `{ "user", "password" }` and gives an
-  access token in `accessToken`. The token lasts ten minutes and rides in
-  `Authorization: Bearer`. The accounts are in the answer key.
+  access token in `accessToken` that rides in `Authorization: Bearer`. The shop token
+  lasts ten minutes. The feed token lasts 90 seconds and `POST /api/auth/refresh`
+  buys a new one with the `feed-refresh` cookie. The accounts are in the answer key.
+- A route with `csrf` reads the cookie `csrf-<port>` and the `X-CSRF-Token` header has
+  to repeat it. `GET /api/auth/csrf` of the feed hands both out.
 - A call that misses what its route needs gets a 400 that names it: `missing_header`,
   `missing_param`, `missing_field` or `bad_type`.
 
@@ -45,8 +48,8 @@ at `~/.rever-e2e/sites/scan-sites` on this Mac. The answer keys start it from th
 | Copy | Port | Start | What it shows |
 |---|---|---|---|
 | `shop` | 8200 | `scan-sites shop` | Filters and sort on a list. Search with a debounce. Infinite scroll by cursor. Stock for a page of cards in one call. A cart. A checkout in three steps with an idempotency key. Order tracking by a typed number. Calls that only the script holds |
-| `feed` | 8201 | `scan-sites feed` | A social feed. Not built yet |
-| `admin` | 8202 | `scan-sites admin` | An admin console with a CSRF token and a token refresh. Not built yet |
+| `feed` | 8201 | `scan-sites feed` | A feed that scrolls by cursor. Likes and follow that toggle. Comments by cursor. A batch call for the authors of a page. Mentions with a debounce. A photo upload in two steps. Notifications that poll every 15 seconds. A CSRF token in a cookie. An access token of 90 seconds and a refresh cookie. Direct messages in a script that loads with its route. A path that only base64 text holds |
+| `admin` | 8202 | `scan-sites admin` | An admin console. Not built yet |
 
 New copies take the next free port from 8200 upward. Port 8099 belongs to the owner's
 lab and 8120 to the old harness.
@@ -71,10 +74,10 @@ The rest of each entry tells a scan what a call needs and which patterns it show
 | Field | What it says |
 |---|---|
 | `params` | `required` and `optional` query parameters |
-| `body` | The JSON fields a call has to hold and their types. `[integer]` is an array of integers |
+| `body` | The JSON fields of a call and their types. `[integer]` is an array of integers. A type behind `?` may be left out. `file` is a file part of a multipart body |
 | `header` | A request header a call has to hold |
 | `auth` | `none`. `user` for any signed in caller. `admin` only for the admin role |
-| `csrf` | `true` when `X-CSRF-Token` has to repeat the `csrf` cookie |
+| `csrf` | `true` when `X-CSRF-Token` has to repeat the cookie `csrf-<port>` of the copy |
 | `source` | `literal` when the path up to its first parameter is written in a served file. `assembled` when the page joins it from pieces. `absent` when no part of the path is in any served file |
 | `patterns` | Ids from `PATTERNS.md` |
 | `example` | The values of one call by name. A path parameter, a query parameter, a body field or the header of the entry. Path, query and header values are strings and a body value has the type of its field |
