@@ -1898,7 +1898,7 @@ mod tests {
         for tab in &tabs {
             *tab.capture.lock().unwrap() = Some(four_button_page());
         }
-        ctx.state::<ExploreShare>().start();
+        start_share(&ctx);
         snapshot_both(&ctx).await;
         for r in ["r1", "r2", "r3", "r4"] {
             let _ = tokio::join!(
