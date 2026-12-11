@@ -13,7 +13,7 @@ use servo::{
     PermissionFeature, PermissionRequest, PrefValue, RenderingContext, Servo, ServoBuilder,
     ServoDelegate, SoftwareRenderingContext, Theme, UserContentManager, UserScript,
     WebDriverCommandMsg, WebDriverFrameId, WebDriverScriptCommand, WebResourceLoad, WebView,
-    WebViewBuilder, WebViewDelegate,
+    WebViewBuilder, WebViewDelegate, WebViewId,
 };
 use servo_base::generic_channel;
 use servo_base::id::BrowsingContextId;
@@ -191,7 +191,17 @@ type Controls = Rc<RefCell<Vec<(TabId, EmbedderControl)>>>;
 /// cannot (a contenteditable editing host), and preedit text must not be inserted.
 type ImeControl = Rc<Cell<Option<EmbedderControlId>>>;
 /// Decides each HTTP request before it is sent; dropping the load sends it.
-type LoadHook = Rc<RefCell<Option<Box<dyn FnMut(WebResourceLoad)>>>>;
+/// The app's request hook: the requesting tab's [`webview_key`] and the load.
+type LoadHook = Rc<RefCell<Option<Box<dyn FnMut(u64, WebResourceLoad)>>>>;
+
+/// A WebView id hashed to a u64: the same fixed-seed hash the network tap stamps
+/// onto captured requests, so a request the app answers itself names its tab too.
+fn webview_key(id: WebViewId) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
+}
 
 struct Delegate {
     tab: TabId,
@@ -262,9 +272,9 @@ impl WebViewDelegate for Delegate {
         self.push(EngineEvent::Opened(id));
     }
 
-    fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
+    fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
         if let Some(hook) = self.loads.borrow_mut().as_mut() {
-            hook(load);
+            hook(webview_key(webview.id()), load);
         }
     }
 
@@ -595,11 +605,7 @@ impl Engine {
     /// stamps onto captured requests (same fixed-seed hash of the same
     /// WebViewId), so a tab index resolves to its captured requests.
     pub fn webview_u64(&self, id: TabId) -> Option<u64> {
-        use std::hash::{Hash, Hasher};
-        let wid = self.page(id)?.webview.id();
-        let mut hasher = std::hash::DefaultHasher::new();
-        wid.hash(&mut hasher);
-        Some(hasher.finish())
+        Some(webview_key(self.page(id)?.webview.id()))
     }
 
     fn page(&self, id: TabId) -> Option<&Page> {
@@ -654,8 +660,9 @@ impl Engine {
     }
 
     /// Paint the tab's page and read it back as RGBA.
-    /// Have `hook` decide every HTTP request of every tab before it is sent.
-    pub fn on_resource_load(&self, hook: impl FnMut(WebResourceLoad) + 'static) {
+    /// Have `hook` decide every HTTP request of every tab before it is sent. It gets
+    /// the requesting tab's webview key with each load.
+    pub fn on_resource_load(&self, hook: impl FnMut(u64, WebResourceLoad) + 'static) {
         *self.loads.borrow_mut() = Some(Box::new(hook));
     }
 

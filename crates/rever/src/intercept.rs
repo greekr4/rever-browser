@@ -163,9 +163,9 @@ pub fn on_load(
     state: Arc<InterceptState>,
     held: Held,
     note: impl Fn(RequestPatch),
-) -> impl FnMut(WebResourceLoad) {
+) -> impl FnMut(u64, WebResourceLoad) {
     let mut next_id = 0u64;
-    move |load| {
+    move |tab, load| {
         let url = load.request.url.to_string();
         let resource_type = {
             let destination = format!("{:?}", load.request.destination);
@@ -174,27 +174,28 @@ pub fn on_load(
         next_id += 1;
         let request_id = format!("servo-{next_id}");
         let noted = |status: Option<u16>| {
-            let mut headers = traffic::Headers::new();
-            for (name, value) in &load.request.headers {
-                let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
-                headers.insert(name.as_str().to_owned(), value);
-            }
-            note(RequestPatch {
-                request_id: request_id.clone(),
-                url: Some(url.clone()),
-                method: Some(load.request.method.to_string()),
-                resource_type: Some(resource_type.clone()),
-                request_headers: Some(headers),
+            note(answered_patch(
+                &request_id,
+                &url,
+                load.request.method.as_str(),
+                &resource_type,
+                &load.request.headers,
+                tab,
                 status,
-                ..RequestPatch::default()
-            });
+            ));
         };
         // The fence comes before any rule: while a crawl holds it, a request that
         // would change server state gets an empty 204 here and is only recorded.
         // As in the TypeScript, only for a request inside the scope that was set:
         // the crawl's own report draws the same line. The strict fence of an
-        // exploring scan holds the writes outside the scope too.
-        if let Some(reason) = fence::hold_reason(load.request.method.as_str(), &url) {
+        // exploring scan holds the writes outside the scope too, and WebSocket
+        // handshakes: their frames would never pass this hook.
+        let reason = fence::hold_reason(load.request.method.as_str(), &url).or_else(|| {
+            is_websocket_handshake(&load.request.headers)
+                .then(|| fence::websocket_hold_reason(&url))
+                .flatten()
+        });
+        if let Some(reason) = reason {
             fence::record_fence_block(load.request.method.as_str(), &url, reason);
             noted(Some(204));
             let held_back = Decision::Fulfill {
@@ -254,6 +255,42 @@ pub fn on_load(
             }
         }
     }
+}
+
+/// What the capture records for a request answered here. It names the tab, so an
+/// action's triggered requests show a write the fence held as that tab's.
+fn answered_patch(
+    request_id: &str,
+    url: &str,
+    method: &str,
+    resource_type: &str,
+    request_headers: &HeaderMap,
+    tab: u64,
+    status: Option<u16>,
+) -> RequestPatch {
+    let mut headers = traffic::Headers::new();
+    for (name, value) in request_headers {
+        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        headers.insert(name.as_str().to_owned(), value);
+    }
+    RequestPatch {
+        request_id: request_id.to_owned(),
+        url: Some(url.to_owned()),
+        method: Some(method.to_owned()),
+        resource_type: Some(resource_type.to_owned()),
+        request_headers: Some(headers),
+        status,
+        tab_id: Some(tab),
+        ..RequestPatch::default()
+    }
+}
+
+/// Whether a request is a WebSocket opening handshake. Servo sends it through the
+/// fetch with an `http` or `https` URL and an `Upgrade: websocket` header.
+fn is_websocket_handshake(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::UPGRADE)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
 }
 
 /// Carry out a decision on a request. Dropping it is what "continue" means.
@@ -366,5 +403,50 @@ impl InterceptEngine for AppIntercept {
         _error_reason: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         self.decide(request_id, Decision::Fail)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, HeaderValue::from_static(value));
+        }
+        map
+    }
+
+    #[test]
+    fn a_held_write_names_its_tab() {
+        let patch = answered_patch(
+            "servo-1",
+            "https://shop.example.test/cart",
+            "POST",
+            "XHR",
+            &HeaderMap::new(),
+            42,
+            Some(204),
+        );
+        assert_eq!((patch.tab_id, patch.status), (Some(42), Some(204)));
+    }
+
+    #[test]
+    fn an_upgrade_to_websocket_is_a_handshake_in_any_case() {
+        assert!(is_websocket_handshake(&headers(&[(
+            "upgrade",
+            "WebSocket"
+        )])));
+    }
+
+    #[test]
+    fn a_request_without_an_upgrade_is_not_a_handshake() {
+        assert!(!is_websocket_handshake(&headers(&[("accept", "*/*")])));
+    }
+
+    #[test]
+    fn an_upgrade_to_another_protocol_is_not_a_handshake() {
+        assert!(!is_websocket_handshake(&headers(&[("upgrade", "h2c")])));
     }
 }
