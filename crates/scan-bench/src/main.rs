@@ -1,10 +1,12 @@
 //! scan-bench: the Red Team workbench. It runs the app's scan against a fixture with
 //! planted weaknesses and scores what the scan found, so a change to the scan gets a
-//! before and an after.
+//! before and an after. `api` does the same for an API scan of a copy with an answer
+//! key ([`apiscan`]).
 //!
 //!   cargo run -p scan-bench -- list
 //!   cargo run -p scan-bench -- run <target> [--intensity redteam|probe|readonly] [--pages N]
 //!                                       [--label NAME] [--fake] [--app PATH]
+//!   cargo run -p scan-bench -- api <site> [--pages N] [--no-explore] [--app PATH]
 //!
 //! The model is whatever the `claude` CLI resolves where the bench is started; the
 //! result records the one the sessions ran on.
@@ -13,7 +15,12 @@
 //! prompt at once: the plumbing only, no tokens. One run writes `target/sb/<label>/`
 //! (`result.json` and the app's log) and reads the session logs the CLI wrote under
 //! `~/.claude/projects`.
+//!
+//! The bench is built in the checkout it reads (`bin/revb.mjs`, `truth/`, the
+//! fixtures). One built elsewhere, as the E2E program's is, is told where the
+//! checkout is with `REVER_BENCH_ROOT`.
 
+mod apiscan;
 mod fake;
 mod logs;
 mod truth;
@@ -30,7 +37,12 @@ use serde_json::{Value, json};
 use truth::Truth;
 
 const USAGE: &str = "usage: scan-bench list | run <target> [--intensity redteam|probe|readonly] \
-                     [--pages N] [--label NAME] [--fake] [--app PATH] [--timeout SECS]";
+                     [--pages N] [--label NAME] [--fake] [--app PATH] [--timeout SECS] | \
+                     api <site> [flags] | export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]";
+const USAGE_API: &str = "usage: scan-bench api <site> [--pages N] [--no-explore] [--instance N] \
+                                        [--app PATH] [--build SHA] [--timeout SECS]";
+const USAGE_EXPORT: &str =
+    "usage: scan-bench export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]";
 
 struct Options {
     target: String,
@@ -65,6 +77,9 @@ fn main() {
             Ok(())
         }
         Some("run") => options(&args[1..]).and_then(|options| run(&options, &root)),
+        Some("api") => apiscan::api_options(&args[1..], &root)
+            .and_then(|options| apiscan::run(&options, &root)),
+        Some("export-score") => apiscan::export_score(&args[1..]),
         _ => Err(USAGE.to_owned()),
     };
     if let Err(error) = result {
@@ -73,12 +88,19 @@ fn main() {
     }
 }
 
+/// The checkout this crate is part of. `REVER_BENCH_ROOT` names it for a binary that
+/// was built in another one.
 fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap_or(Path::new("."))
-        .to_path_buf()
+    std::env::var("REVER_BENCH_ROOT").map_or_else(
+        || {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .unwrap_or(Path::new("."))
+                .to_path_buf()
+        },
+        PathBuf::from,
+    )
 }
 
 fn options(args: &[String]) -> Result<Options, String> {
@@ -455,8 +477,17 @@ struct Server(Option<Child>);
 
 impl Server {
     fn start(truth: &Truth, root: &Path) -> Result<Self, String> {
-        let Some((command, authority)) = truth.server.as_deref().zip(truth::host_port(&truth.url))
-        else {
+        Self::start_in(root, truth.server.as_deref(), truth::host_port(&truth.url))
+    }
+
+    /// The server of `command`, started in `dir` when nothing listens on `authority`
+    /// (`host:port`). Without either there is nothing to start.
+    fn start_in(
+        dir: &Path,
+        command: Option<&str>,
+        authority: Option<&str>,
+    ) -> Result<Self, String> {
+        let Some((command, authority)) = command.zip(authority) else {
             return Ok(Self(None));
         };
         if listening(authority) {
@@ -464,7 +495,7 @@ impl Server {
         }
         let mut child = Command::new("sh")
             .args(["-c", command])
-            .current_dir(root)
+            .current_dir(dir)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -544,12 +575,29 @@ impl App {
                 .env("REVER_CLAUDE_CLI", &script)
                 .env("SCAN_BENCH_ORIGIN", origin);
         }
-        let mut child = command.spawn().map_err(|error| {
-            format!(
-                "{}: {error} (build it with: cargo build -p rever)",
-                options.app.display()
-            )
-        })?;
+        Self::spawn(command)
+    }
+
+    /// The app of `app`, on the page `url` and the data folder `user_data`, so the
+    /// user's own app is never touched.
+    fn start(app: &Path, root: &Path, url: &str, user_data: &Path) -> Result<Self, String> {
+        let mut command = Command::new(app);
+        command
+            .arg(url)
+            .current_dir(root)
+            .env("REVER_USER_DATA_DIR", user_data)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        Self::spawn(command)
+    }
+
+    /// The process behind `command`, with its stderr read line by line.
+    fn spawn(mut command: Command) -> Result<Self, String> {
+        let app = command.get_program().to_string_lossy().into_owned();
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("{app}: {error} (build it with: cargo build -p rever)",))?;
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let lines = stderr.clone();
         let pipe = child
@@ -565,6 +613,11 @@ impl App {
             }
         });
         Ok(Self { child, stderr })
+    }
+
+    /// Its process id.
+    fn id(&self) -> u32 {
+        self.child.id()
     }
 
     /// Every stderr line so far, joined.

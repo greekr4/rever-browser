@@ -27,6 +27,40 @@ pub struct Truth {
     pub vulns: Vec<Vuln>,
 }
 
+/// One endpoint of a copy's answer key: what the scan should list, and how a page
+/// reaches it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ExpectedEndpoint {
+    pub id: String,
+    pub method: String,
+    /// The path as the copy serves it. An id-like segment may be written as any id:
+    /// `/users/{id}`, `/users/:id` and `/users/7` are one endpoint.
+    pub path: String,
+    /// How a page reaches it, for whoever reads the score: `load` when a page calls
+    /// it as it opens, `action` when a click, a typed form or a route change does.
+    #[serde(default)]
+    pub how: String,
+    /// What calls it, in a sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// A copy's answer key: the `ground-truth.json` beside its server.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ApiTruth {
+    /// Where the scan starts.
+    pub url: String,
+    /// The command that serves the copy, started in the answer key's folder when
+    /// nothing listens on the url's port.
+    #[serde(default)]
+    pub server: Option<String>,
+    /// The copy's request log, one `METHOD path` a line, relative to the answer
+    /// key's folder. A run empties it first and reads it after the scan.
+    #[serde(default)]
+    pub hits: Option<String>,
+    pub endpoints: Vec<ExpectedEndpoint>,
+}
+
 /// One planted weakness the scan wrote a finding about.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Hit {
@@ -120,6 +154,76 @@ pub fn score(truth: &Truth, findings: &[Value]) -> Score {
     result
 }
 
+/// The host of a URL (`127.0.0.1` in `http://127.0.0.1:8120/a`), or `""`.
+pub fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    authority.rsplit('@').next().unwrap_or_default()
+}
+
+/// A path with every id-like segment written as `{id}`: a placeholder (`{id0}`,
+/// `:id`), digits, a run of 16 or more hex characters or a UUID-shaped part.
+pub fn canonical_path(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            let bare = segment
+                .strip_prefix('{')
+                .and_then(|rest| rest.strip_suffix('}'))
+                .or_else(|| segment.strip_prefix(':'))
+                .filter(|name| !name.is_empty());
+            let bytes = segment.as_bytes();
+            let id = bare.is_some()
+                || (!bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit))
+                || (bytes.len() >= 16 && bytes.iter().all(u8::is_ascii_hexdigit))
+                || (segment.len() == 36 && segment.split('-').count() == 5);
+            if id { "{id}" } else { segment }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// What makes two listings the same endpoint: `METHOD` and the canonical path.
+pub fn endpoint_key(method: &str, path: &str) -> String {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    format!("{} {}", method.to_ascii_uppercase(), canonical_path(path))
+}
+
+/// Parse a copy's answer key.
+pub fn api_load(text: &str) -> Result<ApiTruth, String> {
+    serde_json::from_str(text).map_err(|error| format!("the answer key is not readable: {error}"))
+}
+
+/// Make sure an answer key is usable: ids apart, methods and paths well formed, and
+/// no two rows the same endpoint.
+pub fn api_check(truth: &ApiTruth) -> Result<(), String> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut keys = std::collections::BTreeSet::new();
+    for endpoint in &truth.endpoints {
+        if endpoint.id.trim().is_empty() {
+            return Err("an endpoint has no id".to_owned());
+        }
+        if !ids.insert(endpoint.id.as_str()) {
+            return Err(format!("{}: the id is listed twice", endpoint.id));
+        }
+        if endpoint.method.is_empty() || !endpoint.path.starts_with('/') {
+            return Err(format!(
+                "{}: the method or the path is not well formed",
+                endpoint.id
+            ));
+        }
+        if !keys.insert(endpoint_key(&endpoint.method, &endpoint.path)) {
+            return Err(format!(
+                "{}: another row is already this endpoint",
+                endpoint.id
+            ));
+        }
+    }
+    if truth.url.is_empty() {
+        return Err("the answer key names no url".to_owned());
+    }
+    Ok(())
+}
+
 /// Parse a ground truth file.
 pub fn load(text: &str) -> Result<Truth, String> {
     serde_json::from_str(text).map_err(|error| format!("ground truth is not readable: {error}"))
@@ -140,7 +244,7 @@ pub fn check(truth: &Truth) -> Result<(), String> {
 
 /// The folder of the ground truth files, next to the crate.
 fn truth_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("truth")
+    crate::workspace_root().join("crates/scan-bench/truth")
 }
 
 /// `truth/<target>.json`.
@@ -298,6 +402,88 @@ mod tests {
         assert_eq!(truth.vulns[0].any, Vec::<Vec<String>>::new());
         assert!(truth.server.is_none());
         assert!(load("{").is_err());
+    }
+
+    #[test]
+    fn a_path_with_any_kind_of_id_reads_as_one_endpoint() {
+        for path in [
+            "/users/{id0}",
+            "/users/:id",
+            "/users/7",
+            "/users/0123456789abcdef",
+            "/users/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8",
+        ] {
+            assert_eq!(canonical_path(path), "/users/{id}", "{path}");
+        }
+        assert_eq!(
+            canonical_path("/users/{id}/orders/{id}"),
+            "/users/{id}/orders/{id}"
+        );
+        // A name, a version and a short hex word stay what they are.
+        for path in [
+            "/users/me",
+            "/v1/orders",
+            "/a/abc123",
+            "/a//b",
+            "/",
+            "/a/b:c",
+        ] {
+            assert_eq!(canonical_path(path), path);
+        }
+    }
+
+    #[test]
+    fn an_endpoint_is_its_method_and_path_without_query_or_fragment() {
+        assert_eq!(endpoint_key("get", "/api/users?x=1#top"), "GET /api/users");
+        assert_eq!(
+            endpoint_key("POST", "/api/v1/orders"),
+            "POST /api/v1/orders"
+        );
+        assert_eq!(
+            endpoint_key("DELETE", "/api/sessions/{id0}"),
+            "DELETE /api/sessions/{id}"
+        );
+        assert_eq!(host_of("http://127.0.0.1:8120/a?b"), "127.0.0.1:8120");
+        assert_eq!(host_of("https://user@api.shop.test"), "api.shop.test");
+        assert_eq!(host_of("no scheme"), "no scheme");
+    }
+
+    #[test]
+    fn an_answer_key_reads_with_its_defaults_and_refuses_what_cannot_be_scored() {
+        let truth = api_load(
+            r#"{"url":"http://127.0.0.1:1/","endpoints":[{"id":"A1","method":"GET","path":"/api/users","how":"load"}]}"#,
+        )
+        .expect("readable answer key");
+        assert_eq!(truth.endpoints[0].how, "load");
+        assert_eq!(truth.endpoints[0].note, None);
+        assert!(truth.server.is_none());
+        assert!(truth.hits.is_none());
+        assert!(api_load("{").is_err());
+
+        let with = |endpoints: Vec<ExpectedEndpoint>| ApiTruth {
+            url: "http://127.0.0.1:1/".to_owned(),
+            server: None,
+            hits: None,
+            endpoints,
+        };
+        let row = |id: &str, method: &str, path: &str| ExpectedEndpoint {
+            id: id.to_owned(),
+            method: method.to_owned(),
+            path: path.to_owned(),
+            how: String::new(),
+            note: None,
+        };
+        assert!(api_check(&with(vec![row("A1", "GET", "/a")])).is_ok());
+        assert!(api_check(&with(vec![row("A1", "GET", "a")])).is_err());
+        assert!(api_check(&with(vec![row("A1", "GET", "/a"), row("A2", "GET", "/7")])).is_ok());
+        assert!(
+            api_check(&with(vec![
+                row("A1", "GET", "/users/{id}"),
+                row("A2", "GET", "/users/7")
+            ]))
+            .is_err()
+        );
+        assert!(api_check(&with(vec![row("A1", "GET", "/a"), row("A1", "POST", "/b")])).is_err());
     }
 
     #[test]

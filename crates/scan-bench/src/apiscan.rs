@@ -1,0 +1,1639 @@
+//! The API scan workbench. It runs an API scan of a copy with an answer key and
+//! scores what the scan mapped against that key.
+//!
+//!   cargo run -p scan-bench -- api <site> [--pages N] [--no-explore] [--instance N]
+//!   cargo run -p scan-bench -- export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]
+//!
+//! `<site>` is a folder of `test-fixtures/api-scan-sites` that holds a
+//! `ground-truth.json`, or the path of such a file. A run starts the copy, launches
+//! the app on its own data folder under `~/.rever-e2e/data`, scans the copy through
+//! `redteam_start` and waits for the end. It then copies the scan's log and report,
+//! reads the Client shelf the app wrote, scores it against the key, writes
+//! `score.json` into `~/.rever-e2e/runs/<time>-<site>/` and one line into
+//! `~/.rever-e2e/scoreboard.jsonl`, and removes the data folder.
+//!
+//! The model is whatever `REVER_SCAN_MODEL` names. A run counts only when the scan's
+//! log names the GLM agent and the CLI's session logs say a `glm` model answered.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use truth::{ApiTruth, ExpectedEndpoint, endpoint_key, host_of};
+
+use crate::{
+    App, Scan, Server, USAGE_API, USAGE_EXPORT, git_head, grouped, logs, logs_dir, revb,
+    session_stats,
+};
+
+/// The tools of an explore worker that act on the page.
+const ACTIONS: &[&str] = &[
+    "browser_click",
+    "browser_type",
+    "browser_select_option",
+    "browser_navigate",
+];
+const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+/// A copy's request log is to the second, so a hit can be stamped before the action
+/// that caused it had even started.
+const SLACK_MS: i64 = 1_000;
+/// Run folders kept under `~/.rever-e2e/runs`.
+const RUNS_KEPT: usize = 30;
+/// How long a run waits for the report after the scan's last line.
+const SETTLE: Duration = Duration::from_secs(15);
+
+// ── time ───────────────────────────────────────────────────────────────────────
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let month_from_march = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The date of days since the epoch, as (year, month, day).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// Epoch milliseconds of `2026-12-11T09:30:00.928Z`, as the scan's log writes time.
+fn epoch_ms(iso: &str) -> Option<i64> {
+    let number = |text: &str| text.parse::<i64>().ok();
+    let (date, time) = iso.split_once('T')?;
+    let mut date = date.split('-');
+    let mut time = time.split(':');
+    let second = time.next_back()?.trim_end_matches('Z');
+    let (second, fraction) = second.split_once('.').unwrap_or((second, "0"));
+    let (year, month, day) = (
+        number(date.next()?)?,
+        number(date.next()?)?,
+        number(date.next()?)?,
+    );
+    let (hour, minute) = (number(time.next()?)?, number(time.next()?)?);
+    let places = u32::try_from(fraction.len().min(3)).unwrap_or(0);
+    let ms = number(fraction).map_or(0, |digits| digits * 10_i64.pow(3 - places));
+    Some(
+        (days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + number(second)?)
+            * 1_000
+            + ms,
+    )
+}
+
+/// `2026-12-11T09:30:00Z` of epoch seconds, as the scan's log writes time.
+fn iso_utc(secs: u64) -> String {
+    let (days, clock) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (year, month, day) = civil_from_days(i64::try_from(days).unwrap_or(i64::MAX));
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        clock / 3_600,
+        clock / 60 % 60,
+        clock % 60
+    )
+}
+
+/// `20261211-093000` of `secs`: a run folder's name, which sorts in run order.
+fn stamp(secs: u64) -> String {
+    let (days, clock) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (year, month, day) = civil_from_days(i64::try_from(days).unwrap_or(i64::MAX));
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        clock / 3_600,
+        clock / 60 % 60,
+        clock % 60
+    )
+}
+
+// ── what a run reads ───────────────────────────────────────────────────────────
+
+/// One request the copy's server logged: when, and which `METHOD path`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    /// Epoch milliseconds, when the line carries a time.
+    pub at: Option<i64>,
+    pub method: String,
+    pub path: String,
+}
+
+/// The requests in a copy's request log, one `METHOD path` a line, each with the
+/// time in front of it or without one.
+pub fn read_hits(text: &str) -> Vec<Hit> {
+    text.lines()
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let method = words.iter().position(|word| METHODS.contains(word))?;
+            let path = *words.get(method + 1)?;
+            Some(Hit {
+                at: (method > 0)
+                    .then(|| words.first())
+                    .flatten()
+                    .and_then(|first| epoch_ms(first)),
+                method: words[method].to_owned(),
+                path: path.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// One call a scan worker made, as the scan's log has it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    /// Epoch milliseconds, when its result came back.
+    pub at: Option<i64>,
+    pub worker: String,
+    pub tool: String,
+    /// Its arguments, as one line of JSON.
+    pub args: String,
+}
+
+/// What the scan's JSONL log says of one run.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunLog {
+    /// The `scan_start` event: purpose, target, model, budget.
+    pub start: Value,
+    /// The `scan_end` event: how it ended, seconds, tokens.
+    pub end: Option<Value>,
+    /// Each worker and when it started.
+    pub opened: Vec<(String, Option<i64>)>,
+    pub calls: Vec<ToolCall>,
+    /// Page actions the workers took, added up.
+    pub actions: u64,
+    pub errors: usize,
+}
+
+/// Read the scan's JSONL log, as the app writes it under `scan-logs/`.
+pub fn read_run_log(text: &str) -> RunLog {
+    let mut log = RunLog::default();
+    for line in text.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let at = entry["ts"].as_str().and_then(epoch_ms);
+        let worker = || entry["worker"].as_str().map(str::to_owned);
+        match entry["event"].as_str() {
+            Some("scan_start") => log.start = entry,
+            Some("scan_end") => log.end = Some(entry),
+            Some("worker_start") => {
+                if let Some(worker) = worker() {
+                    log.opened.push((worker, at));
+                }
+            }
+            Some("tool_call") => {
+                if let (Some(worker), Some(tool)) = (worker(), entry["tool"].as_str()) {
+                    log.calls.push(ToolCall {
+                        at,
+                        worker,
+                        tool: tool.to_owned(),
+                        args: entry.get("args").map_or(String::new(), Value::to_string),
+                    });
+                }
+            }
+            Some("worker_end") => log.actions += entry["actions"].as_u64().unwrap_or(0),
+            Some("error") => log.errors += 1,
+            _ => {}
+        }
+    }
+    log
+}
+
+/// The explore worker whose action was running when the page called something at
+/// `at`, for how the endpoint was reached: `w3 browser_click {"ref":"r5"}`. `None`
+/// when no action was: the page called it as it opened, or on a timer.
+///
+/// An action runs from the moment its worker's previous event came back (its start,
+/// or the result of its last call) to the moment its own result came back.
+fn reached_by(log: &RunLog, at: Option<i64>) -> Option<String> {
+    let at = at?;
+    let events = |worker: &str| {
+        log.opened
+            .iter()
+            .map(|(name, at)| (name.as_str(), *at))
+            .chain(log.calls.iter().map(|call| (call.worker.as_str(), call.at)))
+            .filter(|(name, _)| *name == worker)
+            .filter_map(|(_, at)| at)
+    };
+    // Of the actions whose window holds `at`, the one that opened last.
+    let mut latest: Option<(i64, &ToolCall)> = None;
+    for call in &log.calls {
+        if !ACTIONS.contains(&call.tool.as_str()) {
+            continue;
+        }
+        let Some(end) = call.at else {
+            continue;
+        };
+        let Some(opened) = events(&call.worker).filter(|time| *time < end).max() else {
+            continue;
+        };
+        if end < at || opened > at + SLACK_MS || latest.is_some_and(|(time, _)| time >= opened) {
+            continue;
+        }
+        latest = Some((opened, call));
+    }
+    latest.map(|(_, call)| format!("{} {} {}", call.worker, call.tool, call.args))
+}
+
+// ── the score ──────────────────────────────────────────────────────────────────
+
+/// One endpoint of the answer key and what the scan did with it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct EndpointScore {
+    pub id: String,
+    /// `METHOD path`, the path with every id as `{id}`.
+    pub key: String,
+    pub how: String,
+    /// The scan listed it.
+    pub found: bool,
+    /// When a page called it, in seconds into the scan.
+    pub called_at: Option<f64>,
+    /// The worker action that was running then. `None`: the page called it as it
+    /// opened, or on a timer.
+    pub by: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ApiScore {
+    pub expected: usize,
+    pub found: usize,
+    pub missed: Vec<String>,
+    /// What the scan listed and the answer key does not have.
+    pub wrong: Vec<String>,
+    pub endpoints: Vec<EndpointScore>,
+}
+
+/// Compare what the scan listed with the answer key.
+fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> ApiScore {
+    let start = log.start["ts"].as_str().and_then(epoch_ms);
+    let mut wrong: Vec<String> = listed.to_vec();
+    let endpoints = truth
+        .endpoints
+        .iter()
+        .map(|expected| {
+            let key = endpoint_key(&expected.method, &expected.path);
+            let found = wrong.iter().position(|listed| *listed == key);
+            if let Some(at) = found {
+                wrong.swap_remove(at);
+            }
+            let first = hits
+                .iter()
+                .filter(|hit| endpoint_key(&hit.method, &hit.path) == key)
+                .min_by_key(|hit| hit.at.unwrap_or(i64::MAX));
+            EndpointScore {
+                id: expected.id.clone(),
+                key,
+                how: expected.how.clone(),
+                found: found.is_some(),
+                called_at: first
+                    .and_then(|hit| hit.at)
+                    .zip(start)
+                    .map(|(at, start)| ((at - start) as f64 / 1_000.0).max(0.0)),
+                by: first.and_then(|hit| reached_by(log, hit.at)),
+            }
+        })
+        .collect();
+    wrong.sort();
+    let found = endpoints.iter().filter(|endpoint| endpoint.found).count();
+    ApiScore {
+        expected: truth.endpoints.len(),
+        found,
+        missed: endpoints
+            .iter()
+            .filter(|endpoint| !endpoint.found)
+            .map(|endpoint| endpoint.id.clone())
+            .collect(),
+        wrong,
+        endpoints,
+    }
+}
+
+/// `METHOD path` of every endpoint the Client shelf holds for the copy's host, from
+/// its site files. A page can call other hosts; they are not the copy's API.
+fn shelf_keys(sites: &[String], host: &str) -> Vec<String> {
+    let copy = hostname(host);
+    sites
+        .iter()
+        .filter_map(|text| serde_json::from_str::<Value>(text).ok())
+        .filter(|site| {
+            site["baseUrl"]
+                .as_str()
+                .is_some_and(|base| hostname(host_of(base)) == copy)
+        })
+        .flat_map(|site| {
+            site["endpoints"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|endpoint| {
+                    endpoint_key(
+                        endpoint["command"]["method"].as_str().unwrap_or_default(),
+                        endpoint["command"]["path"].as_str().unwrap_or_default(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// A host without its port: `127.0.0.1` of `127.0.0.1:8120`.
+fn hostname(authority: &str) -> &str {
+    let bare = authority.rsplit('@').next().unwrap_or_default();
+    match bare.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|digit| digit.is_ascii_digit()) => host,
+        _ => bare,
+    }
+}
+
+// ── the scoreboard ─────────────────────────────────────────────────────────────
+
+/// Add `line` to the scoreboard. One writer at a time: a second one waits for the
+/// first. A lock older than a minute is of a run that died.
+fn write_line(scoreboard: &Path, line: &str) -> Result<(), String> {
+    let lock = scoreboard.with_extension("lock");
+    take_lock(&lock)?;
+    let mut text = fs::read_to_string(scoreboard).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let written = fs::write(scoreboard, format!("{text}{line}\n"));
+    let _ = fs::remove_dir(&lock);
+    written.map_err(|error| format!("{}: {error}", scoreboard.display()))
+}
+
+/// Take the lock folder, waiting for whoever holds it. A lock older than a minute
+/// is of a run that died.
+fn take_lock(lock: &Path) -> Result<(), String> {
+    let mut waited = Duration::ZERO;
+    loop {
+        match fs::create_dir(lock) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("{}: {error}", lock.display())),
+        }
+        let stale = fs::metadata(lock)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| {
+                modified
+                    .elapsed()
+                    .is_ok_and(|age| age > Duration::from_secs(60))
+            });
+        if stale {
+            let _ = fs::remove_dir(lock);
+            continue;
+        }
+        if waited >= Duration::from_secs(10) {
+            return Err(format!("{} is held by another run", lock.display()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        waited += Duration::from_millis(100);
+    }
+}
+
+/// Write what the export lane proved for run `run` into its line of the scoreboard
+/// and into its `score.json`: `cli` and `mcp` are `ok/total`, or `None` to leave one.
+fn set_export(e2e: &Path, run: &str, cli: Option<&str>, mcp: Option<&str>) -> Result<(), String> {
+    let cli = cli.map(Export::parse).transpose()?;
+    let mcp = mcp.map(Export::parse).transpose()?;
+    let export = Export {
+        cli: cli.map(|(ok, total)| format!("{ok}/{total}")),
+        mcp: mcp.map(|(ok, total)| format!("{ok}/{total}")),
+    };
+    let path = e2e.join("runs").join(run).join("score.json");
+    let text = fs::read_to_string(&path)
+        .map_err(|_| format!("no score.json of run {run} under {}", e2e.display()))?;
+    let mut score: Value =
+        serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    merge(&mut score["export"], &export);
+    fs::write(
+        &path,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&score).unwrap_or_default()
+        ),
+    )
+    .map_err(|error| format!("{}: {error}", path.display()))?;
+
+    let scoreboard = e2e.join("scoreboard.jsonl");
+    let lock = scoreboard.with_extension("lock");
+    take_lock(&lock)?;
+    let mut replaced = false;
+    let mut text = String::new();
+    for line in fs::read_to_string(&scoreboard).unwrap_or_default().lines() {
+        let Ok(mut value) = serde_json::from_str::<Value>(line) else {
+            text.push_str(line);
+            text.push('\n');
+            continue;
+        };
+        if value["run"] == run {
+            merge(&mut value["export"], &export);
+            replaced = true;
+        }
+        text.push_str(&value.to_string());
+        text.push('\n');
+    }
+    let written = fs::write(&scoreboard, text);
+    let _ = fs::remove_dir(&lock);
+    written.map_err(|error| format!("{}: {error}", scoreboard.display()))?;
+    replaced
+        .then_some(())
+        .ok_or_else(|| format!("{run} has no line in the scoreboard"))
+}
+
+/// Put the results that were given into an `export` field.
+fn merge(into: &mut Value, export: &Export) {
+    if !into.is_object() {
+        *into = json!({});
+    }
+    for (name, result) in [("cli", &export.cli), ("mcp", &export.mcp)] {
+        if let Some(result) = result {
+            into[name] = json!(result);
+        }
+    }
+}
+
+/// Delete the run folders past the newest [`RUNS_KEPT`].
+fn prune_runs(e2e: &Path) {
+    let Ok(entries) = fs::read_dir(e2e.join("runs")) else {
+        return;
+    };
+    let mut runs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(is_run)
+        .collect();
+    runs.sort();
+    let old = runs.len().saturating_sub(RUNS_KEPT);
+    for run in &runs[..old] {
+        let _ = fs::remove_dir_all(run);
+    }
+}
+
+/// A run folder is named for its time: `20261211-093000-<site>`.
+fn is_run(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let digits = |from: usize, to: usize| {
+        name.as_bytes()
+            .get(from..to)
+            .is_some_and(|part| part.iter().all(u8::is_ascii_digit))
+    };
+    digits(0, 8) && name.as_bytes().get(8) == Some(&b'-') && digits(9, 15)
+}
+
+// ── a run ──────────────────────────────────────────────────────────────────────
+
+/// The copy's name: its folder when the answer key is the usual `ground-truth.json`,
+/// else the file's own name.
+fn site_name(truth: &Path) -> String {
+    match truth.file_stem().and_then(|stem| stem.to_str()) {
+        Some(stem) if stem != "ground-truth" => stem.to_owned(),
+        _ => truth
+            .parent()
+            .and_then(Path::file_name)
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
+/// The newest app of `~/.rever-e2e/builds/<sha>/`, for a run started without `--app`.
+fn newest_app() -> Option<PathBuf> {
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    for entry in fs::read_dir(e2e_root().join("builds"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let app = entry.path().join("Rever Browser.app/Contents/MacOS/rever");
+        if !app.is_file() {
+            continue;
+        }
+        let built = fs::metadata(&app)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(UNIX_EPOCH);
+        if newest.as_ref().is_none_or(|(time, _)| built > *time) {
+            newest = Some((built, app));
+        }
+    }
+    newest.map(|(_, app)| app)
+}
+
+/// The commit an app was built from, when its path runs through `builds/<sha>/`.
+fn build_of(app: &Path) -> Option<&str> {
+    let mut parts = app
+        .components()
+        .map(|part| part.as_os_str().to_str().unwrap_or_default());
+    let mut previous = parts.next()?;
+    for part in parts {
+        if previous == "builds" {
+            return (!part.is_empty()).then_some(part);
+        }
+        previous = part;
+    }
+    None
+}
+
+/// The options of an API scan run: `api <site> [flags]`, as [`crate::USAGE_API`] lists them.
+pub fn api_options(args: &[String], root: &Path) -> Result<ApiOptions, String> {
+    let first = args.first().ok_or(USAGE_API)?;
+    let named = PathBuf::from(first);
+    let truth = if named.is_file() {
+        named
+    } else {
+        root.join("test-fixtures/api-scan-sites")
+            .join(first)
+            .join("ground-truth.json")
+    };
+    let mut options = ApiOptions {
+        truth,
+        pages: 20,
+        explore: true,
+        instance: 1,
+        app: PathBuf::new(),
+        build: String::new(),
+        timeout: Duration::from_secs(20 * 60),
+    };
+    let number = |flag: &str, raw: &str| -> Result<u64, String> {
+        raw.parse()
+            .ok()
+            .filter(|number| *number > 0)
+            .ok_or_else(|| format!("{USAGE_API}: {flag} is a positive number"))
+    };
+    let mut rest = args.iter().skip(1);
+    while let Some(flag) = rest.next() {
+        let mut value = || {
+            rest.next()
+                .ok_or_else(|| format!("{USAGE_API}: {flag} needs a value"))
+        };
+        match flag.as_str() {
+            "--pages" => options.pages = number(flag, value()?)? as u32,
+            "--no-explore" => options.explore = false,
+            "--instance" => options.instance = number(flag, value()?)? as u32,
+            "--app" => options.app = PathBuf::from(value()?),
+            "--build" => options.build = value()?.clone(),
+            "--timeout" => options.timeout = Duration::from_secs(number(flag, value()?)?),
+            other => return Err(format!("{USAGE_API}: unknown argument {other}")),
+        }
+    }
+    Ok(options)
+}
+
+/// The options of an API scan run.
+pub struct ApiOptions {
+    /// The copy's answer key.
+    pub truth: PathBuf,
+    pub pages: u32,
+    /// Whether model workers act on the pages, as the dialog's Explore does.
+    pub explore: bool,
+    /// Which test instance of the lane this run is: its data folder is `runner-<n>`.
+    pub instance: u32,
+    /// The app to run: by default the newest under `~/.rever-e2e/builds`.
+    pub app: PathBuf,
+    /// The commit the app was built from. By default read from the app's path, or
+    /// from git.
+    pub build: String,
+    pub timeout: Duration,
+}
+
+/// What one run left behind, for its score.
+struct RunFolder<'a> {
+    name: &'a str,
+    dir: &'a Path,
+    site: &'a str,
+    e2e: &'a Path,
+    /// The app's data folder, which goes when the run is scored.
+    data: &'a Path,
+    /// When the app was launched, and when the run began.
+    launched: SystemTime,
+    now: u64,
+    /// Whether the window could be hidden.
+    hidden: bool,
+}
+
+/// The line of the scoreboard: one run, in one line.
+#[derive(Serialize)]
+struct Line<'a> {
+    time: &'a str,
+    run: &'a str,
+    site: &'a str,
+    build: &'a str,
+    /// The agent and model the scan's log names.
+    model: String,
+    /// The model that answered the scan's sessions, from the CLI's logs.
+    session_model: String,
+    /// The scan's log names the GLM agent and a `glm` model answered.
+    model_verified: bool,
+    expected: usize,
+    found: usize,
+    missed: Vec<String>,
+    wrong: Vec<String>,
+    duration_secs: u64,
+    tokens: u64,
+    actions: u64,
+    export: Export,
+}
+
+/// What one run writes down as `score.json`.
+#[derive(Serialize)]
+struct Score<'a> {
+    #[serde(flatten)]
+    line: Line<'a>,
+    url: &'a str,
+    /// How the scan ended, from its last `[scan]` line.
+    end: &'a str,
+    end_reason: String,
+    explore: bool,
+    pages_opened: u64,
+    pages_done: u64,
+    workers: usize,
+    warnings: u64,
+    /// Found endpoints a page called as it opened, and while an action ran.
+    on_load: usize,
+    by_action: usize,
+    /// Whether the HTML report was written and is in the run folder.
+    report: bool,
+    /// Whether the window could be hidden.
+    window_hidden: bool,
+    sessions: Vec<logs::PhaseTotal>,
+    endpoints: Vec<EndpointScore>,
+}
+
+/// What the export lane proved against the copy, as `ok/total`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Export {
+    pub cli: Option<String>,
+    pub mcp: Option<String>,
+}
+
+impl Export {
+    /// `3/4` as (3, 4): `ok` of `total`. `None` for anything else.
+    fn parse(result: &str) -> Result<(u64, u64), String> {
+        let (ok, total) = result
+            .split_once('/')
+            .ok_or_else(|| format!("{result:?} is not OK/TOTAL"))?;
+        let (ok, total) = (ok.trim(), total.trim());
+        let bad = || format!("{result:?} is not OK/TOTAL");
+        let ok = ok.parse::<u64>().map_err(|_| bad())?;
+        let total = total.parse::<u64>().map_err(|_| bad())?;
+        (ok <= total)
+            .then_some((ok, total))
+            .ok_or_else(|| format!("{result:?} has more ok than total"))
+    }
+}
+
+// ── the run ────────────────────────────────────────────────────────────────────
+
+/// The root of the E2E program's files: `~/.rever-e2e`.
+fn e2e_root() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".rever-e2e")
+}
+
+/// Hide the test instance's window, which can land on the owner's screen. Whether
+/// it could.
+fn hide_window(pid: u32) -> bool {
+    let script = format!(
+        "tell application \"System Events\" to set visible of (first process whose unix id is {pid}) to false"
+    );
+    (0..20).any(|_| {
+        let hidden = Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !hidden {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        hidden
+    })
+}
+
+/// Start the scan and wait for its last `[scan]` line.
+fn scan(
+    options: &ApiOptions,
+    root: &Path,
+    url: &str,
+    user_data: &Path,
+    app: &mut App,
+) -> Result<Scan, String> {
+    let endpoint = user_data.join("control-endpoint.json");
+    let mut waited = Duration::ZERO;
+    while !endpoint.is_file() {
+        if app.exited() || waited >= Duration::from_secs(60) {
+            return Err(format!(
+                "the app published no control endpoint. Its last words: {}",
+                app.tail()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        waited += Duration::from_millis(200);
+    }
+    // The first page is still loading when the endpoint appears.
+    std::thread::sleep(Duration::from_secs(3));
+    let started = Instant::now();
+    let reply = revb(
+        root,
+        user_data,
+        "redteam_start",
+        &json!({
+            "url": url,
+            "pages": options.pages,
+            "purpose": "api",
+            "explore": options.explore,
+            "start": true,
+        }),
+    )?;
+    if !reply.contains("scan started") {
+        return Err(format!("the scan did not start: {}", reply.trim()));
+    }
+    loop {
+        if let Some((end, end_secs)) = app.scan_end() {
+            return Ok(Scan {
+                end,
+                end_secs,
+                findings: Vec::new(),
+                stderr: app.stderr(),
+            });
+        }
+        if app.exited() {
+            return Err("the app exited during the scan".to_owned());
+        }
+        if started.elapsed() >= options.timeout {
+            return Err(format!(
+                "the scan did not end in {} s",
+                options.timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Where the app writes an API scan's HTML report: `~/Downloads/apiscan-<host>-<day>.html`,
+/// for the day of the launch and for the day after it.
+fn report_paths(url: &str, now: u64) -> [PathBuf; 2] {
+    let downloads = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+    [now, now + 86_400].map(|day| {
+        downloads.join(format!(
+            "apiscan-{}-{}.html",
+            hostname(host_of(url)),
+            iso_utc(day).split('T').next().unwrap_or_default()
+        ))
+    })
+}
+
+/// Wait for the end the app writes into the scan's log after the scan's last line.
+/// Whether it came.
+fn wait_settled(scanned: &Result<Scan, String>, data: &Path) -> bool {
+    let Ok(scanned) = scanned else {
+        return false;
+    };
+    if !scanned.end.starts_with("done") {
+        return false;
+    }
+    let waited = Instant::now();
+    loop {
+        let written = data.join("scan-logs").read_dir().is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry.file_name().to_string_lossy().starts_with("apiscan")
+                    && fs::read_to_string(entry.path())
+                        .is_ok_and(|text| text.contains("\"scan_end\""))
+            })
+        });
+        if written {
+            return true;
+        }
+        if waited.elapsed() >= SETTLE {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The scan's log of this run: the newest `apiscan-*.jsonl` of the data folder.
+fn scan_log(scan_logs: &Path) -> Option<String> {
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    for entry in fs::read_dir(scan_logs).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("apiscan") || !name.ends_with(".jsonl") {
+            continue;
+        }
+        let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
+        if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
+            newest = Some((modified, entry.path()));
+        }
+    }
+    newest.and_then(|(_, path)| fs::read_to_string(path).ok())
+}
+
+/// Copy what the app wrote into the run folder, score it against the answer key and
+/// write the score down: `score.json` and a line of the scoreboard.
+fn score_run(
+    options: &ApiOptions,
+    truth: &ApiTruth,
+    key: &Path,
+    run: &RunFolder,
+    scanned: Result<Scan, String>,
+    stderr: &str,
+    app: &Path,
+) -> Result<(), String> {
+    let write = |name: &str, text: &str| {
+        fs::write(run.dir.join(name), text)
+            .map_err(|error| format!("{}: {error}", run.dir.join(name).display()))
+    };
+    write("app.log", stderr)?;
+    let scanned = match scanned {
+        Ok(scanned) => scanned,
+        Err(error) => return Err(error),
+    };
+    // Everything of the run is copied out before the data folder goes.
+    let log_text = scan_log(&run.data.join("scan-logs"));
+    if let Some(text) = &log_text {
+        write("scan.jsonl", text)?;
+    }
+    let mut shelf = Vec::new();
+    for entry in fs::read_dir(run.data.join("client-shelf"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".json") {
+            if let Ok(text) = fs::read_to_string(entry.path()) {
+                write(&format!("shelf/{}", name.to_string_lossy()), &text)?;
+                shelf.push(text);
+            }
+        }
+    }
+    let hits = truth
+        .hits
+        .as_deref()
+        .and_then(|hits| fs::read_to_string(key.join(hits)).ok())
+        .unwrap_or_default();
+    write("hits.log", &hits)?;
+    // The report is written into the owner's Downloads. It is this instance's when
+    // it was written after the launch, and belongs in the run folder.
+    let mut report = false;
+    for path in report_paths(&truth.url, run.now) {
+        let written = fs::metadata(&path).and_then(|meta| meta.modified());
+        if written.is_ok_and(|written| written >= run.launched)
+            && fs::rename(&path, run.dir.join("report.html")).is_ok()
+        {
+            report = true;
+            break;
+        }
+    }
+
+    let log = read_run_log(log_text.as_deref().unwrap_or_default());
+    let listed = shelf_keys(&shelf, host_of(&truth.url));
+    let hits = read_hits(&hits);
+    let result = score(truth, &listed, &hits, &log);
+    let sessions = session_stats(&logs_dir(run.data));
+    // The CLI logs every session under `~/.claude/projects`: this run's folder goes once it is read.
+    let _ = fs::remove_dir_all(logs_dir(run.data));
+    let session_model = sessions
+        .iter()
+        .find(|stat| !stat.model.is_empty())
+        .map_or(String::new(), |stat| stat.model.clone());
+    let model = log.start["model"].as_str().unwrap_or_default().to_owned();
+    let of_end = |name: &str| {
+        log.end
+            .as_ref()
+            .and_then(|end| end[name].as_u64())
+            .unwrap_or(0)
+    };
+    let reason = log
+        .end
+        .as_ref()
+        .and_then(|end| end["reason"].as_str())
+        .unwrap_or("no scan_end in the log")
+        .to_owned();
+    let reached = |action: bool| {
+        result
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.found && endpoint.by.is_some() == action)
+            .count()
+    };
+    let time = iso_utc(run.now);
+    let build = if options.build.is_empty() {
+        build_of(app).map(str::to_owned).unwrap_or_else(git_head)
+    } else {
+        options.build.clone()
+    };
+    let (on_load, by_action) = (reached(false), reached(true));
+    let (expected, found, missed, wrong, endpoints) = (
+        result.expected,
+        result.found,
+        result.missed,
+        result.wrong,
+        result.endpoints,
+    );
+    let score = Score {
+        line: Line {
+            time: &time,
+            run: run.name,
+            site: run.site,
+            build: &build,
+            model: model.clone(),
+            session_model: session_model.clone(),
+            model_verified: is_glm(&model, &session_model),
+            expected,
+            found,
+            missed: missed.clone(),
+            wrong: wrong.clone(),
+            duration_secs: of_end("secs"),
+            tokens: of_end("tokens"),
+            actions: log.actions,
+            export: Export::default(),
+        },
+        url: &truth.url,
+        end: &scanned.end,
+        end_reason: reason,
+        explore: options.explore,
+        pages_opened: of_end("pages_opened"),
+        pages_done: of_end("pages_done"),
+        workers: log.opened.len(),
+        warnings: of_end("warnings"),
+        on_load,
+        by_action,
+        report,
+        window_hidden: run.hidden,
+        sessions: logs::phase_totals(&sessions),
+        endpoints,
+    };
+    write(
+        "score.json",
+        &serde_json::to_string_pretty(&score).unwrap_or_default(),
+    )?;
+    write_line(
+        &run.e2e.join("scoreboard.jsonl"),
+        &serde_json::to_string(&score.line).unwrap_or_default(),
+    )?;
+    prune_runs(run.e2e);
+
+    let list = |names: &[String]| {
+        if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.join(" ")
+        }
+    };
+    println!(
+        "== API scan of {}  run {}  build {} ==",
+        run.site, run.name, build
+    );
+    println!(
+        "  {} at {:.1}s   report {}   scan log {}   window hidden {}",
+        scanned.end,
+        scanned.end_secs,
+        yes_no(report),
+        yes_no(log_text.is_some()),
+        yes_no(run.hidden)
+    );
+    println!(
+        "  model {}   sessions {}   {}",
+        if model.is_empty() { "none" } else { &model },
+        if session_model.is_empty() {
+            "none"
+        } else {
+            &session_model
+        },
+        if score.line.model_verified {
+            "GLM verified"
+        } else {
+            "NOT a GLM run: do not count it"
+        }
+    );
+    println!(
+        "  expected {}   found {}   missed {}   wrong {}   on load {}   by action {}",
+        expected,
+        found,
+        list(&missed),
+        list(&wrong),
+        score.on_load,
+        score.by_action
+    );
+    println!(
+        "  pages {} opened {} done   workers {}   actions {}   tokens {}   warnings {}",
+        score.pages_opened,
+        score.pages_done,
+        score.workers,
+        score.actions,
+        grouped(score.line.tokens),
+        score.warnings
+    );
+    println!("  score {}", run.dir.join("score.json").display());
+    if !scanned.end.starts_with("done") {
+        return Err(format!("the scan did not finish: {}", scanned.end));
+    }
+    // A run with model workers counts only on GLM. Without them there is no model to
+    // prove, and the line says so with `none`.
+    if options.explore && !score.line.model_verified {
+        return Err(format!(
+            "the run is not on GLM (scan log {}, sessions {}): do not count it",
+            score.line.model, score.line.session_model
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the scan's log names the GLM agent and a `glm` model answered. A scan
+/// without model workers names no agent and is not on GLM either.
+fn is_glm(model: &str, session_model: &str) -> bool {
+    model.starts_with("Glm") && session_model.starts_with("glm")
+}
+
+fn yes_no(yes: bool) -> &'static str {
+    if yes { "yes" } else { "no" }
+}
+
+/// Run the API scan of one copy and score it.
+pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
+    let text = fs::read_to_string(&options.truth)
+        .map_err(|error| format!("{}: {error}", options.truth.display()))?;
+    let truth = truth::api_load(&text)?;
+    truth::api_check(&truth)?;
+    if std::env::var("REVER_SCAN_MODEL").is_none_or(|model| model.trim().is_empty()) {
+        return Err("REVER_SCAN_MODEL names the model a test instance scans with".to_owned());
+    }
+    let site = site_name(&options.truth);
+    let e2e = e2e_root();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let name = format!("{}-{site}", stamp(now));
+    let dir = e2e.join("runs").join(&name);
+    fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    // Short on purpose: the app's control socket lives under it, and a socket path
+    // is limited to 104 bytes.
+    let data = e2e
+        .join("data")
+        .join(format!("runner-{}", options.instance));
+    if data.join("control.sock").display().to_string().len() > 104 {
+        return Err(format!(
+            "the data folder {} is too long: the app's control socket path is limited to 104 bytes",
+            data.display()
+        ));
+    }
+    let _ = fs::remove_dir_all(&data);
+    fs::create_dir_all(&data).map_err(|error| format!("{}: {error}", data.display()))?;
+    let key = options
+        .truth
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // The copy starts with an empty request log.
+    if let Some(hits) = &truth.hits {
+        fs::write(key.join(hits), "")
+            .map_err(|error| format!("{}: {error}", key.join(hits).display()))?;
+    }
+    let server = Server::start_in(key, truth.server.as_deref(), truth::host_port(&truth.url))?;
+    let app = if options.app.as_os_str().is_empty() {
+        newest_app().ok_or_else(|| {
+            format!("{USAGE_API}: no app under ~/.rever-e2e/builds. Build one or pass --app")
+        })?
+    } else {
+        options.app.clone()
+    };
+    let launched = SystemTime::now();
+    let mut app = match App::start(&app, root, &truth.url, &data) {
+        Ok(app) => app,
+        Err(error) => {
+            server.stop();
+            let _ = fs::remove_dir_all(&data);
+            return Err(error);
+        }
+    };
+    let hidden = hide_window(app.id());
+    let scanned = scan(options, root, &truth.url, &data, &mut app);
+    // The scan's log ends after its last line on stderr.
+    let _ = wait_settled(&scanned, &data);
+    let stderr = app.stderr();
+    app.stop();
+    server.stop();
+    let outcome = score_run(
+        options,
+        &truth,
+        key,
+        &RunFolder {
+            name: &name,
+            dir: &dir,
+            site: &site,
+            e2e: &e2e,
+            data: &data,
+            launched,
+            now,
+            hidden,
+        },
+        scanned,
+        &stderr,
+        &app,
+    );
+    let _ = fs::remove_dir_all(&data);
+    outcome
+}
+
+/// `export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]`.
+pub fn export_score(args: &[String]) -> Result<(), String> {
+    let run = args.first().ok_or(USAGE_EXPORT)?;
+    let run = Path::new(run)
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let (mut cli, mut mcp) = (None, None);
+    let mut rest = args.iter().skip(1);
+    while let Some(flag) = rest.next() {
+        let value = rest
+            .next()
+            .ok_or_else(|| format!("{USAGE_EXPORT}: {flag} needs OK/TOTAL"))?;
+        match flag.as_str() {
+            "--cli" => cli = Some(value.as_str()),
+            "--mcp" => mcp = Some(value.as_str()),
+            other => return Err(format!("{USAGE_EXPORT}: unknown argument {other}")),
+        }
+    }
+    set_export(&e2e_root(), &run, cli, mcp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use truth::api_load;
+
+    /// 2026-12-11T09:30:00Z.
+    const BASE: i64 = 1_796_895_000_000;
+
+    /// The scan log's own time text of epoch milliseconds.
+    fn iso(ms: i64) -> String {
+        let whole = ms.div_euclid(1_000);
+        format!(
+            "{}{:03}Z",
+            iso_utc(u64::try_from(whole).unwrap_or_default()).trim_end_matches('Z'),
+            ms.rem_euclid(1_000)
+        )
+    }
+
+    /// A scan log line, `ms` after [`BASE`].
+    fn event(event: &str, ms: i64, fields: Value) -> String {
+        let mut line = json!({ "ts": iso(BASE + ms), "at": ms as f64 / 1000.0, "event": event });
+        line.as_object_mut()
+            .expect("an object")
+            .extend(fields.as_object().expect("fields").clone());
+        line.to_string()
+    }
+
+    fn hit(ms: i64, method: &str, path: &str) -> Hit {
+        Hit {
+            at: Some(BASE + ms),
+            method: method.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
+    /// A folder for one test, removed when the test ends.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "scan-bench-api-{name}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("makes the folder");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_time_reads_as_epoch_milliseconds_and_a_stamp_names_a_run_folder() {
+        assert_eq!(epoch_ms("2026-12-11T09:30:00.928Z"), Some(BASE + 928));
+        assert_eq!(epoch_ms("2026-12-11T09:30:00Z"), Some(BASE));
+        assert_eq!(epoch_ms("not a time"), None);
+        assert_eq!(stamp(1_796_860_800), "20261210-000000");
+        assert_eq!(stamp(1_796_949_400), "20261211-093000");
+    }
+
+    #[test]
+    fn a_request_log_reads_into_its_requests_and_their_times() {
+        let hits = read_hits(
+            "2026-12-11T09:30:02 GET /api/users?debug=1\nPOST /api/login\n2026-12-11T09:30:13 POST /api/basket/lines\nnoise\n",
+        );
+        assert_eq!(
+            hits,
+            [
+                Hit {
+                    at: Some(BASE + 2_000),
+                    method: "GET".to_owned(),
+                    path: "/api/users?debug=1".to_owned()
+                },
+                Hit {
+                    at: None,
+                    method: "POST".to_owned(),
+                    path: "/api/login".to_owned()
+                },
+                hit(13_000, "POST", "/api/basket/lines")
+            ]
+        );
+    }
+
+    #[test]
+    fn the_scan_log_is_read_into_its_start_its_end_its_workers_and_its_calls() {
+        let text = [
+            event(
+                "scan_start",
+                0,
+                json!({"purpose":"apiscan","model":"Glm glm-5.4"}),
+            ),
+            event(
+                "worker_start",
+                1_000,
+                json!({"worker":"w1","mission":"explore"}),
+            ),
+            event(
+                "tool_call",
+                4_000,
+                json!({"worker":"w1","tool":"browser_click","args":{"ref":"r5"}}),
+            ),
+            event("error", 5_000, json!({"worker":"w1"})),
+            event("worker_end", 9_000, json!({"worker":"w1","actions":3})),
+            event("worker_end", 9_500, json!({"worker":"w2","actions":2})),
+            event(
+                "scan_end",
+                10_000,
+                json!({"reason":"finished","secs":10,"tokens":1234}),
+            ),
+            "not json".to_owned(),
+        ]
+        .join("\n");
+        let log = read_run_log(&text);
+        assert_eq!(log.start["model"], "Glm glm-5.4");
+        assert_eq!(
+            log.end.as_ref().map(|end| &end["tokens"]),
+            Some(&json!(1234))
+        );
+        assert_eq!(log.opened, [("w1".to_owned(), Some(BASE + 1_000))]);
+        assert_eq!(
+            log.calls,
+            [ToolCall {
+                at: Some(BASE + 4_000),
+                worker: "w1".to_owned(),
+                tool: "browser_click".to_owned(),
+                args: r#"{"ref":"r5"}"#.to_owned()
+            }]
+        );
+        assert_eq!((log.actions, log.errors), (5, 1));
+    }
+
+    #[test]
+    fn a_call_is_attributed_to_the_action_running_then_and_otherwise_to_the_page() {
+        let text = [
+            event("worker_start", 10_000, json!({"worker":"w1"})),
+            event(
+                "tool_call",
+                15_000,
+                json!({"worker":"w1","tool":"browser_click","args":{"ref":"r5"}}),
+            ),
+            event(
+                "tool_call",
+                15_500,
+                json!({"worker":"w1","tool":"browser_snapshot"}),
+            ),
+            event(
+                "tool_call",
+                19_000,
+                json!({"worker":"w1","tool":"browser_type","args":{"ref":"r2","text":"x"}}),
+            ),
+            event("worker_start", 17_500, json!({"worker":"w2"})),
+            event(
+                "tool_call",
+                21_000,
+                json!({"worker":"w2","tool":"browser_click","args":{"ref":"r1"}}),
+            ),
+        ]
+        .join("\n");
+        let log = read_run_log(&text);
+        assert_eq!(
+            reached_by(&log, Some(BASE + 13_000)).as_deref(),
+            Some(r#"w1 browser_click {"ref":"r5"}"#)
+        );
+        assert_eq!(
+            reached_by(&log, Some(BASE + 17_000)).as_deref(),
+            Some(r#"w1 browser_type {"ref":"r2","text":"x"}"#)
+        );
+        // Two workers acting at once: the one that started its action later.
+        assert_eq!(
+            reached_by(&log, Some(BASE + 18_000)).as_deref(),
+            Some(r#"w2 browser_click {"ref":"r1"}"#)
+        );
+        // Inside a call that does not act, before any worker, and with no time: the page's own call.
+        for ms in [15_200, 9_000] {
+            assert_eq!(reached_by(&log, Some(BASE + ms)), None, "{ms}");
+        }
+        assert_eq!(reached_by(&log, None), None);
+    }
+
+    #[test]
+    fn found_missed_and_wrong_are_read_from_the_shelf_the_request_log_and_the_scan_log() {
+        let truth = api_load(
+            r#"{"url":"http://127.0.0.1:8120/","endpoints":[
+                {"id":"A1","method":"GET","path":"/api/users","how":"load"},
+                {"id":"B1","method":"POST","path":"/api/basket/lines","how":"action"},
+                {"id":"A6","method":"PUT","path":"/api/profile","how":"source"}]}"#,
+        )
+        .expect("answer key");
+        let listed = [
+            "GET /api/users".to_owned(),
+            "POST /api/basket/lines".to_owned(),
+            "GET /api/guessed".to_owned(),
+        ];
+        let hits = [
+            hit(2_000, "GET", "/api/users?debug=1"),
+            hit(13_000, "POST", "/api/basket/lines"),
+        ];
+        let log = read_run_log(
+            &[
+                event("scan_start", 0, json!({})),
+                event("worker_start", 10_000, json!({"worker":"w1"})),
+                event(
+                    "tool_call",
+                    15_000,
+                    json!({"worker":"w1","tool":"browser_click","args":{"ref":"r5"}}),
+                ),
+            ]
+            .join("\n"),
+        );
+        let result = score(&truth, &listed, &hits, &log);
+        assert_eq!((result.expected, result.found), (3, 2));
+        assert_eq!(result.missed, ["A6"]);
+        assert_eq!(result.wrong, ["GET /api/guessed"]);
+        let (on_load, by_action, missing) = (
+            &result.endpoints[0],
+            &result.endpoints[1],
+            &result.endpoints[2],
+        );
+        assert_eq!(
+            (
+                on_load.key.as_str(),
+                on_load.found,
+                on_load.called_at,
+                on_load.by.as_deref()
+            ),
+            ("GET /api/users", true, Some(2.0), None)
+        );
+        assert_eq!(
+            (by_action.called_at, by_action.by.as_deref()),
+            (Some(13.0), Some(r#"w1 browser_click {"ref":"r5"}"#))
+        );
+        assert_eq!(
+            (missing.key.as_str(), missing.found),
+            ("PUT /api/profile", false)
+        );
+    }
+
+    #[test]
+    fn the_shelf_of_the_copy_host_alone_counts() {
+        let site = |base: &str, endpoints: Value| {
+            json!({ "baseUrl": base, "endpoints": endpoints }).to_string()
+        };
+        let own = site(
+            "http://127.0.0.1:8120",
+            json!([
+                {"command": {"method": "GET", "path": "/api/users"}},
+                {"command": {"method": "POST", "path": "/api/basket/lines"}}
+            ]),
+        );
+        // The copy's API on another port of the same host is the copy's too.
+        let api = site(
+            "http://127.0.0.1:8121",
+            json!([{"command": {"method": "GET", "path": "/v2/items"}}]),
+        );
+        let other = site(
+            "https://cdn.example.test",
+            json!([{"command": {"method": "GET", "path": "/track"}}]),
+        );
+        assert_eq!(
+            shelf_keys(&[own, api, other], "127.0.0.1:8120"),
+            ["GET /api/users", "POST /api/basket/lines", "GET /v2/items"]
+        );
+        assert!(shelf_keys(&["not json".to_owned()], "127.0.0.1:8120").is_empty());
+    }
+
+    #[test]
+    fn a_scoreboard_line_is_appended_and_an_export_result_replaces_its_run() {
+        let scratch = Scratch::new("board");
+        let board = scratch.0.join("scoreboard.jsonl");
+        let run = scratch.0.join("runs").join("r1");
+        fs::create_dir_all(&run).expect("run folder");
+        fs::write(
+            run.join("score.json"),
+            r#"{"run":"r1","export":{"cli":null,"mcp":null}}"#,
+        )
+        .expect("score");
+        write_line(&board, r#"{"run":"r1","export":{"cli":null,"mcp":null}}"#).expect("line");
+        write_line(&board, r#"{"run":"r2","export":{"cli":null,"mcp":null}}"#).expect("line");
+        set_export(&scratch.0, "r1", Some("3/4"), None).expect("export written");
+
+        let lines: Vec<Value> = fs::read_to_string(&board)
+            .expect("board")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a line"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["run"], "r1");
+        assert_eq!(lines[0]["export"]["cli"], "3/4");
+        assert_eq!(lines[0]["export"]["mcp"], Value::Null);
+        assert_eq!(lines[1]["run"], "r2");
+        let score: Value =
+            serde_json::from_str(&fs::read_to_string(run.join("score.json")).expect("score"))
+                .expect("json");
+        assert_eq!(score["export"]["cli"], "3/4");
+        assert!(set_export(&scratch.0, "r1", Some("5/4"), None).is_err());
+        assert!(set_export(&scratch.0, "nope", Some("1/1"), None).is_err());
+    }
+
+    #[test]
+    fn run_folders_past_the_newest_30_go() {
+        let scratch = Scratch::new("runs");
+        for n in 0..33 {
+            let folder = scratch
+                .0
+                .join("runs")
+                .join(format!("20261211-0000{n:02}-shop"));
+            fs::create_dir_all(&folder).expect("run folder");
+        }
+        fs::create_dir_all(scratch.0.join("runs").join("notes")).expect("other folder");
+        prune_runs(&scratch.0);
+        let kept: Vec<String> = fs::read_dir(scratch.0.join("runs"))
+            .expect("runs")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(kept.len(), 31);
+        assert!(!kept.contains(&"20261211-000000-shop".to_owned()));
+        assert!(kept.contains(&"20261211-000003-shop".to_owned()));
+    }
+
+    #[test]
+    fn the_answer_key_folder_names_the_run() {
+        assert_eq!(site_name(Path::new("/a/shop/ground-truth.json")), "shop");
+        assert_eq!(site_name(Path::new("/a/harness-8120.json")), "harness-8120");
+    }
+
+    #[test]
+    fn api_options_name_the_copy_and_default_to_twenty_pages_with_explore() {
+        let scratch = Scratch::new("options");
+        let root = scratch.0.clone();
+        let key = root.join("key.json");
+        fs::write(&key, "{}").expect("key");
+        let parsed = api_options(&["shop".to_owned()], &root).expect("options");
+        assert_eq!(
+            parsed.truth,
+            root.join("test-fixtures/api-scan-sites/shop/ground-truth.json")
+        );
+        assert_eq!(
+            (parsed.pages, parsed.explore, parsed.instance),
+            (20, true, 1)
+        );
+        let parsed = api_options(
+            &[
+                key.display().to_string(),
+                "--pages".to_owned(),
+                "5".to_owned(),
+                "--no-explore".to_owned(),
+                "--build".to_owned(),
+                "abc1234".to_owned(),
+                "--instance".to_owned(),
+                "2".to_owned(),
+            ],
+            &root,
+        )
+        .expect("options");
+        assert_eq!(
+            (
+                parsed.truth,
+                parsed.pages,
+                parsed.explore,
+                parsed.build.as_str(),
+                parsed.instance
+            ),
+            (key, 5, false, "abc1234", 2)
+        );
+        assert!(api_options(&[], &root).is_err());
+        assert!(
+            api_options(
+                &["s".to_owned(), "--pages".to_owned(), "0".to_owned()],
+                &root
+            )
+            .is_err()
+        );
+        assert!(
+            api_options(
+                &["s".to_owned(), "--instance".to_owned(), "x".to_owned()],
+                &root
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn an_export_result_reads_as_ok_of_total() {
+        assert_eq!(Export::parse("3/4"), Some((3, 4)));
+        assert_eq!(Export::parse("0/0"), Some((0, 0)));
+        for bad in ["4/3", "3", "a/b", "3/4/5", ""] {
+            assert_eq!(Export::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_build_is_read_from_the_app_path() {
+        assert_eq!(
+            build_of(Path::new(
+                "/Users/me/.rever-e2e/builds/abc1234/Rever Browser.app/Contents/MacOS/rever"
+            )),
+            Some("abc1234")
+        );
+        assert_eq!(build_of(Path::new("builds//rever")), None);
+        assert_eq!(build_of(Path::new("target/debug/rever")), None);
+    }
+
+    #[test]
+    fn a_host_is_its_name_without_the_port() {
+        assert_eq!(hostname("127.0.0.1:8120"), "127.0.0.1");
+        assert_eq!(hostname("api.shop.test"), "api.shop.test");
+        assert_eq!(hostname("user@api.shop.test:443"), "api.shop.test");
+        assert_eq!(hostname(""), "");
+    }
+
+    #[test]
+    fn the_report_is_named_after_the_host_and_the_utc_day() {
+        let (today, tomorrow) = report_paths("http://127.0.0.1:8120/", 1_796_895_000);
+        assert!(today.ends_with("Downloads/apiscan-127.0.0.1-2026-12-11.html"));
+        assert!(tomorrow.ends_with("Downloads/apiscan-127.0.0.1-2026-12-12.html"));
+    }
+
+    #[test]
+    fn a_run_counts_as_glm_only_when_the_log_and_the_sessions_say_so() {
+        assert!(is_glm("Glm glm-5.4[1m]", "glm-5.4"));
+        assert!(!is_glm("Glm glm-5.4[1m]", "claude-opus-5-5"));
+        assert!(!is_glm("ClaudeCode default", "glm-5.4"));
+        assert!(!is_glm("none", ""));
+    }
+
+    #[test]
+    fn the_scan_log_is_the_newest_apiscan_file() {
+        let scratch = Scratch::new("log");
+        let logs = scratch.0.join("scan-logs");
+        fs::create_dir_all(&logs).expect("folder");
+        assert_eq!(scan_log(&logs), None);
+        fs::write(logs.join("redteam-a-1.jsonl"), "other").expect("file");
+        fs::write(
+            logs.join("apiscan-127.0.0.1-20261211-093000-000.jsonl"),
+            "first",
+        )
+        .expect("file");
+        std::thread::sleep(Duration::from_millis(1100));
+        fs::write(
+            logs.join("apiscan-127.0.0.1-20261211-093001-000.jsonl"),
+            "second",
+        )
+        .expect("file");
+        assert_eq!(scan_log(&logs).as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn a_run_folder_is_named_for_its_time() {
+        for name in ["/runs/20261211-093000-shop", "/runs/20261211-093000-shop"] {
+            assert!(is_run(Path::new(name)), "{name}");
+        }
+        for name in [
+            "/runs/notes",
+            "/runs/2026121-093000-shop",
+            "/runs/x0261211-093000",
+        ] {
+            assert!(!is_run(Path::new(name)), "{name}");
+        }
+    }
+}
