@@ -66,6 +66,9 @@ struct Scan {
     findings: Vec<Value>,
     /// Every line the app printed on stderr.
     stderr: String,
+    /// The most the app's footprint was while the scan ran, in kilobytes. An API
+    /// scan samples it; a Red Team run does not.
+    peak_footprint_kb: u64,
 }
 
 fn main() {
@@ -254,6 +257,7 @@ fn scan(
         end_secs,
         findings,
         stderr: app.stderr(),
+        peak_footprint_kb: 0,
     })
 }
 

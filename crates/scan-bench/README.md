@@ -79,12 +79,20 @@ it opened.
 `~/.rever-e2e/scoreboard.jsonl` holds one line a run:
 
 ```json
-{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"duration_secs":95,"tokens":123456,"actions":21,"export":{"cli":"3/4","mcp":"4/4"}}
+{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"counts":true,"export":{"cli":"3/4","mcp":"4/4"}}
 ```
 
-`tokens` is what the sessions spent (input, cache reads and output, from the CLI's
-logs under `~/.claude/projects`); `score.json` has the three apart, and what the
-scan itself counted. `actions` are the page actions of the explore workers.
+- `tokens`: what the sessions spent (input, cache reads and output, from the CLI's
+  logs under `~/.claude/projects`). `score.json` has the three apart, and what the
+  scan itself counted.
+- `actions`: the page actions of the explore workers. `workers`: how many explore
+  workers ran.
+- `claims_made`, `claims_refused`: ledger claims of the workers, and those refused
+  because another worker held the page or the action.
+- `peak_footprint_mb`: the most the app's footprint was while the scan ran, sampled
+  from the test instance with the `footprint` tool.
+- `counts`: whether the row counts toward what the scans find. It is `false` for a
+  run that did not end on its own or whose sessions did not run on GLM (`model_verified`).
 
 `export.cli` and `export.mcp` are `null` until the export lane records what it
 proved. Then each is `<ok>/<total>`: the calls of the CLI client and of the MCP

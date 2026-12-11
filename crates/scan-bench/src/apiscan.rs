@@ -111,6 +111,36 @@ fn iso_utc(secs: u64) -> String {
     )
 }
 
+/// The kilobytes of the line the `footprint` tool prints for a process:
+/// `rever [12]: 64-bit    Footprint: 1536 MB (16384 bytes per page)`.
+fn footprint_kb(line: &str) -> Option<u64> {
+    let mut words = line.split_once("Footprint:")?.1.split_whitespace();
+    let number = words.next()?.parse::<u64>().ok()?;
+    match words.next()? {
+        "KB" => Some(number),
+        "MB" => Some(number * 1024),
+        "GB" => Some(number * 1024 * 1024),
+        _ => None,
+    }
+}
+
+/// The footprint of the process `pid` in kilobytes, as the `footprint` tool reports it.
+fn footprint_of(pid: u32) -> Option<u64> {
+    let out = Command::new("footprint")
+        .args(["-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(footprint_kb)
+}
+
+/// Whether a run counts toward what the scans find: it ended on its own and its
+/// sessions ran on GLM.
+fn counts(model_verified: bool, end: &str) -> bool {
+    model_verified && end.starts_with("done")
+}
+
 /// `20261211-093000` of `secs`: a run folder's name, which sorts in run order.
 fn stamp(secs: u64) -> String {
     let (days, clock) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
@@ -178,6 +208,11 @@ pub struct RunLog {
     /// Page actions the workers took, added up.
     pub actions: u64,
     pub errors: usize,
+    /// Explore workers started, ledger claims made, and claims refused because
+    /// another worker held the page or the action.
+    pub explored: usize,
+    pub claims: usize,
+    pub refused: usize,
 }
 
 /// Read the scan's JSONL log, as the app writes it under `scan-logs/`.
@@ -196,6 +231,7 @@ pub fn read_run_log(text: &str) -> RunLog {
                 if let Some(worker) = worker() {
                     log.opened.push((worker, at));
                 }
+                log.explored += usize::from(entry["mission"] == "explore");
             }
             Some("tool_call") => {
                 if let (Some(worker), Some(tool)) = (worker(), entry["tool"].as_str()) {
@@ -208,6 +244,14 @@ pub fn read_run_log(text: &str) -> RunLog {
                 }
             }
             Some("worker_end") => log.actions += entry["actions"].as_u64().unwrap_or(0),
+            Some("claim") => {
+                log.claims += 1;
+                // Held by another worker: in progress, or done by it.
+                log.refused += usize::from(matches!(
+                    entry["result"].as_str(),
+                    Some("pressing" | "exploring" | "done")
+                ));
+            }
             Some("error") => log.errors += 1,
             _ => {}
         }
@@ -670,7 +714,17 @@ struct Line<'a> {
     wrong: Vec<String>,
     duration_secs: u64,
     tokens: u64,
+    /// Page actions of the explore workers, and the workers there were.
     actions: u64,
+    workers: usize,
+    /// Ledger claims made, and refused because another worker held the page or the action.
+    claims_made: usize,
+    claims_refused: usize,
+    /// The most the app's footprint was while the scan ran.
+    peak_footprint_mb: u64,
+    /// Whether the run counts toward what the scans find: it ended on its own and
+    /// its sessions ran on GLM.
+    counts: bool,
     export: Export,
 }
 
@@ -789,6 +843,8 @@ fn scan(
     if !reply.contains("scan started") {
         return Err(format!("the scan did not start: {}", reply.trim()));
     }
+    // The app's memory, sampled while the scan runs: the project is for low memory.
+    let mut peak = footprint_of(app.id());
     loop {
         if let Some((end, end_secs)) = app.scan_end() {
             return Ok(Scan {
@@ -796,6 +852,7 @@ fn scan(
                 end_secs,
                 findings: Vec::new(),
                 stderr: app.stderr(),
+                peak_footprint_kb: peak.unwrap_or_default(),
             });
         }
         if app.exited() {
@@ -808,6 +865,7 @@ fn scan(
             ));
         }
         std::thread::sleep(Duration::from_secs(1));
+        peak = peak.max(footprint_of(app.id()));
     }
 }
 
@@ -1043,6 +1101,14 @@ fn score_run(
             duration_secs: of_end("secs"),
             tokens,
             actions: log.actions,
+            workers: log.explored,
+            claims_made: log.claims,
+            claims_refused: log.refused,
+            peak_footprint_mb: scanned.peak_footprint_kb.div_ceil(1024),
+            counts: counts(
+                !options.explore || is_glm(&model, &session_model),
+                &scanned.end,
+            ),
             export: Export::default(),
         },
         url: &truth.url,
@@ -1779,6 +1845,76 @@ mod tests {
             }
         );
         assert_eq!(Cost::of(&[]), Cost::default());
+    }
+
+    #[test]
+    fn workers_and_claims_are_counted_from_the_scan_log() {
+        let log = read_run_log(
+            &[
+                event(
+                    "worker_start",
+                    0,
+                    json!({"worker":"w1","mission":"explore"}),
+                ),
+                event(
+                    "worker_start",
+                    1_000,
+                    json!({"worker":"w2","mission":"explore"}),
+                ),
+                event(
+                    "claim",
+                    2_000,
+                    json!({"tab":1,"kind":"page","key":"a","result":"won"}),
+                ),
+                event(
+                    "claim",
+                    3_000,
+                    json!({"tab":2,"kind":"action","key":"b","result":"pressing","by":1}),
+                ),
+                event(
+                    "claim",
+                    4_000,
+                    json!({"tab":2,"kind":"page","key":"a","result":"exploring","by":1}),
+                ),
+                event(
+                    "claim",
+                    5_000,
+                    json!({"tab":2,"kind":"action","key":"c","result":"full"}),
+                ),
+                event(
+                    "claim",
+                    6_000,
+                    json!({"tab":2,"kind":"action","key":"d","result":"won"}),
+                ),
+            ]
+            .join("\n"),
+        );
+        assert_eq!((log.explored, log.claims, log.refused), (2, 5, 2));
+    }
+
+    #[test]
+    fn a_footprint_line_reads_in_kilobytes_whatever_its_unit() {
+        assert_eq!(
+            footprint_kb("zsh [60541]: 64-bit    Footprint: 2480 KB (16384 bytes per page)"),
+            Some(2_480)
+        );
+        assert_eq!(
+            footprint_kb("rever [12]: 64-bit    Footprint: 1536 MB (16384 bytes per page)"),
+            Some(1_572_864)
+        );
+        assert_eq!(
+            footprint_kb("rever [12]: 64-bit    Footprint: 2 GB (16384 bytes per page)"),
+            Some(2 * 1024 * 1024)
+        );
+        assert_eq!(footprint_kb("nothing here"), None);
+    }
+
+    #[test]
+    fn only_a_finished_run_on_glm_counts() {
+        assert!(counts(true, "done findings=0 warnings=0"));
+        assert!(!counts(false, "done findings=0 warnings=0"));
+        assert!(!counts(true, "timeout"));
+        assert!(!counts(true, "failed could not start a session"));
     }
 
     #[test]
