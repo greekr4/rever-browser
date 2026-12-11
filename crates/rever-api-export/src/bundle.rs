@@ -5,7 +5,9 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use rever_cli_spec::cli_spec::{CliCommand, CliEffect, CliParamKind, Record, slug_site};
+use rever_cli_spec::cli_spec::{
+    CapturedCall, CliCommand, CliEffect, CliParamKind, Record, slug_site,
+};
 use rever_cli_spec::shelf::ShelfSite;
 use rever_cli_spec::tool_spec::{input_schema, tool_names};
 use serde::{Deserialize, Serialize};
@@ -31,6 +33,26 @@ pub fn swept(command: &CliCommand) -> bool {
 }
 /// The most characters of one line of a model-written summary.
 const SUMMARY_LINE_MAX: usize = 200;
+
+/// The entries of [`CREDENTIALS`] whose header a call to `origin` sent. A call to
+/// another origin says nothing about the sign-in of this one.
+fn credentials_sent(calls: &[CapturedCall], origin: &str) -> Vec<(&'static str, &'static str)> {
+    let to_site = |call: &CapturedCall| {
+        Url::parse(&call.url).is_ok_and(|url| url.origin().ascii_serialization() == origin)
+    };
+    CREDENTIALS
+        .iter()
+        .copied()
+        .filter(|(name, _)| {
+            calls.iter().filter(|call| to_site(call)).any(|call| {
+                call.request_headers
+                    .iter()
+                    .flatten()
+                    .any(|(key, value)| key.eq_ignore_ascii_case(name) && !value.is_empty())
+            })
+        })
+        .collect()
+}
 
 /// The JSON type a captured body field had. It is what the field goes out as, and
 /// it does not depend on how the value reads: `"01234"` is a string.
@@ -116,6 +138,16 @@ pub struct Auth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 }
+
+/// The credential headers a sign-in carries, each with the environment variable a
+/// runner reads it from when the export does not carry its value.
+// shortcut: a second copy of `CREDENTIALS` in the app's `scan_report`, which the app's
+// own export reads. Share one when that module can read this crate's table.
+pub const CREDENTIALS: [(&str, &str); 3] = [
+    ("cookie", "REVER_API_COOKIE"),
+    ("authorization", "REVER_API_AUTHORIZATION"),
+    ("x-api-key", "REVER_API_X_API_KEY"),
+];
 
 /// The API of one origin as data. This is the whole of a small one:
 ///
@@ -244,6 +276,25 @@ impl ApiBundle {
                 })
                 .collect(),
         }
+    }
+
+    /// [`Self::from_site`] with an `env` sign-in for each credential header the
+    /// `calls` to the site's origin sent. A site no call sent one to needs no sign-in.
+    pub fn from_capture(site: &ShelfSite, calls: &[CapturedCall]) -> Self {
+        let mut bundle = Self::from_site(site, &Record::new());
+        let sent = credentials_sent(calls, &site.base_url);
+        if !sent.is_empty() {
+            bundle.auth = Auth {
+                mode: AuthMode::Env,
+                env: Some(
+                    sent.into_iter()
+                        .map(|(name, variable)| (name.to_owned(), variable.to_owned()))
+                        .collect(),
+                ),
+                file: None,
+            };
+        }
+        bundle
     }
 
     /// The endpoints served as tools: the [`MAX_TOOLS`] the pages called, most called
@@ -433,7 +484,7 @@ fn input_schema_of(endpoint: &ApiEndpoint) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rever_cli_spec::cli_spec::{CapturedCall, CliParam};
+    use rever_cli_spec::cli_spec::CliParam;
     use rever_cli_spec::shelf::Shelf;
     use rstest::rstest;
 
@@ -509,6 +560,77 @@ mod tests {
             2_000,
         );
         shelf.sites()[0].clone()
+    }
+
+    /// A GET of `url` that carries `headers` and answered 200.
+    fn sent(headers: &[(&str, &str)], url: &str) -> CapturedCall {
+        CapturedCall {
+            request_id: url.to_owned(),
+            method: "GET".to_owned(),
+            url: url.to_owned(),
+            status: Some(200),
+            request_headers: Some(
+                headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+            ),
+            ..CapturedCall::default()
+        }
+    }
+
+    mod from_capture {
+        use super::*;
+
+        /// `from_capture` of the fixture site and `calls`: the sign-in as the runner
+        /// reads it, or None when the bundle needs none.
+        fn sign_in(calls: &[CapturedCall]) -> Option<Record<String>> {
+            ApiBundle::from_capture(&shelf_site(), calls).auth.env
+        }
+
+        #[test]
+        fn a_variable_is_named_for_each_credential_header_the_site_was_sent() {
+            let calls = [
+                sent(&[("Authorization", "Bearer one")], "https://a.test/todos/7"),
+                sent(&[("X-Api-Key", "k")], "https://a.test/items"),
+                sent(&[("Authorization", "Bearer two")], "https://a.test/todos/8"),
+            ];
+            assert_eq!(
+                sign_in(&calls),
+                Some(
+                    [
+                        (
+                            "authorization".to_owned(),
+                            "REVER_API_AUTHORIZATION".to_owned()
+                        ),
+                        ("x-api-key".to_owned(), "REVER_API_X_API_KEY".to_owned()),
+                    ]
+                    .into_iter()
+                    .collect()
+                )
+            );
+        }
+
+        #[test]
+        fn a_credential_sent_to_another_origin_is_not_the_sign_in() {
+            let calls = [sent(&[("Cookie", "sid=1")], "https://b.test/x")];
+            assert_eq!(sign_in(&calls), None);
+        }
+
+        #[test]
+        fn calls_without_a_credential_need_no_sign_in() {
+            let calls = [
+                sent(&[], "https://a.test/items"),
+                sent(&[("X-Csrf-Token", "t")], "https://a.test/todos/7"),
+                sent(&[("Authorization", "")], "https://a.test/todos/8"),
+            ];
+            assert_eq!(sign_in(&calls), None);
+        }
+
+        #[test]
+        fn no_call_needs_no_sign_in() {
+            assert_eq!(sign_in(&[]), None);
+        }
     }
 
     mod load {

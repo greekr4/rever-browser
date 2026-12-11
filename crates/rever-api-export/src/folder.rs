@@ -25,6 +25,12 @@ pub const SECRETS_JSON: &str = "secrets.json";
 /// Keeps the sign-in file out of git when the folder sits in a project.
 pub const GITIGNORE: &str = ".gitignore";
 
+/// The folder an export is written under when nobody names one. The app keeps its
+/// reports in `~/Downloads`, and an export goes to a folder of its own in it.
+pub fn default_root() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads")
+}
+
 /// The User-Agent the curl script sends until the user changes it to their own.
 const UA: &str = "rever-api";
 
@@ -416,14 +422,13 @@ The server reads the variable when it starts. Until it is set, every call answer
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use rever_cli_spec::cli_spec::CapturedCall;
     use rever_cli_spec::shelf::Shelf;
     use rstest::rstest;
 
     use super::*;
     use crate::bundle::AuthMode;
+    use crate::test_support::Scratch;
 
     /// The rever that serves the export: a path with a space, as the app's is.
     const REVER: &str = "/Applications/Rever Browser.app/Contents/MacOS/rever";
@@ -432,29 +437,6 @@ mod tests {
     const ROOT: &str = "/Users/me/Downloads";
     const FOLDER: &str = "rever-api-a-test-2026-12-10";
     const BUNDLE: &str = "/Users/me/Downloads/rever-api-a-test-2026-12-10/api.json";
-
-    /// A fresh folder per test under the system temp dir; no tempfile crate. It goes
-    /// when the test ends.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "rever-api-export-{}-folder-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&dir).expect("makes the folder");
-            Self(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn call(id: &str, method: &str, url: &str) -> CapturedCall {
         CapturedCall {
@@ -764,18 +746,20 @@ mod tests {
 
         #[test]
         fn write_puts_the_four_files_in_the_folder() {
-            let scratch = Scratch::new();
-            export(&shelf_site(), &scratch.0).write().expect("writes");
+            let scratch = Scratch::new("folder");
+            export(&shelf_site(), &scratch.path())
+                .write()
+                .expect("writes");
             assert_eq!(
-                listed(&scratch.0.join(FOLDER)),
+                listed(&scratch.path().join(FOLDER)),
                 ["README.md", "api.curl.sh", "api.json", "mcp.json"]
             );
         }
 
         #[test]
         fn each_file_holds_what_the_export_says() {
-            let scratch = Scratch::new();
-            let export = export(&shelf_site(), &scratch.0);
+            let scratch = Scratch::new("folder");
+            let export = export(&shelf_site(), &scratch.path());
             export.write().expect("writes");
             for (name, text) in export.files.entries() {
                 assert_eq!(
@@ -788,18 +772,18 @@ mod tests {
 
         #[test]
         fn a_second_export_of_the_day_replaces_the_files_and_keeps_a_file_of_the_user() {
-            let scratch = Scratch::new();
+            let scratch = Scratch::new("folder");
             let site = site_of(1);
-            export(&site, &scratch.0).write().expect("writes");
+            export(&site, &scratch.path()).write().expect("writes");
             // The user keeps a sign-in beside the bundle and edits the bundle by hand.
-            let sign_in = scratch.0.join(FOLDER).join("secrets.json");
+            let sign_in = scratch.path().join(FOLDER).join("secrets.json");
             fs::write(&sign_in, "{}").expect("writes");
-            let edited = scratch.0.join(FOLDER).join(API_JSON);
+            let edited = scratch.path().join(FOLDER).join(API_JSON);
             fs::write(&edited, r#"{"writes": true}"#).expect("writes");
 
             // More of the site is seen, and it is exported again the same day.
             let site = site_of(2);
-            export(&site, &scratch.0).write().expect("writes");
+            export(&site, &scratch.path()).write().expect("writes");
 
             let bundle = ApiBundle::load(&edited).expect("the bundle reads back");
             assert_eq!(
@@ -810,10 +794,10 @@ mod tests {
 
         #[test]
         fn a_folder_that_cannot_be_made_is_named() {
-            let scratch = Scratch::new();
+            let scratch = Scratch::new("folder");
             // A file where the folder's parent should be.
-            fs::write(scratch.0.join("file"), "not a folder").expect("writes");
-            let export = export(&shelf_site(), &scratch.0.join("file"));
+            fs::write(scratch.path().join("file"), "not a folder").expect("writes");
+            let export = export(&shelf_site(), &scratch.path().join("file"));
             let error = export.write().expect_err("the folder cannot be made");
             assert_eq!(
                 (
@@ -822,7 +806,7 @@ mod tests {
                         .to_string()
                         .starts_with(&format!("{}: ", error.path.display())),
                 ),
-                (scratch.0.join("file").join(FOLDER), true)
+                (scratch.path().join("file").join(FOLDER), true)
             );
         }
     }
@@ -863,9 +847,9 @@ mod tests {
         #[test]
         fn the_sign_in_file_is_readable_by_its_owner_only() {
             use std::os::unix::fs::PermissionsExt;
-            let scratch = Scratch::new();
-            signed(&scratch.0).write().expect("writes");
-            let mode = fs::metadata(scratch.0.join(FOLDER).join(SECRETS_JSON))
+            let scratch = Scratch::new("folder");
+            signed(&scratch.path()).write().expect("writes");
+            let mode = fs::metadata(scratch.path().join(FOLDER).join(SECRETS_JSON))
                 .expect("the file is there")
                 .permissions()
                 .mode();
@@ -874,18 +858,18 @@ mod tests {
 
         #[test]
         fn the_folder_keeps_the_sign_in_file_out_of_git() {
-            let scratch = Scratch::new();
-            signed(&scratch.0).write().expect("writes");
+            let scratch = Scratch::new("folder");
+            signed(&scratch.path()).write().expect("writes");
             assert_eq!(
-                fs::read_to_string(scratch.0.join(FOLDER).join(GITIGNORE)).expect("reads"),
+                fs::read_to_string(scratch.path().join(FOLDER).join(GITIGNORE)).expect("reads"),
                 "secrets.json\n"
             );
         }
 
         #[test]
         fn the_runner_reads_the_written_sign_in() {
-            let scratch = Scratch::new();
-            let export = signed(&scratch.0);
+            let scratch = Scratch::new("folder");
+            let export = signed(&scratch.path());
             export.write().expect("writes");
             let bundle = ApiBundle::load(&export.api_json()).expect("loads");
             let credentials =
@@ -902,10 +886,12 @@ mod tests {
 
         #[test]
         fn an_export_without_a_sign_in_writes_neither_file() {
-            let scratch = Scratch::new();
-            export(&shelf_site(), &scratch.0).write().expect("writes");
+            let scratch = Scratch::new("folder");
+            export(&shelf_site(), &scratch.path())
+                .write()
+                .expect("writes");
             assert_eq!(
-                listed(&scratch.0.join(FOLDER)),
+                listed(&scratch.path().join(FOLDER)),
                 ["README.md", "api.curl.sh", "api.json", "mcp.json"]
             );
         }
