@@ -2369,8 +2369,10 @@ impl Browser {
             },
             model_picker,
             scan_model_picker,
-            redteam_model: None,
-            redteam_agent: AcpAgentId::ClaudeCode,
+            redteam_model: crate::scan::scan_model_from_env()
+                .map(|(_, model)| (model.clone(), model)),
+            redteam_agent: crate::scan::scan_model_from_env()
+                .map_or(AcpAgentId::ClaudeCode, |(agent, _)| agent),
             redteam_cli_env: Vec::new(),
             redteam_notice: None,
             redteam_purpose: crate::scan::ScanPurpose::default(),
