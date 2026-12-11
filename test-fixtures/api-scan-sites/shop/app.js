@@ -216,7 +216,14 @@ async function showProduct(sku) {
     </section>`);
   showStock([sku]);
   $('#add').addEventListener('click', () => addToCart(sku, Number($('#qty').value)));
-  $('#wish').addEventListener('click', () => toggleWish(sku));
+  // Saving needs an account. The sign in form comes up where the visitor stands.
+  $('#wish').addEventListener('click', async () => {
+    try {
+      await toggleWish(sku);
+    } catch (error) {
+      if (error.status === 401) render(signInForm('Sign in to save products to your wishlist.'));
+    }
+  });
   const form = $('#review-form');
   if (form) form.addEventListener('submit', (event) => postReview(event, sku));
   await moreReviews(sku);
