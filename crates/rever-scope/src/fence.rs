@@ -32,6 +32,12 @@ pub enum FenceReason {
     /// The host the scope admitted resolves only to addresses no outbound
     /// request may reach (private ranges, cloud metadata, ...).
     ForbiddenIp,
+    /// A path that reads like it deletes or cancels something, held at any method
+    /// while the strict fence is held ([`DESTRUCTIVE_PATH`]).
+    DestructivePath,
+    /// A WebSocket handshake while the strict fence is held: frames never pass the
+    /// request hook, so the socket is not opened at all.
+    WebSocket,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -127,6 +133,15 @@ static AUTH_INVALIDATION: LazyLock<Regex> = LazyLock::new(|| {
     .expect("built-in pattern compiles")
 });
 
+// Paths that read like they delete or cancel something. The strict fence holds them
+// at any method, so a GET with a side effect (`/subscription/cancel?id=`) is not sent.
+// A substring of the path in any case, so `deleteItem` and `cancelled` count too:
+// a read held by mistake only loses its response shape.
+static DESTRUCTIVE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i-u)delete|remove|destroy|unsubscribe|cancel|withdraw|deactivate|purge")
+        .expect("built-in pattern compiles")
+});
+
 pub fn acquire_fence() {
     let mut state = lock(&STATE);
     if state.holders == 0 {
@@ -166,15 +181,28 @@ pub fn is_strict_fence_active() -> bool {
 
 /// Why the request hook answers this request with a 204 instead of sending it.
 /// The plain fence holds writes inside an active scope. The strict fence holds
-/// them anywhere. Loopback and lab hosts pass either way ([`fence_reason`]).
+/// them anywhere, and a destructive path at any method. Loopback and lab hosts
+/// pass either way ([`fence_reason`]).
 pub fn hold_reason(method: &str, url: &str) -> Option<FenceReason> {
     use crate::scope::{get_scope, scope_block_for_url};
     let scoped =
         is_fence_active() && get_scope().enabled && scope_block_for_url(Some(url)).is_none();
-    if !scoped && !is_strict_fence_active() {
+    let strict = is_strict_fence_active();
+    if !scoped && !strict {
         return None;
     }
-    fence_reason(method, url)
+    fence_reason(method, url).or_else(|| {
+        let path = Url::parse(url).map_or_else(|_| url.to_owned(), |u| u.path().to_owned());
+        (strict && !is_loopback_host(url) && !is_lab_host(url) && DESTRUCTIVE_PATH.is_match(&path))
+            .then_some(FenceReason::DestructivePath)
+    })
+}
+
+/// Why the request hook answers a WebSocket handshake to `url` with a 204: the
+/// strict fence is held and the host is neither loopback nor a lab host.
+pub fn websocket_hold_reason(url: &str) -> Option<FenceReason> {
+    (is_strict_fence_active() && !is_loopback_host(url) && !is_lab_host(url))
+        .then_some(FenceReason::WebSocket)
 }
 
 /// Whether this request mutates server state (so the fence must hold it).
@@ -435,6 +463,82 @@ mod tests {
         assert_eq!(hold_reason("GET", "https://pay.example.com/status"), None);
         release_strict_fence();
         assert_eq!(hold_reason("POST", "https://pay.example.com/charge"), None);
+    }
+
+    #[test]
+    fn the_strict_fence_holds_a_destructive_path_at_any_method() {
+        let _clean = isolated(reset);
+        acquire_strict_fence();
+        for (method, url) in [
+            ("GET", "https://shop.example.com/subscription/cancel?id=3"),
+            ("GET", "https://shop.example.com/api/deleteItem"),
+            ("HEAD", "https://shop.example.com/cart/REMOVE/9"),
+            ("GET", "https://shop.example.com/newsletter/unsubscribe"),
+            ("GET", "https://shop.example.com/account/deactivate"),
+            ("GET", "https://shop.example.com/points/withdraw"),
+            ("GET", "https://shop.example.com/cache/purge"),
+            ("GET", "https://shop.example.com/session/destroy"),
+        ] {
+            assert_eq!(
+                hold_reason(method, url),
+                Some(FenceReason::DestructivePath),
+                "{method} {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_destructive_path_passes_without_the_strict_fence() {
+        let _clean = isolated(reset);
+        crate::scope::set_scope(&["shop.example.com"]);
+        acquire_fence();
+        assert_eq!(
+            hold_reason("GET", "https://shop.example.com/subscription/cancel"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_destructive_path_on_loopback_or_lab_passes_the_strict_fence() {
+        let _clean = isolated(reset);
+        set_lab_hosts(&["lab.example.com"]);
+        acquire_strict_fence();
+        assert_eq!(hold_reason("GET", "http://127.0.0.1:8099/x/cancel"), None);
+        assert_eq!(hold_reason("GET", "https://lab.example.com/x/delete"), None);
+    }
+
+    #[test]
+    fn the_strict_fence_lets_a_plain_read_through() {
+        let _clean = isolated(reset);
+        acquire_strict_fence();
+        assert_eq!(
+            hold_reason("GET", "https://shop.example.com/products/list?q=cancel"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_strict_fence_holds_a_websocket_handshake_off_loopback_and_lab() {
+        let _clean = isolated(reset);
+        set_lab_hosts(&["lab.example.com"]);
+        acquire_strict_fence();
+        assert_eq!(
+            websocket_hold_reason("https://chat.example.com/socket"),
+            Some(FenceReason::WebSocket)
+        );
+        assert_eq!(websocket_hold_reason("http://127.0.0.1:8099/ws"), None);
+        assert_eq!(websocket_hold_reason("https://lab.example.com/ws"), None);
+    }
+
+    #[test]
+    fn a_websocket_handshake_passes_without_the_strict_fence() {
+        let _clean = isolated(reset);
+        crate::scope::set_scope(&["chat.example.com"]);
+        acquire_fence();
+        assert_eq!(
+            websocket_hold_reason("https://chat.example.com/socket"),
+            None
+        );
     }
 
     #[test]
