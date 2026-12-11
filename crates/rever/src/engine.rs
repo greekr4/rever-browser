@@ -98,6 +98,8 @@ pub enum EngineEvent {
     /// The page's icon, as RGBA.
     Favicon(TabId, RgbaImage),
     Url(TabId, String),
+    /// The pointer is over something that asks for another cursor ([`Engine::cursor`]).
+    Cursor,
     /// The answer to [`Engine::measure_memory`].
     Memory(MemoryReport),
     Console {
@@ -214,6 +216,10 @@ impl Delegate {
 impl WebViewDelegate for Delegate {
     fn notify_new_frame_ready(&self, _: WebView) {
         self.push(EngineEvent::FrameReady(self.tab));
+    }
+
+    fn notify_cursor_changed(&self, _: WebView, _: servo::Cursor) {
+        self.push(EngineEvent::Cursor);
     }
 
     fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
@@ -1076,6 +1082,173 @@ mod tests {
         let mut even = vec![3, 4, 1, 2];
         flip_rows(&mut even, 2);
         assert_eq!(even, [1, 2, 3, 4]);
+    }
+
+    /// Pages as the app runs them, but without a window: Servo is pumped and every
+    /// frame it reports is painted. Servo starts once in a process, so one test owns this.
+    struct Headless {
+        engine: Engine,
+        /// The page the frames and the scripts are of: the one opened last.
+        tab: TabId,
+        /// The last frame Servo reported, which is what the window would show.
+        shown: Option<RgbaImage>,
+        cursor_events: usize,
+        // Dropped after the engine, which writes its profile while it shuts down.
+        dir: TempDir,
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Headless {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("rever-engine-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self {
+                engine: Engine::new(|| {}, 1.0, dir.join("profile")),
+                tab: TabId(0),
+                shown: None,
+                cursor_events: 0,
+                dir: TempDir(dir),
+            }
+        }
+
+        fn open(&mut self, html: &str) {
+            let file = self.dir.0.join(format!("page{}.html", self.tab.0));
+            std::fs::write(&file, html).unwrap();
+            let url = Url::from_file_path(&file).unwrap();
+            self.tab = self.engine.open(url, PhysicalSize::new(400, 300)).unwrap();
+            self.shown = None;
+        }
+
+        /// Pump until `done`, for ten seconds at most. True when `done`.
+        fn spin(&mut self, mut done: impl FnMut(&Self) -> bool) -> bool {
+            let started = std::time::Instant::now();
+            while !done(self) {
+                if started.elapsed() > std::time::Duration::from_secs(10) {
+                    return false;
+                }
+                for event in self.engine.pump() {
+                    match event {
+                        EngineEvent::FrameReady(tab) if tab == self.tab => {
+                            self.shown = self.engine.frame(tab);
+                        }
+                        EngineEvent::Cursor => self.cursor_events += 1,
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            true
+        }
+
+        fn evaluate(&mut self, script: &str) -> String {
+            let answer = Rc::new(RefCell::new(None));
+            let slot = answer.clone();
+            self.engine
+                .evaluate(self.tab, script.to_owned(), move |result| {
+                    *slot.borrow_mut() = Some(format!("{result:?}"));
+                });
+            self.spin(|_| answer.borrow().is_some());
+            answer.borrow_mut().take().unwrap_or_default()
+        }
+
+        fn shown_pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+            self.shown.as_ref().map(|image| image.get_pixel(x, y).0)
+        }
+    }
+
+    /// A stylesheet that takes `delay` to arrive, as one from a font service does.
+    fn slow_stylesheet(delay: std::time::Duration) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.read(&mut [0; 4096]);
+                std::thread::sleep(delay);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 7\r\nConnection: close\r\n\r\nbody {}",
+                );
+            }
+        });
+        format!("http://{address}/slow.css")
+    }
+
+    /// One test for every check that needs a running Servo: it starts once in a process.
+    #[test]
+    fn page_cursor_and_entry_animation_reach_the_window() {
+        let mut page = Headless::new();
+        cursor_none_is_reported(&mut page);
+        animation_behind_a_slow_stylesheet_starts_at_its_first_keyframe(&mut page);
+    }
+
+    fn cursor_none_is_reported(page: &mut Headless) {
+        page.open(
+            "<!doctype html><body style='margin:0'>\
+            <div style='width:320px;height:120px;background:#3d2f5c;cursor:none'></div>",
+        );
+        // Laid out and painted: a pointer that moves earlier is over nothing yet.
+        let painted = |page: &Headless| page.shown_pixel(100, 30) == Some([61, 47, 92, 255]);
+        assert!(page.spin(painted), "the box was never shown");
+        let point = servo::WebViewPoint::Device(euclid::Point2D::new(100.0, 30.0));
+        let moved = InputEvent::MouseMove(servo::MouseMoveEvent::new(point));
+        page.engine.input(page.tab, moved);
+        assert!(
+            page.spin(|page| page.engine.cursor(page.tab) == servo::Cursor::None),
+            "the page's `cursor: none` did not arrive"
+        );
+        // The box paints nothing new under the pointer: this event is what redraws the
+        // window with the new cursor.
+        assert!(page.cursor_events > 0);
+    }
+
+    fn animation_behind_a_slow_stylesheet_starts_at_its_first_keyframe(page: &mut Headless) {
+        const WHITE: [u8; 4] = [255; 4];
+        const GREEN: [u8; 4] = [31, 111, 58, 255];
+        // Shorter than the animation: without the servo-script patch the first color
+        // shown is the one 0.7s into the animation, which is nearly green.
+        let sheet = slow_stylesheet(std::time::Duration::from_millis(700));
+        page.open(&format!(
+            "<!doctype html><link rel=stylesheet href='{sheet}'><style>\
+            @keyframes to-green {{ from {{ background-color: #9b2c2c; }} to {{ background-color: #1f6f3a; }} }}\
+            #anim {{ width: 320px; height: 60px; background-color: #9b2c2c; animation: to-green 1s forwards; }}\
+            </style><div id=anim></div><script>window.ev = [];\
+            ['animationstart', 'animationend'].forEach(function (name) {{\
+              document.getElementById('anim').addEventListener(name, function () {{ window.ev.push(name); }});\
+            }});</script>"
+        ));
+        let painted = |page: &Headless| page.shown_pixel(100, 30).filter(|color| *color != WHITE);
+        assert!(
+            page.spin(|page| painted(page).is_some()),
+            "the box was never shown"
+        );
+        let [red, green, ..] = painted(page).unwrap();
+        assert!(
+            red > green,
+            "the box was first shown as {:?}: the animation ran before the page was shown",
+            painted(page)
+        );
+        assert!(
+            page.spin(|page| painted(page) == Some(GREEN)),
+            "no last keyframe"
+        );
+        // `forwards`: the last keyframe stays once the animation has ended.
+        let later = std::time::Instant::now();
+        page.spin(|_| later.elapsed().as_millis() > 300);
+        assert_eq!(painted(page), Some(GREEN));
+        assert_eq!(
+            page.evaluate(
+                "getComputedStyle(document.getElementById('anim')).backgroundColor + ' ' + window.ev"
+            ),
+            r#"Ok(String("rgb(31, 111, 58) animationstart,animationend"))"#
+        );
     }
 
     #[test]

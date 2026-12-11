@@ -1,3 +1,75 @@
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/document/animation_manager.rs b/dom/document/animation_manager.rs
+--- a/dom/document/animation_manager.rs	2026-12-11 13:44:12
++++ b/dom/document/animation_manager.rs	2026-12-11 13:44:12
+@@ -77,6 +77,19 @@
+     /// A list of pending animation-related events.
+     pending_events: DomRefCell<Vec<TransitionOrAnimationEvent>>,
+ 
++    /// rever patch: the animations no timeline update has seen yet, as (the element, the
++    /// animation's start, the timeline value it was made at). An animation is made when
++    /// its element is styled and started at the timeline value of that moment. The
++    /// timeline moves only when the document is rendered, which it is not while a
++    /// stylesheet blocks rendering, so by the first picture an entry animation had
++    /// run for as long as the stylesheet took: with a font service that answers
++    /// after a second, a one second animation showed its last keyframe at once. As
++    /// in Chrome and Firefox, an animation now starts at the first rendering update
++    /// that follows its making.
++    #[no_trace]
++    #[ignore_malloc_size_of = "a few entries between two rendering updates"]
++    unseen_animations: DomRefCell<Vec<(AnimationSetKey, f64, f64)>>,
++
+     /// The timeline value at the last time all animations were marked dirty.
+     /// This is used to prevent marking animations dirty when the timeline
+     /// has not changed.
+@@ -96,6 +109,7 @@
+             rooted_animation_nodes: Default::default(),
+             rooted_image_nodes: Default::default(),
+             pending_events: Default::default(),
++            unseen_animations: Default::default(),
+             timeline_value_at_last_dirty: Cell::new(0.0),
+             image_callback_timer_id: Default::default(),
+         }
+@@ -115,6 +129,7 @@
+         self.rooted_animation_nodes.borrow_mut().clear();
+         self.rooted_image_nodes.borrow_mut().clear();
+         self.pending_events.borrow_mut().clear();
++        self.unseen_animations.borrow_mut().clear();
+     }
+ 
+     // Mark all animations dirty, if they haven't been marked dirty since the
+@@ -146,6 +161,19 @@
+     pub(crate) fn update_for_new_timeline_value(&self, window: &Window, now: f64) {
+         let pipeline_id = window.pipeline_id();
+         let mut sets = self.sets.sets.write();
++
++        // rever patch: see `Self::unseen_animations`.
++        for (key, started_at, made_at) in self.unseen_animations.borrow_mut().drain(..) {
++            let Some(set) = sets.get_mut(&key) else {
++                continue;
++            };
++            for animation in set.animations.iter_mut() {
++                // The start is the same number as long as nothing has changed the animation.
++                if animation.started_at == started_at {
++                    animation.started_at += now - made_at;
++                }
++            }
++        }
+ 
+         for (key, set) in sets.iter_mut() {
+             self.start_pending_animations(key, set, now, pipeline_id);
+@@ -478,6 +506,12 @@
+         pipeline_id: PipelineId,
+     ) {
+         for animation in set.animations.iter_mut() {
++            // rever patch: see `Self::unseen_animations`.
++            if animation.is_new {
++                self.unseen_animations
++                    .borrow_mut()
++                    .push((key.clone(), animation.started_at, now));
++            }
+             animation.is_new = false;
+         }
+ 
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/document/document.rs b/dom/document/document.rs
 --- a/dom/document/document.rs	2006-07-24 10:21:28
 +++ b/dom/document/document.rs	2026-12-11 10:34:36
