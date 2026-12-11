@@ -397,20 +397,34 @@ fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> Api
         .endpoints
         .iter()
         .map(|expected| {
-            let key = endpoint_key(&expected.method, &expected.path);
-            let found = wrong.iter().position(|listed| *listed == key);
-            if let Some(at) = found {
-                wrong.swap_remove(at);
-            }
+            let method = expected.method.to_ascii_uppercase();
+            let is_it = |candidate: &str| {
+                candidate.split_once(' ').is_some_and(|(method, path)| {
+                    method == expected.method.to_ascii_uppercase()
+                        && crate::truth::endpoint_matches(&expected.path, path)
+                })
+            };
+            let mut found = false;
+            wrong.retain(|listed| {
+                if is_it(listed) {
+                    found = true;
+                    false
+                } else {
+                    true
+                }
+            });
             let first = hits
                 .iter()
-                .filter(|hit| endpoint_key(&hit.method, &hit.path) == key)
+                .filter(|hit| {
+                    hit.method.eq_ignore_ascii_case(&expected.method)
+                        && crate::truth::endpoint_matches(&expected.path, &hit.path)
+                })
                 .min_by_key(|hit| on_clock(hit).unwrap_or(i64::MAX));
             EndpointScore {
                 id: expected.id.clone(),
-                key,
+                key: format!("{method} {}", expected.path),
                 how: expected.how.clone(),
-                found: found.is_some(),
+                found,
                 called_at: first
                     .and_then(on_clock)
                     .zip(start)
@@ -432,6 +446,33 @@ fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> Api
         wrong,
         endpoints,
     }
+}
+
+/// The score of what a run left: the Client shelf's site files, the copy's request
+/// log and the scan's own log.
+fn score_folder(
+    truth: &ApiTruth,
+    shelf: &[String],
+    hits: &str,
+    log_text: &str,
+) -> (ApiScore, RunLog) {
+    let log = read_run_log(log_text);
+    let listed = shelf_keys(shelf, host_of(&truth.url));
+    (score(truth, &listed, &read_hits(hits), &log), log)
+}
+
+/// Found endpoints a page called as it opened, and those called while an action ran.
+fn reached_split(endpoints: &[EndpointScore]) -> (usize, usize) {
+    endpoints.iter().filter(|endpoint| endpoint.found).fold(
+        (0, 0),
+        |(on_load, by_action), endpoint| {
+            if endpoint.by.is_some() {
+                (on_load, by_action + 1)
+            } else {
+                (on_load + 1, by_action)
+            }
+        },
+    )
 }
 
 /// `METHOD path` of every endpoint the Client shelf holds for the copy's host, from
@@ -742,6 +783,8 @@ struct RunFolder<'a> {
     /// The copy's answer key and its folder, and what the capture held at the end.
     truth: &'a ApiTruth,
     key: &'a Path,
+    /// The answer key as it was read, kept in the run folder for `rescore`.
+    key_text: &'a str,
     capture: Option<&'a str>,
 }
 
@@ -1070,6 +1113,7 @@ fn score_run(
         .and_then(|hits| fs::read_to_string(key.join(hits)).ok())
         .unwrap_or_default();
     write("hits.log", &hits)?;
+    write("key.json", run.key_text)?;
     if let Some(capture) = capture {
         write("capture.har", capture)?;
     }
@@ -1086,10 +1130,12 @@ fn score_run(
         }
     }
 
-    let log = read_run_log(log_text.as_deref().unwrap_or_default());
-    let listed = shelf_keys(&shelf, host_of(&truth.url));
-    let hits = read_hits(&hits);
-    let result = score(truth, &listed, &hits, &log);
+    let (result, log) = score_folder(
+        truth,
+        &shelf,
+        &hits,
+        log_text.as_deref().unwrap_or_default(),
+    );
     let sessions = session_stats(&logs_dir(run.data));
     // The CLI logs every session under `~/.claude/projects`: this run's folder goes once it is read.
     let _ = fs::remove_dir_all(logs_dir(run.data));
@@ -1117,20 +1163,13 @@ fn score_run(
     } else {
         cost.total
     };
-    let reached = |action: bool| {
-        result
-            .endpoints
-            .iter()
-            .filter(|endpoint| endpoint.found && endpoint.by.is_some() == action)
-            .count()
-    };
     let time = iso_utc(run.now);
     let build = if options.build.is_empty() {
         build_of(app).map(str::to_owned).unwrap_or_else(git_head)
     } else {
         options.build.clone()
     };
-    let (on_load, by_action) = (reached(false), reached(true));
+    let (on_load, by_action) = reached_split(&result.endpoints);
     let by_how = result.by_how();
     let (expected, found, missed, wrong, endpoints) = (
         result.expected,
@@ -1361,6 +1400,7 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
             hidden,
             truth: &truth,
             key,
+            key_text: &text,
             capture: capture.as_deref(),
         },
         scanned,
@@ -1369,6 +1409,142 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
     );
     let _ = fs::remove_dir_all(&data);
     outcome
+}
+
+const USAGE_RESCORE: &str = "usage: scan-bench rescore <run folder> [--key <ground-truth.json>]";
+
+/// The fields of the scoreboard's line, in order. `score.json` holds them and more.
+const LINE_FIELDS: &[&str] = &[
+    "time",
+    "run",
+    "site",
+    "build",
+    "model",
+    "session_model",
+    "model_verified",
+    "expected",
+    "found",
+    "missed",
+    "wrong",
+    "by_how",
+    "duration_secs",
+    "tokens",
+    "actions",
+    "workers",
+    "claims_made",
+    "claims_refused",
+    "peak_footprint_mb",
+    "counts",
+    "export",
+];
+
+/// The line of the scoreboard that a `score.json` holds.
+fn line_of(score: &Value) -> Value {
+    let mut line = serde_json::Map::new();
+    for name in LINE_FIELDS {
+        if let Some(value) = score.get(*name) {
+            line.insert((*name).to_owned(), value.clone());
+        }
+    }
+    Value::Object(line)
+}
+
+/// Put `line` in the scoreboard in place of the line of the same run.
+fn replace_line(scoreboard: &Path, run: &str, line: &str) -> Result<(), String> {
+    let lock = scoreboard.with_extension("lock");
+    take_lock(&lock)?;
+    let mut text = String::new();
+    for old in fs::read_to_string(scoreboard).unwrap_or_default().lines() {
+        let same = serde_json::from_str::<Value>(old).is_ok_and(|old| old["run"] == run);
+        if !same {
+            text.push_str(old);
+            text.push('\n');
+        }
+    }
+    text.push_str(line);
+    text.push('\n');
+    let written = fs::write(scoreboard, text);
+    let _ = fs::remove_dir(&lock);
+    written.map_err(|error| format!("{}: {error}", scoreboard.display()))
+}
+
+/// Score a finished run again with the scorer of today, from what its folder holds:
+/// `rescore <run folder> [--key <ground-truth.json>]`. The key is the run's own
+/// `key.json` unless one is named. What the run measured stays; what it found,
+/// what it missed and how each endpoint was reached are read anew.
+pub fn rescore(args: &[String]) -> Result<(), String> {
+    let first = args.first().ok_or(USAGE_RESCORE)?;
+    let folder = Path::new(first);
+    let run = folder
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or(USAGE_RESCORE)?;
+    let key = args
+        .iter()
+        .position(|arg| arg == "--key")
+        .map(|at| args.get(at + 1))
+        .unwrap_or_default()
+        .map_or_else(|| folder.join("key.json"), PathBuf::from);
+    let truth = crate::truth::api_load(&fs::read_to_string(&key).map_err(|_| {
+        format!(
+            "{}: no answer key there. Pass --key <ground-truth.json>",
+            key.display()
+        )
+    })?)?;
+    crate::truth::api_check(&truth)?;
+    let path = folder.join("score.json");
+    let mut score: Value = serde_json::from_str(
+        &fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?,
+    )
+    .map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut shelf = Vec::new();
+    for entry in fs::read_dir(folder.join("shelf"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".json") {
+            if let Ok(text) = fs::read_to_string(entry.path()) {
+                shelf.push(text);
+            }
+        }
+    }
+    let left = |name: &str| fs::read_to_string(folder.join(name)).unwrap_or_default();
+    let (result, log) = score_folder(&truth, &shelf, &left("hits.log"), &left("scan.jsonl"));
+    let (on_load, by_action) = reached_split(&result.endpoints);
+    for (name, value) in [
+        ("expected", json!(result.expected)),
+        ("found", json!(result.found)),
+        ("missed", json!(result.missed)),
+        ("wrong", json!(result.wrong)),
+        ("by_how", json!(result.by_how())),
+        ("on_load", json!(on_load)),
+        ("by_action", json!(by_action)),
+        ("workers", json!(log.explored)),
+        ("claims_made", json!(log.claims)),
+        ("claims_refused", json!(log.refused)),
+        ("endpoints", json!(result.endpoints)),
+    ] {
+        score[name] = value;
+    }
+    fs::write(
+        &path,
+        serde_json::to_string_pretty(&score).unwrap_or_default(),
+    )
+    .map_err(|error| format!("{}: {error}", path.display()))?;
+    // The scoreboard of the program the run belongs to: two levels above a run folder.
+    let e2e = folder
+        .ancestors()
+        .nth(2)
+        .unwrap_or(&e2e_root())
+        .to_path_buf();
+    replace_line(
+        &e2e.join("scoreboard.jsonl"),
+        run,
+        &line_of(&score).to_string(),
+    )
 }
 
 /// `export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]`.
@@ -1643,6 +1819,32 @@ mod tests {
                 ("PUT /api/profile", false)
             );
         }
+    }
+
+    #[test]
+    fn a_value_in_the_place_of_a_key_s_parameter_is_that_endpoint() {
+        let truth = crate::truth::api_load(
+            r#"{"url":"http://127.0.0.1:8200/","endpoints":[
+                {"id":"product","method":"GET","path":"/api/products/{sku}","how":"action"},
+                {"id":"reviews","method":"GET","path":"/api/products/{sku}/reviews","how":"action"},
+                {"id":"cart-qty","method":"PATCH","path":"/api/cart/items/{sku}","how":"action"},
+                {"id":"track","method":"GET","path":"/api/orders/{number}/track","how":"action"}]}"#,
+        )
+        .expect("answer key");
+        let listed = [
+            "GET /api/products/KIT-1".to_owned(),
+            "GET /api/products/LIV-2/reviews".to_owned(),
+            "PATCH /api/cart/items/KIT-2".to_owned(),
+            "GET /api/gift-card/balance".to_owned(),
+        ];
+        let result = score(&truth, &listed, &[], &RunLog::default());
+        assert_eq!(result.found, 3);
+        assert_eq!(result.missed, ["track"]);
+        assert_eq!(result.wrong, ["GET /api/gift-card/balance"]);
+        assert_eq!(
+            result.endpoints[0].key, "GET /api/products/{sku}",
+            "the row keeps the key's own name"
+        );
     }
 
     #[test]
@@ -2021,6 +2223,76 @@ mod tests {
         // Nothing listens there any more.
         assert!(!reset(&url));
         assert!(!reset("http://example.test/"));
+    }
+
+    #[test]
+    fn a_finished_run_is_scored_again_from_what_it_left() {
+        let scratch = Scratch::new("rescore");
+        let run = scratch.0.join("runs").join("20261211-093000-shop");
+        fs::create_dir_all(run.join("shelf")).expect("the run folder");
+        fs::write(
+            run.join("key.json"),
+            r#"{"url":"http://127.0.0.1:8200/","endpoints":[
+                {"id":"product","method":"GET","path":"/api/products/{sku}","how":"action"},
+                {"id":"track","method":"GET","path":"/api/orders/{number}/track","how":"action"}]}"#,
+        )
+        .expect("the key");
+        fs::write(
+            run.join("shelf/http_127.0.0.1_8200.json"),
+            r#"{"baseUrl":"http://127.0.0.1:8200","endpoints":[{"command":{"method":"GET","path":"/api/products/KIT-1"}}]}"#,
+        )
+        .expect("the shelf");
+        fs::write(run.join("scan.jsonl"), event("scan_start", 0, json!({}))).expect("the log");
+        let old = json!({
+            "time": "2026-12-11T09:30:00Z", "run": "20261211-093000-shop", "site": "shop",
+            "build": "abc1234", "model": "Glm glm-5.4[1m]", "session_model": "glm-5.4",
+            "model_verified": true, "expected": 2, "found": 0, "missed": ["product", "track"],
+            "wrong": ["GET /api/products/KIT-1"], "by_how": {}, "duration_secs": 9,
+            "tokens": 99, "actions": 1, "workers": 1, "claims_made": 1, "claims_refused": 0,
+            "peak_footprint_mb": 1, "counts": true, "export": {"cli": "1/2", "mcp": null},
+            "url": "http://127.0.0.1:8200/", "endpoints": []
+        });
+        fs::write(run.join("score.json"), old.to_string()).expect("the score");
+        let board = scratch.0.join("scoreboard.jsonl");
+        write_line(&board, &old.to_string()).expect("the line");
+        write_line(&board, &json!({"run": "another", "found": 7}).to_string()).expect("a line");
+
+        rescore(&[run.display().to_string()]).expect("scored again");
+
+        let score: Value =
+            serde_json::from_str(&fs::read_to_string(run.join("score.json")).expect("the score"))
+                .expect("json");
+        assert_eq!(
+            (
+                score["expected"].clone(),
+                score["found"].clone(),
+                score["missed"].clone()
+            ),
+            (json!(2), json!(1), json!(["track"]))
+        );
+        assert_eq!(score["by_how"]["action"]["found"], 1);
+        // What the run measured stays.
+        assert_eq!(
+            (score["tokens"].clone(), score["duration_secs"].clone()),
+            (json!(99), json!(9))
+        );
+        assert_eq!(score["export"]["cli"], "1/2");
+        let lines: Vec<Value> = fs::read_to_string(&board)
+            .expect("the board")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a line"))
+            .collect();
+        assert_eq!(
+            (
+                lines.len(),
+                lines[0]["run"].clone(),
+                lines[1]["found"].clone(),
+                lines[1].get("url"),
+                lines[1]["tokens"].clone()
+            ),
+            (2, json!("another"), json!(1), None, json!(99))
+        );
+        assert!(rescore(&[scratch.0.join("runs").join("nope").display().to_string()]).is_err());
     }
 
     #[test]
