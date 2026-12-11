@@ -1230,6 +1230,9 @@ pub(crate) struct Browser {
     pub redteam_purpose: crate::scan::ScanPurpose,
     /// What an API scan holds while it runs. Given back at its end.
     pub scan_fence: Option<crate::app::redteam::ScanHold>,
+    /// Until when agents' page commands still keep to scan tabs after a public
+    /// exploration gave back its hold ([`redteam::PUBLIC_GRACE`]).
+    pub public_grace_until: Option<Instant>,
     /// The next API scan explores its pages with model workers. Always on: only an
     /// agent's `explore: false` turns it off, for one scan.
     pub scan_explore: bool,
@@ -2381,6 +2384,7 @@ impl Browser {
             redteam_notice: None,
             redteam_purpose: crate::scan::ScanPurpose::default(),
             scan_fence: None,
+            public_grace_until: None,
             scan_explore: true,
             scan_public_ask: None,
             scan_ask_focus: cx.focus_handle(),
@@ -2446,10 +2450,14 @@ impl Browser {
     /// index is absent or out of range.
     /// A tab a tool reaches behind the shown one is woken and counts as used.
     /// Whether the running scan explores a public target with model workers.
+    /// Whether the running scan explores a public target with model workers, or did
+    /// so moments ago ([`redteam::public_guard`]).
     fn public_exploring(&self) -> bool {
-        self.scan
+        let exploring = self
+            .scan
             .as_ref()
-            .is_some_and(|scan| scan.running() && scan.explores() && scan.holds_fence())
+            .is_some_and(|scan| scan.running() && scan.explores() && scan.holds_fence());
+        redteam::public_guard(exploring, self.public_grace_until, Instant::now())
     }
 
     /// Why an agent's command may not run now: during a public exploration it must act

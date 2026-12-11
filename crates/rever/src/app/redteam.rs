@@ -858,6 +858,9 @@ impl Browser {
                 .state::<rever_tools_browser::explore_share::ExploreShare>()
                 .stop();
         }
+        if hold.exact_scope() {
+            self.public_grace_until = Some(std::time::Instant::now() + PUBLIC_GRACE);
+        }
         hold.release(&crate::agent::SCAN_TOOL_ALLOW);
     }
 
@@ -1291,6 +1294,21 @@ pub(super) fn asks_first(purpose: ScanPurpose, explore: bool, target: &str) -> b
     purpose == ScanPurpose::ApiScan && explore && crate::scan::holds_write_fence(target)
 }
 
+/// How long agents' page commands keep to scan tabs after a public exploration gave
+/// back its hold. A killed worker's `revb` can still be running, and its next command
+/// would land on an owner's tab once the scan tabs close.
+pub(super) const PUBLIC_GRACE: Duration = Duration::from_secs(15);
+
+/// Whether agents' page commands keep to scan tabs at `now`: while a public target is
+/// explored (`exploring`), and until `grace_until` after.
+pub(super) fn public_guard(
+    exploring: bool,
+    grace_until: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    exploring || grace_until.is_some_and(|until| now < until)
+}
+
 /// Why a public exploration refuses an agent's command that acts on `reach`: a page
 /// command must name one of the scan's tabs (`scan_tabs`) by its index among `tabs`,
 /// checked when it runs, so a tab that moved is never taken for another.
@@ -1400,6 +1418,21 @@ mod slot_tests {
             public_refusal(Reach::Index(Some(0)), &moved, 1, &scan),
             None
         );
+    }
+
+    #[test]
+    fn page_commands_keep_to_scan_tabs_for_the_grace_after_a_public_exploration() {
+        let released = std::time::Instant::now();
+        let grace = Some(released + PUBLIC_GRACE);
+        assert!(public_guard(true, None, released));
+        assert!(public_guard(false, grace, released));
+        assert!(public_guard(
+            false,
+            grace,
+            released + PUBLIC_GRACE - Duration::from_millis(1)
+        ));
+        assert!(!public_guard(false, grace, released + PUBLIC_GRACE));
+        assert!(!public_guard(false, None, released));
     }
 
     #[test]
