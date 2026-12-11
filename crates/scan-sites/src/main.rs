@@ -15,6 +15,7 @@ mod http;
 mod shop;
 mod site;
 mod truth;
+mod video;
 
 use std::path::PathBuf;
 
@@ -44,6 +45,7 @@ fn copies() -> Vec<Copy> {
         copy::<shop::Shop>(serve::<shop::Shop>),
         copy::<feed::Feed>(serve::<feed::Feed>),
         copy::<admin::Admin>(serve::<admin::Admin>),
+        copy::<video::Video>(serve::<video::Video>),
     ]
 }
 
