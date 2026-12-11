@@ -348,13 +348,19 @@ tool!(
         if let Some(block) = scope_block_for_url(Some(url)) {
             return Err(block);
         }
-        no_tab(args)?;
-        ctx.browser.navigate(url).await?;
+        let tab = tab_target(ctx, args)?;
+        if let Some(tab) = &tab
+            && let Some(text) = ctx.state::<ExploreShare>().claim_move(tab.index, url)
+        {
+            return Ok(text);
+        }
+        let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
+        browser.navigate(url).await?;
         // The TypeScript swept as soon as the new document was parsed. `Browser`
         // has no such moment to hook, so the sweep is fired once the navigation
         // has been handed over; it is cosmetic either way.
-        visualize(&ctx.browser, "navSweep", &[]);
-        Ok(snapshot_after(ctx, &format!("navigated to {url}")).await)
+        visualize(browser, "navSweep", &[]);
+        Ok(snapshot_after_in(ctx, tab.as_ref(), &format!("navigated to {url}")).await)
     }
 );
 
@@ -855,7 +861,7 @@ tool!(
     BrowserSelectOption,
     ToolDef::new(
         "browser_select_option",
-        "Choose option(s) in a <select> identified by ref (from the latest browser_snapshot). A native dropdown is drawn by the OS, so browser_click and browser_type cannot reach its options — this is the only way to answer one. Match by option value or by visible label; if nothing matches, the error lists the available options. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
+        "Choose option(s) in a <select> identified by ref (from the latest browser_snapshot). A native dropdown is drawn by the OS, so browser_click and browser_type cannot reach its options — this is the only way to answer one. Match by option value or by visible label; if nothing matches, the error lists the available options. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Pass `tab` (browser_tabs index) when the ref came from a background tab's snapshot, since refs are per-tab.",
         schema(
             json!({
                 "ref": req(
@@ -865,6 +871,7 @@ tool!(
                 "values": strings(
                     "Option values or visible labels to select. Pass one for a normal select, several for a multiple one."
                 ),
+                "tab": tab_schema(REF_TAB),
             }),
             &["ref", "values"]
         )
@@ -877,10 +884,26 @@ tool!(
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let picked = snapshotter(ctx)
-            .select_ref(ctx.browser.as_ref(), r, &values)
-            .await?;
-        Ok(snapshot_after(ctx, &format!("selected {} in {r}", picked.join(", "))).await)
+        let Some(tab) = tab_target(ctx, args)? else {
+            let picked = snapshotter(ctx)
+                .select_ref(ctx.browser.as_ref(), r, &values)
+                .await?;
+            return Ok(
+                snapshot_after(ctx, &format!("selected {} in {r}", picked.join(", "))).await,
+            );
+        };
+        let gate = Gate::ask(ctx, &tab, r);
+        if let Gate::Skip(text) = &gate {
+            return Ok(text.clone());
+        }
+        let picked = snapshotter_for(ctx, Some(tab.index))
+            .select_ref(tab.browser.as_ref(), r, &values)
+            .await
+            .inspect_err(|_| gate.failed(ctx, &tab))?;
+        let action = format!("selected {} in {r}", picked.join(", "));
+        let (text, called) = snapshot_after_reporting(ctx, Some(&tab), &action).await;
+        gate.done(ctx, &tab, &called);
+        Ok(text)
     }
 );
 
@@ -1160,6 +1183,8 @@ mod tests {
     use rever_tools_api::tool::{Input, unsupported};
 
     use super::*;
+    use crate::explore_ledger::{PageState, page_key};
+    use crate::explore_share::ClaimEvent;
     use crate::test_support::{FakeBrowser, SCOPE, call, context, settle_overlay};
 
     const SNAPSHOT: &str = "\n\n--- snapshot (refs from previous snapshot are now stale) ---\nurl: https://a.test/\ntitle: A\n\n";
@@ -1870,6 +1895,234 @@ mod tests {
             "{text}"
         );
         assert!(tabs[1].calls().iter().all(|c| !c.contains("setValue")));
+    }
+
+    const NEXT: &str = "https://b.test/next";
+
+    fn navigated(tab: &FakeBrowser) -> bool {
+        tab.calls().contains(&format!("navigate:{NEXT}"))
+    }
+
+    async fn navigate_tab(ctx: &ToolContext, tab: u64) -> String {
+        call(&BrowserNavigate, ctx, json!({ "url": NEXT, "tab": tab }))
+            .await
+            .unwrap()
+    }
+
+    fn page_state(ctx: &ToolContext, url: &str) -> Option<PageState> {
+        let key = page_key(url).unwrap();
+        ctx.state::<ExploreShare>()
+            .with(|ledger| ledger.page(&key))
+            .flatten()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn navigate_with_a_tab_loads_that_tab_and_snapshots_it() {
+        let (tabs, ctx) = same_page_tabs();
+        let text = navigate_tab(&ctx, 1).await;
+        assert_eq!(
+            (
+                text.starts_with(&format!("navigated to {NEXT}\n")),
+                tabs.each_ref().map(|tab| navigated(tab)),
+                ctx.browser.page().await.unwrap().url,
+            ),
+            (true, [true, false], "https://a.test/".to_owned(),)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_a_share_navigate_skips_a_page_another_worker_holds() {
+        let (tabs, ctx) = same_page_tabs();
+        let share = ctx.state::<ExploreShare>();
+        share.start();
+        share.add_worker(1);
+        share.add_worker(2);
+        share.with(|ledger| ledger.claim_page(&page_key(NEXT).unwrap(), 2));
+        let text = navigate_tab(&ctx, 1).await;
+        assert_eq!(
+            (text.as_str(), navigated(&tabs[0])),
+            (
+                "Skipped: worker 2 is exploring https://b.test/next. Pick another element.",
+                false
+            )
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_a_share_navigate_skips_a_page_another_worker_finished() {
+        let (tabs, ctx) = same_page_tabs();
+        let share = ctx.state::<ExploreShare>();
+        share.start();
+        share.add_worker(1);
+        share.add_worker(2);
+        let key = page_key(NEXT).unwrap();
+        share.with(|ledger| {
+            ledger.claim_page(&key, 2);
+            ledger.finish_page(&key, 2);
+        });
+        let text = navigate_tab(&ctx, 1).await;
+        assert_eq!(
+            (text.as_str(), navigated(&tabs[0])),
+            (
+                "Skipped: worker 2 already explored https://b.test/next. Pick another element.",
+                false
+            )
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_a_share_navigate_back_to_the_worker_own_page_goes_ahead() {
+        let (tabs, ctx) = same_page_tabs();
+        let share = ctx.state::<ExploreShare>();
+        share.start();
+        share.add_worker(1);
+        share.add_worker(2);
+        let key = page_key(NEXT).unwrap();
+        share.with(|ledger| {
+            ledger.claim_page(&key, 1);
+            ledger.finish_page(&key, 1);
+        });
+        navigate_tab(&ctx, 1).await;
+        assert!(navigated(&tabs[0]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_a_share_navigate_takes_a_new_page_for_the_worker() {
+        let (_tabs, ctx) = same_page_tabs();
+        start_share(&ctx);
+        navigate_tab(&ctx, 1).await;
+        assert_eq!(page_state(&ctx, NEXT), Some(PageState::Exploring(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_a_share_navigate_logs_its_page_claims() {
+        let (_tabs, ctx) = same_page_tabs();
+        let share = ctx.state::<ExploreShare>();
+        share.start();
+        share.add_worker(1);
+        share.add_worker(2);
+        navigate_tab(&ctx, 1).await;
+        navigate_tab(&ctx, 2).await;
+        let key = page_key(NEXT).unwrap();
+        assert_eq!(
+            share.take_events(),
+            [
+                ClaimEvent {
+                    tab: 1,
+                    kind: "page",
+                    key: key.clone(),
+                    result: "won",
+                    by: None
+                },
+                ClaimEvent {
+                    tab: 2,
+                    kind: "page",
+                    key,
+                    result: "exploring",
+                    by: Some(1)
+                },
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_a_share_a_tab_outside_the_scan_navigates_freely() {
+        let (tabs, ctx) = same_page_tabs();
+        let share = ctx.state::<ExploreShare>();
+        share.start();
+        share.add_worker(2);
+        share.claim_page(2, &page_key(NEXT).unwrap());
+        navigate_tab(&ctx, 1).await;
+        assert!(navigated(&tabs[0]));
+    }
+
+    fn selects(tab: &FakeBrowser) -> usize {
+        tab.calls()
+            .iter()
+            .filter(|c| c.contains("\"action\":\"select\""))
+            .count()
+    }
+
+    /// Each tab answers one select with the label "M".
+    fn answer_selects(tabs: &[Arc<FakeBrowser>; 2]) {
+        for tab in tabs {
+            tab.actions
+                .lock()
+                .unwrap()
+                .push_back(json!({ "ok": ["M"] }));
+        }
+    }
+
+    async fn select_in(ctx: &ToolContext, tab: u64) -> String {
+        let args = json!({ "ref": "r1", "values": ["M"], "tab": tab });
+        call(&BrowserSelectOption, ctx, args).await.unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn select_option_with_a_tab_selects_in_that_tab() {
+        let (tabs, ctx) = same_page_tabs();
+        answer_selects(&tabs);
+        snapshot_both(&ctx).await;
+        let text = select_in(&ctx, 2).await;
+        assert_eq!(
+            (
+                text.starts_with("selected M in r1\n"),
+                tabs.each_ref().map(|tab| selects(tab))
+            ),
+            (true, [0, 1])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_a_share_selecting_in_a_field_another_tab_used_is_skipped() {
+        let (tabs, ctx) = same_page_tabs();
+        answer_selects(&tabs);
+        start_share(&ctx);
+        snapshot_both(&ctx).await;
+        select_in(&ctx, 1).await;
+        let text = select_in(&ctx, 2).await;
+        assert!(
+            text.starts_with("Skipped: worker 1 already pressed"),
+            "{text}"
+        );
+        assert_eq!(tabs.each_ref().map(|tab| selects(tab)), [1, 0]);
+    }
+
+    /// The four buttons the two workers of 2026-12-11 pressed in the same order.
+    fn four_button_page() -> Value {
+        let names = ["Weekly digest", "Lookup", "Basket", "Archive"];
+        let mut nodes = vec![json!({
+            "nodeId": "1",
+            "role": { "value": "RootWebArea" },
+            "name": { "value": "Harness" },
+            "childIds": ["2", "3", "4", "5"]
+        })];
+        for (at, name) in names.iter().enumerate() {
+            nodes.push(json!({
+                "nodeId": (at + 2).to_string(),
+                "role": { "value": "button" },
+                "name": { "value": name },
+                "backendDOMNodeId": 10 + at
+            }));
+        }
+        json!({ "meta": { "url": "http://127.0.0.1:8120/", "title": "Harness" }, "nodes": nodes })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_workers_replaying_the_same_presses_press_each_button_once() {
+        let (tabs, ctx) = same_page_tabs();
+        for tab in &tabs {
+            *tab.capture.lock().unwrap() = Some(four_button_page());
+        }
+        start_share(&ctx);
+        snapshot_both(&ctx).await;
+        for r in ["r1", "r2", "r3", "r4"] {
+            let _ = tokio::join!(
+                call(&BrowserClick, &ctx, json!({ "ref": r, "tab": 1 })),
+                call(&BrowserClick, &ctx, json!({ "ref": r, "tab": 2 })),
+            );
+        }
+        assert_eq!(clicks(&tabs[0]) + clicks(&tabs[1]), 4);
     }
 
     #[tokio::test(start_paused = true)]

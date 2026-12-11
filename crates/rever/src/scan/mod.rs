@@ -5334,6 +5334,18 @@ mod api_scan_tests {
             shape_of(url).unwrap()
         }
 
+        /// The overlap of 2026-12-11: the target and its `#archive` anchor were two
+        /// pages, so two workers pressed the same four buttons in the same second.
+        #[test]
+        fn the_replayed_overlap_gives_the_target_one_worker() {
+            let mut scan = sharing(8);
+            scan.set_links(&links(&[format!("{LAB}#archive")]));
+            let mut spawned = 0;
+            let opened = pump(&mut scan, &mut spawned);
+            pump(&mut scan, &mut spawned);
+            assert_eq!((opened, spawned), (Vec::new(), 1));
+        }
+
         #[test]
         fn an_exploring_scan_opens_tabs_only_for_its_workers() {
             let mut scan = sharing(8);
