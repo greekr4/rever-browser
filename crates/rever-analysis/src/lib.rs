@@ -10,6 +10,7 @@ pub mod grep_worker;
 pub mod har_build;
 pub mod request_diff;
 pub mod script_analysis;
+pub mod source_scan;
 pub mod stats;
 pub mod token_decode;
 pub mod triggered_requests;

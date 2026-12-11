@@ -7855,6 +7855,7 @@ name = "rever-scan-report"
 version = "0.0.0"
 dependencies = [
  "pulldown-cmark",
+ "rever-analysis",
  "rever-cli-spec",
  "rever-scope",
  "rever-tools-redteam",

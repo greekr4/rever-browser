@@ -6,12 +6,14 @@
 //! report's tool names are the ones the exported server serves.
 
 use rever_analysis::endpoints::site_of;
+use rever_analysis::source_scan::{SourceFindings, SourceSecret, scan_sources};
 use rever_api_export::bundle::{ApiBundle, Auth, AuthMode, swept};
 use rever_cli_spec::cli_spec::{CliData, Record, describe_cli};
 use rever_cli_spec::shelf::{ShelfEndpoint, ShelfSite};
 use rever_core::address::normalize_address;
+use rever_core::secret_scan::{redact, scan_request};
 use rever_core::sweep::{ABSENT_MARKER, is_sweep_path};
-use rever_core::traffic::StoredRequest;
+use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore};
 use rever_scan_report::{EndpointRow, McpInfo, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
@@ -100,6 +102,7 @@ pub(crate) fn report_input(
         summary_missing: None,
         kind: ReportKind::RedTeam,
         mcp: None,
+        source: None,
     }
 }
 
@@ -264,7 +267,102 @@ pub(crate) fn api_report_input(
         summary_missing: None,
         kind: ReportKind::ApiScan,
         mcp,
+        source: None,
     }
+}
+
+/// The static pass of an API scan: what the target site's scripts (fetched and
+/// inline) name, and the masked secrets its captured requests carry in scripts,
+/// bodies and credential headers. No model. A row is `seen` when the scan saw the
+/// call in traffic.
+pub(crate) fn api_source(
+    target: &str,
+    store: &TrafficStore,
+    seen: &[ApiEndpoint],
+) -> SourceFindings {
+    let target = normalize_address(target);
+    let site = site_of(&target).filter(|site| !site.is_empty());
+    let on_site = |url: &str| site.is_some() && site_of(url) == site;
+    let captured = store.list(&ListFilter {
+        limit: Some(500),
+        ..ListFilter::default()
+    });
+    let mut scripts: Vec<&StoredRequest> = captured
+        .iter()
+        .copied()
+        .filter(|row| row.resource_type == "Script" && row.response_body_base64 != Some(true))
+        .filter(|row| on_site(&row.url))
+        .collect();
+    // Page order, so the report lists what comes first in the page first.
+    scripts.sort_by(|a, b| (a.started_at, &a.url).cmp(&(b.started_at, &b.url)));
+    let bodies: Vec<(&str, &str)> = scripts
+        .iter()
+        .filter_map(|row| Some((row.url.as_str(), row.response_body.as_deref()?)))
+        .collect();
+    let mut found = scan_sources(&bodies);
+    found
+        .endpoints
+        .retain(|e| e.url.starts_with('/') || on_site(&e.url));
+    for e in &mut found.endpoints {
+        e.seen = seen_in(seen, &e.method, &e.url);
+        e.url = redact(&e.url);
+    }
+    for c in &mut found.constants {
+        c.value = redact(&c.value);
+    }
+    for s in &mut found.sockets {
+        s.url = redact(&s.url);
+    }
+    let mut rows: Vec<&StoredRequest> = captured
+        .into_iter()
+        .filter(|row| on_site(&row.url))
+        .collect();
+    // Oldest first: a secret is listed where the page first carries it.
+    rows.sort_by_key(|row| row.started_at);
+    for row in rows {
+        for hit in scan_request(row) {
+            // One value found in a script and again in the header it is sent in.
+            let known = found.secrets.iter().any(|s| s.masked == hit.masked);
+            if !known {
+                found.secrets.push(SourceSecret {
+                    kind: hit.kind,
+                    location: format!("{} {}", url_path(&row.url), hit.location),
+                    masked: hit.masked,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// `http://h:1/a?b` as `/a?b`.
+fn url_path(url: &str) -> &str {
+    url.split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
+        .unwrap_or(url)
+}
+
+/// Whether the scan saw `method url` in traffic. The query is ignored, and an `:id`
+/// segment of the map matches any segment.
+fn seen_in(seen: &[ApiEndpoint], method: &str, url: &str) -> bool {
+    let path = url_path(url);
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let segs: Vec<&str> = path.split('/').collect();
+    seen.iter().any(|ep| {
+        let theirs: Vec<&str> = ep
+            .path
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .split('/')
+            .collect();
+        ep.method.eq_ignore_ascii_case(method)
+            && theirs.len() == segs.len()
+            && theirs
+                .iter()
+                .zip(&segs)
+                .all(|(t, s)| t == s || t.starts_with(':'))
+    })
 }
 
 /// What `Copy map` copies and what the scan's Markdown report holds: every command of
@@ -376,6 +474,62 @@ mod tests {
     use rever_cli_spec::cli_spec::{CliCommand, CliEffect, Record};
 
     use super::*;
+
+    #[test]
+    fn api_source_marks_static_calls_and_masks_secrets() {
+        use rever_core::traffic::RequestPatch;
+        let mut store = TrafficStore::default();
+        let script = |id: &str, url: &str, body: &str| RequestPatch {
+            request_id: id.to_owned(),
+            url: Some(url.to_owned()),
+            method: Some("GET".to_owned()),
+            resource_type: Some("Script".to_owned()),
+            status: Some(200),
+            response_body: Some(body.to_owned()),
+            response_body_base64: Some(false),
+            ..RequestPatch::default()
+        };
+        store.upsert(
+            script(
+                "1.inline-1",
+                "http://127.0.0.1:8120/#inline-script-1-L8",
+                "const API_KEY = 'rvb_test_key_9f8e7d6c5b4a3210';\nhttp.post('/api/login', {});",
+            ),
+            1,
+        );
+        store.upsert(
+            script(
+                "2",
+                "http://127.0.0.1:8120/static/api.js",
+                "fetch('/api/users');\nconst LIVE = 'ws://127.0.0.1:8120/ws/live';",
+            ),
+            2,
+        );
+        // Another site's script is not the target's API.
+        store.upsert(
+            script("3", "https://cdn.other.test/x.js", "http.get('/track');"),
+            3,
+        );
+        let found = api_source(
+            "http://127.0.0.1:8120/",
+            &store,
+            &[seen("http://127.0.0.1:8120", "GET", "/api/users")],
+        );
+        let rows: Vec<(&str, &str, bool)> = found
+            .endpoints
+            .iter()
+            .map(|e| (e.method.as_str(), e.url.as_str(), e.seen))
+            .collect();
+        assert_eq!(
+            rows,
+            [("POST", "/api/login", false), ("GET", "/api/users", true)]
+        );
+        assert_eq!(found.sockets[0].url, "ws://127.0.0.1:8120/ws/live");
+        assert!(!found.secrets.is_empty());
+        for secret in &found.secrets {
+            assert!(!secret.masked.contains("9f8e7d6c5b4a"), "{secret:?}");
+        }
+    }
 
     fn seen(origin: &str, method: &str, path: &str) -> ApiEndpoint {
         ApiEndpoint {
