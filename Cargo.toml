@@ -21,6 +21,7 @@ servo-net-traits = { path = "vendor/servo-net-traits" }
 # The memory report must not take an observable array's proxy for a DOM object.
 servo-script-bindings = { path = "vendor/servo-script-bindings" }
 # `<img loading="lazy">`: Servo 0.9 loads every image of a page at once.
+# A CSS animation starts when the page is first rendered and not while a stylesheet blocks it.
 servo-script = { path = "vendor/servo-script" }
 # AVIF images: Servo 0.9 decodes none. Needs libdav1d and pkg-config on the build machine.
 servo-pixels = { path = "vendor/servo-pixels" }
