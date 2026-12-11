@@ -288,6 +288,16 @@ pub struct ApiScore {
 /// Compare what the scan listed with the answer key.
 fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> ApiScore {
     let start = log.start["ts"].as_str().and_then(epoch_ms);
+    // A copy's request log is in the copy's own time. Its first request is the
+    // target page opening, which is when the scan began: from there the hit's time
+    // is read on the scan's clock.
+    let origin = hits.iter().filter_map(|hit| hit.at).min();
+    let on_clock = |hit: &Hit| {
+        hit.at
+            .zip(origin)
+            .zip(start)
+            .map(|((at, origin), start)| at - origin + start)
+    };
     let mut wrong: Vec<String> = listed.to_vec();
     let endpoints: Vec<EndpointScore> = truth
         .endpoints
@@ -301,17 +311,17 @@ fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> Api
             let first = hits
                 .iter()
                 .filter(|hit| endpoint_key(&hit.method, &hit.path) == key)
-                .min_by_key(|hit| hit.at.unwrap_or(i64::MAX));
+                .min_by_key(|hit| on_clock(hit).unwrap_or(i64::MAX));
             EndpointScore {
                 id: expected.id.clone(),
                 key,
                 how: expected.how.clone(),
                 found: found.is_some(),
                 called_at: first
-                    .and_then(|hit| hit.at)
+                    .and_then(on_clock)
                     .zip(start)
                     .map(|(at, start)| ((at - start) as f64 / 1_000.0).max(0.0)),
-                by: first.and_then(|hit| reached_by(log, hit.at)),
+                by: first.and_then(|hit| reached_by(log, on_clock(hit))),
             }
         })
         .collect();
@@ -1451,60 +1461,67 @@ mod tests {
 
     #[test]
     fn found_missed_and_wrong_are_read_from_the_shelf_the_request_log_and_the_scan_log() {
-        let truth = api_load(
-            r#"{"url":"http://127.0.0.1:8120/","endpoints":[
+        // A copy's request log is in the copy's own time. Seoul is nine hours off UTC.
+        for shift in [0, 9 * 3_600_000] {
+            let truth = crate::truth::api_load(
+                r#"{"url":"http://127.0.0.1:8120/","endpoints":[
                 {"id":"A1","method":"GET","path":"/api/users","how":"load"},
                 {"id":"B1","method":"POST","path":"/api/basket/lines","how":"action"},
                 {"id":"A6","method":"PUT","path":"/api/profile","how":"source"}]}"#,
-        )
-        .expect("answer key");
-        let listed = [
-            "GET /api/users".to_owned(),
-            "POST /api/basket/lines".to_owned(),
-            "GET /api/guessed".to_owned(),
-        ];
-        let hits = [
-            hit(2_000, "GET", "/api/users?debug=1"),
-            hit(13_000, "POST", "/api/basket/lines"),
-        ];
-        let log = read_run_log(
-            &[
-                event("scan_start", 0, json!({})),
-                event("worker_start", 10_000, json!({"worker":"w1"})),
-                event(
-                    "tool_call",
-                    15_000,
-                    json!({"worker":"w1","tool":"browser_click","args":{"ref":"r5"}}),
+            )
+            .expect("answer key");
+            let listed = [
+                "GET /api/users".to_owned(),
+                "POST /api/basket/lines".to_owned(),
+                "GET /api/guessed".to_owned(),
+            ];
+            // The page itself opens first: that request is the scan's start.
+            let hits = [
+                hit(shift, "GET", "/"),
+                hit(2_000 + shift, "GET", "/api/users?debug=1"),
+                hit(13_000 + shift, "POST", "/api/basket/lines"),
+            ];
+            let log = read_run_log(
+                &[
+                    event("scan_start", 0, json!({})),
+                    event("worker_start", 10_000, json!({"worker":"w1"})),
+                    event(
+                        "tool_call",
+                        15_000,
+                        json!({"worker":"w1","tool":"browser_click","args":{"ref":"r5"}}),
+                    ),
+                ]
+                .join("\n"),
+            );
+            let result = score(&truth, &listed, &hits, &log);
+            assert_eq!((result.expected, result.found), (3, 2), "{shift}");
+            assert_eq!(result.missed, ["A6"], "{shift}");
+            assert_eq!(result.wrong, ["GET /api/guessed"], "{shift}");
+            let (on_load, by_action, missing) = (
+                &result.endpoints[0],
+                &result.endpoints[1],
+                &result.endpoints[2],
+            );
+            assert_eq!(
+                (
+                    on_load.key.as_str(),
+                    on_load.found,
+                    on_load.called_at,
+                    on_load.by.as_deref()
                 ),
-            ]
-            .join("\n"),
-        );
-        let result = score(&truth, &listed, &hits, &log);
-        assert_eq!((result.expected, result.found), (3, 2));
-        assert_eq!(result.missed, ["A6"]);
-        assert_eq!(result.wrong, ["GET /api/guessed"]);
-        let (on_load, by_action, missing) = (
-            &result.endpoints[0],
-            &result.endpoints[1],
-            &result.endpoints[2],
-        );
-        assert_eq!(
-            (
-                on_load.key.as_str(),
-                on_load.found,
-                on_load.called_at,
-                on_load.by.as_deref()
-            ),
-            ("GET /api/users", true, Some(2.0), None)
-        );
-        assert_eq!(
-            (by_action.called_at, by_action.by.as_deref()),
-            (Some(13.0), Some(r#"w1 browser_click {"ref":"r5"}"#))
-        );
-        assert_eq!(
-            (missing.key.as_str(), missing.found),
-            ("PUT /api/profile", false)
-        );
+                ("GET /api/users", true, Some(2.0), None),
+                "{shift}"
+            );
+            assert_eq!(
+                (by_action.called_at, by_action.by.as_deref()),
+                (Some(13.0), Some(r#"w1 browser_click {"ref":"r5"}"#)),
+                "{shift}"
+            );
+            assert_eq!(
+                (missing.key.as_str(), missing.found),
+                ("PUT /api/profile", false)
+            );
+        }
     }
 
     #[test]

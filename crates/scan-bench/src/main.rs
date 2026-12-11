@@ -438,11 +438,12 @@ fn session_stats(logs_dir: &Path) -> Vec<logs::SessionStat> {
 /// directory's path under `~/.claude/projects`, with every `/` a `-`.
 fn logs_dir(user_data: &Path) -> PathBuf {
     let scratch = user_data.join("agent-scratch");
-    // The CLI names the folder after the real path (`/tmp` is `/private/tmp` on macOS).
+    // The CLI names the folder after the real path (`/tmp` is `/private/tmp` on macOS),
+    // with a dash for every slash and every dot.
     let real = std::fs::canonicalize(&scratch).unwrap_or(scratch);
     PathBuf::from(std::env::var("HOME").unwrap_or_default())
         .join(".claude/projects")
-        .join(real.display().to_string().replace('/', "-"))
+        .join(real.display().to_string().replace(['/', '.'], "-"))
 }
 
 fn git_head() -> String {
@@ -757,6 +758,21 @@ mod tests {
             Some(("done findings=2 warnings=1".to_owned(), 91.0))
         );
         drop(ended);
+    }
+
+    #[test]
+    fn the_cli_folder_name_has_a_dash_for_every_slash_and_dot_of_the_scratch_path() {
+        let label = format!("logs.dotted-{}", std::process::id());
+        let run = scratch_root().join(&label).join("ud");
+        fs::create_dir_all(run.join("agent-scratch")).expect("a scratch folder");
+        // The CLI names the folder after the real path: on macOS `/tmp` is `/private/tmp`.
+        let real = fs::canonicalize(run.join("agent-scratch")).expect("the real path");
+        let dir = logs_dir(&run);
+        let _ = fs::remove_dir_all(scratch_root().join(&label));
+        assert_eq!(
+            dir.file_name().unwrap().to_string_lossy(),
+            real.display().to_string().replace(['/', '.'], "-")
+        );
     }
 
     #[test]
