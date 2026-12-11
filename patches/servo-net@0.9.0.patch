@@ -1,16 +1,7 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/connector.rs b/connector.rs
 --- a/connector.rs	2006-07-24 10:21:28
-+++ b/connector.rs	2026-12-08 14:12:49
-@@ -42,6 +42,8 @@
- /// ALPN identifier for HTTP/2 (RFC 7540 §3.1).
- pub const ALPN_H2: &str = "h2";
- 
-+const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
-+
- #[derive(Clone)]
- pub struct ServoHttpConnector {
-     inner: HyperHttpConnector,
-@@ -656,6 +658,25 @@
++++ b/connector.rs	2026-12-11 10:32:11
+@@ -665,6 +665,25 @@
      }
  }
  
@@ -36,19 +27,10 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
  
  pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
-@@ -668,6 +689,8 @@
- 
-     Client::builder(TokioExecutor {})
-         .http1_title_case_headers(true)
-+        // The default 16 KiB size is insufficient for certain sites like YouTube
-+        .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
-         // This is necessary to allow hyper to perform various background tasks for HTTP/2.
-         .timer(TokioTimer::new())
-         // This is necessary for hyper to reap unused idle keep-alive connections.
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/http_loader.rs b/http_loader.rs
 --- a/http_loader.rs	2006-07-24 10:21:28
-+++ b/http_loader.rs	2026-12-08 14:12:49
-@@ -648,6 +648,8 @@
++++ b/http_loader.rs	2026-12-11 10:33:03
+@@ -651,6 +651,8 @@
          Ok(request) => request,
          Err(error) => return Err(NetworkError::HttpError(error.to_string())),
      };
@@ -57,7 +39,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      *request.headers_mut() = headers.clone();
  
      let connect_end = CrossProcessInstant::now();
-@@ -658,6 +660,24 @@
+@@ -661,6 +663,24 @@
      let host = request.uri().host().unwrap_or("").to_owned();
      let override_manager = context.state.override_manager.clone();
      #[cfg(feature = "devtools")]
@@ -82,7 +64,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      let (request_id, pipeline_id, closure_url, method, send_start, headers) = (
          request_id.map(|value| value.to_owned()),
          pipeline_id,
-@@ -680,6 +700,16 @@
+@@ -683,6 +703,16 @@
          .and_then(move |res| {
              // TODO(#21271) response_start: immediately after receiving first byte of response
              #[cfg(feature = "devtools")]
@@ -99,7 +81,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              let msg = if let Some(request_id) = request_id {
                  let send_end = CrossProcessInstant::now();
                  if let Some(pipeline_id) = pipeline_id {
-@@ -2332,6 +2362,13 @@
+@@ -2355,6 +2385,13 @@
          request.url()
      );
      response.headers = response_stream.headers().clone();
@@ -113,7 +95,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      response.referrer = request.referrer.to_url().cloned();
      response.referrer_policy = request.referrer_policy;
  
-@@ -2406,7 +2443,9 @@
+@@ -2429,7 +2466,9 @@
                  }
                  if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
                      body.extend_from_slice(&chunk);
@@ -124,7 +106,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                  }
                  future::ready(Ok(response_body_accumulator))
              })
-@@ -2419,11 +2458,34 @@
+@@ -2442,6 +2481,31 @@
                  };
                  // This allocation may be retained by the http-cache.
                  completed_body.shrink_to_fit();
@@ -141,30 +123,25 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +                    );
 +                    let _ = done_sender2.send(Data::Payload(completed_body.clone().into()));
 +                }
-                 // If devtools is disabled avoid cloning, since the result would
-                 // be unused anyway.
-                 #[cfg(feature = "devtools")]
--                let devtools_response_body =
--                    devtools_chan.is_some().then(|| completed_body.clone());
-+                let devtools_response_body = (devtools_chan.is_some() || crate::tap::active())
-+                    .then(|| completed_body.clone());
++                // rever patch: the embedder's tap gets the whole body. The devtools
++                // copy below is cut short upstream, so the tap takes its own.
 +                #[cfg(feature = "devtools")]
-+                if let Some(body) = &devtools_response_body {
++                if crate::tap::active() {
 +                    crate::tap::emit(crate::tap::NetworkTapEvent::Response {
 +                        id: devtools_request.id.0.to_string(),
 +                        url: devtools_request.url(),
 +                        status: status.raw_code(),
 +                        headers: headers.clone(),
-+                        body: body.clone(),
++                        body: completed_body.clone(),
 +                    });
 +                }
-                 *body = ResponseBody::Done(completed_body);
+                 // If devtools is disabled avoid cloning, since the result would
+                 // be unused anyway.
                  #[cfg(feature = "devtools")]
-                 send_response_values_to_devtools(
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/image_cache.rs b/image_cache.rs
 --- a/image_cache.rs	2006-07-24 10:21:28
-+++ b/image_cache.rs	2026-12-08 14:12:49
-@@ -93,6 +93,35 @@
++++ b/image_cache.rs	2026-12-11 10:32:11
+@@ -96,6 +96,35 @@
          .map_err(|_| "Not a valid SVG document")
  }
  
@@ -200,7 +177,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  fn decode_bytes_sync(
      key: LoadKey,
      bytes: &[u8],
-@@ -112,9 +141,14 @@
+@@ -115,9 +144,14 @@
          parse_svg_document_in_memory(bytes, usvg_options)
              .ok()
              .map(|svg_tree| {
@@ -215,7 +192,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                  })
              })
      } else {
-@@ -250,6 +284,10 @@
+@@ -253,6 +287,10 @@
      #[conditional_malloc_size_of]
      svg_tree: Arc<usvg::Tree>,
      cors_status: CorsStatus,
@@ -226,7 +203,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  }
  
  impl std::fmt::Debug for VectorImageData {
-@@ -697,6 +735,8 @@
+@@ -700,6 +738,8 @@
                      id: key,
                      svg_id: None,
                      metadata,
@@ -235,7 +212,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                      cors_status: vector_image.cors_status,
                      load_time: pending_load.response_end,
                  };
-@@ -1129,11 +1169,37 @@
+@@ -1133,11 +1173,37 @@
          }
  
          let store = self.store.clone();
@@ -276,7 +253,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                  tinyskia_requested_size.height(),
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/lib.rs b/lib.rs
 --- a/lib.rs	2006-07-24 10:21:28
-+++ b/lib.rs	2026-12-08 14:12:49
++++ b/lib.rs	2026-12-11 10:32:11
 @@ -23,6 +23,7 @@
  pub mod request_interceptor;
  pub mod resource_thread;
@@ -287,7 +264,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  mod websocket_loader;
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/tap.rs b/tap.rs
 --- a/tap.rs	1970-01-01 09:00:00
-+++ b/tap.rs	2026-12-08 14:12:49
++++ b/tap.rs	2026-12-11 10:32:11
 @@ -0,0 +1,95 @@
 +/* rever patch (not upstream): hand request and response bodies to the embedder
 + * in-process. The network threads live in the embedder's process, so a
@@ -386,7 +363,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +}
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/websocket_loader.rs b/websocket_loader.rs
 --- a/websocket_loader.rs	2006-07-24 10:21:28
-+++ b/websocket_loader.rs	2026-12-08 14:12:49
++++ b/websocket_loader.rs	2026-12-11 10:32:53
 @@ -28,7 +28,6 @@
  use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
  use servo_base::generic_channel::CallbackSetter;
@@ -395,7 +372,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  use tokio::select;
  use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
  use tokio_rustls::TlsConnector;
-@@ -172,6 +171,7 @@
+@@ -173,6 +172,7 @@
  fn setup_dom_listener(
      dom_action_receiver: CallbackSetter<WebSocketDomAction>,
      initiated_close: Arc<AtomicBool>,
@@ -403,9 +380,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  ) -> UnboundedReceiver<DomMsg> {
      let (sender, receiver) = unbounded_channel();
  
-@@ -180,11 +180,26 @@
-         trace!("handling WS DOM action: {:?}", dom_action);
-         match dom_action {
+@@ -185,11 +185,26 @@
+                 let _ = sender.send(DomMsg::Abort);
+             },
              WebSocketDomAction::SendMessage(MessageData::Text(data)) => {
 +                // rever patch: outgoing frames ride the network tap.
 +                #[cfg(feature = "devtools")]
@@ -430,7 +407,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                  if let Err(e) = sender.send(DomMsg::Send(Message::Binary(data.into()))) {
                      warn!("Error sending websocket message: {:?}", e);
                  }
-@@ -212,6 +227,7 @@
+@@ -217,6 +232,7 @@
      mut dom_receiver: UnboundedReceiver<DomMsg>,
      resource_event_sender: ProfileGenericCallback<WebSocketNetworkEvent>,
      mut stream: WebSocketStream<ConnectStream>,
@@ -438,7 +415,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  ) {
      loop {
          select! {
-@@ -256,6 +272,13 @@
+@@ -262,6 +278,13 @@
                  };
                  match msg {
                      Message::Text(s) => {
@@ -452,7 +429,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                          let message = MessageData::Text(s.as_str().to_owned());
                          if let Err(e) = resource_event_sender
                              .send(WebSocketNetworkEvent::MessageReceived(message))
-@@ -266,6 +289,13 @@
+@@ -272,6 +295,13 @@
                      }
  
                      Message::Binary(v) => {
@@ -466,11 +443,11 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                          let message = MessageData::Binary(v.to_vec());
                          if let Err(e) = resource_event_sender
                              .send(WebSocketNetworkEvent::MessageReceived(message))
-@@ -313,7 +343,26 @@
+@@ -319,7 +349,26 @@
      trace!("starting WS connection to {}", client.url());
  
      let initiated_close = Arc::new(AtomicBool::new(false));
--    let dom_receiver = setup_dom_listener(dom_action_receiver, initiated_close.clone());
+-    let mut dom_receiver = setup_dom_listener(dom_action_receiver, initiated_close.clone());
 +    // rever patch: the tap id this connection's frames carry, and the owning
 +    // tab hashed the same way http_loader hashes it (see the tap Request emit).
 +    #[cfg(feature = "devtools")]
@@ -485,7 +462,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +    );
 +    #[cfg(feature = "devtools")]
 +    let tap_url = client.url().clone();
-+    let dom_receiver = setup_dom_listener(
++    let mut dom_receiver = setup_dom_listener(
 +        dom_action_receiver,
 +        initiated_close.clone(),
 +        #[cfg(feature = "devtools")]
@@ -494,18 +471,27 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
      let url = client.url();
      let host = replace_host(url.host_str().expect("URL has no host"));
-@@ -329,7 +378,9 @@
-         .port_or_known_default()
-         .ok_or_else(|| Error::Url(UrlError::UnableToConnect("Unknown port".into())))?;
+@@ -338,7 +387,10 @@
+     // Race the entire connection attempt (including DNS, TCP and TLS) against
+     // cancellation, so a stalled handshake cannot retain the DOM callback.
+     let connection = async {
+-        let try_socket = TcpStream::connect((&*domain.to_string(), port)).await;
++        // rever patch: through the proxy when one is set, as the page's requests go.
++        let try_socket =
++            crate::connector::connect_stream(url.scheme() == "https", &domain.to_string(), port)
++                .await;
+         let socket = try_socket.map_err(Error::Io)?;
+         let connector = TlsConnector::from(Arc::new(tls_config));
  
--    let try_socket = TcpStream::connect((&*domain.to_string(), port)).await;
-+    // rever patch: through the proxy when one is set, as the page's requests go.
-+    let try_socket =
-+        crate::connector::connect_stream(url.scheme() == "https", &domain.to_string(), port).await;
-     let socket = try_socket.map_err(Error::Io)?;
-     let connector = TlsConnector::from(Arc::new(tls_config));
+@@ -358,6 +410,7 @@
+             );
+         }
  
-@@ -363,7 +414,31 @@
++
+         client_async_tls_with_connector_and_config(builder, socket, Some(connector), None).await
+     };
+     let (stream, response) = select! {
+@@ -379,7 +432,31 @@
          }
  
          trace!("about to start ws loop for {}", url);

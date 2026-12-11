@@ -1,7 +1,7 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/webview_renderer.rs b/webview_renderer.rs
---- a/webview_renderer.rs	2026-11-27 10:19:37
-+++ b/webview_renderer.rs	2026-11-27 10:19:37
-@@ -102,7 +102,7 @@
+--- a/webview_renderer.rs	2006-07-24 10:21:28
++++ b/webview_renderer.rs	2026-12-11 10:32:15
+@@ -103,7 +103,7 @@
      /// A map of pending wheel events. These are events that have been sent to script,
      /// but are waiting for processing. When they are handled by script, they may trigger
      /// scroll events depending on whether `preventDefault()` was called on the event.
@@ -10,7 +10,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      /// Touch input state machine
      touch_handler: TouchHandler,
      /// "Desktop-style" zoom that resizes the viewport to fit the window.
-@@ -488,7 +488,7 @@
+@@ -489,7 +489,7 @@
  
          if let InputEvent::Wheel(wheel_event) = event_and_id.event {
              self.pending_wheel_events
@@ -19,7 +19,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          }
  
          self.dispatch_input_event_with_hit_testing(render_api, event_and_id)
-@@ -800,6 +800,30 @@
+@@ -801,6 +801,30 @@
              }));
      }
  
@@ -50,7 +50,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      /// Process pending scroll events for this [`WebViewRenderer`]. Returns a tuple containing:
      ///
      ///  - A boolean that is true if a zoom occurred.
-@@ -810,6 +834,7 @@
+@@ -811,6 +835,7 @@
          &mut self,
          render_api: &RenderApi,
      ) -> (PinchZoomResult, Option<ScrollResult>) {
@@ -58,7 +58,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          if self.pending_scroll_zoom_events.is_empty() {
              return (PinchZoomResult::DidNotPinchZoom, None);
          }
-@@ -1198,7 +1223,7 @@
+@@ -1199,7 +1224,7 @@
                  );
          }
  
@@ -67,8 +67,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              !result.contains(InputEventResult::DefaultPrevented)
          {
              // A scroll delta for a wheel event is the inverse of the wheel delta.
-@@ -1226,6 +1251,10 @@
-         ))
+@@ -1283,6 +1308,10 @@
+         )
      }
  }
 +

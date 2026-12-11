@@ -37,7 +37,7 @@ Note: `texImage2D(..., srcData, srcOffset)` IS implemented and correct; only the
 ## Where (symbols; confirm line numbers against current main)
 
 Servo main layout (equivalent to the crates we patch, `servo-script` /
-`servo-script-bindings` 0.8.0):
+`servo-script-bindings` 0.9.0):
 
 - `components/script_bindings/webidls/WebGL2RenderingContext.webidl` — the
   `texSubImage2D(..., ArrayBufferView srcData, GLuint srcOffset)` overload is commented

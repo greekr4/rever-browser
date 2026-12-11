@@ -519,6 +519,8 @@ impl Browser {
             InputEvent::Wheel(WheelEvent::new(
                 WheelDelta { x, y, z: 0.0, mode },
                 self.page_point(event.position),
+                // No held key: macOS has already turned a Shift scroll sideways.
+                Modifiers::empty(),
             )),
         );
         // The caret the preedit is drawn at is about to move with the page.

@@ -1,6 +1,6 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/rendering_context.rs b/rendering_context.rs
---- a/rendering_context.rs	2026-11-27 10:01:41
-+++ b/rendering_context.rs	2026-11-27 10:01:41
+--- a/rendering_context.rs	2006-07-24 10:21:28
++++ b/rendering_context.rs	2026-12-11 10:32:15
 @@ -19,7 +19,7 @@
  use log::{debug, trace, warn};
  use raw_window_handle::{DisplayHandle, WindowHandle};
@@ -10,7 +10,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  use surfman::{
      Adapter, Connection, Context, ContextAttributeFlags, ContextAttributes, Device, GLApi,
      GLVersion, NativeWidget, Surface, SurfaceAccess, SurfaceInfo, SurfaceTexture, SurfaceType,
-@@ -316,6 +316,29 @@
+@@ -339,6 +339,29 @@
              surfman_rendering_info,
              swap_chain,
          })

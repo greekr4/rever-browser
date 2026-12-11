@@ -474,6 +474,8 @@ pub fn input_events(input: &Input, scale: f64) -> Vec<InputEvent> {
                 mode: WheelMode::DeltaPixel,
             },
             at(*x, *y),
+            // No held key: a tool names both axes itself, so Shift must not swap them.
+            Modifiers::empty(),
         ))],
         Input::Key { key: name } => match Key::from_str(name) {
             Ok(parsed) => vec![
