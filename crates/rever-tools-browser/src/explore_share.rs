@@ -217,7 +217,13 @@ impl ExploreShare {
             ActionClaim::Done { by, .. } => ("done", Some(*by)),
             ActionClaim::Untracked => ("untracked", None),
         };
-        shared.note(tab, "action", action_key(&held.page, &held.label), result, by);
+        shared.note(
+            tab,
+            "action",
+            action_key(&held.page, &held.label),
+            result,
+            by,
+        );
         Some((held, claim))
     }
 

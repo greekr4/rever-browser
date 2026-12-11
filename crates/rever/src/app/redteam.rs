@@ -1115,7 +1115,11 @@ const SCAN_LINKS_WAIT: Duration = Duration::from_secs(10);
 /// (`given`), when it is still there among `tabs`. A tab that closed, or moved
 /// because a tab before it closed, has none, so a page never loads into a tab that
 /// is not the scan's.
-fn slot_index(tabs: &[TabId], given: &std::collections::HashMap<usize, TabId>, slot: usize) -> Option<usize> {
+fn slot_index(
+    tabs: &[TabId],
+    given: &std::collections::HashMap<usize, TabId>,
+    slot: usize,
+) -> Option<usize> {
     let id = given.get(&slot)?;
     (tabs.get(slot) == Some(id)).then_some(slot)
 }

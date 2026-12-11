@@ -5450,9 +5450,7 @@ mod api_scan_tests {
             scan: &ScanRun,
             url: &str,
         ) -> Option<rever_tools_browser::explore_ledger::PageState> {
-            scan.share
-                .with(|ledger| ledger.page(&shape(url)))
-                .flatten()
+            scan.share.with(|ledger| ledger.page(&shape(url))).flatten()
         }
 
         #[test]
