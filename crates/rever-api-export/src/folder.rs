@@ -361,7 +361,7 @@ fn readme(bundle: &ApiBundle, day: &str, rever: &Path, api_json: &Path, attach: 
         AuthMode::Env => (
             not_carried,
             format!(
-                "The site sent the headers {} with its sign-in. `{API_JSON}` names one environment variable for each: {}. Set them before you call. Until they are set, every call answers that the sign-in is missing.",
+                "The site sent the headers {} with its sign-in. `{API_JSON}` names one environment variable for each: {}. Set them before you call. A call that needs the sign-in is refused with 401 or 403 until they are set.",
                 and(&headers),
                 and(&variables)
             ),
@@ -389,7 +389,7 @@ To send one, change `auth` in `{API_JSON}` and name one variable per credential 
 "auth": { "mode": "env", "env": { "cookie": "REVER_API_COOKIE" } }
 ```
 
-The server reads the variable when it starts. Until it is set, every call answers that the sign-in is missing. Claude Code hands the server the variables of the shell Claude Code was started from, or the ones the attach command names: add `--env REVER_API_COOKIE=<value>` right after `claude mcp add`."#
+The server reads the variable when it starts. A call that needs the sign-in is refused with 401 or 403 until it is set. Claude Code hands the server the variables of the shell Claude Code was started from, or the ones the attach command names: add `--env REVER_API_COOKIE=<value>` right after `claude mcp add`."#
                 .replace("{API_JSON}", API_JSON),
         ),
     };
@@ -753,6 +753,7 @@ mod tests {
                 "`\"writes\": false`",
                 "Set it to `true`",
                 "refused with 401 or 403",
+                "A call that needs the sign-in is refused with 401 or 403 until it is set.",
                 "\"mode\": \"env\"",
                 "REVER_API_COOKIE",
                 "--env REVER_API_COOKIE=<value>",
@@ -784,7 +785,7 @@ mod tests {
         #[test]
         fn write_puts_the_four_files_in_the_folder() {
             let scratch = Scratch::new("folder");
-            export(&shelf_site(), &scratch.path())
+            export(&shelf_site(), scratch.path())
                 .write()
                 .expect("writes");
             assert_eq!(
@@ -796,7 +797,7 @@ mod tests {
         #[test]
         fn each_file_holds_what_the_export_says() {
             let scratch = Scratch::new("folder");
-            let export = export(&shelf_site(), &scratch.path());
+            let export = export(&shelf_site(), scratch.path());
             export.write().expect("writes");
             for (name, text) in export.files.entries() {
                 assert_eq!(
@@ -811,7 +812,7 @@ mod tests {
         fn a_second_export_of_the_day_replaces_the_files_and_keeps_a_file_of_the_user() {
             let scratch = Scratch::new("folder");
             let site = site_of(1);
-            export(&site, &scratch.path()).write().expect("writes");
+            export(&site, scratch.path()).write().expect("writes");
             // The user keeps a sign-in beside the bundle and edits the bundle by hand.
             let sign_in = scratch.path().join(FOLDER).join("secrets.json");
             fs::write(&sign_in, "{}").expect("writes");
@@ -820,7 +821,7 @@ mod tests {
 
             // More of the site is seen, and it is exported again the same day.
             let site = site_of(2);
-            export(&site, &scratch.path()).write().expect("writes");
+            export(&site, scratch.path()).write().expect("writes");
 
             let bundle = ApiBundle::load(&edited).expect("the bundle reads back");
             assert_eq!(
@@ -885,7 +886,7 @@ mod tests {
         fn the_sign_in_file_is_readable_by_its_owner_only() {
             use std::os::unix::fs::PermissionsExt;
             let scratch = Scratch::new("folder");
-            signed(&scratch.path()).write().expect("writes");
+            signed(scratch.path()).write().expect("writes");
             let mode = fs::metadata(scratch.path().join(FOLDER).join(SECRETS_JSON))
                 .expect("the file is there")
                 .permissions()
@@ -896,7 +897,7 @@ mod tests {
         #[test]
         fn the_folder_keeps_the_sign_in_file_out_of_git() {
             let scratch = Scratch::new("folder");
-            signed(&scratch.path()).write().expect("writes");
+            signed(scratch.path()).write().expect("writes");
             assert_eq!(
                 fs::read_to_string(scratch.path().join(FOLDER).join(GITIGNORE)).expect("reads"),
                 "secrets.json\n"
@@ -906,7 +907,7 @@ mod tests {
         #[test]
         fn the_runner_reads_the_written_sign_in() {
             let scratch = Scratch::new("folder");
-            let export = signed(&scratch.path());
+            let export = signed(scratch.path());
             export.write().expect("writes");
             let bundle = ApiBundle::load(&export.api_json()).expect("loads");
             let credentials =
@@ -924,7 +925,7 @@ mod tests {
         #[test]
         fn an_export_without_a_sign_in_writes_neither_file() {
             let scratch = Scratch::new("folder");
-            export(&shelf_site(), &scratch.path())
+            export(&shelf_site(), scratch.path())
                 .write()
                 .expect("writes");
             assert_eq!(
@@ -943,6 +944,7 @@ mod tests {
                 "The site sent the headers `cookie` and `authorization` with its sign-in.",
                 "`REVER_API_COOKIE` and `REVER_API_AUTHORIZATION`",
                 "Set them before you call.",
+                "A call that needs the sign-in is refused with 401 or 403 until they are set.",
                 "--env REVER_API_COOKIE=<value> --env REVER_API_AUTHORIZATION=<value>",
             ] {
                 assert!(

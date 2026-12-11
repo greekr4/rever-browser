@@ -366,6 +366,11 @@ pub fn run(options: &Options, _root: &Path) -> Result<(), String> {
     )
     .map_err(|error| format!("{}: {error}", path.display()))?;
     println!("{}\n{}", score.summary(), score.lines());
+    // A run of the program gets the two numbers on its scoreboard line. A capture
+    // that is no run of the program has none to write.
+    if let Err(error) = record(&options.run, &score) {
+        println!("The scoreboard was not written: {error}.");
+    }
     if score.cli.ok == score.cli.total && score.mcp.ok == score.mcp.total {
         Ok(())
     } else {
@@ -374,6 +379,24 @@ pub fn run(options: &Options, _root: &Path) -> Result<(), String> {
             path.display()
         ))
     }
+}
+
+/// Puts the two numbers on the scoreboard line of the run, when the run folder is
+/// one of the program's.
+fn record(run: &Path, score: &Score) -> Result<(), String> {
+    let not_a_run = || format!("{} is not a run folder of the program", run.display());
+    let name = run
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(not_a_run)?;
+    let e2e = run
+        .parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == "runs"))
+        .and_then(Path::parent)
+        .ok_or_else(not_a_run)?;
+    let of = |count: Count| format!("{}/{}", count.ok, count.total);
+    crate::apiscan::record_export(e2e, name, Some(&of(score.cli)), Some(&of(score.mcp)))
 }
 
 /// How many endpoints of the key passed, of how many.
@@ -1638,6 +1661,9 @@ mod tests {
         }
     }
 
+    /// What a pass asked of the transport: the command, the environment and the flags.
+    type Asked = (String, BTreeMap<String, String>, Vec<(String, String)>);
+
     /// A hit the old harness logs for `method path` with the query `query` (`?a=1`).
     fn hit(method: &str, path: &str, query: &str) -> Hit {
         let (path, query) = split_target(&format!("{path}{query}"));
@@ -2450,10 +2476,7 @@ mod tests {
             key_text: &str,
             export: &str,
             answer: impl Fn(&str) -> Replied,
-        ) -> (
-            Vec<(String, BTreeMap<String, String>, Vec<(String, String)>)>,
-            BTreeMap<String, Outcome>,
-        ) {
+        ) -> (Vec<Asked>, BTreeMap<String, Outcome>) {
             let (key, bundle) = (key(key_text), bundle(export));
             let mut asked = Vec::new();
             let outcomes = pass(
@@ -2780,6 +2803,62 @@ mod tests {
 
     mod score {
         use super::*;
+
+        /// A program folder of this test's own: `<e2e>/runs/<run>/score.json` and a
+        /// scoreboard with the run's line and another one.
+        fn program() -> (PathBuf, PathBuf) {
+            let e2e = crate::scratch_root().join(format!("export-record-{}", std::process::id()));
+            let run = e2e.join("runs/20261212-010203-shop");
+            let _ = fs::remove_dir_all(&e2e);
+            fs::create_dir_all(&run).expect("a run folder");
+            let line = r#"{"run":"20261212-010203-shop","export":{"cli":null,"mcp":null}}"#;
+            fs::write(run.join("score.json"), line).expect("a score");
+            let other = r#"{"run":"other","export":{"cli":"1/2","mcp":null}}"#;
+            fs::write(e2e.join("scoreboard.jsonl"), format!("{line}\n{other}\n"))
+                .expect("a scoreboard");
+            (e2e, run)
+        }
+
+        fn seven_of_26() -> Score {
+            Score {
+                cli: Count { ok: 7, total: 26 },
+                mcp: Count { ok: 7, total: 26 },
+                ..Score::default()
+            }
+        }
+
+        #[test]
+        fn the_two_numbers_land_on_the_line_of_the_run_and_in_its_score() {
+            let (e2e, run) = program();
+            record(&run, &seven_of_26()).expect("records");
+            let score: Value =
+                serde_json::from_str(&fs::read_to_string(run.join("score.json")).expect("reads"))
+                    .expect("JSON");
+            let lines: Vec<Value> = fs::read_to_string(e2e.join("scoreboard.jsonl"))
+                .expect("reads")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("JSON"))
+                .collect();
+            let _ = fs::remove_dir_all(&e2e);
+            assert_eq!(
+                (
+                    score["export"].clone(),
+                    lines[0]["export"].clone(),
+                    lines[1]["export"].clone(),
+                ),
+                (
+                    json!({ "cli": "7/26", "mcp": "7/26" }),
+                    json!({ "cli": "7/26", "mcp": "7/26" }),
+                    json!({ "cli": "1/2", "mcp": null }),
+                )
+            );
+        }
+
+        #[test]
+        fn a_folder_that_is_no_run_of_the_program_records_nothing() {
+            let error = record(Path::new("/no/such/run"), &seven_of_26()).expect_err("no run");
+            assert_eq!(error, "/no/such/run is not a run folder of the program");
+        }
 
         #[test]
         fn the_two_lines_are_what_export_score_takes() {
