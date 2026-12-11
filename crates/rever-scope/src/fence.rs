@@ -523,7 +523,7 @@ mod tests {
         set_lab_hosts(&["lab.example.com"]);
         acquire_strict_fence();
         assert_eq!(
-            websocket_hold_reason("https://chat.example.com/socket"),
+            websocket_hold_reason("https://chat.shop.test/socket"),
             Some(FenceReason::WebSocket)
         );
         assert_eq!(websocket_hold_reason("http://127.0.0.1:8099/ws"), None);
