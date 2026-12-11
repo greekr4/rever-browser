@@ -13,9 +13,14 @@
 //! prompt at once: the plumbing only, no tokens. One run writes `target/sb/<label>/`
 //! (`result.json` and the app's log) and reads the session logs the CLI wrote under
 //! `~/.claude/projects`.
+//!
+//! `export` is the step after a scan of a copy: it turns the scan result into the CLI
+//! client and the MCP server and calls every endpoint of the answer key through both.
 
+mod export;
 mod fake;
 mod logs;
+mod mcp_client;
 mod truth;
 
 use std::fs;
@@ -30,7 +35,8 @@ use serde_json::{Value, json};
 use truth::Truth;
 
 const USAGE: &str = "usage: scan-bench list | run <target> [--intensity redteam|probe|readonly] \
-                     [--pages N] [--label NAME] [--fake] [--app PATH] [--timeout SECS]";
+                     [--pages N] [--label NAME] [--fake] [--app PATH] [--timeout SECS] \
+                     | export <run folder> [...]. Run export without arguments for its usage";
 
 struct Options {
     target: String,
@@ -65,6 +71,9 @@ fn main() {
             Ok(())
         }
         Some("run") => options(&args[1..]).and_then(|options| run(&options, &root)),
+        Some("export") => {
+            export::options(&args[1..]).and_then(|options| export::run(&options, &root))
+        }
         _ => Err(USAGE.to_owned()),
     };
     if let Err(error) = result {
@@ -149,7 +158,7 @@ fn run(options: &Options, root: &Path) -> Result<(), String> {
         ));
     }
 
-    let server = Server::start(&truth, root)?;
+    let server = Server::start(&truth.url, truth.server.as_deref(), root)?;
     let scanned =
         App::launch(options, &out_dir, root, &truth.url, &user_data).and_then(|mut app| {
             let scanned = scan(options, root, &truth.url, &user_data, &mut app);
@@ -454,9 +463,8 @@ fn revb(root: &Path, user_data: &Path, tool: &str, args: &Value) -> Result<Strin
 struct Server(Option<Child>);
 
 impl Server {
-    fn start(truth: &Truth, root: &Path) -> Result<Self, String> {
-        let Some((command, authority)) = truth.server.as_deref().zip(truth::host_port(&truth.url))
-        else {
+    fn start(url: &str, command: Option<&str>, root: &Path) -> Result<Self, String> {
+        let Some((command, authority)) = command.zip(truth::host_port(url)) else {
             return Ok(Self(None));
         };
         if listening(authority) {

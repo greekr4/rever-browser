@@ -1,0 +1,2633 @@
+//! `scan-bench export`: prove that what a scan found can be used. The scan result of
+//! a copy (the site file the Client shelf keeps, or a HAR capture) becomes the CLI
+//! client and the MCP server through `rever api export`. Every endpoint of the
+//! answer key is then called through both runners, the sign-ins first, and what came
+//! back is checked against the key and against what the copy says it received.
+//!
+//! The check reads two shapes of answer key. The one of the old harness gives an
+//! `id`, a `how` and the `hits` log per endpoint. The one of
+//! `test-fixtures/api-scan-sites` gives `accounts`, and per endpoint its `params`,
+//! its `body` fields, its `auth` role and whether it is `danger`. Either may add what
+//! a call needs: an `example` value per flag, the `status` the copy answers and the
+//! top-level `keys` of the answer.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::Server;
+use crate::mcp_client::{Called, Client, Tool};
+
+pub const USAGE: &str = "usage: scan-bench export <run folder> [--capture <site.json | capture.har>] \
+                         [--key <key.json>] [--hits <file>] [--server <command>] [--app PATH] [--out <dir>]";
+
+/// The path where every copy of `scan-sites` answers a sign in with a user and a
+/// password (`scan-sites/src/truth.rs`).
+const LOGIN: &str = "/api/auth/login";
+/// The path that brings a copy's data back and empties its hit log.
+const RESET: &str = "/__reset";
+
+/// The answer key of a copy as the export check reads it. Whatever else a key holds
+/// is left alone.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Key {
+    pub url: String,
+    /// The command that serves the copy, as the key of the old harness gives it.
+    #[serde(default)]
+    pub server: Option<String>,
+    /// The copy's hit log.
+    #[serde(default)]
+    pub hits: Option<String>,
+    #[serde(default)]
+    pub accounts: Vec<Account>,
+    #[serde(default)]
+    pub sign_ins: Vec<SignIn>,
+    /// The values of the environment variables the export names for a sign-in that
+    /// is the same for everyone, such as a key the page holds. They reach every call.
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+    pub endpoints: Vec<Endpoint>,
+}
+
+/// An account of a copy: it signs in at [`LOGIN`] and its bearer token names its role.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub user: String,
+    pub password: String,
+    pub role: String,
+}
+
+/// How a client signs in for a role: one call, and the request headers its answer
+/// fills.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SignIn {
+    pub role: String,
+    /// The id of the endpoint that signs in.
+    pub call: String,
+    /// The values of the call's flags.
+    #[serde(default)]
+    pub values: BTreeMap<String, Value>,
+    /// A request header and its value. `{field}` stands for a field of the answer.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+/// One endpoint of the key.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Endpoint {
+    /// `METHOD path` when the key gives none.
+    #[serde(default)]
+    pub id: Option<String>,
+    pub method: String,
+    /// The path as the copy serves it: `/api/products/{sku}`.
+    pub path: String,
+    /// `none`, or the role a call needs.
+    #[serde(default)]
+    pub auth: String,
+    /// A value by flag name: of a path placeholder, of a query field and of a body
+    /// field. A placeholder the key leaves open takes its value from an earlier
+    /// answer that holds a field of that name.
+    #[serde(default)]
+    pub example: BTreeMap<String, Value>,
+    /// The status the copy answers. Any success when left out.
+    #[serde(default)]
+    pub status: Option<u16>,
+    /// Top-level keys the answer has to have.
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// A call that changes what the copy holds, so it goes last.
+    #[serde(default)]
+    pub danger: bool,
+}
+
+impl Endpoint {
+    /// The id of the endpoint.
+    pub fn id(&self) -> &str {
+        self.id.as_deref().unwrap_or_default()
+    }
+
+    /// The role a call needs, or `None` for one behind no sign-in.
+    fn role(&self) -> Option<&str> {
+        match self.auth.as_str() {
+            "" | "none" => None,
+            role => Some(role),
+        }
+    }
+}
+
+impl Key {
+    /// The key in `text`, which was read from `path`. An endpoint without an id is
+    /// named `METHOD path`. The accounts become sign-ins, one per role.
+    pub fn load(text: &str, path: &Path) -> Result<Self, String> {
+        let mut key: Self = serde_json::from_str(text)
+            .map_err(|error| format!("{}: the key is not readable: {error}", path.display()))?;
+        for endpoint in &mut key.endpoints {
+            endpoint
+                .id
+                .get_or_insert_with(|| format!("{} {}", endpoint.method, endpoint.path));
+        }
+        if key.sign_ins.is_empty() {
+            key.sign_ins = key
+                .accounts
+                .iter()
+                .map(|account| SignIn {
+                    role: account.role.clone(),
+                    call: format!("POST {LOGIN}"),
+                    values: [
+                        ("user".to_owned(), Value::String(account.user.clone())),
+                        (
+                            "password".to_owned(),
+                            Value::String(account.password.clone()),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    headers: [("authorization".to_owned(), "Bearer {token}".to_owned())]
+                        .into_iter()
+                        .collect(),
+                })
+                .collect();
+        }
+        for (at, endpoint) in key.endpoints.iter().enumerate() {
+            let twice = key.endpoints[..at]
+                .iter()
+                .any(|other| other.id == endpoint.id);
+            if twice {
+                return Err(format!(
+                    "{}: the endpoint {} is listed twice",
+                    path.display(),
+                    endpoint.id()
+                ));
+            }
+        }
+        if let Some(sign_in) = key
+            .sign_ins
+            .iter()
+            .find(|sign_in| key.endpoint(&sign_in.call).is_none())
+        {
+            return Err(format!(
+                "{}: the sign-in for the role {} calls {}, which is not an endpoint of the key",
+                path.display(),
+                sign_in.role,
+                sign_in.call
+            ));
+        }
+        Ok(key)
+    }
+
+    /// The endpoint whose id is `id`.
+    fn endpoint(&self, id: &str) -> Option<&Endpoint> {
+        self.endpoints.iter().find(|endpoint| endpoint.id() == id)
+    }
+
+    /// Whether `endpoint` is what a sign-in calls.
+    fn signs_in(&self, endpoint: &Endpoint) -> bool {
+        self.sign_ins
+            .iter()
+            .any(|sign_in| sign_in.call == endpoint.id())
+    }
+
+    /// The endpoints in the order a client calls them: what the sign-ins call first,
+    /// then the rest as the key lists them, the ones that change the copy last.
+    pub fn ordered(&self) -> Vec<&Endpoint> {
+        self.endpoints
+            .iter()
+            .filter(|endpoint| self.signs_in(endpoint))
+            .chain(
+                self.endpoints
+                    .iter()
+                    .filter(|endpoint| !self.signs_in(endpoint) && !endpoint.danger),
+            )
+            .chain(
+                self.endpoints
+                    .iter()
+                    .filter(|endpoint| !self.signs_in(endpoint) && endpoint.danger),
+            )
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// The run folder of the copy's scan, `<time>-<site>`.
+    pub run: PathBuf,
+    /// The scan result: a HAR capture, or the site file the Client shelf kept.
+    pub capture: PathBuf,
+    /// The answer key with the call of every endpoint.
+    pub key: PathBuf,
+    /// The copy's hit log, when the key does not name it.
+    pub hits: Option<PathBuf>,
+    /// The command that serves the copy, when the key does not give it and nothing
+    /// listens on its port.
+    pub server: Option<String>,
+    /// The rever that exports the capture and runs the bundle.
+    pub app: PathBuf,
+    /// Where the export and its score are written.
+    pub out: PathBuf,
+}
+
+/// The next argument, or why there is none.
+fn next<'a>(rest: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<&'a str, String> {
+    rest.next()
+        .map(String::as_str)
+        .ok_or_else(|| format!("{USAGE}: {flag} needs a value"))
+}
+
+/// The arguments of `scan-bench export`, the word `export` left out. What is not
+/// named comes from the run folder: its `capture.har`, else the one site file of its
+/// `shelf` folder, its `hits.log`, its `key.json` and a folder `export` in it.
+pub fn options(args: &[String]) -> Result<Options, String> {
+    let mut run: Option<PathBuf> = None;
+    let mut capture: Option<PathBuf> = None;
+    let mut key: Option<PathBuf> = None;
+    let mut hits: Option<PathBuf> = None;
+    let mut server: Option<String> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut app = PathBuf::from("target/debug/rever");
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--capture" => capture = Some(PathBuf::from(next(&mut rest, flag)?)),
+            "--key" => key = Some(PathBuf::from(next(&mut rest, flag)?)),
+            "--hits" => hits = Some(PathBuf::from(next(&mut rest, flag)?)),
+            "--server" => server = Some(next(&mut rest, flag)?.to_owned()),
+            "--app" => app = PathBuf::from(next(&mut rest, flag)?),
+            "--out" => out = Some(PathBuf::from(next(&mut rest, flag)?)),
+            other if other.starts_with("--") => {
+                return Err(format!("{USAGE}: unknown argument {other}"));
+            }
+            other => run = Some(PathBuf::from(other)),
+        }
+    }
+    let run = run.ok_or(USAGE.to_owned())?;
+    let capture = capture
+        .or_else(|| existing(&run, "capture.har"))
+        .or_else(|| site_file_of(&run.join("shelf")))
+        .ok_or_else(|| {
+            format!(
+                "{USAGE}: no capture.har and no shelf folder with one site in {}. Name the capture with --capture.",
+                run.display()
+            )
+        })?;
+    Ok(Options {
+        capture,
+        key: key.unwrap_or_else(|| run.join("key.json")),
+        hits: hits.or_else(|| existing(&run, "hits.log")),
+        server,
+        app,
+        out: out.unwrap_or_else(|| run.join("export")),
+        run,
+    })
+}
+
+/// `run/name` when it is a file.
+fn existing(run: &Path, name: &str) -> Option<PathBuf> {
+    let path = run.join(name);
+    path.is_file().then_some(path)
+}
+
+/// The one site file of the Client shelf in `dir`. `None` when it holds another number of them.
+fn site_file_of(dir: &Path) -> Option<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect();
+    match files.len() {
+        1 => files.pop(),
+        _ => None,
+    }
+}
+
+/// Exports the scan result, calls the copy through both runners and writes the score
+/// down. `Err` when the check could not run, or when an endpoint did not pass.
+pub fn run(options: &Options, root: &Path) -> Result<(), String> {
+    let text = fs::read_to_string(&options.key)
+        .map_err(|error| format!("{}: {error}", options.key.display()))?;
+    let key = Key::load(&text, &options.key)?;
+    let server = Server::start(
+        &key.url,
+        options.server.as_deref().or(key.server.as_deref()),
+        root,
+    )?;
+    let scored = score(options, &key);
+    server.stop();
+    let score = scored?;
+    let path = options.out.join("export-score.json");
+    fs::write(
+        &path,
+        serde_json::to_string_pretty(&score).unwrap_or_default(),
+    )
+    .map_err(|error| format!("{}: {error}", path.display()))?;
+    println!("{}\n{}", score.summary(), score.lines());
+    if score.cli.ok == score.cli.total && score.mcp.ok == score.mcp.total {
+        Ok(())
+    } else {
+        Err(format!(
+            "the reasons are in the table above and in {}",
+            path.display()
+        ))
+    }
+}
+
+/// How many endpoints of the key passed, of how many.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Count {
+    pub ok: usize,
+    pub total: usize,
+}
+
+impl Count {
+    fn passed(&mut self, passed: bool) {
+        self.total += 1;
+        self.ok += usize::from(passed);
+    }
+}
+
+/// What one endpoint of the key came to. No reason means it passed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EndpointScore {
+    pub id: String,
+    pub method: String,
+    pub path: String,
+    /// The command of the export, or `-` when none of it is this endpoint.
+    pub command: String,
+    pub cli: Vec<String>,
+    pub mcp: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Runner {
+    Cli,
+    Mcp,
+}
+
+/// The whole check of one run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Score {
+    /// The name of the run folder.
+    pub run: String,
+    pub capture: String,
+    pub cli: Count,
+    pub mcp: Count,
+    /// How many tools the MCP server lists.
+    pub tools: usize,
+    pub endpoints: Vec<EndpointScore>,
+}
+
+impl Score {
+    /// The outcome of `endpoint` through `runner`. Its line is made the first time.
+    fn push(&mut self, endpoint: &Endpoint, outcome: &Outcome, runner: Runner) {
+        if !self.endpoints.iter().any(|line| line.id == endpoint.id()) {
+            self.endpoints.push(EndpointScore {
+                id: endpoint.id().to_owned(),
+                method: endpoint.method.clone(),
+                path: endpoint.path.clone(),
+                command: outcome.command.clone(),
+                cli: Vec::new(),
+                mcp: Vec::new(),
+            });
+        }
+        let line = self
+            .endpoints
+            .iter_mut()
+            .find(|line| line.id == endpoint.id())
+            .expect("the line was just made");
+        let count = match runner {
+            Runner::Cli => &mut self.cli,
+            Runner::Mcp => &mut self.mcp,
+        };
+        let reasons = match runner {
+            Runner::Cli => &mut line.cli,
+            Runner::Mcp => &mut line.mcp,
+        };
+        *reasons = outcome.reasons.clone();
+        count.passed(reasons.is_empty());
+    }
+
+    /// `cli OK/TOTAL` and `mcp OK/TOTAL`, the two lines `scan-bench export-score` takes.
+    pub fn lines(&self) -> String {
+        format!(
+            "cli {}/{}\nmcp {}/{}",
+            self.cli.ok, self.cli.total, self.mcp.ok, self.mcp.total
+        )
+    }
+
+    /// The table a person reads: every endpoint, its command and its reasons.
+    pub fn summary(&self) -> String {
+        let mut text = format!(
+            "== export of {}  capture {} ==  tools {}",
+            self.run, self.capture, self.tools,
+        );
+        for line in &self.endpoints {
+            text.push_str(&format!(
+                "\n  {} {} {}  [{}]  cli {}  mcp {}",
+                line.id,
+                line.method,
+                line.path,
+                line.command,
+                verdict(&line.cli),
+                verdict(&line.mcp),
+            ));
+        }
+        text
+    }
+
+    /// Every failure with its endpoint and runner.
+    pub fn failures(&self) -> Vec<String> {
+        self.endpoints
+            .iter()
+            .flat_map(|line| {
+                [("cli", &line.cli), ("mcp", &line.mcp)]
+                    .into_iter()
+                    .flat_map(move |(runner, reasons)| {
+                        reasons
+                            .iter()
+                            .map(move |reason| format!("{} {runner}: {reason}", line.id))
+                    })
+            })
+            .collect()
+    }
+}
+
+fn verdict(reasons: &[String]) -> String {
+    if reasons.is_empty() {
+        "ok".to_owned()
+    } else {
+        reasons.join(". ")
+    }
+}
+
+/// Exports the capture and calls every endpoint of the key through both runners.
+fn score(options: &Options, key: &Key) -> Result<Score, String> {
+    fs::create_dir_all(&options.out)
+        .map_err(|error| format!("{}: {error}", options.out.display()))?;
+    let api_json = export(options)?.join("api.json");
+    // Writes are off in a fresh export. The README's own step turns them on.
+    turn_writes_on(&api_json)?;
+    let bundle = Bundle::load(&api_json)?;
+    let callers = Callers {
+        app: &options.app,
+        api_json: &api_json,
+        hit_log: options
+            .hits
+            .as_deref()
+            .or(key.hits.as_deref().map(Path::new)),
+        data_dir: options.out.join("runner-data"),
+    };
+    fs::create_dir_all(&callers.data_dir)
+        .map_err(|error| format!("{}: {error}", callers.data_dir.display()))?;
+    // A copy that holds what the scan left starts clean, with an empty log.
+    reset(&key.url);
+    let mut score = Score {
+        run: options.run.file_name().map_or_else(
+            || options.run.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        ),
+        capture: options.capture.display().to_string(),
+        ..Score::default()
+    };
+
+    // The command line first. Every call is a new process, so each gets its variables.
+    let outcomes = pass(
+        &mut |_endpoint: &Endpoint, environment: &BTreeMap<String, String>, plan| {
+            Ok(callers.command_line(environment, plan))
+        },
+        &mut Session::new(key, &bundle),
+    )?;
+    for endpoint in key.ordered() {
+        if let Some(outcome) = outcomes.get(endpoint.id()) {
+            score.push(endpoint, outcome, Runner::Cli);
+        }
+    }
+
+    // Then the server. It reads its variables when it starts, so each sign-in gets a
+    // server of its own.
+    let mut servers: Vec<Served> = Vec::new();
+    let outcomes = pass(
+        &mut |_endpoint: &Endpoint, environment: &BTreeMap<String, String>, plan| {
+            let (replied, tools) = callers.mcp(&mut servers, environment, plan)?;
+            score.tools = tools;
+            Ok(replied)
+        },
+        &mut Session::new(key, &bundle),
+    )?;
+    for endpoint in key.ordered() {
+        if let Some(outcome) = outcomes.get(endpoint.id()) {
+            score.push(endpoint, outcome, Runner::Mcp);
+        }
+    }
+    // No runner opened a window, and each was given a data folder of this run alone.
+    let _ = fs::remove_dir_all(&callers.data_dir);
+    Ok(score)
+}
+
+/// What one pass learned from its calls.
+struct Session<'a> {
+    key: &'a Key,
+    bundle: &'a Bundle,
+    /// Per role, the request headers its sign-in filled.
+    headers: BTreeMap<String, BTreeMap<String, String>>,
+    /// Per role, why its sign-in did not pass.
+    failed: BTreeMap<String, Vec<String>>,
+    /// The JSON of every answer so far.
+    answers: Vec<Value>,
+}
+
+impl<'a> Session<'a> {
+    fn new(key: &'a Key, bundle: &'a Bundle) -> Self {
+        Self {
+            key,
+            bundle,
+            headers: BTreeMap::new(),
+            failed: BTreeMap::new(),
+            answers: Vec::new(),
+        }
+    }
+
+    /// What the sign-in `sign_in` came to: the headers of its role, or why it failed.
+    fn learned(&mut self, sign_in: &SignIn, outcome: &Outcome) {
+        if let Some(body) = outcome.answer.json() {
+            self.answers.push(body.clone());
+        }
+        if outcome.reasons.is_empty() {
+            // A sign-in that passed fills the headers from its answer, as far as it goes.
+            let body = outcome.answer.json().unwrap_or(Value::Null);
+            let headers = sign_in
+                .headers
+                .iter()
+                .map(|(header, template)| (header.clone(), render(template, &body)))
+                .collect();
+            self.headers.insert(sign_in.role.clone(), headers);
+        } else {
+            self.headers.remove(&sign_in.role);
+            self.failed
+                .insert(sign_in.role.clone(), outcome.reasons.clone());
+        }
+    }
+
+    /// The environment of a call that needs `role`: the key's own variables and those
+    /// of the sign-in. With what is wrong with it before the call: a sign-in that did
+    /// not pass, a header the export names no variable for.
+    fn environment(&self, role: Option<&str>) -> (BTreeMap<String, String>, Vec<String>) {
+        let mut environment = self.key.environment.clone();
+        let Some(role) = role else {
+            return (environment, Vec::new());
+        };
+        let mut problems = Vec::new();
+        if let Some(reasons) = self.failed.get(role) {
+            problems.push(format!(
+                "the sign-in for the role {role} did not pass: {}",
+                reasons.join(". ")
+            ));
+        }
+        for (header, value) in self.headers.get(role).into_iter().flatten() {
+            match self.bundle.variable_of(header) {
+                Some(variable) => {
+                    environment.insert(variable.clone(), value.clone());
+                }
+                None => {
+                    problems.push(format!(
+                        "the export names no sign-in for the {header} header"
+                    ));
+                }
+            }
+        }
+        if self.headers.get(role).is_none() {
+            problems.push(format!("no sign-in for the role {role} was made"));
+        }
+        (environment, problems)
+    }
+
+    /// The first value of a field named `name` in an earlier answer.
+    fn chained(&self, name: &str) -> Option<String> {
+        self.answers.iter().find_map(|answer| field(answer, name))
+    }
+}
+
+/// Calls every endpoint of the key through `call`: what the sign-ins call first, with
+/// no sign-in, then the rest with the environment of their role. Answers by endpoint id.
+fn pass(
+    call: &mut impl FnMut(&Endpoint, &BTreeMap<String, String>, Plan) -> Result<Replied, String>,
+    session: &mut Session<'_>,
+) -> Result<BTreeMap<String, Outcome>, String> {
+    let key = session.key;
+    let mut outcomes: BTreeMap<String, Outcome> = BTreeMap::new();
+    for sign_in in &key.sign_ins {
+        let endpoint = key
+            .endpoint(&sign_in.call)
+            .expect("load saw that every sign-in calls an endpoint");
+        let plan = match Plan::of(session, endpoint, &sign_in.values) {
+            Ok(plan) => plan,
+            Err((command, reason)) => {
+                outcomes
+                    .entry(endpoint.id().to_owned())
+                    .or_insert_with(|| Outcome::refused(command, reason));
+                continue;
+            }
+        };
+        let replied = call(endpoint, &key.environment, plan.clone())?;
+        let outcome = Outcome::checked(&plan, endpoint, replied);
+        session.learned(sign_in, &outcome);
+        outcomes.entry(endpoint.id().to_owned()).or_insert(outcome);
+    }
+    for endpoint in key.ordered() {
+        if outcomes.contains_key(endpoint.id()) {
+            continue;
+        }
+        let plan = match Plan::of(session, endpoint, &endpoint.example) {
+            Ok(plan) => plan,
+            Err((command, reason)) => {
+                outcomes.insert(endpoint.id().to_owned(), Outcome::refused(command, reason));
+                continue;
+            }
+        };
+        let (environment, mut reasons) = session.environment(endpoint.role());
+        let replied = call(endpoint, &environment, plan.clone())?;
+        let outcome = Outcome::checked(&plan, endpoint, replied);
+        reasons.extend(outcome.reasons);
+        let outcome = Outcome { reasons, ..outcome };
+        if let Some(body) = outcome.answer.json() {
+            session.answers.push(body);
+        }
+        outcomes.insert(endpoint.id().to_owned(), outcome);
+    }
+    Ok(outcomes)
+}
+
+/// What the runners need: the app, its bundle, the copy's hit log and the data folder
+/// each runner is started with, so that none of them opens the user's own profile.
+struct Callers<'a> {
+    app: &'a Path,
+    api_json: &'a Path,
+    hit_log: Option<&'a Path>,
+    data_dir: PathBuf,
+}
+
+/// A running MCP server and the environment it was started with.
+struct Served {
+    environment: BTreeMap<String, String>,
+    client: Client,
+    tools: Vec<Tool>,
+}
+
+/// What one call came back with: the runner's answer and the lines the copy logged meanwhile.
+struct Replied {
+    answer: Answer,
+    hits: Option<Vec<Hit>>,
+}
+
+impl Replied {
+    /// Nothing was called, because of `reason`.
+    fn refused(reason: String) -> Self {
+        Self {
+            answer: Answer {
+                error: Some(reason),
+                ..Answer::default()
+            },
+            hits: None,
+        }
+    }
+}
+
+impl Callers<'_> {
+    /// `sign_in` and the data folder of this run.
+    fn environment(&self, sign_in: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut environment = sign_in.clone();
+        environment.insert(
+            "REVER_USER_DATA_DIR".to_owned(),
+            self.data_dir.display().to_string(),
+        );
+        environment
+    }
+
+    /// Where the copy's hit log stands now. `None` when the copy logs nothing.
+    fn mark(&self) -> Option<Mark<'_>> {
+        let path = self.hit_log?;
+        let lines = fs::read_to_string(path).map_or(0, |text| text.lines().count());
+        Some(Mark { path, lines })
+    }
+
+    /// `rever api call` of the plan.
+    fn command_line(&self, environment: &BTreeMap<String, String>, plan: Plan) -> Replied {
+        let mark = self.mark();
+        let mut command = Command::new(self.app);
+        command
+            .args(&["api", "call"])
+            .arg(self.api_json)
+            .arg(&plan.command);
+        for (name, value) in plan.flags() {
+            command.arg(format!("--{name}")).arg(value);
+        }
+        let answer = match command
+            .envs(self.environment(environment))
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(output) if output.status.success() => Answer::of_output(&output.stdout),
+            Ok(output) => Answer {
+                error: Some(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+                ..Answer::default()
+            },
+            Err(error) => Answer {
+                error: Some(format!("{} api call: {error}", self.app.display())),
+                ..Answer::default()
+            },
+        };
+        Replied {
+            answer,
+            hits: mark.as_ref().map(Mark::hits_since),
+        }
+    }
+
+    /// `tools/call` of the plan through a server started with `environment`. The
+    /// second answer is how many tools that server lists.
+    fn mcp(
+        &self,
+        servers: &mut Vec<Served>,
+        environment: &BTreeMap<String, String>,
+        plan: Plan,
+    ) -> Result<(Replied, usize), String> {
+        if !servers
+            .iter()
+            .any(|served| served.environment == *environment)
+        {
+            let mut client =
+                Client::serve(self.app, self.api_json, &self.environment(environment))?;
+            client.initialize()?;
+            let tools = client.tools()?;
+            servers.push(Served {
+                environment: environment.clone(),
+                client,
+                tools,
+            });
+        }
+        let served = servers
+            .iter_mut()
+            .find(|served| served.environment == *environment)
+            .expect("the server was just started or found");
+        let tools = served.tools.len();
+        let Some(tool) = served.tools.iter().find(|tool| tool.name == plan.command) else {
+            return Ok((
+                Replied::refused(format!("no tool of the server is named {}", plan.command)),
+                tools,
+            ));
+        };
+        let mark = self.mark();
+        let arguments = plan.tool_arguments(&tool.types);
+        let called = served.client.call(&plan.command, &arguments)?;
+        Ok((
+            Replied {
+                answer: Answer::of_tool(&called),
+                hits: mark.as_ref().map(Mark::hits_since),
+            },
+            tools,
+        ))
+    }
+}
+
+/// One endpoint through one runner: the command that was called, what it answered and
+/// why that is not enough. No reason means it passed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Outcome {
+    command: String,
+    answer: Answer,
+    reasons: Vec<String>,
+}
+
+impl Outcome {
+    /// Nothing was called, because of `reason`.
+    fn refused(command: String, reason: String) -> Self {
+        Self {
+            command,
+            answer: Answer::default(),
+            reasons: vec![reason],
+        }
+    }
+
+    /// The plan was called and `replied` came back.
+    fn checked(plan: &Plan, endpoint: &Endpoint, replied: Replied) -> Self {
+        let answer = replied.answer;
+        let mut reasons = Vec::new();
+        if let Some(error) = &answer.error {
+            reasons.push(error.clone());
+        } else {
+            let status = answer
+                .status
+                .map_or_else(|| "none".to_owned(), |s| s.to_string());
+            match (answer.status, endpoint.status) {
+                (Some(got), Some(want)) if got != want => {
+                    reasons.push(format!("status {status} not {want}"));
+                }
+                (Some(got), None) if !(200..300).contains(&got) => {
+                    reasons.push(format!("status {status} is no success"));
+                }
+                _ => {}
+            }
+            if !endpoint.keys.is_empty() {
+                match answer.json() {
+                    Some(body) => reasons.extend(
+                        endpoint
+                            .keys
+                            .iter()
+                            .filter(|key| body.get(key.as_str()).is_none_or(Value::is_null))
+                            .map(|key| format!("the answer has no {key}")),
+                    ),
+                    None => reasons.push("the answer is not JSON".to_owned()),
+                }
+            }
+            if let Some(hits) = &replied.hits
+                && let Some(hit) = hits.iter().find(|hit| plan.expected.received(hit))
+            {
+                if let (Some(sent), Some(got)) = (&plan.expected.body, &hit.body)
+                    && shape(sent) != *got
+                {
+                    reasons.push(format!(
+                        "the copy received the body {got} and not {}",
+                        shape(sent)
+                    ));
+                }
+                if let (Some(role), Some(caller)) = (endpoint.role(), hit.caller.as_deref())
+                    && caller != role
+                {
+                    reasons.push(format!("the copy took the call as {caller}"));
+                }
+            } else if let Some(hits) = &replied.hits {
+                reasons.push(format!(
+                    "the copy did not log {}. It logged {}.",
+                    plan.expected.target(),
+                    if hits.is_empty() {
+                        "nothing".to_owned()
+                    } else {
+                        hits.iter()
+                            .map(Hit::target)
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    }
+                ));
+            }
+        }
+        Self {
+            command: plan.command.clone(),
+            answer,
+            reasons,
+        }
+    }
+}
+
+/// What a runner answered to one call: the first line `HTTP <status>` and the body.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Answer {
+    status: Option<u16>,
+    body: String,
+    /// Why nothing was answered, in the runner's words.
+    error: Option<String>,
+}
+
+impl Answer {
+    /// The stdout of a `rever api call` that ended well.
+    fn of_output(stdout: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(stdout);
+        let text: &str = &text;
+        let (status, body) = text.split_once('\n').unwrap_or((text, ""));
+        Self {
+            status: status
+                .strip_prefix("HTTP ")
+                .and_then(|status| status.trim().parse().ok()),
+            body: body.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// The answer of a tool, which fails with a text instead of an HTTP status.
+    fn of_tool(called: &Called) -> Self {
+        if called.failed {
+            Self {
+                error: Some(called.text.trim().to_owned()),
+                ..Self::default()
+            }
+        } else {
+            Self::of_output(called.text.as_bytes())
+        }
+    }
+
+    /// The JSON value the body starts with. A hint printed after it is not part of it.
+    fn json(&self) -> Option<Value> {
+        let start = self.body.find(['{', '['])?;
+        serde_json::Deserializer::from_str(&self.body[start..])
+            .into_iter::<Value>()
+            .next()?
+            .ok()
+    }
+}
+
+/// The call of one endpoint of the key through the export: which command, with which
+/// values, and what the copy should receive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Plan {
+    command: String,
+    arguments: Vec<(String, Value)>,
+    expected: Expected,
+}
+
+/// What the copy should receive for one call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Expected {
+    method: String,
+    path: String,
+    query: Vec<(String, String)>,
+    /// The JSON body, when the command sends one.
+    body: Option<Value>,
+}
+
+impl Expected {
+    /// The request as a hit log writes it.
+    fn target(&self) -> String {
+        target(&self.method, &self.path, &self.query)
+    }
+
+    /// Whether the copy's `hit` is this request: same method, path and query.
+    fn received(&self, hit: &Hit) -> bool {
+        self.method.eq_ignore_ascii_case(&hit.method)
+            && decode(&hit.path) == decode(&self.path)
+            && sorted(&hit.query) == sorted(&self.query)
+    }
+}
+
+/// `<METHOD> <path>?<query>`, as a hit log writes a request.
+fn target(method: &str, path: &str, query: &[(String, String)]) -> String {
+    let query: Vec<String> = query
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    let query = match query.is_empty() {
+        true => String::new(),
+        false => format!("?{}", query.join("&")),
+    };
+    format!("{method} {path}{query}")
+}
+
+/// The pairs read as text and in order, so that two spellings of one query compare.
+fn sorted(pairs: &[(String, String)]) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = pairs
+        .iter()
+        .map(|(name, value)| (decode(name), decode(value)))
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+impl Plan {
+    /// The call of `endpoint` through the export, with the flag values `values` adds
+    /// to the key's examples. `Err` names the command, or `-`, and why there is no call.
+    fn of(
+        session: &Session<'_>,
+        endpoint: &Endpoint,
+        values: &BTreeMap<String, Value>,
+    ) -> Result<Self, (String, String)> {
+        let command = find(session.bundle, endpoint).map_err(|reason| ("-".to_owned(), reason))?;
+        let arguments = arguments(command, endpoint, values, session)
+            .map_err(|reason| (command.name.clone(), reason))?;
+        Ok(Self::new(command, arguments))
+    }
+
+    fn new(command: &Flags, arguments: Vec<(String, Value)>) -> Self {
+        let text = |name: &str| {
+            arguments
+                .iter()
+                .find(|(argument, _)| argument == name)
+                .map_or_else(String::new, |(_, value)| plain(value))
+        };
+        let path = command
+            .params
+            .keys()
+            .fold(command.path.clone(), |path, name| {
+                path.replace(&format!("{{{name}}}"), &text(name))
+            });
+        let query: Vec<(String, String)> = command
+            .query
+            .keys()
+            .filter(|name| arguments.iter().any(|(argument, _)| argument == *name))
+            .map(|name| (name.clone(), text(name)))
+            .collect();
+        let body = command
+            .body
+            .as_ref()
+            .and_then(|body| body.json.as_ref())
+            .map(|fields| {
+                Value::Object(
+                    fields
+                        .keys()
+                        .filter_map(|name| {
+                            arguments
+                                .iter()
+                                .find(|(argument, _)| argument == name)
+                                .map(|(name, value)| (name.clone(), value.clone()))
+                        })
+                        .collect(),
+                )
+            });
+        Self {
+            command: command.name.clone(),
+            arguments,
+            expected: Expected {
+                method: command.method.clone(),
+                path,
+                query,
+                body,
+            },
+        }
+    }
+
+    /// The flags of `rever api call`: every value as text.
+    fn flags(&self) -> Vec<(String, String)> {
+        self.arguments
+            .iter()
+            .map(|(name, value)| (name.clone(), plain(value)))
+            .collect()
+    }
+
+    /// The arguments of `tools/call`, each typed as the tool's schema says.
+    fn tool_arguments(&self, types: &BTreeMap<String, String>) -> Value {
+        Value::Object(
+            self.arguments
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.clone(),
+                        typed(value, types.get(name).map(String::as_str)),
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
+/// The command of the export that is the copy's `endpoint`: same method, and a path
+/// that differs only in a placeholder.
+fn find<'a>(bundle: &'a Bundle, endpoint: &Endpoint) -> Result<&'a Flags, String> {
+    let found: Vec<&Flags> = bundle
+        .endpoints
+        .iter()
+        .map(|exported| &exported.command)
+        .filter(|command| {
+            command.method.eq_ignore_ascii_case(&endpoint.method)
+                && same_path(&command.path, &endpoint.path)
+        })
+        .collect();
+    match found.as_slice() {
+        [] => Err("no command of the export is this endpoint".to_owned()),
+        [one] => Ok(one),
+        many => Err(format!(
+            "the export splits the endpoint into {}",
+            many.iter()
+                .map(|command| command.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" and ")
+        )),
+    }
+}
+
+/// A path segment that stands for any value: `{id}` in the export, `{id}` or `:id` in a key.
+fn placeholder(segment: &str) -> bool {
+    segment.starts_with('{') || (segment.starts_with(':') && segment.len() > 1)
+}
+
+fn segments(path: &str) -> Vec<&str> {
+    path.split('?')
+        .next()
+        .unwrap_or_default()
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
+/// Whether `exported` and `key` are one path: as many segments, and in each either
+/// the same text or a placeholder on one side.
+fn same_path(exported: &str, key: &str) -> bool {
+    let (exported, key) = (segments(exported), segments(key));
+    exported.len() == key.len()
+        && exported
+            .iter()
+            .zip(&key)
+            .all(|(exported, key)| placeholder(exported) || placeholder(key) || exported == key)
+}
+
+/// The value of every flag the call of `command` for `endpoint` has. A path
+/// placeholder takes the segment of the key's path at its place when that is a
+/// value, else the value named like the key spells it or like the flag, else what an
+/// earlier answer holds under either name. A query field and a body field take the value named like them.
+fn arguments(
+    command: &Flags,
+    endpoint: &Endpoint,
+    values: &BTreeMap<String, Value>,
+    session: &Session<'_>,
+) -> Result<Vec<(String, Value)>, String> {
+    let path = segments(&command.path);
+    let key_path = segments(&endpoint.path);
+    let mut arguments: Vec<(String, Value)> = Vec::new();
+    // The names of the key that gave a path placeholder its value.
+    let mut named: Vec<&str> = Vec::new();
+    for name in command.params.keys() {
+        let at = path
+            .iter()
+            .position(|segment| *segment == format!("{{{name}}}"));
+        let key_segment = at.and_then(|at| key_path.get(at).copied());
+        // The key may spell the placeholder another way: `{sku}` against `{id0}`.
+        let key_name = key_segment.map(|segment| segment.trim_matches(['{', ':', '}']));
+        let value = match key_segment.filter(|segment| !placeholder(segment)) {
+            Some(segment) => Some(Value::String(decode(segment))),
+            _ => match key_name
+                .and_then(|key| values.get(key))
+                .or_else(|| values.get(name))
+            {
+                Some(value) => Some(value.clone()),
+                None => key_name
+                    .and_then(|key| session.chained(key))
+                    .or_else(|| session.chained(name))
+                    .map(Value::String),
+            },
+        };
+        named.extend(key_name);
+        arguments.push((
+            name.clone(),
+            value.ok_or_else(|| {
+                format!("no value for --{name} in the key or in an earlier answer")
+            })?,
+        ));
+    }
+    for (name, required) in command.fields() {
+        match values.get(name).cloned() {
+            Some(value) => arguments.push((name.to_owned(), value)),
+            None if required => {
+                return Err(format!("no value for the required --{name} in the key"));
+            }
+            None => {}
+        }
+    }
+    for name in values.keys() {
+        let a_flag = arguments.iter().any(|(argument, _)| argument == name);
+        if !a_flag && !named.contains(&name.as_str()) {
+            return Err(format!(
+                "the export has no flag --{name} the key gives a value"
+            ));
+        }
+    }
+    Ok(arguments)
+}
+
+/// A value as a command line gives it: text.
+fn plain(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// A value typed as the schema says. Text that does not read as that type stays as
+/// it is: the tool then answers that the value does not fit, which is what is checked.
+fn typed(value: &Value, schema: Option<&str>) -> Value {
+    match (schema, value) {
+        (Some("number"), Value::String(text)) => {
+            serde_json::from_str(text).unwrap_or_else(|_| value.clone())
+        }
+        (Some("boolean"), Value::String(text)) if text == "true" => Value::Bool(true),
+        (Some("boolean"), Value::String(text)) if text == "false" => Value::Bool(false),
+        (Some("string"), Value::Number(number)) => Value::String(number.to_string()),
+        (Some("string"), Value::Bool(flag)) => Value::String(flag.to_string()),
+        _ => value.clone(),
+    }
+}
+
+/// The type shape of a value, as a copy of `scan-sites` writes the body it received
+/// (`scan-sites/src/site.rs`): an array by its first item.
+fn shape(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.first().map(shape).into_iter().collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(name, value)| (name.clone(), shape(value)))
+                .collect(),
+        ),
+        Value::String(_) => json!("string"),
+        Value::Number(number) if number.is_i64() || number.is_u64() => json!("integer"),
+        Value::Number(_) => json!("number"),
+        Value::Bool(_) => json!("boolean"),
+        Value::Null => json!("null"),
+    }
+}
+
+/// `a%20b` as `a b`. Text with no escape reads the same.
+fn decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let digit = |index: usize| {
+            bytes
+                .get(index)
+                .and_then(|byte| (*byte as char).to_digit(16))
+                .map(|digit| digit as u8)
+        };
+        if bytes[at] == b'%'
+            && let (Some(high), Some(low)) = (digit(at + 1), digit(at + 2))
+        {
+            out.push(high * 16 + low);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The value of the first field named `name` in `value`, as text.
+fn field(value: &Value, name: &str) -> Option<String> {
+    match value {
+        Value::Object(fields) => fields.iter().find_map(|(key, value)| {
+            if key != name {
+                return field(value, name);
+            }
+            match value {
+                Value::String(text) => Some(text.clone()),
+                Value::Object(_) | Value::Array(_) | Value::Null => None,
+                other => Some(other.to_string()),
+            }
+        }),
+        Value::Array(items) => items.iter().find_map(|item| field(item, name)),
+        _ => None,
+    }
+}
+
+/// `template` with each `{field}` filled from the top-level `field` of `body`.
+fn render(template: &str, body: &Value) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once('{') {
+        out.push_str(before);
+        match after.split_once('}') {
+            Some((name, tail)) => {
+                if let Some(value) = body.get(name) {
+                    out.push_str(&plain(value));
+                }
+                rest = tail;
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One request the copy received, as its hit log says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Hit {
+    method: String,
+    path: String,
+    query: Vec<(String, String)>,
+    /// The type shape of the JSON body the copy received.
+    body: Option<Value>,
+    /// The role the copy took the call as.
+    caller: Option<String>,
+}
+
+impl Hit {
+    /// The hit of one line of a hit log: a JSON object, as a copy of `scan-sites`
+    /// writes it, or `<time> <METHOD> <path?query>`, as the old harness writes it.
+    fn parse(line: &str) -> Option<Self> {
+        let line = line.trim();
+        if line.starts_with('{') {
+            let value: Value = serde_json::from_str(line).ok()?;
+            let (path, of_path) = split_target(value["path"].as_str()?);
+            let query = match &value["query"] {
+                Value::Object(fields) => fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), plain(value)))
+                    .collect(),
+                Value::String(text) if !text.is_empty() => pairs(text.trim_start_matches('?')),
+                _ => of_path,
+            };
+            return Some(Self {
+                method: value["method"].as_str()?.to_owned(),
+                path,
+                query,
+                body: value.get("body").filter(|body| body.is_object()).cloned(),
+                caller: value["caller"]
+                    .as_str()
+                    .filter(|caller| !caller.is_empty())
+                    .map(str::to_owned),
+            });
+        }
+        let mut words = line.split_whitespace();
+        // A time has a colon. A method has none.
+        let (method, target) = match words.next()? {
+            first if first.contains(':') => (words.next()?, words.next()?),
+            first => (first, words.next()?),
+        };
+        let (path, query) = split_target(target);
+        Some(Self {
+            method: method.to_owned(),
+            path,
+            query,
+            body: None,
+            caller: None,
+        })
+    }
+
+    fn target(&self) -> String {
+        target(&self.method, &self.path, &self.query)
+    }
+}
+
+/// A path with its query split off: the path, and the query's pairs.
+fn split_target(target: &str) -> (String, Vec<(String, String)>) {
+    match target.split_once('?') {
+        Some((path, query)) => (path.to_owned(), pairs(query)),
+        None => (target.to_owned(), Vec::new()),
+    }
+}
+
+/// The pairs of `a=1&b=2`.
+fn pairs(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_once('=') {
+            Some((name, value)) => (name.to_owned(), value.to_owned()),
+            None => (part.to_owned(), String::new()),
+        })
+        .collect()
+}
+
+/// Where the copy's hit log stood when a call began.
+struct Mark<'a> {
+    path: &'a Path,
+    lines: usize,
+}
+
+impl Mark<'_> {
+    /// The hits logged since the mark.
+    fn hits_since(&self) -> Vec<Hit> {
+        fs::read_to_string(self.path)
+            .unwrap_or_default()
+            .lines()
+            .skip(self.lines)
+            .filter_map(Hit::parse)
+            .collect()
+    }
+}
+
+/// The export, as `rever api export` wrote it: what the runners read.
+#[derive(Clone, Debug, Deserialize)]
+struct Bundle {
+    #[serde(default)]
+    auth: ExportAuth,
+    endpoints: Vec<Exported>,
+}
+
+/// The sign-in the bundle names: a header and the environment variable of each.
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ExportAuth {
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Exported {
+    command: Flags,
+}
+
+/// One command of the export: its flags by name, with whether each is required.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Flags {
+    name: String,
+    method: String,
+    path: String,
+    #[serde(default)]
+    params: BTreeMap<String, Field>,
+    #[serde(default)]
+    query: BTreeMap<String, Field>,
+    #[serde(default)]
+    body: Option<Body>,
+}
+
+impl Flags {
+    /// Every query field and JSON body field with whether it is required.
+    fn fields(&self) -> Vec<(&str, bool)> {
+        self.query
+            .iter()
+            .chain(
+                self.body
+                    .iter()
+                    .filter_map(|body| body.json.as_ref())
+                    .flat_map(|fields| fields.iter()),
+            )
+            .map(|(name, field)| (name.as_str(), field.required))
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Field {
+    #[serde(default)]
+    required: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Body {
+    #[serde(default)]
+    json: Option<BTreeMap<String, Field>>,
+}
+
+impl Bundle {
+    /// The bundle at `path`.
+    fn load(path: &Path) -> Result<Self, String> {
+        let text =
+            fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        serde_json::from_str(&text)
+            .map_err(|error| format!("{}: not an API bundle: {error}", path.display()))
+    }
+
+    /// The environment variable that holds the sign-in header `name`.
+    fn variable_of(&self, name: &str) -> Option<String> {
+        self.auth.env.get(&name.to_ascii_lowercase()).cloned()
+    }
+}
+
+/// `rever api export` of the capture. The folder it wrote is the first line.
+fn export(options: &Options) -> Result<PathBuf, String> {
+    let output = Command::new(&options.app)
+        .args(&["api", "export"])
+        .arg(&options.capture)
+        .arg("--out")
+        .arg(&options.out)
+        .env("REVER_USER_DATA_DIR", &options.out)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("{} api export: {error}", options.app.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} api export {}: {}",
+            options.app.display(),
+            options.capture.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(PathBuf::from)
+        .ok_or_else(|| "rever api export printed no folder".to_owned())
+}
+
+/// Sets `"writes": true` in the bundle, the step its README gives for a write to run.
+fn turn_writes_on(api_json: &Path) -> Result<(), String> {
+    let text =
+        fs::read_to_string(api_json).map_err(|error| format!("{}: {error}", api_json.display()))?;
+    let Ok(mut bundle) = serde_json::from_str::<Value>(&text) else {
+        return Ok(());
+    };
+    if bundle["writes"].as_bool() == Some(true) {
+        return Ok(());
+    }
+    bundle["writes"] = Value::Bool(true);
+    fs::write(
+        api_json,
+        serde_json::to_string_pretty(&bundle).unwrap_or_default(),
+    )
+    .map_err(|error| format!("{}: {error}", api_json.display()))
+}
+
+/// Asks the copy to start clean: `POST /__reset` brings its data back and empties its
+/// log. A copy without the route answers 404 and keeps what it holds.
+fn reset(url: &str) {
+    let Some(authority) = crate::truth::host_port(url) else {
+        return;
+    };
+    let Some(address) = authority
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addresses| addresses.next())
+    else {
+        return;
+    };
+    let Ok(mut stream) = TcpStream::connect(address) else {
+        return;
+    };
+    let _ = stream.write_all(
+        format!(
+            "POST {RESET} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.read_to_end(&mut Vec::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    /// A key read as from a file.
+    fn key(text: &str) -> Key {
+        Key::load(text, Path::new("key.json")).expect("the key reads")
+    }
+
+    /// The export as `rever api export` writes it.
+    fn bundle(text: &str) -> Bundle {
+        serde_json::from_str(text).expect("a bundle")
+    }
+
+    /// What a runner answered, with the hits the copy logged meanwhile.
+    fn replied(text: &str, hits: &[Hit]) -> Replied {
+        Replied {
+            answer: Answer::of_output(text.as_bytes()),
+            hits: Some(hits.to_vec()),
+        }
+    }
+
+    /// A hit the old harness logs for `method path` with the query `query` (`?a=1`).
+    fn hit(method: &str, path: &str, query: &str) -> Hit {
+        let (path, query) = split_target(&format!("{path}{query}"));
+        Hit {
+            method: method.to_owned(),
+            path,
+            query,
+            body: None,
+            caller: None,
+        }
+    }
+
+    const SHOP: &str = r#"{
+      "url": "http://127.0.0.1:8200/",
+      "accounts": [{ "user": "demo@example.test", "password": "demo-pass", "role": "user" }],
+      "endpoints": [
+        { "method": "POST", "path": "/api/auth/login", "body": { "user": "string", "password": "string" }, "auth": "none" },
+        { "method": "GET", "path": "/api/products", "auth": "none" },
+        { "method": "GET", "path": "/api/products/{sku}", "auth": "none" },
+        { "method": "POST", "path": "/api/reviews", "body": { "rating": "integer" }, "auth": "user", "danger": true,
+          "example": { "rating": 5 } }
+      ]
+    }"#;
+
+    /// A key whose sign-in spells out the headers its answer fills.
+    const CSRF: &str = r#"{
+      "url": "http://127.0.0.1:8200/",
+      "signIns": [{ "role": "user", "call": "POST /api/auth/login",
+        "values": { "user": "demo@example.test", "password": "demo-pass" },
+        "headers": { "authorization": "Bearer {token}", "x-csrf-token": "{csrf}", "cookie": "csrf={csrf}" } }],
+      "endpoints": [
+        { "method": "POST", "path": "/api/auth/login", "body": { "user": "string", "password": "string" } },
+        { "method": "POST", "path": "/api/reviews", "auth": "user", "example": { "rating": 5 } }
+      ]
+    }"#;
+
+    const EXPORT: &str = r#"{
+      "baseUrl": "http://127.0.0.1:8200",
+      "auth": { "mode": "env", "env": { "authorization": "REVER_API_AUTHORIZATION" } },
+      "endpoints": [
+        { "command": { "name": "post-api-auth-login", "method": "POST", "path": "/api/auth/login", "params": {}, "query": {},
+            "body": { "json": { "user": { "kind": "string", "required": true }, "password": { "kind": "string", "required": true } } } } },
+        { "command": { "name": "get-api-products", "method": "GET", "path": "/api/products", "params": {}, "query": {}, "body": null } },
+        { "command": { "name": "get-api-products-id0", "method": "GET", "path": "/api/products/{id0}", "params": { "id0": { "kind": "string", "required": true } }, "query": {}, "body": null } },
+        { "command": { "name": "post-api-reviews", "method": "POST", "path": "/api/reviews", "params": {}, "query": {},
+            "body": { "json": { "rating": { "kind": "int", "required": true } } } } }
+      ]
+    }"#;
+
+    /// The plan of the endpoint in `endpoint` (JSON) through `export`, with `values`
+    /// as the key's examples, after the answers `earlier`.
+    fn plan_through(
+        export: &str,
+        endpoint: &str,
+        values: Value,
+        earlier: &[Value],
+    ) -> Result<Plan, (String, String)> {
+        let (key, bundle) = (key(SHOP), bundle(export));
+        let mut session = Session::new(&key, &bundle);
+        session.answers = earlier.to_vec();
+        let endpoint: Endpoint = serde_json::from_str(endpoint).expect("an endpoint");
+        let values: BTreeMap<String, Value> = serde_json::from_value(values).expect("values");
+        Plan::of(&session, &endpoint, &values)
+    }
+
+    /// The reasons of the endpoint in `endpoint` (JSON) when its plan was answered
+    /// `text` and the copy logged `hits`. `None` when the copy logs nothing.
+    fn reasons(endpoint: &str, text: &str, hits: Option<&[Hit]>) -> Vec<String> {
+        let (key, bundle) = (key(SHOP), bundle(EXPORT));
+        let endpoint: Endpoint = serde_json::from_str(endpoint).expect("an endpoint");
+        let session = Session::new(&key, &bundle);
+        let plan = Plan::of(&session, &endpoint, &endpoint.example).expect("a plan");
+        Outcome::checked(
+            &plan,
+            &endpoint,
+            Replied {
+                answer: Answer::of_output(text.as_bytes()),
+                hits: hits.map(<[Hit]>::to_vec),
+            },
+        )
+        .reasons
+    }
+
+    mod key {
+        use super::*;
+
+        #[test]
+        fn an_endpoint_without_an_id_is_named_by_method_and_path() {
+            let key = key(SHOP);
+            assert_eq!(key.endpoints[1].id(), "GET /api/products");
+        }
+
+        #[test]
+        fn the_accounts_become_sign_ins_one_per_role() {
+            let sign_ins = key(SHOP).sign_ins;
+            assert_eq!(
+                (
+                    sign_ins.len(),
+                    sign_ins[0].role.as_str(),
+                    sign_ins[0].call.as_str(),
+                    sign_ins[0].values["user"].clone(),
+                    sign_ins[0].values["password"].clone(),
+                    sign_ins[0].headers["authorization"].as_str(),
+                ),
+                (
+                    1,
+                    "user",
+                    "POST /api/auth/login",
+                    json!("demo@example.test"),
+                    json!("demo-pass"),
+                    "Bearer {token}"
+                )
+            );
+        }
+
+        #[test]
+        fn a_sign_in_spelled_out_is_kept_as_it_is() {
+            let key = key(CSRF);
+            assert_eq!(
+                (
+                    key.sign_ins[0].headers["cookie"].as_str(),
+                    key.sign_ins[0].values["password"].clone(),
+                ),
+                ("csrf={csrf}", json!("demo-pass"))
+            );
+        }
+
+        #[test]
+        fn a_sign_in_that_calls_no_endpoint_is_refused() {
+            let error = Key::load(
+                r#"{ "url": "http://a.test/", "accounts": [{ "user": "u", "password": "p", "role": "user" }],
+                    "endpoints": [{ "id": "A", "method": "GET", "path": "/api/a" }] }"#,
+                Path::new("k.json"),
+            )
+            .expect_err("no login endpoint");
+            assert_eq!(
+                error,
+                "k.json: the sign-in for the role user calls POST /api/auth/login, which is not an endpoint of the key"
+            );
+        }
+
+        #[test]
+        fn an_endpoint_listed_twice_is_refused() {
+            let error = Key::load(
+                r#"{ "url": "http://a.test/", "endpoints": [
+                    { "method": "GET", "path": "/api/a" }, { "id": "GET /api/a", "method": "GET", "path": "/api/a" } ] }"#,
+                Path::new("k.json"),
+            )
+            .expect_err("twice");
+            assert_eq!(error, "k.json: the endpoint GET /api/a is listed twice");
+        }
+
+        #[test]
+        fn sign_ins_go_first_then_the_key_order_with_what_changes_the_copy_last() {
+            let key = key(SHOP);
+            let ids: Vec<&str> = key.ordered().iter().map(|e| e.id()).collect();
+            assert_eq!(
+                ids,
+                [
+                    "POST /api/auth/login",
+                    "GET /api/products",
+                    "GET /api/products/{sku}",
+                    "POST /api/reviews"
+                ]
+            );
+        }
+
+        #[test]
+        fn the_key_of_the_old_harness_reads_with_its_ids_and_its_hit_log() {
+            let key = key(r#"{
+              "url": "http://127.0.0.1:8120/", "server": "python3 server.py 8120 hits.log", "hits": "hits.log",
+              "endpoints": [{ "id": "A1", "method": "GET", "path": "/api/users", "how": "load" }]
+            }"#);
+            assert_eq!(
+                (
+                    key.endpoints[0].id(),
+                    key.endpoints[0].role(),
+                    key.server.as_deref(),
+                    key.hits.as_deref(),
+                    key.sign_ins.len(),
+                ),
+                (
+                    "A1",
+                    None,
+                    Some("python3 server.py 8120 hits.log"),
+                    Some("hits.log"),
+                    0
+                )
+            );
+        }
+
+        #[test]
+        fn an_auth_other_than_none_is_the_role_a_call_needs() {
+            let key = key(SHOP);
+            assert_eq!(key.endpoints[3].role(), Some("user"));
+        }
+    }
+
+    mod options {
+        use super::*;
+
+        #[test]
+        fn a_run_folder_is_required() {
+            assert_eq!(options(&args(&[])), Err(USAGE.to_owned()));
+            assert!(options(&args(&["run", "--nope"])).is_err());
+            assert!(options(&args(&["run", "--key"])).is_err());
+        }
+
+        #[test]
+        fn the_capture_the_hits_and_the_key_come_from_the_run_folder() {
+            let run = crate::scratch_root().join(format!("export-options-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&run);
+            fs::create_dir_all(run.join("shelf")).expect("a shelf folder");
+            fs::write(run.join("shelf/http_127.0.0.1_8200.json"), "{}").expect("a site file");
+            fs::write(run.join("hits.log"), "").expect("a hit log");
+
+            let parsed = options(&[run.display().to_string()]).expect("options");
+            let _ = fs::remove_dir_all(&run);
+            assert_eq!(
+                (
+                    parsed.capture,
+                    parsed.hits,
+                    parsed.key,
+                    parsed.out,
+                    parsed.app,
+                ),
+                (
+                    run.join("shelf/http_127.0.0.1_8200.json"),
+                    Some(run.join("hits.log")),
+                    run.join("key.json"),
+                    run.join("export"),
+                    PathBuf::from("target/debug/rever"),
+                )
+            );
+        }
+
+        #[test]
+        fn a_har_in_the_run_folder_is_the_capture_before_the_shelf() {
+            let run = crate::scratch_root().join(format!("export-har-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&run);
+            fs::create_dir_all(run.join("shelf")).expect("a shelf folder");
+            fs::write(run.join("shelf/a.json"), "{}").expect("a site file");
+            fs::write(run.join("capture.har"), "{}").expect("a HAR");
+
+            let parsed = options(&[run.display().to_string()]).expect("options");
+            let _ = fs::remove_dir_all(&run);
+            assert_eq!(parsed.capture, run.join("capture.har"));
+        }
+
+        #[test]
+        fn a_shelf_with_two_sites_names_no_capture() {
+            let run = crate::scratch_root().join(format!("export-two-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&run);
+            fs::create_dir_all(run.join("shelf")).expect("a shelf folder");
+            fs::write(run.join("shelf/a.json"), "{}").expect("a site file");
+            fs::write(run.join("shelf/b.json"), "{}").expect("a site file");
+
+            let error = options(&[run.display().to_string()]).expect_err("no single capture");
+            let _ = fs::remove_dir_all(&run);
+            assert!(error.starts_with(USAGE), "{error}");
+        }
+
+        #[test]
+        fn a_run_folder_without_a_capture_is_refused() {
+            let error = options(&args(&["/no/such/run"])).expect_err("no capture");
+            assert!(error.starts_with(USAGE), "{error}");
+        }
+
+        #[test]
+        fn what_is_named_wins() {
+            let parsed = options(&args(&[
+                "run",
+                "--capture",
+                "c.har",
+                "--key",
+                "k.json",
+                "--hits",
+                "h.log",
+                "--server",
+                "scan-sites shop",
+                "--app",
+                "/bin/rever",
+                "--out",
+                "o",
+            ]))
+            .expect("options");
+            assert_eq!(
+                (
+                    parsed.run,
+                    parsed.capture,
+                    parsed.key,
+                    parsed.hits,
+                    parsed.server.as_deref(),
+                    parsed.app,
+                    parsed.out,
+                ),
+                (
+                    PathBuf::from("run"),
+                    PathBuf::from("c.har"),
+                    PathBuf::from("k.json"),
+                    Some(PathBuf::from("h.log")),
+                    Some("scan-sites shop"),
+                    PathBuf::from("/bin/rever"),
+                    PathBuf::from("o"),
+                )
+            );
+        }
+    }
+
+    mod plan {
+        use super::*;
+
+        #[test]
+        fn a_path_placeholder_takes_the_segment_of_the_key_path_at_its_place() {
+            let plan = plan_through(
+                EXPORT,
+                r#"{ "method": "GET", "path": "/api/products/7" }"#,
+                json!({}),
+                &[],
+            )
+            .expect("a plan");
+            assert_eq!(
+                (plan.command.as_str(), plan.flags(), plan.expected.target()),
+                (
+                    "get-api-products-id0",
+                    vec![("id0".to_owned(), "7".to_owned())],
+                    "GET /api/products/7".to_owned()
+                )
+            );
+        }
+
+        #[test]
+        fn a_placeholder_the_key_leaves_open_takes_its_example() {
+            let endpoint = r#"{ "method": "GET", "path": "/api/products/{sku}", "example": { "sku": "L-1" } }"#;
+            let plan =
+                plan_through(EXPORT, endpoint, json!({ "sku": "L-1" }), &[]).expect("a plan");
+            assert_eq!(plan.expected.path, "/api/products/L-1");
+        }
+
+        #[test]
+        fn a_placeholder_with_no_example_takes_what_an_earlier_answer_holds() {
+            let plan = plan_through(
+                EXPORT,
+                r#"{ "method": "GET", "path": "/api/products/{sku}" }"#,
+                json!({}),
+                &[json!({ "items": [{ "sku": "L-2", "name": "Lamp" }] })],
+            )
+            .expect("a plan");
+            assert_eq!(
+                (plan.expected.path.as_str(), plan.flags()[0].1.as_str()),
+                ("/api/products/L-2", "L-2")
+            );
+        }
+
+        #[test]
+        fn a_value_named_like_the_flag_is_taken_too() {
+            let plan = plan_through(
+                EXPORT,
+                r#"{ "method": "GET", "path": "/api/products/{sku}" }"#,
+                json!({ "id0": "9" }),
+                &[],
+            )
+            .expect("a plan");
+            assert_eq!(plan.expected.target(), "GET /api/products/9");
+        }
+
+        #[test]
+        fn a_placeholder_with_no_value_anywhere_leaves_no_call() {
+            let error = plan_through(
+                EXPORT,
+                r#"{ "method": "GET", "path": "/api/products/{sku}" }"#,
+                json!({}),
+                &[],
+            )
+            .expect_err("no value");
+            assert_eq!(
+                error,
+                (
+                    "get-api-products-id0".to_owned(),
+                    "no value for --id0 in the key or in an earlier answer".to_owned()
+                )
+            );
+        }
+
+        #[test]
+        fn a_required_flag_with_no_value_leaves_no_call() {
+            let error = plan_through(
+                EXPORT,
+                r#"{ "method": "POST", "path": "/api/reviews" }"#,
+                json!({}),
+                &[],
+            )
+            .expect_err("no value");
+            assert_eq!(
+                error,
+                (
+                    "post-api-reviews".to_owned(),
+                    "no value for the required --rating in the key".to_owned()
+                )
+            );
+        }
+
+        #[test]
+        fn a_value_the_export_has_no_flag_for_leaves_no_call() {
+            let error = plan_through(
+                EXPORT,
+                r#"{ "method": "GET", "path": "/api/products" }"#,
+                json!({ "nope": "1" }),
+                &[],
+            )
+            .expect_err("no such flag");
+            assert_eq!(
+                error,
+                (
+                    "get-api-products".to_owned(),
+                    "the export has no flag --nope the key gives a value".to_owned()
+                )
+            );
+        }
+
+        #[test]
+        fn an_endpoint_of_which_the_export_has_no_command_leaves_no_call() {
+            let error = plan_through(
+                EXPORT,
+                r#"{ "method": "DELETE", "path": "/api/reviews/9" }"#,
+                json!({}),
+                &[],
+            )
+            .expect_err("no command");
+            assert_eq!(
+                error,
+                (
+                    "-".to_owned(),
+                    "no command of the export is this endpoint".to_owned()
+                )
+            );
+        }
+
+        #[test]
+        fn an_endpoint_two_commands_match_is_split() {
+            let split = r#"{
+              "baseUrl": "http://127.0.0.1:8200",
+              "endpoints": [
+                { "command": { "name": "get-api-products-7", "method": "GET", "path": "/api/products/7", "params": {} } },
+                { "command": { "name": "get-api-products-id0", "method": "GET", "path": "/api/products/{id0}", "params": {} } }
+              ]
+            }"#;
+            let error = plan_through(
+                split,
+                r#"{ "method": "GET", "path": "/api/products/7" }"#,
+                json!({}),
+                &[],
+            )
+            .expect_err("split");
+            assert_eq!(
+                error.1,
+                "the export splits the endpoint into get-api-products-7 and get-api-products-id0"
+            );
+        }
+
+        #[test]
+        fn the_query_and_the_body_of_the_plan_are_what_the_copy_should_receive() {
+            let catalog = r#"{
+              "baseUrl": "http://127.0.0.1:8200",
+              "endpoints": [
+                { "command": { "name": "get-api-products", "method": "GET", "path": "/api/products", "params": {},
+                    "query": { "category": { "kind": "string", "required": false }, "page": { "kind": "int", "required": true } } } },
+                { "command": { "name": "post-api-reviews", "method": "POST", "path": "/api/reviews", "params": {}, "query": {},
+                    "body": { "json": { "rating": { "kind": "int", "required": true }, "text": { "kind": "string", "required": false } } } } }
+              ]
+            }"#;
+            let listed = plan_through(
+                catalog,
+                r#"{ "method": "GET", "path": "/api/products" }"#,
+                json!({ "category": "lamp & light", "page": 2 }),
+                &[],
+            )
+            .expect("a plan");
+            assert_eq!(
+                (
+                    listed.flags(),
+                    listed.expected.target(),
+                    listed.expected.body,
+                ),
+                (
+                    vec![
+                        ("category".to_owned(), "lamp & light".to_owned()),
+                        ("page".to_owned(), "2".to_owned()),
+                    ],
+                    "GET /api/products?category=lamp & light&page=2".to_owned(),
+                    None,
+                )
+            );
+            let review = plan_through(
+                catalog,
+                r#"{ "method": "POST", "path": "/api/reviews" }"#,
+                json!({ "rating": 5, "text": "Great" }),
+                &[],
+            )
+            .expect("a plan");
+            assert_eq!(
+                (
+                    review.flags(),
+                    review.expected.body.clone(),
+                    review.expected.target()
+                ),
+                (
+                    vec![
+                        ("rating".to_owned(), "5".to_owned()),
+                        ("text".to_owned(), "Great".to_owned()),
+                    ],
+                    Some(json!({ "rating": 5, "text": "Great" })),
+                    "POST /api/reviews".to_owned()
+                )
+            );
+        }
+
+        #[test]
+        fn tool_arguments_are_typed_as_the_tool_says() {
+            let plan = plan_through(
+                EXPORT,
+                r#"{ "method": "POST", "path": "/api/reviews" }"#,
+                json!({ "rating": "5" }),
+                &[],
+            )
+            .expect("a plan");
+            let number = Some("number");
+            assert_eq!(
+                (
+                    plan.tool_arguments(
+                        &[("rating".to_owned(), "number".to_owned())]
+                            .into_iter()
+                            .collect()
+                    ),
+                    plan.tool_arguments(&BTreeMap::new()),
+                    typed(&json!(true), number),
+                    typed(&json!("x"), number),
+                ),
+                (
+                    json!({ "rating": 5 }),
+                    json!({ "rating": "5" }),
+                    json!(true),
+                    json!("x"),
+                )
+            );
+        }
+
+        #[test]
+        fn same_method_and_placeholder_paths_are_one_endpoint() {
+            for (exported, key_path, same) in [
+                ("/api/products/{id0}", "/api/products/7", true),
+                ("/api/products/{id0}", "/api/products/{sku}", true),
+                ("/api/products/{id0}", "/api/products/:sku", true),
+                ("/api/products/{id0}/reviews", "/api/products/7", false),
+                ("/api/products/7", "/api/products/7", true),
+                ("/api/products/7", "/api/products/8", false),
+            ] {
+                assert_eq!(
+                    same_path(exported, key_path),
+                    same,
+                    "{exported} and {key_path}"
+                );
+            }
+        }
+    }
+
+    mod outcome {
+        use super::*;
+
+        const REVIEW: &str =
+            r#"{ "method": "POST", "path": "/api/reviews", "example": { "rating": 5 } }"#;
+        const LIST: &str = r#"{ "method": "GET", "path": "/api/products" }"#;
+
+        /// A hit a copy of `scan-sites` logs.
+        fn logged(method: &str, path: &str, body: Value, caller: &str) -> Hit {
+            Hit {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                query: Vec::new(),
+                body: Some(body),
+                caller: Some(caller.to_owned()),
+            }
+        }
+
+        #[test]
+        fn a_call_passes_when_its_status_and_the_logged_request_agree() {
+            assert_eq!(
+                reasons(
+                    REVIEW,
+                    "HTTP 201\n{\"id\":9}",
+                    Some(&[logged(
+                        "POST",
+                        "/api/reviews",
+                        json!({ "rating": "integer" }),
+                        "anonymous"
+                    )])
+                ),
+                Vec::<String>::new()
+            );
+        }
+
+        #[test]
+        fn a_status_other_than_the_keys_is_a_reason() {
+            assert_eq!(
+                reasons(
+                    r#"{ "method": "GET", "path": "/api/products", "status": 200 }"#,
+                    "HTTP 404\n{\"error\":\"not_found\"}",
+                    Some(&[hit("GET", "/api/products", "")]),
+                ),
+                ["status 404 not 200"]
+            );
+        }
+
+        #[test]
+        fn any_success_passes_when_the_key_names_no_status() {
+            assert_eq!(reasons(LIST, "HTTP 204\n", None), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_status_that_is_no_success_is_a_reason() {
+            assert_eq!(
+                reasons(LIST, "HTTP 401\n{\"error\":\"unauthenticated\"}", None),
+                ["status 401 is no success"]
+            );
+        }
+
+        #[test]
+        fn a_missing_key_of_the_answer_is_a_reason() {
+            assert_eq!(
+                reasons(
+                    r#"{ "method": "GET", "path": "/api/products", "keys": ["items", "next"] }"#,
+                    "HTTP 200\n{\"items\":[]}",
+                    None,
+                ),
+                ["the answer has no next"]
+            );
+        }
+
+        #[test]
+        fn an_answer_that_is_not_json_is_a_reason() {
+            assert_eq!(
+                reasons(
+                    r#"{ "method": "GET", "path": "/api/products", "keys": ["items"] }"#,
+                    "HTTP 200\n<html>not here</html>",
+                    None,
+                ),
+                ["the answer is not JSON"]
+            );
+        }
+
+        #[test]
+        fn a_call_the_copy_did_not_log_is_a_reason() {
+            assert_eq!(
+                reasons(
+                    LIST,
+                    "HTTP 200\n{\"items\":[]}",
+                    Some(&[hit("GET", "/api/other", "")])
+                ),
+                ["the copy did not log GET /api/products. It logged GET /api/other."]
+            );
+        }
+
+        #[test]
+        fn a_body_of_another_shape_is_a_reason() {
+            let sent = json!({ "rating": "integer" });
+            assert_eq!(
+                reasons(
+                    REVIEW,
+                    "HTTP 201\n{}",
+                    Some(&[logged(
+                        "POST",
+                        "/api/reviews",
+                        json!({ "rating": "string" }),
+                        "anonymous"
+                    )])
+                ),
+                [format!(
+                    "the copy received the body {{\"rating\":\"string\"}} and not {sent}"
+                )]
+            );
+        }
+
+        #[test]
+        fn a_call_the_copy_took_as_another_role_is_a_reason() {
+            let role = r#"{ "method": "POST", "path": "/api/reviews", "auth": "user", "example": { "rating": 5 } }"#;
+            assert_eq!(
+                reasons(
+                    role,
+                    "HTTP 201\n{}",
+                    Some(&[logged(
+                        "POST",
+                        "/api/reviews",
+                        json!({ "rating": "integer" }),
+                        "anonymous"
+                    )])
+                ),
+                ["the copy took the call as anonymous"]
+            );
+        }
+
+        #[test]
+        fn a_query_spelled_another_way_is_the_same_request() {
+            let catalog = r#"{
+              "baseUrl": "http://127.0.0.1:8200",
+              "endpoints": [
+                { "command": { "name": "get-api-search", "method": "GET", "path": "/api/search", "params": {},
+                    "query": { "q": { "kind": "string", "required": true } } } }
+              ]
+            }"#;
+            let (key, bundle) = (key(SHOP), bundle(catalog));
+            let endpoint: Endpoint = serde_json::from_str(
+                r#"{ "method": "GET", "path": "/api/search", "example": { "q": "lamp light" } }"#,
+            )
+            .expect("an endpoint");
+            let session = Session::new(&key, &bundle);
+            let plan = Plan::of(&session, &endpoint, &endpoint.example).expect("a plan");
+            let hits = [hit("GET", "/api/search", "?q=lamp%20light")];
+            assert_eq!(
+                Outcome::checked(&plan, &endpoint, replied("HTTP 200\n{}", &hits)).reasons,
+                Vec::<String>::new()
+            );
+        }
+    }
+
+    mod pass {
+        use super::*;
+
+        /// One pass over `key` and `export` where every call is answered by `answer`.
+        fn run(
+            key_text: &str,
+            export: &str,
+            answer: impl Fn(&str) -> Replied,
+        ) -> (
+            Vec<(String, BTreeMap<String, String>, Vec<(String, String)>)>,
+            BTreeMap<String, Outcome>,
+        ) {
+            let (key, bundle) = (key(key_text), bundle(export));
+            let mut asked = Vec::new();
+            let outcomes = pass(
+                &mut |endpoint: &Endpoint, environment: &BTreeMap<String, String>, plan: Plan| {
+                    let _ = endpoint;
+                    asked.push((plan.command.clone(), environment.clone(), plan.flags()));
+                    Ok(answer(&plan.command))
+                },
+                &mut Session::new(&key, &bundle),
+            )
+            .expect("the pass runs");
+            (asked, outcomes)
+        }
+
+        /// What the copy answers each command of `EXPORT`.
+        fn copy(command: &str) -> Replied {
+            match command {
+                "post-api-auth-login" => replied(
+                    "HTTP 200\n{\"token\":\"t1\",\"csrf\":\"c1\"}",
+                    &[hit("POST", "/api/auth/login", "")],
+                ),
+                "get-api-products" => replied(
+                    "HTTP 200\n{\"items\":[{\"sku\":\"L-1\"}]}",
+                    &[hit("GET", "/api/products", "")],
+                ),
+                "get-api-products-id0" => replied(
+                    "HTTP 200\n{\"sku\":\"L-1\"}",
+                    &[hit("GET", "/api/products/L-1", "")],
+                ),
+                _ => replied("HTTP 201\n{\"id\":9}", &[hit("POST", "/api/reviews", "")]),
+            }
+        }
+
+        #[test]
+        fn a_pass_signs_in_first_and_hands_its_token_to_the_calls_that_need_it() {
+            let (asked, outcomes) = run(SHOP, EXPORT, copy);
+            assert_eq!(
+                asked
+                    .iter()
+                    .map(|(command, _, _)| command.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "post-api-auth-login",
+                    "get-api-products",
+                    "get-api-products-id0",
+                    "post-api-reviews"
+                ]
+            );
+            assert_eq!(
+                (asked[0].1.clone(), asked[1].1.clone(), asked[2].2.clone()),
+                (
+                    BTreeMap::<String, String>::new(),
+                    BTreeMap::<String, String>::new(),
+                    vec![("id0".to_owned(), "L-1".to_owned())]
+                )
+            );
+            assert_eq!(
+                (
+                    asked[3].1.clone(),
+                    outcomes["POST /api/reviews"].reasons.clone()
+                ),
+                (
+                    [("REVER_API_AUTHORIZATION".to_owned(), "Bearer t1".to_owned())]
+                        .into_iter()
+                        .collect(),
+                    Vec::<String>::new()
+                )
+            );
+        }
+
+        #[test]
+        fn a_failed_sign_in_is_said_before_what_the_calls_that_need_it_came_to() {
+            let (asked, outcomes) = run(SHOP, EXPORT, |command| match command {
+                "post-api-auth-login" => replied(
+                    "HTTP 401\n{\"error\":\"bad_password\"}",
+                    &[hit("POST", "/api/auth/login", "")],
+                ),
+                other => copy(other),
+            });
+            let reasons = &outcomes["POST /api/reviews"].reasons;
+            assert_eq!(
+                (asked[3].1.clone(), reasons.first()),
+                (
+                    BTreeMap::<String, String>::new(),
+                    Some(
+                        &"the sign-in for the role user did not pass: status 401 is no success"
+                            .to_owned()
+                    )
+                )
+            );
+        }
+
+        #[test]
+        fn the_environment_of_the_key_reaches_every_call() {
+            let static_key = r#"{
+              "url": "http://127.0.0.1:8200/",
+              "environment": { "REVER_API_X_API_KEY": "rvb_test_key" },
+              "endpoints": [
+                { "method": "GET", "path": "/api/products" },
+                { "method": "POST", "path": "/api/reviews", "auth": "user", "example": { "rating": 5 } }
+              ]
+            }"#;
+            let (asked, _) = run(static_key, EXPORT, copy);
+            let key_var = [("REVER_API_X_API_KEY".to_owned(), "rvb_test_key".to_owned())]
+                .into_iter()
+                .collect::<BTreeMap<String, String>>();
+            assert_eq!(
+                (asked[0].1.clone(), asked[1].1.clone()),
+                (key_var.clone(), key_var)
+            );
+        }
+
+        #[test]
+        fn a_header_the_export_names_no_variable_for_is_said() {
+            let (_, outcomes) = run(CSRF, EXPORT, copy);
+            let reasons = &outcomes["POST /api/reviews"].reasons;
+            assert_eq!(
+                reasons.iter().take(2).cloned().collect::<Vec<_>>(),
+                [
+                    "the export names no sign-in for the cookie header",
+                    "the export names no sign-in for the x-csrf-token header",
+                ]
+            );
+        }
+
+        #[test]
+        fn an_endpoint_the_export_has_no_command_for_is_refused_and_the_rest_go_on() {
+            let key = key(r#"{
+              "url": "http://127.0.0.1:8200/",
+              "endpoints": [
+                { "method": "DELETE", "path": "/api/reviews/9" },
+                { "method": "GET", "path": "/api/products" }
+              ]
+            }"#);
+            let bundle = bundle(EXPORT);
+            let mut asked = Vec::new();
+            let outcomes = pass(
+                &mut |endpoint: &Endpoint, environment: &BTreeMap<String, String>, plan: Plan| {
+                    let _ = (endpoint, environment);
+                    asked.push(plan.command.clone());
+                    Ok(copy(&plan.command))
+                },
+                &mut Session::new(&key, &bundle),
+            )
+            .expect("the pass runs");
+            assert_eq!(
+                (
+                    asked,
+                    outcomes["DELETE /api/reviews/9"].command.as_str(),
+                    outcomes["DELETE /api/reviews/9"].reasons.clone(),
+                ),
+                (
+                    vec!["get-api-products".to_owned()],
+                    "-",
+                    vec!["no command of the export is this endpoint".to_owned()]
+                )
+            );
+        }
+    }
+
+    mod hit {
+        use super::*;
+
+        #[test]
+        fn a_json_line_of_a_copy_reads_its_query_body_shape_and_caller() {
+            assert_eq!(
+                Hit::parse(
+                    r#"{"t":1,"method":"POST","path":"/api/reviews","query":{"draft":"true"},"body":{"rating":"integer","text":"string"},"status":201,"caller":"user"}"#
+                ),
+                Some(Hit {
+                    method: "POST".to_owned(),
+                    path: "/api/reviews".to_owned(),
+                    query: vec![("draft".to_owned(), "true".to_owned())],
+                    body: Some(json!({ "rating": "integer", "text": "string" })),
+                    caller: Some("user".to_owned()),
+                })
+            );
+        }
+
+        #[test]
+        fn a_line_of_the_old_harness_reads_its_time_method_and_target() {
+            assert_eq!(
+                Hit::parse("2026-12-11T10:06:15 GET /api/lookup?term=lamp&page=1"),
+                Some(Hit {
+                    method: "GET".to_owned(),
+                    path: "/api/lookup".to_owned(),
+                    query: vec![
+                        ("term".to_owned(), "lamp".to_owned()),
+                        ("page".to_owned(), "1".to_owned())
+                    ],
+                    body: None,
+                    caller: None,
+                })
+            );
+        }
+
+        #[test]
+        fn a_line_with_no_time_reads_too() {
+            let hit = Hit::parse("POST /graphql").expect("a hit");
+            assert_eq!(
+                (hit.method.as_str(), hit.target().as_str()),
+                ("POST", "POST /graphql")
+            );
+        }
+
+        #[test]
+        fn a_line_that_is_no_hit_is_none() {
+            assert_eq!(Hit::parse("{ not json"), None);
+            assert_eq!(Hit::parse(""), None);
+            assert_eq!(Hit::parse("2026-12-11T10:06:15 GET"), None);
+        }
+    }
+
+    mod helpers {
+        use super::*;
+
+        #[test]
+        fn render_fills_each_field_of_the_sign_in_headers() {
+            let body = json!({ "token": "t1", "csrf": "c1", "expires_in": 3600 });
+            assert_eq!(
+                (
+                    render("Bearer {token}", &body).as_str(),
+                    render("csrf={csrf}", &body).as_str(),
+                    render("{expires_in} {missing} {", &body).as_str(),
+                ),
+                ("Bearer t1", "csrf=c1", "3600  {")
+            );
+        }
+
+        #[test]
+        fn the_shape_is_the_type_of_each_field_and_an_arrays_first_item() {
+            assert_eq!(
+                shape(
+                    &json!({ "rating": 5, "price": 1.5, "text": "x", "ok": true, "none": null, "items": [1, 2] })
+                ),
+                json!({ "rating": "integer", "price": "number", "text": "string", "ok": "boolean", "none": "null", "items": ["integer"] })
+            );
+        }
+
+        #[test]
+        fn percent_escapes_read_as_their_text() {
+            assert_eq!(
+                (
+                    decode("a%20b%2Fc").as_str(),
+                    decode("lamp").as_str(),
+                    decode("100%").as_str(),
+                    decode("%E1%84%80").as_str()
+                ),
+                ("a b/c", "lamp", "100%", "ᄀ")
+            );
+        }
+
+        #[test]
+        fn a_field_is_found_deeper_in_an_earlier_answer() {
+            let answer =
+                json!({ "items": [{ "sku": "L-1", "stock": { "qty": 3 } }], "next": "c9" });
+            assert_eq!(
+                (
+                    field(&answer, "sku"),
+                    field(&answer, "qty"),
+                    field(&answer, "next"),
+                    field(&answer, "name"),
+                ),
+                (
+                    Some("L-1".to_owned()),
+                    Some("3".to_owned()),
+                    Some("c9".to_owned()),
+                    None
+                )
+            );
+        }
+
+        #[test]
+        fn a_request_line_is_written_method_path_and_query() {
+            assert_eq!(
+                (
+                    target(
+                        "GET",
+                        "/api/products",
+                        &[("category".to_owned(), "lamp".to_owned())]
+                    )
+                    .as_str(),
+                    target("POST", "/api/reviews", &[]).as_str(),
+                ),
+                ("GET /api/products?category=lamp", "POST /api/reviews")
+            );
+        }
+    }
+
+    mod score {
+        use super::*;
+
+        #[test]
+        fn the_two_lines_are_what_export_score_takes() {
+            let key = key(SHOP);
+            let mut score = Score::default();
+            let passed = Outcome {
+                command: "get-api-products".to_owned(),
+                answer: Answer::default(),
+                reasons: Vec::new(),
+            };
+            let refused = Outcome::refused(
+                "-".to_owned(),
+                "no command of the export is this endpoint".to_owned(),
+            );
+            score.push(&key.endpoints[1], &passed, Runner::Cli);
+            score.push(&key.endpoints[2], &refused, Runner::Cli);
+            score.push(&key.endpoints[1], &refused, Runner::Mcp);
+            score.push(&key.endpoints[2], &refused, Runner::Mcp);
+            assert_eq!(score.lines(), "cli 1/2\nmcp 0/2");
+            assert_eq!(
+                score.failures(),
+                [
+                    "GET /api/products mcp: no command of the export is this endpoint",
+                    "GET /api/products/{sku} cli: no command of the export is this endpoint",
+                    "GET /api/products/{sku} mcp: no command of the export is this endpoint",
+                ]
+            );
+            assert!(score.summary().contains("\n  GET /api/products GET /api/products  [get-api-products]  cli ok  mcp no command of the export is this endpoint"));
+        }
+    }
+}
