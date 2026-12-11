@@ -1233,9 +1233,6 @@ pub(crate) struct Browser {
     /// The next API scan explores its pages with model workers. Always on: only an
     /// agent's `explore: false` turns it off, for one scan.
     pub scan_explore: bool,
-    /// The user said yes to exploring a public target for the next API scan only.
-    /// Starting a scan takes it back to no, so it is never kept.
-    pub scan_public_yes: bool,
     /// The public target the dialog asks about before its API scan starts, while
     /// the user has not answered.
     pub scan_public_ask: Option<String>,
@@ -2385,7 +2382,6 @@ impl Browser {
             redteam_purpose: crate::scan::ScanPurpose::default(),
             scan_fence: None,
             scan_explore: true,
-            scan_public_yes: false,
             scan_public_ask: None,
             scan_ask_focus: cx.focus_handle(),
             scan_sign_in: false,
@@ -2449,6 +2445,23 @@ impl Browser {
     /// The tab a targeted command names by index, or the active tab when the
     /// index is absent or out of range.
     /// A tab a tool reaches behind the shown one is woken and counts as used.
+    /// Whether the running scan explores a public target with model workers.
+    fn public_exploring(&self) -> bool {
+        self.scan
+            .as_ref()
+            .is_some_and(|scan| scan.running() && scan.explores() && scan.holds_fence())
+    }
+
+    /// Why an agent's command may not run now: during a public exploration it must act
+    /// on one of the scan's tabs ([`redteam::public_refusal`]).
+    fn public_refusal(&self, command: &bridge::Command) -> Option<String> {
+        if !self.public_exploring() {
+            return None;
+        }
+        let tabs: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
+        redteam::public_refusal(command.reach(), &tabs, self.active, &self.scan_tab_ids)
+    }
+
     fn resolve_tab(&mut self, target: Option<usize>) -> TabId {
         let index = target
             .filter(|index| *index < self.tabs.len())
@@ -3091,9 +3104,9 @@ impl Browser {
     /// command, then shown.
     pub(crate) fn open_tab_from_menu(&mut self, url: &str, cx: &mut Context<Self>) {
         let (answer, opened) = oneshot::channel();
-        let _ = self
-            .tool_tx
-            .unbounded_send(bridge::Command::OpenTab(url.to_owned(), answer));
+        let _ =
+            self.tool_tx
+                .unbounded_send(bridge::Command::OpenTab(url.to_owned(), false, answer));
         let _ = self.wake.unbounded_send(());
         let (commands, wake) = (self.tool_tx.clone(), self.wake.clone());
         cx.spawn(async move |_, _| {
@@ -3771,9 +3784,14 @@ impl Browser {
         let mut ran = false;
         while let Ok(command) = self.tool_commands.try_recv() {
             ran = true;
+            let by_agent = matches!(command, Command::ByAgent(_));
             // The app's own panels send commands too; only an agent's leave a mark.
             let command = match command {
                 Command::ByAgent(command) => {
+                    if let Some(error) = self.public_refusal(&command) {
+                        command.refuse(error);
+                        continue;
+                    }
                     self.tool_acted = Some(Instant::now());
                     let driven = match &*command {
                         Command::Navigate(target, ..)
@@ -3891,11 +3909,24 @@ impl Browser {
                     let _ = answer.send(size.ok_or_else(|| "the tab is closed".to_owned()));
                 }
                 Command::Tabs(answer) => {
-                    let tabs = self.tabs.iter().enumerate().map(|(index, tab)| TabInfo {
-                        url: tab.url.clone(),
-                        title: tab.title.to_string(),
-                        active: index == self.active,
-                        id: self.engine.webview_u64(tab.id).unwrap_or(0),
+                    // A public exploration's agents see the owner's tabs as blanks: the
+                    // indexes stay, and a tool given one finds nothing captured in it.
+                    let blank = by_agent && self.public_exploring();
+                    let tabs = self.tabs.iter().enumerate().map(|(index, tab)| {
+                        if blank && !self.scan_tab_ids.contains(&tab.id) {
+                            return TabInfo {
+                                url: String::new(),
+                                title: String::new(),
+                                active: index == self.active,
+                                id: 0,
+                            };
+                        }
+                        TabInfo {
+                            url: tab.url.clone(),
+                            title: tab.title.to_string(),
+                            active: index == self.active,
+                            id: self.engine.webview_u64(tab.id).unwrap_or(0),
+                        }
                     });
                     let _ = answer.send(Ok(tabs.collect()));
                 }
@@ -3908,7 +3939,7 @@ impl Browser {
                     };
                     let _ = answer.send(selected);
                 }
-                Command::OpenTab(url, answer) => {
+                Command::OpenTab(url, scan_tab, answer) => {
                     let size = self.engine.size(tab).unwrap_or(PhysicalSize::new(800, 600));
                     let opened = Url::parse(&normalize_address(&url))
                         .map_err(|error| format!("invalid URL: {error}"))
@@ -3932,6 +3963,14 @@ impl Browser {
                             };
                             // Not selected: the agent reads it by index while it loads.
                             self.tabs.push(Tab::new(id, space, address, "".into()));
+                            // Enrolled before Servo runs again: a window it opens and
+                            // its first request already count as the scan's.
+                            if scan_tab {
+                                self.scan_tab_ids.push(id);
+                                if let Some(key) = self.engine.webview_u64(id) {
+                                    rever_scope::fence::add_scan_tab(key);
+                                }
+                            }
                             Ok((self.tabs.len() - 1, id))
                         });
                     let _ = answer.send(opened);

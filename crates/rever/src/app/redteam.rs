@@ -34,8 +34,9 @@ pub struct ScanHold {
 
 impl ScanHold {
     /// Take what `scan` holds while it runs, before its first pump fills the queue:
-    /// the target's site in the scope, the write fence of a public target, and for an
-    /// exploring scan the strict fence and its tools in `allow`. A hold still in
+    /// the target's site in the scope (the only one while a public target is
+    /// explored), the write fence of a public target, and for an exploring scan the
+    /// strict fence and its tools in `allow`. A hold still in
     /// `slot` from an earlier scan is given back first. A scan whose fences are not
     /// in place afterwards does not explore.
     fn take(slot: &mut Option<Self>, scan: &mut crate::scan::ScanRun, allow: &ToolAllow) {
@@ -48,7 +49,13 @@ impl ScanHold {
         }
         let scope = rever_scope::scope::get_scope().domains;
         if let Some(site) = rever_scope::scope::scope_key(scan.target()) {
-            rever_scope::scope::add_scope_hosts(&[site]);
+            // A worker on a public site navigates only on it, whatever the owner's
+            // scope held before.
+            if fence && explore {
+                rever_scope::scope::set_scope(&[site]);
+            } else {
+                rever_scope::scope::add_scope_hosts(&[site]);
+            }
         }
         if fence {
             rever_scope::fence::acquire_fence();
@@ -69,6 +76,11 @@ impl ScanHold {
             }
         }
         *slot = Some(hold);
+    }
+
+    /// Whether the scope stays the public target's site alone until the scan ends.
+    fn exact_scope(&self) -> bool {
+        self.fence && self.explore
     }
 
     /// Whether the fences and the tool list an exploring scan needs are held: the
@@ -227,22 +239,25 @@ impl Browser {
     /// target, no keeps the watch only scan. A target edited since the question
     /// starts nothing.
     pub fn answer_public_ask(&mut self, yes: bool, cx: &mut Context<Self>) {
-        let Some(asked) = self.scan_public_ask.take() else {
-            return;
-        };
-        if self.views.redteam_target.read(cx).text().trim() == asked {
-            self.scan_public_yes = yes;
-            self.start_redteam(cx);
+        let target = self.views.redteam_target.read(cx).text().trim().to_owned();
+        // The yes goes into this start only: nothing keeps it for another scan.
+        if let Some(confirmed) = answered(&mut self.scan_public_ask, yes, &target) {
+            self.start_scan(confirmed, cx);
         }
-        // A scan that did not start keeps no yes for the next one.
-        self.scan_public_yes = false;
         cx.notify();
     }
 
     /// Run the configured scan: the ported scan-store orchestrator (auth →
     /// discovery → per-tab workers → probes → report), streaming into the
-    /// dialog. Worker turns are their own CLI sessions.
+    /// dialog. Worker turns are their own CLI sessions. A public target is only
+    /// watched: exploring it needs the user's answer ([`Self::answer_public_ask`]).
     pub fn start_redteam(&mut self, cx: &mut Context<Self>) {
+        self.start_scan(false, cx);
+    }
+
+    /// [`Self::start_redteam`] with the user's answer for a public target
+    /// (`confirmed`), which only this scan gets.
+    fn start_scan(&mut self, confirmed: bool, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
         self.scan_public_ask = None;
         // A finished scan stays on screen (its report); Start replaces it.
@@ -264,7 +279,6 @@ impl Browser {
         if self.redteam_purpose == ScanPurpose::ApiScan {
             // Explore is always on. An agent's `explore: false` skips it for this scan only.
             // A public target explores only on this scan's yes, which is never kept.
-            let confirmed = std::mem::take(&mut self.scan_public_yes);
             let explore = std::mem::replace(&mut self.scan_explore, true)
                 && crate::scan::may_explore(&target, confirmed);
             if explore && !self.set_scan_cli_env(cx) {
@@ -748,9 +762,11 @@ impl Browser {
                     // use. Its index goes back to the scan, which tells the page's
                     // worker instead of the worker spending a turn looking for it.
                     let (answer, opened) = oneshot::channel();
-                    let _ = self
-                        .tool_tx
-                        .unbounded_send(bridge::Command::OpenTab(url.clone(), answer));
+                    let _ = self.tool_tx.unbounded_send(bridge::Command::OpenTab(
+                        url.clone(),
+                        true,
+                        answer,
+                    ));
                     let _ = self.wake.unbounded_send(());
                     self.scan_tabs.push(url.clone());
                     cx.spawn(async move |this, cx| {
@@ -763,7 +779,9 @@ impl Browser {
                 }
                 // The same call the `scope_add` tool makes, without a session for it.
                 crate::scan::ScanAction::AddScopeHosts(hosts) => {
-                    rever_scope::scope::add_scope_hosts(&hosts);
+                    if !self.scan_fence.as_ref().is_some_and(ScanHold::exact_scope) {
+                        rever_scope::scope::add_scope_hosts(&hosts);
+                    }
                 }
                 crate::scan::ScanAction::ExportReport => {}
                 // Deterministic machine-probe hits persist to the same store as
@@ -1113,11 +1131,9 @@ impl Browser {
         opened: Result<(usize, TabId), String>,
         cx: &mut Context<Self>,
     ) {
-        if let Ok((_, id)) = opened
-            && !self.scan_tabs.iter().any(|asked| asked == url)
-        {
+        // The tab is enrolled already, where its command was handled.
+        if opened.is_ok() && !self.scan_tabs.iter().any(|asked| asked == url) {
             // The scan closed its tabs before this one opened: it closes too.
-            self.scan_tab_ids.push(id);
             self.close_scan_tabs = true;
             let _ = self.wake.unbounded_send(());
             return;
@@ -1126,7 +1142,6 @@ impl Browser {
         let opened = opened_tab(&ids, opened);
         if let Ok((tab, id)) = opened {
             self.scan_slot_ids.insert(tab, id);
-            self.scan_tab_ids.push(id);
             // An exploring scan claims and marks for its own tabs only.
             self.tool_context
                 .state::<rever_tools_browser::explore_share::ExploreShare>()
@@ -1263,10 +1278,49 @@ pub(super) fn tab_position(tabs: &[TabId], id: TabId) -> Result<usize, String> {
         .ok_or_else(|| bridge::TAB_GONE.to_owned())
 }
 
+/// The answer to the dialog's question about `asked`, taken once: `Some(yes)` starts
+/// a scan of `target` with it. A target edited since the question starts nothing.
+pub(super) fn answered(asked: &mut Option<String>, yes: bool, target: &str) -> Option<bool> {
+    let asked = asked.take()?;
+    (asked == target).then_some(yes)
+}
+
 /// Whether Start asks before the scan: an API scan that explores (`explore`) a public
 /// target, whose answer only the user can give.
 pub(super) fn asks_first(purpose: ScanPurpose, explore: bool, target: &str) -> bool {
     purpose == ScanPurpose::ApiScan && explore && crate::scan::holds_write_fence(target)
+}
+
+/// Why a public exploration refuses an agent's command that acts on `reach`: a page
+/// command must name one of the scan's tabs (`scan_tabs`) by its index among `tabs`,
+/// checked when it runs, so a tab that moved is never taken for another.
+pub(super) fn public_refusal(
+    reach: bridge::Reach,
+    tabs: &[TabId],
+    active: usize,
+    scan_tabs: &[TabId],
+) -> Option<String> {
+    use bridge::Reach;
+    let scan = |index: usize| tabs.get(index).is_some_and(|id| scan_tabs.contains(id));
+    let allowed = match reach {
+        Reach::Free => true,
+        Reach::Index(Some(index)) => scan(index),
+        Reach::Active => scan(active),
+        Reach::Index(None) | Reach::Switch => false,
+    };
+    if allowed {
+        return None;
+    }
+    let own: Vec<String> = (0..tabs.len())
+        .filter(|index| scan(*index))
+        .map(|index| index.to_string())
+        .collect();
+    Some(format!(
+        "This scan explores a public site, so a page tool may act only on one of the \
+        scan's own tabs. Pass \"tab\" with the index of your tab from your instructions \
+        (the scan's tabs are now at {}).",
+        own.join(", ")
+    ))
 }
 
 /// Whether a window that the tab `opener` opened belongs to the scan: only while it
@@ -1318,6 +1372,52 @@ fn load_outcome(
 #[cfg(test)]
 mod slot_tests {
     use super::*;
+
+    #[test]
+    fn a_public_worker_command_acts_only_on_a_scan_tab() {
+        use bridge::Reach;
+        // The owner's tabs 0 and 2 and the scan's tabs 1 and 3; the owner looks at 0.
+        let tabs = [TabId(10), TabId(11), TabId(12), TabId(13)];
+        let scan = [TabId(11), TabId(13)];
+        let refused = |reach| public_refusal(reach, &tabs, 0, &scan);
+        assert_eq!(refused(Reach::Index(Some(1))), None);
+        assert_eq!(refused(Reach::Free), None);
+        for reach in [
+            Reach::Index(None),
+            Reach::Index(Some(2)),
+            Reach::Index(Some(9)),
+            Reach::Active,
+            Reach::Switch,
+        ] {
+            let error = refused(reach).unwrap_or_default();
+            assert!(error.contains("now at 1, 3"), "{reach:?}: {error}");
+        }
+        // The owner closed tab 0: the scan's tab 11 is at index 0 now, and index 1 is
+        // the owner's tab 12.
+        let moved = [TabId(11), TabId(12), TabId(13)];
+        assert!(public_refusal(Reach::Index(Some(1)), &moved, 0, &scan).is_some());
+        assert_eq!(
+            public_refusal(Reach::Index(Some(0)), &moved, 1, &scan),
+            None
+        );
+    }
+
+    #[test]
+    fn a_yes_never_outlives_its_question() {
+        let target = "https://shop.example.com/";
+        let mut asked = Some(target.to_owned());
+        assert_eq!(
+            answered(&mut asked, true, "https://other.example.com/"),
+            None
+        );
+        assert_eq!(answered(&mut asked, true, target), None);
+        let mut asked = Some(target.to_owned());
+        assert_eq!(answered(&mut asked, true, target), Some(true));
+        assert_eq!(answered(&mut asked, true, target), None);
+        // An agent's launch and the Start of a scan nobody asked about never explore a
+        // public target.
+        assert!(!crate::scan::may_explore(target, false));
+    }
 
     #[test]
     fn an_api_scan_of_a_public_target_asks_first() {
@@ -1464,13 +1564,27 @@ mod hold_tests {
     use crate::scan::{EXPLORE_TOOLS, EXPLORE_TOOLS_PUBLIC, ScanRun};
     use rever_scope::fence::{is_fence_active, is_strict_fence_active};
 
-    /// The fences and the scope are process wide: one test at a time holds them.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::intercept::fence_serial()
+    }
+
+    #[test]
+    fn a_public_exploration_scopes_the_target_site_alone_until_it_ends() {
+        let _serial = serial();
+        rever_scope::scope::set_scope(&["before.example"]);
+        let (allow, mut slot) = (ToolAllow::new(None), None);
+        ScanHold::take(&mut slot, &mut public_yes(), &allow);
+        let during = rever_scope::scope::get_scope().domains;
+        slot.take().unwrap().release(&allow);
+        let after = rever_scope::scope::get_scope().domains;
+        rever_scope::scope::clear_scope();
+        assert_eq!(
+            (during, after),
+            (
+                vec!["shop.example.test".to_owned()],
+                vec!["before.example".to_owned()]
+            )
+        );
     }
 
     fn public_yes() -> ScanRun {
