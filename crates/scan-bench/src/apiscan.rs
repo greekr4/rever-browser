@@ -635,6 +635,10 @@ struct RunFolder<'a> {
     now: u64,
     /// Whether the window could be hidden.
     hidden: bool,
+    /// The copy's answer key and its folder, and what the capture held at the end.
+    truth: &'a ApiTruth,
+    key: &'a Path,
+    capture: Option<&'a str>,
 }
 
 /// The line of the scoreboard: one run, in one line.
@@ -867,11 +871,12 @@ fn copy_shelf(from: &Path, run: &Path) -> Result<Vec<String>, String> {
         if !name.ends_with(".json") {
             continue;
         }
-        if let Ok(text) = fs::read_to_string(entry.path()) {
-            fs::write(to.join(&*name), &text)
-                .map_err(|error| format!("{}: {error}", to.join(&*name).display()))?;
-            shelf.push(text);
-        }
+        let Ok(text) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        fs::write(to.join(&*name), &text)
+            .map_err(|error| format!("{}: {error}", to.join(&*name).display()))?;
+        shelf.push(text);
     }
     Ok(shelf)
 }
@@ -920,23 +925,18 @@ fn scan_log(scan_logs: &Path) -> Option<String> {
 /// write the score down: `score.json` and a line of the scoreboard.
 fn score_run(
     options: &ApiOptions,
-    truth: &ApiTruth,
-    key: &Path,
     run: &RunFolder,
     scanned: Result<Scan, String>,
     stderr: &str,
     app: &Path,
-    capture: Option<&str>,
 ) -> Result<(), String> {
+    let (truth, key, capture) = (run.truth, run.key, run.capture);
     let write = |name: &str, text: &str| {
         fs::write(run.dir.join(name), text)
             .map_err(|error| format!("{}: {error}", run.dir.join(name).display()))
     };
     write("app.log", stderr)?;
-    let scanned = match scanned {
-        Ok(scanned) => scanned,
-        Err(error) => return Err(error),
-    };
+    let scanned = scanned?;
     // Everything of the run is copied out before the data folder goes.
     let log_text = scan_log(&run.data.join("scan-logs"));
     if let Some(text) = &log_text {
@@ -1218,8 +1218,6 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
     server.stop();
     let outcome = score_run(
         options,
-        &truth,
-        key,
         &RunFolder {
             name: &name,
             dir: &dir,
@@ -1229,11 +1227,13 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
             launched,
             now,
             hidden,
+            truth: &truth,
+            key,
+            capture: capture.as_deref(),
         },
         scanned,
         &stderr,
         &binary,
-        capture.as_deref(),
     );
     let _ = fs::remove_dir_all(&data);
     outcome
