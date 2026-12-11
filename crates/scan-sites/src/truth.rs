@@ -271,7 +271,17 @@ pub fn check<S: Site>(text: &str) -> Result<(), Vec<String>> {
 /// The status of a sign in with these credentials on a copy with fresh data.
 fn log_in<S: Site>(user: &str, password: &str) -> u16 {
     let body = json!({ "user": user, "password": password }).to_string();
-    send::<S>("POST", LOGIN, "", &body).status
+    // A copy may hold its sign in behind a csrf token like the admin console does.
+    send::<S>("POST", LOGIN, &csrf::<S>(), &body).status
+}
+
+/// The header lines that pass the csrf check of a copy: the cookie and the header
+/// that repeats it.
+fn csrf<S: Site>() -> String {
+    format!(
+        "Cookie: {}=t1\r\nX-CSRF-Token: t1\r\n",
+        crate::site::csrf_name::<S>()
+    )
 }
 
 /// The answer of a copy with fresh data to one request. `headers` holds whole header
@@ -403,10 +413,7 @@ fn example<S: Site>(endpoint: &Endpoint, account: Option<&Account>) -> Vec<Strin
         })
         .unwrap_or_default();
     let csrf = if endpoint.csrf {
-        format!(
-            "Cookie: {}=t1\r\nX-CSRF-Token: t1\r\n",
-            crate::site::csrf_name::<S>()
-        )
+        csrf::<S>()
     } else {
         String::new()
     };

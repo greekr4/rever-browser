@@ -38,9 +38,8 @@ pub struct Static {
     pub body: &'static str,
 }
 
-/// Who reaches the handler of a route. `Admin` waits for the admin console copy.
+/// Who reaches the handler of a route.
 #[derive(Clone, Copy, PartialEq)]
-#[allow(dead_code)]
 pub enum Auth {
     None,
     /// Any signed in caller.
@@ -135,7 +134,7 @@ pub struct Route<S> {
     /// The status of what the handler returns.
     pub ok: u16,
     pub auth: Auth,
-    /// The `X-CSRF-Token` header has to repeat the `csrf` cookie.
+    /// The `X-CSRF-Token` header has to repeat the csrf cookie of the copy.
     pub csrf: bool,
     /// A request header a call has to hold. Empty when none is needed.
     pub header: &'static str,
@@ -143,6 +142,9 @@ pub struct Route<S> {
     pub optional: &'static [&'static str],
     /// The body fields of a call and their types. A type behind a `?` may be left out.
     pub fields: &'static [(&'static str, &'static str)],
+    /// A download: the handler returns one string and it goes out as `content type` and
+    /// `filename`. Empty when the answer is JSON.
+    pub raw: (&'static str, &'static str),
     pub handler: Handler<S>,
 }
 
@@ -166,6 +168,7 @@ impl<S> Route<S> {
             required: &[],
             optional: &[],
             fields: &[],
+            raw: ("", ""),
             handler,
         }
     }
@@ -201,8 +204,6 @@ impl<S> Route<S> {
         self
     }
 
-    /// The admin console copy uses it next.
-    #[allow(dead_code)]
     pub const fn for_admin(mut self) -> Self {
         self.auth = Auth::Admin;
         self
@@ -221,6 +222,12 @@ impl<S> Route<S> {
     /// Query parameters a call has to hold.
     pub const fn needs(mut self, names: &'static [&'static str]) -> Self {
         self.required = names;
+        self
+    }
+
+    /// The handler returns one string and the browser saves it as `filename`.
+    pub const fn raw(mut self, content_type: &'static str, filename: &'static str) -> Self {
+        self.raw = (content_type, filename);
         self
     }
 
@@ -377,6 +384,12 @@ fn respond<S: Site>(request: &Request, state: &Mutex<S::State>) -> (Response, St
     };
     let mut response = match answer {
         Ok(Ok(_)) if route.ok == 204 => Response::empty(204),
+        Ok(Ok(Value::String(text))) if !route.raw.0.is_empty() => {
+            Response::text(route.ok, route.raw.0, &text).header(
+                "content-disposition",
+                &format!("attachment; filename=\"{}\"", route.raw.1),
+            )
+        }
         Ok(Ok(value)) => Response::json(route.ok, &value),
         Ok(Err(fail)) => Response::json(fail.status, &fail.body),
         Err(response) => response,
@@ -550,7 +563,14 @@ fn piece_of(piece: &[u8]) -> Option<(String, Value)> {
     };
     let name = attribute("name")?;
     let value = match attribute("filename") {
-        Some(filename) => json!({ "filename": filename, "size": data.len() }),
+        Some(filename) => {
+            // A file that is text keeps its text: a CSV import reads it.
+            let mut file = json!({ "filename": filename, "size": data.len() });
+            if let Ok(text) = std::str::from_utf8(data) {
+                file["text"] = json!(text);
+            }
+            file
+        }
         None => json!(String::from_utf8_lossy(data)),
     };
     Some((name, value))
@@ -733,6 +753,9 @@ mod tests {
             Route::post("/api/session", session),
             Route::post("/api/upload", upload).body(&[("file", "file"), ("caption", "string")]),
             Route::post("/api/notes", note).body(&[("text", "string"), ("mediaId", "?string")]),
+            Route::get("/api/report.csv", report)
+                .raw("text/csv", "report.csv")
+                .for_admin(),
         ];
         const KEY: &'static str = "";
     }
@@ -765,6 +788,10 @@ mod tests {
 
     fn note(_: &mut State, call: &mut Call<'_>) -> Result<Value, Fail> {
         Ok(call.fields.clone())
+    }
+
+    fn report(_: &mut State, _: &mut Call<'_>) -> Result<Value, Fail> {
+        Ok(json!("id,name\n1,a\n"))
     }
 
     const ADD: &str = "/api/items?q=x";
@@ -1001,7 +1028,10 @@ mod tests {
         let response = handle::<TestSite>(request, &Mutex::new(State::default()), &Hits::none());
         assert_eq!(
             body(&response),
-            json!({ "file": { "filename": "photo.png", "size": 4 }, "caption": "A photo" })
+            json!({
+                "file": { "filename": "photo.png", "size": 4, "text": "PNG!" },
+                "caption": "A photo",
+            })
         );
     }
 
@@ -1023,6 +1053,35 @@ mod tests {
         assert_eq!(
             body(&answer("POST", "/api/notes", "", r#"{"mediaId":"m1"}"#)),
             json!({ "error": "missing_field", "field": "text" })
+        );
+    }
+
+    #[test]
+    fn a_route_that_names_a_download_sends_its_string_as_a_file() {
+        let editor = format!(
+            "Authorization: Bearer {}\r\n",
+            auth::issue("editor@example.test", "editor", 60)
+        );
+        let refused = answer("GET", "/api/report.csv", &editor, "");
+        assert_eq!(
+            (refused.status, body(&refused)["error"].as_str()),
+            (403, Some("forbidden"))
+        );
+        let admin = format!(
+            "Authorization: Bearer {}\r\n",
+            auth::issue("admin@example.test", "admin", 60)
+        );
+        let file = answer("GET", "/api/report.csv", &admin, "");
+        assert_eq!(
+            (file.status, file.content_type.as_str(), file.body),
+            (200, "text/csv", b"id,name\n1,a\n".to_vec())
+        );
+        assert_eq!(
+            file.headers,
+            [(
+                "content-disposition",
+                "attachment; filename=\"report.csv\"".to_owned()
+            )]
         );
     }
 

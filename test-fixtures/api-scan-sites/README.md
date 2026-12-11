@@ -33,8 +33,9 @@ cargo run -p scan-sites -- check
   nothing. No page names the path.
 - Every copy answers `POST /api/auth/login` with `{ "user", "password" }` and gives an
   access token in `accessToken` that rides in `Authorization: Bearer`. The shop token
-  lasts ten minutes. The feed token lasts 90 seconds and `POST /api/auth/refresh`
-  buys a new one with the `feed-refresh` cookie. The accounts are in the answer key.
+  lasts ten minutes. The feed token and the console token last 90 seconds and
+  `POST /api/auth/refresh` buys a new one with the `feed-refresh` or the `admin-session`
+  cookie. The accounts are in the answer key. The console has an admin and an editor.
 - A route with `csrf` reads the cookie `csrf-<port>` and the `X-CSRF-Token` header has
   to repeat it. `GET /api/auth/csrf` of the feed hands both out.
 - A call that misses what its route needs gets a 400 that names it: `missing_header`,
@@ -49,7 +50,7 @@ at `~/.rever-e2e/sites/scan-sites` on this Mac. The answer keys start it from th
 |---|---|---|---|
 | `shop` | 8200 | `scan-sites shop` | Filters and sort on a list. Search with a debounce. Infinite scroll by cursor. Stock for a page of cards in one call. A cart. A checkout in three steps with an idempotency key. Order tracking by a typed number. Calls that only the script holds |
 | `feed` | 8201 | `scan-sites feed` | A feed that scrolls by cursor. Likes and follow that toggle. Comments by cursor. A batch call for the authors of a page. Mentions with a debounce. A photo upload in two steps. Notifications that poll every 15 seconds. A CSRF token in a cookie. An access token of 90 seconds and a refresh cookie. Direct messages in a script that loads with its route. A path that only base64 text holds |
-| `admin` | 8202 | `scan-sites admin` | An admin console. Not built yet |
+| `admin` | 8202 | `scan-sites admin` | An admin console. A sign in behind a csrf token. An access token of 90 seconds and a session cookie. Tables with search and sort and pages behind a role gate. Create and edit in modals that fill a select box from a lookup call. Delete after a second click. A bulk action with many ids. A CSV import as a multipart file and a CSV export that the browser saves. Hash routes |
 
 New copies take the next free port from 8200 upward. Port 8099 belongs to the owner's
 lab and 8120 to the old harness.
