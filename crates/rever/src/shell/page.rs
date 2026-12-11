@@ -795,8 +795,8 @@ fn types_text(keystroke: &Keystroke) -> bool {
 /// (help, wait, zoom, ...) stay the arrow.
 fn cursor_style(cursor: Cursor) -> CursorStyle {
     match cursor {
-        // GPUI 0.3 has no hidden cursor style.
-        Cursor::None => CursorStyle::Arrow,
+        // Our GPUI patch: GPUI 0.3 has no style that hides the cursor.
+        Cursor::None => CursorStyle::None,
         Cursor::Pointer => CursorStyle::PointingHand,
         Cursor::ContextMenu => CursorStyle::ContextualMenu,
         Cursor::Text => CursorStyle::IBeam,
@@ -1254,6 +1254,8 @@ mod tests {
         assert_eq!(cursor_style(Cursor::Pointer), CursorStyle::PointingHand);
         assert_eq!(cursor_style(Cursor::Text), CursorStyle::IBeam);
         assert_eq!(cursor_style(Cursor::Default), CursorStyle::Arrow);
+        // `cursor: none` hides the cursor. GPUI 0.3 dropped the style and it became the arrow.
+        assert_eq!(cursor_style(Cursor::None), CursorStyle::None);
         assert_eq!(
             cursor_style(Cursor::NotAllowed),
             CursorStyle::OperationNotAllowed

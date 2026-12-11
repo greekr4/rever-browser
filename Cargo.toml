@@ -37,7 +37,10 @@ servo-paint = { path = "vendor/servo-paint" }
 # One freetype-sys version for both GPUI and Servo.
 zed-font-kit = { path = "vendor/zed-font-kit" }
 # A press that moves before it is released is a drag and not a click on interactive text.
+# `CursorStyle::None`, which GPUI 0.3 dropped: a page's `cursor: none`.
 gpui = { path = "vendor/gpui" }
+# Draws `CursorStyle::None` as a cursor with an empty image.
+gpui_platform_macos = { path = "vendor/gpui_platform_macos" }
 # The Metal renderer also draws a BGRA surface (a Servo page) and not only YCbCr video.
 gpui_platform_apple = { path = "vendor/gpui_platform_apple" }
 

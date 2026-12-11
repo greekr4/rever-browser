@@ -1,0 +1,41 @@
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/src/window.rs b/src/window.rs
+--- a/src/window.rs	2026-12-11 13:15:36
++++ b/src/window.rs	2026-12-11 13:15:36
+@@ -2861,10 +2861,37 @@
+             CursorStyle::DragLink => msg_send![class!(NSCursor), dragLinkCursor],
+             CursorStyle::DragCopy => msg_send![class!(NSCursor), dragCopyCursor],
+             CursorStyle::ContextualMenu => msg_send![class!(NSCursor), contextualMenuCursor],
++            // rever patch: `cursor: none`.
++            CursorStyle::None => hidden_cursor(),
+         }
+     }
+ }
+ 
++/// rever patch: a cursor with an empty image, which is how WebKit draws `cursor: none`.
++/// It goes through the cursor rect like every other cursor, so AppKit puts the arrow
++/// back by itself once the style changes or the pointer leaves the view. Hiding the
++/// system cursor instead (`setHiddenUntilMouseMoves:`) shows it again at every move.
++///
++/// # Safety
++///
++/// Must be called on the AppKit main thread.
++unsafe fn hidden_cursor() -> *mut AnyObject {
++    // Made once and never released: AppKit's own cursors live as long as the app too.
++    static CURSOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *CURSOR.get_or_init(|| {
++        // SAFETY: `alloc` then the designated initializer, for both objects. An image
++        // without a representation is valid and draws nothing.
++        unsafe {
++            let image: *mut AnyObject = msg_send![class!(NSImage), alloc];
++            let image: *mut AnyObject = msg_send![image, initWithSize: NSSize::new(1.0, 1.0)];
++            let cursor: *mut AnyObject = msg_send![class!(NSCursor), alloc];
++            let cursor: *mut AnyObject =
++                msg_send![cursor, initWithImage: image, hotSpot: NSPoint::new(0.0, 0.0)];
++            cursor as usize
++        }
++    }) as *mut AnyObject
++}
++
+ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
+     // SAFETY: AppKit invokes cursor-rect updates on the main thread for GPUIView instances,
+     // whose WINDOW_STATE_IVAR is initialized when the view is created. The cursor registered
