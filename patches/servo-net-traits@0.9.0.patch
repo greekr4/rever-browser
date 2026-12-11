@@ -1,6 +1,6 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/image_cache.rs b/image_cache.rs
---- a/image_cache.rs	2026-11-24 14:49:31
-+++ b/image_cache.rs	2026-11-24 14:31:37
+--- a/image_cache.rs	2006-07-24 10:21:28
++++ b/image_cache.rs	2026-12-11 10:32:12
 @@ -46,6 +46,13 @@
  // Represents either a raster image for which the pixel data is available
  // or a vector image for which only the natural dimensions are available

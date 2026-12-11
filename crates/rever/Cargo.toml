@@ -61,11 +61,11 @@ rever-formats = { path = "../rever-formats" }
 # `crypto.subtle === undefined` and signed-request flows die; without `webgl`
 # there is no WebGL thread and `WebGLRenderingContext` is undefined, so canvas
 # apps (inkpad.kr's CanvasKit, etc.) fail at `getContext('webgl'|'webgl2')`.
-servo = { version = "=0.8.0", features = ["subtlecrypto", "webgl"] }
+servo = { version = "=0.9.0", features = ["subtlecrypto", "webgl"] }
 # The callback type Servo's memory report answers through; `servo` does not re-export it.
-servo-base = "=0.8.0"
+servo-base = "=0.9.0"
 # Stylo's own prefs, for the ones Servo's `Preferences` does not carry.
-stylo_static_prefs = "=0.23.0"
+stylo_static_prefs = "=0.25.0"
 # The cookie type of Servo's site data manager.
 cookie = "0.18"
 # The header and status types of a response the app answers a request with.
@@ -74,7 +74,7 @@ http = "1"
 regex = "1"
 base64 = "0.22"
 # The patched servo-net (see the workspace Cargo.toml): its tap carries request and response bodies.
-net = { package = "servo-net", version = "=0.8.0" }
+net = { package = "servo-net", version = "=0.9.0" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 # The provider APIs and the app's own MCP server, called from a session's turn thread.
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }

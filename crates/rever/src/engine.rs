@@ -80,6 +80,8 @@ fn enable_web_features(prefs: &mut servo::Preferences) {
     // Container queries and multi-column layout, common in modern CSS.
     prefs.layout_css_container_queries_enabled = true;
     prefs.layout_css_columns_enabled = true;
+    // `aspect-ratio` on boxes that are not images: Servo 0.9 ignores it without this.
+    prefs.layout_css_aspect_ratio_enabled = true;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +116,7 @@ const MOBILE_USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Ma
 
 /// A desktop identity for the engine's user agent.
 ///
-/// Servo's own UA string names `Servo/0.8.0`, which antibot pages reject on
+/// Servo's own UA string names `Servo/0.9.0`, which antibot pages reject on
 /// sight. A scan can present one of these Chrome UAs instead. Each entry is a
 /// paired set: the UA's platform tokens and `platform` (what real Chrome
 /// reports for `navigator.platform` with that UA) agree with each other, so
@@ -1095,6 +1097,7 @@ mod tests {
         assert!(p.dom_notification_enabled);
         assert!(p.layout_css_container_queries_enabled);
         assert!(p.layout_css_columns_enabled);
+        assert!(p.layout_css_aspect_ratio_enabled);
     }
 
     #[test]

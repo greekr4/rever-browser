@@ -13,22 +13,20 @@ gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 [patch.crates-io]
 # Network tap: hands request and response bodies to the embedder.
 servo-net = { path = "vendor/servo-net" }
-# An SVG image with only a `viewBox` has no natural size: Servo 0.8 cannot tell.
+# An SVG image with only a `viewBox` has no natural size: Servo 0.9 cannot tell.
 servo-net-traits = { path = "vendor/servo-net-traits" }
 # The memory report must not take an observable array's proxy for a DOM object.
 servo-script-bindings = { path = "vendor/servo-script-bindings" }
-# `<img loading="lazy">`: Servo 0.8 loads every image of a page at once.
+# `<img loading="lazy">`: Servo 0.9 loads every image of a page at once.
 servo-script = { path = "vendor/servo-script" }
-# AVIF images: Servo 0.8 decodes none. Needs libdav1d and pkg-config on the build machine.
+# AVIF images: Servo 0.9 decodes none. Needs libdav1d and pkg-config on the build machine.
 servo-pixels = { path = "vendor/servo-pixels" }
-# `aspect-ratio` on boxes that are not images: Servo 0.8 ignores it there.
+# Inline `<svg>` drawn with the page's paint, `mask-image` icons, and other layout fixes.
 servo-layout = { path = "vendor/servo-layout" }
-# An animation that ended with `forwards` keeps its last frame: Servo 0.8 lost it.
+# A page that declares no color scheme is drawn light, even when the system is dark.
 stylo = { path = "vendor/stylo" }
 # The debugging server must not panic on a stack frame of evaluated code.
 servo-devtools = { path = "vendor/servo-devtools" }
-# macOS: every size of a web font copied the whole font file, and kept it.
-servo-fonts = { path = "vendor/servo-fonts" }
 # The embedder takes the presented frame's surface instead of reading the pixels back.
 servo-paint-api = { path = "vendor/servo-paint-api" }
 # A wheel event scrolls after 33ms even when the page has not answered it.

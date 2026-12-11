@@ -1,18 +1,7 @@
-diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/codegen/Bindings.conf b/codegen/Bindings.conf
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/codegen/Bindings.conf b/codegen/Bindings.conf
 --- a/codegen/Bindings.conf	2006-07-24 10:21:28
-+++ b/codegen/Bindings.conf	2026-12-03 11:17:17
-@@ -1301,6 +1301,10 @@
-     'cx': ['GetCueAsHTML'],
- },
- 
-+'WebGLBuffer': {
-+    'weakReferenceable': True,
-+},
-+
- 'WebGLRenderingContext': {
-     'no_gc': [
-         'CompressedTexImage2D',
-@@ -1370,6 +1374,7 @@
++++ b/codegen/Bindings.conf	2026-12-11 10:32:14
+@@ -1782,6 +1782,7 @@
          'TexImage2D____',
          'TexSubImage2D',
          'TexSubImage2D_',
@@ -20,9 +9,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          'TexImage3D',
      ],
      'cx': [
-diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/conversions.rs b/conversions.rs
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/conversions.rs b/conversions.rs
 --- a/conversions.rs	2006-07-24 10:21:28
-+++ b/conversions.rs	2026-12-03 11:17:16
++++ b/conversions.rs	2026-12-11 10:32:14
 @@ -10,9 +10,12 @@
  };
  use js::error::throw_type_error;
@@ -38,7 +27,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  use js::jsval::{ObjectValue, StringValue, UndefinedValue};
  use js::rust::wrappers2::{
      IsArrayObject, JS_GetLatin1StringCharsAndLength, JS_GetTwoByteStringCharsAndLength,
-@@ -236,7 +239,13 @@
+@@ -243,7 +246,13 @@
  pub unsafe fn is_dom_proxy(obj: *mut JSObject) -> bool {
      unsafe {
          let clasp = get_object_class(obj);
@@ -53,9 +42,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
  }
  
-diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc -x *.orig a/webidls/WebGL2RenderingContext.webidl b/webidls/WebGL2RenderingContext.webidl
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/webidls/WebGL2RenderingContext.webidl b/webidls/WebGL2RenderingContext.webidl
 --- a/webidls/WebGL2RenderingContext.webidl	2006-07-24 10:21:28
-+++ b/webidls/WebGL2RenderingContext.webidl	2026-12-03 11:17:17
++++ b/webidls/WebGL2RenderingContext.webidl	2026-12-11 10:32:14
 @@ -525,10 +525,10 @@
    //void texSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
    //                   GLsizei height, GLenum format, GLenum type,

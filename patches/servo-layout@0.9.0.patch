@@ -1,6 +1,6 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/context.rs b/context.rs
 --- a/context.rs	2006-07-24 10:21:28
-+++ b/context.rs	2026-12-01 18:51:28
++++ b/context.rs	2026-12-11 10:34:35
 @@ -140,8 +140,19 @@
  
      /// The current animation timeline value used to properly initialize animating images.
@@ -95,7 +95,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/display_list/background.rs b/display_list/background.rs
 --- a/display_list/background.rs	2006-07-24 10:21:28
-+++ b/display_list/background.rs	2026-12-01 18:51:28
++++ b/display_list/background.rs	2026-12-11 10:34:35
 @@ -41,6 +41,20 @@
      &values[layer_index % values.len()]
  }
@@ -216,7 +216,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/display_list/gradient.rs b/display_list/gradient.rs
 --- a/display_list/gradient.rs	2006-07-24 10:21:28
-+++ b/display_list/gradient.rs	2026-12-01 18:51:28
++++ b/display_list/gradient.rs	2026-12-11 10:34:35
 @@ -8,7 +8,7 @@
  use style::color::mix::{ColorInterpolationMethod, ColorMixItem, HueInterpolationMethod, mix_many};
  use style::color::{AbsoluteColor, ColorSpace};
@@ -271,17 +271,19 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  /// <https://drafts.csswg.org/css-images-3/#linear-gradients>
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/display_list/mod.rs b/display_list/mod.rs
 --- a/display_list/mod.rs	2006-07-24 10:21:28
-+++ b/display_list/mod.rs	2026-12-01 18:51:28
-@@ -1187,7 +1187,7 @@
-         }
++++ b/display_list/mod.rs	2026-12-11 10:34:35
+@@ -1254,8 +1254,8 @@
  
-         let parent_style = fragment.style();
--        let color = parent_style.slow_clone_color();
-+        let color = text_fill_color(&parent_style);
-         // Gecko gets the text bounding box based on the ink overflow bounds. Since
-         // we don't need to calculate this yet (as we do not implement `contain:
-         // paint`), we just need to make sure these boundaries are big enough to
-@@ -1822,6 +1822,16 @@
+         // For glyphs, we use `-webkit-text-fill-color` resolved against `color`, rather than `color` directly.
+         // See <https://compat.spec.whatwg.org/#the-webkit-text-fill-color>.
+-        let glyph_fill_color =
+-            parent_style.resolve_color(parent_style.get__webkit_text_fill_color());
++        // rever: and a representative gradient color under `background-clip: text`.
++        let glyph_fill_color = text_fill_color(&parent_style);
+ 
+         builder.webrender_display_list_builder.push_text(
+             &common,
+@@ -1840,6 +1840,16 @@
          state: &TraversalState,
          painter: &BackgroundPainter,
      ) {
@@ -298,7 +300,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          let b = painter.style.get_background();
          let background_color = painter.style.resolve_color(&b.background_color);
          if background_color.alpha > 0.0 {
-@@ -1846,6 +1856,122 @@
+@@ -1864,6 +1874,122 @@
          self.build_background_image(builder, state, painter);
      }
  
@@ -421,7 +423,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      fn build_backdrop_filter(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
          // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty
          // > ... unless the element it applies to is a document root element in
-@@ -2040,8 +2166,24 @@
+@@ -2057,8 +2183,24 @@
                  ResolvedImage::Image { image, size, url } => {
                      // FIXME: https://drafts.csswg.org/css-images-4/#the-image-resolution
                      let dppx = 1.0;
@@ -447,7 +449,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                      let layer =
                          background::layout_layer(self, painter, builder, state, index, intrinsic);
  
-@@ -2457,6 +2599,17 @@
+@@ -2473,6 +2615,17 @@
              );
              let spread = box_shadow.spread.px();
              let blur = box_shadow.base.blur.px();
@@ -465,19 +467,18 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              let clip_rect = match clip_mode {
                  // Inset shadows are always inside the rect.
                  BoxShadowClipMode::Inset => rect,
-@@ -2499,6 +2652,24 @@
+@@ -2515,6 +2668,23 @@
              );
          }
      }
 +}
 +
-+/// rever: the color glyphs are painted with. `-webkit-text-fill-color` overrides `color` for
-+/// the fill (WebKit/Gecko compat; defaults to `currentColor`, so normal text is unaffected).
-+/// With `background-clip: text` and a transparent fill (the gradient-text idiom), the gradient
++/// rever: the color glyphs are painted with: `-webkit-text-fill-color`, as upstream. But
++/// with `background-clip: text` and a transparent fill (the gradient-text idiom), the gradient
 +/// cannot be clipped to glyphs in this WebRender, so the glyphs take a representative color from
 +/// the gradient instead of vanishing.
 +fn text_fill_color(style: &ComputedValues) -> AbsoluteColor {
-+    let fill = style.resolve_color(&style.get_inherited_text()._webkit_text_fill_color);
++    let fill = style.resolve_color(style.get__webkit_text_fill_color());
 +    if fill.alpha > 0.0 {
 +        return fill;
 +    }
@@ -492,8 +493,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  fn rgba(color: AbsoluteColor) -> wr::ColorF {
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/display_list/stacking_context.rs b/display_list/stacking_context.rs
 --- a/display_list/stacking_context.rs	2006-07-24 10:21:28
-+++ b/display_list/stacking_context.rs	2026-12-02 09:52:29
-@@ -931,6 +931,14 @@
++++ b/display_list/stacking_context.rs	2026-12-11 10:42:52
+@@ -965,6 +965,14 @@
                  established_scroll_frame = true;
                  self.set_generated_scroll_tree_node_id(new_scroll_node_id);
              }
@@ -508,7 +509,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          }
  
          let new_perspective_node = self.build_perspective_frame_if_necessary(
-@@ -1056,6 +1064,43 @@
+@@ -1090,6 +1098,43 @@
          Some(stacking_context_tree.clip_store.add(
              BorderRadius::zero(),
              clip_rect,
@@ -536,7 +537,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +        let builder = BuilderForBoxFragment::new(self, containing_block_rect.origin);
 +        let radii = offset_radii(
 +            builder.border_radius(),
-+            -(self.border + self.padding).to_webrender(),
++            -(self.border() + self.padding()).to_webrender(),
 +        );
 +        if radii.is_zero() {
 +            return None;
@@ -554,8 +555,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          ))
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/flexbox/layout.rs b/flexbox/layout.rs
 --- a/flexbox/layout.rs	2006-07-24 10:21:28
-+++ b/flexbox/layout.rs	2026-12-01 18:51:28
-@@ -404,6 +404,8 @@
++++ b/flexbox/layout.rs	2026-12-11 10:43:20
+@@ -407,6 +407,8 @@
      min_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
      max_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
      min_content_main_size_for_multiline_container: Au,
@@ -564,7 +565,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      depends_on_block_constraints: bool,
  }
  
-@@ -478,64 +480,26 @@
+@@ -481,64 +483,26 @@
          // (and check for ‘writing-mode’?)
          // - TODO: Collapsed flex items need to be skipped for intrinsic size calculation.
  
@@ -578,7 +579,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 -        let mut sum_of_flex_shrink_factors = 0.0;
 +        // rever: the container's intrinsic main sizes are the sums of its items'
 +        // contributions, as Blink and WebKit compute them. The steps of
-+        // <https://drafts.csswg.org/css-flexbox-1/#intrinsic-main-sizes>, which Servo 0.8
++        // <https://drafts.csswg.org/css-flexbox-1/#intrinsic-main-sizes>, which Servo 0.9
 +        // followed, keep an item at its flex base size as soon as one sibling cannot
 +        // shrink: an image sized in percent beside an empty `<source>` held its
 +        // `<picture style="display: flex">` at the file's width.
@@ -641,7 +642,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          let main_gap = match self.config.flex_axis {
              FlexAxis::Row => self.style.get_column_gap(),
              FlexAxis::Column => self.style.get_row_gap(),
-@@ -556,42 +520,18 @@
+@@ -559,42 +523,18 @@
          let mut container_depends_on_block_constraints = false;
  
          for FlexItemBoxInlineContentSizesInfo {
@@ -689,14 +690,14 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              } else {
                  container_min_content_size
                      .max_assign(*min_content_main_size_for_multiline_container);
-@@ -2420,6 +2360,23 @@
+@@ -2459,6 +2399,23 @@
  
              let is_replaced = self.independent_formatting_context.is_replaced();
  
 +            // rever: <https://drafts.csswg.org/css-sizing-3/#replaced-percentage-min-contribution>.
 +            // A replaced item whose main size is a percentage that cannot be resolved
 +            // here (the container is being sized from its items) can shrink to nothing.
-+            // Servo 0.8 held it at its natural size, so a `flex: 0 0 100%` carousel
++            // Servo 0.9 held it at its natural size, so a `flex: 0 0 100%` carousel
 +            // slide around `<picture style="display: flex">` came out as wide as the
 +            // picture's file.
 +            if is_replaced && specified_size_suggestion.is_none() {
@@ -713,7 +714,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              // > **content size suggestion**
              // > The content size suggestion is the min-content size in the main axis, clamped, if it has a
              // > preferred aspect ratio, by any definite minimum and maximum cross sizes converted through the
-@@ -2582,6 +2539,7 @@
+@@ -2621,6 +2578,7 @@
              min_flex_factors,
              max_flex_factors,
              min_content_main_size_for_multiline_container,
@@ -723,8 +724,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/flow/construct.rs b/flow/construct.rs
 --- a/flow/construct.rs	2006-07-24 10:21:28
-+++ b/flow/construct.rs	2026-12-02 09:52:04
-@@ -408,6 +408,17 @@
++++ b/flow/construct.rs	2026-12-11 10:34:35
+@@ -413,6 +413,17 @@
                          self.handle_inline_level_element(info, inside, contents, box_slot)
                      },
                      DisplayOutside::Block => {
@@ -742,107 +743,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                          let box_style = info.style.get_box();
                          // Floats and abspos cause blockification, so they only happen in this case.
                          // https://drafts.csswg.org/css2/visuren.html#dis-pos-flo
-diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/formatting_contexts.rs b/formatting_contexts.rs
---- a/formatting_contexts.rs	2006-07-24 10:21:28
-+++ b/formatting_contexts.rs	2026-12-01 18:51:28
-@@ -27,7 +27,9 @@
-     self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
-     SizeConstraint,
- };
--use crate::style_ext::{AspectRatio, Display, DisplayInside, LayoutStyle};
-+use crate::style_ext::{
-+    AspectRatio, Clamp, ComputedValuesExt, Display, DisplayInside, LayoutStyle,
-+};
- use crate::table::Table;
- use crate::taffy::TaffyContainer;
- use crate::{
-@@ -451,6 +453,48 @@
-         preferred_aspect_ratio: Option<AspectRatio>,
-         lazy_block_size: &LazySize,
-     ) -> IndependentFormattingContextLayoutResult {
-+        // rever: with a preferred aspect ratio and an automatic block size, the ratio
-+        // decides the block size. The contents are laid out against it, so a child's
-+        // `height: 100%` resolves, and the box is at least that tall.
-+        let ratio_block_size =
-+            self.block_size_from_aspect_ratio(preferred_aspect_ratio, containing_block_for_children);
-+        let sized_by_ratio;
-+        let containing_block_for_children = match ratio_block_size {
-+            Some(block_size) => {
-+                sized_by_ratio = ContainingBlock {
-+                    size: ContainingBlockSize {
-+                        inline: containing_block_for_children.size.inline,
-+                        block: SizeConstraint::Definite(block_size),
-+                    },
-+                    style: containing_block_for_children.style,
-+                };
-+                &sized_by_ratio
-+            },
-+            None => containing_block_for_children,
-+        };
-+        let mut result = self.layout_contents(
-+            layout_context,
-+            positioning_context,
-+            containing_block_for_children,
-+            containing_block,
-+            preferred_aspect_ratio,
-+            lazy_block_size,
-+        );
-+        if let Some(block_size) = ratio_block_size {
-+            result.content_block_size = result.content_block_size.max(block_size);
-+        }
-+        result
-+    }
-+
-+    fn layout_contents(
-+        &self,
-+        layout_context: &LayoutContext,
-+        positioning_context: &mut PositioningContext,
-+        containing_block_for_children: &ContainingBlock,
-+        containing_block: &ContainingBlock,
-+        preferred_aspect_ratio: Option<AspectRatio>,
-+        lazy_block_size: &LazySize,
-+    ) -> IndependentFormattingContextLayoutResult {
-         match &self.contents {
-             IndependentFormattingContextContents::Replaced(replaced, widget) => {
-                 let mut replaced_layout = replaced.layout(
-@@ -630,9 +674,32 @@
-             IndependentFormattingContextContents::Replaced(replaced, _) => {
-                 replaced.preferred_aspect_ratio(self.style(), padding_border_sums)
-             },
--            // TODO: support preferred aspect ratios on non-replaced boxes.
--            _ => None,
-+            // rever: the `aspect-ratio` property on a non-replaced box (upstream: TODO).
-+            _ => self
-+                .style()
-+                .preferred_aspect_ratio(None, padding_border_sums),
-         }
-+    }
-+
-+    /// rever: the block size the preferred aspect ratio gives a non-replaced box whose
-+    /// block size is otherwise automatic, from the inline size it was given.
-+    /// <https://drafts.csswg.org/css-sizing-4/#aspect-ratio-automatic>
-+    fn block_size_from_aspect_ratio(
-+        &self,
-+        preferred_aspect_ratio: Option<AspectRatio>,
-+        containing_block_for_children: &ContainingBlock,
-+    ) -> Option<Au> {
-+        if self.is_replaced() {
-+            return None;
-+        }
-+        let SizeConstraint::MinMax(min, max) = containing_block_for_children.size.block else {
-+            return None;
-+        };
-+        let size = preferred_aspect_ratio?.compute_dependent_size(
-+            LogicalAxis::Block,
-+            containing_block_for_children.size.inline,
-+        );
-+        Some(size.clamp_between_extremums(min, max))
-     }
- 
-     pub(crate) fn attached_to_tree(&self, layout_box: WeakLayoutBox) {
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/fragment_tree/base_fragment.rs b/fragment_tree/base_fragment.rs
 --- a/fragment_tree/base_fragment.rs	2006-07-24 10:21:28
-+++ b/fragment_tree/base_fragment.rs	2026-12-01 18:51:28
++++ b/fragment_tree/base_fragment.rs	2026-12-11 10:34:35
 @@ -15,7 +15,6 @@
  use script::layout_dom::ServoLayoutNode;
  use style::dom::OpaqueNode;
@@ -905,8 +808,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/layout_impl.rs b/layout_impl.rs
 --- a/layout_impl.rs	2006-07-24 10:21:28
-+++ b/layout_impl.rs	2026-12-01 18:51:28
-@@ -208,6 +208,9 @@
++++ b/layout_impl.rs	2026-12-11 10:34:35
+@@ -213,6 +213,9 @@
      // image data, or an error if the image cache failed to load/decode the image.
      resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, CachedImageOrError>>>,
  
@@ -916,15 +819,15 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      /// The executors for paint worklets.
      registered_painters: RegisteredPaintersImpl,
  
-@@ -911,6 +914,7 @@
+@@ -933,6 +936,7 @@
              paint_api: config.paint_api,
              stylist: Stylist::new(device, QuirksMode::NoQuirks),
              resolved_images_cache: Default::default(),
 +            svg_sources: Default::default(),
              debug: opts::get().debug.clone(),
              previously_highlighted_dom_node: Cell::new(None),
-             paint_timing_handler: Default::default(),
-@@ -1122,6 +1126,7 @@
+             top_layer: Default::default(),
+@@ -1145,6 +1149,7 @@
              origin: reflow_request.origin.clone(),
              image_cache: self.image_cache.clone(),
              resolved_images_cache: self.resolved_images_cache.clone(),
@@ -934,7 +837,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              pending_svg_elements_for_serialization: Mutex::default(),
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/replaced.rs b/replaced.rs
 --- a/replaced.rs	2006-07-24 10:21:28
-+++ b/replaced.rs	2026-12-01 18:51:28
++++ b/replaced.rs	2026-12-11 10:42:52
 @@ -19,6 +19,8 @@
  use servo_base::id::{BrowsingContextId, PipelineId};
  use servo_url::ServoUrl;
@@ -943,18 +846,18 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +use style::color::{AbsoluteColor, ColorSpace};
  use style::attr::AttrValue;
  use style::computed_values::object_fit::T as ObjectFit;
- use style::context::TreeCountingCaches;
-@@ -31,6 +33,7 @@
- use style::url::ComputedUrl;
+ use style::logical_geometry::{LogicalAxis, WritingMode};
+@@ -27,6 +29,7 @@
  use style::values::CSSFloat;
+ use style::values::computed::Content;
  use style::values::computed::image::Image as ComputedImage;
 +use style::values::computed::svg::{SVGOpacity, SVGPaint, SVGPaintKind};
- use style::values::computed::{Content, Context, ToComputedValue};
  use style::values::generics::counters::{GenericContentItem, GenericContentItems};
+ use style::values::specified::length::LengthPercentage;
  use url::Url;
-@@ -50,6 +53,188 @@
+@@ -48,6 +51,188 @@
+ };
  use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, LayoutStyle};
- use crate::{ConstraintSpace, ContainingBlock, SharedStyle};
  
 +/// rever: an inline `<svg>` is drawn from its serialized markup, away from the page's
 +/// styles: `currentColor` came out black and a `fill` or `stroke` given by a CSS class
@@ -1141,12 +1044,13 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  #[derive(Debug, MallocSizeOf)]
  pub(crate) struct ReplacedContents {
      base_fragment_info: BaseFragmentInfo,
-@@ -309,16 +494,18 @@
+@@ -299,16 +484,19 @@
              Some(svg_source_result) => svg_source_result.ok(),
          };
  
-+        // rever: `parent_style` is this `<svg>`'s own style (the parent of its lengths).
++        // rever: `parent_style` is this `<svg>`'s own style, which its paint inherits from.
 +        let svg_source = svg_source.map(|source| {
++            let parent_style = node.style(&context.style_context);
 +            let initial = context.style_context.stylist.device().default_computed_values();
 +            let mut styles = vec![svg_paint_declarations(&parent_style, initial, true)];
 +            svg_descendant_styles(node, &parent_style, context, &mut styles);
@@ -1167,7 +1071,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          });
  
          let vector_image = cached_image.map(|image| match image {
-@@ -844,4 +1031,57 @@
+@@ -855,4 +1043,57 @@
      }
  
      Url::parse(string).ok()
@@ -1227,16 +1131,16 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/sizing.rs b/sizing.rs
 --- a/sizing.rs	2006-07-24 10:21:28
-+++ b/sizing.rs	2026-12-01 18:51:28
-@@ -17,6 +17,7 @@
- };
++++ b/sizing.rs	2026-12-11 10:34:35
+@@ -18,6 +18,7 @@
  
+ use crate::containing_block::{ConstraintSpace, IndefiniteContainingBlock};
  use crate::context::LayoutContext;
 +use crate::fragment_tree::FragmentFlags;
+ use crate::geom::LogicalVec2;
  use crate::layout_box_base::LayoutBoxBase;
  use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle};
- use crate::{ConstraintSpace, IndefiniteContainingBlock, LogicalVec2};
-@@ -232,7 +233,11 @@
+@@ -253,7 +254,11 @@
              Size::QuirkyStretch => unreachable!("Quirky stretch can't be an inline size"),
          })
      };
@@ -1249,7 +1153,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          resolve_non_initial(content_box_sizes.inline.preferred, None)
              .unwrap_or_else(|| resolve_non_initial(Size::FitContent, None).unwrap());
      let (mut min_min_content, mut min_max_content, mut min_depends_on_block_constraints) =
-@@ -259,12 +264,12 @@
+@@ -280,12 +285,12 @@
      //
      // This means that e.g. the min-content contribution of `width: calc(100% + 100px)`
      // should be 100px, but it's just zero on other browsers, so we do the same.
@@ -1267,7 +1171,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          if content_box_sizes.inline.preferred.is_initial() &&
              has_percentage(style.box_size(writing_mode).inline)
          {
-@@ -275,6 +280,24 @@
+@@ -296,6 +301,24 @@
          {
              max_min_content = Some(Au::zero());
          }
@@ -1292,28 +1196,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
  
      // Regardless of their sizing properties, tables are always forced to be at least
-diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/style_ext.rs b/style_ext.rs
---- a/style_ext.rs	2006-07-24 10:21:28
-+++ b/style_ext.rs	2026-12-01 18:51:28
-@@ -759,6 +759,15 @@
-             return true;
-         }
- 
-+        // rever: `aspect-ratio` on a non-replaced box is resolved where independent
-+        // formatting contexts are laid out (formatting_contexts.rs), so a box with a
-+        // ratio becomes one. The specification does not ask for that; the visible
-+        // difference is that its margins do not collapse with its children's.
-+        if matches!(self.get_aspect_ratio().ratio, PreferredRatio::Ratio(ratio) if !ratio.is_degenerate())
-+        {
-+            return true;
-+        }
-+
-         // TODO: We need to handle CSS Contain here.
-         false
-     }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/stylesheets/servo.css b/stylesheets/servo.css
 --- a/stylesheets/servo.css	2006-07-24 10:21:28
-+++ b/stylesheets/servo.css	2026-12-01 18:51:28
++++ b/stylesheets/servo.css	2026-12-11 10:34:35
 @@ -302,12 +302,12 @@
    display: inline-block;
    position: relative;
@@ -1343,8 +1228,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/table/layout.rs b/table/layout.rs
 --- a/table/layout.rs	2006-07-24 10:21:28
-+++ b/table/layout.rs	2026-12-01 18:51:28
-@@ -1854,6 +1854,7 @@
++++ b/table/layout.rs	2026-12-11 10:34:35
+@@ -1862,6 +1862,7 @@
              row_fragment_layout.fragments.reserve(self.table.size.width);
              for column_index in column_indices {
                  self.do_final_cell_layout(
@@ -1352,7 +1237,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                      row_index,
                      column_index,
                      &table_and_track_dimensions,
-@@ -1984,6 +1985,7 @@
+@@ -1990,6 +1991,7 @@
      #[expect(clippy::too_many_arguments)]
      fn do_final_cell_layout(
          &mut self,
@@ -1360,30 +1245,31 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          row_index: usize,
          column_index: usize,
          dimensions: &TableAndTrackDimensions,
-@@ -2035,6 +2037,7 @@
-         );
-         row_relative_cell_rect.start_corner -= row_fragment_layout.rect.start_corner;
+@@ -2043,6 +2045,7 @@
+         let row_relative_cell_content_rect =
+             row_relative_cell_rect.deflate(&(layout.padding + layout.border));
          let mut fragment = cell.create_fragment(
 +            layout_context,
              layout,
-             row_relative_cell_rect,
+             row_relative_cell_content_rect,
              row_baseline,
-@@ -2878,6 +2881,7 @@
+@@ -2877,6 +2880,7 @@
      #[expect(clippy::too_many_arguments)]
      fn create_fragment(
          &self,
 +        layout_context: &LayoutContext,
          mut layout: CellLayout,
-         cell_rect: LogicalRect<Au>,
+         cell_content_rect: LogicalRect<Au>,
          cell_baseline: Au,
-@@ -2936,19 +2940,12 @@
+@@ -2937,20 +2941,12 @@
+         // TODO(mrobinson): This is correct for absolutes that are direct children of the table
          // cell, but wrong for absolute fragments that are more deeply nested in the hierarchy of
          // fragments.
-         let physical_cell_rect = cell_content_rect.as_physical(Some(containing_block));
 -        layout
 -            .positioning_context
--            .adjust_static_position_of_hoisted_fragments_with_offset(
--                &physical_cell_rect.origin.to_vector(),
+-            .adjust_static_position_of_hoisted_fragments(
+-                &cell_content_rect,
+-                containing_block.style.writing_mode,
 -                PositioningContextLength::zero(),
 -            );
 -        positioning_context.append(layout.positioning_context);
@@ -1395,10 +1281,10 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 -        BoxFragment::new(
 +        let mut fragment = BoxFragment::new(
              base_fragment_info,
-             self.context.base.style.clone(),
-             vec![Fragment::Positioning(vertical_align_fragment)],
-@@ -2958,7 +2955,21 @@
-             PhysicalSides::zero(), /* margin */
+             cell_style.clone(),
+             FragmentChildren::Logical(vec![FragmentAndLogicalRect::new(
+@@ -2966,7 +2962,22 @@
+             ),
              specific_layout_info,
          )
 -        .with_baselines(layout.layout.baselines)
@@ -1411,8 +1297,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +            .layout_collected_children(layout_context, &mut fragment);
 +        layout
 +            .positioning_context
-+            .adjust_static_position_of_hoisted_fragments_with_offset(
-+                &physical_cell_rect.origin.to_vector(),
++            .adjust_static_position_of_hoisted_fragments(
++                &cell_content_rect,
++                containing_block.style.writing_mode,
 +                PositioningContextLength::zero(),
 +            );
 +        positioning_context.append(layout.positioning_context);
@@ -1422,8 +1309,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/traversal.rs b/traversal.rs
 --- a/traversal.rs	2006-07-24 10:21:28
-+++ b/traversal.rs	2026-12-01 18:51:28
-@@ -90,6 +90,21 @@
++++ b/traversal.rs	2026-12-11 10:34:35
+@@ -91,6 +91,21 @@
      damage_from_environment: LayoutDamage,
      layout_roots: &mut Vec<LayoutRoot<'dom>>,
  ) -> LayoutDamage {
@@ -1445,7 +1332,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      // First process damage below the dirty root, returning the damage that
      // should be propagated upward into the clean part of the tree.
      let layout_damage = compute_damage_and_rebuild_box_tree_below_dirty_root(
-@@ -125,7 +140,20 @@
+@@ -126,7 +141,20 @@
      layout_damage
  }
  
@@ -1466,7 +1353,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  #[servo_tracing::instrument(skip_all)]
  pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
      layout_context: &LayoutContext,
-@@ -203,6 +231,17 @@
+@@ -204,6 +232,17 @@
          node.unset_all_boxes();
          return element_damage | damage_from_parent;
      }
