@@ -1581,7 +1581,7 @@ mod hold_tests {
         assert_eq!(
             (during, after),
             (
-                vec!["shop.example.test".to_owned()],
+                vec!["example.test".to_owned()],
                 vec!["before.example".to_owned()]
             )
         );
