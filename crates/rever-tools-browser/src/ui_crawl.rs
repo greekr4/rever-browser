@@ -81,6 +81,12 @@ fn find_ref(line: &str, from: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// The ref of a snapshot line's first `[ref=rN]` tag: `r12`.
+pub(crate) fn ref_of_line(line: &str) -> Option<&str> {
+    let (start, end) = find_ref(line, 0)?;
+    line.get(start + "[ref=".len()..end - 1)
+}
+
 // Pull actionable nodes (the ones the snapshot tagged with [ref=rN]) out of the
 // YAML-like outline. The label (role + accessible name) is a stable identity
 // across re-snapshots — refs are reassigned each snapshot, labels are not — so
@@ -153,7 +159,7 @@ pub fn endpoint_sig(method: &str, url: &str) -> String {
 
 // Whether a triggered request was (or would be) held by the fence — the same
 // decision the network layer applies: in-scope + mutating.
-fn was_blocked(method: &str, url: &str) -> bool {
+pub(crate) fn was_blocked(method: &str, url: &str) -> bool {
     get_scope().enabled
         && scope_block_for_url(Some(url)).is_none()
         && fence_reason(method, url).is_some()
@@ -347,6 +353,19 @@ mod tests {
 
     use super::*;
     use crate::test_support::{FakeBrowser, SCOPE, call, context};
+
+    #[test]
+    fn ref_of_line_reads_the_first_ref_tag() {
+        assert_eq!(
+            [
+                "  - button \"Save\" [ref=r12] *new",
+                "- text without a ref",
+                "- a [ref=r] [ref=r3]",
+            ]
+            .map(ref_of_line),
+            [Some("r12"), None, Some("r3")]
+        );
+    }
 
     // --- ported from ui-crawl.test.ts ---
 

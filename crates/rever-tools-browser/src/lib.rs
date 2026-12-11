@@ -42,6 +42,8 @@ macro_rules! tool {
 pub mod bridge;
 pub mod browser;
 pub mod cdp_eval;
+pub mod explore_ledger;
+pub mod explore_share;
 pub mod gestures;
 pub mod human_input;
 pub mod markdown;
@@ -534,6 +536,8 @@ pub(crate) mod test_support {
         pub actions: Mutex<VecDeque<Value>>,
         /// What the snapshot script's `capture` reports; `None` makes it fail.
         pub capture: Mutex<Option<Value>>,
+        /// What `capture` reports after the next click: the page the click led to.
+        pub click_leads_to: Mutex<Option<Value>>,
         pub url: Mutex<String>,
         pub fail_input: bool,
         /// What `for_tab` hands out, by tab index.
@@ -640,6 +644,11 @@ pub(crate) mod test_support {
                     }
                     if call.starts_with("(\"setRefs\"") {
                         return Ok(json!(0));
+                    }
+                    if call.contains("\"action\":\"click\"")
+                        && let Some(page) = self.click_leads_to.lock().unwrap().take()
+                    {
+                        *self.capture.lock().unwrap() = Some(page);
                     }
                     if let Some(answer) = self.actions.lock().unwrap().pop_front() {
                         return Ok(answer);
