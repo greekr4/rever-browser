@@ -1349,49 +1349,49 @@ mod tests {
 
     #[test]
     fn a_call_is_attributed_to_the_action_running_then_and_otherwise_to_the_page() {
+        let click = |worker: &str, r: &str| json!({"worker":worker,"tool":"browser_click","args":{"ref":r}});
         let text = [
             event("worker_start", 10_000, json!({"worker":"w1"})),
+            event("tool_call", 15_000, click("w1", "r5")),
             event(
                 "tool_call",
-                15_000,
-                json!({"worker":"w1","tool":"browser_click","args":{"ref":"r5"}}),
-            ),
-            event(
-                "tool_call",
-                15_500,
+                17_000,
                 json!({"worker":"w1","tool":"browser_snapshot"}),
             ),
             event(
                 "tool_call",
-                19_000,
+                21_000,
                 json!({"worker":"w1","tool":"browser_type","args":{"ref":"r2","text":"x"}}),
             ),
-            event("worker_start", 17_500, json!({"worker":"w2"})),
-            event(
-                "tool_call",
-                21_000,
-                json!({"worker":"w2","tool":"browser_click","args":{"ref":"r1"}}),
-            ),
+            event("worker_start", 19_500, json!({"worker":"w2"})),
+            event("tool_call", 24_000, click("w2", "r1")),
         ]
         .join("\n");
         let log = read_run_log(&text);
+        let by = |ms: i64| reached_by(&log, Some(BASE + ms));
         assert_eq!(
-            reached_by(&log, Some(BASE + 13_000)).as_deref(),
+            by(13_000).as_deref(),
             Some(r#"w1 browser_click {"ref":"r5"}"#)
         );
         assert_eq!(
-            reached_by(&log, Some(BASE + 16_000)).as_deref(),
+            by(18_000).as_deref(),
             Some(r#"w1 browser_type {"ref":"r2","text":"x"}"#)
         );
-        // Two workers acting at once: the one that started its action later.
+        // Two workers acting at once: the one that opened its action later.
         assert_eq!(
-            reached_by(&log, Some(BASE + 18_000)).as_deref(),
+            by(20_500).as_deref(),
             Some(r#"w2 browser_click {"ref":"r1"}"#)
         );
-        // Inside a call that does not act, before any worker, and with no time: the page's own call.
-        for ms in [15_200, 9_000] {
-            assert_eq!(reached_by(&log, Some(BASE + ms)), None, "{ms}");
+        // Inside a call that does not act, and before any worker: the page's own call.
+        for ms in [15_800, 9_000] {
+            assert_eq!(by(ms), None, "{ms}");
         }
+        // A hit stamped up to a second before an action opened is that action's: a
+        // request log of whole seconds stamps it early.
+        assert_eq!(
+            by(20_700).as_deref(),
+            Some(r#"w2 browser_click {"ref":"r1"}"#)
+        );
         assert_eq!(reached_by(&log, None), None);
     }
 
