@@ -9,6 +9,7 @@
 //! asks for them with a [`ScanAction`] and the app does it.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,7 @@ use rever_tool_profile::risky_tools::own_cli_calls;
 use rever_tools_api::tool::ToolDef;
 use rever_tools_redteam::findings::MachineFinding;
 use rever_ui_kit::i18n::Lang;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::agent::{AgentEvent, AgentSession};
 
@@ -32,10 +33,13 @@ mod lab;
 mod log;
 mod probes;
 mod prompts;
+mod run_log;
 
 pub(crate) use endpoints::{CapturedRequest, ws_candidates};
 pub(crate) use log::short_loc;
 pub(crate) use probes::{ProbeOutcomes, run_probes};
+#[cfg(test)]
+pub(crate) use run_log::Scratch;
 
 use checks::{MACHINE_CHECKS, checklist_for, checklist_keeping};
 use endpoints::{
@@ -287,6 +291,18 @@ impl Job {
     }
 }
 
+/// A worker's name in the scan's log.
+fn worker_name(id: u32) -> String {
+    format!("w{id}")
+}
+
+/// The count an explore worker ends with (`DONE 4`), when it said one.
+fn done_count(text: &str) -> Option<u32> {
+    let rest = &text[text.find("DONE ")? + 5..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
 /// `n` with a comma every three digits, as the log writes token counts.
 fn grouped(n: u64) -> String {
     let digits = n.to_string();
@@ -420,6 +436,12 @@ struct Turn {
     actions: u8,
     /// A usage event with tokens in it arrived for this worker.
     counted: bool,
+    /// The worker's number in the scan's log (`w1`, `w2` and on).
+    id: u32,
+    /// Tokens the worker spent, for the log.
+    tokens: u64,
+    /// `tool_call` events waiting for their result's `url:` line.
+    pending_calls: Vec<Value>,
 }
 
 impl Turn {
@@ -433,6 +455,7 @@ impl Turn {
         url: Option<String>,
         job: Option<Job>,
         limit: Option<Duration>,
+        id: u32,
     ) -> Result<(), String> {
         let mut session = spawn(prompt)?;
         let _ = session.send(prompt);
@@ -449,6 +472,9 @@ impl Turn {
             limit,
             actions: 0,
             counted: false,
+            id,
+            tokens: 0,
+            pending_calls: Vec::new(),
         });
         Ok(())
     }
@@ -607,6 +633,14 @@ pub struct ScanRun {
     footprint: fn() -> Option<u64>,
     /// The pool is holding new explore workers back for memory, logged once per stretch.
     memory_held: bool,
+    /// The scan's JSONL log under `scan-logs/`, once the app opened it.
+    run_log: Option<run_log::RunLog>,
+    /// Workers and phase turns started so far: the last one's number in the log.
+    workers_started: u32,
+    /// Tokens every session of the scan spent, for the log.
+    tokens_total: u64,
+    /// Why the scan went to its report, for the log's `scan_end`.
+    end_why: Option<String>,
 }
 
 /// How the orchestrator spawns sessions: (prompt, label) → a live session.
@@ -669,6 +703,10 @@ impl ScanRun {
             uncounted_noted: false,
             footprint: crate::memory::footprint,
             memory_held: false,
+            run_log: None,
+            workers_started: 0,
+            tokens_total: 0,
+            end_why: None,
         }
     }
 
@@ -785,13 +823,19 @@ impl ScanRun {
     /// Stop the page worker at `url`, as its deadline would: the scan moves on
     /// with what the worker already found.
     pub fn stop_worker(&mut self, url: &str) -> bool {
-        let Some(turn) = self
+        let Some(at) = self
             .pool
-            .iter_mut()
-            .find(|turn| !turn.done && turn.url.as_deref() == Some(url))
+            .iter()
+            .position(|turn| !turn.done && turn.url.as_deref() == Some(url))
         else {
             return false;
         };
+        let id = self.pool[at].id;
+        self.record(
+            "cut",
+            json!({ "worker": worker_name(id), "reason": "user_stop" }),
+        );
+        let turn = &mut self.pool[at];
         turn.session = None;
         turn.failed = Some("사용자가 워커를 중단했다".to_owned());
         turn.stopped = true;
@@ -818,6 +862,7 @@ impl ScanRun {
                 self.unanswered("open tab", Some(format!("{url}: the tab was not opened")));
                 // Without the target's tab an API scan has no page to read links from.
                 if self.phase == Phase::ApiDiscover {
+                    self.end_why = Some("the target's tab did not open".to_owned());
                     self.start_report();
                 }
             }
@@ -928,6 +973,10 @@ impl ScanRun {
             .take(160)
             .collect();
         self.trace(format!("tools unavailable: {detail}"));
+        self.record(
+            "error",
+            json!({ "label": tab, "message": format!("tools unavailable: {detail}") }),
+        );
         self.log(
             LineKind::Error,
             format!(
@@ -954,10 +1003,9 @@ impl ScanRun {
     /// on stderr with the session's own error when it has one.
     fn unanswered(&mut self, phase: &str, failure: Option<String>) {
         self.warnings += 1;
-        self.trace(format!(
-            "warning {phase}: {}",
-            failure.unwrap_or_else(|| "the session gave no usable answer".to_owned())
-        ));
+        let failure = failure.unwrap_or_else(|| "the session gave no usable answer".to_owned());
+        self.trace(format!("warning {phase}: {failure}"));
+        self.record("error", json!({ "phase": phase, "message": failure }));
     }
 
     /// Whether the scan stopped the phase's turn at its time cap. Asked before the
@@ -981,9 +1029,14 @@ impl ScanRun {
     }
 
     fn log(&mut self, kind: LineKind, text: impl Into<String>, tab: Option<String>) {
+        let text = text.into();
+        self.record(
+            "log",
+            json!({ "kind": format!("{kind:?}").to_lowercase(), "text": text, "tab": tab }),
+        );
         self.log.push(ScanLine {
             kind,
-            text: text.into(),
+            text,
             at: self.elapsed_secs(),
             tab,
         });
@@ -1023,6 +1076,28 @@ impl ScanRun {
                             .map(|cmd| format!("$ {}", shell_summary(cmd)))
                             .unwrap_or_else(|| name.clone()),
                     };
+                    // A call whose result never came is written without its url.
+                    self.flush_calls(turn, None);
+                    let worker = worker_name(turn.id);
+                    if calls.is_empty() {
+                        let command = input
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .map(shell_summary);
+                        turn.pending_calls
+                            .push(json!({ "worker": worker, "tool": name, "command": command }));
+                    }
+                    for (tool, args) in &calls {
+                        let field =
+                            |key: &str| args.as_ref().and_then(|args| args.get(key)).cloned();
+                        turn.pending_calls.push(json!({
+                            "worker": worker,
+                            "tool": tool,
+                            "tab": field("tab"),
+                            "ref": field("ref"),
+                            "args": args.as_ref().map(run_log::scrub_args),
+                        }));
+                    }
                     self.log(LineKind::Tool, text, turn.label.clone());
                     // The command only *asks* to record a finding; it is tallied
                     // and shown as a finding when its result confirms the store
@@ -1037,7 +1112,7 @@ impl ScanRun {
                     if self.explore && !turn.done && !turn.counted {
                         if self.holds_fence() {
                             self.stop_for("No token count from the model. The worker stopped");
-                            turn.cut();
+                            self.cut_turn(turn, "fail_closed");
                             continue;
                         }
                         if !std::mem::replace(&mut self.uncounted_noted, true) {
@@ -1061,6 +1136,11 @@ impl ScanRun {
                     }
                 }
                 AgentEvent::ToolResult(_, result) => {
+                    let url = result
+                        .lines()
+                        .find_map(|line| line.strip_prefix("url: "))
+                        .map(str::trim);
+                    self.flush_calls(turn, url);
                     if std::mem::take(&mut turn.outcome.pending_cli) && tools_unreachable(&result) {
                         self.mark_tools_unavailable(&result, turn.label.clone());
                     }
@@ -1080,10 +1160,31 @@ impl ScanRun {
                 AgentEvent::Permission(ask) => (ask.answer)(RequestPermissionResponse {
                     outcome: RequestPermissionOutcome::Cancelled,
                 }),
-                AgentEvent::Usage(usage) if self.explore => self.spend(turn, usage),
-                AgentEvent::Usage(_) => {}
+                AgentEvent::Usage(usage) => {
+                    turn.tokens += usage.total();
+                    self.tokens_total += usage.total();
+                    self.record(
+                        "usage",
+                        json!({
+                            "worker": worker_name(turn.id),
+                            "input": usage.input,
+                            "cache_write": usage.cache_write,
+                            "cache_read": usage.cache_read,
+                            "output": usage.output,
+                            "worker_total": turn.tokens,
+                            "scan_total": self.tokens_total,
+                        }),
+                    );
+                    if self.explore {
+                        self.spend(turn, usage);
+                    }
+                }
                 AgentEvent::Done => turn.done = true,
                 AgentEvent::Failed(error) => {
+                    self.record(
+                        "error",
+                        json!({ "worker": worker_name(turn.id), "message": error }),
+                    );
                     turn.failed = Some(error);
                     turn.done = true;
                 }
@@ -1110,7 +1211,7 @@ impl ScanRun {
                 "{} explore tokens used. The scan stopped",
                 grouped(self.explore_tokens)
             ));
-            turn.cut();
+            self.cut_turn(turn, "scan_tokens");
         } else if let Some((tokens, output)) = page
             && (tokens >= EXPLORE_PAGE_TOKENS || output >= EXPLORE_PAGE_OUTPUT)
         {
@@ -1122,7 +1223,12 @@ impl ScanRun {
                 ),
                 turn.label.clone(),
             );
-            turn.cut();
+            let reason = if tokens >= EXPLORE_PAGE_TOKENS {
+                "page_tokens"
+            } else {
+                "page_output"
+            };
+            self.cut_turn(turn, reason);
         }
     }
 
@@ -1132,6 +1238,7 @@ impl ScanRun {
         let full = (self.footprint)()
             .is_some_and(|bytes| bytes > EXPLORE_MEMORY_FOOTPRINT_CAP_MB * 1024 * 1024);
         if full && !self.memory_held {
+            self.record("cut", json!({ "worker": null, "reason": "memory_gate" }));
             self.log(
                 LineKind::Phase,
                 format!(
@@ -1166,15 +1273,21 @@ impl ScanRun {
             .find_map(|line| line.strip_prefix("url: "))
             .and_then(|url| scope_key(url.trim()))
             .filter(|key| Some(key) != site.as_ref());
-        let why = if let Some(key) = left {
-            format!("Left the site for {key}. The worker stopped")
+        let (why, reason) = if let Some(key) = left {
+            (
+                format!("Left the site for {key}. The worker stopped"),
+                "left_site",
+            )
         } else if turn.actions >= EXPLORE_ACTION_CAP {
-            format!("{EXPLORE_ACTION_CAP} actions taken. The worker stopped")
+            (
+                format!("{EXPLORE_ACTION_CAP} actions taken. The worker stopped"),
+                "action_cap",
+            )
         } else {
             return;
         };
         self.log(LineKind::Phase, why, turn.label.clone());
-        turn.cut();
+        self.cut_turn(turn, reason);
     }
 
     /// Advance the scan one tick. `spawn` creates a CLI session for a prompt;
@@ -1195,6 +1308,10 @@ impl ScanRun {
                 // Also on stderr: a stopped worker is what makes a slow scan
                 // finish, and a headless run has no dialog log to read.
                 eprintln!("[scan] worker stopped at its {secs}s cap");
+                self.record(
+                    "cut",
+                    json!({ "worker": worker_name(turn.id), "reason": "time_cap", "secs": secs }),
+                );
             }
             self.pool.push(turn);
         }
@@ -1202,6 +1319,10 @@ impl ScanRun {
             self.drain_turn(&mut turn);
             if let Some(secs) = turn.enforce_deadline() {
                 eprintln!("[scan] turn stopped at its {secs}s cap");
+                self.record(
+                    "cut",
+                    json!({ "worker": worker_name(turn.id), "reason": "time_cap", "secs": secs }),
+                );
             }
             self.turn = Some(turn);
         }
@@ -1231,8 +1352,23 @@ impl ScanRun {
             ));
         }
         if self.stop && self.phase != Phase::Report {
-            self.pool.clear();
-            self.turn = None;
+            self.end_why = Some(
+                self.stop_why
+                    .clone()
+                    .unwrap_or_else(|| "the user stopped the scan".to_owned()),
+            );
+            let mut turns = std::mem::take(&mut self.pool);
+            turns.extend(self.turn.take());
+            // Dropping a turn kills its session.
+            for mut turn in turns {
+                self.flush_calls(&mut turn, None);
+                if !turn.done {
+                    self.record(
+                        "cut",
+                        json!({ "worker": worker_name(turn.id), "reason": "scan_stopped" }),
+                    );
+                }
+            }
             self.queue.clear();
             match self.stop_why.take() {
                 Some(why) => self.log(LineKind::Phase, why, None),
@@ -1270,6 +1406,7 @@ impl ScanRun {
                 spawn,
                 &auth_prompt(&self.target, &throwaway_user(), &throwaway_pass()),
                 Some(AUTH_DEADLINE),
+                "auth",
             );
             return actions;
         }
@@ -1310,6 +1447,7 @@ impl ScanRun {
                         spawn,
                         &alt_tenant_prompt(&self.origin(), &throwaway_user(), &throwaway_pass()),
                         Some(ALT_TENANT_DEADLINE),
+                        "alt_tenant",
                     );
                     self.phase = Phase::AltTenant;
                 } else {
@@ -1379,6 +1517,8 @@ impl ScanRun {
                     && self.queue.is_empty()
                     && self.api_settled(Instant::now(), calls)
                 {
+                    self.end_why =
+                        Some("every page was done and the traffic went quiet".to_owned());
                     self.start_report();
                 }
             }
@@ -1404,7 +1544,12 @@ impl ScanRun {
                     if self.intensity == "full" && self.aggressive {
                         self.log(LineKind::Phase, "Escalation: proving impact", None);
                         self.trace("phase escalate");
-                        self.start_turn(spawn, &escalate_prompt(), Some(ESCALATE_DEADLINE));
+                        self.start_turn(
+                            spawn,
+                            &escalate_prompt(),
+                            Some(ESCALATE_DEADLINE),
+                            "escalate",
+                        );
                         self.phase = Phase::Escalate;
                     } else {
                         self.start_report();
@@ -1432,11 +1577,12 @@ impl ScanRun {
     /// look at its page gets another worker, and the pool then runs narrower.
     fn reap_pool(&mut self) {
         let mut keep = Vec::new();
-        for turn in std::mem::take(&mut self.pool) {
+        for mut turn in std::mem::take(&mut self.pool) {
             if !turn.done {
                 keep.push(turn);
                 continue;
             }
+            self.flush_calls(&mut turn, None);
             let label = turn.label.clone();
             let failed = turn.failed.clone();
             let again = turn
@@ -1468,6 +1614,28 @@ impl ScanRun {
                     }
                 }
             }
+            let result = if turn.stopped {
+                "stopped"
+            } else if failed.is_none() {
+                "done"
+            } else if again.is_some() {
+                "retry"
+            } else {
+                "failed"
+            };
+            self.record(
+                "worker_end",
+                json!({
+                    "worker": worker_name(turn.id),
+                    "page": turn.url,
+                    "result": result,
+                    "error": failed,
+                    "findings": turn.outcome.finding_adds,
+                    "endpoints": done_count(&turn.outcome.final_text),
+                    "actions": turn.actions,
+                    "tokens": turn.tokens,
+                }),
+            );
             self.findings += turn.outcome.finding_adds;
             // The calls the last action set off get their quiet seconds too.
             if let Some(quiet) = self.quiet.as_mut() {
@@ -1582,6 +1750,15 @@ impl ScanRun {
                 Some(url.clone())
             };
             let prompt = self.with_cards(prompt);
+            let mission = if self.phase == Phase::ProbeWorkers {
+                "probe"
+            } else if self.explore {
+                "explore"
+            } else {
+                "page"
+            };
+            let page = job.url.clone();
+            let id = self.begin_worker(mission, &page, label.as_deref());
             match Turn::spawn_into(
                 &mut self.pool,
                 spawn,
@@ -1590,6 +1767,7 @@ impl ScanRun {
                 owned_tab.clone(),
                 Some(job),
                 limit,
+                id,
             ) {
                 Ok(()) => {
                     self.trace(format!(
@@ -1602,6 +1780,7 @@ impl ScanRun {
                 }
                 Err(error) => {
                     eprintln!("[scan] worker spawn failed: {error}");
+                    self.spawn_failed(id, &error);
                     self.log(LineKind::Error, error, label);
                     if let Some(url) = &owned_tab {
                         self.mark_tile(url, TabStatus::Failed, 0);
@@ -1727,6 +1906,7 @@ impl ScanRun {
             spawn,
             &discovery_prompt(&self.target, &scope_host, self.pages),
             Some(DISCOVERY_DEADLINE),
+            "discovery",
         );
         self.phase = Phase::Discovery;
     }
@@ -1836,6 +2016,7 @@ impl ScanRun {
                 .unwrap_or_else(|_| self.target.clone());
             let site = scope_key(&self.target).unwrap_or_default();
             let prompt = self.with_cards(path_probe_prompt(&origin, &site));
+            let id = self.begin_worker("path_sweep", &origin, Some("scan"));
             if let Err(error) = Turn::spawn_into(
                 &mut self.pool,
                 spawn,
@@ -1844,7 +2025,9 @@ impl ScanRun {
                 None,
                 None,
                 Some(PROBE_DEADLINE),
+                id,
             ) {
+                self.spawn_failed(id, &error);
                 self.log(LineKind::Error, error, None);
             }
         }
@@ -1902,8 +2085,16 @@ impl ScanRun {
 
     /// `limit` is how long the turn may run before the scan stops it, as it stops
     /// a worker; `None` for the phases that cannot be skipped.
-    fn start_turn(&mut self, spawn: &mut Spawner, prompt: &str, limit: Option<Duration>) {
+    fn start_turn(
+        &mut self,
+        spawn: &mut Spawner,
+        prompt: &str,
+        limit: Option<Duration>,
+        mission: &str,
+    ) {
         let prompt = self.with_cards(prompt);
+        let target = self.target.clone();
+        let id = self.begin_worker(mission, &target, None);
         match spawn(&prompt) {
             Ok(session) => {
                 let mut turn = Turn {
@@ -1919,6 +2110,9 @@ impl ScanRun {
                     stopped: false,
                     actions: 0,
                     counted: false,
+                    id,
+                    tokens: 0,
+                    pending_calls: Vec::new(),
                 };
                 if let Some(session) = turn.session.as_mut() {
                     let _ = session.send(&prompt);
@@ -1927,6 +2121,7 @@ impl ScanRun {
             }
             Err(error) => {
                 eprintln!("[scan] turn spawn failed: {error}");
+                self.spawn_failed(id, &error);
                 self.log(LineKind::Error, error, None);
                 self.phase = Phase::Failed("could not start a session".into());
                 self.trace("failed could not start a session");
@@ -1935,13 +2130,173 @@ impl ScanRun {
     }
 
     fn take_turn_text(&mut self) -> String {
-        self.turn
-            .take()
-            .map(|turn| {
-                self.findings += turn.outcome.finding_adds;
-                turn.outcome.final_text
+        let Some(mut turn) = self.turn.take() else {
+            return String::new();
+        };
+        self.flush_calls(&mut turn, None);
+        let result = if turn.stopped {
+            "stopped"
+        } else if turn.failed.is_some() {
+            "failed"
+        } else {
+            "done"
+        };
+        self.record(
+            "worker_end",
+            json!({
+                "worker": worker_name(turn.id),
+                "result": result,
+                "error": turn.failed,
+                "findings": turn.outcome.finding_adds,
+                "tokens": turn.tokens,
+            }),
+        );
+        self.findings += turn.outcome.finding_adds;
+        turn.outcome.final_text
+    }
+
+    /// Open the scan's log in `dir` (the data folder's `scan-logs`) and write its
+    /// `scan_start`. `model` names the agent and model the sessions run on. A folder
+    /// that cannot be written leaves the scan without a log.
+    pub fn open_run_log(&mut self, dir: &Path, model: &str) {
+        let purpose = match self.purpose {
+            ScanPurpose::RedTeam => "redteam",
+            ScanPurpose::ApiScan => "apiscan",
+        };
+        match run_log::RunLog::create(dir, purpose, &self.target, crate::app::now_ms()) {
+            Ok(log) => self.run_log = Some(log),
+            Err(error) => {
+                eprintln!("[scan] the scan log was not opened: {error}");
+                return;
+            }
+        }
+        let parallel = if self.explore {
+            self.parallel.min(EXPLORE_PARALLEL)
+        } else {
+            self.parallel
+        };
+        let worker_secs = if self.explore {
+            EXPLORE_DEADLINE
+        } else {
+            WORKER_DEADLINE
+        };
+        let budget = if self.explore {
+            json!({
+                "pages": EXPLORE_PAGES,
+                "page_tokens": EXPLORE_PAGE_TOKENS,
+                "page_output": EXPLORE_PAGE_OUTPUT,
+                "scan_tokens": EXPLORE_SCAN_TOKENS,
+                "scan_secs": EXPLORE_SCAN_TIME.as_secs(),
+                "worker_secs": worker_secs.as_secs(),
+                "actions": EXPLORE_ACTION_CAP,
+                "memory_mb": EXPLORE_MEMORY_FOOTPRINT_CAP_MB,
             })
-            .unwrap_or_default()
+        } else {
+            json!({
+                "worker_secs": worker_secs.as_secs(),
+                "probe_secs": PROBE_DEADLINE.as_secs(),
+            })
+        };
+        self.record(
+            "scan_start",
+            json!({
+                "purpose": purpose,
+                "target": self.target,
+                "pages": self.pages,
+                "intensity": self.intensity,
+                "explore": self.explore,
+                "model": model,
+                "parallel": parallel,
+                "budget": budget,
+            }),
+        );
+    }
+
+    /// End the scan's log: a panel line with its path, then `scan_end`. `summaries`
+    /// is how many endpoints the report summarized. The path, when there was a log.
+    pub fn close_run_log(&mut self, summaries: usize) -> Option<PathBuf> {
+        let path = self.run_log.as_ref()?.path().to_owned();
+        self.log(
+            LineKind::Phase,
+            format!("Scan log saved to {}", path.display()),
+            None,
+        );
+        let reason = match &self.phase {
+            Phase::Failed(error) => format!("failed: {error}"),
+            _ => self
+                .end_why
+                .clone()
+                .unwrap_or_else(|| "finished".to_owned()),
+        };
+        let pages_done = self
+            .tabs
+            .iter()
+            .filter(|tile| tile.status == TabStatus::Done)
+            .count();
+        self.record(
+            "scan_end",
+            json!({
+                "reason": reason,
+                "secs": self.started.elapsed().as_secs(),
+                "pages_opened": self.opened.len(),
+                "pages_done": pages_done,
+                "endpoints": self.site_endpoints(),
+                "summaries": summaries,
+                "findings": self.findings,
+                "warnings": self.warnings,
+                "tokens": self.tokens_total,
+            }),
+        );
+        self.run_log = None;
+        Some(path)
+    }
+
+    /// Append one event to the scan's log, when it has one.
+    fn record(&mut self, event: &str, fields: Value) {
+        let at = self.started.elapsed().as_secs_f64();
+        if let Some(log) = self.run_log.as_mut() {
+            log.write(crate::app::now_ms(), at, event, fields);
+        }
+    }
+
+    /// Number the next session and log its `worker_start`: its `mission` (explore,
+    /// page, probe, path_sweep or a phase) and the `page` it works on.
+    fn begin_worker(&mut self, mission: &str, page: &str, label: Option<&str>) -> u32 {
+        self.workers_started += 1;
+        let id = self.workers_started;
+        self.record(
+            "worker_start",
+            json!({ "worker": worker_name(id), "mission": mission, "page": page, "label": label }),
+        );
+        id
+    }
+
+    /// A session that never started: its error and its end.
+    fn spawn_failed(&mut self, id: u32, error: &str) {
+        let worker = worker_name(id);
+        self.record("error", json!({ "worker": worker, "message": error }));
+        self.record(
+            "worker_end",
+            json!({ "worker": worker, "result": "spawn_failed" }),
+        );
+    }
+
+    /// Write `turn`'s waiting `tool_call` events with `result_url`, the `url:` line of
+    /// the result that answered them (`None` when it had none or never came).
+    fn flush_calls(&mut self, turn: &mut Turn, result_url: Option<&str>) {
+        for mut call in std::mem::take(&mut turn.pending_calls) {
+            call["result_url"] = json!(result_url);
+            self.record("tool_call", call);
+        }
+    }
+
+    /// End `turn` because the scan says so, with the `reason` in the log.
+    fn cut_turn(&mut self, turn: &mut Turn, reason: &str) {
+        self.record(
+            "cut",
+            json!({ "worker": worker_name(turn.id), "reason": reason }),
+        );
+        turn.cut();
     }
 }
 
@@ -3919,6 +4274,9 @@ mod tests {
             stopped: false,
             actions: 0,
             counted: false,
+            id: 0,
+            tokens: 0,
+            pending_calls: Vec::new(),
         }
     }
 
@@ -4607,6 +4965,9 @@ mod api_scan_tests {
                 limit: Some(EXPLORE_DEADLINE),
                 actions: 0,
                 counted: false,
+                id: 1,
+                tokens: 0,
+                pending_calls: Vec::new(),
             };
             turn.label = Some(short_tag(url));
             turn
@@ -4792,6 +5153,147 @@ mod api_scan_tests {
                     .iter()
                     .any(|line| line.text.contains("example.com"))
             );
+        }
+
+        /// The events of a scan log, in order.
+        fn events(path: &std::path::Path) -> Vec<Value> {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        #[test]
+        fn a_run_writes_its_story_to_the_scan_log() {
+            let dir = Scratch::new("run");
+            let mut scan = ScanRun::api_scan(LAB, 8);
+            scan.set_explore(true);
+            scan.footprint = || None;
+            scan.open_run_log(dir.path(), "ClaudeCode test-model");
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(LAB, Some(0));
+            pump(&mut scan, &mut spawned);
+            scan.set_links("");
+            // The first pump enters the workers phase. The second tries a worker, which
+            // cannot start in a test.
+            pump(&mut scan, &mut spawned);
+            pump(&mut scan, &mut spawned);
+            let mut turn = live_turn(LAB);
+            turn.id = 9;
+            scan.apply_events(&mut turn, action("browser_click", LAB));
+            scan.apply_events(
+                &mut turn,
+                vec![AgentEvent::ToolCall(
+                    "Bash".to_owned(),
+                    json!({ "command": "revb call replay_request '{\"requestId\":\"r9\",\"headers\":{\"Cookie\":\"sid=cookie-secret-9\"}}'" }),
+                )],
+            );
+            scan.apply_events(
+                &mut turn,
+                action("browser_click", "https://pay.example.com/x"),
+            );
+            scan.pool.push(turn);
+            pump(&mut scan, &mut spawned);
+            scan.stop();
+            pump(&mut scan, &mut spawned);
+            assert_eq!(
+                pump(&mut scan, &mut spawned),
+                vec![ScanAction::ExportReport]
+            );
+            scan.set_report(Ok(String::new()));
+            let path = scan.close_run_log(0).expect("the scan had a log");
+
+            let written = events(&path);
+            let kinds: Vec<&str> = written
+                .iter()
+                .map(|line| line["event"].as_str().unwrap())
+                .collect();
+            for kind in [
+                "scan_start",
+                "worker_start",
+                "tool_call",
+                "usage",
+                "cut",
+                "error",
+                "worker_end",
+                "log",
+                "scan_end",
+            ] {
+                assert!(kinds.contains(&kind), "no {kind} in {kinds:?}");
+            }
+            assert_eq!(kinds.first(), Some(&"scan_start"));
+            assert_eq!(kinds.last(), Some(&"scan_end"));
+            let first = |kind: &str| {
+                written
+                    .iter()
+                    .find(|line| line["event"] == kind)
+                    .unwrap()
+                    .clone()
+            };
+            let start = first("scan_start");
+            assert_eq!(
+                (&start["purpose"], &start["model"], &start["parallel"]),
+                (
+                    &json!("apiscan"),
+                    &json!("ClaudeCode test-model"),
+                    &json!(3)
+                )
+            );
+            assert_eq!(start["budget"]["page_tokens"], EXPLORE_PAGE_TOKENS);
+            let worker = first("worker_start");
+            assert_eq!(
+                (&worker["mission"], &worker["page"]),
+                (&json!("explore"), &json!(LAB))
+            );
+            let call = first("tool_call");
+            assert_eq!(
+                (
+                    &call["tool"],
+                    &call["tab"],
+                    &call["ref"],
+                    &call["result_url"]
+                ),
+                (
+                    &json!("browser_click"),
+                    &json!(0),
+                    &json!("r1"),
+                    &json!(LAB)
+                )
+            );
+            let replay = written
+                .iter()
+                .find(|line| line["tool"] == "replay_request")
+                .unwrap();
+            assert_eq!(replay["result_url"], Value::Null);
+            assert_eq!(first("cut")["reason"], "left_site");
+            assert_eq!(first("usage")["worker_total"], 1_050);
+            let ended = written
+                .iter()
+                .find(|line| line["event"] == "worker_end" && line["worker"] == "w9")
+                .unwrap();
+            assert_eq!(ended["result"], "stopped");
+            let end = first("scan_end");
+            assert_eq!(
+                (&end["reason"], &end["summaries"]),
+                (&json!("the user stopped the scan"), &json!(0))
+            );
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("cookie-secret-9"), "{text}");
+            assert!(
+                scan.log
+                    .last()
+                    .is_some_and(|line| line.text.starts_with("Scan log saved to "))
+            );
+        }
+
+        #[test]
+        fn a_scan_without_a_log_writes_nothing() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            scan.apply_events(&mut turn, action("browser_click", LAB));
+            assert_eq!(scan.close_run_log(0), None);
         }
 
         #[test]

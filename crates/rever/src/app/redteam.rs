@@ -279,14 +279,27 @@ impl Browser {
 
     /// Show the new scan in the dialog and pump it once a second until it ends.
     fn run_scan(&mut self, cx: &mut Context<Self>) {
-        // The scan's map counts from here: a page loaded before it is not this scan's.
+        let model = match &self.redteam_model {
+            Some((id, _)) => format!("{:?} {id}", self.redteam_agent),
+            None => format!("{:?} default", self.redteam_agent),
+        };
         if let Some(scan) = self.scan.as_mut() {
-            let traffic = self
-                .stores
-                .traffic
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            scan.endpoints.skip_present(&traffic);
+            // The scan's map counts from here: a page loaded before it is not this scan's.
+            {
+                let traffic = self
+                    .stores
+                    .traffic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                scan.endpoints.skip_present(&traffic);
+            }
+            let model = if scan.purpose() == ScanPurpose::ApiScan && !scan.explores() {
+                "none".to_owned()
+            } else {
+                model
+            };
+            // An agent reads this one after the scan to find out what went wrong.
+            scan.open_run_log(&data_dir().join("scan-logs"), &model);
         }
         self.redteam_running = true;
         self.redteam_log_open = true;
@@ -385,6 +398,15 @@ impl Browser {
     /// The finished scan's HTML report: the endpoints it saw joined with the Client
     /// shelf, and the findings of its site. No model call.
     fn scan_html(&self, scan: &crate::scan::ScanRun, cx: &Context<Self>) -> String {
+        rever_scan_report::render(&self.scan_report_input(scan, cx))
+    }
+
+    /// What [`Self::scan_html`] renders.
+    fn scan_report_input(
+        &self,
+        scan: &crate::scan::ScanRun,
+        cx: &Context<Self>,
+    ) -> rever_scan_report::ReportInput {
         use rever_scope::findings_scope::{filter_by_origin, resolve_export_scope};
         let target = scan.target();
         if scan.purpose() == ScanPurpose::ApiScan {
@@ -397,13 +419,13 @@ impl Browser {
                 now_ms(),
             );
             meta.intensity = "Read only".to_owned();
-            return rever_scan_report::render(&crate::scan_report::api_report_input(
+            return crate::scan_report::api_report_input(
                 meta,
                 target,
                 &crate::scan_report::api_seen(scan.endpoints.sorted(), scan.since_ms),
                 &self.api_shelf(scan, cx),
                 self.scan_mcp.clone(),
-            ));
+            );
         }
         let scope = resolve_export_scope(Some(target), None, false).scope;
         let findings = filter_by_origin(
@@ -419,15 +441,14 @@ impl Browser {
             scan.fenced(),
             now_ms(),
         );
-        let input = crate::scan_report::report_input(
+        crate::scan_report::report_input(
             meta,
             target,
             &scan.endpoints.sorted(),
             self.stores.client.read(cx).shelf().sites(),
             findings,
             scan.report.clone(),
-        );
-        rever_scan_report::render(&input)
+        )
     }
 
     /// `--ui-shot`: a finished scan of the seeded `api.shop.test` traffic with two
@@ -599,7 +620,14 @@ impl Browser {
             };
             actions.extend(scan.set_report(report));
             // Built at every scan end, findings or not: the owner reads this one.
-            scan.html = self.scan_html(&scan, cx);
+            let input = self.scan_report_input(&scan, cx);
+            scan.html = rever_scan_report::render(&input);
+            let summaries = input
+                .endpoints
+                .iter()
+                .filter(|row| row.summary.is_some())
+                .count();
+            scan.close_run_log(summaries);
         }
         for action in actions {
             match action {
