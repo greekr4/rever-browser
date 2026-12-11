@@ -110,6 +110,9 @@ const EXPLORE_PAGE_OUTPUT: u64 = 30_000;
 const EXPLORE_SCAN_TOKENS: u64 = 3_000_000;
 /// How long one scan may explore, counted from its first queued page.
 const EXPLORE_SCAN_TIME: Duration = Duration::from_secs(10 * 60);
+/// No new explore worker starts while the app's memory footprint is above this.
+/// Measured on one tab of a debug build; tunable (the owner may change it).
+const EXPLORE_MEMORY_FOOTPRINT_CAP_MB: u64 = 2_500;
 /// The only tools an explore worker may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
 pub const EXPLORE_TOOLS: &[&str] = &[
     "browser_snapshot",
@@ -596,6 +599,12 @@ pub struct ScanRun {
     explore_since: Option<Instant>,
     /// Why the scan stopped itself. `None` is the user's stop.
     stop_why: Option<String>,
+    /// A lab scan logged once that the model gives no token count.
+    uncounted_noted: bool,
+    /// The app's memory footprint in bytes ([`crate::memory::footprint`]; a test sets its own).
+    footprint: fn() -> Option<u64>,
+    /// The pool is holding new explore workers back for memory, logged once per stretch.
+    memory_held: bool,
 }
 
 /// How the orchestrator spawns sessions: (prompt, label) → a live session.
@@ -655,6 +664,9 @@ impl ScanRun {
             explore_tokens: 0,
             explore_since: None,
             stop_why: None,
+            uncounted_noted: false,
+            footprint: crate::memory::footprint,
+            memory_held: false,
         }
     }
 
@@ -1018,11 +1030,21 @@ impl ScanRun {
                     // persisted nothing yet still bumped the count.
                     turn.outcome.pending_cli = !calls.is_empty();
                     // The model answered, so its call was counted before this: no
-                    // count means the caps cannot see the spend. Stop, not run blind.
+                    // count means the caps cannot see the spend. A public target
+                    // stops rather than run blind. A lab target only says so.
                     if self.explore && !turn.done && !turn.counted {
-                        self.stop_for("No token count from the model. The worker stopped");
-                        turn.cut();
-                        continue;
+                        if self.holds_fence() {
+                            self.stop_for("No token count from the model. The worker stopped");
+                            turn.cut();
+                            continue;
+                        }
+                        if !std::mem::replace(&mut self.uncounted_noted, true) {
+                            self.log(
+                                LineKind::Phase,
+                                "No token count from the model. The token caps cannot see this lab scan",
+                                turn.label.clone(),
+                            );
+                        }
                     }
                     if self.explore {
                         let acts = calls
@@ -1100,6 +1122,25 @@ impl ScanRun {
             );
             turn.cut();
         }
+    }
+
+    /// Whether the app's footprint is above [`EXPLORE_MEMORY_FOOTPRINT_CAP_MB`]. The
+    /// workers already running go on. An unknown footprint does not hold anything.
+    fn memory_full(&mut self) -> bool {
+        let full = (self.footprint)()
+            .is_some_and(|bytes| bytes > EXPLORE_MEMORY_FOOTPRINT_CAP_MB * 1024 * 1024);
+        if full && !self.memory_held {
+            self.log(
+                LineKind::Phase,
+                format!(
+                    "Memory above {}MB. No new explore worker until it drops",
+                    grouped(EXPLORE_MEMORY_FOOTPRINT_CAP_MB)
+                ),
+                None,
+            );
+        }
+        self.memory_held = full;
+        full
     }
 
     /// Stop the scan on its own account: `why` is logged and the next pump writes the report.
@@ -1477,6 +1518,9 @@ impl ScanRun {
             self.parallel
         };
         while self.pool.len() < parallel {
+            if self.explore && self.memory_full() {
+                break;
+            }
             // A page worker starts once the app opened its tab, so it can be told the index.
             let ready =
                 |job: &Job| self.phase != Phase::Workers || self.tab_of.contains_key(&job.url);
@@ -4747,9 +4791,36 @@ mod api_scan_tests {
             scan.log.iter().any(|line| line.text.contains(text))
         }
 
+        /// [`exploring`] as if its target were public. 3b opens these for real.
+        fn exploring_public() -> ScanRun {
+            let mut scan = ScanRun::api_scan(TARGET, 8);
+            scan.explore = true;
+            scan
+        }
+
+        #[test]
+        fn a_lab_scan_without_a_token_count_logs_once_and_goes_on() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            for _ in 0..2 {
+                let mut call = action("browser_click", LAB);
+                call.remove(0);
+                scan.apply_events(&mut turn, call);
+            }
+            let notes = scan
+                .log
+                .iter()
+                .filter(|line| line.text.contains("No token count"))
+                .count();
+            assert_eq!(
+                (turn.done, scan.stop, turn.actions, notes),
+                (false, false, 2, 1)
+            );
+        }
+
         #[test]
         fn a_tool_call_without_a_token_count_stops_the_scan() {
-            let mut scan = exploring(8);
+            let mut scan = exploring_public();
             let mut turn = live_turn(LAB);
             let mut call = action("browser_click", LAB);
             call.remove(0);
@@ -4763,7 +4834,7 @@ mod api_scan_tests {
 
         #[test]
         fn a_count_of_zero_is_no_count() {
-            let mut scan = exploring(8);
+            let mut scan = exploring_public();
             let mut turn = live_turn(LAB);
             let mut call = action("browser_click", LAB);
             call[0] = usage(0, 0);
@@ -4867,6 +4938,22 @@ mod api_scan_tests {
             assert!(ScanRun::api_scan(LAB, 8).keeps_explore_opt_in());
             assert!(!ScanRun::api_scan(TARGET, 8).keeps_explore_opt_in());
             assert!(ScanRun::new(TARGET, 8, "readonly").keeps_explore_opt_in());
+        }
+
+        #[test]
+        fn no_new_explore_worker_starts_above_the_memory_cap() {
+            let starts = |footprint: fn() -> Option<u64>| {
+                let mut scan = exploring(8);
+                scan.footprint = footprint;
+                scan.set_links("");
+                let mut spawned = 0;
+                pump(&mut scan, &mut spawned);
+                pump(&mut scan, &mut spawned);
+                spawned
+            };
+            let above = || Some((EXPLORE_MEMORY_FOOTPRINT_CAP_MB + 1) * 1024 * 1024);
+            let below = || Some((EXPLORE_MEMORY_FOOTPRINT_CAP_MB - 1) * 1024 * 1024);
+            assert_eq!((starts(above), starts(below)), (0, 1));
         }
 
         #[test]
