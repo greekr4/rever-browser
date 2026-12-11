@@ -438,6 +438,8 @@ struct Turn {
     id: u32,
     /// Tokens the worker spent, for the log.
     tokens: u64,
+    /// `tool_call` events waiting for their result's `url:` line.
+    pending_calls: Vec<Value>,
 }
 
 impl Turn {
@@ -470,6 +472,7 @@ impl Turn {
             counted: false,
             id,
             tokens: 0,
+            pending_calls: Vec::new(),
         });
         Ok(())
     }
@@ -1071,23 +1074,27 @@ impl ScanRun {
                             .map(|cmd| format!("$ {}", shell_summary(cmd)))
                             .unwrap_or_else(|| name.clone()),
                     };
+                    // A call whose result never came is written without its url.
+                    self.flush_calls(turn, None);
                     let worker = worker_name(turn.id);
                     if calls.is_empty() {
                         let command = input
                             .get("command")
                             .and_then(Value::as_str)
                             .map(shell_summary);
-                        self.record(
-                            "tool_call",
-                            json!({ "worker": worker, "tool": name, "command": command }),
-                        );
+                        turn.pending_calls
+                            .push(json!({ "worker": worker, "tool": name, "command": command }));
                     }
                     for (tool, args) in &calls {
-                        let args = args.as_ref().map(run_log::scrub_args);
-                        self.record(
-                            "tool_call",
-                            json!({ "worker": worker, "tool": tool, "args": args }),
-                        );
+                        let field =
+                            |key: &str| args.as_ref().and_then(|args| args.get(key)).cloned();
+                        turn.pending_calls.push(json!({
+                            "worker": worker,
+                            "tool": tool,
+                            "tab": field("tab"),
+                            "ref": field("ref"),
+                            "args": args.as_ref().map(run_log::scrub_args),
+                        }));
                     }
                     self.log(LineKind::Tool, text, turn.label.clone());
                     // The command only *asks* to record a finding; it is tallied
@@ -1127,6 +1134,11 @@ impl ScanRun {
                     }
                 }
                 AgentEvent::ToolResult(_, result) => {
+                    let url = result
+                        .lines()
+                        .find_map(|line| line.strip_prefix("url: "))
+                        .map(str::trim);
+                    self.flush_calls(turn, url);
                     if std::mem::take(&mut turn.outcome.pending_cli) && tools_unreachable(&result) {
                         self.mark_tools_unavailable(&result, turn.label.clone());
                     }
@@ -1343,21 +1355,18 @@ impl ScanRun {
                     .clone()
                     .unwrap_or_else(|| "the user stopped the scan".to_owned()),
             );
-            let live: Vec<u32> = self
-                .pool
-                .iter()
-                .chain(self.turn.as_ref())
-                .filter(|turn| !turn.done)
-                .map(|turn| turn.id)
-                .collect();
-            for id in live {
-                self.record(
-                    "cut",
-                    json!({ "worker": worker_name(id), "reason": "scan_stopped" }),
-                );
+            let mut turns = std::mem::take(&mut self.pool);
+            turns.extend(self.turn.take());
+            // Dropping a turn kills its session.
+            for mut turn in turns {
+                self.flush_calls(&mut turn, None);
+                if !turn.done {
+                    self.record(
+                        "cut",
+                        json!({ "worker": worker_name(turn.id), "reason": "scan_stopped" }),
+                    );
+                }
             }
-            self.pool.clear();
-            self.turn = None;
             self.queue.clear();
             match self.stop_why.take() {
                 Some(why) => self.log(LineKind::Phase, why, None),
@@ -1566,11 +1575,12 @@ impl ScanRun {
     /// look at its page gets another worker, and the pool then runs narrower.
     fn reap_pool(&mut self) {
         let mut keep = Vec::new();
-        for turn in std::mem::take(&mut self.pool) {
+        for mut turn in std::mem::take(&mut self.pool) {
             if !turn.done {
                 keep.push(turn);
                 continue;
             }
+            self.flush_calls(&mut turn, None);
             let label = turn.label.clone();
             let failed = turn.failed.clone();
             let again = turn
@@ -2100,6 +2110,7 @@ impl ScanRun {
                     counted: false,
                     id,
                     tokens: 0,
+                    pending_calls: Vec::new(),
                 };
                 if let Some(session) = turn.session.as_mut() {
                     let _ = session.send(&prompt);
@@ -2117,9 +2128,10 @@ impl ScanRun {
     }
 
     fn take_turn_text(&mut self) -> String {
-        let Some(turn) = self.turn.take() else {
+        let Some(mut turn) = self.turn.take() else {
             return String::new();
         };
+        self.flush_calls(&mut turn, None);
         let result = if turn.stopped {
             "stopped"
         } else if turn.failed.is_some() {
@@ -2265,6 +2277,15 @@ impl ScanRun {
             "worker_end",
             json!({ "worker": worker, "result": "spawn_failed" }),
         );
+    }
+
+    /// Write `turn`'s waiting `tool_call` events with `result_url`, the `url:` line of
+    /// the result that answered them (`None` when it had none or never came).
+    fn flush_calls(&mut self, turn: &mut Turn, result_url: Option<&str>) {
+        for mut call in std::mem::take(&mut turn.pending_calls) {
+            call["result_url"] = json!(result_url);
+            self.record("tool_call", call);
+        }
     }
 
     /// End `turn` because the scan says so, with the `reason` in the log.
@@ -4238,6 +4259,7 @@ mod tests {
             counted: false,
             id: 0,
             tokens: 0,
+            pending_calls: Vec::new(),
         }
     }
 
@@ -4915,6 +4937,7 @@ mod api_scan_tests {
                 counted: false,
                 id: 1,
                 tokens: 0,
+                pending_calls: Vec::new(),
             };
             turn.label = Some(short_tag(url));
             turn
@@ -5194,6 +5217,26 @@ mod api_scan_tests {
                 (&worker["mission"], &worker["page"]),
                 (&json!("explore"), &json!(LAB))
             );
+            let call = first("tool_call");
+            assert_eq!(
+                (
+                    &call["tool"],
+                    &call["tab"],
+                    &call["ref"],
+                    &call["result_url"]
+                ),
+                (
+                    &json!("browser_click"),
+                    &json!(0),
+                    &json!("r1"),
+                    &json!(LAB)
+                )
+            );
+            let replay = written
+                .iter()
+                .find(|line| line["tool"] == "replay_request")
+                .unwrap();
+            assert_eq!(replay["result_url"], Value::Null);
             assert_eq!(first("cut")["reason"], "left_site");
             assert_eq!(first("usage")["worker_total"], 1_050);
             let ended = written
