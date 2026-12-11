@@ -241,6 +241,9 @@ pub fn check<S: Site>(text: &str) -> Result<(), Vec<String>> {
         if endpoint.note.trim().is_empty() {
             say("note says nothing".to_owned());
         }
+        if endpoint.danger && endpoint.auth == "none" {
+            say("a dangerous call has to sit behind a sign in".to_owned());
+        }
         for pattern in &endpoint.patterns {
             if !catalog.contains(pattern) {
                 say(format!("pattern {pattern} is not in PATTERNS.md"));

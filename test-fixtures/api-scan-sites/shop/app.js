@@ -28,7 +28,11 @@ const post = (path, body, headers) => api(path, { method: 'POST', body: JSON.str
 const remove = (path) => api(path, { method: 'DELETE' });
 // An idempotency key is fresh for every logical call.
 const newKey = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
-const query = (fields) => new URLSearchParams(Object.entries(fields).filter(([, value]) => value));
+// The query of a call with its `?`. Empty when there is nothing to ask for.
+const query = (fields) => {
+  const text = new URLSearchParams(Object.entries(fields).filter(([, value]) => value)).toString();
+  return text ? `?${text}` : '';
+};
 
 // Pages of the shop. A link pushes a path and a page renders itself.
 const pages = [
@@ -54,6 +58,9 @@ function go(path) {
   history.pushState(null, '', path);
   return route();
 }
+
+// The back and forward buttons change the path too.
+window.addEventListener('popstate', route);
 
 // Catalog: a page of products at a time. The next page loads when the list nears its end.
 const categories = [['', 'All'], ['kitchen', 'Kitchen'], ['living', 'Living room'], ['office', 'Office']];
@@ -95,7 +102,7 @@ async function loadPage() {
   if (catalog.busy || catalog.done) return;
   catalog.busy = true;
   try {
-    const page = await api(`/api/products?${query({ category: catalog.category, sort: catalog.sort === 'popular' ? '' : catalog.sort, cursor: catalog.cursor, limit: '8' })}`);
+    const page = await api(`/api/products${query({ category: catalog.category, sort: catalog.sort === 'popular' ? '' : catalog.sort, cursor: catalog.cursor, limit: '8' })}`);
     catalog.cursor = page.next;
     catalog.done = !page.next;
     $('#results').insertAdjacentHTML('beforeend', page.products.map(card).join(''));
@@ -164,7 +171,7 @@ async function showSuggestions(text, signal) {
 }
 
 async function runSearch(text, signal) {
-  const page = await api(`/api/search?${query({ q: text })}`, { signal });
+  const page = await api(`/api/search${query({ q: text })}`, { signal });
   search.query = text;
   search.cursor = page.next;
   render(`<h1>Results for "${text}"</h1>
@@ -175,7 +182,7 @@ async function runSearch(text, signal) {
 }
 
 async function moreResults() {
-  const page = await api(`/api/search?${query({ q: search.query, cursor: search.cursor })}`);
+  const page = await api(`/api/search${query({ q: search.query, cursor: search.cursor })}`);
   search.cursor = page.next;
   $('#results').insertAdjacentHTML('beforeend', page.products.map(card).join(''));
   $('#more-results').hidden = !search.cursor;
@@ -210,11 +217,21 @@ async function showProduct(sku) {
   showStock([sku]);
   $('#add').addEventListener('click', () => addToCart(sku, Number($('#qty').value)));
   $('#wish').addEventListener('click', () => toggleWish(sku));
+  const form = $('#review-form');
+  if (form) form.addEventListener('submit', (event) => postReview(event, sku));
   await moreReviews(sku);
 }
 
+async function postReview(event, sku) {
+  event.preventDefault();
+  const form = new FormData(event.target);
+  const review = await post(`/api/products/${sku}/reviews`, { rating: Number(form.get('rating')), text: form.get('text') });
+  $('#review-list').insertAdjacentHTML('afterbegin', `<article class="review"><b>${review.author}</b> ${review.rating} out of 5<p>${review.text}</p></article>`);
+  event.target.reset();
+}
+
 async function moreReviews(sku) {
-  const page = await api(`/api/products/${sku}/reviews?${query({ cursor: reviews.cursor })}`);
+  const page = await api(`/api/products/${sku}/reviews${query({ cursor: reviews.cursor })}`);
   reviews.cursor = page.next;
   $('#review-list').insertAdjacentHTML('beforeend', page.reviews.map((review) => `<article class="review"><b>${review.author}</b> ${review.rating} out of 5<p>${review.text}</p></article>`).join(''));
   $('#more-reviews').hidden = !reviews.cursor;

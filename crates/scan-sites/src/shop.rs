@@ -23,12 +23,19 @@ struct Product {
     price: u32,
 }
 
-/// The eight products of each category with their prices: prefix, category, items.
-const CATALOG: [(&str, &str, [(u32, &str); 8]); 3] = [
-    (
-        "KIT",
-        "kitchen",
-        [
+/// One category of the fixed catalog: the sku prefix and eight products.
+struct Group {
+    prefix: &'static str,
+    category: &'static str,
+    /// Prices and names.
+    items: [(u32, &'static str); 8],
+}
+
+const CATALOG: [Group; 3] = [
+    Group {
+        prefix: "KIT",
+        category: "kitchen",
+        items: [
             (24, "Kettle"),
             (31, "Toaster"),
             (55, "Blender"),
@@ -38,11 +45,11 @@ const CATALOG: [(&str, &str, [(u32, &str); 8]); 3] = [
             (27, "Frying pan"),
             (14, "Colander"),
         ],
-    ),
-    (
-        "LIV",
-        "living",
-        [
+    },
+    Group {
+        prefix: "LIV",
+        category: "living",
+        items: [
             (89, "Floor lamp"),
             (120, "Throw blanket"),
             (45, "Cushion set"),
@@ -52,11 +59,11 @@ const CATALOG: [(&str, &str, [(u32, &str); 8]); 3] = [
             (22, "Photo frame"),
             (64, "Plant pot"),
         ],
-    ),
-    (
-        "OFF",
-        "office",
-        [
+    },
+    Group {
+        prefix: "OFF",
+        category: "office",
+        items: [
             (95, "Desk chair"),
             (140, "Standing desk"),
             (30, "Notebook set"),
@@ -66,7 +73,7 @@ const CATALOG: [(&str, &str, [(u32, &str); 8]); 3] = [
             (18, "Sticky notes"),
             (80, "Keyboard tray"),
         ],
-    ),
+    },
 ];
 
 const BLURBS: [&str; 3] = [
@@ -127,15 +134,16 @@ impl Default for State {
         Self {
             products: CATALOG
                 .iter()
-                .flat_map(|(prefix, category, items)| {
-                    items
+                .flat_map(|group| {
+                    group
+                        .items
                         .iter()
                         .copied()
                         .enumerate()
                         .map(move |(number, (price, name))| Product {
-                            sku: format!("{prefix}-{}", number + 1),
+                            sku: format!("{}-{}", group.prefix, number + 1),
                             name,
-                            category: *category,
+                            category: group.category,
                             price,
                         })
                 })
@@ -339,7 +347,7 @@ fn units(sku: &str) -> u32 {
     match sku {
         "KIT-4" => 0,
         "LIV-2" => 2,
-        sku => 3 + sku.bytes().map(|byte| u32::from(byte)).sum::<u32>() % 20,
+        sku => 3 + sku.bytes().map(u32::from).sum::<u32>() % 20,
     }
 }
 

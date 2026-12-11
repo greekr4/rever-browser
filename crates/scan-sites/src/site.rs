@@ -32,8 +32,9 @@ pub struct Static {
     pub body: &'static str,
 }
 
-/// Who reaches the handler of a route.
+/// Who reaches the handler of a route. `Admin` waits for the admin console copy.
 #[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)]
 pub enum Auth {
     None,
     /// Any signed in caller.
@@ -112,7 +113,8 @@ impl Call<'_> {
     }
 
     /// A cookie that goes with the answer of the handler. A cookie a script must not
-    /// read is `http_only`.
+    /// read is `http_only`. The feed copy uses it next.
+    #[allow(dead_code)]
     pub fn set_cookie(&mut self, name: &str, value: &str, http_only: bool) {
         let flags = if http_only { "; HttpOnly" } else { "" };
         self.cookies
@@ -194,11 +196,15 @@ impl<S> Route<S> {
         self
     }
 
+    /// The admin console copy uses it next.
+    #[allow(dead_code)]
     pub const fn for_admin(mut self) -> Self {
         self.auth = Auth::Admin;
         self
     }
 
+    /// The feed copy uses it next.
+    #[allow(dead_code)]
     pub const fn with_csrf(mut self) -> Self {
         self.csrf = true;
         self
@@ -316,10 +322,10 @@ pub fn handle<S: Site>(request: Request, state: &Mutex<S::State>, hits: &Hits) -
         hits.clear();
         return Response::empty(204);
     }
-    if request.method == "GET" {
-        if let Some(file) = S::FILES.iter().find(|file| file.path == request.path) {
-            return Response::text(200, file.content_type, file.body);
-        }
+    if request.method == "GET"
+        && let Some(file) = S::FILES.iter().find(|file| file.path == request.path)
+    {
+        return Response::text(200, file.content_type, file.body);
     }
     let (response, caller) = respond::<S>(&request, state);
     hits.write(&request, &response, &caller);

@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::net::TcpStream;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// A request. Header names are lowercased.
 pub struct Request {
@@ -188,6 +188,8 @@ fn reason(status: u16) -> &'static str {
 mod tests {
     use std::io::Read;
     use std::net::TcpListener;
+
+    use serde_json::json;
 
     use super::*;
 
