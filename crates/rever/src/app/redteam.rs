@@ -284,6 +284,15 @@ impl Browser {
             None => format!("{:?} default", self.redteam_agent),
         };
         if let Some(scan) = self.scan.as_mut() {
+            // The scan's map counts from here: a page loaded before it is not this scan's.
+            {
+                let traffic = self
+                    .stores
+                    .traffic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                scan.endpoints.skip_present(&traffic);
+            }
             let model = if scan.purpose() == ScanPurpose::ApiScan && !scan.explores() {
                 "none".to_owned()
             } else {
