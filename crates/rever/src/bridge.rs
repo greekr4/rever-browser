@@ -29,6 +29,9 @@ pub enum Command {
     /// Load a URL in the tab with this id, and only there: a tab that closed
     /// answers [`TAB_GONE`].
     NavigateTab(crate::engine::TabId, String, Answer<()>),
+    /// Evaluate in the tab with this id, and only there: a tab that closed answers
+    /// [`TAB_GONE`].
+    EvaluateTab(crate::engine::TabId, String, Answer<Value>),
     Back(Answer<()>),
     Forward(Answer<()>),
     Reload(Answer<()>),
@@ -45,8 +48,8 @@ pub enum Command {
     SetViewport(bool, Answer<()>),
     Tabs(Answer<Vec<TabInfo>>),
     SelectTab(usize, Answer<()>),
-    /// Open a URL in a tab without selecting it; answers the new tab's index.
-    OpenTab(String, Answer<usize>),
+    /// Open a URL in a tab without selecting it; answers the new tab's index and id.
+    OpenTab(String, Answer<(usize, crate::engine::TabId)>),
     ArmDialog(bool, Option<String>, Answer<()>),
     DialogHistory(usize, Answer<(bool, Vec<DialogRecord>)>),
     ClearDialogs(Answer<()>),
@@ -215,7 +218,8 @@ impl Browser for AppBrowser {
     }
 
     fn open_tab<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<usize, String>> {
-        self.ask(|answer| Command::OpenTab(url.to_owned(), answer))
+        let opened = self.ask(|answer| Command::OpenTab(url.to_owned(), answer));
+        Box::pin(async move { opened.await.map(|(index, _)| index) })
     }
 
     fn cookies<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<Cookie>, String>> {

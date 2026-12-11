@@ -1244,7 +1244,8 @@ pub(crate) struct Browser {
     pub scan_model_picker: Entity<ModelPicker>,
     /// The running (or just-finished) scan orchestrator, when there is one.
     pub scan: Option<crate::scan::ScanRun>,
-    /// URLs of the tabs the scan opened; closed when it finishes.
+    /// URLs of the tabs the scan asked for since its tabs were last closed. A tab
+    /// that opens after the close is closed when it opens.
     pub scan_tabs: Vec<String>,
     /// The same tabs by id and the windows its explore workers opened. A tab whose
     /// page moved on is closed by its id.
@@ -2796,13 +2797,14 @@ impl Browser {
         self.pump_scan(cx);
         if self.close_scan_tabs {
             self.close_scan_tabs = false;
-            let urls = std::mem::take(&mut self.scan_tabs);
+            // By id only: a tab of the user's at a scan page's URL stays open.
+            self.scan_tabs.clear();
             let ids = std::mem::take(&mut self.scan_tab_ids);
             let mut index = self.tabs.len();
             while index > 0 {
                 index -= 1;
                 let tab = &self.tabs[index];
-                if self.tabs.len() > 1 && (urls.contains(&tab.url) || ids.contains(&tab.id)) {
+                if self.tabs.len() > 1 && ids.contains(&tab.id) {
                     self.close_tab(index, window, cx);
                 }
             }
@@ -3085,7 +3087,7 @@ impl Browser {
         let _ = self.wake.unbounded_send(());
         let (commands, wake) = (self.tool_tx.clone(), self.wake.clone());
         cx.spawn(async move |_, _| {
-            if let Ok(Ok(index)) = opened.await {
+            if let Ok(Ok((index, _))) = opened.await {
                 let (answer, _) = oneshot::channel();
                 let _ = commands.unbounded_send(bridge::Command::SelectTab(index, answer));
                 let _ = wake.unbounded_send(());
@@ -3831,6 +3833,20 @@ impl Browser {
                         let _ = answer.send(result.map(|value| bridge::js_to_json(&value)));
                     })
                 }
+                Command::EvaluateTab(id, script, answer) => {
+                    let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
+                    match redteam::tab_position(&ids, id) {
+                        Ok(index) => {
+                            self.wake_tab(index);
+                            self.engine.evaluate(id, script, move |result| {
+                                let _ = answer.send(result.map(|value| bridge::js_to_json(&value)));
+                            });
+                        }
+                        Err(error) => {
+                            let _ = answer.send(Err(error));
+                        }
+                    }
+                }
                 Command::Screenshot(target, answer) => {
                     let tab = self.resolve_tab(target);
                     if self.engine.painting(tab) {
@@ -3906,7 +3922,7 @@ impl Browser {
                             };
                             // Not selected: the agent reads it by index while it loads.
                             self.tabs.push(Tab::new(id, space, address, "".into()));
-                            Ok(self.tabs.len() - 1)
+                            Ok((self.tabs.len() - 1, id))
                         });
                     let _ = answer.send(opened);
                     cx.notify();
