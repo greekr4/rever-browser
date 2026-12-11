@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
-use crate::explore_ledger::{ActionClaim, ExploreLedger, Outcome, Worker, action_key, page_key};
+use crate::explore_ledger::{
+    ActionClaim, ExploreLedger, Outcome, PageClaim, PageState, Worker, action_key, page_key,
+};
 
 /// Claim events kept between two [`ExploreShare::take_events`]. The scan drains them
 /// on every pump, so the cap is only reached when the app stalls.
@@ -20,10 +22,11 @@ const EVENT_CAP: usize = 1_000;
 pub struct ClaimEvent {
     /// The tab that asked.
     pub tab: Worker,
-    /// `action` for now. Pages come with the frontier.
+    /// `action` for a press, `page` for a move with `browser_navigate`.
     pub kind: &'static str,
     pub key: String,
-    /// `won`, `pressing`, `done`, `untracked` or `released`.
+    /// `won`, `pressing`, `done`, `untracked` or `released` for an action.
+    /// `won`, `exploring` or `done` for a page.
     pub result: &'static str,
     /// The tab that held it, when another did.
     pub by: Option<Worker>,
@@ -45,11 +48,18 @@ struct Shared {
 }
 
 impl Shared {
-    fn note(&mut self, tab: Worker, key: String, result: &'static str, by: Option<Worker>) {
+    fn note(
+        &mut self,
+        tab: Worker,
+        kind: &'static str,
+        key: String,
+        result: &'static str,
+        by: Option<Worker>,
+    ) {
         if self.events.len() < EVENT_CAP {
             self.events.push(ClaimEvent {
                 tab,
-                kind: "action",
+                kind,
                 key,
                 result,
                 by,
@@ -124,6 +134,36 @@ impl ExploreShare {
         Some(marked)
     }
 
+    /// The tab wants to move to `url`: take that page for it. `Some(text)` to say
+    /// instead of moving when another worker has or had the page. A tab may always
+    /// go back to its own page. `None` while stopped, for a URL with no page key
+    /// and once the ledger is full: the caller goes ahead untracked.
+    pub(crate) fn claim_page(&self, tab: Worker, url: &str) -> Option<String> {
+        let mut guard = self.lock();
+        let shared = guard.as_mut()?;
+        let page = page_key(url)?;
+        let (result, by, text) = match shared.ledger.claim_page(&page, tab) {
+            PageClaim::Won => ("won", None, None),
+            PageClaim::Taken(PageState::Exploring(by)) => (
+                "exploring",
+                Some(by),
+                Some(format!(
+                    "Skipped: worker {by} is exploring {url}. Pick another element."
+                )),
+            ),
+            PageClaim::Taken(PageState::Done(by)) => (
+                "done",
+                Some(by),
+                Some(format!(
+                    "Skipped: worker {by} already explored {url}. Pick another element."
+                )),
+            ),
+            PageClaim::Full | PageClaim::Taken(PageState::Waiting) => return None,
+        };
+        shared.note(tab, "page", page, result, by);
+        text
+    }
+
     /// Claim pressing `label` on the tab's page. `None` while stopped or before
     /// the tab's page is known: the caller goes ahead untracked.
     pub(crate) fn claim(&self, tab: Worker, label: &str) -> Option<ActionClaim> {
@@ -139,7 +179,7 @@ impl ExploreShare {
             ActionClaim::Done { by, .. } => ("done", Some(*by)),
             ActionClaim::Untracked => ("untracked", None),
         };
-        shared.note(tab, action_key(&page, label), result, by);
+        shared.note(tab, "action", action_key(&page, label), result, by);
         Some(claim)
     }
 
@@ -150,7 +190,7 @@ impl ExploreShare {
             && let Some(page) = shared.page_of.get(&tab).cloned()
         {
             shared.ledger.release_action(&page, label, tab);
-            shared.note(tab, action_key(&page, label), "released", None);
+            shared.note(tab, "action", action_key(&page, label), "released", None);
         }
     }
 
