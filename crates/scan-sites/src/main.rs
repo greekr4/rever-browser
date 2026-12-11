@@ -8,6 +8,7 @@
 //! A copy binds 127.0.0.1 on a fixed port. It writes a hit log with one JSON line per
 //! request. `POST /__reset` brings its data back and empties the log.
 
+mod admin;
 mod auth;
 mod feed;
 mod http;
@@ -42,6 +43,7 @@ fn copies() -> Vec<Copy> {
     vec![
         copy::<shop::Shop>(serve::<shop::Shop>),
         copy::<feed::Feed>(serve::<feed::Feed>),
+        copy::<admin::Admin>(serve::<admin::Admin>),
     ]
 }
 
