@@ -1,0 +1,157 @@
+//! scan-sites: local copies of well-known kinds of sites for API Scan.
+//!
+//!   cargo run -p scan-sites -- list
+//!   cargo run -p scan-sites -- <site> [--hits FILE]
+//!   cargo run -p scan-sites -- truth <site>
+//!   cargo run -p scan-sites -- check
+//!
+//! A copy binds 127.0.0.1 on a fixed port. It writes a hit log with one JSON line per
+//! request. `POST /__reset` brings its data back and empties the log.
+
+mod auth;
+mod http;
+mod shop;
+mod site;
+mod truth;
+
+use std::path::PathBuf;
+
+use site::{Site, serve};
+
+/// What the command line can do with one copy.
+struct Copy {
+    name: &'static str,
+    port: u16,
+    key: &'static str,
+    check: fn(&str) -> Result<(), Vec<String>>,
+    start: fn(Option<PathBuf>) -> Result<(), String>,
+}
+
+fn copy<S: Site>(start: fn(Option<PathBuf>) -> Result<(), String>) -> Copy {
+    Copy {
+        name: S::NAME,
+        port: S::PORT,
+        key: S::KEY,
+        check: truth::check::<S>,
+        start,
+    }
+}
+
+fn copies() -> Vec<Copy> {
+    vec![copy::<shop::Shop>(serve::<shop::Shop>)]
+}
+
+const USAGE: &str = "usage: scan-sites list | check | truth <site> | <site> [--hits FILE]";
+
+fn run(args: &[String]) -> Result<String, String> {
+    let Some((command, rest)) = args.split_first() else {
+        return Err(USAGE.to_owned());
+    };
+    match command.as_str() {
+        "list" => Ok(copies()
+            .iter()
+            .map(|copy| {
+                format!(
+                    "{}  http://127.0.0.1:{}/  scan-sites {}",
+                    copy.name, copy.port, copy.name
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")),
+        "check" => {
+            let mut report = String::new();
+            let mut agreed = true;
+            for copy in copies() {
+                match (copy.check)(copy.key) {
+                    Ok(()) => {
+                        report.push_str(&format!("{}: the key agrees with the copy\n", copy.name))
+                    }
+                    Err(problems) => {
+                        agreed = false;
+                        for problem in problems {
+                            report.push_str(&format!("{}: {problem}\n", copy.name));
+                        }
+                    }
+                }
+            }
+            if agreed { Ok(report) } else { Err(report) }
+        }
+        "truth" => {
+            let name = rest.first().ok_or(USAGE.to_owned())?;
+            Ok(find(name)?.key.to_string())
+        }
+        name => {
+            let copy = find(name)?;
+            let hits = match rest {
+                [] => std::env::temp_dir().join(format!("scan-sites-{name}-hits.jsonl")),
+                [flag, file] if flag == "--hits" => PathBuf::from(file.as_str()),
+                _ => return Err(USAGE.to_owned()),
+            };
+            eprintln!(
+                "{} on http://127.0.0.1:{}  hit log: {}  answer key: scan-sites truth {name}  reset: POST /__reset",
+                copy.name,
+                copy.port,
+                hits.display()
+            );
+            (copy.start)(Some(hits)).map(|()| String::new())
+        }
+    }
+}
+
+fn find(name: &str) -> Result<Copy, String> {
+    copies()
+        .into_iter()
+        .find(|copy| copy.name == name)
+        .ok_or_else(|| {
+            format!(
+                "{USAGE}. Known copies: {}",
+                copies()
+                    .iter()
+                    .map(|copy| copy.name)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        })
+}
+
+fn main() {
+    match run(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        Ok(text) => print!("{text}"),
+        Err(problem) => {
+            eprintln!("scan-sites: {problem}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_with(args: &[&str]) -> Result<String, String> {
+        run(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn list_names_every_copy_with_its_port_and_its_command() {
+        let list = run_with(&["list"]).expect("the list");
+        assert!(
+            list.contains("shop  http://127.0.0.1:8200/  scan-sites shop"),
+            "{list}"
+        );
+    }
+
+    #[test]
+    fn truth_prints_the_key_of_a_copy() {
+        assert_eq!(
+            run_with(&["truth", "shop"]).expect("the key"),
+            shop::Shop::KEY
+        );
+    }
+
+    #[test]
+    fn an_unknown_copy_or_an_unknown_flag_is_an_error() {
+        assert!(run_with(&["nope"]).is_err());
+        assert!(run_with(&["shop", "--port", "1"]).is_err());
+    }
+}

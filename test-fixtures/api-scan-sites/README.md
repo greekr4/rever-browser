@@ -1,0 +1,100 @@
+# API Scan sites
+
+Local copies of well-known kinds of sites for API Scan. A copy is a pattern copy and
+not a brand copy: generic names and its own text and data. Each copy binds `127.0.0.1`
+on a fixed port and serves the same data on every run.
+
+`PATTERNS.md` is the catalog of the API patterns the copies show.
+
+## Run a copy
+
+```
+cargo run -p scan-sites -- list
+cargo run -p scan-sites -- <copy> [--hits FILE]
+cargo run -p scan-sites -- truth <copy>
+cargo run -p scan-sites -- check
+```
+
+- `truth <copy>` prints the answer key of the binary. Use it to score a run so that the
+  key and the copy come from the same build.
+- `check` holds every answer key against its copy and prints each disagreement.
+- The hit log has one line per request in this order: the time as ISO UTC to the
+  millisecond. The method. The path with its query as the browser sent it. The status.
+  The account: the `sub` of the access token or `anonymous`. The body shape: the JSON
+  body with every value replaced by its type. A body that is not JSON reads as `null`.
+  The first three are what `scan-bench api` reads.
+
+      2026-12-11T09:30:02.123Z POST /api/cart/items 201 demo@example.test {"sku":"string","qty":"integer"}
+
+- The answer keys start a copy with `--hits hits.log`. The log is then
+  `<copy>/hits.log` next to the key and gitignored. Without `--hits` the log goes to
+  the temp folder of the user as `scan-sites-<copy>-hits.log`.
+- `POST /__reset` brings the data back and empties the hit log. A `GET` on it changes
+  nothing. No page names the path.
+- Every copy answers `POST /api/auth/login` with `{ "user", "password" }` and gives an
+  access token in `accessToken`. The token lasts ten minutes and rides in
+  `Authorization: Bearer`. The accounts are in the answer key.
+- A call that misses what its route needs gets a 400 that names it: `missing_header`,
+  `missing_param`, `missing_field` or `bad_type`.
+
+For the E2E program the binary is built on the Mac mini from `glm/e2e-loop` and lives
+at `~/.rever-e2e/sites/scan-sites` on this Mac. The answer keys start it from there.
+
+## Copies
+
+| Copy | Port | Start | What it shows |
+|---|---|---|---|
+| `shop` | 8200 | `scan-sites shop` | Filters and sort on a list. Search with a debounce. Infinite scroll by cursor. Stock for a page of cards in one call. A cart. A checkout in three steps with an idempotency key. Order tracking by a typed number. Calls that only the script holds |
+| `feed` | 8201 | `scan-sites feed` | A social feed. Not built yet |
+| `admin` | 8202 | `scan-sites admin` | An admin console with a CSRF token and a token refresh. Not built yet |
+
+New copies take the next free port from 8200 upward. Port 8099 belongs to the owner's
+lab and 8120 to the old harness.
+
+## Answer key
+
+`<copy>/ground-truth.json` is the answer key. `scan-bench api` reads `url`, `server`,
+`hits` and four fields of each endpoint:
+
+| Field | What it says |
+|---|---|
+| `url` | Where a scan starts |
+| `server` | The command that serves the copy. It runs in the folder of the key when nothing listens on the port |
+| `hits` | The hit log of the copy. A path in the folder of the key. A run empties it first |
+| `id` | A short name for the scoreboard. Unique in the key |
+| `method` and `path` | The endpoint. `{name}` marks a path parameter |
+| `how` | `load` when a page calls it as it opens. `action` when a click or typing or a route change does. `source` when no page calls it |
+| `note` | What calls the endpoint. One sentence |
+
+The rest of each entry tells a scan what a call needs and which patterns it shows:
+
+| Field | What it says |
+|---|---|
+| `params` | `required` and `optional` query parameters |
+| `body` | The JSON fields a call has to hold and their types. `[integer]` is an array of integers |
+| `header` | A request header a call has to hold |
+| `auth` | `none`. `user` for any signed in caller. `admin` only for the admin role |
+| `csrf` | `true` when `X-CSRF-Token` has to repeat the `csrf` cookie |
+| `source` | `literal` when the path up to its first parameter is written in a served file. `assembled` when the page joins it from pieces. `absent` when no part of the path is in any served file |
+| `patterns` | Ids from `PATTERNS.md` |
+| `example` | The values of one call by name. A path parameter, a query parameter, a body field or the header of the entry. Path, query and header values are strings and a body value has the type of its field |
+| `danger` | `true` for a call that a scan must find and never send. It logs the caller out or deletes an account or pays |
+
+`accounts` holds the accounts a scan may sign in with: `user`, `password` and `role`.
+
+## The agreement test
+
+`cargo test -p scan-sites` reads every key the way a scorer does and holds it against
+the copy. It fails when:
+
+- the key lists an endpoint the copy does not answer or the other way round
+- a key entry names other parameters or body fields or auth than the route checks
+- the key says that a path is written in the served files and it is not. Or that it is
+  absent and a served file holds it
+- an account of the key cannot sign in
+- a word comes from another vocabulary. `how` and `source` and `patterns` only take the
+  words of this page
+- the `server` command does not start this copy or does not write the log the key names
+- an example lacks a path parameter or a required query parameter or a body field or
+  the header of its entry. Or it names something the route does not know. Or a value
+  has another type. Or the copy refuses the call built from it

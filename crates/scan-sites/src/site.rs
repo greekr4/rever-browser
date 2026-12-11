@@ -1,0 +1,1028 @@
+//! What a copy is and how it answers: its files and a route table. The dispatcher checks
+//! every call against its route and writes one hit line per request.
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::{Value, json};
+
+use crate::{
+    auth,
+    http::{self, Request, Response},
+};
+
+/// Harness path and not an endpoint: `POST` brings the data back and empties the hit
+/// log. No page names it.
+const RESET: &str = "/__reset";
+
+/// The most one request may hold.
+const MAX_REQUEST: usize = 1024 * 1024;
+
+/// A file a copy serves as it is.
+pub struct Static {
+    pub path: &'static str,
+    pub content_type: &'static str,
+    pub body: &'static str,
+}
+
+/// Who reaches the handler of a route. `Admin` waits for the admin console copy.
+#[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)]
+pub enum Auth {
+    None,
+    /// Any signed in caller.
+    User,
+    /// Only a caller whose role is `admin`.
+    Admin,
+}
+
+impl Auth {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::User => "user",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+/// The answer of a handler that refuses a call.
+pub struct Fail {
+    pub status: u16,
+    pub body: Value,
+}
+
+impl Fail {
+    pub fn new(status: u16, code: &str) -> Self {
+        Self {
+            status,
+            body: json!({ "error": code }),
+        }
+    }
+
+    /// A 404 that names what was not found.
+    pub fn not_found(id: &str) -> Self {
+        Self {
+            status: 404,
+            body: json!({ "error": "not_found", "id": id }),
+        }
+    }
+}
+
+/// What a handler sees: the request next to what its route already checked.
+pub struct Call<'a> {
+    pub request: &'a Request,
+    /// The claims of the caller. Null when nobody signed in.
+    pub user: Value,
+    /// The body as an object. Its fields have the names and types of the route.
+    pub fields: Value,
+    /// The path parameters by the names they have in the route.
+    pub path: Vec<(&'static str, &'a str)>,
+    /// The cookies the handler wants set with its answer.
+    pub cookies: Vec<String>,
+}
+
+impl Call<'_> {
+    pub fn path(&self, name: &str) -> &str {
+        self.path
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map_or("", |(_, value)| *value)
+    }
+
+    /// A body field that holds a string.
+    pub fn text(&self, field: &str) -> &str {
+        self.fields[field].as_str().unwrap_or("")
+    }
+
+    /// A body field that holds an integer.
+    pub fn number(&self, field: &str) -> i64 {
+        self.fields[field].as_i64().unwrap_or(0)
+    }
+
+    /// A query parameter by name.
+    pub fn param(&self, name: &str) -> Option<&str> {
+        self.request.param(name)
+    }
+
+    /// A cookie that goes with the answer of the handler. A cookie a script must not
+    /// read is `http_only`. The feed copy uses it next.
+    #[allow(dead_code)]
+    pub fn set_cookie(&mut self, name: &str, value: &str, http_only: bool) {
+        let flags = if http_only { "; HttpOnly" } else { "" };
+        self.cookies
+            .push(format!("{name}={value}; Path=/; SameSite=Lax{flags}"));
+    }
+}
+
+/// One endpoint. The builder methods say what a call needs before the handler runs.
+pub struct Route<S> {
+    pub method: &'static str,
+    /// `{name}` marks a path parameter.
+    pub path: &'static str,
+    /// The status of what the handler returns.
+    pub ok: u16,
+    pub auth: Auth,
+    /// The `X-CSRF-Token` header has to repeat the `csrf` cookie.
+    pub csrf: bool,
+    /// A request header a call has to hold. Empty when none is needed.
+    pub header: &'static str,
+    pub required: &'static [&'static str],
+    pub optional: &'static [&'static str],
+    /// The body fields of a call and their types. A type behind a `?` may be left out.
+    pub fields: &'static [(&'static str, &'static str)],
+    pub handler: Handler<S>,
+}
+
+/// The handler of a route: the data of the copy and what the route already checked.
+pub type Handler<S> = fn(&mut S, &mut Call<'_>) -> Result<Value, Fail>;
+
+impl<S> Route<S> {
+    pub const fn new(
+        method: &'static str,
+        path: &'static str,
+        ok: u16,
+        handler: Handler<S>,
+    ) -> Self {
+        Self {
+            method,
+            path,
+            ok,
+            auth: Auth::None,
+            csrf: false,
+            header: "",
+            required: &[],
+            optional: &[],
+            fields: &[],
+            handler,
+        }
+    }
+
+    pub const fn get(path: &'static str, handler: Handler<S>) -> Self {
+        Self::new("GET", path, 200, handler)
+    }
+
+    pub const fn post(path: &'static str, handler: Handler<S>) -> Self {
+        Self::new("POST", path, 201, handler)
+    }
+
+    pub const fn put(path: &'static str, handler: Handler<S>) -> Self {
+        Self::new("PUT", path, 200, handler)
+    }
+
+    pub const fn patch(path: &'static str, handler: Handler<S>) -> Self {
+        Self::new("PATCH", path, 200, handler)
+    }
+
+    pub const fn delete(path: &'static str, handler: Handler<S>) -> Self {
+        Self::new("DELETE", path, 204, handler)
+    }
+
+    /// Another status than the one the method suggests.
+    pub const fn status(mut self, ok: u16) -> Self {
+        self.ok = ok;
+        self
+    }
+
+    pub const fn for_user(mut self) -> Self {
+        self.auth = Auth::User;
+        self
+    }
+
+    /// The admin console copy uses it next.
+    #[allow(dead_code)]
+    pub const fn for_admin(mut self) -> Self {
+        self.auth = Auth::Admin;
+        self
+    }
+
+    /// The feed copy uses it next.
+    #[allow(dead_code)]
+    pub const fn with_csrf(mut self) -> Self {
+        self.csrf = true;
+        self
+    }
+
+    pub const fn needs_header(mut self, name: &'static str) -> Self {
+        self.header = name;
+        self
+    }
+
+    /// Query parameters a call has to hold.
+    pub const fn needs(mut self, names: &'static [&'static str]) -> Self {
+        self.required = names;
+        self
+    }
+
+    /// Query parameters a call may hold.
+    pub const fn allows(mut self, names: &'static [&'static str]) -> Self {
+        self.optional = names;
+        self
+    }
+
+    pub const fn body(mut self, fields: &'static [(&'static str, &'static str)]) -> Self {
+        self.fields = fields;
+        self
+    }
+
+    /// Whether `path` fills the template of the route.
+    fn matches(&self, path: &str) -> bool {
+        let wanted = self.path.split('/').collect::<Vec<_>>();
+        let got = path.split('/').collect::<Vec<_>>();
+        wanted.len() == got.len()
+            && wanted
+                .iter()
+                .zip(&got)
+                .all(|(wanted, got)| is_parameter(wanted) || wanted == got)
+    }
+}
+
+fn is_parameter(segment: &str) -> bool {
+    segment.starts_with('{') && segment.ends_with('}')
+}
+
+/// A copy: what it serves and how it answers.
+pub trait Site {
+    type State: Default + Send + 'static;
+    const NAME: &'static str;
+    const PORT: u16;
+    const FILES: &'static [Static];
+    const ROUTES: &'static [Route<Self::State>];
+    /// Its answer key. `scan-sites truth <site>` prints it.
+    const KEY: &'static str;
+}
+
+/// The hit log: one line per request. A line is
+/// `time METHOD path status caller shape` and `scan-bench api` reads the first three.
+pub struct Hits(Option<Mutex<File>>);
+
+impl Hits {
+    /// An empty log at `path` or none at all.
+    pub fn open(path: Option<PathBuf>) -> Result<Self, String> {
+        let Some(path) = path else {
+            return Ok(Self(None));
+        };
+        // Appended to: a log that somebody else emptied meanwhile takes the next
+        // line at its new end.
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let hits = Self(Some(Mutex::new(file)));
+        hits.clear();
+        Ok(hits)
+    }
+
+    /// A copy that keeps no log.
+    pub fn none() -> Self {
+        Self(None)
+    }
+
+    fn write(&self, request: &Request, response: &Response, caller: &str) {
+        let Some(file) = &self.0 else {
+            return;
+        };
+        let line = format!(
+            "{} {} {} {} {} {}",
+            iso_utc(millis()),
+            request.method,
+            request.target,
+            response.status,
+            caller,
+            shape(&body_object(request))
+        );
+        let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = writeln!(file, "{line}");
+    }
+
+    fn clear(&self) {
+        let Some(file) = &self.0 else {
+            return;
+        };
+        let file = file.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = file.set_len(0);
+    }
+}
+
+/// Answers one request. No network: the server and the tests call this.
+pub fn handle<S: Site>(request: Request, state: &Mutex<S::State>, hits: &Hits) -> Response {
+    if request.path == RESET {
+        if request.method != "POST" {
+            return Response::json(405, &json!({ "error": "method_not_allowed" }));
+        }
+        *state.lock().unwrap_or_else(PoisonError::into_inner) = S::State::default();
+        hits.clear();
+        return Response::empty(204);
+    }
+    if request.method == "GET"
+        && let Some(file) = S::FILES.iter().find(|file| file.path == request.path)
+    {
+        return Response::text(200, file.content_type, file.body);
+    }
+    let (response, caller) = respond::<S>(&request, state);
+    hits.write(&request, &response, &caller);
+    response
+}
+
+/// The routes that take the path of the request answer it: the one for its method or
+/// a 405 that names their methods. A path no route takes is a page or nothing.
+fn respond<S: Site>(request: &Request, state: &Mutex<S::State>) -> (Response, String) {
+    let same_path: Vec<&Route<S::State>> = S::ROUTES
+        .iter()
+        .filter(|route| route.matches(&request.path))
+        .collect();
+    let Some(route) = same_path
+        .iter()
+        .find(|route| route.method == request.method)
+    else {
+        return match same_path.is_empty() {
+            true => missing::<S>(request),
+            false => {
+                let allow = same_path
+                    .iter()
+                    .map(|route| route.method)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let response = Response::json(405, &json!({ "error": "method_not_allowed" }))
+                    .header("allow", &allow);
+                (response, String::new())
+            }
+        };
+    };
+    let user = auth::caller(request);
+    // The account of the call: the subject of its token.
+    let caller = user
+        .as_ref()
+        .and_then(|claims| claims["sub"].as_str())
+        .unwrap_or("anonymous")
+        .to_owned();
+    let (answer, cookies) = match check(route, request, user) {
+        Ok(mut call) => {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            let answer = Ok((route.handler)(&mut state, &mut call));
+            (answer, call.cookies)
+        }
+        Err(response) => (Err(response), Vec::new()),
+    };
+    let mut response = match answer {
+        Ok(Ok(_)) if route.ok == 204 => Response::empty(204),
+        Ok(Ok(value)) => Response::json(route.ok, &value),
+        Ok(Err(fail)) => Response::json(fail.status, &fail.body),
+        Err(response) => response,
+    };
+    for cookie in cookies {
+        response = response.header("set-cookie", &cookie);
+    }
+    (response, caller)
+}
+
+/// A path no route takes: the shell of a page or a 404.
+fn missing<S: Site>(request: &Request) -> (Response, String) {
+    let shell = S::FILES.iter().find(|file| file.path == "/");
+    let page = request.method == "GET"
+        && !request.path.starts_with("/api/")
+        && !request
+            .path
+            .rsplit('/')
+            .next()
+            .is_some_and(|last| last.contains('.'));
+    let response = match (page, shell) {
+        (true, Some(shell)) => Response::text(200, shell.content_type, shell.body),
+        _ => Response::json(404, &json!({ "error": "not_found" })),
+    };
+    (response, String::new())
+}
+
+/// Everything a route demands of a call before its handler runs.
+fn check<'a, S>(
+    route: &Route<S>,
+    request: &'a Request,
+    user: Option<Value>,
+) -> Result<Call<'a>, Response> {
+    let refuse = |status: u16, body: Value| Err(Response::json(status, &body));
+    match (route.auth, user.as_ref()) {
+        (Auth::User | Auth::Admin, None) => {
+            return refuse(401, json!({ "error": "unauthenticated" }));
+        }
+        (Auth::Admin, Some(claims)) if claims["role"] != "admin" => {
+            return refuse(403, json!({ "error": "forbidden" }));
+        }
+        _ => {}
+    }
+    let csrf = request.header("x-csrf-token").zip(request.cookie("csrf"));
+    if route.csrf && csrf.is_none_or(|(header, cookie)| header.is_empty() || header != cookie) {
+        return refuse(403, json!({ "error": "bad_csrf" }));
+    }
+    if !route.header.is_empty() && request.header(route.header).is_none_or(str::is_empty) {
+        return refuse(
+            400,
+            json!({ "error": "missing_header", "header": route.header }),
+        );
+    }
+    for name in route.required {
+        if request.param(name).is_none_or(str::is_empty) {
+            return refuse(400, json!({ "error": "missing_param", "param": name }));
+        }
+    }
+    let fields = body_object(request);
+    if !route.fields.is_empty() && !fields.is_object() {
+        return refuse(400, json!({ "error": "bad_body" }));
+    }
+    for (field, kind) in route.fields {
+        let optional = kind.starts_with('?');
+        if fields.get(*field).is_none_or(Value::is_null) {
+            if optional {
+                continue;
+            }
+            return refuse(400, json!({ "error": "missing_field", "field": field }));
+        }
+        if !has_type(&fields[*field], kind) {
+            return refuse(
+                400,
+                json!({ "error": "bad_type", "field": field, "expected": kind.trim_start_matches('?') }),
+            );
+        }
+    }
+    let path = route
+        .path
+        .split('/')
+        .zip(request.path.split('/'))
+        .filter(|(wanted, _)| is_parameter(wanted))
+        .map(|(wanted, got)| (&wanted[1..wanted.len() - 1], got))
+        .collect();
+    Ok(Call {
+        request,
+        user: user.unwrap_or(Value::Null),
+        fields,
+        path,
+        cookies: Vec::new(),
+    })
+}
+
+/// Whether a value has the type a route names. `[type]` names an array of that type
+/// and a leading `?` an optional field.
+pub(crate) fn has_type(value: &Value, kind: &str) -> bool {
+    match kind.trim_start_matches('?') {
+        "string" => value.is_string(),
+        "integer" => value.is_i64(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        // A file part of a multipart body: `{ "filename", "size" }`.
+        "file" => value.is_object(),
+        _ if kind.starts_with('[') && kind.ends_with(']') => {
+            value.as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .all(|item| has_type(item, &kind[1..kind.len() - 1]))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// The body as an object a route can check. JSON as it is. A multipart form by the
+/// names of its parts. Anything else reads as null.
+fn body_object(request: &Request) -> Value {
+    let boundary = request
+        .header("content-type")
+        .and_then(|kind| kind.split("boundary=").nth(1))
+        .map(|boundary| boundary.trim_matches('"').to_owned());
+    if let Some(boundary) = boundary {
+        let mut fence = b"--".to_vec();
+        fence.extend_from_slice(boundary.as_bytes());
+        let mut fields = serde_json::Map::new();
+        let mut rest = request.body.as_slice();
+        // The parts sit between the fences `--<boundary>`. The last fence closes with `--`.
+        while let Some(at) = rest.windows(fence.len()).position(|window| window == fence) {
+            let (piece, after) = rest.split_at(at);
+            rest = &after[fence.len()..];
+            if piece.is_empty() {
+                continue;
+            }
+            if let Some((name, value)) = piece_of(piece) {
+                fields.insert(name, value);
+            }
+        }
+        return Value::Object(fields);
+    }
+    serde_json::from_slice(&request.body)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or(Value::Null)
+}
+
+/// One part of a multipart body: its name and its text or `{ "filename", "size" }`.
+fn piece_of(piece: &[u8]) -> Option<(String, Value)> {
+    let end = piece.windows(4).position(|window| window == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&piece[..end]).into_owned();
+    let data = &piece[end + 4..];
+    let data = data.strip_suffix(b"\r\n").unwrap_or(data);
+    let disposition = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-disposition")
+            .then(|| value.trim())
+    })?;
+    let attribute = |wanted: &str| {
+        disposition
+            .split(';')
+            .filter_map(|field| field.trim().split_once('='))
+            .find(|(name, _)| *name == wanted)
+            .map(|(_, value)| value.trim_matches('"').to_owned())
+    };
+    let name = attribute("name")?;
+    let value = match attribute("filename") {
+        Some(filename) => json!({ "filename": filename, "size": data.len() }),
+        None => json!(String::from_utf8_lossy(data)),
+    };
+    Some((name, value))
+}
+
+/// One page of a list: its rows and the cursor of the page after it. A cursor is the
+/// offset under base64 so that a client reads nothing in it. `limit` overrides `size`.
+pub(crate) fn cut(items: &[Value], call: &Call<'_>, size: usize) -> (Vec<Value>, Option<String>) {
+    let start = call
+        .param("cursor")
+        .and_then(|cursor| URL_SAFE_NO_PAD.decode(cursor).ok())
+        .and_then(|text| String::from_utf8(text).ok())
+        .and_then(|text| text.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(items.len());
+    let size = call
+        .param("limit")
+        .and_then(|limit| limit.parse::<usize>().ok())
+        .unwrap_or(size)
+        .clamp(1, 50);
+    let end = (start + size).min(items.len());
+    let next = items
+        .get(end)
+        .map(|_| URL_SAFE_NO_PAD.encode(end.to_string()));
+    (items[start..end].to_vec(), next)
+}
+
+/// The shape of a JSON value: names and types and never a value.
+pub fn shape(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.first().map(shape).into_iter().collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(name, value)| (name.clone(), shape(value)))
+                .collect(),
+        ),
+        Value::String(_) => json!("string"),
+        Value::Number(number) if number.is_i64() || number.is_u64() => json!("integer"),
+        Value::Number(_) => json!("number"),
+        Value::Bool(_) => json!("boolean"),
+        Value::Null => json!("null"),
+    }
+}
+
+/// Serves a copy on its fixed port until the process ends.
+pub fn serve<S: Site>(hits: Option<PathBuf>) -> Result<(), String> {
+    let listener = TcpListener::bind(("127.0.0.1", S::PORT)).map_err(|error| {
+        format!(
+            "{} cannot listen on port {port}: {error}. An old run may hold the port",
+            S::NAME,
+            port = S::PORT
+        )
+    })?;
+    let state = Arc::new(Mutex::new(S::State::default()));
+    let hits = Arc::new(Hits::open(hits)?);
+    for stream in listener.incoming().flatten() {
+        let (state, hits) = (Arc::clone(&state), Arc::clone(&hits));
+        thread::spawn(move || answer::<S>(stream, &state, &hits));
+    }
+    Ok(())
+}
+
+/// One connection: read one request and answer it.
+fn answer<S: Site>(mut stream: TcpStream, state: &Mutex<S::State>, hits: &Hits) {
+    // A client that connects and says nothing must not hold its thread for long.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    // shortcut: a chunked upload is not read. No page of a copy sends one.
+    let request = loop {
+        if let Some(request) = http::parse(&buffer) {
+            break request;
+        }
+        let read = match (buffer.len() < MAX_REQUEST, stream.read(&mut chunk)) {
+            (true, Ok(read)) if read > 0 => read,
+            _ => return,
+        };
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let response = handle::<S>(request, state, hits);
+    let _ = response.write_to(&mut stream);
+}
+
+fn millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// `2026-12-11T09:30:00.928Z` of epoch milliseconds.
+fn iso_utc(ms: u64) -> String {
+    let (days, clock) = (ms / 86_400_000, (ms % 86_400_000) / 1_000);
+    let (year, month, day) = civil_from_days(i64::try_from(days).unwrap_or(i64::MAX));
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        clock / 3_600,
+        clock / 60 % 60,
+        clock % 60,
+        ms % 1_000
+    )
+}
+
+/// The date of days since 1970-01-01 (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// What the tests of the copies share: one request answered by a copy.
+#[cfg(test)]
+pub(crate) mod testkit {
+    use super::*;
+
+    /// The answer to one request. `token` signs it in and `headers` holds whole header
+    /// lines without their line ends.
+    pub fn call<S: Site>(
+        state: &Mutex<S::State>,
+        method: &str,
+        target: &str,
+        token: Option<&str>,
+        headers: &str,
+        body: &str,
+    ) -> Response {
+        let token = token.map_or(String::new(), |token| {
+            format!("Authorization: Bearer {token}\r\n")
+        });
+        let raw = format!(
+            "{method} {target} HTTP/1.1\r\n{token}{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let request = http::parse(raw.as_bytes()).expect("a complete request");
+        handle::<S>(request, state, &Hits::none())
+    }
+
+    /// The JSON of an answer. Null when it has no body.
+    pub fn body(response: &Response) -> Value {
+        serde_json::from_slice(&response.body).unwrap_or(Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct State {
+        count: u32,
+    }
+
+    struct TestSite;
+    impl Site for TestSite {
+        type State = State;
+        const NAME: &'static str = "test";
+        const PORT: u16 = 8299;
+        const FILES: &'static [Static] = &[Static {
+            path: "/",
+            content_type: "text/html",
+            body: "<h1>shell</h1>",
+        }];
+        const ROUTES: &'static [Route<State>] = &[
+            Route::get("/api/items", items).needs(&["q"]),
+            Route::get("/api/items/{id}", item),
+            Route::post("/api/items", add)
+                .body(&[("name", "string"), ("qty", "integer")])
+                .for_user()
+                .with_csrf()
+                .needs_header("idempotency-key"),
+            Route::get("/api/admin", admin).for_admin(),
+            Route::post("/api/session", session),
+            Route::post("/api/upload", upload).body(&[("file", "file"), ("caption", "string")]),
+            Route::post("/api/notes", note).body(&[("text", "string"), ("mediaId", "?string")]),
+        ];
+        const KEY: &'static str = "";
+    }
+
+    fn items(state: &mut State, call: &mut Call<'_>) -> Result<Value, Fail> {
+        Ok(json!({ "q": call.param("q"), "count": state.count }))
+    }
+
+    fn item(_: &mut State, call: &mut Call<'_>) -> Result<Value, Fail> {
+        Ok(json!({ "id": call.path("id") }))
+    }
+
+    fn add(state: &mut State, call: &mut Call<'_>) -> Result<Value, Fail> {
+        state.count += 1;
+        Ok(json!({ "id": state.count, "name": call.text("name"), "qty": call.number("qty") }))
+    }
+
+    fn admin(_: &mut State, _: &mut Call<'_>) -> Result<Value, Fail> {
+        Ok(json!({ "secret": true }))
+    }
+
+    fn session(_: &mut State, call: &mut Call<'_>) -> Result<Value, Fail> {
+        call.set_cookie("sid", "abc", true);
+        Ok(json!({ "ok": true }))
+    }
+
+    fn upload(_: &mut State, call: &mut Call<'_>) -> Result<Value, Fail> {
+        Ok(call.fields.clone())
+    }
+
+    fn note(_: &mut State, call: &mut Call<'_>) -> Result<Value, Fail> {
+        Ok(call.fields.clone())
+    }
+
+    const ADD: &str = "/api/items?q=x";
+    const BODY: &str = r#"{"name":"Lamp","qty":2}"#;
+
+    /// Headers that let a call of role `role` pass the token and the csrf check.
+    fn signed_in(role: &str, key: bool) -> String {
+        let key = if key { "Idempotency-Key: k1\r\n" } else { "" };
+        format!(
+            "Authorization: Bearer {}\r\nCookie: csrf=t1\r\nX-CSRF-Token: t1\r\n{key}",
+            auth::issue("someone@example.test", role, 60)
+        )
+    }
+
+    fn answer_with(
+        method: &str,
+        target: &str,
+        headers: &str,
+        body: &str,
+        state: &Mutex<State>,
+        hits: &Hits,
+    ) -> Response {
+        let raw = format!(
+            "{method} {target} HTTP/1.1\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let request = http::parse(raw.as_bytes()).expect("a complete request");
+        handle::<TestSite>(request, state, hits)
+    }
+
+    fn answer(method: &str, target: &str, headers: &str, body: &str) -> Response {
+        answer_with(
+            method,
+            target,
+            headers,
+            body,
+            &Mutex::new(State::default()),
+            &Hits::none(),
+        )
+    }
+
+    fn body(response: &Response) -> Value {
+        serde_json::from_slice(&response.body).expect("a JSON answer")
+    }
+
+    #[test]
+    fn answers_405_and_names_the_methods_a_path_takes() {
+        let response = answer("DELETE", ADD, "", "");
+        assert_eq!(response.status, 405);
+        assert_eq!(body(&response), json!({ "error": "method_not_allowed" }));
+        assert_eq!(response.headers, [("allow", "GET, POST".to_owned())]);
+    }
+
+    #[test]
+    fn answers_401_without_a_token_and_403_for_a_role_that_is_too_low() {
+        assert_eq!(answer("GET", "/api/admin", "", "").status, 401);
+        assert_eq!(
+            answer("GET", "/api/admin", &signed_in("editor", false), "").status,
+            403
+        );
+        assert_eq!(
+            answer("GET", "/api/admin", &signed_in("admin", false), "").status,
+            200
+        );
+    }
+
+    #[test]
+    fn answers_403_unless_the_csrf_header_repeats_the_cookie() {
+        let token = format!(
+            "Authorization: Bearer {}\r\n",
+            auth::issue("a@example.test", "editor", 60)
+        );
+        let none = answer(
+            "POST",
+            ADD,
+            &format!("{token}Idempotency-Key: k1\r\n"),
+            BODY,
+        );
+        assert_eq!(
+            (none.status, body(&none)),
+            (403, json!({ "error": "bad_csrf" }))
+        );
+        let other = answer(
+            "POST",
+            ADD,
+            &signed_in("editor", false).replace("X-CSRF-Token: t1", "X-CSRF-Token: t2"),
+            BODY,
+        );
+        assert_eq!(other.status, 403);
+        let ok = answer("POST", ADD, &signed_in("editor", true), BODY);
+        assert_eq!(
+            (ok.status, body(&ok)),
+            (201, json!({ "id": 1, "name": "Lamp", "qty": 2 }))
+        );
+    }
+
+    #[test]
+    fn answers_400_and_names_what_a_call_misses_or_gets_wrong() {
+        let no_header = answer("POST", ADD, &signed_in("editor", false), BODY);
+        assert_eq!(
+            body(&no_header),
+            json!({ "error": "missing_header", "header": "idempotency-key" })
+        );
+        assert_eq!(
+            body(&answer("GET", "/api/items", "", "")),
+            json!({ "error": "missing_param", "param": "q" })
+        );
+        let headers = signed_in("editor", true);
+        assert_eq!(
+            body(&answer("POST", ADD, &headers, r#"{"name":"Lamp"}"#)),
+            json!({ "error": "missing_field", "field": "qty" })
+        );
+        assert_eq!(
+            body(&answer("POST", ADD, &headers, r#"{"name":2,"qty":2}"#)),
+            json!({ "error": "bad_type", "field": "name", "expected": "string" })
+        );
+        assert_eq!(
+            body(&answer("POST", ADD, &headers, "name=Lamp")),
+            json!({ "error": "bad_body" })
+        );
+    }
+
+    #[test]
+    fn gives_the_handler_the_path_parameters_and_the_checked_fields() {
+        let response = answer("GET", "/api/items/abc%20def", "", "");
+        assert_eq!(body(&response), json!({ "id": "abc def" }));
+    }
+
+    #[test]
+    fn serves_the_files_the_shell_for_a_page_and_a_404_for_the_rest() {
+        let shell = answer("GET", "/items/3", "", "");
+        assert_eq!(
+            (shell.status, shell.body),
+            (200, b"<h1>shell</h1>".to_vec())
+        );
+        let missing = answer("GET", "/api/nope", "", "");
+        assert_eq!(
+            (missing.status, body(&missing)),
+            (404, json!({ "error": "not_found" }))
+        );
+        assert_eq!(answer("GET", "/favicon.ico", "", "").status, 404);
+    }
+
+    #[test]
+    fn a_post_to_the_reset_path_brings_the_data_back_and_a_get_changes_nothing() {
+        let state = Mutex::new(State::default());
+        let hits = Hits::none();
+        answer_with("POST", ADD, &signed_in("editor", true), BODY, &state, &hits);
+        assert_eq!(answer("GET", "/__reset", "", "").status, 405);
+        let before = answer_with("GET", ADD, "", "", &state, &hits);
+        assert_eq!(body(&before)["count"], 1);
+        assert_eq!(
+            answer_with("POST", "/__reset", "", "", &state, &hits).status,
+            204
+        );
+        let after = answer_with("GET", ADD, "", "", &state, &hits);
+        assert_eq!(body(&after)["count"], 0);
+    }
+
+    #[test]
+    fn writes_one_hit_line_per_request_with_the_time_the_call_and_the_body_shape() {
+        let path = std::env::temp_dir().join(format!("scan-sites-hits-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let hits = Hits::open(Some(path.clone())).expect("a hit log");
+        let state = Mutex::new(State::default());
+        answer_with("POST", ADD, &signed_in("editor", true), BODY, &state, &hits);
+        answer_with("POST", ADD, &signed_in("editor", true), BODY, &state, &hits);
+        let lines = std::fs::read_to_string(&path).expect("the hit log");
+        assert_eq!(lines.lines().count(), 2, "{lines}");
+        let words: Vec<&str> = lines
+            .lines()
+            .next()
+            .expect("a line")
+            .split_whitespace()
+            .collect();
+        assert_eq!(words.len(), 6, "{lines}");
+        assert!(
+            words[0].starts_with("20") && words[0].ends_with('Z'),
+            "{}",
+            words[0]
+        );
+        assert_eq!(
+            &words[1..],
+            [
+                "POST",
+                "/api/items?q=x",
+                "201",
+                "someone@example.test",
+                r#"{"name":"string","qty":"integer"}"#
+            ]
+        );
+        answer_with("POST", "/__reset", "", "", &state, &hits);
+        assert_eq!(std::fs::read_to_string(&path).expect("the hit log"), "");
+        // A log emptied by a scorer while the copy runs takes the next line at its start.
+        std::fs::write(&path, "").expect("emptied by the scorer");
+        answer_with("POST", ADD, &signed_in("editor", true), BODY, &state, &hits);
+        assert_eq!(
+            std::fs::read_to_string(&path)
+                .expect("the hit log")
+                .lines()
+                .count(),
+            1
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_time_is_written_as_utc_to_the_millisecond() {
+        assert_eq!(iso_utc(1_796_981_400_928), "2026-12-11T09:30:00.928Z");
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn a_handler_sets_a_cookie_with_its_answer() {
+        let response = answer("POST", "/api/session", "", "{}");
+        assert_eq!(response.status, 201);
+        assert_eq!(
+            response.headers,
+            [(
+                "set-cookie",
+                "sid=abc; Path=/; SameSite=Lax; HttpOnly".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_multipart_body_reads_by_the_names_of_its_parts() {
+        let multipart = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"photo.png\"\r\n\r\nPNG!\r\n--B\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\nA photo\r\n--B--\r\n";
+        let raw = format!(
+            "POST /api/upload HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {}\r\n\r\n{multipart}",
+            multipart.len()
+        );
+        let request = http::parse(raw.as_bytes()).expect("a complete request");
+        let response = handle::<TestSite>(request, &Mutex::new(State::default()), &Hits::none());
+        assert_eq!(
+            body(&response),
+            json!({ "file": { "filename": "photo.png", "size": 4 }, "caption": "A photo" })
+        );
+    }
+
+    #[test]
+    fn a_field_behind_a_question_mark_may_be_left_out() {
+        assert_eq!(
+            answer("POST", "/api/notes", "", r#"{"text":"hi"}"#).status,
+            201
+        );
+        assert_eq!(
+            answer("POST", "/api/notes", "", r#"{"text":"hi","mediaId":"m1"}"#).status,
+            201
+        );
+        let wrong = answer("POST", "/api/notes", "", r#"{"text":"hi","mediaId":5}"#);
+        assert_eq!(
+            body(&wrong),
+            json!({ "error": "bad_type", "field": "mediaId", "expected": "string" })
+        );
+        assert_eq!(
+            body(&answer("POST", "/api/notes", "", r#"{"mediaId":"m1"}"#)),
+            json!({ "error": "missing_field", "field": "text" })
+        );
+    }
+
+    #[test]
+    fn the_shape_of_a_body_keeps_names_and_types_and_never_a_value() {
+        let value = json!({ "email": "a@b.test", "qty": 2, "price": 1.5, "ok": true, "tags": ["a", "b"], "more": { "x": null }, "none": null, "any": [] });
+        assert_eq!(
+            shape(&value),
+            json!({ "email": "string", "qty": "integer", "price": "number", "ok": "boolean", "tags": ["string"], "more": { "x": "null" }, "none": "null", "any": [] })
+        );
+        assert_eq!(shape(&json!("secret")), json!("string"));
+    }
+}
