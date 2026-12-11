@@ -55,12 +55,32 @@ fn json_array(text: &str) -> Option<Vec<Value>> {
     Some(array)
 }
 
-/// Same-site absolute page URLs from the discovery turn's JSON array.
+/// `url` without a plain in-page anchor: `/#archive` is the page `/` scrolled. A hash
+/// route (`#/cart`, `#!/cart`) names another screen of a single-page app and stays.
+pub(super) fn without_anchor(url: &str) -> &str {
+    match url.split_once('#') {
+        Some((page, fragment)) if !fragment.starts_with('/') && !fragment.starts_with('!') => page,
+        _ => url,
+    }
+}
+
+/// What makes two addresses the same page: the parsed URL without a plain anchor, so
+/// `127.0.0.1:8120`, `http://127.0.0.1:8120` and `http://127.0.0.1:8120/#top` match.
+pub(super) fn page_key(address: &str) -> String {
+    let address = rever_core::address::normalize_address(address);
+    let page = without_anchor(&address);
+    url::Url::parse(page).map_or_else(|_| page.to_owned(), String::from)
+}
+
+/// Same-site absolute page URLs from the discovery turn's JSON array, each without a
+/// plain anchor ([`without_anchor`]).
 pub fn parse_links(text: &str, site: &str, cap: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for item in json_array(text).unwrap_or_default() {
-        let Some(url) = item.as_str() else { continue };
+        let Some(url) = item.as_str().map(without_anchor) else {
+            continue;
+        };
         if !url.starts_with("http://") && !url.starts_with("https://") {
             continue;
         }

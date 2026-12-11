@@ -38,7 +38,9 @@ pub(crate) use log::short_loc;
 pub(crate) use probes::{ProbeOutcomes, run_probes};
 
 use checks::{MACHINE_CHECKS, checklist_for, checklist_keeping};
-use endpoints::{api_endpoints, capture_note, connected_hosts, merge_query_endpoints, parse_links};
+use endpoints::{
+    api_endpoints, capture_note, connected_hosts, merge_query_endpoints, page_key, parse_links,
+};
 use log::{finding_saved, finding_title, machine_finding, shell_summary, short_tag, tool_action};
 use probes::{Probe, ProbePlan, probe_candidate, probe_confirmed, probe_fired, probe_plan};
 use prompts::{
@@ -728,7 +730,7 @@ impl ScanRun {
         links.extend(
             parse_links(text, &site, self.pages as usize + 1)
                 .into_iter()
-                .filter(|link| *link != self.target),
+                .filter(|link| page_key(link) != page_key(&self.target)),
         );
         links.truncate((self.pages as usize).max(1));
         self.links = links;
@@ -1963,6 +1965,21 @@ mod tests {
             ]
         );
         assert_eq!(parse_links("배열 없음", &site, 10), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_plain_anchor_is_the_same_page_and_a_hash_route_is_another() {
+        let site = scope_key("http://127.0.0.1:8120/").unwrap();
+        let text = r##"["http://127.0.0.1:8120/#archive","http://127.0.0.1:8120/","http://127.0.0.1:8120/shop#top","http://127.0.0.1:8120/shop","http://127.0.0.1:8120/#","http://127.0.0.1:8120/#/cart","http://127.0.0.1:8120/#!/orders"]"##;
+        assert_eq!(
+            parse_links(text, &site, 10),
+            vec![
+                "http://127.0.0.1:8120/".to_owned(),
+                "http://127.0.0.1:8120/shop".to_owned(),
+                "http://127.0.0.1:8120/#/cart".to_owned(),
+                "http://127.0.0.1:8120/#!/orders".to_owned(),
+            ]
+        );
     }
 
     fn api_call(id: &str, method: &str, url: &str, status: Option<u16>) -> CapturedRequest {
@@ -4396,6 +4413,19 @@ mod api_scan_tests {
         assert_eq!(
             scan.links,
             [TARGET.to_owned(), "https://shop.example.test/a".to_owned()]
+        );
+    }
+
+    #[rstest]
+    #[case::typed_with_a_slash("http://127.0.0.1:8120/")]
+    #[case::typed_without_a_slash("http://127.0.0.1:8120")]
+    #[case::typed_without_a_scheme("127.0.0.1:8120")]
+    fn an_anchor_on_the_target_is_not_a_second_page(#[case] target: &str) {
+        let mut scan = ScanRun::api_scan(target, 8);
+        scan.set_links(r##"["http://127.0.0.1:8120/#archive","http://127.0.0.1:8120/#/cart"]"##);
+        assert_eq!(
+            scan.links,
+            [target.to_owned(), "http://127.0.0.1:8120/#/cart".to_owned()]
         );
     }
 

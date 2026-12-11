@@ -279,6 +279,15 @@ impl Browser {
 
     /// Show the new scan in the dialog and pump it once a second until it ends.
     fn run_scan(&mut self, cx: &mut Context<Self>) {
+        // The scan's map counts from here: a page loaded before it is not this scan's.
+        if let Some(scan) = self.scan.as_mut() {
+            let traffic = self
+                .stores
+                .traffic
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            scan.endpoints.skip_present(&traffic);
+        }
         self.redteam_running = true;
         self.redteam_log_open = true;
         // A new scan starts pinned to the newest line.
