@@ -201,6 +201,41 @@ impl Drop for LabHostsForTest {
 #[cfg(test)]
 pub(crate) const LAB_OFF_LOOPBACK: &str = "https://shop.lab-asks-first.test/";
 
+/// A test hook: the agent and model a scan's sessions run on when `value` names
+/// them, as `REVER_TEST_SCAN_MODEL` does for a test instance that a harness starts
+/// and no one clicks (`scan-bench api`). A `glm` model is GLM through the Claude CLI
+/// and anything else is that model of the Claude CLI, as the dialog's model chip picks
+/// them. `None`, for nothing named, leaves the app's default: a user's app never sets
+/// the variable.
+pub fn test_scan_model_named(
+    value: Option<&str>,
+) -> Option<(rever_ui_state::constants::AcpAgentId, String)> {
+    use rever_ui_state::constants::AcpAgentId;
+    let model = value?.trim();
+    if model.is_empty() {
+        return None;
+    }
+    // `glm` alone is GLM at its own default, which the picker calls `default`.
+    let glm = model.starts_with("glm");
+    Some((
+        if glm {
+            AcpAgentId::Glm
+        } else {
+            AcpAgentId::ClaudeCode
+        },
+        match (glm, model) {
+            (true, "glm") => "default".to_owned(),
+            _ => model.to_owned(),
+        },
+    ))
+}
+
+/// The test hook [`test_scan_model_named`] for this process's environment
+/// (`REVER_TEST_SCAN_MODEL`).
+pub fn test_scan_model_from_env() -> Option<(rever_ui_state::constants::AcpAgentId, String)> {
+    test_scan_model_named(std::env::var("REVER_TEST_SCAN_MODEL").ok().as_deref())
+}
+
 /// What a scan is for. Both share the dialog, the phase machine and the tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScanPurpose {
@@ -2677,6 +2712,29 @@ mod tests {
     use super::probes::{body_params, probes_for};
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_scan_model_named_for_a_test_instance_tells_the_agent_from_its_name() {
+        use rever_ui_state::constants::AcpAgentId;
+        let named = |value: &str| test_scan_model_named(Some(value));
+        assert_eq!(
+            named("glm-5.4[1m]"),
+            Some((AcpAgentId::Glm, "glm-5.4[1m]".to_owned()))
+        );
+        assert_eq!(
+            named("claude-sonnet-5-5"),
+            Some((AcpAgentId::ClaudeCode, "claude-sonnet-5-5".to_owned()))
+        );
+        // `glm` alone is GLM at its own default, as the picker's `default` is.
+        assert_eq!(
+            named("  glm  "),
+            Some((AcpAgentId::Glm, "default".to_owned()))
+        );
+        // Nothing named leaves the app's default.
+        for value in [None, Some(""), Some("  ")] {
+            assert_eq!(test_scan_model_named(value), None, "{value:?}");
+        }
+    }
 
     #[test]
     fn extracts_only_same_site_page_links_excluding_assets() {
