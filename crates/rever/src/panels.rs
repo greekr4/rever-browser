@@ -196,7 +196,7 @@ impl Views {
         .detach();
         let redteam_target = cx.new(|cx| TextInput::new(lang.t("scan.bar.placeholder"), cx));
         cx.subscribe(&redteam_target, |this, _, _: &Submitted, cx| {
-            this.start_redteam(cx)
+            this.ask_or_start_redteam(cx)
         })
         .detach();
         let redteam_pages = cx.new(|cx| TextInput::new("8", cx));

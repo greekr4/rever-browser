@@ -1236,6 +1236,11 @@ pub(crate) struct Browser {
     /// The user said yes to exploring a public target for the next API scan only.
     /// Starting a scan takes it back to no, so it is never kept.
     pub scan_public_yes: bool,
+    /// The public target the dialog asks about before its API scan starts, while
+    /// the user has not answered.
+    pub scan_public_ask: Option<String>,
+    /// Takes y, n and Enter while the dialog asks.
+    pub scan_ask_focus: FocusHandle,
     /// The API scan's export carries the user's sign-in (`secrets.json`).
     pub scan_sign_in: bool,
     /// What the last export of the API scan did, shown under its buttons.
@@ -2381,6 +2386,8 @@ impl Browser {
             scan_fence: None,
             scan_explore: true,
             scan_public_yes: false,
+            scan_public_ask: None,
+            scan_ask_focus: cx.focus_handle(),
             scan_sign_in: false,
             scan_export_notice: None,
             scan_mcp: None,
@@ -2600,15 +2607,14 @@ impl Browser {
                 // Any event redraws the page below, and the redraw reads the cursor. A
                 // box that only sets `cursor` paints no frame when the pointer enters it.
                 EngineEvent::Cursor => {}
-                EngineEvent::Opened(id) => {
+                EngineEvent::Opened { id, opener } => {
                     // A window an explore worker's click opened closes with the scan.
-                    // shortcut: a window the user opens meanwhile closes too. Tell
-                    // them apart by the opener when that shows up.
-                    if self
+                    // One the user opens from a tab of theirs is never the scan's.
+                    let exploring = self
                         .scan
                         .as_ref()
-                        .is_some_and(|scan| scan.running() && scan.explores())
-                    {
+                        .is_some_and(|scan| scan.running() && scan.explores());
+                    if redteam::opened_by_scan(exploring, &self.scan_tab_ids, opener) {
                         self.scan_tab_ids.push(id);
                     }
                     self.tabs

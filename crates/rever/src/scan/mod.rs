@@ -118,7 +118,7 @@ const EXPLORE_PAGE_TOKENS: u64 = 600_000;
 /// The output share of [`EXPLORE_PAGE_TOKENS`].
 const EXPLORE_PAGE_OUTPUT: u64 = 30_000;
 /// Tokens all explore workers of one scan may spend. Past it the scan goes to its report.
-const EXPLORE_SCAN_TOKENS: u64 = 3_000_000;
+pub(crate) const EXPLORE_SCAN_TOKENS: u64 = 3_000_000;
 /// How long one scan may explore, counted from its first queued page.
 const EXPLORE_SCAN_TIME: Duration = Duration::from_secs(10 * 60);
 /// No new explore worker starts while the app's memory footprint is above this.
@@ -325,7 +325,7 @@ fn done_count(text: &str) -> Option<u32> {
 }
 
 /// `n` with a comma every three digits, as the log writes token counts.
-fn grouped(n: u64) -> String {
+pub(crate) fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (at, digit) in digits.chars().enumerate() {

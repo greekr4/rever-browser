@@ -210,11 +210,41 @@ impl Browser {
         }
     }
 
+    /// The dialog's Start: an API scan that would explore a public target asks first,
+    /// once for this scan. Every other scan starts.
+    pub fn ask_or_start_redteam(&mut self, cx: &mut Context<Self>) {
+        let target = self.views.redteam_target.read(cx).text().trim().to_owned();
+        if !self.redteam_running && asks_first(self.redteam_purpose, self.scan_explore, &target) {
+            self.scan_public_ask = Some(target);
+            self.pending_focus = Some(self.scan_ask_focus.clone());
+            cx.notify();
+            return;
+        }
+        self.start_redteam(cx);
+    }
+
+    /// The user's answer to the dialog's question: yes explores this scan's public
+    /// target, no keeps the watch only scan. A target edited since the question
+    /// starts nothing.
+    pub fn answer_public_ask(&mut self, yes: bool, cx: &mut Context<Self>) {
+        let Some(asked) = self.scan_public_ask.take() else {
+            return;
+        };
+        if self.views.redteam_target.read(cx).text().trim() == asked {
+            self.scan_public_yes = yes;
+            self.start_redteam(cx);
+        }
+        // A scan that did not start keeps no yes for the next one.
+        self.scan_public_yes = false;
+        cx.notify();
+    }
+
     /// Run the configured scan: the ported scan-store orchestrator (auth →
     /// discovery → per-tab workers → probes → report), streaming into the
     /// dialog. Worker turns are their own CLI sessions.
     pub fn start_redteam(&mut self, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
+        self.scan_public_ask = None;
         // A finished scan stays on screen (its report); Start replaces it.
         if target.is_empty() || self.agent_busy || self.redteam_running {
             return;
@@ -1233,6 +1263,18 @@ pub(super) fn tab_position(tabs: &[TabId], id: TabId) -> Result<usize, String> {
         .ok_or_else(|| bridge::TAB_GONE.to_owned())
 }
 
+/// Whether Start asks before the scan: an API scan that explores (`explore`) a public
+/// target, whose answer only the user can give.
+pub(super) fn asks_first(purpose: ScanPurpose, explore: bool, target: &str) -> bool {
+    purpose == ScanPurpose::ApiScan && explore && crate::scan::holds_write_fence(target)
+}
+
+/// Whether a window that the tab `opener` opened belongs to the scan: only while it
+/// explores, and only when one of its own tabs (`scan_tabs`) opened it.
+pub(super) fn opened_by_scan(exploring: bool, scan_tabs: &[TabId], opener: TabId) -> bool {
+    exploring && scan_tabs.contains(&opener)
+}
+
 /// Where the tab the app opened for the scan (`opened`, its index then and its id) is
 /// among `tabs` now. A tab that closed meanwhile is gone; one that moved is found by
 /// its id, so no other tab is taken for it.
@@ -1276,6 +1318,46 @@ fn load_outcome(
 #[cfg(test)]
 mod slot_tests {
     use super::*;
+
+    #[test]
+    fn an_api_scan_of_a_public_target_asks_first() {
+        assert!(asks_first(
+            ScanPurpose::ApiScan,
+            true,
+            "https://shop.example.com/"
+        ));
+    }
+
+    #[test]
+    fn an_api_scan_of_a_loopback_or_private_target_starts_without_asking() {
+        assert!(
+            !asks_first(ScanPurpose::ApiScan, true, "http://127.0.0.1:8099/")
+                && !asks_first(ScanPurpose::ApiScan, true, "http://192.168.0.10/")
+        );
+    }
+
+    #[test]
+    fn a_red_team_scan_or_an_api_scan_without_explore_does_not_ask() {
+        assert!(
+            !asks_first(ScanPurpose::RedTeam, true, "https://shop.example.com/")
+                && !asks_first(ScanPurpose::ApiScan, false, "https://shop.example.com/")
+        );
+    }
+
+    #[test]
+    fn a_window_a_scan_tab_opens_while_exploring_joins_the_scan() {
+        assert!(opened_by_scan(true, &[TabId(4), TabId(7)], TabId(7)));
+    }
+
+    #[test]
+    fn a_window_the_user_opens_during_an_exploring_scan_stays_theirs() {
+        assert!(!opened_by_scan(true, &[TabId(4), TabId(7)], TabId(1)));
+    }
+
+    #[test]
+    fn a_window_a_scan_tab_opens_without_exploring_stays_out() {
+        assert!(!opened_by_scan(false, &[TabId(7)], TabId(7)));
+    }
 
     #[test]
     fn a_scan_tab_still_at_its_index_is_loaded() {

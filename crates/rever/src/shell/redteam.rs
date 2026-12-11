@@ -10,7 +10,7 @@
 
 use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, DragMoveEvent, FontWeight, Hsla,
-    MouseButton, MouseDownEvent, ScrollEvent, div, prelude::*, px, relative, rgb,
+    KeyDownEvent, MouseButton, MouseDownEvent, ScrollEvent, div, prelude::*, px, relative, rgb,
 };
 use std::time::Duration;
 
@@ -157,10 +157,11 @@ fn dialog_frame(rx: f32, ry: f32, w: f32) -> Div {
 }
 
 /// The intensity an API scan of `target` works at, for its Risk row. Model workers
-/// click and type on a local or lab target and its writes pass the fence ("probe").
-/// Any other target is only opened and watched ("readonly").
-fn api_scan_intensity(target: &str) -> &'static str {
-    if crate::scan::can_explore(target) {
+/// click and type on a local or lab target, or on a public one the user said yes to
+/// for the scan on screen (`yes`) ("probe"). Any other target is only opened and
+/// watched ("readonly").
+fn api_scan_intensity(target: &str, yes: bool) -> &'static str {
+    if crate::scan::may_explore(target, yes) {
         "probe"
     } else {
         "readonly"
@@ -202,7 +203,12 @@ impl Browser {
 
         // An API scan's risk is the level of what it does to the target it would scan.
         let intensity = if api {
-            api_scan_intensity(self.views.redteam_target.read(cx).text().trim())
+            let target = self.views.redteam_target.read(cx).text().trim().to_owned();
+            // The scan on screen explored this public target: the user said yes to it.
+            let yes = scan.is_some_and(|scan| {
+                scan.purpose() == ScanPurpose::ApiScan && scan.explores() && scan.target() == target
+            });
+            api_scan_intensity(&target, yes)
         } else {
             self.redteam_intensity
         };
@@ -352,36 +358,39 @@ impl Browser {
                 )
                 .into_any_element()
         } else {
-            let target_row = div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .text_color(rgb(CRT_DIM))
-                        .child(lang.t("scan.panel.target")),
-                )
-                .child(div().flex_1().child(self.views.redteam_target.clone()))
-                .child(
-                    div()
-                        .text_color(rgb(CRT_DIM))
-                        .child(lang.t("scan.bar.pages")),
-                )
-                .child(div().w(px(54.0)).child(self.views.redteam_pages.clone()))
-                .child(
-                    div()
-                        .id("redteam-start")
-                        .px(px(14.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(rgb(CRT_GREEN))
-                        .text_color(rgb(CRT_BG))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .hover(move |s| s.opacity(0.9))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_redteam(cx)))
-                        .child(format!("▶ {}", lang.t("scan.panel.start"))),
-                );
+            let target_row =
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_color(rgb(CRT_DIM))
+                            .child(lang.t("scan.panel.target")),
+                    )
+                    .child(div().flex_1().child(self.views.redteam_target.clone()))
+                    .child(
+                        div()
+                            .text_color(rgb(CRT_DIM))
+                            .child(lang.t("scan.bar.pages")),
+                    )
+                    .child(div().w(px(54.0)).child(self.views.redteam_pages.clone()))
+                    .child(
+                        div()
+                            .id("redteam-start")
+                            .px(px(14.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(CRT_GREEN))
+                            .text_color(rgb(CRT_BG))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(move |s| s.opacity(0.9))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.ask_or_start_redteam(cx)
+                            }))
+                            .child(format!("▶ {}", lang.t("scan.panel.start"))),
+                    );
 
             // No mode/intensity picker: the panel always runs the full scan (all
             // probes, all permissions). The intensity is shown read-only; the
@@ -747,6 +756,107 @@ impl Browser {
                     .when(log_open, |section| section.child(body))
             });
 
+        // A public target asks once before its API scan, as prompt lines in the log
+        // box: y explores, n or Enter keeps the watch only scan.
+        let ask_section: Option<AnyElement> = self
+            .scan_public_ask
+            .as_deref()
+            .filter(|_| api && !running)
+            .map(|asked| {
+                let host = url::Url::parse(&rever_core::address::normalize_address(asked))
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| asked.to_owned());
+                let line = |glyph: &'static str| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().flex_none().text_color(rgb(CRT_DIM)).child(mmss(0)))
+                        .child(div().flex_none().text_color(rgb(CRT_GREEN)).child(glyph))
+                };
+                let key = |id: &'static str, label: &'static str, yes: bool| {
+                    div()
+                        .id(id)
+                        .flex_none()
+                        .px(px(5.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(rgb(if yes { CRT_GREEN } else { CRT_EDGE }))
+                        .text_color(rgb(if yes { CRT_GREEN } else { CRT_FG }))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.answer_public_ask(yes, cx)
+                        }))
+                        .child(label)
+                };
+                let caret = div()
+                    .flex_none()
+                    .text_color(rgb(CRT_GREEN))
+                    .child("█")
+                    .with_animation(
+                        "scan-ask-cursor",
+                        Animation::new(Duration::from_millis(1060)).repeat(),
+                        |el, delta| el.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
+                    );
+                div()
+                    .id("scan-ask")
+                    .track_focus(&self.scan_ask_focus)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.modifiers.modified() {
+                            return;
+                        }
+                        match event.keystroke.key.as_str() {
+                            "y" => this.answer_public_ask(true, cx),
+                            "n" | "enter" => this.answer_public_ask(false, cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(CRT_PANEL))
+                    .text_size(px(11.0))
+                    .child(
+                        line("»").child(
+                            div()
+                                .text_color(rgb(CRT_FG))
+                                .child(lang.t("scan.ask.public").replace("{host}", &host)),
+                        ),
+                    )
+                    .child(
+                        line("$").items_start().child(
+                            div()
+                                .flex_1()
+                                .text_color(rgb(CRT_FG))
+                                .line_height(relative(1.4))
+                                .child(lang.t("scan.ask.explore").replace(
+                                    "{tokens}",
+                                    &crate::scan::grouped(crate::scan::EXPLORE_SCAN_TOKENS),
+                                )),
+                        ),
+                    )
+                    .child(
+                        line("$")
+                            .child(key("scan-ask-yes", "y", true))
+                            .child(lang.t("scan.ask.yes"))
+                            .child(key("scan-ask-no", "n", false))
+                            .child(lang.t("scan.ask.no"))
+                            .child(caret),
+                    )
+                    .into_any_element()
+            });
+        // The question stands where the log would.
+        let log_section = if ask_section.is_some() {
+            ask_section
+        } else {
+            log_section.map(IntoElement::into_any_element)
+        };
+
         // The banner heads the terminal screen and types in line by line on
         // open (a one-shot ~1.6s reveal, self-driven by the animation frame
         // request). The animation state is keyed by the element id, so it plays
@@ -989,10 +1099,23 @@ mod tests {
 
     #[test]
     fn api_scan_risk_is_caution_where_it_explores_and_safe_elsewhere() {
-        assert_eq!(api_scan_intensity("http://127.0.0.1:8120/"), "probe");
-        assert_eq!(api_scan_intensity("localhost:3000"), "probe");
-        assert_eq!(api_scan_intensity("https://example.com/"), "readonly");
-        assert_eq!(api_scan_intensity(""), "readonly");
+        assert_eq!(api_scan_intensity("http://127.0.0.1:8120/", false), "probe");
+        assert_eq!(api_scan_intensity("localhost:3000", false), "probe");
+        assert_eq!(
+            api_scan_intensity("https://example.com/", false),
+            "readonly"
+        );
+        assert_eq!(api_scan_intensity("", false), "readonly");
+    }
+
+    #[test]
+    fn a_public_api_scan_answered_yes_is_caution() {
+        assert_eq!(api_scan_intensity("https://example.com/", true), "probe");
+    }
+
+    #[test]
+    fn a_yes_does_not_raise_a_private_target_to_caution() {
+        assert_eq!(api_scan_intensity("http://192.168.0.10/", true), "readonly");
     }
 
     #[gpui::test]

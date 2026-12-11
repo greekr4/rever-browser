@@ -90,8 +90,12 @@ pub struct TabId(pub u32);
 /// What happened inside the engine since the last [`Engine::pump`].
 pub enum EngineEvent {
     FrameReady(TabId),
-    /// The page opened a window (`target="_blank"`, `window.open`): it is a new tab.
-    Opened(TabId),
+    /// The page `opener` opened a window (`target="_blank"`, `window.open`): it is a
+    /// new tab.
+    Opened {
+        id: TabId,
+        opener: TabId,
+    },
     /// The page closed itself with `window.close()`.
     Closed(TabId),
     Title(TabId, String),
@@ -269,7 +273,10 @@ impl WebViewDelegate for Delegate {
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
-        self.push(EngineEvent::Opened(id));
+        self.push(EngineEvent::Opened {
+            id,
+            opener: self.tab,
+        });
     }
 
     fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
