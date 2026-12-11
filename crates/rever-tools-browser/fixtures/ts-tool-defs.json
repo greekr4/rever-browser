@@ -408,7 +408,7 @@
   },
   {
     "name": "browser_select_option",
-    "description": "Choose option(s) in a <select> identified by ref (from the latest browser_snapshot). A native dropdown is drawn by the OS, so browser_click and browser_type cannot reach its options — this is the only way to answer one. Match by option value or by visible label; if nothing matches, the error lists the available options. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
+    "description": "Choose option(s) in a <select> identified by ref (from the latest browser_snapshot). A native dropdown is drawn by the OS, so browser_click and browser_type cannot reach its options — this is the only way to answer one. Match by option value or by visible label; if nothing matches, the error lists the available options. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Pass `tab` (browser_tabs index) when the ref came from a background tab's snapshot, since refs are per-tab.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -423,6 +423,12 @@
             "type": "string"
           },
           "description": "Option values or visible labels to select. Pass one for a normal select, several for a multiple one."
+        },
+        "tab": {
+          "description": "Tab the ref belongs to (browser_tabs index; default: the selected tab)",
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
         }
       },
       "required": [
