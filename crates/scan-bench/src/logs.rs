@@ -18,6 +18,7 @@ pub const PHASES: &[&str] = &[
     "discovery",
     "scope-add",
     "worker",
+    "explore",
     "collect",
     "path-probe",
     "probe",
@@ -61,8 +62,12 @@ pub struct PhaseTotal {
 /// Which phase a session belongs to, by the prompt that started it.
 pub fn phase_of(prompt: &str) -> &'static str {
     let start = |n| start(prompt, n);
+    // An API scan's explore worker opens like a page worker and says its purpose next.
+    if start(1000).contains("이 페이지가 부르는 API 엔드포인트를 드러내는 것이다")
+    {
+        "explore"
     // A worker told its tab gets another first sentence than one that has to find it.
-    if start(600).contains("여러 탭이 열려 있다") || start(600).contains("이 페이지다(URL")
+    } else if start(600).contains("여러 탭이 열려 있다") || start(600).contains("이 페이지다(URL")
     {
         "worker"
     } else if start(60).starts_with("Red Team 단일 엔드포인트") {
@@ -336,6 +341,12 @@ mod tests {
             "discovery"
         );
         assert_eq!(phase_of("scope_add({ hosts: [] }) 로"), "scope-add");
+        assert_eq!(
+            phase_of(
+                "탭 3 이 이 페이지다(URL http://a.test/x). 그 탭만 다룬다. 모든 호출에 \"tab\":3 을 넣는다.\n- 목적은 이 페이지가 부르는 API 엔드포인트를 드러내는 것이다."
+            ),
+            "explore"
+        );
         assert_eq!(phase_of("여러 탭이 열려 있다. browser_tabs"), "worker");
         assert_eq!(
             phase_of("탭 3 이 이 페이지다(URL http://a.test/x)."),
