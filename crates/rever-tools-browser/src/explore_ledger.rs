@@ -12,7 +12,7 @@
 //! the app crate that runs the scan already depends on this one.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
@@ -204,6 +204,8 @@ pub struct ExploreLedger {
     /// For a label pressed with a result: the first page it was pressed on. Bounded
     /// by the actions, so by their caps.
     pressed_on: HashMap<String, String>,
+    /// The pages any worker recorded a press on.
+    worked: HashSet<String>,
 }
 
 impl ExploreLedger {
@@ -252,6 +254,25 @@ impl ExploreLedger {
         {
             *state = PageState::Done(worker);
         }
+    }
+
+    /// The worker ended. Each page it still holds goes to done when any worker
+    /// recorded a press there and back to waiting when nobody did, so another
+    /// worker explores it. Returns the pages that wait again.
+    pub fn release_pages(&mut self, worker: Worker) -> Vec<String> {
+        let mut waiting = Vec::new();
+        for (key, state) in &mut self.pages {
+            if *state != PageState::Exploring(worker) {
+                continue;
+            }
+            if self.worked.contains(key) {
+                *state = PageState::Done(worker);
+            } else {
+                *state = PageState::Waiting;
+                waiting.push(key.clone());
+            }
+        }
+        waiting
     }
 
     /// Claim pressing `label` on the page `page` ([`page_key`]) for `worker` at `now`.
@@ -350,6 +371,7 @@ impl ExploreLedger {
                 action.endpoints.push(endpoint.clone());
             }
         }
+        self.worked.insert(page.to_owned());
         if outcome == Outcome::Pressed && !action.endpoints.is_empty() {
             self.pressed_on
                 .entry(label_key(label).into_owned())
@@ -630,6 +652,49 @@ mod tests {
                 outcome: Outcome::Pressed,
                 endpoints: endpoints(1),
             }
+        );
+    }
+
+    #[test]
+    fn a_page_another_worker_pressed_on_is_done_when_its_holder_ends() {
+        let mut ledger = ExploreLedger::new();
+        let page = "http://h:80/a";
+        ledger.claim_page(page, 1);
+        ledger.claim_action(page, "button \"Go\"", 2, Instant::now());
+        ledger.record_action(page, "button \"Go\"", 2, Outcome::Pressed, &[]);
+        assert_eq!(
+            (ledger.release_pages(1), ledger.page(page)),
+            (Vec::<String>::new(), Some(PageState::Done(1)))
+        );
+    }
+
+    #[test]
+    fn an_ended_worker_gives_back_pages_it_only_passed_through() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        let (passed, worked) = ("http://h:80/a".to_owned(), "http://h:80/b".to_owned());
+        for page in [&home(), &passed, &worked] {
+            ledger.claim_page(page, 1);
+        }
+        ledger.finish_page(&home(), 1);
+        ledger.claim_page("http://h:80/c", 2);
+        ledger.claim_action(&worked, "button \"Go\"", 1, now);
+        ledger.record_action(&worked, "button \"Go\"", 1, Outcome::Pressed, &[]);
+        let waiting = ledger.release_pages(1);
+        assert_eq!(
+            (
+                waiting,
+                [home().as_str(), &passed, &worked, "http://h:80/c"].map(|page| ledger.page(page))
+            ),
+            (
+                vec![passed.clone()],
+                [
+                    Some(PageState::Done(1)),
+                    Some(PageState::Waiting),
+                    Some(PageState::Done(1)),
+                    Some(PageState::Exploring(2)),
+                ]
+            )
         );
     }
 

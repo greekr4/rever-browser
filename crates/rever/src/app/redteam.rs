@@ -13,6 +13,7 @@ use rever_ui_state::constants::AcpAgentId;
 use url::Url;
 
 use crate::bridge;
+use crate::engine::TabId;
 use crate::scan::ScanPurpose;
 
 use super::chat::model_names;
@@ -189,6 +190,7 @@ impl Browser {
         let _ = self.wake.unbounded_send(());
         self.scan_tabs.clear();
         self.scan_tab_ids.clear();
+        self.scan_slot_ids.clear();
         self.ws_probed.clear();
         let mut scan = crate::scan::ScanRun::new(
             &target,
@@ -230,6 +232,10 @@ impl Browser {
     fn start_api_scan(&mut self, target: &str, pages: u32, explore: bool, cx: &mut Context<Self>) {
         let mut scan = crate::scan::ScanRun::api_scan(target, pages);
         scan.set_explore(explore);
+        scan.set_share(
+            self.tool_context
+                .state::<rever_tools_browser::explore_share::ExploreShare>(),
+        );
         // The shelf takes in what the capture holds before the scan starts, so a call
         // from before it (a Red Team sweep's) is not dated inside it.
         let ingested = now_ms();
@@ -274,6 +280,7 @@ impl Browser {
         }
         self.scan_tabs.clear();
         self.scan_tab_ids.clear();
+        self.scan_slot_ids.clear();
         self.ws_probed.clear();
         self.scan_mcp = None;
         self.scan_export_notice = None;
@@ -691,6 +698,7 @@ impl Browser {
                 // picks the flag up right after this pump.
                 crate::scan::ScanAction::CloseScanTabs => self.close_scan_tabs = true,
                 crate::scan::ScanAction::CollectLinks(tab) => self.collect_scan_links(tab, cx),
+                crate::scan::ScanAction::LoadInTab(tab, url) => self.load_scan_tab(tab, url, cx),
             }
         }
         let was_running = self.redteam_running;
@@ -746,6 +754,60 @@ impl Browser {
         rever_scope::scope::set_scope(&hold.scope);
     }
 
+    /// Load the page into a scan tab an explore worker left and tell the scan, as an
+    /// opened tab is told. The tab is named by its id, so a tab that closed or moved
+    /// meanwhile is never loaded, and only that tab can be the scan's again.
+    fn load_scan_tab(&mut self, slot: usize, url: String, cx: &mut Context<Self>) {
+        let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
+        let Some(id) = slot_tab(&ids, &self.scan_slot_ids, slot) else {
+            if let Some(scan) = self.scan.as_mut() {
+                scan.tab_lost(&url);
+            }
+            self.pump_scan(cx);
+            return;
+        };
+        let (answer, loaded) = oneshot::channel();
+        let _ = self
+            .tool_tx
+            .unbounded_send(bridge::Command::NavigateTab(id, url.clone(), answer));
+        let _ = self.wake.unbounded_send(());
+        cx.spawn(async move |this, cx| {
+            let loaded = loaded
+                .await
+                .unwrap_or_else(|_| Err("the app did not answer".to_owned()));
+            let _ = this.update(cx, |this, cx| {
+                this.scan_tab_loaded(&url, slot, id, &loaded, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The scan tab `id` at `slot` loaded the page `url`, or did not. Nothing is
+    /// enrolled here: the tab was the scan's before, and a tab that is not the scan's
+    /// at `slot` any more retires the slot.
+    fn scan_tab_loaded(
+        &mut self,
+        url: &str,
+        slot: usize,
+        id: TabId,
+        loaded: &Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
+        let outcome = load_outcome(&ids, &self.scan_slot_ids, slot, id, loaded);
+        if let Some(scan) = self.scan.as_mut() {
+            match outcome {
+                Loaded::Opened => scan.tab_opened(url, Some(slot)),
+                Loaded::Failed => scan.tab_opened(url, None),
+                Loaded::Lost => scan.tab_lost(url),
+            }
+        }
+        if outcome == Loaded::Opened {
+            self.scan_probe_websockets(slot, cx);
+        }
+        self.pump_scan(cx);
+    }
+
     /// Read the links of the page in the scan's tab once it had a moment to settle, and
     /// hand them to the scan. A page that answers nothing leaves the scan its target.
     fn collect_scan_links(&mut self, tab: usize, cx: &mut Context<Self>) {
@@ -763,8 +825,14 @@ impl Browser {
                 answer,
             ));
             let _ = wake.unbounded_send(());
+            // A page that never answers must not hold the scan until its time cap.
+            let timer = Box::pin(cx.background_executor().timer(SCAN_LINKS_WAIT));
+            let reply = match futures::future::select(answered, timer).await {
+                futures::future::Either::Left((reply, _)) => reply.ok().and_then(Result::ok),
+                futures::future::Either::Right(_) => None,
+            };
             let text = if sent.is_ok() {
-                match answered.await.ok().and_then(Result::ok) {
+                match reply {
                     Some(serde_json::Value::String(text)) => text,
                     Some(other) => other.to_string(),
                     None => String::new(),
@@ -774,7 +842,7 @@ impl Browser {
             };
             let _ = this.update(cx, |this, cx| {
                 if let Some(scan) = this.scan.as_mut() {
-                    scan.set_links(&text);
+                    scan.links_collected(tab, &text);
                 }
                 this.pump_scan(cx);
             });
@@ -947,8 +1015,12 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let tab = opened.as_ref().ok().copied();
-        if let Some(id) = tab.and_then(|tab| self.tabs.get(tab)).map(|tab| tab.id) {
-            self.scan_tab_ids.push(id);
+        if let Some((tab, id)) = tab.and_then(|tab| self.tabs.get(tab).map(|t| (tab, t.id))) {
+            self.scan_slot_ids.insert(tab, id);
+            // A reused tab is in the list already.
+            if !self.scan_tab_ids.contains(&id) {
+                self.scan_tab_ids.push(id);
+            }
         }
         if let Some(tab) = tab {
             // An exploring scan claims and marks for its own tabs only.
@@ -1062,5 +1134,134 @@ pub(super) fn scan_picker_props(browser: &WeakEntity<Browser>, cx: &App) -> Mode
         disabled: running,
         new_tab: false,
         column: None,
+    }
+}
+
+/// How long the links of a scan tab are waited for.
+const SCAN_LINKS_WAIT: Duration = Duration::from_secs(10);
+
+/// The scan's tab at `slot`: the tab the scan was given at that index (`given`), when
+/// it is still there among `tabs`. A tab that closed, or moved because a tab before
+/// it closed, has none, so a page never loads into a tab that is not the scan's.
+fn slot_tab(
+    tabs: &[TabId],
+    given: &std::collections::HashMap<usize, TabId>,
+    slot: usize,
+) -> Option<TabId> {
+    let id = given.get(&slot)?;
+    (tabs.get(slot) == Some(id)).then_some(*id)
+}
+
+/// Where the tab `id` is among `tabs`, or [`bridge::TAB_GONE`] when it closed.
+pub(super) fn tab_position(tabs: &[TabId], id: TabId) -> Result<usize, String> {
+    tabs.iter()
+        .position(|tab| *tab == id)
+        .ok_or_else(|| bridge::TAB_GONE.to_owned())
+}
+
+/// What a page load in a scan tab means for the scan.
+#[derive(Debug, PartialEq)]
+enum Loaded {
+    /// The scan's tab at its slot has the page.
+    Opened,
+    /// The page did not load (a bad URL, or the app did not answer); the tab stays.
+    Failed,
+    /// The tab closed or left its slot: the slot is retired.
+    Lost,
+}
+
+/// The load of a page in the scan tab `id` at `slot` answered `loaded`.
+fn load_outcome(
+    tabs: &[TabId],
+    given: &std::collections::HashMap<usize, TabId>,
+    slot: usize,
+    id: TabId,
+    loaded: &Result<(), String>,
+) -> Loaded {
+    if slot_tab(tabs, given, slot) != Some(id) {
+        return Loaded::Lost;
+    }
+    match loaded {
+        Ok(()) => Loaded::Opened,
+        Err(error) if error == bridge::TAB_GONE => Loaded::Lost,
+        Err(_) => Loaded::Failed,
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    #[test]
+    fn a_scan_tab_still_at_its_index_is_loaded() {
+        let given = [(1, TabId(7))].into();
+        assert_eq!(slot_tab(&[TabId(5), TabId(7)], &given, 1), Some(TabId(7)));
+    }
+
+    #[test]
+    fn a_scan_tab_that_closed_is_not_loaded() {
+        let given = [(1, TabId(7))].into();
+        assert_eq!(slot_tab(&[TabId(5)], &given, 1), None);
+    }
+
+    #[test]
+    fn the_owner_tab_shifted_into_a_scan_index_is_not_loaded() {
+        // Tab 5 at index 0 and the scan's tab 9 closed: the scan's tab 7 moved to
+        // index 0 and the owner's tab 8 sits at index 1.
+        let given = [(1, TabId(7)), (2, TabId(9))].into();
+        assert_eq!(
+            [1, 2].map(|slot| slot_tab(&[TabId(7), TabId(8)], &given, slot)),
+            [None, None]
+        );
+    }
+
+    #[test]
+    fn a_tab_closed_before_its_load_is_handled_answers_that_it_is_gone() {
+        assert_eq!(
+            tab_position(&[TabId(5), TabId(8)], TabId(7)),
+            Err(bridge::TAB_GONE.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_scan_tab_that_moved_is_still_found_by_its_id() {
+        assert_eq!(tab_position(&[TabId(7), TabId(8)], TabId(7)), Ok(0));
+    }
+
+    #[test]
+    fn a_tab_that_slid_into_the_slot_while_loading_is_not_the_scans() {
+        // The scan's tab 7 at index 1 loaded and then index 0 closed: the owner's
+        // tab 8 now sits at index 1.
+        let given = [(1, TabId(7))].into();
+        assert_eq!(
+            load_outcome(&[TabId(7), TabId(8)], &given, 1, TabId(7), &Ok(())),
+            Loaded::Lost
+        );
+    }
+
+    #[test]
+    fn a_load_answered_for_a_closed_tab_retires_the_slot() {
+        let given = [(1, TabId(7))].into();
+        let gone = Err(bridge::TAB_GONE.to_owned());
+        assert_eq!(
+            load_outcome(&[TabId(5), TabId(7)], &given, 1, TabId(7), &gone),
+            Loaded::Lost
+        );
+    }
+
+    #[test]
+    fn a_bad_url_keeps_the_scan_tab() {
+        let given = [(1, TabId(7))].into();
+        let bad = Err("invalid URL: relative URL without a base".to_owned());
+        assert_eq!(
+            [Ok(()), bad].map(|loaded| load_outcome(
+                &[TabId(5), TabId(7)],
+                &given,
+                1,
+                TabId(7),
+                &loaded
+            )),
+            [Loaded::Opened, Loaded::Failed]
+        );
     }
 }
