@@ -18,7 +18,7 @@ use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
 
 /// The credential headers a sign-in carries, each with the environment variable a
 /// runner reads it from when the export does not carry it.
-const CREDENTIALS: [(&str, &str); 3] = [
+pub(crate) const CREDENTIALS: [(&str, &str); 3] = [
     ("cookie", "REVER_API_COOKIE"),
     ("authorization", "REVER_API_AUTHORIZATION"),
     ("x-api-key", "REVER_API_X_API_KEY"),
