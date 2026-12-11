@@ -321,6 +321,11 @@ fn call_command(bundle: &ApiBundle, api_json: &Path, rever: &Path) -> String {
     )
 }
 
+/// `a and b and c`: names for a sentence.
+fn and(names: &[String]) -> String {
+    names.join(" and ")
+}
+
 /// `text` in single quotes, which a POSIX shell reads as it is whatever `text` holds.
 /// The app's own path has a space in it, and a folder of a user can hold anything.
 fn quoted(text: &str) -> String {
@@ -331,24 +336,64 @@ fn quoted(text: &str) -> String {
 fn readme(bundle: &ApiBundle, day: &str, rever: &Path, api_json: &Path, attach: &str) -> String {
     let endpoints = bundle.endpoints.len();
     let tools = bundle.tools().len();
-    let (carried, sign_in) = if bundle.auth.mode == AuthMode::File {
-        (
+    let not_carried = format!(
+        "No sign-in and no captured value is in this folder. `{API_JSON}` holds names and kinds only, so the folder can be shared."
+    );
+    let named: Vec<(&String, &String)> = bundle.auth.env.iter().flatten().collect();
+    let headers: Vec<String> = named
+        .iter()
+        .map(|(header, _)| format!("`{header}`"))
+        .collect();
+    let variables: Vec<String> = named
+        .iter()
+        .map(|(_, variable)| format!("`{variable}`"))
+        .collect();
+    let (carried, sign_in, how) = match bundle.auth.mode {
+        AuthMode::File => (
             format!(
                 "Your sign-in is in `{SECRETS_JSON}`, which only you can read. `{API_JSON}` holds names and kinds only. Leave `{SECRETS_JSON}` out when you share the folder."
             ),
             format!(
                 "The server reads `{SECRETS_JSON}` when it starts. It is a copy of your session: once the session ends, calls are refused with 401 or 403. Export again with Include my sign-in to replace it."
             ),
-        )
-    } else {
-        (
+            String::new(),
+        ),
+        AuthMode::Env => (
+            not_carried,
             format!(
-                "No sign-in and no captured value is in this folder. `{API_JSON}` holds names and kinds only, so the folder can be shared."
+                "The site sent the headers {} with its sign-in. `{API_JSON}` names one environment variable for each: {}. Set them before you call. Until they are set, every call answers that the sign-in is missing.",
+                and(&headers),
+                and(&variables)
             ),
+            format!(
+                "The server reads the variables when it starts. Claude Code hands the server the variables of the shell Claude Code was started from, or the ones the attach command names: add {} right after `claude mcp add`.",
+                bundle
+                    .auth
+                    .env
+                    .iter()
+                    .flatten()
+                    .map(|(_, variable)| format!("--env {variable}=<value>"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        ),
+        AuthMode::None => (
+            not_carried,
             "This folder carries no sign-in. A call that needs one is usually refused with 401 or 403."
                 .to_owned(),
-        )
+            r#"
+
+To send one, change `auth` in `{API_JSON}` and name one variable per credential header:
+
+```
+"auth": { "mode": "env", "env": { "cookie": "REVER_API_COOKIE" } }
+```
+
+The server reads the variable when it starts. Until it is set, every call answers that the sign-in is missing. Claude Code hands the server the variables of the shell Claude Code was started from, or the ones the attach command names: add `--env REVER_API_COOKIE=<value>` right after `claude mcp add`."#
+                .replace("{API_JSON}", API_JSON),
+        ),
     };
+    // `how` is empty, or what follows the sign-in after a blank line.
     let capped = if tools < endpoints {
         format!(
             " A tool is one endpoint. Past {MAX_TOOLS} the least called ones stay in `{API_JSON}` and out of the tool list."
@@ -395,7 +440,7 @@ Another MCP client starts the same server over stdin and stdout:
 "{rever}" api call "{path}" <command> --<flag> <value>
 ```
 
-The commands are the `name` fields of `{API_JSON}`. `{API_CURL_SH}` holds the same calls as curl lines. Its first lines set `BASE` and `UA`. Change `UA` to name your tool. Copy one line at a time and do not run the file whole: it lists the write endpoints too and nothing in it stops them.
+The commands are the `name` fields of `{API_JSON}`. `{rever} api list "{path}"` lists them with their flags. `{API_CURL_SH}` holds the same calls as curl lines. Its first lines set `BASE` and `UA`. Change `UA` to name your tool. Copy one line at a time and do not run the file whole: it lists the write endpoints too and nothing in it stops them.
 
 ## Turn writes on
 
@@ -403,15 +448,7 @@ The commands are the `name` fields of `{API_JSON}`. `{API_CURL_SH}` holds the sa
 
 ## Sign-in
 
-{sign_in}
-
-To send one, change `auth` in `{API_JSON}` and name one variable per credential header:
-
-```
-"auth": {{ "mode": "env", "env": {{ "cookie": "REVER_API_COOKIE" }} }}
-```
-
-The server reads the variable when it starts. Until it is set, every call answers that the sign-in is missing. Claude Code hands the server the variables of the shell Claude Code was started from, or the ones the attach command names: add `--env REVER_API_COOKIE=<value>` right after `claude mcp add`.
+{sign_in}{how}
 "#,
         title = bundle.title,
         base = bundle.base_url,
@@ -894,6 +931,37 @@ mod tests {
                 listed(&scratch.path().join(FOLDER)),
                 ["README.md", "api.curl.sh", "api.json", "mcp.json"]
             );
+        }
+
+        #[test]
+        fn readme_names_the_variables_of_the_sign_in_the_site_was_sent() {
+            let bundle =
+                ApiBundle::from_json(crate::test_support::BUNDLE).expect("the fixture is a bundle");
+            let files =
+                Export::of_bundle(bundle, DAY, Path::new(ROOT), Path::new(REVER), None).files;
+            for text in [
+                "The site sent the headers `cookie` and `authorization` with its sign-in.",
+                "`REVER_API_COOKIE` and `REVER_API_AUTHORIZATION`",
+                "Set them before you call.",
+                "--env REVER_API_COOKIE=<value> --env REVER_API_AUTHORIZATION=<value>",
+            ] {
+                assert!(
+                    files.readme.contains(text),
+                    "{text} is missing from:\n{}",
+                    files.readme
+                );
+            }
+            for stale in [
+                "This folder carries no sign-in.",
+                "To send one, change `auth`",
+                "Your sign-in is in `secrets.json`",
+            ] {
+                assert!(
+                    !files.readme.contains(stale),
+                    "{stale} is wrong for a sign-in in variables:\n{}",
+                    files.readme
+                );
+            }
         }
 
         #[test]

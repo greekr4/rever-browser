@@ -92,6 +92,7 @@ impl Client {
     }
 
     /// A client that writes `writer` and reads the lines of `reader`.
+    #[cfg(test)]
     pub fn over(writer: impl Write + 'static, reader: impl BufRead + Send + 'static) -> Self {
         Self {
             child: None,

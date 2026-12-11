@@ -57,7 +57,8 @@ pub struct Key {
     pub endpoints: Vec<Endpoint>,
 }
 
-/// An account of a copy: it signs in at [`LOGIN`] and its bearer token names its role.
+/// An account of a copy: it signs in at [`LOGIN`], the answer holds its token as
+/// `accessToken`, and the bearer token names it as the caller of a call.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
@@ -153,9 +154,12 @@ impl Key {
                     ]
                     .into_iter()
                     .collect(),
-                    headers: [("authorization".to_owned(), "Bearer {token}".to_owned())]
-                        .into_iter()
-                        .collect(),
+                    headers: [(
+                        "authorization".to_owned(),
+                        "Bearer {accessToken}".to_owned(),
+                    )]
+                    .into_iter()
+                    .collect(),
                 })
                 .collect();
         }
@@ -189,6 +193,15 @@ impl Key {
     /// The endpoint whose id is `id`.
     fn endpoint(&self, id: &str) -> Option<&Endpoint> {
         self.endpoints.iter().find(|endpoint| endpoint.id() == id)
+    }
+
+    /// The account that signs in for `role`, as the hit log of a copy names the caller.
+    fn account_of(&self, role: Option<&str>) -> Option<String> {
+        let role = role?;
+        self.accounts
+            .iter()
+            .find(|account| account.role == role)
+            .map(|account| account.user.clone())
     }
 
     /// Whether `endpoint` is what a sign-in calls.
@@ -246,7 +259,8 @@ fn next<'a>(rest: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<&'a s
 
 /// The arguments of `scan-bench export`, the word `export` left out. What is not
 /// named comes from the run folder: its `capture.har`, else the one site file of its
-/// `shelf` folder, its `hits.log`, its `key.json` and a folder `export` in it.
+/// `shelf` folder, its `key.json` and a folder `export` in it. The hit log is the one
+/// the key names, beside the key ([`hit_log`]).
 pub fn options(args: &[String]) -> Result<Options, String> {
     let mut run: Option<PathBuf> = None;
     let mut capture: Option<PathBuf> = None;
@@ -283,7 +297,7 @@ pub fn options(args: &[String]) -> Result<Options, String> {
     Ok(Options {
         capture,
         key: key.unwrap_or_else(|| run.join("key.json")),
-        hits: hits.or_else(|| existing(&run, "hits.log")),
+        hits,
         server,
         app,
         out: out.unwrap_or_else(|| run.join("export")),
@@ -316,14 +330,20 @@ fn site_file_of(dir: &Path) -> Option<PathBuf> {
 
 /// Exports the scan result, calls the copy through both runners and writes the score
 /// down. `Err` when the check could not run, or when an endpoint did not pass.
-pub fn run(options: &Options, root: &Path) -> Result<(), String> {
+pub fn run(options: &Options, _root: &Path) -> Result<(), String> {
     let text = fs::read_to_string(&options.key)
         .map_err(|error| format!("{}: {error}", options.key.display()))?;
     let key = Key::load(&text, &options.key)?;
+    // A key starts its copy in the key's own folder, where it names its hit log.
+    let beside_the_key = options
+        .key
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let server = Server::start(
         &key.url,
         options.server.as_deref().or(key.server.as_deref()),
-        root,
+        beside_the_key,
     )?;
     let scored = score(options, &key);
     server.stop();
@@ -449,6 +469,7 @@ impl Score {
     }
 
     /// Every failure with its endpoint and runner.
+    #[cfg(test)]
     pub fn failures(&self) -> Vec<String> {
         self.endpoints
             .iter()
@@ -473,6 +494,24 @@ fn verdict(reasons: &[String]) -> String {
     }
 }
 
+/// The copy's hit log: the one named with `--hits`, else the one the key names beside
+/// itself, else `hits.log` in the run folder. `None` when the copy logs nothing.
+fn hit_log(options: &Options, key: &Key) -> Option<PathBuf> {
+    let beside_the_key = || {
+        let folder = options
+            .key
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        key.hits.as_ref().map(|hits| folder.join(hits))
+    };
+    options
+        .hits
+        .clone()
+        .or_else(beside_the_key)
+        .or_else(|| existing(&options.run, "hits.log"))
+}
+
 /// Exports the capture and calls every endpoint of the key through both runners.
 fn score(options: &Options, key: &Key) -> Result<Score, String> {
     fs::create_dir_all(&options.out)
@@ -481,13 +520,11 @@ fn score(options: &Options, key: &Key) -> Result<Score, String> {
     // Writes are off in a fresh export. The README's own step turns them on.
     turn_writes_on(&api_json)?;
     let bundle = Bundle::load(&api_json)?;
+    let hit_log = hit_log(options, key);
     let callers = Callers {
         app: &options.app,
         api_json: &api_json,
-        hit_log: options
-            .hits
-            .as_deref()
-            .or(key.hits.as_deref().map(Path::new)),
+        hit_log: hit_log.as_deref(),
         data_dir: options.out.join("runner-data"),
     };
     fs::create_dir_all(&callers.data_dir)
@@ -642,7 +679,7 @@ fn pass(
             }
         };
         let replied = call(endpoint, &key.environment, plan.clone())?;
-        let outcome = Outcome::checked(&plan, endpoint, replied);
+        let outcome = Outcome::checked(&plan, endpoint, key.account_of(endpoint.role()), replied);
         session.learned(sign_in, &outcome);
         outcomes.entry(endpoint.id().to_owned()).or_insert(outcome);
     }
@@ -659,7 +696,7 @@ fn pass(
         };
         let (environment, mut reasons) = session.environment(endpoint.role());
         let replied = call(endpoint, &environment, plan.clone())?;
-        let outcome = Outcome::checked(&plan, endpoint, replied);
+        let outcome = Outcome::checked(&plan, endpoint, key.account_of(endpoint.role()), replied);
         reasons.extend(outcome.reasons);
         let outcome = Outcome { reasons, ..outcome };
         if let Some(body) = outcome.answer.json() {
@@ -821,7 +858,12 @@ impl Outcome {
     }
 
     /// The plan was called and `replied` came back.
-    fn checked(plan: &Plan, endpoint: &Endpoint, replied: Replied) -> Self {
+    fn checked(
+        plan: &Plan,
+        endpoint: &Endpoint,
+        account: Option<String>,
+        replied: Replied,
+    ) -> Self {
         let answer = replied.answer;
         let mut reasons = Vec::new();
         if let Some(error) = &answer.error {
@@ -862,8 +904,8 @@ impl Outcome {
                         shape(sent)
                     ));
                 }
-                if let (Some(role), Some(caller)) = (endpoint.role(), hit.caller.as_deref())
-                    && caller != role
+                if let (Some(account), Some(caller)) = (account, hit.caller.as_deref())
+                    && caller != account
                 {
                     reasons.push(format!("the copy took the call as {caller}"));
                 }
@@ -1345,12 +1387,24 @@ impl Hit {
             first => (first, words.next()?),
         };
         let (path, query) = split_target(target);
+        // A copy of `scan-sites` goes on with the status, the account it took the
+        // call as, and the shape of the JSON body it received (`null` for none).
+        let mut rest: Vec<&str> = words.collect();
+        let status = rest.first().and_then(|word| word.parse::<u16>().ok());
+        if status.is_some() {
+            rest.remove(0);
+        }
+        let caller = (!rest.is_empty()).then(|| rest.remove(0).to_owned());
+        let body = match rest.join(" ").as_str() {
+            "" | "null" => None,
+            shape => serde_json::from_str(shape).ok(),
+        };
         Some(Self {
             method: method.to_owned(),
             path,
             query,
-            body: None,
-            caller: None,
+            body,
+            caller,
         })
     }
 
@@ -1648,6 +1702,7 @@ mod tests {
         Outcome::checked(
             &plan,
             &endpoint,
+            key.account_of(endpoint.role()),
             Replied {
                 answer: Answer::of_output(text.as_bytes()),
                 hits: hits.map(<[Hit]>::to_vec),
@@ -1683,7 +1738,7 @@ mod tests {
                     "POST /api/auth/login",
                     json!("demo@example.test"),
                     json!("demo-pass"),
-                    "Bearer {token}"
+                    "Bearer {accessToken}"
                 )
             );
         }
@@ -1801,12 +1856,51 @@ mod tests {
                 ),
                 (
                     run.join("shelf/http_127.0.0.1_8200.json"),
-                    Some(run.join("hits.log")),
+                    None,
                     run.join("key.json"),
                     run.join("export"),
                     PathBuf::from("target/debug/rever"),
                 )
             );
+        }
+
+        #[test]
+        fn the_hit_log_is_the_one_named_then_the_one_of_the_key_then_the_run_folders() {
+            let run = crate::scratch_root().join(format!("export-hits-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&run);
+            fs::create_dir_all(&run).expect("a run folder");
+            fs::write(run.join("hits.log"), "").expect("a hit log");
+            let mut options = Options {
+                run: run.clone(),
+                capture: run.join("capture.har"),
+                key: run.join("keys/shop/ground-truth.json"),
+                hits: None,
+                server: None,
+                app: PathBuf::from("rever"),
+                out: run.join("export"),
+            };
+            let key: Key =
+                serde_json::from_str(r#"{ "url": "http://127.0.0.1:8200/", "endpoints": [] }"#)
+                    .expect("a key");
+            // A key that names no log: the one of the run folder.
+            assert_eq!(hit_log(&options, &key), Some(run.join("hits.log")));
+
+            let key: Key = serde_json::from_str(
+                r#"{ "url": "http://127.0.0.1:8200/", "hits": "hits.log", "endpoints": [] }"#,
+            )
+            .expect("a key");
+            // A key names its log beside itself.
+            assert_eq!(
+                hit_log(&options, &key),
+                Some(run.join("keys/shop/hits.log"))
+            );
+
+            options.hits = Some(PathBuf::from("/elsewhere/hits.log"));
+            assert_eq!(
+                hit_log(&options, &key),
+                Some(PathBuf::from("/elsewhere/hits.log"))
+            );
+            let _ = fs::remove_dir_all(&run);
         }
 
         #[test]
@@ -2274,6 +2368,24 @@ mod tests {
         }
 
         #[test]
+        fn a_call_the_copy_took_as_the_account_of_its_role_passes() {
+            let role = r#"{ "method": "POST", "path": "/api/reviews", "auth": "user", "example": { "rating": 5 } }"#;
+            assert_eq!(
+                reasons(
+                    role,
+                    "HTTP 201\n{}",
+                    Some(&[logged(
+                        "POST",
+                        "/api/reviews",
+                        json!({ "rating": "integer" }),
+                        "demo@example.test"
+                    )])
+                ),
+                Vec::<String>::new()
+            );
+        }
+
+        #[test]
         fn a_query_spelled_another_way_is_the_same_request() {
             let catalog = r#"{
               "baseUrl": "http://127.0.0.1:8200",
@@ -2291,7 +2403,13 @@ mod tests {
             let plan = Plan::of(&session, &endpoint, &endpoint.example).expect("a plan");
             let hits = [hit("GET", "/api/search", "?q=lamp%20light")];
             assert_eq!(
-                Outcome::checked(&plan, &endpoint, replied("HTTP 200\n{}", &hits)).reasons,
+                Outcome::checked(
+                    &plan,
+                    &endpoint,
+                    key.account_of(endpoint.role()),
+                    replied("HTTP 200\n{}", &hits),
+                )
+                .reasons,
                 Vec::<String>::new()
             );
         }
@@ -2327,7 +2445,7 @@ mod tests {
         fn copy(command: &str) -> Replied {
             match command {
                 "post-api-auth-login" => replied(
-                    "HTTP 200\n{\"token\":\"t1\",\"csrf\":\"c1\"}",
+                    "HTTP 200\n{\"accessToken\":\"t1\",\"csrf\":\"c1\"}",
                     &[hit("POST", "/api/auth/login", "")],
                 ),
                 "get-api-products" => replied(
@@ -2502,6 +2620,41 @@ mod tests {
                     body: None,
                     caller: None,
                 })
+            );
+        }
+
+        #[test]
+        fn a_line_of_a_copy_reads_its_status_account_and_body_shape() {
+            let line = r#"2026-12-11T09:30:02.123Z POST /api/cart/items?source=list 201 demo@example.test {"sku":"string","qty":"integer"}"#;
+            assert_eq!(
+                Hit::parse(line),
+                Some(Hit {
+                    method: "POST".to_owned(),
+                    path: "/api/cart/items".to_owned(),
+                    query: vec![("source".to_owned(), "list".to_owned())],
+                    body: Some(json!({ "sku": "string", "qty": "integer" })),
+                    caller: Some("demo@example.test".to_owned()),
+                })
+            );
+        }
+
+        #[test]
+        fn a_line_of_a_copy_without_a_json_body_reads_no_body() {
+            let hit = Hit::parse(
+                "2026-12-11T09:30:02.123Z GET /api/products?category=kitchen 200 anonymous null",
+            )
+            .expect("a hit");
+            assert_eq!(
+                (
+                    hit.body.clone(),
+                    hit.caller.as_deref(),
+                    hit.target().as_str()
+                ),
+                (
+                    None,
+                    Some("anonymous"),
+                    "GET /api/products?category=kitchen"
+                )
             );
         }
 
