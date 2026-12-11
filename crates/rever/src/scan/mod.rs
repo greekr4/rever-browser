@@ -5077,6 +5077,20 @@ mod api_scan_tests {
         }
 
         #[test]
+        fn the_explore_prompt_lets_a_worker_press_what_was_pressed_on_another_page() {
+            let prompt = explore_prompt(1, LAB, "127.0.0.1");
+            let line = prompt
+                .lines()
+                .find(|line| line.contains("누르지 말고"))
+                .unwrap();
+            let (avoid, rest) = line.split_once("누르지 말고").unwrap();
+            assert!(
+                !avoid.contains("(pressed on") && rest.contains("(pressed on"),
+                "{line}"
+            );
+        }
+
+        #[test]
         fn the_pool_holds_three_explore_workers_at_most() {
             let mut scan = exploring(8);
             scan.set_links(&serde_json::to_string(&[lab_page(1)]).unwrap());
