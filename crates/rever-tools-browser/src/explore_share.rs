@@ -87,7 +87,9 @@ impl ExploreShare {
         label_of: impl Fn(&str) -> Option<String>,
     ) -> Option<String> {
         let mut guard = self.lock();
-        let shared = guard.as_mut().filter(|shared| shared.workers.contains(&tab))?;
+        let shared = guard
+            .as_mut()
+            .filter(|shared| shared.workers.contains(&tab))?;
         let Some(page) = page_key(url) else {
             shared.seen.remove(&tab);
             return Some(tree.to_owned());
