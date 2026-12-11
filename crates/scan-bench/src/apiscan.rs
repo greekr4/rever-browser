@@ -677,6 +677,10 @@ struct Score<'a> {
     /// Found endpoints a page called as it opened, and while an action ran.
     on_load: usize,
     by_action: usize,
+    /// What the sessions spent.
+    cost: Cost,
+    /// The scan's own count, from the usage events the CLI streamed.
+    app_tokens: u64,
     /// Whether the HTML report was written and is in the run folder.
     report: bool,
     /// Whether the window could be hidden.
@@ -847,6 +851,54 @@ fn wait_settled(scanned: &Result<Scan, String>, data: &Path) -> bool {
     }
 }
 
+/// Copy the Client shelf's site files from the app's data folder into `run/shelf/`
+/// and give their texts. The folder is made: a data folder without a shelf is an
+/// empty one.
+fn copy_shelf(from: &Path, run: &Path) -> Result<Vec<String>, String> {
+    let to = run.join("shelf");
+    fs::create_dir_all(&to).map_err(|error| format!("{}: {error}", to.display()))?;
+    let Ok(entries) = fs::read_dir(from) else {
+        return Ok(Vec::new());
+    };
+    let mut shelf = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.ends_with(".json") {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(entry.path()) {
+            fs::write(to.join(&*name), &text)
+                .map_err(|error| format!("{}: {error}", to.join(&*name).display()))?;
+            shelf.push(text);
+        }
+    }
+    Ok(shelf)
+}
+
+/// What the scan's sessions spent, from the CLI's own logs. The scan's log carries
+/// the output side for every model and the input side for some.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Cost {
+    pub input: u64,
+    pub cache_read: u64,
+    pub output: u64,
+    pub total: u64,
+}
+
+impl Cost {
+    pub fn of(sessions: &[logs::SessionStat]) -> Self {
+        let mut cost = Self::default();
+        for stat in sessions {
+            cost.input += stat.fresh_input_tokens;
+            cost.cache_read += stat.cache_read_tokens;
+            cost.output += stat.output_tokens;
+        }
+        cost.total = cost.input + cost.cache_read + cost.output;
+        cost
+    }
+}
+
 /// The scan's log of this run: the newest `apiscan-*.jsonl` of the data folder.
 fn scan_log(scan_logs: &Path) -> Option<String> {
     let mut newest: Option<(SystemTime, PathBuf)> = None;
@@ -890,20 +942,7 @@ fn score_run(
     if let Some(text) = &log_text {
         write("scan.jsonl", text)?;
     }
-    let mut shelf = Vec::new();
-    for entry in fs::read_dir(run.data.join("client-shelf"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let name = entry.file_name();
-        if name.to_string_lossy().ends_with(".json") {
-            if let Ok(text) = fs::read_to_string(entry.path()) {
-                write(&format!("shelf/{}", name.to_string_lossy()), &text)?;
-                shelf.push(text);
-            }
-        }
-    }
+    let shelf = copy_shelf(&run.data.join("client-shelf"), run.dir)?;
     let hits = truth
         .hits
         .as_deref()
@@ -950,6 +989,13 @@ fn score_run(
         .and_then(|end| end["reason"].as_str())
         .unwrap_or("no scan_end in the log")
         .to_owned();
+    // The CLI's logs carry the input side too. With no session, the scan's own count stands in.
+    let cost = Cost::of(&sessions);
+    let tokens = if sessions.is_empty() {
+        of_end("tokens")
+    } else {
+        cost.total
+    };
     let reached = |action: bool| {
         result
             .endpoints
@@ -985,7 +1031,7 @@ fn score_run(
             missed: missed.clone(),
             wrong: wrong.clone(),
             duration_secs: of_end("secs"),
-            tokens: of_end("tokens"),
+            tokens,
             actions: log.actions,
             export: Export::default(),
         },
@@ -999,6 +1045,8 @@ fn score_run(
         warnings: of_end("warnings"),
         on_load,
         by_action,
+        cost,
+        app_tokens: of_end("tokens"),
         report,
         window_hidden: run.hidden,
         sessions: logs::phase_totals(&sessions),
@@ -1057,13 +1105,16 @@ fn score_run(
         score.by_action
     );
     println!(
-        "  pages {} opened {} done   workers {}   actions {}   tokens {}   warnings {}",
-        score.pages_opened,
-        score.pages_done,
-        score.workers,
-        score.line.actions,
+        "  pages {} opened {} done   workers {}   actions {}   warnings {}",
+        score.pages_opened, score.pages_done, score.workers, score.line.actions, score.warnings
+    );
+    println!(
+        "  tokens {} (input {} cache read {} output {}; the scan counted {})",
         grouped(score.line.tokens),
-        score.warnings
+        grouped(score.cost.input),
+        grouped(score.cost.cache_read),
+        grouped(score.cost.output),
+        grouped(score.app_tokens)
     );
     println!("  score {}", run.dir.join("score.json").display());
     if !scanned.end.starts_with("done") {
@@ -1123,6 +1174,9 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
     }
     let _ = fs::remove_dir_all(&data);
     fs::create_dir_all(&data).map_err(|error| format!("{}: {error}", data.display()))?;
+    // The CLI logs the sessions of this data folder under `~/.claude/projects`. A
+    // run reads its own sessions only, so those of an earlier run go first.
+    let _ = fs::remove_dir_all(logs_dir(&data));
     let key = options
         .truth
         .parent()
@@ -1660,6 +1714,54 @@ mod tests {
         )
         .expect("file");
         assert_eq!(scan_log(&logs).as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn the_shelf_is_copied_into_a_folder_of_the_run() {
+        let scratch = Scratch::new("shelf");
+        let from = scratch.0.join("data/client-shelf");
+        fs::create_dir_all(&from).expect("shelf");
+        fs::write(from.join("http_127.0.0.1_8120.json"), "{}").expect("site");
+        fs::write(from.join("notes.txt"), "x").expect("other");
+        let run = scratch.0.join("run");
+        assert_eq!(copy_shelf(&from, &run), Ok(vec!["{}".to_owned()]));
+        assert_eq!(
+            fs::read_to_string(run.join("shelf/http_127.0.0.1_8120.json")).expect("copied"),
+            "{}"
+        );
+        // A data folder without a shelf is an empty one.
+        assert_eq!(
+            copy_shelf(&scratch.0.join("none"), &run),
+            Ok(Vec::<String>::new())
+        );
+    }
+
+    #[test]
+    fn the_cost_of_the_sessions_is_added_up_from_the_cli_logs() {
+        // One response a line: 2 fresh input tokens and 10 cache read on its first
+        // line, and the output on each.
+        let response = |id: &str, output: u64, part: &str| {
+            format!(
+                r#"{{"type":"assistant","timestamp":"2026-11-25T08:29:41.000Z","message":{{"id":"{id}","model":"m","usage":{{"output_tokens":{output},"cache_read_input_tokens":10,"input_tokens":2}},"content":[{part}]}}}}"#
+            )
+        };
+        let text = [
+            r#"{"type":"user","timestamp":"2026-11-25T08:29:40.000Z","message":{"content":[{"type":"text","text":"x"}]}}"#.to_owned(),
+            response("a", 100, r#"{"type":"tool_use","name":"Bash","id":"t1"}"#),
+            response("b", 50, r#"{"type":"text","text":"DONE 4"}"#),
+        ]
+        .join("\n");
+        let sessions = [logs::read_session(&text).expect("a session")];
+        assert_eq!(
+            Cost::of(&sessions),
+            Cost {
+                input: 4,
+                cache_read: 20,
+                output: 150,
+                total: 174
+            }
+        );
+        assert_eq!(Cost::of(&[]), Cost::default());
     }
 
     #[test]

@@ -82,6 +82,10 @@ it opened.
 {"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"duration_secs":95,"tokens":123456,"actions":21,"export":{"cli":"3/4","mcp":"4/4"}}
 ```
 
+`tokens` is what the sessions spent (input, cache reads and output, from the CLI's
+logs under `~/.claude/projects`); `score.json` has the three apart, and what the
+scan itself counted. `actions` are the page actions of the explore workers.
+
 `export.cli` and `export.mcp` are `null` until the export lane records what it
 proved. Then each is `<ok>/<total>`: the calls of the CLI client and of the MCP
 server that answered as the copy's answer key says, of all it tried.
