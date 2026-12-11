@@ -139,12 +139,23 @@ impl Key {
                 .get_or_insert_with(|| format!("{} {}", endpoint.method, endpoint.path));
         }
         if key.sign_ins.is_empty() {
+            // The endpoint that signs in may carry an id of its own.
+            let login = key
+                .endpoints
+                .iter()
+                .find(|endpoint| {
+                    endpoint.method.eq_ignore_ascii_case("POST") && endpoint.path == LOGIN
+                })
+                .map_or_else(
+                    || format!("POST {LOGIN}"),
+                    |endpoint| endpoint.id().to_owned(),
+                );
             key.sign_ins = key
                 .accounts
                 .iter()
                 .map(|account| SignIn {
                     role: account.role.clone(),
-                    call: format!("POST {LOGIN}"),
+                    call: login.clone(),
                     values: [
                         ("user".to_owned(), Value::String(account.user.clone())),
                         (
@@ -645,7 +656,7 @@ impl<'a> Session<'a> {
                 }
             }
         }
-        if self.headers.get(role).is_none() {
+        if !self.headers.contains_key(role) {
             problems.push(format!("no sign-in for the role {role} was made"));
         }
         (environment, problems)
@@ -765,7 +776,7 @@ impl Callers<'_> {
         let mark = self.mark();
         let mut command = Command::new(self.app);
         command
-            .args(&["api", "call"])
+            .args(["api", "call"])
             .arg(self.api_json)
             .arg(&plan.command);
         for (name, value) in plan.flags() {
@@ -1532,7 +1543,7 @@ impl Bundle {
 /// `rever api export` of the capture. The folder it wrote is the first line.
 fn export(options: &Options) -> Result<PathBuf, String> {
     let output = Command::new(&options.app)
-        .args(&["api", "export"])
+        .args(["api", "export"])
         .arg(&options.capture)
         .arg("--out")
         .arg(&options.out)
@@ -1752,6 +1763,22 @@ mod tests {
                     key.sign_ins[0].values["password"].clone(),
                 ),
                 ("csrf={csrf}", json!("demo-pass"))
+            );
+        }
+
+        #[test]
+        fn the_sign_in_of_an_account_calls_the_login_endpoint_by_its_id() {
+            let key = key(r#"{
+              "url": "http://127.0.0.1:8200/",
+              "accounts": [{ "user": "demo@example.test", "password": "demo-pass", "role": "user" }],
+              "endpoints": [
+                { "id": "login", "method": "POST", "path": "/api/auth/login" },
+                { "id": "me", "method": "GET", "path": "/api/auth/me", "auth": "user" }
+              ]
+            }"#);
+            assert_eq!(
+                (key.sign_ins[0].call.as_str(), key.ordered().len()),
+                ("login", 2)
             );
         }
 
