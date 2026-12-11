@@ -403,9 +403,12 @@ fn example<S: Site>(endpoint: &Endpoint, account: Option<&Account>) -> Vec<Strin
         })
         .unwrap_or_default();
     let csrf = if endpoint.csrf {
-        "Cookie: csrf=t1\r\nX-CSRF-Token: t1\r\n"
+        format!(
+            "Cookie: {}=t1\r\nX-CSRF-Token: t1\r\n",
+            crate::site::csrf_name::<S>()
+        )
     } else {
-        ""
+        String::new()
     };
     let header = endpoint.header.as_deref().map_or(String::new(), |header| {
         format!("{header}: {}\r\n", text(endpoint, header))

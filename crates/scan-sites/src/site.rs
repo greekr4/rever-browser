@@ -25,6 +25,12 @@ const RESET: &str = "/__reset";
 /// The most one request may hold.
 const MAX_REQUEST: usize = 1024 * 1024;
 
+/// The name of the cookie that holds the CSRF token of a copy. Every copy binds the
+/// same host and cookies ignore the port so each copy has a cookie of its own.
+pub(crate) fn csrf_name<S: Site>() -> String {
+    format!("csrf-{}", S::PORT)
+}
+
 /// A file a copy serves as it is.
 pub struct Static {
     pub path: &'static str,
@@ -113,8 +119,7 @@ impl Call<'_> {
     }
 
     /// A cookie that goes with the answer of the handler. A cookie a script must not
-    /// read is `http_only`. The feed copy uses it next.
-    #[allow(dead_code)]
+    /// read is `http_only`.
     pub fn set_cookie(&mut self, name: &str, value: &str, http_only: bool) {
         let flags = if http_only { "; HttpOnly" } else { "" };
         self.cookies
@@ -203,8 +208,6 @@ impl<S> Route<S> {
         self
     }
 
-    /// The feed copy uses it next.
-    #[allow(dead_code)]
     pub const fn with_csrf(mut self) -> Self {
         self.csrf = true;
         self
@@ -364,7 +367,7 @@ fn respond<S: Site>(request: &Request, state: &Mutex<S::State>) -> (Response, St
         .and_then(|claims| claims["sub"].as_str())
         .unwrap_or("anonymous")
         .to_owned();
-    let (answer, cookies) = match check(route, request, user) {
+    let (answer, cookies) = match check::<S>(route, request, user) {
         Ok(mut call) => {
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
             let answer = Ok((route.handler)(&mut state, &mut call));
@@ -402,8 +405,8 @@ fn missing<S: Site>(request: &Request) -> (Response, String) {
 }
 
 /// Everything a route demands of a call before its handler runs.
-fn check<'a, S>(
-    route: &Route<S>,
+fn check<'a, S: Site>(
+    route: &Route<S::State>,
     request: &'a Request,
     user: Option<Value>,
 ) -> Result<Call<'a>, Response> {
@@ -412,12 +415,18 @@ fn check<'a, S>(
         (Auth::User | Auth::Admin, None) => {
             return refuse(401, json!({ "error": "unauthenticated" }));
         }
+        // A refresh token opens no route: it only buys a new access token.
+        (_, Some(claims)) if claims["role"] == "refresh" => {
+            return refuse(401, json!({ "error": "unauthenticated" }));
+        }
         (Auth::Admin, Some(claims)) if claims["role"] != "admin" => {
             return refuse(403, json!({ "error": "forbidden" }));
         }
         _ => {}
     }
-    let csrf = request.header("x-csrf-token").zip(request.cookie("csrf"));
+    let csrf = request
+        .header("x-csrf-token")
+        .zip(request.cookie(&csrf_name::<S>()));
     if route.csrf && csrf.is_none_or(|(header, cookie)| header.is_empty() || header != cookie) {
         return refuse(403, json!({ "error": "bad_csrf" }));
     }
@@ -663,6 +672,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 /// What the tests of the copies share: one request answered by a copy.
 #[cfg(test)]
 pub(crate) mod testkit {
+
     use super::*;
 
     /// The answer to one request. `token` signs it in and `headers` holds whole header
@@ -764,7 +774,7 @@ mod tests {
     fn signed_in(role: &str, key: bool) -> String {
         let key = if key { "Idempotency-Key: k1\r\n" } else { "" };
         format!(
-            "Authorization: Bearer {}\r\nCookie: csrf=t1\r\nX-CSRF-Token: t1\r\n{key}",
+            "Authorization: Bearer {}\r\nCookie: csrf-8299=t1\r\nX-CSRF-Token: t1\r\n{key}",
             auth::issue("someone@example.test", role, 60)
         )
     }

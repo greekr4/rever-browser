@@ -1,0 +1,193 @@
+body {
+  margin: 0;
+  font: 16px/1.5 system-ui, sans-serif;
+  color: #1d1d1f;
+}
+
+.top {
+  align-items: center;
+  border-bottom: 1px solid #d2d2d7;
+  display: flex;
+  gap: 24px;
+  padding: 12px 24px;
+}
+
+.brand {
+  color: inherit;
+  font-size: 22px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.top nav {
+  margin-left: auto;
+}
+
+.top nav a {
+  color: #06c;
+  margin-left: 16px;
+}
+
+button {
+  border: 1px solid #86868b;
+  border-radius: 999px;
+  font: inherit;
+  padding: 6px 12px;
+}
+
+button.primary {
+  background: #06c;
+  border-color: #06c;
+  color: #fff;
+}
+
+button.danger {
+  background: #c00;
+  border-color: #c00;
+  color: #fff;
+}
+
+main {
+  margin: 0 auto;
+  max-width: 600px;
+  padding: 16px 16px 64px;
+}
+
+.panel {
+  border: 1px solid #d2d2d7;
+  border-radius: 8px;
+  margin: 0 auto 16px;
+  max-width: 600px;
+  padding: 8px 16px 16px;
+}
+
+#notifications {
+  margin-top: 16px;
+}
+
+#notifications ul {
+  margin: 8px 0 0;
+  padding-left: 20px;
+}
+
+.compose textarea {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font: inherit;
+  min-height: 72px;
+  padding: 8px;
+  resize: vertical;
+  width: 100%;
+}
+
+.compose > * {
+  margin-top: 8px;
+}
+
+.suggestions {
+  background: #fff;
+  border: 1px solid #d2d2d7;
+  border-radius: 6px;
+  list-style: none;
+  margin: 4px 0;
+  padding: 4px 0;
+  position: absolute;
+}
+
+.suggestions button {
+  border: 0;
+  display: block;
+  text-align: left;
+  width: 100%;
+}
+
+.post {
+  border: 1px solid #d2d2d7;
+  border-radius: 8px;
+  margin-bottom: 16px;
+  padding: 12px 16px;
+}
+
+.post header,
+.post footer {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+}
+
+.post header .follow {
+  margin-left: auto;
+}
+
+.post p {
+  margin: 8px 0;
+}
+
+.media {
+  aspect-ratio: 16 / 9;
+  border-radius: 8px;
+}
+
+.likes {
+  color: #6e6e73;
+}
+
+.comment {
+  border-top: 1px solid #e8e8ed;
+  padding: 6px 0;
+}
+
+.comment-form input,
+#send input,
+.panel input {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font: inherit;
+  margin-right: 8px;
+  padding: 6px;
+}
+
+.more {
+  display: block;
+  margin: 16px auto;
+}
+
+.conversations {
+  list-style: none;
+  padding: 0;
+}
+
+.conversations .thread {
+  display: block;
+  margin-bottom: 8px;
+  text-align: left;
+  width: 100%;
+}
+
+.conversations .thread span {
+  color: #6e6e73;
+  display: block;
+}
+
+.messages {
+  list-style: none;
+  margin: 16px 0;
+  padding: 0;
+}
+
+.messages li {
+  background: #f5f5f7;
+  border-radius: 16px;
+  margin-bottom: 8px;
+  padding: 8px 14px;
+  width: fit-content;
+}
+
+.messages li.mine {
+  background: #d9ecff;
+  margin-left: auto;
+}
+
+.hint {
+  color: #6e6e73;
+}

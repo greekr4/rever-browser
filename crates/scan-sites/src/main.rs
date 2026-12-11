@@ -9,6 +9,7 @@
 //! request. `POST /__reset` brings its data back and empties the log.
 
 mod auth;
+mod feed;
 mod http;
 mod shop;
 mod site;
@@ -38,7 +39,10 @@ fn copy<S: Site>(start: fn(Option<PathBuf>) -> Result<(), String>) -> Copy {
 }
 
 fn copies() -> Vec<Copy> {
-    vec![copy::<shop::Shop>(serve::<shop::Shop>)]
+    vec![
+        copy::<shop::Shop>(serve::<shop::Shop>),
+        copy::<feed::Feed>(serve::<feed::Feed>),
+    ]
 }
 
 const USAGE: &str = "usage: scan-sites list | check | truth <site> | <site> [--hits FILE]";
