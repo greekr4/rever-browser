@@ -311,11 +311,16 @@ fn text<'a>(endpoint: &'a Endpoint, name: &str) -> &'a str {
         .unwrap_or("")
 }
 
-/// The names inside the braces of a path template.
+/// The names inside the braces of a path template. The braces may sit inside a
+/// segment like `{quality}.m3u8`.
 fn placeholders(path: &str) -> Vec<&str> {
     path.split('/')
-        .filter(|segment| segment.starts_with('{'))
-        .map(|segment| &segment[1..segment.len() - 1])
+        .filter_map(|segment| {
+            segment
+                .split_once('{')
+                .and_then(|(_, rest)| rest.split_once('}'))
+                .map(|(name, _)| name)
+        })
         .collect()
 }
 

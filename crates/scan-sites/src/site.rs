@@ -142,8 +142,9 @@ pub struct Route<S> {
     pub optional: &'static [&'static str],
     /// The body fields of a call and their types. A type behind a `?` may be left out.
     pub fields: &'static [(&'static str, &'static str)],
-    /// A download: the handler returns one string and it goes out as `content type` and
-    /// `filename`. Empty when the answer is JSON.
+    /// The handler returns one string and it goes out as `content type`. A `filename`
+    /// makes it a download and an empty one a stream or a manifest. The content type is
+    /// empty when the answer is JSON.
     pub raw: (&'static str, &'static str),
     pub handler: Handler<S>,
 }
@@ -250,12 +251,25 @@ impl<S> Route<S> {
             && wanted
                 .iter()
                 .zip(&got)
-                .all(|(wanted, got)| is_parameter(wanted) || wanted == got)
+                .all(|(wanted, got)| value(wanted, got).is_some() || wanted == got)
     }
 }
 
-fn is_parameter(segment: &str) -> bool {
-    segment.starts_with('{') && segment.ends_with('}')
+/// The value a path segment holds for the parameter of a template segment. A segment
+/// holds one `{name}` and may hold text around it like `{name}.txt`. `None` when the
+/// segment does not fit.
+fn value<'a>(wanted: &'a str, got: &'a str) -> Option<&'a str> {
+    let (before, _, after) = parameter(wanted)?;
+    got.strip_prefix(before)?
+        .strip_suffix(after)
+        .filter(|found| !found.is_empty())
+}
+
+/// The `{name}` of a template segment and the text before and after it.
+fn parameter(segment: &str) -> Option<(&str, &str, &str)> {
+    let (before, rest) = segment.split_once('{')?;
+    let (name, after) = rest.split_once('}')?;
+    Some((before, name, after))
 }
 
 /// A copy: what it serves and how it answers.
@@ -385,10 +399,15 @@ fn respond<S: Site>(request: &Request, state: &Mutex<S::State>) -> (Response, St
     let mut response = match answer {
         Ok(Ok(_)) if route.ok == 204 => Response::empty(204),
         Ok(Ok(Value::String(text))) if !route.raw.0.is_empty() => {
-            Response::text(route.ok, route.raw.0, &text).header(
-                "content-disposition",
-                &format!("attachment; filename=\"{}\"", route.raw.1),
-            )
+            let mut response = Response::text(route.ok, route.raw.0, &text);
+            // A file name makes it a download. Without one it is a stream or a manifest.
+            if !route.raw.1.is_empty() {
+                response = response.header(
+                    "content-disposition",
+                    &format!("attachment; filename=\"{}\"", route.raw.1),
+                );
+            }
+            response
         }
         Ok(Ok(value)) => Response::json(route.ok, &value),
         Ok(Err(fail)) => Response::json(fail.status, &fail.body),
@@ -477,8 +496,10 @@ fn check<'a, S: Site>(
         .path
         .split('/')
         .zip(request.path.split('/'))
-        .filter(|(wanted, _)| is_parameter(wanted))
-        .map(|(wanted, got)| (&wanted[1..wanted.len() - 1], got))
+        .filter_map(|(wanted, got)| {
+            value(wanted, got)
+                .map(|found| (parameter(wanted).map_or("", |(_, name, _)| name), found))
+        })
         .collect();
     Ok(Call {
         request,
@@ -756,6 +777,7 @@ mod tests {
             Route::get("/api/report.csv", report)
                 .raw("text/csv", "report.csv")
                 .for_admin(),
+            Route::get("/api/clips/{name}.txt", clip),
         ];
         const KEY: &'static str = "";
     }
@@ -792,6 +814,10 @@ mod tests {
 
     fn report(_: &mut State, _: &mut Call<'_>) -> Result<Value, Fail> {
         Ok(json!("id,name\n1,a\n"))
+    }
+
+    fn clip(_: &mut State, call: &mut Call<'_>) -> Result<Value, Fail> {
+        Ok(json!({ "clip": call.path("name") }))
     }
 
     const ADD: &str = "/api/items?q=x";
@@ -918,6 +944,14 @@ mod tests {
     fn gives_the_handler_the_path_parameters_and_the_checked_fields() {
         let response = answer("GET", "/api/items/abc%20def", "", "");
         assert_eq!(body(&response), json!({ "id": "abc def" }));
+    }
+
+    #[test]
+    fn a_parameter_may_sit_inside_a_segment_between_fixed_text() {
+        let response = answer("GET", "/api/clips/abc%20def.txt", "", "");
+        assert_eq!(body(&response), json!({ "clip": "abc def" }));
+        assert_eq!(answer("GET", "/api/clips/abc.bin", "", "").status, 404);
+        assert_eq!(answer("GET", "/api/clips/.txt", "", "").status, 404);
     }
 
     #[test]
