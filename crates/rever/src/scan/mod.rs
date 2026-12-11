@@ -1154,12 +1154,6 @@ impl ScanRun {
         self.stop = true;
     }
 
-    /// Whether an ended scan keeps the user's Explore choice for the next one. A
-    /// public target's opt-in counts for one scan only.
-    pub fn keeps_explore_opt_in(&self) -> bool {
-        !self.holds_fence()
-    }
-
     /// End an explore worker that used its actions or left the site. `result` is
     /// what its last tool call returned: an action's result starts its snapshot
     /// with a `url:` line.
@@ -4931,13 +4925,6 @@ mod api_scan_tests {
                 (turn.done, scan.stop, scan.explore_tokens),
                 (false, false, 0)
             );
-        }
-
-        #[test]
-        fn only_a_public_target_drops_the_explore_opt_in() {
-            assert!(ScanRun::api_scan(LAB, 8).keeps_explore_opt_in());
-            assert!(!ScanRun::api_scan(TARGET, 8).keeps_explore_opt_in());
-            assert!(ScanRun::new(TARGET, 8, "readonly").keeps_explore_opt_in());
         }
 
         #[test]

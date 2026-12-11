@@ -161,7 +161,9 @@ impl Browser {
         self.redteam_notice = None;
         self.redteam_cli_env = Vec::new();
         if self.redteam_purpose == ScanPurpose::ApiScan {
-            let explore = self.scan_explore && crate::scan::can_explore(&target);
+            // Explore is always on. An agent's `explore: false` skips it for this scan only.
+            let explore = std::mem::replace(&mut self.scan_explore, true)
+                && crate::scan::can_explore(&target);
             if explore && !self.set_scan_cli_env(cx) {
                 return;
             }
@@ -658,9 +660,6 @@ impl Browser {
         if !scan.running() {
             crate::agent::REDTEAM_SCAN.store(false, Ordering::Relaxed);
             self.release_scan_fence();
-        }
-        if finished && !scan.keeps_explore_opt_in() {
-            self.scan_explore = false;
         }
         self.scan = Some(scan);
         if finished_with_html {
