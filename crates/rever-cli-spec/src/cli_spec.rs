@@ -602,7 +602,40 @@ fn is_dynamic(seg: &str) -> bool {
     if utf16_len(seg) == 36 && seg.split('-').count() == 5 {
         return true;
     }
-    seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit())
+    if seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    is_letter_digit_id(seg)
+}
+
+/// An id a site makes of a name and a number: `KIT-1` and `ORD-7001`, `ck_7003`, and
+/// `u6` or `p40`. A word with a digit in it is none (`oauth2`, `base64`, `top-10`,
+/// `utf-8`), and a version (`v1`) is none too.
+fn is_letter_digit_id(seg: &str) -> bool {
+    let Some(at) = seg.find(|c: char| c.is_ascii_digit()) else {
+        return false;
+    };
+    let (name, number) = seg.split_at(at);
+    if name.is_empty()
+        || !number.bytes().all(|b| b.is_ascii_digit())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    // One letter and a number, which a version is too.
+    if name.len() == 1 {
+        return name != "v";
+    }
+    let (stem, joiner) = name.split_at(name.len() - 1);
+    match joiner {
+        // `ck_7003`: a name, an underscore and a number.
+        "_" => true,
+        // `KIT-1`: a name with a capital, a hyphen and a number.
+        "-" => stem.bytes().any(|b| b.is_ascii_uppercase()),
+        _ => false,
+    }
 }
 
 fn templify(pathname: &str) -> String {
@@ -2374,21 +2407,25 @@ mod tests {
             compile_cli(calls, &opts).expect("compiles")
         };
         let mixed = [
-            call("1", "https://t.example/p1"),
-            call("2", "https://t.example/p2"),
+            // Words with a number: `p1` alone would be one id and so one command.
+            call("1", "https://t.example/page1"),
+            call("2", "https://t.example/page2"),
             CapturedCall {
                 mime_type: Some("Application/JSON".to_owned()),
-                ..call("3", "https://t.example/p3")
+                ..call("3", "https://t.example/page3")
             },
             CapturedCall {
                 response_body: Some("\u{feff} [1]".to_owned()),
-                ..call("4", "https://t.example/p4")
+                ..call("4", "https://t.example/page4")
             },
         ];
-        assert_eq!(paths(&limited(&mixed, 2)), ["/p3", "/p4"]);
-        assert_eq!(paths(&limited(&mixed, 4)), ["/p1", "/p2", "/p3", "/p4"]);
+        assert_eq!(paths(&limited(&mixed, 2)), ["/page3", "/page4"]);
+        assert_eq!(
+            paths(&limited(&mixed, 4)),
+            ["/page1", "/page2", "/page3", "/page4"]
+        );
         let many: Vec<CapturedCall> = (0..25)
-            .map(|i| call(&format!("r{i}"), &format!("https://t.example/p{i}")))
+            .map(|i| call(&format!("r{i}"), &format!("https://t.example/page{i}")))
             .collect();
         assert_eq!(compile(&many).commands.len(), 20);
         assert_eq!(limited(&many, 0).commands.len(), 20);
@@ -2464,7 +2501,7 @@ mod tests {
     }
 
     #[test]
-    fn only_numeric_uuid_and_long_hex_segments_become_id_slots() {
+    fn numeric_uuid_and_long_hex_segments_become_id_slots() {
         let calls: Vec<CapturedCall> = [
             "/u/123",
             "/u/123abc",
@@ -2503,6 +2540,76 @@ mod tests {
         assert_eq!(
             data.commands[3].params,
             record(["id0", "id1"].map(|name| (name, param(CliParamKind::String, true))))
+        );
+    }
+
+    #[test]
+    fn an_id_of_letters_and_digits_in_a_path_becomes_a_flag() {
+        let calls: Vec<CapturedCall> = [
+            "/api/products/KIT-1",
+            "/api/checkout/ck_7003/address",
+            "/api/users/u6/follow",
+            "/api/posts/p40/like",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, path)| call(&format!("p{i}"), &format!("https://t.example{path}")))
+        .collect();
+        let data = compile(&calls);
+        assert_eq!(
+            paths(&data),
+            [
+                "/api/products/{id0}",
+                "/api/checkout/{id0}/address",
+                "/api/users/{id0}/follow",
+                "/api/posts/{id0}/like",
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_that_differ_in_such_an_id_are_one_command() {
+        let data = compile(&[
+            call("a", "https://t.example/api/products/KIT-1"),
+            call("b", "https://t.example/api/products/KIT-2"),
+            call("c", "https://t.example/api/products/KIT-1/reviews"),
+            call("d", "https://t.example/api/products/KIT-2/reviews"),
+        ]);
+        assert_eq!(
+            names(&data),
+            ["get-api-products-id0", "get-api-products-id0-reviews"]
+        );
+        assert_eq!(data.commands[0].evidence_request_ids, ["a", "b"]);
+        assert_eq!(data.commands[1].evidence_request_ids, ["c", "d"]);
+    }
+
+    #[test]
+    fn a_word_with_a_digit_in_it_stays_as_it_is() {
+        let calls: Vec<CapturedCall> = [
+            "/oauth2/token",
+            "/api/v1/orders",
+            "/api/v2beta/items",
+            "/api/files/base64",
+            "/api/digests/sha256",
+            "/api/lists/top-10",
+            "/api/encodings/utf-8",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, path)| call(&format!("p{i}"), &format!("https://t.example{path}")))
+        .collect();
+        let data = compile(&calls);
+        assert_eq!(
+            names(&data),
+            [
+                "get-oauth2-token",
+                "get-api-v1-orders",
+                "get-api-v2beta-items",
+                "get-api-files-base64",
+                "get-api-digests-sha256",
+                "get-api-lists-top-10",
+                "get-api-encodings-utf-8",
+            ]
         );
     }
 

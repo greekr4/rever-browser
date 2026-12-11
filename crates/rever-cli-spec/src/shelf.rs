@@ -892,7 +892,7 @@ mod tests {
     fn endpoints_past_the_cap_drop_the_least_recently_seen() {
         let mut shelf = Shelf::default();
         let first: Vec<CapturedCall> = (0..MAX_ENDPOINTS)
-            .map(|n| call(&format!("a{n}"), "GET", &format!("https://a.test/r{n}")))
+            .map(|n| call(&format!("a{n}"), "GET", &format!("https://a.test/row{n}")))
             .collect();
         // The compiler returns at most 100 commands for one compile.
         for (round, batch) in first.chunks(100).enumerate() {
@@ -901,7 +901,7 @@ mod tests {
         shelf.ingest(&[call("b", "GET", "https://a.test/newest")], 9_000);
         let site = &shelf.sites()[0];
         assert_eq!(site.endpoints.len(), MAX_ENDPOINTS);
-        assert!(!paths(site).contains(&"GET /r0".to_owned()));
+        assert!(!paths(site).contains(&"GET /row0".to_owned()));
         assert!(paths(site).contains(&"GET /newest".to_owned()));
     }
 

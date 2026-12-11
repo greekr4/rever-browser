@@ -510,7 +510,7 @@ mod tests {
         let mut shelf = Shelf::default();
         shelf.ingest(
             &(0..count)
-                .map(|n| call(&format!("r{n}"), "GET", &format!("https://a.test/e{n}")))
+                .map(|n| call(&format!("r{n}"), "GET", &format!("https://a.test/entry{n}")))
                 .collect::<Vec<_>>(),
             1_000,
         );
@@ -826,7 +826,7 @@ mod tests {
             let bundle = ApiBundle::load(&edited).expect("the bundle reads back");
             assert_eq!(
                 (names(&bundle), bundle.writes, sign_in.exists()),
-                (vec!["get-e0", "get-e1"], false, true)
+                (vec!["get-entry0", "get-entry1"], false, true)
             );
         }
 
