@@ -1,7 +1,7 @@
 //! Port of `src/renderer/src/components/JsonView.tsx` — body viewer for the
 //! traffic drawer and the repeater. JSON gets a collapsible, syntax-coloured tree
-//! with a Raw toggle; anything else falls back to the plain text block the panels
-//! showed before.
+//! with a Raw toggle; the raw text of either is shown in a text field, where a drag
+//! selects and Cmd+C copies.
 //!
 //! The React tree keeps one `open` flag per mounted node; here the flags are a map
 //! from a node's path to its flag, and the visible tree is flattened into rows so
@@ -13,12 +13,13 @@ use std::ops::Range;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, Div, ListAlignment,
-    ListHorizontalSizingBehavior, ListState, Rgba, SharedString, Stateful, UniformListScrollHandle,
-    Window, div, list, prelude::*, px, rgba, uniform_list,
+    AnyElement, ClickEvent, ClipboardItem, Context, Div, Entity, ListAlignment,
+    ListHorizontalSizingBehavior, ListState, Rgba, SharedString, Stateful, Subscription,
+    UniformListScrollHandle, Window, div, list, prelude::*, px, rgba, uniform_list,
 };
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::scrollbar::Scroll;
+use rever_ui_kit::text_area::TextArea;
 use rever_ui_kit::theme::ThemeMode;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
@@ -37,10 +38,11 @@ const ROW_HEIGHT: f32 = 17.0;
 /// The CSS `maxHeight: 360` bounds the content box; padding and border come on top.
 const MAX_CONTENT_HEIGHT: f32 = 360.0;
 const PADDING: f32 = 10.0;
-/// Not in the TypeScript: GPUI shapes and paints a text block whole, so a body of
-/// megabytes would stall every frame. A raw text longer than this is drawn as a
-/// virtual list of pieces instead, and only the pieces in view are shaped.
-const RAW_BLOCK_MAX_BYTES: usize = 100_000;
+/// The largest raw text shown in a text field, which a drag selects. The field
+/// shapes its whole text once, on the window's thread (about a tenth of a second for
+/// this many bytes in lines), and walks it on every frame. A longer text is drawn as
+/// a virtual list of pieces instead, and only the pieces in view are shaped.
+pub const FIELD_MAX_BYTES: usize = 1_000_000;
 const RAW_PIECE_BYTES: usize = 4_000;
 /// 11px text at the `<pre>`'s default line height.
 const RAW_LINE_HEIGHT: f32 = 13.2;
@@ -575,16 +577,20 @@ pub struct JsonView {
     flags: OpenFlags,
     rows: Vec<Row>,
     widest: usize,
-    /// The text of raw mode when it is short enough for one block.
+    /// The text of raw mode when it fits a text field.
     raw: SharedString,
-    /// The byte ranges of a longer text's pieces; empty when `raw` is drawn.
+    /// The byte ranges of a longer text's pieces; empty when `raw` is shown in the field.
     raw_pieces: Vec<Range<usize>>,
     raw_list: ListState,
+    /// The field raw mode shows `raw` in, made the first time the text is shown. A
+    /// text in pieces has none.
+    field: Option<Entity<TextArea>>,
+    /// The box of the field is as high as its text: draw again when that changes.
+    field_subscription: Option<Subscription>,
     /// What the list of the tree scrolls by and the same scroll with its bars.
     tree_list: UniformListScrollHandle,
     tree_scroll: Scroll,
-    /// The scroll of the one block of a short raw text and of the list of a long one.
-    raw_scroll: Scroll,
+    /// The scroll of the list of a long raw text and its bar.
     raw_list_scroll: Scroll<ListState>,
     lang: Lang,
     theme_mode: ThemeMode,
@@ -601,7 +607,7 @@ impl JsonView {
         let parsed = parse_json(&text, content_type);
         // Bytes never undercount UTF-16 units, so most texts skip the exact count.
         let too_big = text.len() > TREE_MAX_CHARS && utf16_len(&text) > TREE_MAX_CHARS;
-        let raw_pieces = if text.len() > RAW_BLOCK_MAX_BYTES {
+        let raw_pieces = if text.len() > FIELD_MAX_BYTES {
             raw_pieces(&text, RAW_PIECE_BYTES)
         } else {
             Vec::new()
@@ -620,11 +626,12 @@ impl JsonView {
         let mut view = Self {
             tree_list,
             tree_scroll,
-            raw_scroll: Scroll::default(),
             raw_list_scroll: Scroll::of(raw_list.clone()),
             raw_list,
             raw,
             raw_pieces,
+            field: None,
+            field_subscription: None,
             text,
             parsed,
             pretty: !too_big,
@@ -638,6 +645,19 @@ impl JsonView {
         if view.pretty {
             view.rebuild();
         }
+        view
+    }
+
+    /// The viewer opened on its raw text, the field a drag selects. The tree of a
+    /// JSON body stays one click away.
+    pub fn raw(
+        text: impl Into<String>,
+        content_type: Option<&str>,
+        lang: Lang,
+        theme_mode: ThemeMode,
+    ) -> Self {
+        let mut view = Self::new(text, content_type, lang, theme_mode);
+        view.pretty = false;
         view
     }
 
@@ -704,8 +724,26 @@ impl JsonView {
             .into_any_element()
     }
 
-    /// The plain block: the whole text, wrapped, as high as it needs up to the cap.
-    fn raw_block(&self, t: &Tokens, cx: &Context<Self>) -> Div {
+    /// The field of the raw text, made the first time the text is shown. A text that
+    /// is drawn as pieces has none.
+    fn raw_field(&mut self, cx: &mut Context<Self>) -> Option<Entity<TextArea>> {
+        if self.field.is_none() && self.raw_pieces.is_empty() {
+            let text = self.raw.to_string();
+            let field = cx.new(|cx| {
+                let mut field = TextArea::read_only(cx);
+                field.set_text(text, cx);
+                field
+            });
+            // The box of the field is as high as its text: draw again when that changes.
+            self.field_subscription = Some(cx.observe(&field, |_, _, cx| cx.notify()));
+            self.field = Some(field);
+        }
+        self.field.clone()
+    }
+
+    /// The raw text in its box, as high as the text up to the cap: a field a drag
+    /// selects, or for a longer text a list of the pieces in view.
+    fn raw_block(&mut self, t: &Tokens, cx: &mut Context<Self>) -> Div {
         // The bars are in the padding of the box and not in what scrolls: there they
         // would scroll away.
         let block = clickable("json-raw")
@@ -716,31 +754,23 @@ impl JsonView {
             .border_1()
             .border_color(t.theme.border)
             .rounded(px(4.0));
-        if self.raw_pieces.is_empty() {
-            // Lines are drawn as they came (`white-space: pre`): a long one scrolls
-            // sideways. The one inner child keeps the width of the longest line.
-            let text = div()
-                .id("json-raw-text")
-                .max_h(px(MAX_CONTENT_HEIGHT))
-                .overflow_scroll()
-                .track_scroll(&self.raw_scroll.handle)
-                .flex()
-                .items_start()
-                .font_family(MONO)
-                .text_size(px(11.0))
-                .line_height(px(RAW_LINE_HEIGHT))
-                .child(
-                    div()
-                        .flex_none()
-                        .min_w_full()
-                        .whitespace_nowrap()
-                        .child(self.raw.clone()),
-                );
+        if let Some(field) = self.raw_field(cx) {
+            // What is taller than the cap scrolls inside the field.
+            let text = field
+                .read(cx)
+                .content_height()
+                .min(px(MAX_CONTENT_HEIGHT))
+                .max(px(RAW_LINE_HEIGHT));
             return div().child(
                 block
-                    .child(text)
-                    .child(self.raw_scroll.x_bar(&t.theme))
-                    .child(self.raw_scroll.y_bar(&t.theme)),
+                    .h(text + px(2.0 * PADDING + 2.0))
+                    .flex()
+                    .flex_col()
+                    .font_family(MONO)
+                    .text_size(px(11.0))
+                    .line_height(px(RAW_LINE_HEIGHT))
+                    .text_color(t.theme.text)
+                    .child(field),
             );
         }
         // A text this long always fills the cap: the list takes it whole.
@@ -1355,25 +1385,31 @@ mod tests {
         assert_eq!(next, text.len());
     }
 
+    /// A raw text of short lines, a little over [`FIELD_MAX_BYTES`] and cut into whole
+    /// pieces. Every piece is taller than the box, so the end of the list shows its
+    /// last piece at the top.
+    fn text_over_field_limit() -> String {
+        let lines = FIELD_MAX_BYTES / 40 + RAW_PIECE_BYTES / 40;
+        (0..lines)
+            .map(|_| "x".repeat(39))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
-    fn draws_raw_text_as_pieces_only_over_100000_bytes() {
+    fn draws_raw_text_as_pieces_only_over_the_field_limit() {
         let short = JsonView::new(
-            "x".repeat(RAW_BLOCK_MAX_BYTES),
+            "x".repeat(FIELD_MAX_BYTES),
             None,
             Lang::En,
             ThemeMode::Light,
         );
         assert!(short.raw_pieces.is_empty());
-        assert_eq!(short.raw.len(), RAW_BLOCK_MAX_BYTES);
+        assert_eq!(short.raw.len(), FIELD_MAX_BYTES);
 
-        let long = JsonView::new(
-            "x".repeat(RAW_BLOCK_MAX_BYTES + 1),
-            None,
-            Lang::En,
-            ThemeMode::Light,
-        );
-        assert_eq!(long.raw_pieces.len(), 26);
-        assert_eq!(long.raw_list.item_count(), 26);
+        let long = JsonView::new(text_over_field_limit(), None, Lang::En, ThemeMode::Light);
+        assert_eq!(long.raw_pieces.len(), FIELD_MAX_BYTES / RAW_PIECE_BYTES + 1);
+        assert_eq!(long.raw_list.item_count(), long.raw_pieces.len());
         assert!(long.raw.is_empty());
     }
 
@@ -1519,8 +1555,7 @@ mod tests {
 
     #[gpui::test]
     fn long_raw_text_builds_only_visible_pieces_and_scrolls_to_end(cx: &mut TestAppContext) {
-        let lines: Vec<String> = (0..40_000).map(|i| format!("line {i}")).collect();
-        let (view, cx) = open(&lines.join("\n"), cx);
+        let (view, cx) = open(&text_over_field_limit(), cx);
         let count = view.read_with(cx, |view, _| view.raw_pieces.len());
         assert!(count > 50);
         // The box is the 360px cap plus its padding and border.
@@ -1608,43 +1643,76 @@ mod tests {
         assert_eq!(scrolled, -max);
     }
 
-    #[gpui::test]
-    fn dragging_the_bar_beside_a_long_raw_text_scrolls_it_to_its_end(cx: &mut TestAppContext) {
-        let lines: Vec<String> = (0..200).map(|i| format!("line {i}")).collect();
-        let (view, cx) = open(&lines.join("\n"), cx);
-        assert!(view.read_with(cx, |view, _| view.raw_pieces.is_empty()));
+    /// Drags over the columns `from` to `to` of row `row` of the raw text in its box.
+    /// Every glyph of the test font is 0.6 em wide: 6.6px at 11px.
+    fn drag_in_raw(cx: &mut VisualTestContext, row: f32, from: f32, to: f32) {
         let raw = cx.debug_bounds("json-raw").unwrap();
-        let from = point(raw.right() - px(BAR / 2.0), raw.top() + px(6.0));
-        drag_thumb(from, point(px(0.0), px(2000.0)), cx);
-        let (scrolled, max) = view.read_with(cx, |view, _| {
-            let handle = &view.raw_scroll.handle;
-            (handle.offset().y, handle.max_offset().y)
-        });
-        assert!(max > px(0.0));
-        assert_eq!(scrolled, -max);
+        let at = |column: f32| {
+            point(
+                raw.left() + px(PADDING + 6.6 * column),
+                raw.top() + px(PADDING + RAW_LINE_HEIGHT * (row + 0.5)),
+            )
+        };
+        let (button, none) = (gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(at(from + 0.1), button, none);
+        // A frame between the moves: a real drag is drawn while it goes on.
+        for column in [(from + to) / 2.0, to - 0.1] {
+            cx.simulate_mouse_move(at(column), button, none);
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(at(to - 0.1), button, none);
+        cx.run_until_parked();
+    }
+
+    fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
+        cx.read_from_clipboard().and_then(|item| item.text())
     }
 
     #[gpui::test]
-    fn raw_line_wider_than_its_box_is_kept_whole_and_scrolls_by_its_bar(cx: &mut TestAppContext) {
-        let (view, cx) = open(&format!("<title>{}</title>", "x".repeat(2000)), cx);
-        // One line as it came: it is not broken into several at the width of the box.
+    fn raw_text_is_a_field_that_a_drag_selects_and_cmd_c_copies(cx: &mut TestAppContext) {
+        cx.update(rever_ui_kit::text_input::bind_keys);
+        let (_, cx) = open("id: abc-123\nname: Kim", cx);
+        // The first line reads `id: abc-123`: the value is its columns 4 to 11.
+        drag_in_raw(cx, 0.0, 4.0, 11.0);
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(clipboard(cx), Some("abc-123".to_owned()));
+    }
+
+    #[gpui::test]
+    fn raw_button_shows_a_json_body_as_it_came_in_the_same_field(cx: &mut TestAppContext) {
+        cx.update(rever_ui_kit::text_input::bind_keys);
+        let (_, cx) = open(r#"{"a":"xyz"}"#, cx);
+        click("json-raw-toggle", cx);
+        // `{"a":"xyz"}`: the value is its columns 6 to 9.
+        drag_in_raw(cx, 0.0, 6.0, 9.0);
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(clipboard(cx), Some("xyz".to_owned()));
+    }
+
+    #[gpui::test]
+    fn raw_line_wider_than_its_box_wraps_instead_of_scrolling_sideways(cx: &mut TestAppContext) {
+        let (_, cx) = open(&format!("<title>{}</title>", "x".repeat(2000)), cx);
         let raw = cx.debug_bounds("json-raw").unwrap();
         let one_line = px(RAW_LINE_HEIGHT + 2.0 * PADDING + 2.0);
-        assert!((raw.size.height - one_line).abs() < px(1.0), "{raw:?}");
-        let from = point(raw.left() + px(7.0), raw.bottom() - px(1.0 + BAR / 2.0));
-        drag_thumb(from, point(px(4000.0), px(0.0)), cx);
-        let (scrolled, max) = view.read_with(cx, |view, _| {
-            let handle = &view.raw_scroll.handle;
-            (handle.offset().x, handle.max_offset().x)
-        });
-        assert!(max > px(0.0));
-        assert_eq!(scrolled, -max);
+        assert!(raw.size.height > one_line, "{raw:?}");
+        assert!(raw.size.height <= px(MAX_CONTENT_HEIGHT + 2.0 * PADDING + 2.0));
+    }
+
+    #[gpui::test]
+    fn long_raw_text_within_the_limit_keeps_the_cap_of_its_box(cx: &mut TestAppContext) {
+        let (view, cx) = open(&"line\n".repeat(200), cx);
+        assert!(view.read_with(cx, |view, _| view.raw_pieces.is_empty()));
+        // The box is the 360px cap plus its padding and border.
+        let raw = cx.debug_bounds("json-raw").unwrap();
+        assert_eq!(
+            raw.size.height,
+            px(MAX_CONTENT_HEIGHT + 2.0 * PADDING + 2.0)
+        );
     }
 
     #[gpui::test]
     fn dragging_the_bar_beside_a_very_long_raw_text_scrolls_through_it(cx: &mut TestAppContext) {
-        let lines: Vec<String> = (0..40_000).map(|i| format!("line {i}")).collect();
-        let (view, cx) = open(&lines.join("\n"), cx);
+        let (view, cx) = open(&text_over_field_limit(), cx);
         let count = view.read_with(cx, |view, _| view.raw_pieces.len());
         let raw = cx.debug_bounds("json-raw").unwrap();
         let from = point(raw.right() - px(1.0 + BAR / 2.0), raw.top() + px(7.0));
