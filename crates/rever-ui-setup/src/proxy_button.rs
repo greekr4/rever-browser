@@ -385,7 +385,7 @@ impl ProxyButton {
                 }
                 Ok(()) => {
                     let _ = this.update(cx, |this, cx| this.set_open(false, cx));
-                    let _ = cx.update(|cx| on_applied(cx));
+                    cx.update(|cx| on_applied(cx));
                 }
             })
             .detach();
@@ -411,11 +411,11 @@ impl ProxyButton {
         cx.spawn(async move |this, cx| match set.await {
             Err(error) => {
                 eprintln!("[proxy] set failed: {error}");
-                let _ = cx.update(|cx| host.close_tab(&new_id, cx));
+                cx.update(|cx| host.close_tab(&new_id, cx));
                 let _ = this.update(cx, |this, cx| this.fail("proxy.errApply", cx));
             }
             Ok(()) => {
-                let _ = cx.update(|cx| host.request_navigation(&target, cx));
+                cx.update(|cx| host.request_navigation(&target, cx));
                 let _ = this.update(cx, |this, cx| this.set_open(false, cx));
             }
         })
@@ -434,7 +434,7 @@ impl ProxyButton {
                 eprintln!("[proxy] clear failed: {error}");
             }
             let _ = this.update(cx, |this, cx| this.set_open(false, cx));
-            let _ = cx.update(|cx| on_applied(cx));
+            cx.update(|cx| on_applied(cx));
         })
         .detach();
     }
@@ -522,7 +522,7 @@ impl Render for ProxyButton {
         let open = self.open;
         // `firstFieldRef.current?.focus()`, in the effect that loads the draft.
         if std::mem::take(&mut self.focus_scheme) && open {
-            window.focus(&self.scheme_focus);
+            window.focus(&self.scheme_focus, cx);
         }
 
         // `.chrome-chip`
@@ -1389,7 +1389,7 @@ mod view_tests {
         let fixture = fixture(Some(tab("https://a.test/")));
         let (button, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);
-        cx.update(|window, _| window.blur());
+        cx.update(|window, cx| window.blur(cx));
         *fixture.tab.borrow_mut() = Some(Tab {
             id: "t9".to_owned(),
             ..proxied()

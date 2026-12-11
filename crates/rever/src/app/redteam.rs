@@ -343,29 +343,34 @@ impl Browser {
         } else {
             Bounds::centered(None, size(px(760.0), px(880.0)), cx)
         };
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    focus: !offscreen,
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(lang.t("scan.report.title").into()),
-                        appears_transparent: false,
-                        traffic_light_position: None,
-                    }),
-                    ..Default::default()
-                },
-                |_, cx| {
-                    cx.new(|_| {
-                        crate::shell::report::ReportWindow::new(
-                            &target, findings, fenced, &report, lang, mode, browser,
-                        )
-                    })
-                },
-            )
-            .expect("could not open the report window");
-        self.redteam_report_win = Some(window);
-        cx.notify();
+        let window = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                focus: !offscreen,
+                titlebar: Some(TitlebarOptions {
+                    title: Some(lang.t("scan.report.title").into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                ..Default::default()
+            },
+            move |_, cx| {
+                cx.new(|_| {
+                    crate::shell::report::ReportWindow::new(
+                        &target, findings, fenced, &report, lang, mode, browser,
+                    )
+                })
+            },
+        );
+        // Since GPUI 0.3 the window opens on the next turn of the run loop.
+        cx.spawn(async move |this, cx| {
+            let window = window.await.expect("could not open the report window");
+            this.update(cx, |this, cx| {
+                this.redteam_report_win = Some(window);
+                cx.notify();
+            })
+        })
+        .detach();
     }
 
     /// The finished scan's HTML report: the endpoints it saw joined with the Client

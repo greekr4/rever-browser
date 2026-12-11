@@ -128,11 +128,8 @@ impl ProfilesStore {
             // Register the partition so cookie import / current-ip target this profile,
             // then re-assert the active tab (creation may have fired before this call).
             cx.update(|cx| host.register_tab_partition(id.clone(), partition, cx))
-                .map_err(app_gone)?
                 .await?;
-            cx.update(|cx| host.set_active_tab(id, cx))
-                .map_err(app_gone)?
-                .await
+            cx.update(|cx| host.set_active_tab(id, cx)).await
         })
     }
 
@@ -166,10 +163,7 @@ impl ProfilesStore {
             this.update(cx, |this, cx| this.open_tab(&profile, cx))
                 .map_err(app_gone)?
                 .await?;
-            let result = cx
-                .update(|cx| host.browser_import(opts, cx))
-                .map_err(app_gone)?
-                .await?;
+            let result = cx.update(|cx| host.browser_import(opts, cx)).await?;
             Ok(ImportProfileResult {
                 ok: result.ok,
                 imported: result.imported,

@@ -152,9 +152,8 @@ impl ProfileMenu {
                 this.new_name.update(cx, |input, cx| input.set_text("", cx));
                 this.set_open(false, cx);
             });
-            if let Ok(opened) = store.update(cx, |store, cx| store.open_tab(&profile, cx)) {
-                let _ = opened.await;
-            }
+            let opened = store.update(cx, |store, cx| store.open_tab(&profile, cx));
+            let _ = opened.await;
         })
         .detach();
     }

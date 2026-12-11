@@ -5,7 +5,7 @@
 //! `onModel`, `onEffort` and `onFastMode` are the [`ModelMenuEvent`]s.
 
 use gpui::{
-    App, Context, Corner, Entity, EventEmitter, Focusable, FontWeight, MouseButton, MouseDownEvent,
+    Anchor, App, Context, Entity, EventEmitter, Focusable, FontWeight, MouseButton, MouseDownEvent,
     Rgba, Subscription, Window, anchored, deferred, div, point, prelude::*, px, rgb,
 };
 use rever_ui_kit::text_input::TextInput;
@@ -163,7 +163,7 @@ impl ModelMenu {
     pub fn set_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open && !self.open {
             self.query.update(cx, |query, cx| query.set_text("", cx));
-            window.focus(&self.query.focus_handle(cx));
+            window.focus(&self.query.focus_handle(cx), cx);
         }
         self.open = open;
         // Window-level, so Esc works wherever the focus is. Kept only while open.
@@ -283,7 +283,7 @@ impl Render for ModelMenu {
                         ellipsis(label, 14.0)
                             .w(px(label_width))
                             .min_w_0()
-                            .flex_shrink(),
+                            .flex_shrink_1(),
                     )
                     .when_some(effort_text, |label, effort| {
                         label.child(
@@ -538,7 +538,7 @@ impl Render for ModelMenu {
             deferred(
                 anchored()
                     .snap_to_window()
-                    .anchor(Corner::BottomRight)
+                    .anchor(Anchor::BottomRight)
                     .position(point(
                         px(viewport_width - place.right),
                         px(viewport_height - place.bottom),

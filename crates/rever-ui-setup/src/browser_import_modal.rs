@@ -783,8 +783,7 @@ mod view_tests {
         let fixture = fixture(two_browsers());
         let (modal, _, cx) = modal(&fixture, cx);
         click("import-run", cx);
-        // Painted bounds outlive the element: a second click must not import again.
-        click("import-run", cx);
+        assert!(cx.debug_bounds("import-run").is_none());
         let imports = fixture
             .host
             .calls()

@@ -926,7 +926,7 @@ impl Render for JsonView {
         // Lines do not wrap (`white-space: pre`): the block scrolls sideways instead.
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .with_width_from_item(Some(self.widest))
-        .track_scroll(self.tree_list.clone())
+        .track_scroll(&self.tree_list)
         .debug_selector(|| "json-tree".into())
         .w_full()
         .h(px(content));
@@ -1388,8 +1388,8 @@ mod tests {
     // ── The view, in a test window ──────────────────────────────────────────
 
     use gpui::{
-        Entity, ListOffset, Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext,
-        VisualTestContext, point,
+        Entity, ListOffset, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
+        point,
     };
     use rever_ui_kit::scrollbar::BAR;
 
@@ -1537,10 +1537,10 @@ mod tests {
         // (A selector's bounds outlive its element in a test window, so what is in
         // view is read from the list.)
         for _ in 0..4 {
-            cx.simulate_event(ScrollWheelEvent {
+            cx.simulate_event(ScrollEvent {
                 position: raw.center(),
                 delta: ScrollDelta::Pixels(point(px(0.0), px(-4000.0))),
-                ..ScrollWheelEvent::default()
+                ..ScrollEvent::default()
             });
         }
         let top = view.read_with(cx, |view, _| view.raw_list.logical_scroll_top());
@@ -1602,7 +1602,7 @@ mod tests {
         drag_thumb(from, point(px(4000.0), px(0.0)), cx);
         let (scrolled, max) = view.read_with(cx, |view, _| {
             let handle = &view.tree_scroll.handle;
-            (handle.offset().x, handle.max_offset().width)
+            (handle.offset().x, handle.max_offset().x)
         });
         assert!(max > px(0.0));
         assert_eq!(scrolled, -max);
@@ -1618,7 +1618,7 @@ mod tests {
         drag_thumb(from, point(px(0.0), px(2000.0)), cx);
         let (scrolled, max) = view.read_with(cx, |view, _| {
             let handle = &view.raw_scroll.handle;
-            (handle.offset().y, handle.max_offset().height)
+            (handle.offset().y, handle.max_offset().y)
         });
         assert!(max > px(0.0));
         assert_eq!(scrolled, -max);
@@ -1635,7 +1635,7 @@ mod tests {
         drag_thumb(from, point(px(4000.0), px(0.0)), cx);
         let (scrolled, max) = view.read_with(cx, |view, _| {
             let handle = &view.raw_scroll.handle;
-            (handle.offset().x, handle.max_offset().width)
+            (handle.offset().x, handle.max_offset().x)
         });
         assert!(max > px(0.0));
         assert_eq!(scrolled, -max);

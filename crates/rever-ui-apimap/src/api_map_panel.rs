@@ -431,7 +431,7 @@ pub fn hosts<'a>(endpoints: &'a [ApiEndpoint], domain: &str) -> Vec<HostGroup<'a
 // ── Drawing ─────────────────────────────────────────────────────────────────
 
 enum Op {
-    Path(Path<Pixels>, Background),
+    Path(Path, Background),
     Quad(PaintQuad),
     /// A round blur around the bounds.
     Glow(Bounds<Pixels>, BoxShadow),
@@ -467,7 +467,7 @@ fn layer(build: impl FnOnce(Point<Pixels>) -> Vec<Op> + 'static) -> impl IntoEle
                     Op::Quad(quad) => window.paint_quad(quad),
                     Op::Glow(bounds, shadow) => {
                         let round = Corners::all(bounds.size.width / 2.0);
-                        window.paint_shadows(bounds, round, &[shadow]);
+                        window.paint_drop_shadows(bounds, round, &[shadow]);
                     }
                 }
             }
@@ -547,6 +547,7 @@ fn comet(
         offset: point(px(0.0), px(0.0)),
         blur_radius: px(10.0),
         spread_radius: px(3.0),
+        inset: false,
     };
     let box_ = Bounds::centered_at(head, size(px(radius * 2.0), px(radius * 2.0)));
     ops.push(Op::Glow(box_, glow));
@@ -1068,10 +1069,7 @@ fn hover_of(lay: &FlowLayout, key: &str) -> Option<Hover> {
 }
 
 /// A closed band: top edge across, down the far end, bottom edge back.
-fn ribbon(
-    r: &flow_layout::Ribbon,
-    at: impl Fn((f32, f32)) -> Point<Pixels>,
-) -> Option<Path<Pixels>> {
+fn ribbon(r: &flow_layout::Ribbon, at: impl Fn((f32, f32)) -> Point<Pixels>) -> Option<Path> {
     // a band thinner than a pixel would vanish, so it is drawn a pixel thick
     let band = |(x, top, bottom): (f32, f32, f32)| {
         let grow = (1.0 - (bottom - top)).max(0.0) / 2.0;
@@ -1794,6 +1792,7 @@ impl ApiMapPanel {
                 offset: point(px(0.0), px(4.0)),
                 blur_radius: px(16.0),
                 spread_radius: px(0.0),
+                inset: false,
             }])
             .text_color(t.theme.text)
             // The map under the list must not take its clicks.

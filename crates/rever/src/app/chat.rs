@@ -366,7 +366,7 @@ impl Browser {
     ) {
         // Enter the space: drop the grid overlay back to the active space.
         if self.spaces_open {
-            self.close_spaces(window);
+            self.close_spaces(window, cx);
         }
         // Open a folded chat panel, or the draft is hidden.
         if self.chat_collapsed {

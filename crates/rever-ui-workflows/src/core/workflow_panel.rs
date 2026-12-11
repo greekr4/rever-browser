@@ -211,7 +211,7 @@ impl WorkflowPanel {
             }
         }));
         // The Delete button takes focus in the component, so Enter confirms.
-        window.focus(&self.dialog_focus);
+        window.focus(&self.dialog_focus, cx);
         cx.notify();
     }
 

@@ -89,6 +89,7 @@ pub(crate) fn shadow(y: f32, blur: f32, color: Rgba) -> BoxShadow {
         offset: point(px(0.0), px(y)),
         blur_radius: px(blur),
         spread_radius: px(0.0),
+        inset: false,
     }
 }
 
@@ -335,21 +336,14 @@ pub(crate) fn svg_open(size: f32, attrs: &str) -> String {
 }
 
 /// A color as an SVG paint value and its opacity.
-///
-/// Red and blue are written swapped. GPUI 0.2.2 decodes an in-memory SVG image
-/// (`Image::to_image_data`) without the RGBA → BGRA step its other image paths have, so
-/// the picture comes out with the two channels exchanged; writing them exchanged cancels
-/// that.
-// shortcut: relies on that GPUI behavior, upgrade (drop the swap) when a GPUI update
-// makes the Claude mark come out blue instead of clay.
 pub(crate) fn svg_paint(color: Rgba) -> (String, f32) {
     let byte = |channel: f32| (channel.clamp(0.0, 1.0) * 255.0).round() as u8;
     (
         format!(
             "#{:02x}{:02x}{:02x}",
-            byte(color.b),
+            byte(color.r),
             byte(color.g),
-            byte(color.r)
+            byte(color.b)
         ),
         color.a.clamp(0.0, 1.0),
     )
@@ -402,7 +396,10 @@ pub(crate) fn js_round(x: f64) -> f64 {
 pub(crate) mod testing {
     use std::rc::Rc;
 
-    use gpui::{Entity, Modifiers, Pixels, Point, Render, TestAppContext, VisualTestContext};
+    use gpui::{
+        AppContext, Context, Entity, IntoElement, Modifiers, ParentElement, Pixels, Point, Render,
+        Styled, TestAppContext, VisualTestContext, Window, div,
+    };
     use rever_ui_kit::i18n::Lang;
     use rever_ui_kit::theme::ThemeMode;
     use rever_ui_menus::ui::{Look, LookFn};
@@ -414,16 +411,26 @@ pub(crate) mod testing {
         })
     }
 
-    /// Open a window whose root is the view `build` makes.
+    /// Open a window that holds the view `build` makes at the view's own height. A window's
+    /// root view fills the whole window in GPUI 0.3. The view therefore goes in a host.
     pub fn window<V: Render + 'static>(
         cx: &mut TestAppContext,
-        build: impl FnOnce(&mut gpui::Window, &mut gpui::Context<V>) -> V + 'static,
+        build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
     ) -> (Entity<V>, &mut VisualTestContext) {
-        cx.add_window_view(build)
+        let (host, cx) = cx.add_window_view(|window, cx| Host(cx.new(|cx| build(window, cx))));
+        let view = host.read_with(cx, |host, _| host.0.clone());
+        (view, cx)
     }
 
-    /// Where an element was painted. GPUI keeps these bounds after the element is gone,
-    /// so a test reads them only for what is on screen.
+    struct Host<V>(Entity<V>);
+
+    impl<V: Render> Render for Host<V> {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().flex().flex_col().child(self.0.clone())
+        }
+    }
+
+    /// Where an element was painted in the last frame.
     pub fn center(selector: &'static str, cx: &mut VisualTestContext) -> Point<Pixels> {
         cx.debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} is not on screen"))
@@ -487,7 +494,7 @@ mod tests {
                     .debug_selector(|| "clip".into())
                     .w(px(400.0))
                     .min_w_0()
-                    .flex_shrink(),
+                    .flex_shrink_1(),
             )
         }
     }
@@ -509,9 +516,9 @@ mod tests {
     }
 
     #[test]
-    fn svg_color_is_written_with_red_and_blue_swapped() {
-        assert_eq!(svg_paint(rgb(0xd97757)), ("#5777d9".to_owned(), 1.0));
-        assert_eq!(svg_paint(rgba(0x10203080)).0, "#302010");
+    fn svg_color_is_written_in_rgb_order() {
+        assert_eq!(svg_paint(rgb(0xd97757)), ("#d97757".to_owned(), 1.0));
+        assert_eq!(svg_paint(rgba(0x10203080)).0, "#102030");
         assert!((svg_paint(rgba(0x10203080)).1 - 128.0 / 255.0).abs() < 1e-6);
     }
 

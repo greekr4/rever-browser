@@ -1110,7 +1110,7 @@ mod view_tests {
         let (modal, presses, cx) = modal(&host, cx);
         // The agent list is taller than the window: the button is at the card's bottom.
         let card = center("onboarding-card", cx);
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position: card,
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-5000.0))),
             ..Default::default()

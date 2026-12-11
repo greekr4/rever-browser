@@ -41,7 +41,7 @@ impl Scrolled for ScrollHandle {
     }
 
     fn furthest(&self) -> Size<Pixels> {
-        self.max_offset()
+        self.max_offset().into()
     }
 
     fn scrolled(&self) -> Point<Pixels> {
@@ -59,7 +59,7 @@ impl Scrolled for ListState {
     }
 
     fn furthest(&self) -> Size<Pixels> {
-        self.max_offset_for_scrollbar()
+        self.max_offset_for_scrollbar().into()
     }
 
     fn scrolled(&self) -> Point<Pixels> {

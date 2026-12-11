@@ -651,7 +651,7 @@ pub(crate) enum PageFrame {
     Image(Arc<RenderImage>),
     /// The GPU's own picture, drawn without a copy.
     #[cfg(target_os = "macos")]
-    Surface(core_video::pixel_buffer::CVPixelBuffer),
+    Surface(objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>),
 }
 
 impl PageFrame {
@@ -2983,7 +2983,7 @@ impl Browser {
         self.wake_tab(index);
         if self.tabs[index].kind != TabKind::Web {
             // Keys go to the tab the app draws, not to the page that was shown.
-            window.focus(&self.root_focus);
+            window.focus(&self.root_focus, cx);
         }
         let url = self.tabs[index].url.clone();
         self.views

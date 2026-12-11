@@ -1,0 +1,162 @@
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/src/metal_renderer.rs b/src/metal_renderer.rs
+--- a/src/metal_renderer.rs	2026-12-11 11:00:33
++++ b/src/metal_renderer.rs	2026-12-11 11:00:33
+@@ -13,7 +13,8 @@
+ use objc2_core_video::{
+     CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBufferGetHeight,
+     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
+-    CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
++    CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_32BGRA,
++    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
+ };
+ use objc2_foundation::{NSRange, NSString};
+ #[cfg(any(test, feature = "bench-support"))]
+@@ -136,6 +137,8 @@
+     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++    // rever patch: BGRA surfaces (a Servo page) beside the YCbCr ones (video).
++    bgra_surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+@@ -352,6 +355,15 @@
+             MTLPixelFormat::BGRA8Unorm,
+             true,
+         )?;
++        let bgra_surfaces_pipeline_state = build_pipeline_state(
++            &device,
++            &library,
++            "bgra_surfaces",
++            "surface_vertex",
++            "surface_bgra_fragment",
++            MTLPixelFormat::BGRA8Unorm,
++            true,
++        )?;
+         // Blending is off so that the transparent output replaces what was drawn beneath it.
+         let native_views_pipeline_state = build_pipeline_state(
+             &device,
+@@ -403,6 +415,7 @@
+             monochrome_sprites_pipeline_state,
+             polychrome_sprites_pipeline_state,
+             surfaces_pipeline_state,
++            bgra_surfaces_pipeline_state,
+             native_views_pipeline_state,
+             depth_write_state,
+             depth_test_state,
+@@ -1193,7 +1206,6 @@
+             return Ok(());
+         }
+ 
+-        command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
+         // SAFETY: The SurfaceBounds instances match the shader layout and slot.
+         // Metal retains the buffers, and writer.finish publishes CPU writes before submission.
+         unsafe {
+@@ -1212,16 +1224,34 @@
+             );
+ 
+             let pixel_format = CVPixelBufferGetPixelFormatType(image_buffer);
++            // rever patch: one BGRA plane, drawn by its own pipeline; anything else is
++            // the video format this renderer always took.
++            let bgra = pixel_format == kCVPixelFormatType_32BGRA;
+             anyhow::ensure!(
+-                pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
++                bgra || pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                 "unsupported surface pixel format: {pixel_format:#x}"
+             );
++            command_encoder.setRenderPipelineState(if bgra {
++                &self.bgra_surfaces_pipeline_state
++            } else {
++                &self.surfaces_pipeline_state
++            });
+ 
+             let plane_texture = |plane, format| -> Result<CFRetained<CVMetalTexture>> {
+-                let width = CVPixelBufferGetWidthOfPlane(image_buffer, plane);
+-                let height = CVPixelBufferGetHeightOfPlane(image_buffer, plane);
++                // rever patch: a BGRA buffer is not planar. Its one texture is the whole buffer.
++                let (width, height) = if bgra {
++                    (
++                        CVPixelBufferGetWidth(image_buffer),
++                        CVPixelBufferGetHeight(image_buffer),
++                    )
++                } else {
++                    (
++                        CVPixelBufferGetWidthOfPlane(image_buffer, plane),
++                        CVPixelBufferGetHeightOfPlane(image_buffer, plane),
++                    )
++                };
+                 let mut texture = ptr::null_mut();
+-                // SAFETY: The buffer has two planes matching these formats and dimensions, and the output pointer is writable.
++                // SAFETY: The buffer is BGRA or has two planes that match these formats and dimensions. The output pointer is writable.
+                 let status = unsafe {
+                     CVMetalTextureCache::create_texture_from_image(
+                         None,
+@@ -1244,12 +1274,22 @@
+                 // SAFETY: The successful create call transfers ownership of this non-null texture.
+                 Ok(unsafe { CFRetained::from_raw(texture) })
+             };
+-            let y_texture = plane_texture(0, MTLPixelFormat::R8Unorm)?;
+-            let cb_cr_texture = plane_texture(1, MTLPixelFormat::RG8Unorm)?;
++            let (y_texture, cb_cr_texture) = if bgra {
++                (plane_texture(0, MTLPixelFormat::BGRA8Unorm)?, None)
++            } else {
++                (
++                    plane_texture(0, MTLPixelFormat::R8Unorm)?,
++                    Some(plane_texture(1, MTLPixelFormat::RG8Unorm)?),
++                )
++            };
+             let y_metal_texture =
+                 CVMetalTextureGetTexture(&y_texture).context("retrieving luma Metal texture")?;
+-            let cb_cr_metal_texture = CVMetalTextureGetTexture(&cb_cr_texture)
+-                .context("retrieving chroma Metal texture")?;
++            let cb_cr_metal_texture = cb_cr_texture
++                .as_ref()
++                .map(|texture| {
++                    CVMetalTextureGetTexture(texture).context("retrieving chroma Metal texture")
++                })
++                .transpose()?;
+ 
+             // SAFETY: The size is copied from a live value, and both planes match their shader texture slots.
+             // The frame completion handler retains the CoreVideo wrappers until GPU reads finish.
+@@ -1263,12 +1303,15 @@
+                     Some(&y_metal_texture),
+                     SurfaceInputIndex::YTexture as usize,
+                 );
+-                command_encoder.setFragmentTexture_atIndex(
+-                    Some(&cb_cr_metal_texture),
+-                    SurfaceInputIndex::CbCrTexture as usize,
+-                );
++                if let Some(cb_cr_metal_texture) = &cb_cr_metal_texture {
++                    command_encoder.setFragmentTexture_atIndex(
++                        Some(cb_cr_metal_texture),
++                        SurfaceInputIndex::CbCrTexture as usize,
++                    );
++                }
+             }
+-            surface_textures.extend([y_texture, cb_cr_texture]);
++            surface_textures.push(y_texture);
++            surface_textures.extend(cb_cr_texture);
+ 
+             // SAFETY: This draws one instance within the uploaded scene's surface range.
+             unsafe {
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/src/shaders.metal b/src/shaders.metal
+--- a/src/shaders.metal	2026-12-11 11:00:33
++++ b/src/shaders.metal	2026-12-11 11:00:33
+@@ -990,6 +990,17 @@
+   return float4(0.);
+ }
+ 
++// rever patch: a BGRA surface drawn as it is. These come from OpenGL (a Servo page),
++// which stores the bottom row first, so the picture is turned upright here.
++fragment float4 surface_bgra_fragment(SurfaceFragmentInput input [[stage_in]],
++                                      texture2d<float> bgra_texture
++                                      [[texture(SurfaceInputIndex_YTexture)]]) {
++  constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
++  float2 position =
++      float2(input.texture_position.x, 1.0 - input.texture_position.y);
++  return bgra_texture.sample(texture_sampler, position);
++}
++
+ float4 hsla_to_rgba(Hsla hsla) {
+   float h = hsla.h * 6.0; // Now, it's an angle but scaled in [0, 6) range
+   float s = hsla.s;

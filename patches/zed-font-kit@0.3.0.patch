@@ -1,8 +1,8 @@
-diff --color -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/Cargo.toml b/Cargo.toml
---- a/Cargo.toml	2006-07-24 10:21:28
-+++ b/Cargo.toml	2026-11-12 16:52:58
-@@ -122,7 +122,9 @@
- version = "5.0"
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-11 11:00:33
++++ b/Cargo.toml	2026-12-11 11:00:46
+@@ -123,7 +123,9 @@
+ version = "6.0"
  
  [target.'cfg(not(any(target_family = "windows", target_os = "macos", target_os = "ios")))'.dependencies.freetype-sys]
 -version = "0.20"

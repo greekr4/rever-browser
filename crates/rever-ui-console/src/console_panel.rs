@@ -706,7 +706,7 @@ mod tests {
             let store = store.clone();
             move |window, cx| {
                 let panel = ConsolePanel::new(store, Lang::En, ThemeMode::Light, cx);
-                panel.input.focus_handle(cx).focus(window);
+                panel.input.focus_handle(cx).focus(window, cx);
                 panel
             }
         });

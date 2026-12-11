@@ -9,8 +9,8 @@ use std::ops::Range;
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, Corners, CursorStyle, ElementInputHandler,
     EntityInputHandler, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, UTF16Selection,
-    Window, canvas, div, prelude::*, px,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, UTF16Selection, Window,
+    canvas, div, prelude::*, px,
 };
 use rever_core::input::w3c_key_name;
 use rever_ui_kit::theme::Theme;
@@ -50,7 +50,7 @@ impl Browser {
                 let area = page_area(bounds, mobile);
                 match frame {
                     Some(PageFrame::Image(image)) => {
-                        let _ = window.paint_image(area, Corners::default(), image, 0, false);
+                        let _ = window.paint_image(area, area, Corners::default(), image, 0, false);
                     }
                     #[cfg(target_os = "macos")]
                     Some(PageFrame::Surface(surface)) => window.paint_surface(area, surface),
@@ -77,7 +77,7 @@ impl Browser {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .cursor(cursor_style(self.engine.cursor(self.active_id())))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 // An input method (Korean, Japanese, Chinese) builds its text from the
                 // keys: a key that types is left unhandled, so it reaches the input
@@ -443,7 +443,7 @@ impl Browser {
         if self.context_menu.is_some() {
             return self.choose_context(None, cx);
         }
-        window.focus(&self.page_focus);
+        window.focus(&self.page_focus, cx);
         let point = self.page_point(event.position);
         let tab = self.active_id();
         // Cmd and a click on a link opens it in a new tab behind this one, as in Chrome;
@@ -501,7 +501,7 @@ impl Browser {
         );
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Both sides use "positive scrolls up/left"; Servo's pixel deltas are device pixels.
         let scale = f64::from(window.scale_factor());
         let (x, y, mode) = match event.delta {
@@ -795,7 +795,8 @@ fn types_text(keystroke: &Keystroke) -> bool {
 /// (help, wait, zoom, ...) stay the arrow.
 fn cursor_style(cursor: Cursor) -> CursorStyle {
     match cursor {
-        Cursor::None => CursorStyle::None,
+        // GPUI 0.3 has no hidden cursor style.
+        Cursor::None => CursorStyle::Arrow,
         Cursor::Pointer => CursorStyle::PointingHand,
         Cursor::ContextMenu => CursorStyle::ContextualMenu,
         Cursor::Text => CursorStyle::IBeam,
@@ -899,12 +900,12 @@ mod tests {
         );
     }
 
-    fn keystroke(source: &str) -> Keystroke {
+    fn keystroke(source: &'static str) -> Keystroke {
         Keystroke::parse(source).unwrap()
     }
 
     /// A key press as the platform reports it: the key and the character it types.
-    fn typed(key: &str, character: &str) -> Keystroke {
+    fn typed(key: &'static str, character: &str) -> Keystroke {
         Keystroke {
             key_char: Some(character.to_owned()),
             ..keystroke(key)

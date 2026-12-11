@@ -3,6 +3,7 @@
 //! A panel crate adds `examples/preview.rs` that calls [`run`] with fixture data;
 //! `scripts/capture-window.sh <example-name> out.png` then captures that window.
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
@@ -20,7 +21,7 @@ pub fn run<V: Render + 'static>(
     height: f32,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) {
-    Application::new()
+    Application::with_platform(Rc::new(gpui_platform_macos::MacPlatform::new(false)))
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             text_input::bind_keys(cx);
@@ -30,17 +31,17 @@ pub fn run<V: Render + 'static>(
                 focus: false,
                 ..Default::default()
             };
-            cx.open_window(options, build)
-                .expect("could not open the preview window");
+            let window = cx.open_window(options, build);
             let seconds = std::env::var("REVER_PREVIEW_SECONDS")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(6);
             cx.spawn(async move |cx| {
+                window.await.expect("could not open the preview window");
                 cx.background_executor()
                     .timer(Duration::from_secs(seconds))
                     .await;
-                let _ = cx.update(|cx| cx.quit());
+                cx.update(|cx| cx.quit());
             })
             .detach();
         });

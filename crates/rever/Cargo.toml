@@ -43,6 +43,7 @@ rever-cookie-import = { path = "../rever-cookie-import" }
 # MCP server's tokio runtime (no new dependency — tokio is already in the tree).
 tokio = { version = "1", features = ["time", "rt", "sync"] }
 gpui = { workspace = true }
+gpui_platform_macos = { workspace = true }
 rever-ui-kit = { path = "../rever-ui-kit" }
 rever-ui-state = { path = "../rever-ui-state" }
 rever-ui-traffic = { path = "../rever-ui-traffic" }
@@ -95,8 +96,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 objc = "0.2"
 # The page's frame goes to the window as an IOSurface (the versions GPUI and Servo use).
 surfman = "0.14"
-core-video = "0.4"
-core-foundation = "0.10"
+objc2-core-video = { version = "0.3", features = ["objc2-io-surface"] }
 objc2-core-foundation = "0.3"
 # Capturing our own window to a PNG for the headless --ui-shot preview mode.
 core-graphics = "0.24"
