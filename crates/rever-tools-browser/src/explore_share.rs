@@ -9,7 +9,25 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
-use crate::explore_ledger::{ActionClaim, ExploreLedger, Outcome, Worker, page_key};
+use crate::explore_ledger::{ActionClaim, ExploreLedger, Outcome, Worker, action_key, page_key};
+
+/// Claim events kept between two [`ExploreShare::take_events`]. The scan drains them
+/// on every pump, so the cap is only reached when the app stalls.
+const EVENT_CAP: usize = 1_000;
+
+/// One claim decision, for the scan log's `claim` event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimEvent {
+    /// The tab that asked.
+    pub tab: Worker,
+    /// `action` for now. Pages come with the frontier.
+    pub kind: &'static str,
+    pub key: String,
+    /// `won`, `pressing`, `done`, `untracked` or `released`.
+    pub result: &'static str,
+    /// The tab that held it, when another did.
+    pub by: Option<Worker>,
+}
 
 /// See the module comment.
 #[derive(Debug, Default)]
@@ -22,6 +40,22 @@ struct Shared {
     ledger: ExploreLedger,
     /// The page key of each tab's last snapshot.
     page_of: HashMap<Worker, String>,
+    /// Claim decisions not yet taken by the scan, at most [`EVENT_CAP`].
+    events: Vec<ClaimEvent>,
+}
+
+impl Shared {
+    fn note(&mut self, tab: Worker, key: String, result: &'static str, by: Option<Worker>) {
+        if self.events.len() < EVENT_CAP {
+            self.events.push(ClaimEvent {
+                tab,
+                kind: "action",
+                key,
+                result,
+                by,
+            });
+        }
+    }
 }
 
 impl ExploreShare {
@@ -41,6 +75,14 @@ impl ExploreShare {
 
     pub fn active(&self) -> bool {
         self.lock().is_some()
+    }
+
+    /// The claim decisions since the last call, oldest first. Empty while stopped.
+    pub fn take_events(&self) -> Vec<ClaimEvent> {
+        self.lock()
+            .as_mut()
+            .map(|shared| std::mem::take(&mut shared.events))
+            .unwrap_or_default()
     }
 
     /// Run `f` on the ledger. `None` while stopped.
@@ -88,11 +130,17 @@ impl ExploreShare {
         let mut guard = self.lock();
         let shared = guard.as_mut()?;
         let page = shared.page_of.get(&tab)?.clone();
-        Some(
-            shared
-                .ledger
-                .claim_action(&page, label, tab, Instant::now()),
-        )
+        let claim = shared
+            .ledger
+            .claim_action(&page, label, tab, Instant::now());
+        let (result, by) = match &claim {
+            ActionClaim::Won => ("won", None),
+            ActionClaim::Pressing { by } => ("pressing", Some(*by)),
+            ActionClaim::Done { by, .. } => ("done", Some(*by)),
+            ActionClaim::Untracked => ("untracked", None),
+        };
+        shared.note(tab, action_key(&page, label), result, by);
+        Some(claim)
     }
 
     /// The tab's press of `label` did not happen: let another worker have it.
@@ -102,6 +150,7 @@ impl ExploreShare {
             && let Some(page) = shared.page_of.get(&tab).cloned()
         {
             shared.ledger.release_action(&page, label, tab);
+            shared.note(tab, action_key(&page, label), "released", None);
         }
     }
 
@@ -199,6 +248,46 @@ mod tests {
         share.claim(1, "button \"Save\"");
         share.release(1, "button \"Save\"");
         assert_eq!(share.claim(2, "button \"Save\""), Some(ActionClaim::Won));
+    }
+
+    #[test]
+    fn claims_and_releases_are_kept_as_events_until_taken() {
+        let share = ExploreShare::default();
+        share.start();
+        share.annotate(1, "https://b.test/", TREE, label_of);
+        share.annotate(2, "https://b.test/", TREE, label_of);
+        share.claim(1, "button \"Save\"");
+        share.claim(2, "button \"Save\"");
+        share.release(1, "button \"Save\"");
+        let event = |tab, result, by| ClaimEvent {
+            tab,
+            kind: "action",
+            key: "https://b.test:443/ button \"Save\"".to_owned(),
+            result,
+            by,
+        };
+        assert_eq!(
+            (share.take_events(), share.take_events()),
+            (
+                vec![
+                    event(1, "won", None),
+                    event(2, "pressing", Some(1)),
+                    event(1, "released", None),
+                ],
+                Vec::new()
+            )
+        );
+    }
+
+    #[test]
+    fn events_past_the_cap_are_dropped() {
+        let share = ExploreShare::default();
+        share.start();
+        share.annotate(1, "https://b.test/", TREE, label_of);
+        for n in 0..EVENT_CAP + 10 {
+            share.claim(1, &format!("button \"b{n}\""));
+        }
+        assert_eq!(share.take_events().len(), EVENT_CAP);
     }
 
     #[test]

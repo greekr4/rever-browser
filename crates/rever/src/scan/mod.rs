@@ -2251,6 +2251,23 @@ impl ScanRun {
         Some(path)
     }
 
+    /// Write the explore tools' claim decisions as `claim` events. `tab` joins them
+    /// with the `tab` of a `tool_call`.
+    pub fn record_claims(&mut self, events: Vec<rever_tools_browser::explore_share::ClaimEvent>) {
+        for event in events {
+            self.record(
+                "claim",
+                json!({
+                    "tab": event.tab,
+                    "kind": event.kind,
+                    "key": event.key,
+                    "result": event.result,
+                    "by": event.by,
+                }),
+            );
+        }
+    }
+
     /// Append one event to the scan's log, when it has one.
     fn record(&mut self, event: &str, fields: Value) {
         let at = self.started.elapsed().as_secs_f64();
@@ -5169,6 +5186,42 @@ mod api_scan_tests {
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect()
+        }
+
+        #[test]
+        fn claim_decisions_are_written_as_claim_events() {
+            use rever_tools_browser::explore_share::ClaimEvent;
+            let dir = Scratch::new("claims");
+            let mut scan = ScanRun::api_scan(LAB, 8);
+            scan.open_run_log(dir.path(), "ClaudeCode test-model");
+            scan.record_claims(vec![ClaimEvent {
+                tab: 2,
+                kind: "action",
+                key: "http://127.0.0.1:8099/ button \"Save\"".to_owned(),
+                result: "pressing",
+                by: Some(1),
+            }]);
+            let path = scan.close_run_log(0).expect("the scan had a log");
+            let claim = events(&path)
+                .into_iter()
+                .find(|line| line["event"] == "claim")
+                .expect("a claim event");
+            assert_eq!(
+                (
+                    &claim["tab"],
+                    &claim["kind"],
+                    &claim["key"],
+                    &claim["result"],
+                    &claim["by"]
+                ),
+                (
+                    &json!(2),
+                    &json!("action"),
+                    &json!("http://127.0.0.1:8099/ button \"Save\""),
+                    &json!("pressing"),
+                    &json!(1)
+                )
+            );
         }
 
         #[test]

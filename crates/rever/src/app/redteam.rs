@@ -603,6 +603,11 @@ impl Browser {
             .into_iter()
             .map(crate::scan::CapturedRequest::from)
             .collect();
+        scan.record_claims(
+            self.tool_context
+                .state::<rever_tools_browser::explore_share::ExploreShare>()
+                .take_events(),
+        );
         let mut actions = scan.pump(&mut spawn, &captured);
         // The report is the app's to write (it holds the findings), and writing it
         // ends the scan: what the scan asks for after that is asked for right here.
