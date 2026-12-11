@@ -156,6 +156,17 @@ fn dialog_frame(rx: f32, ry: f32, w: f32) -> Div {
         .min_h(px(200.0))
 }
 
+/// The intensity an API scan of `target` works at, for its Risk row. Model workers
+/// click and type on a local or lab target and its writes pass the fence ("probe").
+/// Any other target is only opened and watched ("readonly").
+fn api_scan_intensity(target: &str) -> &'static str {
+    if crate::scan::can_explore(target) {
+        "probe"
+    } else {
+        "readonly"
+    }
+}
+
 impl Browser {
     /// The risk colour + label key for a scan intensity.
     fn risk(&self, intensity: &str, _theme: &Theme) -> (Hsla, &'static str) {
@@ -189,7 +200,13 @@ impl Browser {
             None => self.redteam_purpose == ScanPurpose::ApiScan,
         };
 
-        let (risk_color, risk_key) = self.risk(self.redteam_intensity, theme);
+        // An API scan's risk is the level of what it does to the target it would scan.
+        let intensity = if api {
+            api_scan_intensity(self.views.redteam_target.read(cx).text().trim())
+        } else {
+            self.redteam_intensity
+        };
+        let (risk_color, risk_key) = self.risk(intensity, theme);
 
         // A small bordered action button (Copy, Save, Send to chat).
         let action_btn = |id: &'static str, label: &str| {
@@ -369,10 +386,8 @@ impl Browser {
             // No mode/intensity picker: the panel always runs the full scan (all
             // probes, all permissions). The intensity is shown read-only; the
             // safety fence still keeps aggressive probes to loopback/lab hosts.
-            // An API scan has the same row with its own name. It explores a local or
-            // lab target with model workers, so only that target shows the model chip.
-            let explorable =
-                api && crate::scan::can_explore(self.views.redteam_target.read(cx).text().trim());
+            // An API scan has the same row with its own name. Its model workers explore
+            // a local or lab target on the chip's model.
             let intensity_row = div()
                 .flex()
                 .items_center()
@@ -393,9 +408,7 @@ impl Browser {
                         }),
                 )
                 // The scan's model chip; the sessions spawn on this model.
-                .when(!api || explorable, |row| {
-                    row.child(self.scan_model_picker.clone())
-                });
+                .child(self.scan_model_picker.clone());
             let risk_row = div()
                 .flex()
                 .items_center()
@@ -462,7 +475,7 @@ impl Browser {
                 .child(purpose_row)
                 .child(target_row)
                 .child(intensity_row)
-                .when(!api, |rows| rows.child(risk_row))
+                .child(risk_row)
                 .children(
                     self.redteam_notice
                         .map(|key| div().text_color(rgb(CRT_VULN)).child(lang.t(key))),
@@ -972,6 +985,14 @@ mod tests {
         });
         cx.run_until_parked();
         dialog.get()
+    }
+
+    #[test]
+    fn api_scan_risk_is_caution_where_it_explores_and_safe_elsewhere() {
+        assert_eq!(api_scan_intensity("http://127.0.0.1:8120/"), "probe");
+        assert_eq!(api_scan_intensity("localhost:3000"), "probe");
+        assert_eq!(api_scan_intensity("https://example.com/"), "readonly");
+        assert_eq!(api_scan_intensity(""), "readonly");
     }
 
     #[gpui::test]
