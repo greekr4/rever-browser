@@ -197,12 +197,7 @@ impl ExploreShare {
     pub(crate) fn release(&self, tab: Worker, held: &Held) {
         if let Some(shared) = self.lock().as_mut() {
             shared.ledger.release_action(&held.page, &held.label, tab);
-            shared.note(
-                tab,
-                action_key(&held.page, &held.label),
-                "released",
-                None,
-            );
+            shared.note(tab, action_key(&held.page, &held.label), "released", None);
         }
     }
 
