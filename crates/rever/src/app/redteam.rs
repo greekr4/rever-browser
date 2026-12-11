@@ -253,6 +253,10 @@ impl Browser {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(crate::scan::EXPLORE_TOOLS);
+                // The workers' tools share what each pressed until the scan ends.
+                self.tool_context
+                    .state::<rever_tools_browser::explore_share::ExploreShare>()
+                    .start();
             }
             self.scan_fence = Some(ScanHold {
                 scope,
@@ -730,6 +734,9 @@ impl Browser {
             *crate::agent::SCAN_TOOL_ALLOW
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.tool_context
+                .state::<rever_tools_browser::explore_share::ExploreShare>()
+                .stop();
         }
         rever_scope::scope::set_scope(&hold.scope);
     }

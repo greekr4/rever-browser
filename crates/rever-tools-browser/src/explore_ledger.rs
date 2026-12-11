@@ -160,6 +160,9 @@ pub struct ExploreLedger {
     actions: HashMap<String, Action>,
     /// Actions recorded per page key.
     per_page: HashMap<String, usize>,
+    /// For a label pressed with a result: the first page it was pressed on. Bounded
+    /// by the actions, so by their caps.
+    pressed_on: HashMap<String, String>,
 }
 
 impl ExploreLedger {
@@ -302,7 +305,84 @@ impl ExploreLedger {
                 action.endpoints.push(endpoint.clone());
             }
         }
+        if outcome == Outcome::Pressed && !action.endpoints.is_empty() {
+            self.pressed_on
+                .entry(cut_to(label, LABEL_BYTES).to_owned())
+                .or_insert_with(|| page.to_owned());
+        }
     }
+
+    /// What other workers did with `label`, as a note for the snapshot line `worker`
+    /// sees it on: a press on this page by another worker (done or still going), or
+    /// else a press of the same label on another page. `None` when there is nothing
+    /// to tell.
+    pub fn mark(&self, page: &str, label: &str, worker: Worker, now: Instant) -> Option<String> {
+        if let Some(action) = self.actions.get(&action_key(page, label)) {
+            if action.worker == worker {
+                return None;
+            }
+            return match action.outcome {
+                Some(outcome) => Some(format!(
+                    "(worker {} pressed: {})",
+                    action.worker,
+                    result_of(outcome, &action.endpoints)
+                )),
+                None if now.saturating_duration_since(action.at) < CLAIM_TIMEOUT => {
+                    Some(format!("(worker {} pressing)", action.worker))
+                }
+                None => None,
+            };
+        }
+        let other = self.pressed_on.get(cut_to(label, LABEL_BYTES))?;
+        let action = self.actions.get(&action_key(other, label))?;
+        Some(format!(
+            "(pressed on {}: {})",
+            path_of(other),
+            result_of(Outcome::Pressed, &action.endpoints)
+        ))
+    }
+}
+
+/// What the tool says instead of acting on `label` when `claim` went to another
+/// worker. `None` when the caller may go ahead.
+pub fn refusal(claim: &ActionClaim, label: &str) -> Option<String> {
+    match claim {
+        ActionClaim::Won | ActionClaim::Untracked => None,
+        ActionClaim::Pressing { by } => Some(format!(
+            "Skipped: worker {by} is pressing {label} on this page. Pick another element."
+        )),
+        ActionClaim::Done {
+            by,
+            outcome,
+            endpoints,
+        } => Some(format!(
+            "Skipped: worker {by} already pressed {label} on this page ({}). Pick another element.",
+            result_of(*outcome, endpoints)
+        )),
+    }
+}
+
+/// How a press ended, in a few words: the endpoints it called, without their origin.
+fn result_of(outcome: Outcome, endpoints: &[String]) -> String {
+    match outcome {
+        Outcome::Held => "held by the fence".to_owned(),
+        Outcome::Failed => "failed".to_owned(),
+        Outcome::Pressed if endpoints.is_empty() => "no API call".to_owned(),
+        Outcome::Pressed => endpoints
+            .iter()
+            .map(|endpoint| match endpoint.split_once(' ') {
+                Some((method, url)) => format!("{method} {}", path_of(url)),
+                None => endpoint.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    }
+}
+
+/// `http://h:80/a?b#/c` without its scheme, host and port: `/a?b#/c`.
+fn path_of(key: &str) -> &str {
+    let rest = key.split_once("://").map_or(key, |(_, rest)| rest);
+    rest.find('/').map_or("/", |at| &rest[at..])
 }
 
 #[cfg(test)]
@@ -538,6 +618,111 @@ mod tests {
         assert_eq!(
             ledger.claim_action(&home(), "button \"one more\"", 1, now),
             ActionClaim::Untracked
+        );
+    }
+
+    #[test]
+    fn mark_names_the_worker_still_pressing() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        ledger.claim_action(&home(), "button \"Lookup\"", 1, now);
+        assert_eq!(
+            ledger.mark(&home(), "button \"Lookup\"", 2, now),
+            Some("(worker 1 pressing)".to_owned())
+        );
+    }
+
+    #[test]
+    fn mark_lists_what_a_press_called_without_the_origin() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        let called = [
+            "GET http://127.0.0.1:8120/api/lookup".to_owned(),
+            "POST http://127.0.0.1:8120/api/basket/lines".to_owned(),
+        ];
+        ledger.claim_action(&home(), "button \"Lookup\"", 1, now);
+        ledger.record_action(&home(), "button \"Lookup\"", 1, Outcome::Pressed, &called);
+        assert_eq!(
+            ledger.mark(&home(), "button \"Lookup\"", 2, now),
+            Some("(worker 1 pressed: GET /api/lookup; POST /api/basket/lines)".to_owned())
+        );
+    }
+
+    #[test]
+    fn mark_says_when_a_press_called_nothing_or_was_held() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        for (label, outcome) in [
+            ("button \"A\"", Outcome::Pressed),
+            ("button \"B\"", Outcome::Held),
+        ] {
+            ledger.claim_action(&home(), label, 1, now);
+            ledger.record_action(&home(), label, 1, outcome, &[]);
+        }
+        assert_eq!(
+            [
+                ledger.mark(&home(), "button \"A\"", 2, now),
+                ledger.mark(&home(), "button \"B\"", 2, now),
+            ],
+            [
+                Some("(worker 1 pressed: no API call)".to_owned()),
+                Some("(worker 1 pressed: held by the fence)".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn mark_is_none_for_the_worker_own_press_and_an_unknown_label() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        ledger.claim_action(&home(), "button \"Lookup\"", 1, now);
+        assert_eq!(
+            [
+                ledger.mark(&home(), "button \"Lookup\"", 1, now),
+                ledger.mark(&home(), "button \"Other\"", 2, now),
+            ],
+            [None, None]
+        );
+    }
+
+    #[test]
+    fn mark_tells_of_the_same_label_pressed_on_another_page() {
+        let mut ledger = ExploreLedger::new();
+        let now = Instant::now();
+        ledger.claim_action(&home(), "link \"Orders\"", 1, now);
+        ledger.record_action(
+            &home(),
+            "link \"Orders\"",
+            1,
+            Outcome::Pressed,
+            &endpoints(1),
+        );
+        assert_eq!(
+            ledger.mark("http://127.0.0.1:8120/cart", "link \"Orders\"", 2, now),
+            Some("(pressed on /: GET /api/0)".to_owned())
+        );
+    }
+
+    #[test]
+    fn refusal_tells_the_worker_who_pressed_and_what_it_called() {
+        let done = ActionClaim::Done {
+            by: 1,
+            outcome: Outcome::Pressed,
+            endpoints: endpoints(1),
+        };
+        assert_eq!(
+            [
+                refusal(&done, "button \"Lookup\""),
+                refusal(&ActionClaim::Pressing { by: 3 }, "button \"Lookup\""),
+                refusal(&ActionClaim::Won, "button \"Lookup\""),
+                refusal(&ActionClaim::Untracked, "button \"Lookup\""),
+            ],
+            [
+                Some("Skipped: worker 1 already pressed button \"Lookup\" on this page (GET /api/0). Pick another element.".to_owned()),
+                Some("Skipped: worker 3 is pressing button \"Lookup\" on this page. Pick another element.".to_owned()),
+                None,
+                None,
+            ]
         );
     }
 

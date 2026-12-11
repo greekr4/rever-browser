@@ -43,6 +43,7 @@ pub mod bridge;
 pub mod browser;
 pub mod cdp_eval;
 pub mod explore_ledger;
+pub mod explore_share;
 pub mod gestures;
 pub mod human_input;
 pub mod markdown;

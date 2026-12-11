@@ -5070,6 +5070,13 @@ mod api_scan_tests {
         }
 
         #[test]
+        fn the_explore_prompt_says_to_pass_over_what_another_worker_pressed() {
+            let prompt = explore_prompt(1, LAB, "127.0.0.1");
+            assert!(prompt.contains("(worker N pressed"), "{prompt}");
+            assert!(prompt.contains("Skipped:"), "{prompt}");
+        }
+
+        #[test]
         fn the_pool_holds_three_explore_workers_at_most() {
             let mut scan = exploring(8);
             scan.set_links(&serde_json::to_string(&[lab_page(1)]).unwrap());

@@ -13,12 +13,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rever_analysis::triggered_requests::{ActionWindows, MAX_TRIGGERED, format_triggered_requests};
 use rever_scope::scope::scope_block_for_url;
-use rever_snapshot::snapshot::{SnapshotOptions, SnapshotStats};
+use rever_snapshot::snapshot::{RefEntry, SnapshotOptions, SnapshotStats};
 use rever_tools_api::tool::{BoxFuture, TabInfo, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{Content, ResultStore, ToolResult, err, ok_image};
 use serde_json::{Value, json};
 
 use crate::cdp_eval::{eval_in_page, visualize};
+use crate::explore_ledger::{ActionClaim, Outcome, endpoint_key, refusal};
+use crate::explore_share::ExploreShare;
 use crate::gestures::{
     Settle, click_ref, click_ref_in, click_ref_with, click_selector, drag_ref, draw_on_ref,
     hover_ref, hover_selector, navigate_history, page_url, snapshotter, snapshotter_for, type_ref,
@@ -26,6 +28,7 @@ use crate::gestures::{
 };
 use crate::human_input::{HumanInput, Mouse, Point, named_keys};
 use crate::markdown;
+use crate::ui_crawl::was_blocked;
 use crate::{
     Tab, js_number, js_round, js_space, js_str, lock, no_tab, now_ms, pretty, schema, tab_schema,
     tab_target, utf16_len, utf16_prefix,
@@ -102,6 +105,15 @@ pub(crate) async fn snapshot_after_in(
     tab: Option<&Tab>,
     action_result: &str,
 ) -> String {
+    snapshot_after_reporting(ctx, tab, action_result).await.0
+}
+
+/// [`snapshot_after_in`], and the method and URL of each request the action set off.
+async fn snapshot_after_reporting(
+    ctx: &ToolContext,
+    tab: Option<&Tab>,
+    action_result: &str,
+) -> (String, Vec<(String, String)>) {
     // Capture before the settle wait so requests the action kicks off *during*
     // settling are included; the lookback absorbs any that raced just ahead.
     let since = now_ms().saturating_sub(ACTION_WINDOW_MS);
@@ -112,28 +124,117 @@ pub(crate) async fn snapshot_after_in(
         None => None,
     };
     let browser = tab.map_or(&ctx.browser, |tab| &tab.browser);
-    let outcome: Result<String, String> = async {
+    let outcome: Result<(String, Vec<(String, String)>), String> = async {
         wait_for_settle_in(ctx, Settle::default(), tab_id).await;
         let snap = snapshotter_for(ctx, tab.map(|tab| tab.index))
             .take_snapshot(browser.as_ref(), SnapshotOptions::default())
             .await?;
-        let triggered = {
+        let (triggered, called) = {
             let traffic = lock(&ctx.traffic);
             let windows = ctx.state::<Mutex<ActionWindows>>();
             let mut windows = lock(&windows);
             let triggered = windows.collect_triggered_requests(&traffic, since, tab_id, now_ms());
-            format_triggered_requests(&triggered, since, MAX_TRIGGERED)
+            let called = triggered
+                .shown
+                .iter()
+                .map(|request| (request.method.clone(), request.url.clone()))
+                .collect();
+            (
+                format_triggered_requests(&triggered, since, MAX_TRIGGERED),
+                called,
+            )
         };
-        Ok(format!(
-            "{action_result}\n\n--- snapshot (refs from previous snapshot are now stale) ---\nurl: {}\ntitle: {}\n\n{}{}{triggered}",
+        let tree = marked_tree(ctx, tab.map(|tab| tab.index), &snap.url, snap.tree);
+        let text = format!(
+            "{action_result}\n\n--- snapshot (refs from previous snapshot are now stale) ---\nurl: {}\ntitle: {}\n\n{tree}{}{triggered}",
             snap.url,
             snap.title,
-            snap.tree,
             filter_note(&snap.stats)
-        ))
+        );
+        Ok((text, called))
     }
     .await;
-    outcome.unwrap_or_else(|e| format!("{action_result}\n\n[auto-snapshot failed: {e}]"))
+    outcome.unwrap_or_else(|e| {
+        (
+            format!("{action_result}\n\n[auto-snapshot failed: {e}]"),
+            Vec::new(),
+        )
+    })
+}
+
+/// The label a claim and a snapshot mark use for an element: `button "Save"`.
+fn label_of(entry: &RefEntry) -> String {
+    if entry.name.is_empty() {
+        entry.role.clone()
+    } else {
+        format!("{} \"{}\"", entry.role, entry.name)
+    }
+}
+
+/// `tree` with the marks of an exploring scan ([`ExploreShare`]) when one runs and a
+/// tab is named. Unchanged otherwise.
+fn marked_tree(ctx: &ToolContext, tab: Option<usize>, url: &str, tree: String) -> String {
+    let Some(tab) = tab else {
+        return tree;
+    };
+    let snapshotter = snapshotter_for(ctx, Some(tab));
+    ctx.state::<ExploreShare>()
+        .annotate(tab, url, &tree, |r| {
+            snapshotter.ref_entry(r).map(|entry| label_of(&entry))
+        })
+        .unwrap_or(tree)
+}
+
+/// What an exploring scan said about pressing a ref of a tab.
+enum Gate {
+    /// No scan shares, or it does not track this press: go ahead.
+    Free,
+    /// This tab holds the claim on the label.
+    Claimed(String),
+    /// Another tab has it: say this instead of pressing.
+    Skip(String),
+}
+
+impl Gate {
+    fn ask(ctx: &ToolContext, tab: &Tab, r: &str) -> Self {
+        let Some(label) = snapshotter_for(ctx, Some(tab.index))
+            .ref_entry(r)
+            .map(|entry| label_of(&entry))
+        else {
+            return Self::Free;
+        };
+        match ctx.state::<ExploreShare>().claim(tab.index, &label) {
+            None | Some(ActionClaim::Untracked) => Self::Free,
+            Some(ActionClaim::Won) => Self::Claimed(label),
+            Some(taken) => refusal(&taken, &label).map_or(Self::Free, Self::Skip),
+        }
+    }
+
+    /// The press failed: another tab may have the label.
+    fn failed(&self, ctx: &ToolContext, tab: &Tab) {
+        if let Self::Claimed(label) = self {
+            ctx.state::<ExploreShare>().release(tab.index, label);
+        }
+    }
+
+    /// The press ran and set off `called` (method and URL each).
+    fn done(&self, ctx: &ToolContext, tab: &Tab, called: &[(String, String)]) {
+        let Self::Claimed(label) = self else {
+            return;
+        };
+        let held = called.iter().any(|(method, url)| was_blocked(method, url));
+        let endpoints: Vec<String> = called
+            .iter()
+            .filter_map(|(method, url)| endpoint_key(method, url))
+            .collect();
+        let outcome = if held {
+            Outcome::Held
+        } else {
+            Outcome::Pressed
+        };
+        ctx.state::<ExploreShare>()
+            .record(tab.index, label, outcome, &endpoints);
+    }
 }
 
 /// The webview id of the tab at `index`, which captured requests are stamped with.
@@ -289,14 +390,15 @@ tool!(
         let opts = SnapshotOptions {
             full: args.opt_bool("full").unwrap_or(false),
         };
-        let snap = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.index))
+        let index = tab.as_ref().map(|tab| tab.index);
+        let snap = snapshotter_for(ctx, index)
             .take_snapshot(browser.as_ref(), opts)
             .await?;
+        let tree = marked_tree(ctx, index, &snap.url, snap.tree);
         let mut text = format!(
-            "url: {}\ntitle: {}\n\n{}{}",
+            "url: {}\ntitle: {}\n\n{tree}{}",
             snap.url,
             snap.title,
-            snap.tree,
             filter_note(&snap.stats)
         );
         if args.opt_bool("markdown").unwrap_or(false) {
@@ -325,8 +427,17 @@ tool!(
             click_ref(ctx, r).await?;
             return Ok(snapshot_after(ctx, &format!("clicked {r}")).await);
         };
-        let what = click_ref_in(ctx, &tab, r).await?;
-        Ok(snapshot_after_in(ctx, Some(&tab), &format!("clicked {r} ({what})")).await)
+        let gate = Gate::ask(ctx, &tab, r);
+        if let Gate::Skip(text) = &gate {
+            return Ok(text.clone());
+        }
+        let what = click_ref_in(ctx, &tab, r)
+            .await
+            .inspect_err(|_| gate.failed(ctx, &tab))?;
+        let action = format!("clicked {r} ({what})");
+        let (text, called) = snapshot_after_reporting(ctx, Some(&tab), &action).await;
+        gate.done(ctx, &tab, &called);
+        Ok(text)
     }
 );
 
@@ -376,9 +487,17 @@ tool!(
             type_ref(ctx, r, args.str("text"), submit).await?;
             return Ok(snapshot_after(ctx, &format!("typed into {r}{suffix}")).await);
         };
-        let what = type_ref_in(ctx, &tab, r, args.str("text"), submit).await?;
+        let gate = Gate::ask(ctx, &tab, r);
+        if let Gate::Skip(text) = &gate {
+            return Ok(text.clone());
+        }
+        let what = type_ref_in(ctx, &tab, r, args.str("text"), submit)
+            .await
+            .inspect_err(|_| gate.failed(ctx, &tab))?;
         let action = format!("typed into {r} ({what}){suffix}");
-        Ok(snapshot_after_in(ctx, Some(&tab), &action).await)
+        let (text, called) = snapshot_after_reporting(ctx, Some(&tab), &action).await;
+        gate.done(ctx, &tab, &called);
+        Ok(text)
     }
 );
 
@@ -1523,6 +1642,180 @@ mod tests {
             ]
         );
         assert!(browser.inputs().is_empty() && one.inputs().is_empty());
+    }
+
+    /// Two background tabs (webviews 8 and 9) on the same page with one "Save"
+    /// button: what two explore workers met in the 2026-12-11 overlap.
+    fn same_page_tabs() -> ([Arc<FakeBrowser>; 2], ToolContext) {
+        let page = || {
+            let browser = FakeBrowser::new();
+            *browser.capture.lock().unwrap() = Some(button_page("https://b.test/", "Save"));
+            Arc::new(browser)
+        };
+        let tabs = [page(), page()];
+        let browser = FakeBrowser {
+            tab_pages: vec![
+                Arc::new(FakeBrowser::new()),
+                tabs[0].clone(),
+                tabs[1].clone(),
+            ],
+            ..FakeBrowser::new()
+        };
+        *browser.tabs.lock().unwrap() = [7, 8, 9]
+            .map(|id| TabInfo {
+                id,
+                active: id == 7,
+                ..TabInfo::default()
+            })
+            .into();
+        let (_, ctx) = context(browser);
+        (tabs, ctx)
+    }
+
+    fn clicks(tab: &FakeBrowser) -> usize {
+        tab.calls()
+            .iter()
+            .filter(|c| c.contains("\"action\":\"click\""))
+            .count()
+    }
+
+    async fn snapshot_both(ctx: &ToolContext) {
+        for tab in [1, 2] {
+            call(&BrowserSnapshot, ctx, json!({ "tab": tab }))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_share_two_tabs_both_press_the_same_button() {
+        let (tabs, ctx) = same_page_tabs();
+        snapshot_both(&ctx).await;
+        for tab in [1, 2] {
+            let text = call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": tab }))
+                .await
+                .unwrap();
+            assert!(text.starts_with("clicked r1 (button \"Save\")\n"), "{text}");
+        }
+        assert_eq!(tabs.each_ref().map(|tab| clicks(tab)), [1, 1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_a_share_the_second_tab_skips_a_button_the_first_pressed() {
+        let (tabs, ctx) = same_page_tabs();
+        ctx.state::<ExploreShare>().start();
+        snapshot_both(&ctx).await;
+        call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": 1 }))
+            .await
+            .unwrap();
+        let text = call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": 2 }))
+            .await
+            .unwrap();
+        assert_eq!(
+            (text.as_str(), tabs.each_ref().map(|tab| clicks(tab))),
+            (
+                "Skipped: worker 1 already pressed button \"Save\" on this page (no API call). Pick another element.",
+                [1, 0]
+            )
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_tabs_clicking_at_once_press_the_button_once() {
+        let (tabs, ctx) = same_page_tabs();
+        ctx.state::<ExploreShare>().start();
+        snapshot_both(&ctx).await;
+        let (one, two) = tokio::join!(
+            call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": 1 })),
+            call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": 2 })),
+        );
+        let skipped = [&one, &two]
+            .iter()
+            .filter(|text| {
+                text.as_deref()
+                    .is_ok_and(|t| t.starts_with("Skipped: worker 1 "))
+            })
+            .count();
+        assert_eq!(
+            (tabs.each_ref().map(|tab| clicks(tab)), skipped),
+            ([1, 0], 1)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_snapshot_marks_the_button_another_tab_pressed() {
+        let (_, ctx) = same_page_tabs();
+        ctx.state::<ExploreShare>().start();
+        snapshot_both(&ctx).await;
+        call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": 1 }))
+            .await
+            .unwrap();
+        let text = call(&BrowserSnapshot, &ctx, json!({ "tab": 2 }))
+            .await
+            .unwrap();
+        assert!(
+            text.contains("button \"Save\" [ref=r1] (worker 1 pressed: no API call)"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_click_records_the_endpoints_it_set_off() {
+        let (_, ctx) = same_page_tabs();
+        ctx.state::<ExploreShare>().start();
+        snapshot_both(&ctx).await;
+        let patch = RequestPatch {
+            request_id: "41".to_owned(),
+            url: Some("https://b.test/api/save/12?x=1".to_owned()),
+            method: Some("POST".to_owned()),
+            resource_type: Some("XHR".to_owned()),
+            tab_id: Some(8),
+            started_at: Some(now_ms()),
+            completed_at: Some(now_ms()),
+            status: Some(201),
+            ..RequestPatch::default()
+        };
+        lock(&ctx.traffic).upsert(patch, now_ms());
+        call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": 1 }))
+            .await
+            .unwrap();
+        let text = call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": 2 }))
+            .await
+            .unwrap();
+        assert!(text.contains("(POST /api/save/:id)"), "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_a_share_typing_into_a_field_another_tab_used_is_skipped() {
+        let (tabs, ctx) = same_page_tabs();
+        ctx.state::<ExploreShare>().start();
+        snapshot_both(&ctx).await;
+        let typed = |tab: u64| {
+            call(
+                &BrowserType,
+                &ctx,
+                json!({ "ref": "r1", "text": "hi", "tab": tab }),
+            )
+        };
+        typed(1).await.unwrap();
+        let text = typed(2).await.unwrap();
+        assert!(
+            text.starts_with("Skipped: worker 1 already pressed"),
+            "{text}"
+        );
+        assert!(tabs[1].calls().iter().all(|c| !c.contains("setValue")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_active_tab_path_ignores_a_running_share() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        ctx.state::<ExploreShare>().start();
+        snapshot(&browser, &ctx).await;
+        let text = call(&BrowserClick, &ctx, json!({ "ref": "r1" }))
+            .await
+            .unwrap();
+        assert!(text.starts_with("clicked r1\n"), "{text}");
+        assert_eq!(presses(&browser).len(), 2);
     }
 
     #[tokio::test(start_paused = true)]

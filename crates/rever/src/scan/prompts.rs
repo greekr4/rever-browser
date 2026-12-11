@@ -83,6 +83,7 @@ pub fn explore_prompt(tab: usize, url: &str, site: &str) -> String {
 - 쓸 수 있는 도구는 이 일곱 개뿐이다: browser_snapshot browser_click browser_type browser_select_option browser_navigate list_requests list_endpoints. 다른 도구와 Terminal/Bash/셸/curl/wget/ToolSearch 는 거절된다.\n\
 - 순서: browser_snapshot({{\"tab\":{tab}}}) 로 화면을 본다. 아직 누르지 않은 것 중 API 를 부를 만한 것 하나를 고른다(화면 진입 버튼 또는 목록 행 또는 탭 전환 또는 모달 열기 또는 검색 또는 페이지 넘김 또는 폼). browser_click({{\"tab\":{tab},\"ref\":\"rK\"}}) 이나 browser_type({{\"tab\":{tab},\"ref\":\"rK\",\"text\":\"...\",\"submit\":true}}) 로 실행한다. 결과 끝의 triggered requests 를 읽고 새 엔드포인트면 그 근처(목록의 다음 행이나 상세의 하위 탭)를 더 판다. 결과에 새 스냅샷이 붙어 오니 browser_snapshot 을 다시 부르지 않는다.\n\
 - 같은 라벨은 한 번만 누른다. 로그아웃과 탈퇴와 삭제 확인과 결제는 누르지 않는다.\n\
+- 스냅샷 줄 끝에 (worker N pressed: ...) 나 (worker N pressing) 나 (pressed on /경로: ...) 표시가 붙은 요소는 다른 워커가 이미 눌렀다. 누르지 말고 다른 것을 고른다. 결과가 Skipped: 로 시작하면 그 요소를 건너뛰고 다른 것을 고른다.\n\
 - 폼에는 그럴듯한 가짜 값을 넣는다(이름 테스트. 이메일 test@example.com). 로그인 폼은 채우지 않고 있다는 것만 본다.\n\
 - 결과 머리의 url 이 {site} 밖이면 browser_navigate({{\"tab\":{tab},\"url\":\"{url}\"}}) 로 돌아온다. browser_navigate 는 이 사이트 안에서만 쓴다. 사이트 밖에 머물면 스캔이 세션을 끊는다.\n\
 - 행동(click 과 type 과 select_option 과 navigate)은 12 번까지다. 12 번째 결과가 오면 스캔이 세션을 끊는다.\n\
