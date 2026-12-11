@@ -2588,6 +2588,9 @@ impl Browser {
                     }
                 }
                 EngineEvent::Closed(id) => closed.push(id),
+                // Any event redraws the page below, and the redraw reads the cursor. A
+                // box that only sets `cursor` paints no frame when the pointer enters it.
+                EngineEvent::Cursor => {}
                 EngineEvent::Opened(id) => {
                     // A window an explore worker's click opened closes with the scan.
                     // shortcut: a window the user opens meanwhile closes too. Tell
