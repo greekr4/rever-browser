@@ -149,7 +149,9 @@ impl ExploreShare {
     /// is full: the caller goes ahead.
     pub(crate) fn claim_move(&self, tab: Worker, url: &str) -> Option<String> {
         let mut guard = self.lock();
-        let shared = guard.as_mut().filter(|shared| shared.workers.contains(&tab))?;
+        let shared = guard
+            .as_mut()
+            .filter(|shared| shared.workers.contains(&tab))?;
         match shared.claim_page(tab, &page_key(url)?) {
             PageClaim::Taken(PageState::Exploring(by)) => Some(format!(
                 "Skipped: worker {by} is exploring {url}. Pick another element."

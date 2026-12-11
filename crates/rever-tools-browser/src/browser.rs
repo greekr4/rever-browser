@@ -888,7 +888,9 @@ tool!(
             let picked = snapshotter(ctx)
                 .select_ref(ctx.browser.as_ref(), r, &values)
                 .await?;
-            return Ok(snapshot_after(ctx, &format!("selected {} in {r}", picked.join(", "))).await);
+            return Ok(
+                snapshot_after(ctx, &format!("selected {} in {r}", picked.join(", "))).await,
+            );
         };
         let gate = Gate::ask(ctx, &tab, r);
         if let Gate::Skip(text) = &gate {
@@ -2048,7 +2050,10 @@ mod tests {
     /// Each tab answers one select with the label "M".
     fn answer_selects(tabs: &[Arc<FakeBrowser>; 2]) {
         for tab in tabs {
-            tab.actions.lock().unwrap().push_back(json!({ "ok": ["M"] }));
+            tab.actions
+                .lock()
+                .unwrap()
+                .push_back(json!({ "ok": ["M"] }));
         }
     }
 
