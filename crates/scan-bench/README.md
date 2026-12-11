@@ -54,6 +54,10 @@ An answer key:
   the value of an id do not count: `/users/{id}`, `/users/7` and `/users/:id` are
   one endpoint. Any other field is left alone.
 
+Before a scan the runner asks the copy to reset itself (`POST /__reset`, which the
+copies of `test-fixtures/api-scan-sites` answer by bringing their data back and
+emptying their request log). A copy without it has its request log emptied.
+
 A score lists each expected endpoint as found or missed, and what the scan listed
 and the key does not have as `wrong`. For a found endpoint it says when a page
 called it and which worker action was running then, or that the page called it as
@@ -79,12 +83,14 @@ it opened.
 `~/.rever-e2e/scoreboard.jsonl` holds one line a run:
 
 ```json
-{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"counts":true,"export":{"cli":"3/4","mcp":"4/4"}}
+{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"counts":true,"export":{"cli":"3/4","mcp":"4/4"}}
 ```
 
 - `tokens`: what the sessions spent (input, cache reads and output, from the CLI's
   logs under `~/.claude/projects`). `score.json` has the three apart, and what the
   scan itself counted.
+- `by_how`: found and expected apart for `load`, `action` and `source`. A dynamic
+  scan is judged on the first two; only reading the code finds `source`.
 - `actions`: the page actions of the explore workers. `workers`: how many explore
   workers ran.
 - `claims_made`, `claims_refused`: ledger claims of the workers, and those refused

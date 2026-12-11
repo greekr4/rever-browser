@@ -135,6 +135,49 @@ fn footprint_of(pid: u32) -> Option<u64> {
         .find_map(footprint_kb)
 }
 
+/// Found and expected endpoints of one way a page reaches them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ByHow {
+    pub found: usize,
+    pub expected: usize,
+}
+
+/// The endpoints of a score split by `how`: a dynamic scan is judged on `load` and
+/// `action` alone, since only reading the code finds `source`.
+fn by_how(endpoints: &[EndpointScore]) -> std::collections::BTreeMap<String, ByHow> {
+    let mut split: std::collections::BTreeMap<String, ByHow> = Default::default();
+    for endpoint in endpoints {
+        let count = split.entry(endpoint.how.clone()).or_default();
+        count.expected += 1;
+        count.found += usize::from(endpoint.found);
+    }
+    split
+}
+
+/// Bring a copy back to its first state before a run. The copies of
+/// `test-fixtures/api-scan-sites` answer `POST /__reset` by bringing their data back
+/// and emptying their request log. Whether the copy answered.
+fn reset(url: &str) -> bool {
+    use std::io::{Read, Write};
+    let Some(authority) = crate::truth::host_port(url) else {
+        return false;
+    };
+    let Ok(mut stream) = std::net::TcpStream::connect(authority) else {
+        return false;
+    };
+    let request = format!(
+        "POST /__reset HTTP/1.1\r\nHost: {authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut answer = String::new();
+    if stream.read_to_string(&mut answer).is_err() {
+        return false;
+    }
+    answer.starts_with("HTTP/1.1 2")
+}
+
 /// Whether a run counts toward what the scans find: it ended on its own and its
 /// sessions ran on GLM.
 fn counts(model_verified: bool, end: &str) -> bool {
@@ -327,6 +370,13 @@ pub struct ApiScore {
     /// What the scan listed and the answer key does not have.
     pub wrong: Vec<String>,
     pub endpoints: Vec<EndpointScore>,
+}
+
+impl ApiScore {
+    /// [`by_how`] of this score.
+    fn by_how(&self) -> std::collections::BTreeMap<String, ByHow> {
+        by_how(&self.endpoints)
+    }
 }
 
 /// Compare what the scan listed with the answer key.
@@ -712,6 +762,9 @@ struct Line<'a> {
     found: usize,
     missed: Vec<String>,
     wrong: Vec<String>,
+    /// Found and expected apart for `load`, `action` and `source`. A dynamic scan
+    /// is judged on the first two.
+    by_how: std::collections::BTreeMap<String, ByHow>,
     duration_secs: u64,
     tokens: u64,
     /// Page actions of the explore workers, and the workers there were.
@@ -1078,6 +1131,7 @@ fn score_run(
         options.build.clone()
     };
     let (on_load, by_action) = (reached(false), reached(true));
+    let by_how = result.by_how();
     let (expected, found, missed, wrong, endpoints) = (
         result.expected,
         result.found,
@@ -1098,6 +1152,7 @@ fn score_run(
             found,
             missed: missed.clone(),
             wrong: wrong.clone(),
+            by_how,
             duration_secs: of_end("secs"),
             tokens,
             actions: log.actions,
@@ -1258,16 +1313,20 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    // The copy starts with an empty request log.
-    if let Some(hits) = &truth.hits {
-        fs::write(key.join(hits), "")
-            .map_err(|error| format!("{}: {error}", key.join(hits).display()))?;
-    }
     let server = Server::start_in(
         key,
         truth.server.as_deref(),
         crate::truth::host_port(&truth.url),
     )?;
+    // The copy starts from its first state with an empty request log. A copy that
+    // resets itself brings its data back and empties the log. Any other one has its
+    // log emptied here.
+    if !reset(&truth.url)
+        && let Some(hits) = &truth.hits
+    {
+        fs::write(key.join(hits), "")
+            .map_err(|error| format!("{}: {error}", key.join(hits).display()))?;
+    }
     let binary = if options.app.as_os_str().is_empty() {
         newest_app().ok_or_else(|| {
             format!("{USAGE_API}: no app under ~/.rever-e2e/builds. Build one or pass --app")
@@ -1342,7 +1401,6 @@ pub fn export_score(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::truth::api_load;
 
     /// 2026-12-11T09:30:00Z.
     const BASE: i64 = 1_796_981_400_000;
@@ -1915,6 +1973,57 @@ mod tests {
         assert!(!counts(false, "done findings=0 warnings=0"));
         assert!(!counts(true, "timeout"));
         assert!(!counts(true, "failed could not start a session"));
+    }
+
+    #[test]
+    fn found_and_expected_are_split_by_how_a_page_reaches_an_endpoint() {
+        let endpoint = |id: &str, how: &str, found| EndpointScore {
+            id: id.to_owned(),
+            key: String::new(),
+            how: how.to_owned(),
+            found,
+            called_at: None,
+            by: None,
+        };
+        let split = by_how(&[
+            endpoint("A1", "load", true),
+            endpoint("A3", "load", true),
+            endpoint("B1", "action", false),
+            endpoint("A6", "source", false),
+        ]);
+        let count = |found: usize, expected: usize| ByHow { found, expected };
+        let expected: std::collections::BTreeMap<String, ByHow> = [
+            ("action", count(0, 1)),
+            ("load", count(2, 2)),
+            ("source", count(0, 1)),
+        ]
+        .into_iter()
+        .map(|(how, count)| (how.to_owned(), count))
+        .collect();
+        assert_eq!(split, expected);
+        assert!(by_how(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_copy_is_asked_to_reset_and_a_silent_one_is_not_reset() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let url = format!("http://{}/", listener.local_addr().expect("address"));
+        let copy = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("a client");
+            let mut request = [0u8; 512];
+            let read = socket.read(&mut request).unwrap_or(0);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .expect("answers");
+            String::from_utf8_lossy(&request[..read]).into_owned()
+        });
+        assert!(reset(&url));
+        let request = copy.join().expect("the copy's thread");
+        assert!(request.starts_with("POST /__reset HTTP/1.1"), "{request}");
+        // Nothing listens there any more.
+        assert!(!reset(&url));
+        assert!(!reset("http://example.test/"));
     }
 
     #[test]
