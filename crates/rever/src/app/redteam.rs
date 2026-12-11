@@ -950,6 +950,12 @@ impl Browser {
         if let Some(id) = tab.and_then(|tab| self.tabs.get(tab)).map(|tab| tab.id) {
             self.scan_tab_ids.push(id);
         }
+        if let Some(tab) = tab {
+            // An exploring scan claims and marks for its own tabs only.
+            self.tool_context
+                .state::<rever_tools_browser::explore_share::ExploreShare>()
+                .add_worker(tab);
+        }
         if let Some(scan) = self.scan.as_mut() {
             scan.tab_opened(url, opened.ok());
         }

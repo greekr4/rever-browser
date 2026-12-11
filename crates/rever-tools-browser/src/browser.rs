@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::cdp_eval::{eval_in_page, visualize};
 use crate::explore_ledger::{ActionClaim, Outcome, endpoint_key, refusal};
-use crate::explore_share::ExploreShare;
+use crate::explore_share::{ExploreShare, Held};
 use crate::gestures::{
     Settle, click_ref, click_ref_in, click_ref_with, click_selector, drag_ref, draw_on_ref,
     hover_ref, hover_selector, navigate_history, page_url, snapshotter, snapshotter_for, type_ref,
@@ -189,51 +189,45 @@ fn marked_tree(ctx: &ToolContext, tab: Option<usize>, url: &str, tree: String) -
 enum Gate {
     /// No scan shares, or it does not track this press: go ahead.
     Free,
-    /// This tab holds the claim on the label.
-    Claimed(String),
+    /// This tab holds the claim.
+    Claimed(Held),
     /// Another tab has it: say this instead of pressing.
     Skip(String),
 }
 
 impl Gate {
     fn ask(ctx: &ToolContext, tab: &Tab, r: &str) -> Self {
-        let Some(label) = snapshotter_for(ctx, Some(tab.index))
-            .ref_entry(r)
-            .map(|entry| label_of(&entry))
-        else {
-            return Self::Free;
-        };
-        match ctx.state::<ExploreShare>().claim(tab.index, &label) {
-            None | Some(ActionClaim::Untracked) => Self::Free,
-            Some(ActionClaim::Won) => Self::Claimed(label),
-            Some(taken) => refusal(&taken, &label).map_or(Self::Free, Self::Skip),
+        match ctx.state::<ExploreShare>().claim(tab.index, r) {
+            None | Some((_, ActionClaim::Untracked)) => Self::Free,
+            Some((held, ActionClaim::Won)) => Self::Claimed(held),
+            Some((held, taken)) => refusal(&taken, &held.label).map_or(Self::Free, Self::Skip),
         }
     }
 
     /// The press failed: another tab may have the label.
     fn failed(&self, ctx: &ToolContext, tab: &Tab) {
-        if let Self::Claimed(label) = self {
-            ctx.state::<ExploreShare>().release(tab.index, label);
+        if let Self::Claimed(held) = self {
+            ctx.state::<ExploreShare>().release(tab.index, held);
         }
     }
 
     /// The press ran and set off `called` (method and URL each).
     fn done(&self, ctx: &ToolContext, tab: &Tab, called: &[(String, String)]) {
-        let Self::Claimed(label) = self else {
+        let Self::Claimed(held) = self else {
             return;
         };
-        let held = called.iter().any(|(method, url)| was_blocked(method, url));
+        let held_back = called.iter().any(|(method, url)| was_blocked(method, url));
         let endpoints: Vec<String> = called
             .iter()
             .filter_map(|(method, url)| endpoint_key(method, url))
             .collect();
-        let outcome = if held {
+        let outcome = if held_back {
             Outcome::Held
         } else {
             Outcome::Pressed
         };
         ctx.state::<ExploreShare>()
-            .record(tab.index, label, outcome, &endpoints);
+            .record(tab.index, held, outcome, &endpoints);
     }
 }
 
@@ -1700,10 +1694,82 @@ mod tests {
         assert_eq!(tabs.each_ref().map(|tab| clicks(tab)), [1, 1]);
     }
 
+    /// Start sharing with tabs 1 and 2 as the scan's workers.
+    fn start_share(ctx: &ToolContext) {
+        let share = ctx.state::<ExploreShare>();
+        share.start();
+        share.add_worker(1);
+        share.add_worker(2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_a_share_a_tab_outside_the_scan_presses_freely() {
+        let (tabs, ctx) = same_page_tabs();
+        let share = ctx.state::<ExploreShare>();
+        share.start();
+        share.add_worker(1);
+        snapshot_both(&ctx).await;
+        for tab in [1, 2, 2] {
+            call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": tab }))
+                .await
+                .unwrap();
+        }
+        assert_eq!(tabs.each_ref().map(|tab| clicks(tab)), [1, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_click_that_leads_to_another_page_is_recorded_on_the_page_it_was_on() {
+        let (tabs, ctx) = same_page_tabs();
+        start_share(&ctx);
+        *tabs[0].click_leads_to.lock().unwrap() =
+            Some(button_page("https://b.test/orders", "Save"));
+        snapshot_both(&ctx).await;
+        call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": 1 }))
+            .await
+            .unwrap();
+        let text = call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": 2 }))
+            .await
+            .unwrap();
+        assert_eq!(
+            text,
+            "Skipped: worker 1 already pressed button \"Save\" on this page (no API call). Pick another element."
+        );
+    }
+
+    /// Tabs 1 and 2 on one page with two "Save" buttons (refs r1 and r2).
+    fn two_saves_tabs() -> ([Arc<FakeBrowser>; 2], ToolContext) {
+        let (tabs, ctx) = same_page_tabs();
+        let page = json!({
+            "meta": { "url": "https://b.test/", "title": "B" },
+            "nodes": [
+                { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "B" }, "childIds": ["2", "3"] },
+                { "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Save" }, "backendDOMNodeId": 10 },
+                { "nodeId": "3", "role": { "value": "button" }, "name": { "value": "Save" }, "backendDOMNodeId": 11 }
+            ]
+        });
+        for tab in &tabs {
+            *tab.capture.lock().unwrap() = Some(page.clone());
+        }
+        (tabs, ctx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_buttons_with_one_label_are_two_presses() {
+        let (tabs, ctx) = two_saves_tabs();
+        start_share(&ctx);
+        snapshot_both(&ctx).await;
+        for (tab, r) in [(1, "r1"), (2, "r2")] {
+            call(&BrowserClick, &ctx, json!({ "ref": r, "tab": tab }))
+                .await
+                .unwrap();
+        }
+        assert_eq!(tabs.each_ref().map(|tab| clicks(tab)), [1, 1]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn with_a_share_the_second_tab_skips_a_button_the_first_pressed() {
         let (tabs, ctx) = same_page_tabs();
-        ctx.state::<ExploreShare>().start();
+        start_share(&ctx);
         snapshot_both(&ctx).await;
         call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": 1 }))
             .await
@@ -1723,7 +1789,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn two_tabs_clicking_at_once_press_the_button_once() {
         let (tabs, ctx) = same_page_tabs();
-        ctx.state::<ExploreShare>().start();
+        start_share(&ctx);
         snapshot_both(&ctx).await;
         let (one, two) = tokio::join!(
             call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": 1 })),
@@ -1745,7 +1811,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_snapshot_marks_the_button_another_tab_pressed() {
         let (_, ctx) = same_page_tabs();
-        ctx.state::<ExploreShare>().start();
+        start_share(&ctx);
         snapshot_both(&ctx).await;
         call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": 1 }))
             .await
@@ -1762,7 +1828,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_click_records_the_endpoints_it_set_off() {
         let (_, ctx) = same_page_tabs();
-        ctx.state::<ExploreShare>().start();
+        start_share(&ctx);
         snapshot_both(&ctx).await;
         let patch = RequestPatch {
             request_id: "41".to_owned(),
@@ -1788,7 +1854,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn with_a_share_typing_into_a_field_another_tab_used_is_skipped() {
         let (tabs, ctx) = same_page_tabs();
-        ctx.state::<ExploreShare>().start();
+        start_share(&ctx);
         snapshot_both(&ctx).await;
         let typed = |tab: u64| {
             call(
