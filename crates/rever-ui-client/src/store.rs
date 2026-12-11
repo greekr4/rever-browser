@@ -4,41 +4,12 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
 
+use rever_api_export::capture::{captured_call, is_api_call};
 use rever_cli_spec::cli_spec::CapturedCall;
 use rever_cli_spec::shelf::{SavedRequest, Shelf, ShelfEndpoint, ShelfRequest, ShelfSite};
 use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
 
 use crate::shelf_files::ShelfFiles;
-
-/// A response body longer than this is not read for its top-level keys.
-// shortcut: the keys of a larger body are not listed, so a refresh never parses megabytes
-// on the window's thread. Read them off that thread if they are wanted.
-const MAX_POINTER_BODY: usize = 256 * 1024;
-
-/// XHR and fetch are what a page calls its API with; the capture names both "XHR".
-fn is_api_call(row: &StoredRequest) -> bool {
-    row.resource_type.eq_ignore_ascii_case("xhr") || row.resource_type.eq_ignore_ascii_case("fetch")
-}
-
-/// What the compiler reads of a captured request.
-fn captured_call(row: &StoredRequest) -> CapturedCall {
-    let headers = row.request_headers.as_ref();
-    CapturedCall {
-        request_id: row.request_id.clone(),
-        method: row.method.clone(),
-        url: row.url.clone(),
-        resource_type: Some(row.resource_type.clone()),
-        status: row.status,
-        mime_type: row.mime_type.clone(),
-        request_headers: headers.map(|headers| headers.clone().into_iter().collect()),
-        request_post_data: row.request_post_data.clone(),
-        response_body: match (row.response_body_base64, &row.response_body) {
-            (Some(true), _) => None,
-            (_, Some(body)) if body.len() <= MAX_POINTER_BODY => Some(body.clone()),
-            _ => None,
-        },
-    }
-}
 
 #[derive(Debug, Default)]
 pub struct ClientStore {
@@ -330,7 +301,10 @@ pub(crate) mod tests {
     #[test]
     fn a_large_response_body_is_not_read_for_keys() {
         let mut big = answered("1", "GET", "https://api.test/big", "XHR");
-        big.response_body = Some(format!(r#"{{"k":"{}"}}"#, "x".repeat(MAX_POINTER_BODY)));
+        big.response_body = Some(format!(
+            r#"{{"k":"{}"}}"#,
+            "x".repeat(rever_api_export::capture::MAX_POINTER_BODY)
+        ));
         let mut small = answered("2", "GET", "https://api.test/small", "XHR");
         small.response_body = Some(r#"{"k":1}"#.to_owned());
         let mut store = ClientStore::new(None);
