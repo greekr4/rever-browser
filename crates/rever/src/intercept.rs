@@ -158,12 +158,13 @@ pub enum Decision {
 ///
 /// A request that is answered here never reaches the network tap, so `note`
 /// records it: the capture shows what the page tried to send, with the status
-/// it was answered with (none while it is held or when it was blocked).
+/// it was answered with (none while it is held or when it was blocked). `tab` is
+/// the sending tab's request key, or `None` for a request no tab sent (a beacon).
 pub fn on_load(
     state: Arc<InterceptState>,
     held: Held,
     note: impl Fn(RequestPatch),
-) -> impl FnMut(u64, WebResourceLoad) {
+) -> impl FnMut(Option<u64>, WebResourceLoad) {
     let mut next_id = 0u64;
     move |tab, load| {
         let url = load.request.url.to_string();
@@ -188,13 +189,16 @@ pub fn on_load(
         // would change server state gets an empty 204 here and is only recorded.
         // As in the TypeScript, only for a request inside the scope that was set:
         // the crawl's own report draws the same line. The strict fence of an
-        // exploring scan holds the writes outside the scope too, and WebSocket
-        // handshakes: their frames would never pass this hook.
-        let reason = fence::hold_reason(load.request.method.as_str(), &url).or_else(|| {
-            is_websocket_handshake(&load.request.headers)
-                .then(|| fence::websocket_hold_reason(&url))
-                .flatten()
-        });
+        // exploring scan holds the writes outside the scope too, and for the scan's
+        // own requests WebSocket handshakes (their frames would never pass this
+        // hook) and destructive paths.
+        let sender = fence::Sender {
+            scan: tab.is_none_or(fence::is_scan_tab),
+            page_request: matches!(resource_type.as_str(), "Document" | "XHR" | "Other"),
+            websocket: is_websocket_handshake(&load.request.headers),
+        };
+        let reason = fence::hold_reason(load.request.method.as_str(), &url)
+            .or_else(|| fence::strict_hold_reason(&url, sender));
         if let Some(reason) = reason {
             fence::record_fence_block(load.request.method.as_str(), &url, reason);
             noted(Some(204));
@@ -265,7 +269,7 @@ fn answered_patch(
     method: &str,
     resource_type: &str,
     request_headers: &HeaderMap,
-    tab: u64,
+    tab: Option<u64>,
     status: Option<u16>,
 ) -> RequestPatch {
     let mut headers = traffic::Headers::new();
@@ -280,7 +284,7 @@ fn answered_patch(
         resource_type: Some(resource_type.to_owned()),
         request_headers: Some(headers),
         status,
-        tab_id: Some(tab),
+        tab_id: tab,
         ..RequestPatch::default()
     }
 }
@@ -406,6 +410,15 @@ impl InterceptEngine for AppIntercept {
     }
 }
 
+/// The fences and the scope are process wide: one test at a time holds them.
+#[cfg(test)]
+pub(crate) fn fence_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,7 +439,7 @@ mod tests {
             "POST",
             "XHR",
             &HeaderMap::new(),
-            42,
+            Some(42),
             Some(204),
         );
         assert_eq!((patch.tab_id, patch.status), (Some(42), Some(204)));
