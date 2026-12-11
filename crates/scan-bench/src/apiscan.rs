@@ -1505,10 +1505,10 @@ pub fn rescore(args: &[String]) -> Result<(), String> {
         .flatten()
     {
         let name = entry.file_name();
-        if name.to_string_lossy().ends_with(".json") {
-            if let Ok(text) = fs::read_to_string(entry.path()) {
-                shelf.push(text);
-            }
+        if name.to_string_lossy().ends_with(".json")
+            && let Ok(text) = fs::read_to_string(entry.path())
+        {
+            shelf.push(text);
         }
     }
     let left = |name: &str| fs::read_to_string(folder.join(name)).unwrap_or_default();
