@@ -141,6 +141,21 @@ fn banner(visible: usize, api: bool) -> Div {
     col
 }
 
+/// The dialog's place in the window area. It does not grow with its content: it is
+/// 560px tall, or only as tall as the space under its top when that is shorter, so
+/// its bottom rows never run past the window. The log takes the height under the
+/// config rows and scrolls there.
+fn dialog_frame(rx: f32, ry: f32, w: f32) -> Div {
+    div()
+        .absolute()
+        .left(px(rx))
+        .top(px(ry))
+        .w(px(w))
+        .bottom(px(8.0))
+        .max_h(px(560.0))
+        .min_h(px(200.0))
+}
+
 impl Browser {
     /// The risk colour + label key for a scan intensity.
     fn risk(&self, intensity: &str, _theme: &Theme) -> (Hsla, &'static str) {
@@ -354,6 +369,10 @@ impl Browser {
             // No mode/intensity picker: the panel always runs the full scan (all
             // probes, all permissions). The intensity is shown read-only; the
             // safety fence still keeps aggressive probes to loopback/lab hosts.
+            // An API scan has the same row with its own name. It explores a local or
+            // lab target with model workers, so only that target shows the model chip.
+            let explorable =
+                api && crate::scan::can_explore(self.views.redteam_target.read(cx).text().trim());
             let intensity_row = div()
                 .flex()
                 .items_center()
@@ -367,19 +386,16 @@ impl Browser {
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(CRT_FG))
-                        .child(lang.t("scan.panel.intensity.redteam")),
+                        .child(if api {
+                            "API Scan"
+                        } else {
+                            lang.t("scan.panel.intensity.redteam")
+                        }),
                 )
                 // The scan's model chip; the sessions spawn on this model.
-                .child(self.scan_model_picker.clone());
-
-            // An API scan always explores a local or lab target with model workers.
-            // They spawn on the scan's model, so only that target shows the model chip.
-            let explorable =
-                api && crate::scan::can_explore(self.views.redteam_target.read(cx).text().trim());
-            let explore_row = div()
-                .flex()
-                .items_center()
-                .child(self.scan_model_picker.clone());
+                .when(!api || explorable, |row| {
+                    row.child(self.scan_model_picker.clone())
+                });
             let risk_row = div()
                 .flex()
                 .items_center()
@@ -445,9 +461,7 @@ impl Browser {
                 .gap(px(10.0))
                 .child(purpose_row)
                 .child(target_row)
-                // An API scan has no level. It shows the model chip only when it explores.
-                .when(!api, |rows| rows.child(intensity_row))
-                .when(explorable, |rows| rows.child(explore_row))
+                .child(intensity_row)
                 .when(!api, |rows| rows.child(risk_row))
                 .children(
                     self.redteam_notice
@@ -762,16 +776,7 @@ impl Browser {
                     .into_any_element()
             });
 
-        let dialog = div()
-            .absolute()
-            .left(px(rx))
-            .top(px(ry))
-            .w(px(self.redteam_w))
-            // Fixed height: the dialog does not grow with its content. The log
-            // region takes the space under the config rows and scrolls there.
-            // On a short window it still gives way to 85% of the height.
-            .h(px(560.0))
-            .max_h(relative(0.85))
+        let dialog = dialog_frame(rx, ry, self.redteam_w)
             .occlude()
             .flex()
             .flex_col()
@@ -807,11 +812,14 @@ impl Browser {
                     .flex_col()
                     .gap(px(10.0))
                     .p(px(12.0))
-                    // Fixed header: the banner and the config rows keep their
-                    // size and never scroll; only the activity log below scrolls.
+                    // The banner and the config rows keep their size and the
+                    // activity log below scrolls. Only a dialog too short for them
+                    // scrolls them too, so the last row is never cut off.
                     .child(
                         div()
-                            .flex_none()
+                            .id("redteam-head")
+                            .min_h_0()
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
                             .gap(px(10.0))
@@ -925,5 +933,58 @@ impl Browser {
                     .child(notice)
             }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::{Bounds, Pixels, TestAppContext, Window, canvas};
+
+    use super::*;
+
+    /// A window area of a given height with the dialog frame at (40, 90).
+    struct Area {
+        height: f32,
+        dialog: Rc<Cell<Bounds<Pixels>>>,
+    }
+
+    impl Render for Area {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let cell = self.dialog.clone();
+            div().relative().w(px(1000.0)).h(px(self.height)).child(
+                dialog_frame(40.0, 90.0, 720.0).child(
+                    canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| {})
+                        .absolute()
+                        .size_full(),
+                ),
+            )
+        }
+    }
+
+    fn dialog_bounds(cx: &mut TestAppContext, height: f32) -> Bounds<Pixels> {
+        let dialog = Rc::new(Cell::new(Bounds::default()));
+        let (_, cx) = cx.add_window_view({
+            let dialog = dialog.clone();
+            move |_, _| Area { height, dialog }
+        });
+        cx.run_until_parked();
+        dialog.get()
+    }
+
+    #[gpui::test]
+    fn dialog_is_560_tall_in_a_tall_area(cx: &mut TestAppContext) {
+        let bounds = dialog_bounds(cx, 900.0);
+        assert_eq!(f32::from(bounds.origin.y), 90.0);
+        assert_eq!(f32::from(bounds.size.height), 560.0);
+    }
+
+    #[gpui::test]
+    fn dialog_ends_inside_a_short_area(cx: &mut TestAppContext) {
+        let bounds = dialog_bounds(cx, 500.0);
+        assert_eq!(f32::from(bounds.origin.y), 90.0);
+        assert_eq!(f32::from(bounds.bottom()), 492.0);
     }
 }
