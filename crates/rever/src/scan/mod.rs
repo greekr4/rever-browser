@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use rever_agent::claude_cli_protocol::Usage;
 use rever_chat_core::acp_permission::{RequestPermissionOutcome, RequestPermissionResponse};
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
@@ -99,6 +100,19 @@ const EXPLORE_DEADLINE: Duration = Duration::from_secs(3 * 60);
 const EXPLORE_PARALLEL: usize = 3;
 /// Page actions one explore worker may take. Its session ends on the result of the last.
 const EXPLORE_ACTION_CAP: u8 = 12;
+/// Tokens one explore page may spend, its retries included: input, cache writes,
+/// cache reads and output together. Checked when a usage event arrives, so a worker
+/// passes it by at most one model call.
+const EXPLORE_PAGE_TOKENS: u64 = 600_000;
+/// The output share of [`EXPLORE_PAGE_TOKENS`].
+const EXPLORE_PAGE_OUTPUT: u64 = 30_000;
+/// Tokens all explore workers of one scan may spend. Past it the scan goes to its report.
+const EXPLORE_SCAN_TOKENS: u64 = 3_000_000;
+/// How long one scan may explore, counted from its first queued page.
+const EXPLORE_SCAN_TIME: Duration = Duration::from_secs(10 * 60);
+/// No new explore worker starts while the app's memory footprint is above this.
+/// Measured on one tab of a debug build; tunable (the owner may change it).
+const EXPLORE_MEMORY_FOOTPRINT_CAP_MB: u64 = 2_500;
 /// The only tools an explore worker may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
 pub const EXPLORE_TOOLS: &[&str] = &[
     "browser_snapshot",
@@ -119,7 +133,7 @@ const EXPLORE_ACTIONS: &[&str] = &[
 
 /// Whether an API scan of `target` may explore its pages with model workers. Only a
 /// loopback or lab host for now: the fence passes their writes and a public host
-/// waits for the token budget.
+/// waits for its per-scan opt-in.
 pub fn can_explore(target: &str) -> bool {
     let address = rever_core::address::normalize_address(target);
     is_loopback_host(&address) || rever_scope::fence::is_lab_host(&address)
@@ -253,12 +267,35 @@ pub struct ScanTab {
 struct Job {
     url: String,
     attempts: u8,
+    /// Tokens explore workers spent on this page. A retry keeps them, so a worker
+    /// the API cut off does not give the page a fresh budget.
+    tokens: u64,
+    /// The output share of `tokens`.
+    output: u64,
 }
 
 impl Job {
     fn new(url: String) -> Self {
-        Self { url, attempts: 0 }
+        Self {
+            url,
+            attempts: 0,
+            tokens: 0,
+            output: 0,
+        }
     }
+}
+
+/// `n` with a comma every three digits, as the log writes token counts.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// Whether the model's API refused a worker for its rate limit (429) or was too busy
@@ -379,6 +416,8 @@ struct Turn {
     limit: Option<Duration>,
     /// Page actions an explore worker took ([`EXPLORE_ACTIONS`]).
     actions: u8,
+    /// A usage event with tokens in it arrived for this worker.
+    counted: bool,
 }
 
 impl Turn {
@@ -407,6 +446,7 @@ impl Turn {
             started: Instant::now(),
             limit,
             actions: 0,
+            counted: false,
         });
         Ok(())
     }
@@ -553,6 +593,18 @@ pub struct ScanRun {
     quiet: Option<Quiet>,
     /// The API scan explores its first pages with model workers ([`can_explore`]).
     explore: bool,
+    /// Tokens all explore workers spent so far.
+    explore_tokens: u64,
+    /// When the explore pages were queued: [`EXPLORE_SCAN_TIME`] counts from here.
+    explore_since: Option<Instant>,
+    /// Why the scan stopped itself. `None` is the user's stop.
+    stop_why: Option<String>,
+    /// A lab scan logged once that the model gives no token count.
+    uncounted_noted: bool,
+    /// The app's memory footprint in bytes ([`crate::memory::footprint`]; a test sets its own).
+    footprint: fn() -> Option<u64>,
+    /// The pool is holding new explore workers back for memory, logged once per stretch.
+    memory_held: bool,
 }
 
 /// How the orchestrator spawns sessions: (prompt, label) → a live session.
@@ -609,6 +661,12 @@ impl ScanRun {
             links_set: false,
             quiet: None,
             explore: false,
+            explore_tokens: 0,
+            explore_since: None,
+            stop_why: None,
+            uncounted_noted: false,
+            footprint: crate::memory::footprint,
+            memory_held: false,
         }
     }
 
@@ -971,6 +1029,23 @@ impl ScanRun {
                     // cut off at its deadline, or refused by the dedup/noise gate,
                     // persisted nothing yet still bumped the count.
                     turn.outcome.pending_cli = !calls.is_empty();
+                    // The model answered, so its call was counted before this: no
+                    // count means the caps cannot see the spend. A public target
+                    // stops rather than run blind. A lab target only says so.
+                    if self.explore && !turn.done && !turn.counted {
+                        if self.holds_fence() {
+                            self.stop_for("No token count from the model. The worker stopped");
+                            turn.cut();
+                            continue;
+                        }
+                        if !std::mem::replace(&mut self.uncounted_noted, true) {
+                            self.log(
+                                LineKind::Phase,
+                                "No token count from the model. The token caps cannot see this lab scan",
+                                turn.label.clone(),
+                            );
+                        }
+                    }
                     if self.explore {
                         let acts = calls
                             .iter()
@@ -1003,6 +1078,8 @@ impl ScanRun {
                 AgentEvent::Permission(ask) => (ask.answer)(RequestPermissionResponse {
                     outcome: RequestPermissionOutcome::Cancelled,
                 }),
+                AgentEvent::Usage(usage) if self.explore => self.spend(turn, usage),
+                AgentEvent::Usage(_) => {}
                 AgentEvent::Done => turn.done = true,
                 AgentEvent::Failed(error) => {
                     turn.failed = Some(error);
@@ -1010,6 +1087,71 @@ impl ScanRun {
                 }
             }
         }
+    }
+
+    /// Add an explore worker's usage to its page and its scan, and stop what went
+    /// over: the worker at its page budget, the whole scan at the scan budget.
+    fn spend(&mut self, turn: &mut Turn, usage: Usage) {
+        let total = usage.total();
+        turn.counted |= total > 0;
+        self.explore_tokens += total;
+        let page = turn.job.as_mut().map(|job| {
+            job.tokens += total;
+            job.output += usage.output;
+            (job.tokens, job.output)
+        });
+        if turn.done {
+            return;
+        }
+        if self.explore_tokens >= EXPLORE_SCAN_TOKENS {
+            self.stop_for(format!(
+                "{} explore tokens used. The scan stopped",
+                grouped(self.explore_tokens)
+            ));
+            turn.cut();
+        } else if let Some((tokens, output)) = page
+            && (tokens >= EXPLORE_PAGE_TOKENS || output >= EXPLORE_PAGE_OUTPUT)
+        {
+            self.log(
+                LineKind::Phase,
+                format!(
+                    "{} tokens used on this page. The worker stopped",
+                    grouped(tokens)
+                ),
+                turn.label.clone(),
+            );
+            turn.cut();
+        }
+    }
+
+    /// Whether the app's footprint is above [`EXPLORE_MEMORY_FOOTPRINT_CAP_MB`]. The
+    /// workers already running go on. An unknown footprint does not hold anything.
+    fn memory_full(&mut self) -> bool {
+        let full = (self.footprint)()
+            .is_some_and(|bytes| bytes > EXPLORE_MEMORY_FOOTPRINT_CAP_MB * 1024 * 1024);
+        if full && !self.memory_held {
+            self.log(
+                LineKind::Phase,
+                format!(
+                    "Memory above {}MB. No new explore worker until it drops",
+                    grouped(EXPLORE_MEMORY_FOOTPRINT_CAP_MB)
+                ),
+                None,
+            );
+        }
+        self.memory_held = full;
+        full
+    }
+
+    /// Stop the scan on its own account: `why` is logged and the next pump writes the report.
+    fn stop_for(&mut self, why: impl Into<String>) {
+        if self.stop {
+            return;
+        }
+        let why = why.into();
+        self.trace(&why);
+        self.stop_why = Some(why);
+        self.stop = true;
     }
 
     /// End an explore worker that used its actions or left the site. `result` is
@@ -1077,15 +1219,27 @@ impl ScanRun {
 
         // 2. A stop request jumps to the report (keeping what was found);
         //    never twice — the report phase owns the scan from then on.
+        if self
+            .explore_since
+            .is_some_and(|since| since.elapsed() >= EXPLORE_SCAN_TIME)
+        {
+            self.stop_for(format!(
+                "Explored for {} minutes. The scan stopped",
+                EXPLORE_SCAN_TIME.as_secs() / 60
+            ));
+        }
         if self.stop && self.phase != Phase::Report {
             self.pool.clear();
             self.turn = None;
             self.queue.clear();
-            self.log(
-                LineKind::Phase,
-                "Stop requested: writing the report from what was collected",
-                None,
-            );
+            match self.stop_why.take() {
+                Some(why) => self.log(LineKind::Phase, why, None),
+                None => self.log(
+                    LineKind::Phase,
+                    "Stop requested: writing the report from what was collected",
+                    None,
+                ),
+            }
             self.trace("stop requested: the report is written from what was found");
             self.start_report();
             return actions;
@@ -1358,6 +1512,9 @@ impl ScanRun {
             self.parallel
         };
         while self.pool.len() < parallel {
+            if self.explore && self.memory_full() {
+                break;
+            }
             // A page worker starts once the app opened its tab, so it can be told the index.
             let ready =
                 |job: &Job| self.phase != Phase::Workers || self.tab_of.contains_key(&job.url);
@@ -1514,6 +1671,7 @@ impl ScanRun {
             let pages = self.links.len().min(EXPLORE_PAGES);
             self.queue
                 .extend(self.links.iter().take(pages).cloned().map(Job::new));
+            self.explore_since = Some(Instant::now());
             self.log(
                 LineKind::Phase,
                 format!("Exploring {pages} page(s) with model workers"),
@@ -1691,6 +1849,10 @@ impl ScanRun {
     }
 
     fn start_report(&mut self) {
+        if self.explore {
+            let used = format!("Explore used {} tokens", grouped(self.explore_tokens));
+            self.log(LineKind::Phase, used, None);
+        }
         self.log(LineKind::Phase, "Writing report", None);
         self.trace("phase report");
         self.phase = Phase::Report;
@@ -1754,6 +1916,7 @@ impl ScanRun {
                     job: None,
                     stopped: false,
                     actions: 0,
+                    counted: false,
                 };
                 if let Some(session) = turn.session.as_mut() {
                     let _ = session.send(&prompt);
@@ -3738,6 +3901,7 @@ mod tests {
             job: None,
             stopped: false,
             actions: 0,
+            counted: false,
         }
     }
 
@@ -3751,8 +3915,8 @@ mod tests {
         let mut turn = turn_with(Some(WORKER_DEADLINE), Instant::now());
         turn.url = Some(url.to_owned());
         turn.job = Some(Job {
-            url: url.to_owned(),
             attempts,
+            ..Job::new(url.to_owned())
         });
         turn.failed = Some(error.to_owned());
         turn.done = true;
@@ -4412,13 +4576,24 @@ mod api_scan_tests {
                 started: Instant::now(),
                 limit: Some(EXPLORE_DEADLINE),
                 actions: 0,
+                counted: false,
             };
             turn.label = Some(short_tag(url));
             turn
         }
 
+        /// What one model call reports before its tool call: `input` tokens in.
+        fn usage(input: u64, output: u64) -> AgentEvent {
+            AgentEvent::Usage(Usage {
+                input,
+                output,
+                ..Usage::default()
+            })
+        }
+
         fn action(tool: &str, url: &str) -> Vec<AgentEvent> {
             vec![
+                usage(1_000, 50),
                 AgentEvent::ToolCall(
                     "Bash".to_owned(),
                     json!({ "command": format!("revb call {tool} '{{\"tab\":0,\"ref\":\"r1\"}}'") }),
@@ -4604,6 +4779,176 @@ mod api_scan_tests {
             );
             let reply = answer.lock().unwrap().take().expect("answered");
             assert!(matches!(reply.outcome, RequestPermissionOutcome::Cancelled));
+        }
+
+        fn logged(scan: &ScanRun, text: &str) -> bool {
+            scan.log.iter().any(|line| line.text.contains(text))
+        }
+
+        /// [`exploring`] as if its target were public. 3b opens these for real.
+        fn exploring_public() -> ScanRun {
+            let mut scan = ScanRun::api_scan(TARGET, 8);
+            scan.explore = true;
+            scan
+        }
+
+        #[test]
+        fn a_lab_scan_without_a_token_count_logs_once_and_goes_on() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            for _ in 0..2 {
+                let mut call = action("browser_click", LAB);
+                call.remove(0);
+                scan.apply_events(&mut turn, call);
+            }
+            let notes = scan
+                .log
+                .iter()
+                .filter(|line| line.text.contains("No token count"))
+                .count();
+            assert_eq!(
+                (turn.done, scan.stop, turn.actions, notes),
+                (false, false, 2, 1)
+            );
+        }
+
+        #[test]
+        fn a_tool_call_without_a_token_count_stops_the_scan() {
+            let mut scan = exploring_public();
+            let mut turn = live_turn(LAB);
+            let mut call = action("browser_click", LAB);
+            call.remove(0);
+            scan.apply_events(&mut turn, call);
+            assert_eq!((turn.done, turn.stopped, scan.stop), (true, true, true));
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            assert!(logged(&scan, "No token count from the model"));
+            assert_eq!(scan.phase, Phase::Report);
+        }
+
+        #[test]
+        fn a_count_of_zero_is_no_count() {
+            let mut scan = exploring_public();
+            let mut turn = live_turn(LAB);
+            let mut call = action("browser_click", LAB);
+            call[0] = usage(0, 0);
+            scan.apply_events(&mut turn, call);
+            assert_eq!((turn.done, scan.stop), (true, true));
+        }
+
+        #[test]
+        fn a_page_stops_at_its_token_budget() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            scan.apply_events(&mut turn, vec![usage(EXPLORE_PAGE_TOKENS - 1, 0)]);
+            let under = turn.done;
+            scan.apply_events(&mut turn, vec![usage(1, 0)]);
+            assert_eq!(
+                (under, turn.done, turn.stopped, scan.stop),
+                (false, true, true, false)
+            );
+            assert!(logged(&scan, "600,000 tokens used on this page"));
+        }
+
+        #[test]
+        fn a_page_stops_at_its_output_budget() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            scan.apply_events(&mut turn, vec![usage(10, EXPLORE_PAGE_OUTPUT)]);
+            assert_eq!((turn.done, scan.stop), (true, false));
+        }
+
+        #[test]
+        fn a_retry_spends_what_is_left_of_the_page_budget() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            scan.apply_events(&mut turn, vec![usage(500_000, 0)]);
+            scan.apply_events(&mut turn, vec![AgentEvent::Failed("API Error: 429".into())]);
+            scan.queue.clear();
+            scan.pool.push(turn);
+            scan.reap_pool();
+            let job = scan
+                .queue
+                .pop_front()
+                .expect("the page gets another worker");
+            assert_eq!((job.attempts, job.tokens), (1, 500_000));
+            let mut again = live_turn(LAB);
+            again.job = Some(job);
+            scan.apply_events(&mut again, vec![usage(100_000, 0)]);
+            assert!(again.done);
+        }
+
+        #[test]
+        fn the_scan_goes_to_its_report_at_the_scan_budget() {
+            let mut scan = exploring(8);
+            let mut pages = (0..6).map(|n| live_turn(&lab_page(n)));
+            for _ in 0..5 {
+                let mut turn = pages.next().unwrap();
+                scan.apply_events(&mut turn, vec![usage(EXPLORE_PAGE_TOKENS - 1, 0)]);
+            }
+            let under = scan.stop;
+            let mut last = pages.next().unwrap();
+            scan.apply_events(&mut last, vec![usage(5, 0)]);
+            assert_eq!((under, scan.stop, last.done), (false, true, true));
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            assert!(logged(
+                &scan,
+                "3,000,000 explore tokens used. The scan stopped"
+            ));
+            assert!(logged(&scan, "Explore used 3,000,000 tokens"));
+            assert_eq!(
+                pump(&mut scan, &mut spawned),
+                vec![ScanAction::ExportReport]
+            );
+        }
+
+        #[test]
+        fn the_scan_goes_to_its_report_after_ten_minutes_of_exploring() {
+            let mut scan = exploring(8);
+            scan.set_links(&serde_json::to_string(&[lab_page(1)]).unwrap());
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            let started = scan.explore_since.is_some();
+            scan.explore_since = Instant::now().checked_sub(EXPLORE_SCAN_TIME);
+            pump(&mut scan, &mut spawned);
+            assert_eq!((started, &scan.phase), (true, &Phase::Report));
+            assert!(logged(&scan, "Explored for 10 minutes. The scan stopped"));
+        }
+
+        #[test]
+        fn usage_outside_an_explore_scan_changes_nothing() {
+            let mut scan = ScanRun::api_scan(LAB, 8);
+            let mut turn = live_turn(LAB);
+            scan.apply_events(&mut turn, vec![usage(EXPLORE_SCAN_TOKENS, 0)]);
+            assert_eq!(
+                (turn.done, scan.stop, scan.explore_tokens),
+                (false, false, 0)
+            );
+        }
+
+        #[test]
+        fn no_new_explore_worker_starts_above_the_memory_cap() {
+            let starts = |footprint: fn() -> Option<u64>| {
+                let mut scan = exploring(8);
+                scan.footprint = footprint;
+                scan.set_links("");
+                let mut spawned = 0;
+                pump(&mut scan, &mut spawned);
+                pump(&mut scan, &mut spawned);
+                spawned
+            };
+            let above = || Some((EXPLORE_MEMORY_FOOTPRINT_CAP_MB + 1) * 1024 * 1024);
+            let below = || Some((EXPLORE_MEMORY_FOOTPRINT_CAP_MB - 1) * 1024 * 1024);
+            assert_eq!((starts(above), starts(below)), (0, 1));
+        }
+
+        #[test]
+        fn token_counts_are_grouped_by_thousands() {
+            assert_eq!(
+                [0, 999, 1_000, 600_000, 3_000_000].map(grouped),
+                ["0", "999", "1,000", "600,000", "3,000,000"]
+            );
         }
 
         #[test]

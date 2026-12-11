@@ -372,57 +372,14 @@ impl Browser {
                 // The scan's model chip; the sessions spawn on this model.
                 .child(self.scan_model_picker.clone());
 
-            // An API scan reads only. Whether the page's own writes are held depends on
-            // the target, so the row says which while the target is typed.
-            let (risk_color, risk_key) = if api {
-                (rgb(0x5f_d0_7a).into(), "scan.risk.readOnly")
-            } else {
-                (risk_color, risk_key)
-            };
-            let fence_key = api.then(|| {
-                let target = self.views.redteam_target.read(cx).text();
-                if crate::scan::holds_write_fence(target.trim()) {
-                    "scan.log.writesHeld"
-                } else {
-                    "scan.log.writesLocal"
-                }
-            });
-            // The Explore box. Model workers press through the first pages and the
-            // scan stops being free of tokens. Off by default and only for local targets.
+            // An API scan always explores a local or lab target with model workers.
+            // They spawn on the scan's model, so only that target shows the model chip.
             let explorable =
                 api && crate::scan::can_explore(self.views.redteam_target.read(cx).text().trim());
-            let explore_on = self.scan_explore && explorable;
             let explore_row = div()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .id("apiscan-explore")
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_color(rgb(if explore_on { CRT_FG } else { CRT_DIM }))
-                        .when(explorable, |toggle| {
-                            toggle.cursor_pointer().on_click(cx.listener(
-                                |this, _: &ClickEvent, _, cx| {
-                                    this.scan_explore = !this.scan_explore;
-                                    cx.notify();
-                                },
-                            ))
-                        })
-                        .child(if explore_on { "[x]" } else { "[ ]" })
-                        .child(lang.t("scan.panel.explore")),
-                )
-                // The workers spawn on the scan's model.
-                .when(explore_on, |row| row.child(self.scan_model_picker.clone()))
-                .when(!explorable, |row| {
-                    row.child(
-                        div()
-                            .text_color(rgb(CRT_DIM))
-                            .child(lang.t("scan.panel.exploreLocal")),
-                    )
-                });
+                .child(self.scan_model_picker.clone());
             let risk_row = div()
                 .flex()
                 .items_center()
@@ -438,8 +395,7 @@ impl Browser {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(risk_color)
                         .child(lang.t(risk_key)),
-                )
-                .children(fence_key.map(|key| div().text_color(rgb(CRT_DIM)).child(lang.t(key))));
+                );
 
             // Two buttons side by side, one per purpose. The labels are names and stay
             // in English in every language.
@@ -489,10 +445,10 @@ impl Browser {
                 .gap(px(10.0))
                 .child(purpose_row)
                 .child(target_row)
-                // An API scan runs no model, so it has no level and no model to pick.
+                // An API scan has no level. It shows the model chip only when it explores.
                 .when(!api, |rows| rows.child(intensity_row))
-                .when(api, |rows| rows.child(explore_row))
-                .child(risk_row)
+                .when(explorable, |rows| rows.child(explore_row))
+                .when(!api, |rows| rows.child(risk_row))
                 .children(
                     self.redteam_notice
                         .map(|key| div().text_color(rgb(CRT_VULN)).child(lang.t(key))),

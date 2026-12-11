@@ -161,7 +161,9 @@ impl Browser {
         self.redteam_notice = None;
         self.redteam_cli_env = Vec::new();
         if self.redteam_purpose == ScanPurpose::ApiScan {
-            let explore = self.scan_explore && crate::scan::can_explore(&target);
+            // Explore is always on. An agent's `explore: false` skips it for this scan only.
+            let explore = std::mem::replace(&mut self.scan_explore, true)
+                && crate::scan::can_explore(&target);
             if explore && !self.set_scan_cli_env(cx) {
                 return;
             }

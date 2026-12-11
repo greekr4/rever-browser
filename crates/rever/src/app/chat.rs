@@ -287,7 +287,7 @@ pub(super) fn apply_agent_event(chat: &mut Vec<ChatLine>, event: &AgentEvent) {
         }
         AgentEvent::Done | AgentEvent::Failed(_) => finish_tools(chat),
         // Shown as a prompt over the window, not as a line of the conversation.
-        AgentEvent::Permission(_) => {}
+        AgentEvent::Permission(_) | AgentEvent::Usage(_) => {}
     }
 }
 
