@@ -85,6 +85,10 @@ impl Browser {
             .update(cx, |input, cx| input.set_text(pages.to_string(), cx));
         self.redteam_intensity = intensity;
         self.redteam_purpose = purpose;
+        // start_redteam still lets it explore only a loopback or lab target.
+        if let Some(explore) = payload.get("explore").and_then(serde_json::Value::as_bool) {
+            self.scan_explore = explore;
+        }
         self.redteam_pages = pages;
         self.redteam_open = true;
         let phase = if autostart {
