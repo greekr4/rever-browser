@@ -53,6 +53,20 @@ struct Shared {
 }
 
 impl Shared {
+    /// [`ExploreLedger::claim_page`], kept as a `page` event.
+    fn claim_page(&mut self, tab: Worker, page: &str) -> PageClaim {
+        let claim = self.ledger.claim_page(page, tab);
+        let (result, by) = match claim {
+            PageClaim::Won => ("won", None),
+            PageClaim::Taken(PageState::Exploring(by)) => ("exploring", Some(by)),
+            PageClaim::Taken(PageState::Done(by)) => ("done", Some(by)),
+            PageClaim::Taken(PageState::Waiting) => ("waiting", None),
+            PageClaim::Full => ("full", None),
+        };
+        self.note(tab, "page", page.to_owned(), result, by);
+        claim
+    }
+
     fn note(
         &mut self,
         tab: Worker,
@@ -125,18 +139,28 @@ impl ExploreShare {
     /// [`ExploreLedger::claim_page`] does, and keep the decision as a `page` event.
     /// `None` while stopped.
     pub fn claim_page(&self, tab: Worker, page: &str) -> Option<PageClaim> {
+        Some(self.lock().as_mut()?.claim_page(tab, page))
+    }
+
+    /// The worker tab wants to move to `url` with `browser_navigate`: take that page
+    /// for it. `Some(text)` to say instead of moving when another worker has or had
+    /// the page. A tab may always go back to its own page. `None` while stopped, for
+    /// a tab that is not a worker, for a URL with no page key and once the ledger
+    /// is full: the caller goes ahead.
+    pub(crate) fn claim_move(&self, tab: Worker, url: &str) -> Option<String> {
         let mut guard = self.lock();
-        let shared = guard.as_mut()?;
-        let claim = shared.ledger.claim_page(page, tab);
-        let (result, by) = match claim {
-            PageClaim::Won => ("won", None),
-            PageClaim::Taken(PageState::Exploring(by)) => ("exploring", Some(by)),
-            PageClaim::Taken(PageState::Done(by)) => ("done", Some(by)),
-            PageClaim::Taken(PageState::Waiting) => ("waiting", None),
-            PageClaim::Full => ("full", None),
-        };
-        shared.note(tab, "page", page.to_owned(), result, by);
-        Some(claim)
+        let shared = guard
+            .as_mut()
+            .filter(|shared| shared.workers.contains(&tab))?;
+        match shared.claim_page(tab, &page_key(url)?) {
+            PageClaim::Taken(PageState::Exploring(by)) => Some(format!(
+                "Skipped: worker {by} is exploring {url}. Pick another element."
+            )),
+            PageClaim::Taken(PageState::Done(by)) => Some(format!(
+                "Skipped: worker {by} already explored {url}. Pick another element."
+            )),
+            PageClaim::Won | PageClaim::Full | PageClaim::Taken(PageState::Waiting) => None,
+        }
     }
 
     /// Run `f` on the ledger. `None` while stopped.
