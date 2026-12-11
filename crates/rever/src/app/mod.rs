@@ -373,6 +373,8 @@ fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: Network
         }
         map
     }
+    // The inline scripts of a page, as Script entries of their own.
+    let mut inline = Vec::new();
     let patch = match event {
         // The WebSocket variants are routed to record_ws by the tap callback.
         NetworkTapEvent::WebSocketOpened { .. } | NetworkTapEvent::WebSocketFrame { .. } => return,
@@ -460,6 +462,12 @@ fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: Network
                 let (stored, base64) = traffic::encode_body(body, &mime);
                 (Some(stored), Some(base64))
             };
+            if is_navigation
+                && mime.contains("html")
+                && let Some(html) = stored.as_deref().filter(|_| base64 == Some(false))
+            {
+                inline = inline_script_patches(&id, url.as_str(), status, html);
+            }
             RequestPatch {
                 request_id: id,
                 url: Some(url.to_string()),
@@ -474,7 +482,37 @@ fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: Network
             }
         }
     };
-    store.lock().unwrap().upsert(patch, now_ms());
+    let mut store = store.lock().unwrap();
+    let tab_id = store.get(&patch.request_id).and_then(|entry| entry.tab_id);
+    store.upsert(patch, now_ms());
+    for mut script in inline {
+        script.tab_id = tab_id;
+        store.upsert(script, now_ms());
+    }
+}
+
+/// Each inline `<script>` of a page as a Script entry, so the script tools and the
+/// API scan's static pass read it like a fetched bundle. Its URL is the page's with
+/// `#inline-script-<n>-L<line>`, the line of the page its text starts on.
+fn inline_script_patches(id: &str, page: &str, status: u16, html: &str) -> Vec<RequestPatch> {
+    let page = page.split('#').next().unwrap_or(page);
+    rever_analysis::source_scan::inline_scripts(html)
+        .into_iter()
+        .enumerate()
+        .map(|(n, (line, body))| RequestPatch {
+            request_id: format!("{id}.inline-{}", n + 1),
+            url: Some(format!("{page}#inline-script-{}-L{line}", n + 1)),
+            method: Some("GET".to_owned()),
+            resource_type: Some("Script".to_owned()),
+            status: Some(status),
+            completed_at: Some(now_ms()),
+            encoded_data_length: Some(body.len() as u64),
+            mime_type: Some("text/javascript".to_owned()),
+            response_body: Some(body.to_owned()),
+            response_body_base64: Some(false),
+            ..RequestPatch::default()
+        })
+        .collect()
 }
 
 /// The WebSocket events the tap emits: a connection becomes a store entry the
@@ -4453,6 +4491,22 @@ mod tests {
         let far =
             r#"{"tabs":[{"url":"https://a.test/"},{"url":"https://b.test/"}],"activeIndex":9}"#;
         assert_eq!(start_pages(None, Some(far)).1, 1);
+    }
+
+    #[test]
+    fn inline_scripts_of_a_page_become_script_entries() {
+        let html =
+            "<head>\n<script>const A = 1;</script>\n<script src=\"/a.js\"></script>\n</head>";
+        let patches = inline_script_patches("7", "http://h.test/#top", 200, html);
+        assert_eq!(patches.len(), 1);
+        let script = &patches[0];
+        assert_eq!(script.request_id, "7.inline-1");
+        assert_eq!(
+            script.url.as_deref(),
+            Some("http://h.test/#inline-script-1-L2")
+        );
+        assert_eq!(script.resource_type.as_deref(), Some("Script"));
+        assert_eq!(script.response_body.as_deref(), Some("const A = 1;"));
     }
 
     #[test]

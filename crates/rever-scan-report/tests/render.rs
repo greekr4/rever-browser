@@ -585,3 +585,33 @@ fn api_report_escapes_names_flags_headers_and_the_attach_command() {
         html.contains("curl -sS -A &quot;$UA&quot; -X GET &quot;$BASE/api/&lt;b&gt;&amp;&quot;x?")
     );
 }
+
+#[test]
+fn api_report_lists_the_static_pass_only_when_given() {
+    use rever_analysis::source_scan::{SourceEndpoint, SourceFindings};
+    let without = render(&api_input(shop_rows()));
+    assert!(!without.contains("id=\"source\""));
+    assert!(!without.contains("href=\"#source\""));
+    let mut report = api_input(shop_rows());
+    report.source = Some(SourceFindings {
+        endpoints: vec![SourceEndpoint {
+            method: "DELETE".to_owned(),
+            url: "/api/sessions/current".to_owned(),
+            script: "http://127.0.0.1:8780/static/api.js".to_owned(),
+            line: 51,
+            ..SourceEndpoint::default()
+        }],
+        ..SourceFindings::default()
+    });
+    let with = render(&report);
+    assert!(with.contains("href=\"#source\""));
+    assert!(with.contains("<h2>Found in source</h2>"));
+    assert!(with.contains("/static/api.js line 51"));
+}
+
+#[test]
+fn red_team_report_ignores_the_static_pass() {
+    let mut report = input(shop_rows(), "");
+    report.source = Some(rever_analysis::source_scan::SourceFindings::default());
+    assert_eq!(render(&report), render(&input(shop_rows(), "")));
+}

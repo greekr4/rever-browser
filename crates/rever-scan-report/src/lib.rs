@@ -10,8 +10,10 @@
 
 mod export;
 mod markdown;
+mod source;
 mod svg;
 
+use rever_analysis::source_scan::SourceFindings;
 use rever_cli_spec::cli_spec::CliCommand;
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_scope::findings_dedupe::is_scan_noise;
@@ -94,6 +96,9 @@ pub struct ReportInput {
     /// The MCP export of an API scan report. `None` when there is none yet: the
     /// report still lists the tools and says where the attach command comes from.
     pub mcp: Option<McpInfo>,
+    /// What an API scan's static pass read from the page's scripts. `None` leaves the
+    /// section out; a Red Team report ignores it.
+    pub source: Option<SourceFindings>,
 }
 
 /// The findings that point at one endpoint.
@@ -126,14 +131,19 @@ pub fn render(input: &ReportInput) -> String {
         ReportKind::RedTeam => "",
         ReportKind::ApiScan => export::CSS,
     };
+    let source = input
+        .source
+        .as_ref()
+        .filter(|_| input.kind == ReportKind::ApiScan);
+    let source_css = if source.is_some() { source::CSS } else { "" };
     let mut out = String::with_capacity(16_384 + input.endpoints.len() * 2_048);
     out.push_str(&format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\">\n\
-         <title>{name} {target}</title>\n<style>{CSS}{export_css}</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
+         <title>{name} {target}</title>\n<style>{CSS}{export_css}{source_css}</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
     ));
-    header(&mut out, &input.meta, input.kind);
+    header(&mut out, &input.meta, input.kind, source.is_some());
     overview(&mut out, input, &findings);
     out.push_str(
         "<section id=\"map\">\n<h2>API map</h2>\n<p class=\"note\">Site and host on the left. \
@@ -151,9 +161,14 @@ pub fn render(input: &ReportInput) -> String {
     endpoints(&mut out, input, &badges);
     match input.kind {
         ReportKind::RedTeam => findings_section(&mut out, &input.findings_markdown),
-        ReportKind::ApiScan => export::sections(&mut out, input),
+        ReportKind::ApiScan => {
+            if let Some(found) = source {
+                source::section(&mut out, found);
+            }
+            export::sections(&mut out, input);
+        }
     }
-    footer(&mut out, input.kind);
+    footer(&mut out, input.kind, source.is_some());
     out
 }
 
@@ -172,9 +187,12 @@ fn findings_section(out: &mut String, markdown: &str) {
     out.push_str("</div>\n</section>\n");
 }
 
-fn footer(out: &mut String, kind: ReportKind) {
+fn footer(out: &mut String, kind: ReportKind, source: bool) {
     let findings = match kind {
         ReportKind::RedTeam => " Findings come from the scan store.",
+        ReportKind::ApiScan if source => {
+            " Found in source lists what the page's scripts name, with every secret masked."
+        }
         ReportKind::ApiScan => "",
     };
     out.push_str(&format!(
@@ -192,7 +210,7 @@ fn report_name(kind: ReportKind) -> &'static str {
     }
 }
 
-fn header(out: &mut String, meta: &ReportMeta, kind: ReportKind) {
+fn header(out: &mut String, meta: &ReportMeta, kind: ReportKind, source: bool) {
     let secs = meta.duration_secs;
     let duration = match secs / 3600 {
         0 => format!("{}:{:02}", secs / 60, secs % 60),
@@ -206,6 +224,9 @@ fn header(out: &mut String, meta: &ReportMeta, kind: ReportKind) {
     };
     let last_links = match kind {
         ReportKind::RedTeam => "<a href=\"#findings\">Findings</a>",
+        ReportKind::ApiScan if source => {
+            "<a href=\"#source\">Source</a><a href=\"#cli\">CLI export</a><a href=\"#mcp\">MCP export</a>"
+        }
         ReportKind::ApiScan => "<a href=\"#cli\">CLI export</a><a href=\"#mcp\">MCP export</a>",
     };
     out.push_str(&format!(

@@ -1,0 +1,187 @@
+//! The "Found in source" section of an API scan's report: what the static pass read
+//! from the page's scripts, next to what the scan saw in traffic. Secrets arrive
+//! masked; this module never sees a full value.
+
+use rever_analysis::source_scan::SourceFindings;
+
+use crate::esc;
+
+/// Only a report with the section carries these rules.
+pub(crate) const CSS: &str = r#"
+.src { display:inline-block; padding:0 6px; border-radius:4px; font-size:11.5px; white-space:nowrap; }
+.src.seen { background:#e8f5ec; color:#1d7a3e; }
+.src.static { background:#eef3fd; color:var(--accent); }
+.src.commented { background:#fdf3e4; color:#9a5b00; }
+#source h3 { font-size:14px; margin:16px 0 6px; }
+#source { overflow-x:auto; }
+"#;
+
+/// `http://h:1/static/api.js` as `/static/api.js`. An inline script, whose URL ends
+/// in `#inline-script-<n>-L<start>`, as the page line of `line`.
+fn location(script: &str, line: usize) -> String {
+    let path = script
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
+        .unwrap_or(script);
+    let inline = path.split_once("#inline-script-").and_then(|(page, tag)| {
+        let (n, start) = tag.split_once("-L")?;
+        let start: usize = start.parse().ok()?;
+        Some(format!(
+            "{page} line {} (inline script {n})",
+            start + line.saturating_sub(1)
+        ))
+    });
+    inline.unwrap_or_else(|| format!("{path} line {line}"))
+}
+
+fn table(out: &mut String, heading: &str, columns: &[&str], rows: Vec<Vec<String>>) {
+    if rows.is_empty() {
+        return;
+    }
+    out.push_str(&format!(
+        "<h3>{heading}</h3>\n<table class=\"list\"><thead><tr>"
+    ));
+    for column in columns {
+        out.push_str(&format!("<th>{column}</th>"));
+    }
+    out.push_str("</tr></thead><tbody>\n");
+    for row in rows {
+        out.push_str("<tr>");
+        for cell in row {
+            out.push_str(&cell);
+        }
+        out.push_str("</tr>\n");
+    }
+    out.push_str("</tbody></table>\n");
+}
+
+fn mono(text: &str) -> String {
+    format!("<td class=\"m\">{}</td>", esc(text))
+}
+
+pub(crate) fn section(out: &mut String, found: &SourceFindings) {
+    out.push_str(
+        "<section id=\"source\">\n<h2>Found in source</h2>\n<p class=\"note\">Read from the \
+         page's scripts and its inline scripts without running them. No model was used. \
+         <span class=\"src static\">static</span> marks a call the scan did not see in traffic. \
+         Secrets are masked.</p>\n",
+    );
+    if found.is_empty() {
+        out.push_str("<p class=\"note\">The scripts name nothing more.</p>\n</section>\n");
+        return;
+    }
+    let endpoints = found.endpoints.iter().map(|e| {
+        let (class, label) = match (e.commented, e.seen) {
+            (true, _) => ("commented", "commented out"),
+            (false, true) => ("seen", "in traffic"),
+            (false, false) => ("static", "static"),
+        };
+        vec![
+            mono(&e.method),
+            mono(&e.url),
+            format!("<td><span class=\"src {class}\">{label}</span></td>"),
+            mono(&location(&e.script, e.line)),
+        ]
+    });
+    table(
+        out,
+        "Endpoints",
+        &["Method", "URL", "Seen", "Where"],
+        endpoints.collect(),
+    );
+    let constants = found.constants.iter().map(|c| {
+        vec![
+            mono(&c.name),
+            mono(&c.value),
+            mono(&location(&c.script, c.line)),
+        ]
+    });
+    table(
+        out,
+        "URL constants",
+        &["Name", "Value", "Where"],
+        constants.collect(),
+    );
+    let sockets = found.sockets.iter().map(|s| {
+        let note = if s.commented { "commented out" } else { "" };
+        vec![
+            mono(&s.url),
+            format!("<td>{note}</td>"),
+            mono(&location(&s.script, s.line)),
+        ]
+    });
+    table(
+        out,
+        "WebSocket URLs",
+        &["URL", "Note", "Where"],
+        sockets.collect(),
+    );
+    let params = found.comment_params.iter().map(|p| {
+        vec![
+            mono(&p.param),
+            mono(p.path.as_deref().unwrap_or("")),
+            mono(&location(&p.script, p.line)),
+        ]
+    });
+    table(
+        out,
+        "Parameters named only in comments",
+        &["Parameter", "Near path", "Where"],
+        params.collect(),
+    );
+    let secrets = found
+        .secrets
+        .iter()
+        .map(|s| vec![mono(&s.kind), mono(&s.masked), mono(&s.location)]);
+    table(
+        out,
+        "Secrets",
+        &["Type", "Masked value", "Where"],
+        secrets.collect(),
+    );
+    out.push_str("</section>\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use rever_analysis::source_scan::{SourceEndpoint, SourceSecret};
+
+    use super::*;
+
+    #[test]
+    fn location_names_the_page_line_of_an_inline_script() {
+        assert_eq!(
+            location("http://127.0.0.1:8120/#inline-script-2-L49", 12),
+            "/ line 60 (inline script 2)"
+        );
+        assert_eq!(
+            location("http://127.0.0.1:8120/static/api.js", 25),
+            "/static/api.js line 25"
+        );
+    }
+
+    #[test]
+    fn section_marks_static_rows_and_escapes_text() {
+        let found = SourceFindings {
+            endpoints: vec![SourceEndpoint {
+                method: "PUT".to_owned(),
+                url: "/api/<profile>".to_owned(),
+                script: "/static/api.js".to_owned(),
+                line: 46,
+                ..SourceEndpoint::default()
+            }],
+            secrets: vec![SourceSecret {
+                kind: "bearer-token".to_owned(),
+                location: "/ response-body".to_owned(),
+                masked: "Bear…1a2b (35 chars)".to_owned(),
+            }],
+            ..SourceFindings::default()
+        };
+        let mut out = String::new();
+        section(&mut out, &found);
+        assert!(out.contains("<span class=\"src static\">static</span></td>"));
+        assert!(out.contains("/api/&lt;profile&gt;"));
+        assert!(out.contains("Bear…1a2b (35 chars)"));
+        assert!(!out.contains("WebSocket URLs"));
+    }
+}

@@ -381,13 +381,21 @@ impl Browser {
                 now_ms(),
             );
             meta.intensity = "Read only".to_owned();
-            return rever_scan_report::render(&crate::scan_report::api_report_input(
+            let seen = crate::scan_report::api_seen(scan.endpoints.sorted(), scan.since_ms);
+            let mut input = crate::scan_report::api_report_input(
                 meta,
                 target,
-                &crate::scan_report::api_seen(scan.endpoints.sorted(), scan.since_ms),
+                &seen,
                 &self.api_shelf(scan, cx),
                 self.scan_mcp.clone(),
+            );
+            // The static pass runs at every API scan end, Explore or not. No model.
+            input.source = Some(crate::scan_report::api_source(
+                target,
+                &self.stores.traffic.lock().unwrap(),
+                &seen,
             ));
+            return rever_scan_report::render(&input);
         }
         let scope = resolve_export_scope(Some(target), None, false).scope;
         let findings = filter_by_origin(
@@ -737,7 +745,7 @@ impl Browser {
     }
 
     /// `Copy map`: the finished API scan's map as Markdown, on the clipboard and saved
-    /// as `apiscan-<host>-<date>.md`.
+    /// as `apiscan-<host>-<date>-<time>.md`.
     pub fn copy_api_map(&mut self, cx: &mut Context<Self>) {
         let Some(scan) = self.scan.as_ref().filter(|scan| !scan.report.is_empty()) else {
             return;
