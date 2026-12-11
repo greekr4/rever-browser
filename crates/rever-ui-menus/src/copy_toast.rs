@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, Context, Corner, FontWeight, Rgba, Window, anchored, deferred,
+    Anchor, Animation, AnimationExt, App, Context, FontWeight, Rgba, Window, anchored, deferred,
     div, point, prelude::*, px, rgb, rgba,
 };
 use serde::Deserialize;
@@ -246,7 +246,7 @@ impl Render for CopyToast {
         root.children(outline).child(
             deferred(
                 anchored()
-                    .anchor(Corner::BottomLeft)
+                    .anchor(Anchor::BottomLeft)
                     .position(point(px(0.0), viewport.height))
                     .child(toast),
             )

@@ -185,9 +185,8 @@ mod tests {
     }
 
     #[test]
-    fn claude_color_is_written_with_red_and_blue_swapped() {
-        // #d97757 with red and blue exchanged.
-        assert!(claude_spark_svg(12.0).contains("fill=\"#5777d9\" fill-opacity=\"1\""));
+    fn claude_color_is_written_in_rgb_order() {
+        assert!(claude_spark_svg(12.0).contains("fill=\"#d97757\" fill-opacity=\"1\""));
     }
 
     #[test]
@@ -226,7 +225,7 @@ mod tests {
     #[test]
     fn mono_mark_uses_given_color_and_only_grok_and_glm_are_evenodd() {
         let grok = mono_svg(GROK_PATH, true, 12.0, rgb(0x102030));
-        assert!(grok.contains("fill=\"#302010\""));
+        assert!(grok.contains("fill=\"#102030\""));
         assert!(grok.contains(" fill-rule=\"evenodd\"/>"));
         assert!(grok.contains("width=\"48\""));
         let openai = mono_svg(OPENAI_PATH, false, 14.0, rgb(0xffffff));
@@ -243,7 +242,7 @@ mod tests {
             a: 0.5,
         };
         assert!(
-            mono_svg(GLM_PATH, true, 12.0, half).contains("fill=\"#0000ff\" fill-opacity=\"0.5\"")
+            mono_svg(GLM_PATH, true, 12.0, half).contains("fill=\"#ff0000\" fill-opacity=\"0.5\"")
         );
     }
 

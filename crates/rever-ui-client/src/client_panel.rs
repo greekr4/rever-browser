@@ -445,7 +445,7 @@ impl ClientPanel {
         div()
             .relative()
             .flex_none()
-            .flex_shrink()
+            .flex_shrink_1()
             .flex_basis(px(width))
             .min_w(px(MIN_COLUMN_W))
             .min_h_0()
@@ -651,7 +651,7 @@ impl ClientPanel {
             .child(
                 // Never cut: the list scrolls sideways for a path wider than the column.
                 div()
-                    .flex_grow()
+                    .flex_grow_1()
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .font_family(MONO)
@@ -1946,7 +1946,7 @@ mod tests {
         };
         let list = stage.cx.debug_bounds("client-endpoints").unwrap();
         let wheel = |stage: &mut Stage<'_>, x: f32, y: f32| {
-            stage.cx.simulate_event(gpui::ScrollWheelEvent {
+            stage.cx.simulate_event(gpui::ScrollEvent {
                 position: list.center(),
                 delta: gpui::ScrollDelta::Pixels(gpui::point(px(x), px(y))),
                 ..Default::default()
@@ -1977,7 +1977,7 @@ mod tests {
         // A sideways move of the wheel brings the rest into view. A move down does not
         // move the page.
         let wheel = |stage: &mut Stage<'_>, x: f32, y: f32| {
-            stage.cx.simulate_event(gpui::ScrollWheelEvent {
+            stage.cx.simulate_event(gpui::ScrollEvent {
                 position: gpui::point(px(480.0), px(590.0)),
                 delta: gpui::ScrollDelta::Pixels(gpui::point(px(x), px(y))),
                 ..Default::default()

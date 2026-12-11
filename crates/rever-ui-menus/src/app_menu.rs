@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, Corner, MouseButton, MouseDownEvent, SharedString, Subscription, Window,
+    Anchor, App, Context, MouseButton, MouseDownEvent, SharedString, Subscription, Window,
     anchored, deferred, div, prelude::*, px,
 };
 
@@ -271,7 +271,7 @@ impl Render for AppMenu {
         // would run off the window opens to the right of the button instead.
         wrap.child(
             div().absolute().top(px(36.0)).right_0().child(
-                deferred(anchored().anchor(Corner::TopRight).child(menu)).with_priority(Z_MENU),
+                deferred(anchored().anchor(Anchor::TopRight).child(menu)).with_priority(Z_MENU),
             ),
         )
     }

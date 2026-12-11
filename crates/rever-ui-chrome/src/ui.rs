@@ -68,6 +68,7 @@ pub(crate) fn shadow(y: f32, blur: f32, color: Rgba) -> BoxShadow {
         offset: point(px(0.0), px(y)),
         blur_radius: px(blur),
         spread_radius: px(0.0),
+        inset: false,
     }
 }
 
@@ -183,9 +184,7 @@ pub(crate) mod testing {
         })
     }
 
-    /// Where an element was painted. GPUI keeps these bounds after the element is gone,
-    /// so a test reads them only for what is on screen, and asks the view's state
-    /// whether something has disappeared.
+    /// Where an element was painted in the last frame.
     pub fn center(selector: &'static str, cx: &mut VisualTestContext) -> Point<Pixels> {
         cx.debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} is not on screen"))

@@ -667,7 +667,7 @@ impl WebSocketPanel {
         let payload = frame.payload_data.clone();
         self.composer.update(cx, |composer, cx| {
             composer.set_text(payload, cx);
-            composer.focus(window);
+            composer.focus(window, cx);
         });
     }
 
@@ -1671,7 +1671,9 @@ mod tests {
 
     fn focus_composer(panel: &Entity<WebSocketPanel>, cx: &mut VisualTestContext) {
         panel.update_in(cx, |panel, window, cx| {
-            panel.composer.read(cx).focus(window)
+            panel
+                .composer
+                .update(cx, |composer, cx| composer.focus(window, cx))
         });
         cx.run_until_parked();
     }

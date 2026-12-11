@@ -26,7 +26,7 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId,
     KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    Pixels, Point, ScrollWheelEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection,
+    Pixels, Point, ScrollEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, WrappedLine, div, fill, point, prelude::*, px, relative, rgba, size,
 };
 use rever_ui_kit::text_input as kit;
@@ -173,8 +173,8 @@ impl TextArea {
     }
 
     #[cfg(test)]
-    pub fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus_handle);
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus_handle, cx);
     }
 
     /// What the field shows of a value it is given: a textarea reads CRLF and CR as LF,
@@ -321,12 +321,7 @@ impl TextArea {
         }
     }
 
-    fn on_scroll_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.single_line {
             // One line has only sideways to go: a value longer than its box is read
             // without moving the cursor through it. A move down is the pane's.
@@ -698,14 +693,6 @@ struct PrepaintState {
     is_placeholder: bool,
 }
 
-impl IntoElement for TextElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for TextElement {
     type RequestLayoutState = ();
     type PrepaintState = PrepaintState;
@@ -1014,7 +1001,7 @@ impl Render for TextArea {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .child(TextElement { input: cx.entity() })
     }
 }
@@ -1407,7 +1394,7 @@ mod tests {
         cx.update(kit::bind_keys);
         let (host, cx) = cx.add_window_view(|window, cx| {
             let area = cx.new(|cx| TextArea::new("placeholder", cx));
-            area.read(cx).focus(window);
+            area.update(cx, |area, cx| area.focus(window, cx));
             Host(area)
         });
         let area = host.read_with(cx, |host, _| host.0.clone());
@@ -1483,7 +1470,7 @@ mod tests {
         cx.update(kit::bind_keys);
         let (host, cx) = cx.add_window_view(|window, cx| {
             let area = cx.new(|cx| TextArea::message("placeholder", cx));
-            area.read(cx).focus(window);
+            area.update(cx, |area, cx| area.focus(window, cx));
             Host(area)
         });
         let area = host.read_with(cx, |host, _| host.0.clone());
@@ -1765,11 +1752,12 @@ mod tests {
         assert_eq!(scroll(cx), px(0.0));
         let bounds = area.read_with(cx, |area, _| area.last_bounds).unwrap();
         let wheel = |cx: &mut VisualTestContext, y: f32| {
-            cx.simulate_event(ScrollWheelEvent {
+            cx.simulate_event(ScrollEvent {
                 position: bounds.center(),
                 delta: ScrollDelta::Pixels(point(px(0.0), px(y))),
                 modifiers: Modifiers::default(),
                 touch_phase: TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
             });
             cx.run_until_parked();
         };
@@ -1899,7 +1887,7 @@ mod tests {
         cx.update(kit::bind_keys);
         let (host, cx) = cx.add_window_view(|window, cx| {
             let field = cx.new(|cx| TextArea::single_line("placeholder", cx));
-            field.read(cx).focus(window);
+            field.update(cx, |field, cx| field.focus(window, cx));
             LineHost(field)
         });
         let field = host.read_with(cx, |host, _| host.0.clone());
@@ -1917,11 +1905,12 @@ mod tests {
         assert_eq!(scroll(cx), px(0.0));
         let bounds = field.read_with(cx, |field, _| field.last_bounds).unwrap();
         let wheel = |cx: &mut VisualTestContext, x: f32, y: f32| {
-            cx.simulate_event(ScrollWheelEvent {
+            cx.simulate_event(ScrollEvent {
                 position: bounds.center(),
                 delta: ScrollDelta::Pixels(point(px(x), px(y))),
                 modifiers: Modifiers::default(),
                 touch_phase: TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
             });
             cx.run_until_parked();
         };

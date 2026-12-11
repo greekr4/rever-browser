@@ -269,6 +269,7 @@ fn focus_ring(color: gpui::Rgba) -> BoxShadow {
         offset: point(px(0.0), px(0.0)),
         blur_radius: px(0.0),
         spread_radius: px(2.0),
+        inset: false,
     }
 }
 
@@ -298,7 +299,7 @@ impl Render for PermissionPrompt {
         if std::mem::take(&mut self.focus_pending)
             && let Some(first) = self.buttons.get(autofocus_index(&options))
         {
-            window.focus(first);
+            window.focus(first, cx);
         }
 
         let header = text(11.0)
@@ -474,12 +475,12 @@ impl Render for PermissionPrompt {
             .text_size(px(13.0))
             .line_height(px(15.0))
             // Tab walks the buttons, as it does in a page.
-            .on_key_down(|event: &KeyDownEvent, window, _| {
+            .on_key_down(|event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "tab" {
                     if event.keystroke.modifiers.shift {
-                        window.focus_prev();
+                        window.focus_prev(cx);
                     } else {
-                        window.focus_next();
+                        window.focus_next(cx);
                     }
                 }
             })

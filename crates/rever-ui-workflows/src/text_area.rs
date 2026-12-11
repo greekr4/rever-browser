@@ -542,14 +542,6 @@ struct PrepaintState {
     selection: Vec<Bounds<Pixels>>,
 }
 
-impl IntoElement for TextAreaElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 /// The text to shape and its style: the placeholder, dimmed, while the field is empty.
 fn display(input: &TextArea, window: &Window) -> (SharedString, Vec<TextRun>, Pixels) {
     let style = window.text_style();
@@ -968,7 +960,7 @@ mod tests {
         });
         let area = host.read_with(cx, |host, _| host.area.clone());
         area.update_in(cx, |area, window, cx| {
-            window.focus(&area.focus_handle(cx));
+            window.focus(&area.focus_handle(cx), cx);
         });
         cx.run_until_parked();
         (area, cx)

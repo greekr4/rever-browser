@@ -1203,9 +1203,9 @@ impl RenderOnce for Markdown {
                             window.refresh();
                         }
                     })
-                    .on_mouse_down(MouseButton::Left, move |event, window, _cx| {
+                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                         if selection::mouse_down(owner, event) {
-                            focus_for_down.focus(window);
+                            focus_for_down.focus(window, cx);
                         } else {
                             window.refresh();
                         }

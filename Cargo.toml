@@ -4,10 +4,13 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.dependencies]
-# runtime_shaders: compile Metal shaders at startup instead of at build time, so a build
-# does not need Xcode's separately downloaded Metal toolchain. Every crate that uses GPUI
-# takes it from here, so GPUI is never built without the feature.
-gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+gpui = "0.3.0"
+# The macOS backend. GPUI 0.3 moved it out of gpui. The app takes it directly and not through
+# gpui_platform: its backends for other platforms pin crate versions Servo cannot share.
+# runtime_shaders: compile the Metal shaders at startup instead of at build time. A build then
+# does not need the Metal toolchain that Xcode downloads on its own.
+# font-kit: without it the macOS backend draws no text.
+gpui_platform_macos = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
 
 # Patched crates; scripts/apply-rust-patches.sh recreates vendor/ from patches/.
 [patch.crates-io]
@@ -33,11 +36,10 @@ servo-paint-api = { path = "vendor/servo-paint-api" }
 servo-paint = { path = "vendor/servo-paint" }
 # One freetype-sys version for both GPUI and Servo.
 zed-font-kit = { path = "vendor/zed-font-kit" }
-# Without log's serde key-value feature, which breaks Servo's CSS engine at compile time.
+# A press that moves before it is released is a drag and not a click on interactive text.
 gpui = { path = "vendor/gpui" }
-gpui_http_client = { path = "vendor/gpui_http_client" }
-gpui_sum_tree = { path = "vendor/gpui_sum_tree" }
-gpui_util = { path = "vendor/gpui_util" }
+# The Metal renderer also draws a BGRA surface (a Servo page) and not only YCbCr video.
+gpui_platform_apple = { path = "vendor/gpui_platform_apple" }
 
 # Unoptimized, the app stalls: the per-frame pixel conversion holds the main
 # thread, and Servo's layout and WebRender take whole frames to answer a scroll.
@@ -54,3 +56,11 @@ debug = "line-tables-only"
 # on the GPU each time: every page frame paid for it.
 debug-assertions = false
 overflow-checks = false
+
+# GPUI 0.3 records `debug_selector` only in a build with debug assertions. The view tests find
+# their elements through it. Its macros need the same setting or gpui misses a derive.
+[profile.dev.package.gpui]
+debug-assertions = true
+
+[profile.dev.package.gpui-macros]
+debug-assertions = true

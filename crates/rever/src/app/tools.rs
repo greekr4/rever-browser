@@ -578,7 +578,7 @@ impl Browser {
                     Err(_) => None,
                 };
                 if let Some(token) = token {
-                    let _ = tokens_entity.update(cx, |area, cx| {
+                    tokens_entity.update(cx, |area, cx| {
                         let mut text = area.text().to_owned();
                         if !text.is_empty() && !text.ends_with('\n') {
                             text.push('\n');

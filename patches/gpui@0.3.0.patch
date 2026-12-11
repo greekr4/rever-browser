@@ -1,0 +1,72 @@
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-11 11:00:32
++++ b/Cargo.toml	2026-12-11 11:03:04
+@@ -362,7 +362,9 @@
+ package = "gpui_http_client"
+ 
+ [dependencies.icu_segmenter]
+-version = "2.3.0"
++# rever patch: Servo pins icu_capi 2.1.2 through mozjs. Cargo allows one icu_collections 2.x
++# per graph. The one call here (LineSegmenter::new_for_non_complex_scripts) is in 2.1 too.
++version = "2.1.2"
+ features = ["compiled_data"]
+ default-features = false
+ 
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/src/elements/text.rs b/src/elements/text.rs
+--- a/src/elements/text.rs	2026-12-11 11:00:32
++++ b/src/elements/text.rs	2026-12-11 11:03:04
+@@ -1099,6 +1099,9 @@
+ #[derive(Default)]
+ pub struct InteractiveTextState {
+     mouse_down_index: Rc<Cell<Option<usize>>>,
++    // rever patch: where the press started. A release far from it was a
++    // drag, not a click, so the click listener must not fire.
++    mouse_down_position: Rc<Cell<Option<Point<Pixels>>>>,
+     hovered_index: Rc<Cell<Option<usize>>>,
+     active_tooltip: Rc<RefCell<Option<ActiveTooltip>>>,
+     long_press_tooltip_active: Rc<Cell<bool>>,
+@@ -1251,14 +1254,26 @@
+ 
+                     let text_layout = text_layout.clone();
+                     let mouse_down = interactive_state.mouse_down_index.clone();
++                    let mouse_down_position = interactive_state.mouse_down_position.clone();
+                     if let Some(mouse_down_index) = mouse_down.get() {
+                         let hitbox = hitbox.clone();
+                         let clickable_ranges = mem::take(&mut self.clickable_ranges);
+                         window.on_mouse_event(
+                             move |event: &MouseUpEvent, phase, window: &mut Window, cx| {
+                                 if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+-                                    if let Ok(mouse_up_index) =
+-                                        text_layout.index_for_position(event.position)
++                                    // rever patch: a press that wandered was a
++                                    // drag. Leave the click unfired so text
++                                    // selection can own the gesture.
++                                    let dragged = mouse_down_position.get().is_some_and(|down| {
++                                        let delta = event.position - down;
++                                        delta.x > Pixels::from(4.0)
++                                            || delta.x < Pixels::from(-4.0)
++                                            || delta.y > Pixels::from(4.0)
++                                            || delta.y < Pixels::from(-4.0)
++                                    });
++                                    if !dragged
++                                        && let Ok(mouse_up_index) =
++                                            text_layout.index_for_position(event.position)
+                                     {
+                                         click_listener(
+                                             &clickable_ranges,
+@@ -1272,6 +1287,7 @@
+                                     }
+ 
+                                     mouse_down.take();
++                                    mouse_down_position.take();
+                                     window.refresh();
+                                 }
+                             },
+@@ -1285,6 +1301,7 @@
+                                     text_layout.index_for_position(event.position)
+                             {
+                                 mouse_down.set(Some(mouse_down_index));
++                                mouse_down_position.set(Some(event.position));
+                                 window.refresh();
+                             }
+                         });

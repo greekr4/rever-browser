@@ -1105,7 +1105,7 @@ impl Render for RepeaterPanel {
                             // still shrink, so in a row that got narrower the response
                             // keeps its least width.
                             .when_some(request_width, |pane, width| {
-                                pane.flex_none().flex_shrink().flex_basis(px(width))
+                                pane.flex_none().flex_shrink_1().flex_basis(px(width))
                             })
                             .child(handle),
                     )
@@ -1769,7 +1769,7 @@ mod tests {
         // The whole label is laid out, not cut to the room it has.
         assert!(text.size.width > room.size.width, "{text:?} in {room:?}");
         // The line has one way to go, so a plain wheel moves it too.
-        stage.cx.simulate_event(gpui::ScrollWheelEvent {
+        stage.cx.simulate_event(gpui::ScrollEvent {
             position: room.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-20.0))),
             ..Default::default()

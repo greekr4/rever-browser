@@ -87,8 +87,8 @@ impl TextArea {
         cx.notify();
     }
 
-    pub fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus_handle);
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus_handle, cx);
     }
 
     fn submit(&mut self, _: &kit::Submit, _: &mut Window, cx: &mut Context<Self>) {
@@ -489,14 +489,6 @@ struct PrepaintState {
     scroll_x: Pixels,
 }
 
-impl IntoElement for TextElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for TextElement {
     type RequestLayoutState = ();
     type PrepaintState = PrepaintState;
@@ -700,7 +692,7 @@ impl Element for TextElement {
             for (row, line) in lines.iter().enumerate() {
                 let at = point(origin.x, origin.y + line_height * row as f32);
                 // A line that fails to paint is skipped: there is nothing to recover.
-                let _ = line.paint(at, line_height, window, cx);
+                let _ = line.paint(at, line_height, gpui::TextAlign::Left, None, window, cx);
             }
             if let Some(cursor) = cursor {
                 window.paint_quad(cursor);
@@ -997,7 +989,7 @@ mod tests {
         cx.update(kit::bind_keys);
         cx.add_window_view(|window, cx| {
             let area = TextArea::new("placeholder", 6, cx);
-            area.focus(window);
+            area.focus(window, cx);
             area
         })
     }

@@ -720,8 +720,10 @@ impl Engine {
     /// reading it back and uploading it again took a third of the main thread on a page
     /// that animates.
     #[cfg(target_os = "macos")]
-    pub fn frame_surface(&self, id: TabId) -> Option<core_video::pixel_buffer::CVPixelBuffer> {
-        use core_foundation::base::TCFType as _;
+    pub fn frame_surface(
+        &self,
+        id: TabId,
+    ) -> Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>> {
         let page = self.page(id)?;
         page.webview.paint();
         page.context.present();
@@ -731,11 +733,11 @@ impl Engine {
         // SAFETY: the IOSurface is retained by `native` for the call; the pixel buffer
         // retains it from then on.
         let status = unsafe {
-            core_video::pixel_buffer_io_surface::CVPixelBufferCreateWithIOSurface(
-                std::ptr::null(),
-                objc2_core_foundation::CFRetained::as_ptr(&native.0).as_ptr() as _,
-                std::ptr::null(),
-                &mut buffer,
+            objc2_core_video::CVPixelBufferCreateWithIOSurface(
+                None,
+                &native.0,
+                None,
+                std::ptr::NonNull::from(&mut buffer),
             )
         };
         let mut shown = page.shown.borrow_mut();
@@ -745,11 +747,10 @@ impl Engine {
                 page.context.recycle_presented(old);
             }
         }
-        (status == core_video::r#return::kCVReturnSuccess)
-            // SAFETY: a pixel buffer the call created, owned from here on.
-            .then(|| unsafe {
-                core_video::pixel_buffer::CVPixelBuffer::wrap_under_create_rule(buffer)
-            })
+        let buffer = std::ptr::NonNull::new(buffer)
+            .filter(|_| status == objc2_core_video::kCVReturnSuccess)?;
+        // SAFETY: the call created this pixel buffer. It is owned from here on.
+        Some(unsafe { objc2_core_foundation::CFRetained::from_raw(buffer) })
     }
 
     /// The cookies sent to `url`, HTTP-only ones included.

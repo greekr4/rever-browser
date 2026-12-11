@@ -10,7 +10,7 @@
 
 use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, DragMoveEvent, FontWeight, Hsla,
-    MouseButton, MouseDownEvent, ScrollWheelEvent, div, prelude::*, px, relative, rgb,
+    MouseButton, MouseDownEvent, ScrollEvent, div, prelude::*, px, relative, rgb,
 };
 use std::time::Duration;
 
@@ -667,11 +667,11 @@ impl Browser {
                     // move) or back on (reaching the bottom). The scan pump then
                     // only pins while that latch is set, so it never fights a
                     // reader who scrolled up.
-                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, _| {
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, window, _| {
                         let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
                         this.redteam_log_stick = crate::app::stick_after_scroll(
                             this.redteam_log_scroll.offset().y.into(),
-                            this.redteam_log_scroll.max_offset().height.into(),
+                            this.redteam_log_scroll.max_offset().y.into(),
                             dy,
                             this.redteam_log_stick,
                         );

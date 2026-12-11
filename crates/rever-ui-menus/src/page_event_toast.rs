@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, Context, Corner, Window, anchored, deferred, div, point,
+    Anchor, Animation, AnimationExt, App, Context, Window, anchored, deferred, div, point,
     prelude::*, px, rgba,
 };
 use rever_ui_kit::i18n::Lang;
@@ -248,7 +248,7 @@ impl Render for PageEventToast {
         root.child(
             deferred(
                 anchored()
-                    .anchor(Corner::BottomRight)
+                    .anchor(Anchor::BottomRight)
                     .position(point(viewport.width - px(16.0), viewport.height - px(44.0)))
                     .child(stack),
             )

@@ -7,5 +7,6 @@ description = "Shared GPUI building blocks for rever's interface: theme, icons, 
 
 [dependencies]
 gpui = { workspace = true }
+gpui_platform_macos = { workspace = true }
 unicode-segmentation = "1"
 sys-locale = "0.3"

@@ -308,7 +308,7 @@ impl Preview {
                         return;
                     };
                     next += 1;
-                    let _ = notices_loop.update(cx, |toast, cx| toast.page_event(event, cx));
+                    notices_loop.update(cx, |toast, cx| toast.page_event(event, cx));
                 }
             };
             push(4, cx);
@@ -318,7 +318,7 @@ impl Preview {
                     selector: Some("#picked".into()),
                     reference: None,
                 };
-                let _ = copy_loop.update(cx, |toast, cx| toast.element_copied(&payload, cx));
+                copy_loop.update(cx, |toast, cx| toast.element_copied(&payload, cx));
                 cx.background_executor()
                     .timer(Duration::from_millis(1700))
                     .await;

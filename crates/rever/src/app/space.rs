@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, RenderImage, Window};
+use gpui::{App, Context, RenderImage, Window};
 use image::Frame;
 
 use rever_ui_state::spaces as space_rules;
@@ -96,7 +96,7 @@ impl Browser {
             return self.leave_spaces(self.space, window, cx);
         }
         self.spaces_open = true;
-        window.focus(&self.spaces_focus);
+        window.focus(&self.spaces_focus, cx);
         self.capture_spaces(window);
         // The page shrinks into its tile.
         self.spaces_zoom = Some((Instant::now(), self.space, true));
@@ -114,7 +114,7 @@ impl Browser {
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(SPACES_ZOOM).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.close_spaces(window);
+                this.close_spaces(window, cx);
                 this.enter_space(space, window, cx);
             });
         })
@@ -123,14 +123,14 @@ impl Browser {
     }
 
     /// Take the grid view away at once.
-    pub fn close_spaces(&mut self, window: &mut Window) {
+    pub fn close_spaces(&mut self, window: &mut Window, cx: &mut App) {
         self.spaces_open = false;
         self.spaces_zoom = None;
         // The pictures are a page's worth of pixels each: gone with the view.
         for (_, shot) in self.space_shots.drain(..) {
             let _ = window.drop_image(shot);
         }
-        window.focus(&self.page_focus);
+        window.focus(&self.page_focus, cx);
     }
 
     /// Take a picture of each space's page for the grid view. A sleeping page has
