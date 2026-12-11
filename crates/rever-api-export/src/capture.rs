@@ -186,7 +186,7 @@ mod tests {
         #[test]
         fn a_site_file_loads_as_its_one_site_without_calls() {
             let scratch = Scratch::new("capture-site-file");
-            let capture = Capture::load(&site_file(&scratch.path())).expect("reads the site file");
+            let capture = Capture::load(&site_file(scratch.path())).expect("reads the site file");
             assert_eq!(
                 (
                     origins(&capture),
