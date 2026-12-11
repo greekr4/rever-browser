@@ -129,6 +129,15 @@ impl Tool for RedteamStart {
                     "start": {
                         "description": "Run the full pipeline immediately without the user click. Honoured only for loopback targets (localhost/127.x/::1); ignored otherwise.",
                         "type": "boolean"
+                    },
+                    "purpose": {
+                        "description": "redteam = find vulnerabilities (default); api = map the API the pages call (API Scan)",
+                        "type": "string",
+                        "enum": ["redteam", "api"]
+                    },
+                    "explore": {
+                        "description": "API Scan only: let model workers click, type and submit on each page to reach APIs that fire only on interaction. Honoured only for loopback and lab targets.",
+                        "type": "boolean"
                     }
                 }),
                 &["url"],
@@ -148,13 +157,19 @@ impl Tool for RedteamStart {
             let start = args.get("start").and_then(Value::as_bool) == Some(true);
             let autostart = start && is_loopback_host(url);
             let intensity = text(&args, "intensity").unwrap_or("readonly");
-            let payload = json!({
+            let mut payload = json!({
                 "url": url,
                 // As an integer: JSON.stringify prints 5.0 as 5.
                 "pages": args.get("pages").and_then(Value::as_f64).map_or(20, |n| n as i64),
                 "intensity": intensity,
                 "autostart": autostart,
             });
+            // Sent only when given, so a plain call keeps the dialog's own choices.
+            for key in ["purpose", "explore"] {
+                if let Some(value) = args.get(key) {
+                    payload[key] = value.clone();
+                }
+            }
             // autostart opens the target tab and waits for its webview to attach
             // (up to 10s) before returning, so allow more than the 8s default.
             let timeout_ms = if autostart { 15000 } else { 8000 };
@@ -299,6 +314,22 @@ mod tests {
             );
             assert_eq!(seen.lock().unwrap()[0].1["autostart"], true, "{url}");
         }
+    }
+
+    #[tokio::test]
+    async fn forwards_purpose_and_explore_only_when_given() {
+        let (ctx, seen) = listening(Ok(json!({ "phase": "running" })));
+        let args = json!({ "url": "http://127.0.0.1:8120/", "start": true, "purpose": "api", "explore": true });
+        let (is_error, _) = run(&ctx, args).await;
+        assert!(!is_error);
+        let sent = seen.lock().unwrap()[0].1.clone();
+        assert_eq!(sent["purpose"], "api");
+        assert_eq!(sent["explore"], true);
+
+        let (ctx, seen) = listening(Ok(json!({})));
+        run(&ctx, json!({ "url": "http://127.0.0.1:8120/" })).await;
+        let sent = seen.lock().unwrap()[0].1.clone();
+        assert!(sent.get("purpose").is_none() && sent.get("explore").is_none());
     }
 
     #[tokio::test]
