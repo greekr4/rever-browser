@@ -1,6 +1,7 @@
 //! Port of `src/shared/cli-spec.ts` — captured calls become a site CLI. Algorithms follow
 //! Hybirdss/Hycli (Apache-2.0) src/capture/mod.rs and src/policy.rs: cluster a recording,
-//! template dynamic path segments, drop static assets and secret field names,
+//! template dynamic path segments, drop static assets, and keep the name of a
+//! secret field but never its value,
 //! and classify effect without trusting a caller-supplied label.
 //! The fork greekr4/Hycli matched that upstream at the time of the port.
 //! Values, cookies, and machine paths are not stored.
@@ -730,13 +731,15 @@ fn add_fields<K: AsRef<str>, V: AsRef<str>>(
 }
 
 /// Adds each field `target` lacks at the kind given. A field it has keeps its kind.
+/// A field with a secret name stays a flag too: a client cannot sign in without a
+/// password. Only the name is kept; no capture ever fills its value.
 fn add_kinds<K: AsRef<str>>(
     target: &mut Record<CliParamKind>,
     fields: impl IntoIterator<Item = (K, CliParamKind)>,
 ) {
     for (key, kind) in fields {
         let key = key.as_ref();
-        if key.is_empty() || secret_field(key) || target.contains_key(key) {
+        if key.is_empty() || target.contains_key(key) {
             continue;
         }
         target.insert(key.to_owned(), kind);
@@ -1899,7 +1902,7 @@ mod tests {
     }
 
     #[test]
-    fn q_and_json_title_become_flags_and_csrf_token_and_authorization_drop() {
+    fn q_and_json_title_become_flags_and_secret_body_fields_keep_their_name_without_a_value() {
         let data = compile(&[CapturedCall {
             resource_type: Some("Fetch".to_owned()),
             status: Some(201),
@@ -1921,18 +1924,76 @@ mod tests {
         let json = json_fields(command).expect("json body");
         assert_eq!(json.get("title"), flag);
         assert_eq!(json.get("pass"), flag);
-        assert_eq!(json.get("csrf_token"), None);
-        assert_eq!(json.get("authorization"), None);
+        // The names stay, or a client could not send the call. The values never do.
+        assert_eq!(json.get("csrf_token"), flag);
+        assert_eq!(json.get("authorization"), flag);
         assert_eq!(command.session_headers, ["x-csrf-token"]);
         let exported = export_curl(&data);
         assert!(exported.contains("$title"));
         assert!(exported.contains("$pass"));
+        assert!(exported.contains("$csrf_token"));
         assert!(!exported.contains("hunter2"));
         assert!(!exported.contains("secret-value"));
         assert!(!exported.contains("Cookie"));
         let saved = serde_json::to_string(&data).expect("serializes");
         assert!(!saved.contains("hunter2"));
         assert!(!saved.contains("secret-value"));
+    }
+
+    #[test]
+    fn a_login_body_keeps_its_password_as_a_flag_that_no_capture_fills() {
+        let body = r#"{"email":"ada@example.test","password":"hunter2"}"#;
+        let data = compile(&[post("post", "https://shop.example/api/login", body)]);
+        let command = &data.commands[0];
+        // Without the field a client cannot sign in, so its name stays a flag.
+        assert_eq!(
+            json_fields(command).expect("json body").get("password"),
+            Some(&optional(CliParamKind::String))
+        );
+        let filled = captured_flag_values(
+            command,
+            &[CapturedFlagSource {
+                url: "https://shop.example/api/login".to_owned(),
+                request_post_data: Some(body.to_owned()),
+                request_headers: None,
+            }],
+        );
+        assert_eq!(
+            filled
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+            [("email", "ada@example.test")]
+        );
+        assert!(
+            !serde_json::to_string(&data)
+                .expect("serializes")
+                .contains("hunter2")
+        );
+    }
+
+    #[test]
+    fn a_query_field_with_a_secret_name_stays_a_flag() {
+        let data = compile(&[call(
+            "get",
+            "https://shop.example/api/verify?email=ada@example.test&token=t0ken-value",
+        )]);
+        let command = &data.commands[0];
+        let flag = Some(&optional(CliParamKind::String));
+        assert_eq!(
+            (command.query.get("email"), command.query.get("token")),
+            (flag, flag)
+        );
+        let filled = captured_flag_values(
+            command,
+            &[CapturedFlagSource {
+                url: "https://shop.example/api/verify?email=ada@example.test&token=t0ken-value"
+                    .to_owned(),
+                request_post_data: None,
+                request_headers: None,
+            }],
+        );
+        assert_eq!(filled.get("token"), None);
     }
 
     #[test]
