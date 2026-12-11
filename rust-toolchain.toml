@@ -1,0 +1,6 @@
+# gpui 0.3 needs Rust 1.100 for `cfg_select!` and `std::hint::cold_path`. Run
+# `rustup toolchain install` in the repo once to install it.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
