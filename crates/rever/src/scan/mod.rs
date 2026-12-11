@@ -19,7 +19,7 @@ use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
 use rever_tool_profile::risky_tools::own_cli_calls;
 use rever_tools_api::tool::ToolDef;
-use rever_tools_browser::explore_ledger::{PageClaim, page_key as shape_of};
+use rever_tools_browser::explore_ledger::{PageClaim, PageState, page_key as shape_of};
 use rever_tools_browser::explore_share::ExploreShare;
 use rever_tools_redteam::findings::MachineFinding;
 use rever_ui_kit::i18n::Lang;
@@ -661,6 +661,9 @@ pub struct ScanRun {
     collecting: std::collections::HashSet<usize>,
     /// Pages an exploring scan queued so far. It stops at `pages`.
     explore_queued: usize,
+    /// Pages skipped because a worker that pressed its way there held them. One
+    /// that worker only passed through goes back in the queue when it ends.
+    passed: Vec<String>,
     /// What the explore bookkeeping asks of the app, handed over on the next pump.
     explore_actions: Vec<ScanAction>,
 }
@@ -735,6 +738,7 @@ impl ScanRun {
             awaiting_tab: std::collections::HashSet::new(),
             collecting: std::collections::HashSet::new(),
             explore_queued: 0,
+            passed: Vec::new(),
             explore_actions: Vec::new(),
         }
     }
@@ -889,6 +893,21 @@ impl ScanRun {
         }
     }
 
+    /// Put back in the queue the pages skipped for a worker that only passed
+    /// through them, now that they wait again (`waiting`, page keys).
+    fn queue_passed(&mut self, waiting: &[String]) {
+        let (back, kept): (Vec<String>, Vec<String>) = std::mem::take(&mut self.passed)
+            .into_iter()
+            .partition(|url| shape_of(url).is_some_and(|shape| waiting.contains(&shape)));
+        self.passed = kept;
+        for url in back {
+            // Its old tab went to another page meanwhile.
+            self.tab_of.remove(&url);
+            self.mark_tile(&url, TabStatus::Opening, 0);
+            self.queue.push_back(Job::new(url));
+        }
+    }
+
     fn is_loading(&self, url: &str) -> bool {
         self.loading.values().any(|loading| loading == url)
     }
@@ -980,17 +999,51 @@ impl ScanRun {
                     }
                 }
             }
+            None if self.is_loading(url) => {
+                // The scan tab that was to load the page is gone (closed, or moved
+                // by a tab closing before it): no page goes there again. The page
+                // waits for another tab.
+                let lost: Vec<usize> = self
+                    .loading
+                    .iter()
+                    .filter(|(_, loading)| *loading == url)
+                    .map(|(&slot, _)| slot)
+                    .collect();
+                self.loading.retain(|_, loading| loading != url);
+                self.slots.retain(|slot| !lost.contains(slot));
+                self.unanswered("load tab", Some(format!("{url}: the scan tab is gone")));
+                self.drop_pages_without_a_tab();
+            }
             None => {
                 self.queue.retain(|job| job.url != url);
                 self.loading.retain(|_, loading| loading != url);
                 self.mark_tile(url, TabStatus::Failed, 0);
                 self.unanswered("open tab", Some(format!("{url}: the tab was not opened")));
+                self.drop_pages_without_a_tab();
                 // Without the target's tab an API scan has no page to read links from.
                 if self.phase == Phase::ApiDiscover {
                     self.end_why = Some("the target's tab did not open".to_owned());
                     self.start_report();
                 }
             }
+        }
+    }
+
+    /// With every scan tab gone and none opening, a page that has no tab will never
+    /// get one: drop it, so the scan can end.
+    fn drop_pages_without_a_tab(&mut self) {
+        if !self.explore || !self.slots.is_empty() || !self.awaiting_tab.is_empty() {
+            return;
+        }
+        let dropped: Vec<String> = self
+            .queue
+            .iter()
+            .filter(|job| !self.tab_of.contains_key(&job.url))
+            .map(|job| job.url.clone())
+            .collect();
+        self.queue.retain(|job| !dropped.contains(&job.url));
+        for url in &dropped {
+            self.mark_tile(url, TabStatus::Failed, 0);
         }
     }
 
@@ -1408,7 +1461,7 @@ impl ScanRun {
                 .and_then(|url| self.tab_of.get(url))
                 .copied()
         {
-            self.share.with(|ledger| ledger.claim_page(&shape, tab));
+            self.share.claim_page(tab, &shape);
         }
         let left = landed
             .and_then(scope_key)
@@ -1809,6 +1862,11 @@ impl ScanRun {
                     if let Some(shape) = shape_of(url) {
                         self.share.with(|ledger| ledger.finish_page(&shape, tab));
                     }
+                    let waiting = self
+                        .share
+                        .with(|ledger| ledger.release_pages(tab))
+                        .unwrap_or_default();
+                    self.queue_passed(&waiting);
                     // The page's links grow the queue before the tab takes another page.
                     // Without a running share the queue cannot grow, so nothing is read.
                     if !self.stop && self.share.active() && self.collecting.insert(tab) {
@@ -1857,10 +1915,12 @@ impl ScanRun {
             let tab = self.tab_of.get(url).copied();
             if self.explore
                 && let (Some(shape), Some(tab)) = (shape_of(url), tab)
-                && let Some(PageClaim::Taken(state)) =
-                    self.share.with(|ledger| ledger.claim_page(&shape, tab))
+                && let Some(PageClaim::Taken(state)) = self.share.claim_page(tab, &shape)
             {
                 // A press took another worker here first: the page is its.
+                if matches!(state, PageState::Exploring(_)) {
+                    self.passed.push(url.clone());
+                }
                 self.log(
                     LineKind::Phase,
                     format!("Skipped {url}: another worker has the page ({state:?})"),
@@ -2034,12 +2094,16 @@ impl ScanRun {
 
     /// [`ScanRun::enter_api_workers`] for an exploring scan.
     fn enter_explore(&mut self, actions: &mut Vec<ScanAction>) {
-        let pages: Vec<String> = self.links.clone();
-        for url in &pages {
-            if let Some(shape) = shape_of(url) {
-                self.share.with(|ledger| ledger.add_page(&shape));
+        let mut pages: Vec<String> = Vec::new();
+        for url in self.links.clone() {
+            // A page shape the ledger knows already is explored once.
+            if let Some(shape) = shape_of(&url)
+                && self.share.with(|ledger| ledger.add_page(&shape)) == Some(false)
+            {
+                continue;
             }
             self.queue_page(url.clone());
+            pages.push(url);
         }
         // The target has its tab. The next pages get one each up to the pool's size.
         for url in pages.iter().skip(1).take(EXPLORE_PARALLEL - 1) {
@@ -5363,6 +5427,162 @@ mod api_scan_tests {
             scan.links_collected(0, "");
             pump(&mut scan, &mut spawned);
             assert_eq!((waiting, &scan.phase), (true, &Phase::Report));
+        }
+
+        /// A sharing scan whose target worker (tab 0) pressed its way to page 1 while
+        /// page 1 waited in its own tab (1), which then skipped it.
+        fn passed_through_page_one() -> ScanRun {
+            let mut scan = sharing(8);
+            scan.set_links(&links(&[lab_page(1)]));
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            let mut turn = live_turn(LAB);
+            scan.apply_events(&mut turn, action("browser_click", &lab_page(1)));
+            scan.tab_opened(&lab_page(1), Some(1));
+            scan.queue.retain(|job| job.url != LAB);
+            pump(&mut scan, &mut spawned);
+            turn.done = true;
+            scan.pool.push(turn);
+            scan
+        }
+
+        fn page_state(
+            scan: &ScanRun,
+            url: &str,
+        ) -> Option<rever_tools_browser::explore_ledger::PageState> {
+            scan.share
+                .with(|ledger| ledger.page(&shape(url)))
+                .flatten()
+        }
+
+        #[test]
+        fn a_page_a_worker_only_passed_through_waits_again_when_it_ends() {
+            use rever_tools_browser::explore_ledger::PageState;
+            let mut scan = passed_through_page_one();
+            let mut spawned = 0;
+            let next = pump(&mut scan, &mut spawned);
+            assert_eq!(
+                (
+                    page_state(&scan, &lab_page(1)),
+                    next.contains(&ScanAction::LoadInTab(1, lab_page(1)))
+                ),
+                (Some(PageState::Waiting), true)
+            );
+        }
+
+        #[test]
+        fn a_page_a_worker_pressed_on_while_passing_is_done_when_it_ends() {
+            use rever_tools_browser::explore_ledger::{Outcome, PageState};
+            let mut scan = passed_through_page_one();
+            let page = shape(&lab_page(1));
+            scan.share.with(|ledger| {
+                ledger.claim_action(&page, "button \"Go\"", 0, Instant::now());
+                ledger.record_action(&page, "button \"Go\"", 0, Outcome::Pressed, &[]);
+            });
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            assert_eq!(
+                (page_state(&scan, &lab_page(1)), queued(&scan)),
+                (Some(PageState::Done(0)), Vec::<String>::new())
+            );
+        }
+
+        #[test]
+        fn the_first_queue_takes_each_page_shape_once() {
+            let mut scan = sharing(8);
+            scan.set_links(&links(&[format!("{LAB}item/1"), format!("{LAB}item/2")]));
+            let mut spawned = 0;
+            let opened = pump(&mut scan, &mut spawned);
+            assert_eq!(
+                (queued(&scan), opened),
+                (
+                    vec![LAB.to_owned(), format!("{LAB}item/1")],
+                    vec![ScanAction::OpenTab(format!("{LAB}item/1"))]
+                )
+            );
+        }
+
+        /// A sharing scan whose target worker ended and whose tab 0 is loading page 2,
+        /// with page 3 behind it and page 1's tab still opening.
+        fn loading_page_two() -> ScanRun {
+            let mut scan = sharing(8);
+            scan.set_links(&links(&[lab_page(1)]));
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.queue.retain(|job| job.url != LAB);
+            let mut turn = live_turn(LAB);
+            turn.done = true;
+            scan.pool.push(turn);
+            pump(&mut scan, &mut spawned);
+            scan.links_collected(0, &links(&[lab_page(2), lab_page(3)]));
+            pump(&mut scan, &mut spawned);
+            scan
+        }
+
+        #[test]
+        fn a_tab_that_could_not_load_a_page_takes_no_more_pages() {
+            let mut scan = loading_page_two();
+            scan.tab_opened(&lab_page(2), None);
+            let mut spawned = 0;
+            let next = pump(&mut scan, &mut spawned);
+            assert_eq!(
+                (next, queued(&scan)),
+                (Vec::new(), vec![lab_page(1), lab_page(2), lab_page(3)])
+            );
+        }
+
+        #[test]
+        fn when_every_scan_tab_is_gone_the_pages_left_are_dropped() {
+            let mut scan = loading_page_two();
+            scan.tab_opened(&lab_page(1), None);
+            scan.tab_opened(&lab_page(2), None);
+            assert_eq!(queued(&scan), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_stop_while_a_page_loads_goes_to_the_report() {
+            let mut scan = loading_page_two();
+            scan.stop();
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            assert_eq!(scan.phase, Phase::Report);
+        }
+
+        #[test]
+        fn a_stop_while_links_are_read_goes_to_the_report_and_queues_nothing() {
+            let mut scan = sharing(8);
+            scan.set_links("");
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.collecting.insert(0);
+            scan.stop();
+            pump(&mut scan, &mut spawned);
+            scan.links_collected(0, &links(&[lab_page(5)]));
+            assert_eq!(
+                (&scan.phase, queued(&scan).contains(&lab_page(5))),
+                (&Phase::Report, false)
+            );
+        }
+
+        #[test]
+        fn page_claims_are_written_as_claim_events() {
+            use rever_tools_browser::explore_share::ClaimEvent;
+            let mut scan = sharing(8);
+            scan.set_links("");
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            let mut turn = live_turn(LAB);
+            scan.apply_events(&mut turn, action("browser_click", &lab_page(4)));
+            assert_eq!(
+                scan.share.take_events(),
+                [ClaimEvent {
+                    tab: 0,
+                    kind: "page",
+                    key: shape(&lab_page(4)),
+                    result: "won",
+                    by: None,
+                }]
+            );
         }
 
         #[test]

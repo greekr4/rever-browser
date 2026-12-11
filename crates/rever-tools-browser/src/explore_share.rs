@@ -12,7 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
-use crate::explore_ledger::{ActionClaim, ExploreLedger, Outcome, Worker, action_key, page_key};
+use crate::explore_ledger::{
+    ActionClaim, ExploreLedger, Outcome, PageClaim, PageState, Worker, action_key, page_key,
+};
 
 /// Claim events kept between two [`ExploreShare::take_events`]. The scan drains them
 /// on every pump, so the cap is only reached when the app stalls.
@@ -23,10 +25,11 @@ const EVENT_CAP: usize = 1_000;
 pub struct ClaimEvent {
     /// The tab that asked.
     pub tab: Worker,
-    /// `action` for now. Pages come with the frontier.
+    /// `action` for a press, `page` for taking a page.
     pub kind: &'static str,
     pub key: String,
-    /// `won`, `pressing`, `done`, `untracked` or `released`.
+    /// `won`, `pressing`, `done`, `untracked` or `released` for an action.
+    /// `won`, `exploring`, `done` or `full` for a page.
     pub result: &'static str,
     /// The tab that held it, when another did.
     pub by: Option<Worker>,
@@ -50,11 +53,18 @@ struct Shared {
 }
 
 impl Shared {
-    fn note(&mut self, tab: Worker, key: String, result: &'static str, by: Option<Worker>) {
+    fn note(
+        &mut self,
+        tab: Worker,
+        kind: &'static str,
+        key: String,
+        result: &'static str,
+        by: Option<Worker>,
+    ) {
         if self.events.len() < EVENT_CAP {
             self.events.push(ClaimEvent {
                 tab,
-                kind: "action",
+                kind,
                 key,
                 result,
                 by,
@@ -109,6 +119,24 @@ impl ExploreShare {
             .as_mut()
             .map(|shared| std::mem::take(&mut shared.events))
             .unwrap_or_default()
+    }
+
+    /// Take the page `page` ([`page_key`]) for the tab, as
+    /// [`ExploreLedger::claim_page`] does, and keep the decision as a `page` event.
+    /// `None` while stopped.
+    pub fn claim_page(&self, tab: Worker, page: &str) -> Option<PageClaim> {
+        let mut guard = self.lock();
+        let shared = guard.as_mut()?;
+        let claim = shared.ledger.claim_page(page, tab);
+        let (result, by) = match claim {
+            PageClaim::Won => ("won", None),
+            PageClaim::Taken(PageState::Exploring(by)) => ("exploring", Some(by)),
+            PageClaim::Taken(PageState::Done(by)) => ("done", Some(by)),
+            PageClaim::Taken(PageState::Waiting) => ("waiting", None),
+            PageClaim::Full => ("full", None),
+        };
+        shared.note(tab, "page", page.to_owned(), result, by);
+        Some(claim)
     }
 
     /// Run `f` on the ledger. `None` while stopped.
@@ -187,7 +215,7 @@ impl ExploreShare {
             ActionClaim::Done { by, .. } => ("done", Some(*by)),
             ActionClaim::Untracked => ("untracked", None),
         };
-        shared.note(tab, action_key(&held.page, &held.label), result, by);
+        shared.note(tab, "action", action_key(&held.page, &held.label), result, by);
         Some((held, claim))
     }
 
@@ -197,6 +225,7 @@ impl ExploreShare {
             shared.ledger.release_action(&held.page, &held.label, tab);
             shared.note(
                 tab,
+                "action",
                 action_key(&held.page, &held.label),
                 "released",
                 None,

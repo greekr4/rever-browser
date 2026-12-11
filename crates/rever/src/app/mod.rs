@@ -1249,6 +1249,9 @@ pub(crate) struct Browser {
     /// The same tabs by id and the windows its explore workers opened. A tab whose
     /// page moved on is closed by its id.
     pub scan_tab_ids: Vec<TabId>,
+    /// The tab the scan was told it has at each index, so a page an explore worker's
+    /// tab takes next is loaded only while that tab is still at that index.
+    pub scan_slot_ids: std::collections::HashMap<usize, TabId>,
     /// Dialog width; the bottom-right corner drags it. The height follows the content.
     pub redteam_w: f32,
     /// While the corner is dragged: (pointer x, width) at start.
@@ -2343,6 +2346,7 @@ impl Browser {
             scan: None,
             scan_tabs: Vec::new(),
             scan_tab_ids: Vec::new(),
+            scan_slot_ids: std::collections::HashMap::new(),
             redteam_w: 720.0,
             redteam_size_drag: None,
             select: None,
