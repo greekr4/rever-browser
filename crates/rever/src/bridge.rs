@@ -17,12 +17,18 @@ use servo_base::id::BrowsingContextId;
 
 type Answer<T> = oneshot::Sender<Result<T, String>>;
 
+/// What [`Command::NavigateTab`] answers when its tab is closed.
+pub const TAB_GONE: &str = "the tab is closed";
+
 /// One request from a tool, answered on the main thread.
 pub enum Command {
     // The leading `Option<usize>` is a target tab index (None = the active tab);
     // `for_tab` sets it so a tool can act on a background tab.
     Page(Option<usize>, Answer<PageInfo>),
     Navigate(Option<usize>, String, Answer<()>),
+    /// Load a URL in the tab with this id, and only there: a tab that closed
+    /// answers [`TAB_GONE`].
+    NavigateTab(crate::engine::TabId, String, Answer<()>),
     Back(Answer<()>),
     Forward(Answer<()>),
     Reload(Answer<()>),

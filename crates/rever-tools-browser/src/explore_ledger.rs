@@ -204,8 +204,8 @@ pub struct ExploreLedger {
     /// For a label pressed with a result: the first page it was pressed on. Bounded
     /// by the actions, so by their caps.
     pressed_on: HashMap<String, String>,
-    /// The pages each worker recorded a press on.
-    worked: HashSet<(String, Worker)>,
+    /// The pages any worker recorded a press on.
+    worked: HashSet<String>,
 }
 
 impl ExploreLedger {
@@ -256,8 +256,8 @@ impl ExploreLedger {
         }
     }
 
-    /// The worker ended. Each page it still holds goes to done when it recorded a
-    /// press there and back to waiting when it only passed through, so another
+    /// The worker ended. Each page it still holds goes to done when any worker
+    /// recorded a press there and back to waiting when nobody did, so another
     /// worker explores it. Returns the pages that wait again.
     pub fn release_pages(&mut self, worker: Worker) -> Vec<String> {
         let mut waiting = Vec::new();
@@ -265,7 +265,7 @@ impl ExploreLedger {
             if *state != PageState::Exploring(worker) {
                 continue;
             }
-            if self.worked.contains(&(key.clone(), worker)) {
+            if self.worked.contains(key) {
                 *state = PageState::Done(worker);
             } else {
                 *state = PageState::Waiting;
@@ -371,7 +371,7 @@ impl ExploreLedger {
                 action.endpoints.push(endpoint.clone());
             }
         }
-        self.worked.insert((page.to_owned(), worker));
+        self.worked.insert(page.to_owned());
         if outcome == Outcome::Pressed && !action.endpoints.is_empty() {
             self.pressed_on
                 .entry(label_key(label).into_owned())
@@ -652,6 +652,19 @@ mod tests {
                 outcome: Outcome::Pressed,
                 endpoints: endpoints(1),
             }
+        );
+    }
+
+    #[test]
+    fn a_page_another_worker_pressed_on_is_done_when_its_holder_ends() {
+        let mut ledger = ExploreLedger::new();
+        let page = "http://h:80/a";
+        ledger.claim_page(page, 1);
+        ledger.claim_action(page, "button \"Go\"", 2, Instant::now());
+        ledger.record_action(page, "button \"Go\"", 2, Outcome::Pressed, &[]);
+        assert_eq!(
+            (ledger.release_pages(1), ledger.page(page)),
+            (Vec::<String>::new(), Some(PageState::Done(1)))
         );
     }
 
