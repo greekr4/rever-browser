@@ -1233,6 +1233,9 @@ pub(crate) struct Browser {
     /// The next API scan explores its pages with model workers. Always on: only an
     /// agent's `explore: false` turns it off, for one scan.
     pub scan_explore: bool,
+    /// The user said yes to exploring a public target for the next API scan only.
+    /// Starting a scan takes it back to no, so it is never kept.
+    pub scan_public_yes: bool,
     /// The API scan's export carries the user's sign-in (`secrets.json`).
     pub scan_sign_in: bool,
     /// What the last export of the API scan did, shown under its buttons.
@@ -2376,6 +2379,7 @@ impl Browser {
             redteam_purpose: crate::scan::ScanPurpose::default(),
             scan_fence: None,
             scan_explore: true,
+            scan_public_yes: false,
             scan_sign_in: false,
             scan_export_notice: None,
             scan_mcp: None,

@@ -116,7 +116,7 @@ impl Outbox {
 pub static REDTEAM_SCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The only tools a scan's workers may call while it is set. An exploring API scan
-/// puts its seven page tools here: its workers run without `REDTEAM_SCAN` and the
+/// puts its page tools here: its workers run without `REDTEAM_SCAN` and the
 /// probe tools would otherwise pass as not risky. A call outside the list asks for
 /// permission and the scan refuses it. Chat turns do not run with a scan.
 pub static SCAN_TOOL_ALLOW: Mutex<Option<&'static [&'static str]>> = Mutex::new(None);

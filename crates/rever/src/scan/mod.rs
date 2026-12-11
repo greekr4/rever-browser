@@ -134,6 +134,16 @@ pub const EXPLORE_TOOLS: &[&str] = &[
     "list_requests",
     "list_endpoints",
 ];
+/// [`EXPLORE_TOOLS`] of a public target: without `list_requests`, which returns the
+/// URLs of every site in the capture and so of the user's other tabs.
+pub const EXPLORE_TOOLS_PUBLIC: &[&str] = &[
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_select_option",
+    "browser_navigate",
+    "list_endpoints",
+];
 /// The tools of [`EXPLORE_TOOLS`] that act on the page and count toward the cap.
 const EXPLORE_ACTIONS: &[&str] = &[
     "browser_click",
@@ -142,12 +152,18 @@ const EXPLORE_ACTIONS: &[&str] = &[
     "browser_navigate",
 ];
 
-/// Whether an API scan of `target` may explore its pages with model workers. Only a
-/// loopback or lab host for now: the fence passes their writes and a public host
-/// waits for its per-scan opt-in.
+/// Whether an API scan of `target` explores its pages with model workers without
+/// asking: a loopback or lab host, whose writes the fence passes.
 pub fn can_explore(target: &str) -> bool {
     let address = rever_core::address::normalize_address(target);
     is_loopback_host(&address) || rever_scope::fence::is_lab_host(&address)
+}
+
+/// Whether an API scan of `target` may explore: [`can_explore`], or a public host
+/// ([`holds_write_fence`]) the user said yes to for this scan (`confirmed`). A
+/// private address or a local name stays closed either way.
+pub fn may_explore(target: &str, confirmed: bool) -> bool {
+    can_explore(target) || (confirmed && holds_write_fence(target))
 }
 
 /// What a scan is for. Both share the dialog, the phase machine and the tabs.
@@ -379,9 +395,9 @@ pub fn tool_cards(defs: &[ToolDef]) -> String {
     cards_of(SCAN_TOOLS, defs)
 }
 
-/// [`tool_cards`] for an explore worker: its seven tools only.
-pub fn explore_tool_cards(defs: &[ToolDef]) -> String {
-    cards_of(EXPLORE_TOOLS, defs)
+/// [`tool_cards`] for an explore worker: its `tools` only ([`ScanRun::explore_tools`]).
+pub fn explore_tool_cards(tools: &[&str], defs: &[ToolDef]) -> String {
+    cards_of(tools, defs)
 }
 
 fn cards_of(names: &[&str], defs: &[ToolDef]) -> String {
@@ -767,9 +783,21 @@ impl ScanRun {
     }
 
     /// Explore the pages with model workers. Only an API scan of a target that
-    /// [`can_explore`] takes it. Anything else stays without a model.
-    pub fn set_explore(&mut self, on: bool) {
-        self.explore = on && self.purpose == ScanPurpose::ApiScan && can_explore(&self.target);
+    /// [`may_explore`] takes it, a public one only when `confirmed`. Anything else
+    /// stays without a model.
+    pub fn set_explore(&mut self, on: bool, confirmed: bool) {
+        self.explore =
+            on && self.purpose == ScanPurpose::ApiScan && may_explore(&self.target, confirmed);
+    }
+
+    /// The tools an explore worker of this scan may call: six on a public target,
+    /// whose capture may hold the user's other sites, seven on a local one.
+    pub fn explore_tools(&self) -> &'static [&'static str] {
+        if self.holds_fence() {
+            EXPLORE_TOOLS_PUBLIC
+        } else {
+            EXPLORE_TOOLS
+        }
     }
 
     /// Whether the scan explores its pages with model workers.
@@ -1998,7 +2026,7 @@ impl ScanRun {
             } else if self.explore {
                 let site = scope_key(&self.target).unwrap_or_default();
                 (
-                    explore_prompt(tab.unwrap_or_default(), url, &site),
+                    explore_prompt(tab.unwrap_or_default(), url, &site, self.explore_tools()),
                     Some(short_tag(url)),
                 )
             } else {
@@ -5249,7 +5277,7 @@ mod api_scan_tests {
         /// whose links were asked for.
         fn exploring(pages: u32) -> ScanRun {
             let mut scan = ScanRun::api_scan(LAB, pages);
-            scan.set_explore(true);
+            scan.set_explore(true, false);
             let mut spawned = 0;
             pump(&mut scan, &mut spawned);
             scan.tab_opened(LAB, Some(0));
@@ -5682,7 +5710,7 @@ mod api_scan_tests {
         #[test]
         fn a_public_target_is_not_explored() {
             let mut scan = ScanRun::api_scan(TARGET, 8);
-            scan.set_explore(true);
+            scan.set_explore(true, false);
             let mut spawned = 0;
             pump(&mut scan, &mut spawned);
             scan.tab_opened(TARGET, Some(0));
@@ -5692,6 +5720,82 @@ mod api_scan_tests {
             scan.tab_opened("https://shop.example.test/cart", Some(1));
             pump(&mut scan, &mut spawned);
             assert_eq!((scan.explores(), scan.queue.len(), spawned), (false, 0, 0));
+        }
+
+        /// An API scan of the public `TARGET` that the user said yes to, its target
+        /// tab open at index 0 and its links asked for.
+        fn confirmed_public(pages: u32) -> ScanRun {
+            let mut scan = ScanRun::api_scan(TARGET, pages);
+            scan.set_explore(true, true);
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(TARGET, Some(0));
+            pump(&mut scan, &mut spawned);
+            scan
+        }
+
+        #[test]
+        fn a_confirmed_public_target_is_explored() {
+            let mut scan = confirmed_public(8);
+            scan.set_links(r#"["https://shop.example.test/cart"]"#);
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            assert_eq!((scan.explores(), scan.queue.len()), (true, 2));
+        }
+
+        #[test]
+        fn a_yes_does_not_open_a_private_or_local_target() {
+            for target in [
+                "http://192.168.0.5/",
+                "http://10.1.2.3:8080/",
+                "http://printer.local/",
+                "http://intranet/",
+            ] {
+                let mut scan = ScanRun::api_scan(target, 8);
+                scan.set_explore(true, true);
+                assert!(!scan.explores(), "{target}");
+            }
+        }
+
+        #[test]
+        fn a_yes_without_explore_does_not_explore() {
+            let mut scan = ScanRun::api_scan(TARGET, 8);
+            scan.set_explore(false, true);
+            assert!(!scan.explores());
+        }
+
+        #[test]
+        fn a_public_exploration_has_six_tools_without_list_requests() {
+            let scan = confirmed_public(8);
+            assert_eq!(scan.explore_tools(), EXPLORE_TOOLS_PUBLIC);
+        }
+
+        #[test]
+        fn a_lab_exploration_keeps_its_seven_tools() {
+            assert_eq!(exploring(8).explore_tools(), EXPLORE_TOOLS);
+        }
+
+        #[test]
+        fn a_public_worker_drives_its_own_tab_with_the_six_tools() {
+            let mut scan = confirmed_public(8);
+            scan.set_links("");
+            let asked = std::cell::RefCell::new(Vec::new());
+            let mut spawn = |prompt: &str| -> Result<AgentSession, String> {
+                asked.borrow_mut().push(prompt.to_owned());
+                Err("no session in a test".to_owned())
+            };
+            scan.pump(&mut spawn, &[]);
+            scan.pump(&mut spawn, &[]);
+            let asked = asked.borrow();
+            assert_eq!(asked.len(), 1);
+            assert!(
+                asked[0].starts_with("탭 0 이 이 페이지다(URL https://shop.example.test/)"),
+                "{}",
+                asked[0]
+            );
+            assert!(asked[0].contains("\"tab\":0"), "{}", asked[0]);
+            assert!(!asked[0].contains("list_requests"), "{}", asked[0]);
+            assert!(asked[0].contains("list_endpoints"), "{}", asked[0]);
         }
 
         #[test]
@@ -5727,14 +5831,14 @@ mod api_scan_tests {
 
         #[test]
         fn the_explore_prompt_says_to_pass_over_what_another_worker_pressed() {
-            let prompt = explore_prompt(1, LAB, "127.0.0.1");
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS);
             assert!(prompt.contains("(worker N pressed"), "{prompt}");
             assert!(prompt.contains("Skipped:"), "{prompt}");
         }
 
         #[test]
         fn the_explore_prompt_lets_a_worker_press_what_was_pressed_on_another_page() {
-            let prompt = explore_prompt(1, LAB, "127.0.0.1");
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS);
             let line = prompt
                 .lines()
                 .find(|line| line.contains("누르지 말고"))
@@ -5881,7 +5985,7 @@ mod api_scan_tests {
         fn a_run_writes_its_story_to_the_scan_log() {
             let dir = Scratch::new("run");
             let mut scan = ScanRun::api_scan(LAB, 8);
-            scan.set_explore(true);
+            scan.set_explore(true, false);
             scan.footprint = || None;
             scan.open_run_log(dir.path(), "ClaudeCode test-model");
             let mut spawned = 0;
@@ -6194,6 +6298,16 @@ mod api_scan_tests {
                 [0, 999, 1_000, 600_000, 3_000_000].map(grouped),
                 ["0", "999", "1,000", "600,000", "3,000,000"]
             );
+        }
+
+        #[test]
+        fn the_public_explore_tools_are_the_seven_less_list_requests() {
+            let expected: Vec<&str> = EXPLORE_TOOLS
+                .iter()
+                .copied()
+                .filter(|tool| *tool != "list_requests")
+                .collect();
+            assert_eq!(EXPLORE_TOOLS_PUBLIC, expected.as_slice());
         }
 
         #[test]

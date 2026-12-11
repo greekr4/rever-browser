@@ -19,6 +19,9 @@ use crate::scan::ScanPurpose;
 use super::chat::model_names;
 use super::{Browser, data_dir, now_ms, tool_registry};
 
+/// The tools a scan's workers may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
+type ToolAllow = std::sync::Mutex<Option<&'static [&'static str]>>;
+
 /// What an API scan holds while it runs and gives back when it ends.
 pub struct ScanHold {
     /// The scope the scan replaced.
@@ -27,6 +30,72 @@ pub struct ScanHold {
     fence: bool,
     /// The strict fence and the tool allow list of an exploring scan.
     explore: bool,
+}
+
+impl ScanHold {
+    /// Take what `scan` holds while it runs, before its first pump fills the queue:
+    /// the target's site in the scope, the write fence of a public target, and for an
+    /// exploring scan the strict fence and its tools in `allow`. A hold still in
+    /// `slot` from an earlier scan is given back first. A scan whose fences are not
+    /// in place afterwards does not explore.
+    fn take(slot: &mut Option<Self>, scan: &mut crate::scan::ScanRun, allow: &ToolAllow) {
+        if let Some(stale) = slot.take() {
+            stale.release(allow);
+        }
+        let (fence, explore) = (scan.holds_fence(), scan.explores());
+        if !fence && !explore {
+            return;
+        }
+        let scope = rever_scope::scope::get_scope().domains;
+        if let Some(site) = rever_scope::scope::scope_key(scan.target()) {
+            rever_scope::scope::add_scope_hosts(&[site]);
+        }
+        if fence {
+            rever_scope::fence::acquire_fence();
+        }
+        let mut hold = Self {
+            scope,
+            fence,
+            explore,
+        };
+        if explore {
+            rever_scope::fence::acquire_strict_fence();
+            *lock_allow(allow) = Some(scan.explore_tools());
+            if !Self::in_place(fence, allow) {
+                rever_scope::fence::release_strict_fence();
+                *lock_allow(allow) = None;
+                hold.explore = false;
+                scan.set_explore(false, false);
+            }
+        }
+        *slot = Some(hold);
+    }
+
+    /// Whether the fences and the tool list an exploring scan needs are held: the
+    /// strict fence, the write fence when `fence`, and a tool list.
+    fn in_place(fence: bool, allow: &ToolAllow) -> bool {
+        rever_scope::fence::is_strict_fence_active()
+            && (!fence || rever_scope::fence::is_fence_active())
+            && lock_allow(allow).is_some()
+    }
+
+    /// Give back what [`Self::take`] took and put the scope back as it was.
+    fn release(self, allow: &ToolAllow) {
+        if self.fence {
+            rever_scope::fence::release_fence();
+        }
+        if self.explore {
+            rever_scope::fence::release_strict_fence();
+            *lock_allow(allow) = None;
+        }
+        rever_scope::scope::set_scope(&self.scope);
+    }
+}
+
+fn lock_allow(allow: &ToolAllow) -> std::sync::MutexGuard<'_, Option<&'static [&'static str]>> {
+    allow
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Browser {
@@ -86,7 +155,8 @@ impl Browser {
             .update(cx, |input, cx| input.set_text(pages.to_string(), cx));
         self.redteam_intensity = intensity;
         self.redteam_purpose = purpose;
-        // start_redteam still lets it explore only a loopback or lab target.
+        // start_redteam still explores only a loopback or lab target, or a public one
+        // the user said yes to for that scan.
         if let Some(explore) = payload.get("explore").and_then(serde_json::Value::as_bool) {
             self.scan_explore = explore;
         }
@@ -163,12 +233,14 @@ impl Browser {
         self.redteam_cli_env = Vec::new();
         if self.redteam_purpose == ScanPurpose::ApiScan {
             // Explore is always on. An agent's `explore: false` skips it for this scan only.
+            // A public target explores only on this scan's yes, which is never kept.
+            let confirmed = std::mem::take(&mut self.scan_public_yes);
             let explore = std::mem::replace(&mut self.scan_explore, true)
-                && crate::scan::can_explore(&target);
+                && crate::scan::may_explore(&target, confirmed);
             if explore && !self.set_scan_cli_env(cx) {
                 return;
             }
-            self.start_api_scan(&target, pages, explore, cx);
+            self.start_api_scan(&target, pages, explore, confirmed, cx);
             return;
         }
         if !self.set_scan_cli_env(cx) {
@@ -226,12 +298,19 @@ impl Browser {
     }
 
     /// Start an API scan with nothing cleared. A public target holds the write fence
-    /// until the scan ends. An exploring scan of a local target holds the strict
-    /// fence and the explore tool list. Either one adds the target's site to the
-    /// scope. A worker then cannot navigate off it.
-    fn start_api_scan(&mut self, target: &str, pages: u32, explore: bool, cx: &mut Context<Self>) {
+    /// until the scan ends. An exploring scan holds the strict fence and its tool
+    /// list too. Either one adds the target's site to the scope. A worker then
+    /// cannot navigate off it.
+    fn start_api_scan(
+        &mut self,
+        target: &str,
+        pages: u32,
+        explore: bool,
+        confirmed: bool,
+        cx: &mut Context<Self>,
+    ) {
         let mut scan = crate::scan::ScanRun::api_scan(target, pages);
-        scan.set_explore(explore);
+        scan.set_explore(explore, confirmed);
         scan.set_share(
             self.tool_context
                 .state::<rever_tools_browser::explore_share::ExploreShare>(),
@@ -244,36 +323,23 @@ impl Browser {
             .client
             .update(cx, |store, _| store.ingest(&traffic, ingested));
         scan.since_ms = ingested + 1;
-        let (fence, explore) = (scan.holds_fence(), scan.explores());
-        if (fence || explore) && self.scan_fence.is_none() {
-            let scope = rever_scope::scope::get_scope().domains;
-            if let Some(site) = rever_scope::scope::scope_key(scan.target()) {
-                rever_scope::scope::add_scope_hosts(&[site]);
-            }
-            if fence {
-                rever_scope::fence::acquire_fence();
-            }
-            if explore {
-                rever_scope::fence::acquire_strict_fence();
-                *crate::agent::SCAN_TOOL_ALLOW
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(crate::scan::EXPLORE_TOOLS);
-                // The workers' tools share what each pressed until the scan ends.
-                self.tool_context
-                    .state::<rever_tools_browser::explore_share::ExploreShare>()
-                    .start();
-            }
-            self.scan_fence = Some(ScanHold {
-                scope,
-                fence,
-                explore,
-            });
-        }
-        if explore {
-            // Each worker gets its seven tools up front. GLM goes without as in Red Team.
+        // The fences come before the first pump: no page is queued while they are open.
+        ScanHold::take(
+            &mut self.scan_fence,
+            &mut scan,
+            &crate::agent::SCAN_TOOL_ALLOW,
+        );
+        if scan.explores() {
+            // The workers' tools share what each pressed until the scan ends.
+            self.tool_context
+                .state::<rever_tools_browser::explore_share::ExploreShare>()
+                .start();
+            // Each worker gets its tools up front. GLM goes without as in Red Team.
             if self.redteam_agent != AcpAgentId::Glm {
-                scan.set_tool_cards(crate::scan::explore_tool_cards(&tool_registry().defs()));
+                scan.set_tool_cards(crate::scan::explore_tool_cards(
+                    scan.explore_tools(),
+                    &tool_registry().defs(),
+                ));
             }
             self.scan_spaces_due = true;
             let _ = self.wake.unbounded_send(());
@@ -739,19 +805,12 @@ impl Browser {
         let Some(hold) = self.scan_fence.take() else {
             return;
         };
-        if hold.fence {
-            rever_scope::fence::release_fence();
-        }
         if hold.explore {
-            rever_scope::fence::release_strict_fence();
-            *crate::agent::SCAN_TOOL_ALLOW
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             self.tool_context
                 .state::<rever_tools_browser::explore_share::ExploreShare>()
                 .stop();
         }
-        rever_scope::scope::set_scope(&hold.scope);
+        hold.release(&crate::agent::SCAN_TOOL_ALLOW);
     }
 
     /// Load the page into a scan tab an explore worker left and tell the scan, as an
@@ -1263,5 +1322,116 @@ mod slot_tests {
             )),
             [Loaded::Opened, Loaded::Failed]
         );
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+    use crate::scan::{EXPLORE_TOOLS, EXPLORE_TOOLS_PUBLIC, ScanRun};
+    use rever_scope::fence::{is_fence_active, is_strict_fence_active};
+
+    /// The fences and the scope are process wide: one test at a time holds them.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn public_yes() -> ScanRun {
+        let mut scan = ScanRun::api_scan("https://shop.example.test/", 5);
+        scan.set_explore(true, true);
+        scan
+    }
+
+    #[test]
+    fn a_confirmed_public_scan_holds_both_fences_and_six_tools_before_its_first_pump() {
+        let _serial = serial();
+        let (allow, mut slot) = (ToolAllow::new(None), None);
+        let mut scan = public_yes();
+        ScanHold::take(&mut slot, &mut scan, &allow);
+        let held = (
+            is_fence_active(),
+            is_strict_fence_active(),
+            *lock_allow(&allow),
+            scan.explores(),
+        );
+        slot.take().unwrap().release(&allow);
+        assert_eq!(held, (true, true, Some(EXPLORE_TOOLS_PUBLIC), true));
+    }
+
+    #[test]
+    fn a_released_hold_gives_back_both_fences_the_tools_and_the_scope() {
+        let _serial = serial();
+        rever_scope::scope::set_scope(&["before.example"]);
+        let (allow, mut slot) = (ToolAllow::new(None), None);
+        ScanHold::take(&mut slot, &mut public_yes(), &allow);
+        slot.take().unwrap().release(&allow);
+        let after = (
+            is_fence_active(),
+            is_strict_fence_active(),
+            *lock_allow(&allow),
+            rever_scope::scope::get_scope().domains,
+        );
+        rever_scope::scope::clear_scope();
+        assert_eq!(
+            after,
+            (false, false, None, vec!["before.example".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_stale_hold_is_given_back_before_the_next_one() {
+        let _serial = serial();
+        let (allow, mut slot) = (ToolAllow::new(None), None);
+        ScanHold::take(&mut slot, &mut public_yes(), &allow);
+        ScanHold::take(&mut slot, &mut public_yes(), &allow);
+        slot.take().unwrap().release(&allow);
+        assert_eq!(
+            (is_fence_active(), is_strict_fence_active()),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn a_lab_exploration_holds_the_strict_fence_and_seven_tools_only() {
+        let _serial = serial();
+        let (allow, mut slot) = (ToolAllow::new(None), None);
+        let mut scan = ScanRun::api_scan("http://127.0.0.1:8099/", 5);
+        scan.set_explore(true, false);
+        ScanHold::take(&mut slot, &mut scan, &allow);
+        let held = (
+            is_fence_active(),
+            is_strict_fence_active(),
+            *lock_allow(&allow),
+        );
+        slot.take().unwrap().release(&allow);
+        assert_eq!(held, (false, true, Some(EXPLORE_TOOLS)));
+    }
+
+    #[test]
+    fn a_public_scan_without_a_yes_holds_the_write_fence_and_does_not_explore() {
+        let _serial = serial();
+        let (allow, mut slot) = (ToolAllow::new(None), None);
+        let mut scan = ScanRun::api_scan("https://shop.example.test/", 5);
+        scan.set_explore(true, false);
+        ScanHold::take(&mut slot, &mut scan, &allow);
+        let held = (
+            is_fence_active(),
+            is_strict_fence_active(),
+            *lock_allow(&allow),
+            scan.explores(),
+        );
+        slot.take().unwrap().release(&allow);
+        assert_eq!(held, (true, false, None, false));
+    }
+
+    #[test]
+    fn an_exploration_is_not_in_place_without_its_fences() {
+        let _serial = serial();
+        let allow = ToolAllow::new(Some(EXPLORE_TOOLS_PUBLIC));
+        assert!(!ScanHold::in_place(true, &allow));
     }
 }
