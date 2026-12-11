@@ -1383,7 +1383,7 @@ mod tests {
             Some(r#"w2 browser_click {"ref":"r1"}"#)
         );
         // Inside a call that does not act, and before any worker: the page's own call.
-        for ms in [15_800, 9_000] {
+        for ms in [15_800, 8_500] {
             assert_eq!(by(ms), None, "{ms}");
         }
         // A hit stamped up to a second before an action opened is that action's: a
