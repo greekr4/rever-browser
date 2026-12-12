@@ -165,6 +165,21 @@ impl Key {
                 })
                 .collect();
         }
+        // The role `user` of a call means any signed-in account. A key whose
+        // accounts are an admin and an editor has none of that role, so the first
+        // account signs in for the call.
+        if let Some(first) = key
+            .sign_ins
+            .first()
+            .filter(|_| key.sign_ins.iter().all(|sign_in| sign_in.role != "user"))
+        {
+            let any = first.role.clone();
+            for endpoint in &mut key.endpoints {
+                if endpoint.auth == "user" {
+                    endpoint.auth = any.clone();
+                }
+            }
+        }
         for (at, endpoint) in key.endpoints.iter().enumerate() {
             let twice = key.endpoints[..at]
                 .iter()
@@ -342,6 +357,10 @@ pub fn run(options: &Options, _root: &Path) -> Result<(), String> {
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    // The check holds the copy of the run from its first call to its last. A scan
+    // that wants the copy waits for the check, as the check waits for a scan that
+    // has it.
+    let _copy = hold_copy(&crate::apiscan::e2e_root(), &options.run, COPY_WAIT_MAX)?;
     let copy = copy_to_use_now(&key.url)?;
     let server = Server::start(
         &key.url,
@@ -415,6 +434,29 @@ fn copy_to_use(listening: bool, scan_runs: bool) -> Copy {
 
 /// How long the check waits for a scan that uses the copy.
 const COPY_WAIT_MAX: Duration = Duration::from_secs(20 * 60);
+
+/// The copy's name: what follows the time stamp in the name of its run folder, as
+/// `shop` in `20261212-001924-shop`. A run without one keeps its whole name.
+fn site_of(run: &Path) -> String {
+    let name = run.file_name().map_or_else(
+        || run.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let bytes = name.as_bytes();
+    let digits = |from: usize, to: usize| bytes[from..to].iter().all(u8::is_ascii_digit);
+    let stamped =
+        bytes.len() > 16 && digits(0, 8) && bytes[8] == b'-' && digits(9, 15) && bytes[15] == b'-';
+    match stamped {
+        true => name[16..].to_owned(),
+        false => name,
+    }
+}
+
+/// Takes the copy of `run` under `e2e` for the check, waiting up to `wait` for a
+/// run that holds it.
+fn hold_copy(e2e: &Path, run: &Path, wait: Duration) -> Result<crate::apiscan::CopyLock, String> {
+    crate::apiscan::CopyLock::hold_copy(e2e, &site_of(run), wait)
+}
 
 /// What the check does about the copy of `url`. A scan of the program that uses
 /// the copy right now is waited for: its copy and its log are that scan's.
@@ -1894,6 +1936,24 @@ mod tests {
         }
 
         #[test]
+        fn a_call_of_any_signed_in_user_takes_the_first_account() {
+            // The role `user` of a call means any signed-in account. The key has
+            // an admin and an editor and no account of that role.
+            let mut value: Value = serde_json::from_str(ROLES).expect("JSON");
+            value
+                .get_mut("endpoints")
+                .and_then(Value::as_array_mut)
+                .expect("a list")
+                .push(json!({ "id": "roles", "method": "GET", "path": "/api/admin/roles", "auth": "user" }));
+            let key = Key::load(&value.to_string(), Path::new("key.json")).expect("a key");
+            let roles = key.endpoint("roles").expect("the endpoint");
+            assert_eq!(
+                (roles.role(), key.account_of(roles.role())),
+                (Some("admin"), Some("admin@example.test".to_owned()))
+            );
+        }
+
+        #[test]
         fn each_account_of_the_key_signs_in_for_its_role() {
             let key = key(ROLES);
             let sign_ins: Vec<(&str, &str, &Value)> = key
@@ -3034,6 +3094,36 @@ mod tests {
         #[test]
         fn a_copy_a_scan_uses_is_left_to_that_scan() {
             assert_eq!(copy_to_use(true, true), Copy::Wait);
+        }
+
+        #[test]
+        fn the_site_of_a_run_is_what_follows_its_time_stamp() {
+            assert_eq!(
+                (
+                    site_of(Path::new("/runs/20261212-001924-shop")).as_str(),
+                    site_of(Path::new("20261212-003245-harness-8120")).as_str(),
+                    site_of(Path::new("my-capture")).as_str(),
+                ),
+                ("shop", "harness-8120", "my-capture")
+            );
+        }
+
+        #[test]
+        fn the_check_takes_the_copy_of_its_run_so_that_a_scan_waits_for_it() {
+            let e2e = crate::scratch_root().join(format!("export-copy-{}", std::process::id()));
+            let lock = hold_copy(
+                &e2e,
+                Path::new("/runs/20261212-001924-shop"),
+                Duration::ZERO,
+            )
+            .expect("taken");
+            let holder = e2e.join("locks/shop.lock/pid");
+            assert_eq!(
+                fs::read_to_string(&holder).expect("the holder"),
+                std::process::id().to_string()
+            );
+            drop(lock);
+            assert!(!e2e.join("locks/shop.lock").exists());
         }
     }
 

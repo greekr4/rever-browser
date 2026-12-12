@@ -432,6 +432,10 @@ The server reads the variable when it starts. A call that needs the sign-in is r
             command = sign_in.command,
         )
     });
+    // `csrf` is empty, or the paragraph that says which call hands the token out.
+    let csrf = bundle.csrf.as_ref().map_or_else(String::new, |csrf| {
+        format!("\nThe runner fetches the CSRF token with `{csrf}` before a call that needs it.\n")
+    });
     let capped = if tools < endpoints {
         format!(
             " A tool is one endpoint. Past {MAX_TOOLS} the least called ones stay in `{API_JSON}` and out of the tool list."
@@ -486,7 +490,7 @@ The commands are the `name` fields of `{API_JSON}`. `{rever} api list "{path}"` 
 
 ## Sign-in
 
-{sign_in}{how}
+{sign_in}{how}{csrf}
 "#,
         title = bundle.title,
         base = bundle.base_url,
@@ -936,6 +940,27 @@ mod tests {
                     files.readme
                 );
             }
+        }
+
+        #[test]
+        fn readme_says_the_runner_fetches_the_csrf_token_when_the_site_hands_one_out() {
+            let mut shelf = Shelf::default();
+            shelf.ingest(
+                &[
+                    call("1", "GET", "https://a.test/api/auth/csrf"),
+                    call("2", "POST", "https://a.test/api/auth/login"),
+                ],
+                1_000,
+            );
+            let readme = export(&shelf.sites()[0].clone(), Path::new(ROOT))
+                .files
+                .readme;
+            assert!(
+                readme.contains(
+                    "The runner fetches the CSRF token with `get-api-auth-csrf` before a call that needs it."
+                ),
+                "{readme}"
+            );
         }
 
         #[test]

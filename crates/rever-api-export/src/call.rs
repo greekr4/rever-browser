@@ -42,6 +42,8 @@ pub struct Reply {
     pub status: u16,
     pub body: String,
     pub error: Option<String>,
+    /// What the site set: every `Set-Cookie` header of the answer.
+    pub set_cookies: Vec<String>,
 }
 
 /// Sends one request. The call core has run the write gate and the origin check
@@ -106,20 +108,31 @@ pub struct Runner {
     kept: Option<Arc<KeptSignIn>>,
 }
 
-/// The sign-in a runner keeps after the call that signs in answered: in memory, and
-/// in a file beside the bundle so that the next run of the command line has it too.
-/// The token is never printed.
+/// What a runner keeps of the site's answers: the token after the call that signs
+/// in answered, and every cookie the site set. In memory, and in a file beside the
+/// bundle so that the next run of the command line has it too. The token is never
+/// printed.
 #[derive(Default)]
 pub struct KeptSignIn {
-    headers: Mutex<Option<Record<String>>>,
+    kept: Mutex<Kept>,
     file: Option<PathBuf>,
+}
+
+/// What a runner keeps of a site's answers.
+#[derive(Clone, Default, Serialize)]
+struct Kept {
+    /// What the token of the sign-in call fills, when it answered.
+    headers: Option<Record<String>>,
+    /// Every cookie the site set, by name, in the order it set them. A client
+    /// has no cookie jar, so the runner is one.
+    cookies: Record<String>,
 }
 
 impl KeptSignIn {
     /// A keeper that also writes the sign-in into `file`. `None` keeps it in memory only.
     pub fn in_file(file: Option<PathBuf>) -> Self {
         Self {
-            headers: Mutex::new(None),
+            kept: Mutex::new(Kept::default()),
             file,
         }
     }
@@ -127,28 +140,62 @@ impl KeptSignIn {
     /// A keeper that holds what an earlier run wrote into `file`. A file that is
     /// not there, that others can read or that does not read keeps nothing.
     pub fn read(file: PathBuf) -> Self {
-        let headers = read_sign_in_file(&file).ok();
+        let kept = read_sign_in_file(&file)
+            .ok()
+            .map(|file| Kept {
+                headers: (!file.headers.is_empty()).then_some(file.headers),
+                cookies: file.cookies,
+            })
+            .unwrap_or_default();
         Self {
-            headers: Mutex::new(headers),
+            kept: Mutex::new(kept),
             file: Some(file),
         }
     }
 
-    /// The sign-in kept, when the sign-in call answered.
-    fn headers(&self) -> Option<Record<String>> {
-        self.headers.lock().expect("not poisoned").clone()
+    /// What is kept.
+    fn kept(&self) -> Kept {
+        self.kept.lock().expect("not poisoned").clone()
     }
 
-    /// Keeps `headers` and writes them into the file, for the next run.
+    /// Keeps the token of the sign-in call.
     fn keep(&self, headers: Record<String>) {
-        *self.headers.lock().expect("not poisoned") = Some(headers.clone());
+        self.change(|kept| kept.headers = Some(headers));
+    }
+
+    /// Keeps what the site set in `reply`: a cookie it set, or one it took back.
+    fn keep_cookies(&self, reply: &Reply) {
+        if reply.set_cookies.is_empty() {
+            return;
+        }
+        self.change(|kept| {
+            for header in &reply.set_cookies {
+                if let Some((name, value)) = set_cookie(header) {
+                    match value {
+                        Some(value) => {
+                            kept.cookies.insert(name.to_owned(), value.to_owned());
+                        }
+                        None => {
+                            kept.cookies.shift_remove(name);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Changes what is kept and writes it into the file, for the next run.
+    fn change(&self, change: impl FnOnce(&mut Kept)) {
+        let mut kept = self.kept.lock().expect("not poisoned");
+        change(&mut kept);
         let Some(file) = &self.file else {
             return;
         };
         let text = format!(
             "{}\n",
             serde_json::to_string_pretty(&SignInFile {
-                headers: headers.clone(),
+                headers: kept.headers.clone().unwrap_or_default(),
+                cookies: kept.cookies.clone(),
             })
             .expect("a value of strings always writes")
         );
@@ -159,6 +206,45 @@ impl KeptSignIn {
             );
         }
     }
+}
+
+/// The cookie a `Set-Cookie` header sets: its name, and its value or `None`
+/// when it ends the cookie at once (an empty value or `Max-Age=0`). `None`
+/// altogether for a header that sets none.
+fn set_cookie(header: &str) -> Option<(&str, Option<&str>)> {
+    let (pair, rest) = header.split_once(';').unwrap_or((header, ""));
+    let (name, value) = pair.split_once('=')?;
+    // shortcut: `Expires` in the past is not read, since few sites end a cookie that way; add an HTTP date reader if one does.
+    let ends = value.is_empty()
+        || rest.split(';').any(|attribute| {
+            attribute
+                .trim()
+                .strip_prefix("Max-Age=")
+                .and_then(|seconds| seconds.trim().parse::<i64>().ok())
+                .is_some_and(|seconds| seconds <= 0)
+        });
+    Some((name.trim(), (!ends).then(|| value.trim())))
+}
+
+/// The value a csrf or xsrf session header repeats: the cookie named after what
+/// is left of the header without its `x-` and its `-token`, as `x-csrf-token`
+/// and the cookie `csrf`, `csrftoken` or `csrf-8202`. Another header repeats none.
+fn repeats(cookies: &Record<String>, header: &str) -> Option<String> {
+    let stem = header.strip_prefix("x-").unwrap_or(header);
+    let stem = stem.strip_suffix("-token").unwrap_or(stem);
+    if stem != "csrf" && stem != "xsrf" {
+        return None;
+    }
+    cookies
+        .get(stem)
+        .or_else(|| cookies.get(&format!("{stem}token")))
+        .or_else(|| {
+            cookies
+                .iter()
+                .find(|(name, _)| name.starts_with(&format!("{stem}-")))
+                .map(|(_, value)| value)
+        })
+        .cloned()
 }
 
 impl Runner {
@@ -269,8 +355,10 @@ impl Runner {
         endpoint: &ApiEndpoint,
         flags: &Record<String>,
     ) -> Result<String, CallError> {
+        self.fetch_csrf(endpoint).await;
         let request = self.plan(endpoint, flags)?;
         let reply = self.transport.send(&request).await;
+        self.kept.as_ref().inspect(|kept| kept.keep_cookies(&reply));
         self.keep_sign_in(endpoint, &reply);
         present(
             reply,
@@ -301,29 +389,79 @@ impl Runner {
         }
     }
 
-    /// The sign-in of a request to `command`: every credential and the session
-    /// headers the command lists. Without a sign-in the call still goes: the call
-    /// that signs in has none yet, a call behind none needs none, and the site
-    /// answers the others with a 401 that names what to set. Half a sign-in is
-    /// none, so a variable that is not set keeps the others home too.
+    /// The sign-in of a request to `command`: the sign-in of the bundle or the
+    /// one kept, the cookies the site set, and the session headers the command
+    /// lists. Without a sign-in the call still goes: the call that signs in has
+    /// none yet, a call behind none needs none, and the site answers the others
+    /// with a 401 that names what to set. Half a sign-in is none, so a variable
+    /// that is not set keeps the others home too.
     fn sign_in(&self, command: &CliCommand) -> Vec<(String, String)> {
-        let sent = |found: &Record<String>| {
+        let kept = self.kept.as_deref().map(KeptSignIn::kept);
+        let credentials = |found: &Record<String>| {
             found
                 .iter()
                 .filter(|(name, _)| !session_header(name) || command.session_headers.contains(name))
                 .map(|(name, value)| (name.clone(), value.clone()))
-                .collect()
+                .collect::<Vec<_>>()
         };
-        match &self.credentials {
-            Credentials::Headers(found) => sent(found),
+        let mut headers = match &self.credentials {
+            Credentials::Headers(found) => credentials(found),
             // What the sign-in call kept stands in for a sign-in of the bundle's own.
-            Credentials::None | Credentials::Missing(_) => self
-                .kept
+            Credentials::None | Credentials::Missing(_) => kept
                 .as_ref()
-                .and_then(|kept| kept.headers())
-                .map(|found| sent(&found))
+                .and_then(|kept| kept.headers.as_ref())
+                .map(credentials)
                 .unwrap_or_default(),
+        };
+        // The cookies the site set go along, unless the sign-in of the bundle brings its own.
+        if !headers.iter().any(|(name, _)| name == "cookie")
+            && let Some(cookies) = kept.as_ref().map(|kept| &kept.cookies)
+            && !cookies.is_empty()
+        {
+            let cookie = cookies
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            headers.push(("cookie".to_owned(), cookie));
         }
+        for name in &command.session_headers {
+            if headers.iter().any(|(sent, _)| sent == name) {
+                continue;
+            }
+            if let Some(value) = kept.as_ref().and_then(|kept| repeats(&kept.cookies, name)) {
+                headers.push((name.clone(), value));
+            }
+        }
+        headers
+    }
+
+    /// Makes the call that hands the CSRF pair out before a call that needs it
+    /// and holds no pair yet. A first try that fails is left at that: the call
+    /// goes out all the same and the site says what it misses.
+    async fn fetch_csrf(&self, endpoint: &ApiEndpoint) {
+        let (Some(kept), Some(csrf)) = (&self.kept, &self.bundle.csrf) else {
+            return;
+        };
+        let held = kept.kept();
+        let lacks = endpoint
+            .command
+            .session_headers
+            .iter()
+            .any(|name| session_header(name) && repeats(&held.cookies, name).is_none());
+        if !lacks {
+            return;
+        }
+        // `check` made sure at load that the bundle has the command.
+        let hand_out = self
+            .bundle
+            .endpoint(csrf)
+            .expect("the csrf names a command");
+        let Ok(request) = self.plan(hand_out, &Record::new()) else {
+            return;
+        };
+        let reply = self.transport.send(&request).await;
+        kept.keep_cookies(&reply);
     }
 }
 
@@ -355,9 +493,17 @@ impl Credentials {
         Ok(match auth.mode {
             AuthMode::None => Self::None,
             AuthMode::Env => env_sign_in(auth, env),
-            AuthMode::File => Self::Headers(read_sign_in_file(
-                &dir.join(auth.file.as_deref().unwrap_or_default()),
-            )?),
+            AuthMode::File => {
+                let path = dir.join(auth.file.as_deref().unwrap_or_default());
+                let file = read_sign_in_file(&path)?;
+                if file.headers.is_empty() {
+                    return Err(LoadError {
+                        path,
+                        message: "it holds no headers".to_owned(),
+                    });
+                }
+                Self::Headers(file.headers)
+            }
         })
     }
 }
@@ -389,6 +535,8 @@ fn env_sign_in(auth: &Auth, env: impl Fn(&str) -> Option<String>) -> Credentials
 struct SignInFile {
     #[serde(default)]
     headers: Record<String>,
+    #[serde(default)]
+    cookies: Record<String>,
 }
 
 /// What a field of a sign-in answer is called, whatever its case and its `-` or `_`.
@@ -442,7 +590,7 @@ fn reads_as(key: &str) -> String {
         .collect()
 }
 
-fn read_sign_in_file(path: &Path) -> Result<Record<String>, LoadError> {
+fn read_sign_in_file(path: &Path) -> Result<SignInFile, LoadError> {
     let failed = |message: String| LoadError {
         path: path.to_owned(),
         message,
@@ -456,10 +604,7 @@ fn read_sign_in_file(path: &Path) -> Result<Record<String>, LoadError> {
     }
     let file: SignInFile = serde_json::from_str(&text)
         .map_err(|error| failed(format!("not a sign-in file: {error}")))?;
-    if file.headers.is_empty() {
-        return Err(failed("it holds no headers".to_owned()));
-    }
-    Ok(file.headers)
+    Ok(file)
 }
 
 /// Whether only the owner can read the file. Other systems have no such mode bits.
@@ -704,6 +849,7 @@ mod tests {
                         status,
                         body: login.to_owned(),
                         error: None,
+                        set_cookies: Vec::new(),
                     },
                     read: ok(""),
                     sent: Mutex::new(Vec::new()),
@@ -910,6 +1056,140 @@ mod tests {
             assert_eq!(authorizations(&site), [Some(format!("Bearer {TOKEN}"))]);
         }
 
+        /// `Set-Cookie` headers of an answer.
+        fn sets(cookies: &[&str]) -> Vec<String> {
+            cookies.iter().map(|value| (*value).to_owned()).collect()
+        }
+
+        /// The header `name` of `request`, when it carries it.
+        fn header(request: &Request, name: &str) -> Option<String> {
+            request
+                .headers
+                .iter()
+                .find(|(sent, _)| sent == name)
+                .map(|(_, value)| value.clone())
+        }
+
+        fn requests(site: &Site) -> Vec<Request> {
+            site.sent.lock().expect("not poisoned").clone()
+        }
+
+        #[tokio::test]
+        async fn a_cookie_the_site_sets_goes_with_the_calls_behind_it() {
+            let mut site = Site::new(200, LOGIN_ANSWER);
+            Arc::get_mut(&mut site)
+                .expect("one owner")
+                .login
+                .set_cookies = sets(&["sid=abc; Path=/; HttpOnly", "theme=dark; Max-Age=0"]);
+            let runner = keeping(signing_in(BY_NAME), Credentials::None, site.clone());
+            sign_in_then_read(&runner).await;
+            // A cookie that ends at once is not kept.
+            let cookies: Vec<Option<String>> = requests(&site)
+                .iter()
+                .map(|request| header(request, "cookie"))
+                .collect();
+            assert_eq!(cookies, [None, Some("sid=abc".to_owned())]);
+        }
+
+        #[tokio::test]
+        async fn a_cookie_the_site_takes_back_is_dropped() {
+            let answer = |body: &str, cookies: &[&str]| Reply {
+                status: 200,
+                body: body.to_owned(),
+                error: None,
+                set_cookies: sets(cookies),
+            };
+            let site = Arc::new(Site {
+                login: answer(LOGIN_ANSWER, &["sid=abc; Path=/"]),
+                read: answer("", &["sid=; Max-Age=0; Path=/"]),
+                sent: Mutex::new(Vec::new()),
+            });
+            let runner = keeping(signing_in(BY_NAME), Credentials::None, site.clone());
+            sign_in_then_read(&runner).await;
+            runner
+                .call(&runner.bundle().endpoints[0], &values(&[("id0", "8")]))
+                .await
+                .expect("the second read answers");
+            let cookies: Vec<Option<String>> = requests(&site)
+                .iter()
+                .map(|request| header(request, "cookie"))
+                .collect();
+            assert_eq!(cookies, [None, Some("sid=abc".to_owned()), None]);
+        }
+
+        #[tokio::test]
+        async fn a_csrf_header_repeats_the_cookie_of_its_name() {
+            // The sign-in call of the fixture lists `x-csrf-token`.
+            let mut site = Site::new(200, LOGIN_ANSWER);
+            Arc::get_mut(&mut site)
+                .expect("one owner")
+                .login
+                .set_cookies = sets(&["csrf-8202=T1; Path=/"]);
+            let runner = keeping(signing_in(BY_NAME), Credentials::None, site.clone());
+            for _ in 0..2 {
+                runner
+                    .call(&runner.bundle().endpoints[1], &values(&[]))
+                    .await
+                    .expect("a sign-in answers");
+            }
+            let sent = requests(&site);
+            assert_eq!(
+                (
+                    header(&sent[0], "x-csrf-token"),
+                    header(&sent[1], "cookie"),
+                    header(&sent[1], "x-csrf-token"),
+                ),
+                (None, Some("csrf-8202=T1".to_owned()), Some("T1".to_owned()))
+            );
+        }
+
+        #[tokio::test]
+        async fn the_call_that_hands_out_the_csrf_pair_is_made_first_and_once() {
+            // The read of the fixture keeps no flag here and stands in for the
+            // call that hands the pair out.
+            let mut value: Value = serde_json::from_str(BUNDLE).expect("the fixture is JSON");
+            value["writes"] = json!(true);
+            value["auth"] = json!({ "mode": "none" });
+            value["signIn"] = serde_json::from_str(BY_NAME).expect("a sign-in");
+            value["csrf"] = json!("get-api-product-id0");
+            value["endpoints"][0]["command"]["path"] = json!("/api/auth/csrf");
+            value["endpoints"][0]["command"]["params"] = json!({});
+            let bundle = ApiBundle::from_json(&value.to_string()).expect("a bundle");
+            let mut site = Site::new(200, LOGIN_ANSWER);
+            Arc::get_mut(&mut site).expect("one owner").read.set_cookies =
+                sets(&["csrf-8202=T1; Path=/"]);
+            let runner = keeping(bundle, Credentials::None, site.clone());
+            for _ in 0..2 {
+                runner
+                    .call(&runner.bundle().endpoints[1], &values(&[]))
+                    .await
+                    .expect("a sign-in answers");
+            }
+            let sent = requests(&site);
+            let called: Vec<(&str, &str)> = sent
+                .iter()
+                .map(|request| {
+                    (
+                        request.method.as_str(),
+                        request.url.trim_start_matches("https://api.shop.test"),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                called,
+                [
+                    ("GET", "/api/auth/csrf"),
+                    ("POST", "/api/items"),
+                    ("POST", "/api/items")
+                ]
+            );
+            let csrf = |request: &Request| header(request, "x-csrf-token");
+            assert_eq!(
+                (csrf(&sent[0]), csrf(&sent[1]), csrf(&sent[2])),
+                (None, Some("T1".to_owned()), Some("T1".to_owned()))
+            );
+        }
+
         #[tokio::test]
         async fn a_401_of_a_bundle_with_a_sign_in_call_names_that_call() {
             let mut site = Site::new(200, LOGIN_ANSWER);
@@ -917,6 +1197,7 @@ mod tests {
                 status: 401,
                 body: r#"{"error":"unauthenticated"}"#.to_owned(),
                 error: None,
+                set_cookies: Vec::new(),
             };
             let runner = Runner::new(signing_in(BY_NAME), Credentials::None, site);
             let text = runner
