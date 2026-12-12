@@ -345,8 +345,8 @@ impl Usage {
 }
 
 /// The usage a `stream_event` carries. `message_start` gives the input side and
-/// `message_delta` the output. Each side is read once per response, so a call is
-/// never counted twice. Some models (GLM through Z.ai) give zeros at
+/// `message_delta` the output so far. Each side is read once per response, so a
+/// call is never counted twice. Some models (GLM through Z.ai) give zeros at
 /// `message_start` and the input side with `message_delta`: `counted` is what the
 /// response reported so far, and only what is new in the event is given.
 pub fn usage_of(msg: &Value, counted: &mut Usage) -> Option<Usage> {
@@ -357,6 +357,8 @@ pub fn usage_of(msg: &Value, counted: &mut Usage) -> Option<Usage> {
     let count = |usage: &Value, key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
     match type_of(Some(ev)) {
         Some("message_start") => {
+            // A new response: nothing of the last one is counted against it.
+            *counted = Usage::default();
             let usage = ev.pointer("/message/usage")?;
             *counted = Usage {
                 input: count(usage, "input_tokens"),
@@ -378,7 +380,7 @@ pub fn usage_of(msg: &Value, counted: &mut Usage) -> Option<Usage> {
                 input: fresh("input_tokens", &mut counted.input),
                 cache_write: fresh("cache_creation_input_tokens", &mut counted.cache_write),
                 cache_read: fresh("cache_read_input_tokens", &mut counted.cache_read),
-                output: count(usage, "output_tokens"),
+                output: fresh("output_tokens", &mut counted.output),
             })
         }
         _ => None,
@@ -621,6 +623,45 @@ mod tests {
         assert_eq!(
             usage_of(&delta, &mut counted).map(|usage| usage.input),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn a_second_message_delta_of_one_response_adds_no_output_again() {
+        // `output_tokens` of a delta is the count of the response so far.
+        let start = json!({ "type": "stream_event", "event": { "type": "message_start", "message": {
+            "usage": { "input_tokens": 12, "output_tokens": 1 } } } });
+        let first = json!({ "type": "stream_event", "event": { "type": "message_delta",
+            "usage": { "output_tokens": 40 } } });
+        let last = json!({ "type": "stream_event", "event": { "type": "message_delta",
+            "usage": { "output_tokens": 250 } } });
+        let mut counted = Usage::default();
+        usage_of(&start, &mut counted);
+        let outputs: Vec<Option<u64>> = [&first, &last, &last]
+            .into_iter()
+            .map(|delta| usage_of(delta, &mut counted).map(|usage| usage.output))
+            .collect();
+        assert_eq!(outputs, [Some(40), Some(210), Some(0)]);
+    }
+
+    #[test]
+    fn a_message_start_without_usage_still_begins_a_new_response() {
+        let delta = json!({ "type": "stream_event", "event": { "type": "message_delta",
+            "usage": { "input_tokens": 3037, "output_tokens": 34 } } });
+        let bare_start =
+            json!({ "type": "stream_event", "event": { "type": "message_start", "message": {} } });
+        let mut counted = Usage::default();
+        usage_of(&delta, &mut counted);
+
+        assert_eq!(usage_of(&bare_start, &mut counted), None);
+        assert_eq!(
+            usage_of(&delta, &mut counted),
+            Some(Usage {
+                input: 3037,
+                cache_write: 0,
+                cache_read: 0,
+                output: 34
+            })
         );
     }
 
