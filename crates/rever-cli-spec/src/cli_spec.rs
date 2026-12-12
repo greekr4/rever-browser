@@ -1,6 +1,7 @@
 //! Port of `src/shared/cli-spec.ts` — captured calls become a site CLI. Algorithms follow
 //! Hybirdss/Hycli (Apache-2.0) src/capture/mod.rs and src/policy.rs: cluster a recording,
-//! template dynamic path segments, drop static assets and secret field names,
+//! template dynamic path segments, drop static assets, and keep the name of a
+//! secret field but never its value,
 //! and classify effect without trusting a caller-supplied label.
 //! The fork greekr4/Hycli matched that upstream at the time of the port.
 //! Values, cookies, and machine paths are not stored.
@@ -128,6 +129,13 @@ pub struct CliCommand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<CliBody>,
     pub session_headers: Vec<String>,
+    /// Header flags: each goes out as the request header of its name.
+    #[serde(
+        default,
+        deserialize_with = "saved_flags",
+        skip_serializing_if = "Record::is_empty"
+    )]
+    pub headers: Record<CliParam>,
     pub response_pointers: Vec<String>,
     /// Saved once. Later runs return these fields instead of the raw page.
     #[serde(
@@ -601,7 +609,40 @@ fn is_dynamic(seg: &str) -> bool {
     if utf16_len(seg) == 36 && seg.split('-').count() == 5 {
         return true;
     }
-    seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit())
+    if seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    is_letter_digit_id(seg)
+}
+
+/// An id a site makes of a name and a number: `KIT-1` and `ORD-7001`, `ck_7003`, and
+/// `u6` or `p40`. A word with a digit in it is none (`oauth2`, `base64`, `top-10`,
+/// `utf-8`), and a version (`v1`) is none too.
+fn is_letter_digit_id(seg: &str) -> bool {
+    let Some(at) = seg.find(|c: char| c.is_ascii_digit()) else {
+        return false;
+    };
+    let (name, number) = seg.split_at(at);
+    if name.is_empty()
+        || !number.bytes().all(|b| b.is_ascii_digit())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    // One letter and a number, which a version is too.
+    if name.len() == 1 {
+        return name != "v";
+    }
+    let (stem, joiner) = name.split_at(name.len() - 1);
+    match joiner {
+        // `ck_7003`: a name, an underscore and a number.
+        "_" => true,
+        // `KIT-1`: a name with a capital, a hyphen and a number.
+        "-" => stem.bytes().any(|b| b.is_ascii_uppercase()),
+        _ => false,
+    }
 }
 
 fn templify(pathname: &str) -> String {
@@ -677,6 +718,22 @@ fn header_name(name: &str) -> Option<String> {
     kept.then_some(lower)
 }
 
+/// A request header the site asks for on its own, as the flag it becomes: its name
+/// in lower case. An `x-` name and `idempotency-key` are the site's own. One a page's
+/// library adds (`x-requested-with`), a session header and one that holds a sign-in
+/// are not: their values come from elsewhere.
+fn header_flag(name: &str) -> Option<String> {
+    let lower = name.to_lowercase();
+    let own =
+        (lower.starts_with("x-") && lower != "x-requested-with") || lower == "idempotency-key";
+    // The name goes into the curl script and a request line: letters, digits and `-`.
+    let plain = (1..=80).contains(&lower.len())
+        && lower
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    (own && plain && !secret_field(&lower) && header_name(&lower).is_none()).then_some(lower)
+}
+
 fn json_pointers(body: Option<&str>) -> Vec<String> {
     json_object(body.unwrap_or(""))
         .unwrap_or_default()
@@ -712,6 +769,7 @@ struct Cluster {
     query: Record<CliParamKind>,
     json_body: Record<CliParamKind>,
     form_body: Record<CliParamKind>,
+    header_flags: Record<CliParamKind>,
     session_headers: BTreeSet<String>,
     pointers: Vec<String>,
     raw_for_effect: String,
@@ -730,13 +788,15 @@ fn add_fields<K: AsRef<str>, V: AsRef<str>>(
 }
 
 /// Adds each field `target` lacks at the kind given. A field it has keeps its kind.
+/// A field with a secret name stays a flag too: a client cannot sign in without a
+/// password. Only the name is kept; no capture ever fills its value.
 fn add_kinds<K: AsRef<str>>(
     target: &mut Record<CliParamKind>,
     fields: impl IntoIterator<Item = (K, CliParamKind)>,
 ) {
     for (key, kind) in fields {
         let key = key.as_ref();
-        if key.is_empty() || secret_field(key) || target.contains_key(key) {
+        if key.is_empty() || target.contains_key(key) {
             continue;
         }
         target.insert(key.to_owned(), kind);
@@ -813,6 +873,13 @@ fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url) {
             cluster.session_headers.insert(kept);
         }
     }
+    add_fields(
+        &mut cluster.header_flags,
+        headers
+            .into_iter()
+            .flat_map(|headers| headers.keys())
+            .filter_map(|name| Some((header_flag(name)?, ""))),
+    );
     let pointers = json_pointers(call.response_body.as_deref());
     if pointers.len() > cluster.pointers.len() {
         cluster.pointers = pointers;
@@ -994,6 +1061,7 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
             evidence_request_ids: cluster.ids,
             params,
             query: to_params(&cluster.query, false),
+            headers: to_params(&cluster.header_flags, false),
             body,
             session_headers: cluster.session_headers.into_iter().collect(),
             response_pointers: cluster.pointers,
@@ -1021,6 +1089,7 @@ pub(crate) fn form_fields(command: &CliCommand) -> Option<&Record<CliParam>> {
 fn flag_lines(command: &CliCommand) -> Vec<String> {
     let groups = [
         ("path", Some(&command.params)),
+        ("header", Some(&command.headers)),
         ("query", Some(&command.query)),
         ("json", json_fields(command)),
         ("form", form_fields(command)),
@@ -1039,6 +1108,7 @@ pub fn command_flag_names(command: &CliCommand) -> Vec<&str> {
     command
         .params
         .keys()
+        .chain(command.headers.keys())
         .chain(command.query.keys())
         .chain(
             json_fields(command)
@@ -1087,7 +1157,13 @@ pub fn captured_flag_values(command: &CliCommand, calls: &[CapturedFlagSource]) 
     let names = command_flag_names(command);
     let mut out: Record<String> = Record::new();
     let mut take = |key: &str, value: &str| {
-        if !names.contains(&key) || out.contains_key(key) || secret_field(key) {
+        // A header flag is never filled: the value of a header is often a key or a
+        // token, and it is the caller's to give.
+        if !names.contains(&key)
+            || command.headers.contains_key(key)
+            || out.contains_key(key)
+            || secret_field(key)
+        {
             return;
         }
         if let Some(safe) = safe_flag_value(value) {
@@ -1215,6 +1291,24 @@ pub fn describe_cli(data: &CliData, command_name: Option<&str>) -> String {
     lines.join("\n")
 }
 
+/// `text` as one `sh` word in single quotes: a quote in it cannot close the word.
+fn single_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// `text` for the inside of a double-quoted `sh` word: `$`, a backtick, `"` and `\`
+/// stay text.
+fn double_quote_safe(text: &str) -> String {
+    let mut safe = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '$' | '`' | '"' | '\\') {
+            safe.push('\\');
+        }
+        safe.push(c);
+    }
+    safe
+}
+
 pub fn export_curl(data: &CliData) -> String {
     let mut lines = vec![
         format!("# {} {}", data.site, data.base_url),
@@ -1233,8 +1327,10 @@ pub fn export_curl(data: &CliData) -> String {
             .join("&")
     };
     for command in &data.commands {
-        // "$$" is a literal dollar sign in the replacement syntax.
-        let path = PLACEHOLDER_RE.replace_all(&command.path, "$$${1}");
+        // "$$" is a literal dollar sign in the replacement syntax. The rest of the
+        // path is text in the double-quoted URL.
+        let path = double_quote_safe(&command.path);
+        let path = PLACEHOLDER_RE.replace_all(&path, "$$${1}");
         let query = form_pairs(&command.query);
         let question = if query.is_empty() { "" } else { "?" };
         let url = format!("$BASE{path}{question}{query}");
@@ -1250,14 +1346,20 @@ pub fn export_curl(data: &CliData) -> String {
                 })
                 .collect();
             format!(
-                " -H 'content-type: application/json' --data '{{{}}}'",
-                pairs.join(",")
+                " -H 'content-type: application/json' --data {}",
+                single_quoted(&format!("{{{}}}", pairs.join(",")))
             )
         } else if let Some(form) = form {
-            format!(" --data '{}'", form_pairs(form))
+            format!(" --data {}", single_quoted(&form_pairs(form)))
         } else {
             String::new()
         };
+        // A header flag goes out as the request header of its name.
+        let headers: String = command
+            .headers
+            .keys()
+            .map(|name| format!(" -H {}", single_quoted(&format!("{name}: ${name}"))))
+            .collect();
         lines.push(format!(
             "# {}  {} {}  {}",
             command.name, command.method, command.path, command.effect
@@ -1268,7 +1370,7 @@ pub fn export_curl(data: &CliData) -> String {
             lines.push(format!("# selector: {}", extract.selector));
         }
         lines.push(format!(
-            "curl -sS -A \"$UA\" -X {} \"{url}\"{extra}",
+            "curl -sS -A \"$UA\" -X {} \"{url}\"{headers}{extra}",
             command.method
         ));
         lines.push(String::new());
@@ -1282,6 +1384,9 @@ pub struct BuiltCliRequest {
     pub method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// The header flags that have a value, by header name.
+    #[serde(default, skip_serializing_if = "Record::is_empty")]
+    pub headers: Record<String>,
 }
 
 /// `URLSearchParams.set`: the first pair of that name takes the value and the
@@ -1400,6 +1505,17 @@ pub fn build_cli_request(
             );
         }
     }
+    // A header flag goes out as the request header of its name. A line break in its
+    // value would start a header of its own.
+    let mut headers = Record::new();
+    for name in command.headers.keys() {
+        if let Some(value) = input(name) {
+            if value.chars().any(|c| c.is_control() && c != '\t') {
+                return Err(format!("{name} holds a line break or a control character"));
+            }
+            headers.insert(name.clone(), value.clone());
+        }
+    }
     if url.path().contains('^') && !url.cannot_be_a_base() {
         url.set_path(&pathname(&url));
     }
@@ -1407,6 +1523,7 @@ pub fn build_cli_request(
         url: url.into(),
         method: command.method.clone(),
         body: body.filter(|body| !body.is_empty()),
+        headers,
     })
 }
 
@@ -1790,6 +1907,7 @@ mod tests {
             body: None,
             session_headers: Vec::new(),
             response_pointers: Vec::new(),
+            headers: Record::new(),
             extract: None,
         }
     }
@@ -1899,7 +2017,7 @@ mod tests {
     }
 
     #[test]
-    fn q_and_json_title_become_flags_and_csrf_token_and_authorization_drop() {
+    fn q_and_json_title_become_flags_and_secret_body_fields_keep_their_name_without_a_value() {
         let data = compile(&[CapturedCall {
             resource_type: Some("Fetch".to_owned()),
             status: Some(201),
@@ -1921,18 +2039,236 @@ mod tests {
         let json = json_fields(command).expect("json body");
         assert_eq!(json.get("title"), flag);
         assert_eq!(json.get("pass"), flag);
-        assert_eq!(json.get("csrf_token"), None);
-        assert_eq!(json.get("authorization"), None);
+        // The names stay, or a client could not send the call. The values never do.
+        assert_eq!(json.get("csrf_token"), flag);
+        assert_eq!(json.get("authorization"), flag);
         assert_eq!(command.session_headers, ["x-csrf-token"]);
         let exported = export_curl(&data);
         assert!(exported.contains("$title"));
         assert!(exported.contains("$pass"));
+        assert!(exported.contains("$csrf_token"));
         assert!(!exported.contains("hunter2"));
         assert!(!exported.contains("secret-value"));
         assert!(!exported.contains("Cookie"));
         let saved = serde_json::to_string(&data).expect("serializes");
         assert!(!saved.contains("hunter2"));
         assert!(!saved.contains("secret-value"));
+    }
+
+    #[test]
+    fn a_login_body_keeps_its_password_as_a_flag_that_no_capture_fills() {
+        let body = r#"{"email":"ada@example.test","password":"hunter2"}"#;
+        let data = compile(&[post("post", "https://shop.example/api/login", body)]);
+        let command = &data.commands[0];
+        // Without the field a client cannot sign in, so its name stays a flag.
+        assert_eq!(
+            json_fields(command).expect("json body").get("password"),
+            Some(&optional(CliParamKind::String))
+        );
+        let filled = captured_flag_values(
+            command,
+            &[CapturedFlagSource {
+                url: "https://shop.example/api/login".to_owned(),
+                request_post_data: Some(body.to_owned()),
+                request_headers: None,
+            }],
+        );
+        assert_eq!(
+            filled
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+            [("email", "ada@example.test")]
+        );
+        assert!(
+            !serde_json::to_string(&data)
+                .expect("serializes")
+                .contains("hunter2")
+        );
+    }
+
+    /// The names of the header flags of `command`.
+    fn headers(command: &CliCommand) -> Vec<&str> {
+        command.headers.keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn a_header_the_site_asks_for_becomes_a_flag_that_no_capture_fills() {
+        let data = compile(&[CapturedCall {
+            resource_type: Some("Fetch".to_owned()),
+            status: Some(201),
+            request_headers: Some(strings([
+                ("Idempotency-Key", "k-1"),
+                ("X-Tenant", "acme"),
+                ("X-Requested-With", "XMLHttpRequest"),
+                ("Accept", "application/json"),
+                ("X-Api-Key", "SECRET-KEY"),
+                ("X-Csrf-Token", "t1"),
+            ])),
+            ..post(
+                "post",
+                "https://shop.example/api/checkout",
+                r#"{"email":"a@b.test"}"#,
+            )
+        }]);
+        let command = &data.commands[0];
+        // A header of the site's own is a flag. One a browser adds, one that holds
+        // a sign-in and a session header are not.
+        assert_eq!(
+            (headers(command), command_flag_names(command)),
+            (
+                vec!["idempotency-key", "x-tenant"],
+                vec!["idempotency-key", "x-tenant", "email"]
+            )
+        );
+        assert!(command.headers.values().all(|param| !param.required));
+        let filled = captured_flag_values(
+            command,
+            &[CapturedFlagSource {
+                url: "https://shop.example/api/checkout".to_owned(),
+                request_post_data: Some(r#"{"email":"a@b.test"}"#.to_owned()),
+                request_headers: Some(strings([("Idempotency-Key", "k-1"), ("X-Tenant", "acme")])),
+            }],
+        );
+        assert_eq!(filled, strings([("email", "a@b.test")]));
+        let saved = serde_json::to_string(&data).expect("serializes");
+        for value in ["k-1", "SECRET-KEY", "acme"] {
+            assert!(!saved.contains(value), "{value} reached the spec");
+        }
+    }
+
+    #[test]
+    fn a_command_without_a_header_flag_writes_none() {
+        let data = compile(&[post("post", "https://shop.example/api/items", "{}")]);
+        assert!(data.commands[0].headers.is_empty());
+        assert!(
+            !serde_json::to_string(&data.commands[0])
+                .expect("serializes")
+                .contains("headers")
+        );
+    }
+
+    #[test]
+    fn a_header_name_with_a_quote_a_line_break_or_a_shell_word_is_no_flag() {
+        let data = compile(&[CapturedCall {
+            resource_type: Some("Fetch".to_owned()),
+            status: Some(201),
+            request_headers: Some(strings([
+                ("X-Tenant", "acme"),
+                ("x-a'b", "1"),
+                ("x-a\nb", "1"),
+                ("x-$(id)", "1"),
+                ("x-`id`", "1"),
+            ])),
+            ..post(
+                "post",
+                "https://shop.example/api/checkout",
+                r#"{"email":"a@b.test"}"#,
+            )
+        }]);
+        assert_eq!(headers(&data.commands[0]), vec!["x-tenant"]);
+        let script = export_curl(&data);
+        for word in ["x-a'b", "x-a\nb", "$(id)", "`id`"] {
+            assert!(!script.contains(word), "{word} reached:\n{script}");
+        }
+    }
+
+    #[test]
+    fn a_header_flag_value_goes_out_as_it_is_and_a_line_break_is_refused() {
+        let command = CliCommand {
+            headers: record([("x-tenant", optional(CliParamKind::String))]),
+            ..command("post-checkout", "POST", "/api/checkout")
+        };
+        let built = build_cli_request(
+            "https://shop.example",
+            &command,
+            &strings([("x-tenant", "a'b $(id) `id`")]),
+        )
+        .expect("builds");
+        assert_eq!(built.headers, strings([("x-tenant", "a'b $(id) `id`")]));
+        for value in ["a\nb", "a\rb", "a\u{0}b"] {
+            assert_eq!(
+                build_cli_request(
+                    "https://shop.example",
+                    &command,
+                    &strings([("x-tenant", value)]),
+                ),
+                Err("x-tenant holds a line break or a control character".to_owned()),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn curl_quotes_a_field_name_and_a_path_that_hold_shell_characters() {
+        let command = CliCommand {
+            body: Some(CliBody {
+                json: Some(record([("a'b $(id)", optional(CliParamKind::String))])),
+                form: None,
+            }),
+            ..command("post-items", "POST", "/api/$(id)/`id`/\"x\"")
+        };
+        let data = CliData {
+            commands: vec![command],
+            ..shop()
+        };
+        let script = export_curl(&data);
+        assert!(
+            script.contains(r#""$BASE/api/\$(id)/\`id\`/\"x\"""#),
+            "{script}"
+        );
+        assert!(
+            script.contains(r#"--data '{"a'\''b $(id)":"$a'\''b $(id)"}'"#),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn a_header_flag_is_listed_and_exported_as_a_header() {
+        let listed = CliCommand {
+            headers: record([("idempotency-key", optional(CliParamKind::String))]),
+            ..command("post-checkout", "POST", "/api/checkout")
+        };
+        let data = CliData {
+            site: "shop".to_owned(),
+            title: "shop.example".to_owned(),
+            base_url: "https://shop.example".to_owned(),
+            commands: vec![listed],
+            writes: false,
+        };
+        assert_eq!(
+            describe_cli(&data, None).lines().nth(6),
+            Some("  --idempotency-key string header")
+        );
+        assert!(export_curl(&data).contains("-H 'idempotency-key: $idempotency-key'"));
+        let example: Value =
+            serde_json::from_str(&cli_run_example("r1", &data.commands[0], &Record::new()))
+                .expect("JSON");
+        assert_eq!(example["inputs"], json!({ "idempotency-key": "" }));
+    }
+
+    #[test]
+    fn a_query_field_with_a_secret_name_stays_a_flag() {
+        let data = compile(&[call(
+            "get",
+            "https://shop.example/api/verify?email=ada@example.test&token=t0ken-value",
+        )]);
+        let command = &data.commands[0];
+        let flag = Some(&optional(CliParamKind::String));
+        assert_eq!(
+            (command.query.get("email"), command.query.get("token")),
+            (flag, flag)
+        );
+        let filled = captured_flag_values(
+            command,
+            &[CapturedFlagSource {
+                url: "https://shop.example/api/verify?email=ada@example.test&token=t0ken-value"
+                    .to_owned(),
+                request_post_data: None,
+                request_headers: None,
+            }],
+        );
+        assert_eq!(filled.get("token"), None);
     }
 
     #[test]
@@ -2313,21 +2649,25 @@ mod tests {
             compile_cli(calls, &opts).expect("compiles")
         };
         let mixed = [
-            call("1", "https://t.example/p1"),
-            call("2", "https://t.example/p2"),
+            // Words with a number: `p1` alone would be one id and so one command.
+            call("1", "https://t.example/page1"),
+            call("2", "https://t.example/page2"),
             CapturedCall {
                 mime_type: Some("Application/JSON".to_owned()),
-                ..call("3", "https://t.example/p3")
+                ..call("3", "https://t.example/page3")
             },
             CapturedCall {
                 response_body: Some("\u{feff} [1]".to_owned()),
-                ..call("4", "https://t.example/p4")
+                ..call("4", "https://t.example/page4")
             },
         ];
-        assert_eq!(paths(&limited(&mixed, 2)), ["/p3", "/p4"]);
-        assert_eq!(paths(&limited(&mixed, 4)), ["/p1", "/p2", "/p3", "/p4"]);
+        assert_eq!(paths(&limited(&mixed, 2)), ["/page3", "/page4"]);
+        assert_eq!(
+            paths(&limited(&mixed, 4)),
+            ["/page1", "/page2", "/page3", "/page4"]
+        );
         let many: Vec<CapturedCall> = (0..25)
-            .map(|i| call(&format!("r{i}"), &format!("https://t.example/p{i}")))
+            .map(|i| call(&format!("r{i}"), &format!("https://t.example/page{i}")))
             .collect();
         assert_eq!(compile(&many).commands.len(), 20);
         assert_eq!(limited(&many, 0).commands.len(), 20);
@@ -2403,7 +2743,7 @@ mod tests {
     }
 
     #[test]
-    fn only_numeric_uuid_and_long_hex_segments_become_id_slots() {
+    fn numeric_uuid_and_long_hex_segments_become_id_slots() {
         let calls: Vec<CapturedCall> = [
             "/u/123",
             "/u/123abc",
@@ -2442,6 +2782,76 @@ mod tests {
         assert_eq!(
             data.commands[3].params,
             record(["id0", "id1"].map(|name| (name, param(CliParamKind::String, true))))
+        );
+    }
+
+    #[test]
+    fn an_id_of_letters_and_digits_in_a_path_becomes_a_flag() {
+        let calls: Vec<CapturedCall> = [
+            "/api/products/KIT-1",
+            "/api/checkout/ck_7003/address",
+            "/api/users/u6/follow",
+            "/api/posts/p40/like",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, path)| call(&format!("p{i}"), &format!("https://t.example{path}")))
+        .collect();
+        let data = compile(&calls);
+        assert_eq!(
+            paths(&data),
+            [
+                "/api/products/{id0}",
+                "/api/checkout/{id0}/address",
+                "/api/users/{id0}/follow",
+                "/api/posts/{id0}/like",
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_that_differ_in_such_an_id_are_one_command() {
+        let data = compile(&[
+            call("a", "https://t.example/api/products/KIT-1"),
+            call("b", "https://t.example/api/products/KIT-2"),
+            call("c", "https://t.example/api/products/KIT-1/reviews"),
+            call("d", "https://t.example/api/products/KIT-2/reviews"),
+        ]);
+        assert_eq!(
+            names(&data),
+            ["get-api-products-id0", "get-api-products-id0-reviews"]
+        );
+        assert_eq!(data.commands[0].evidence_request_ids, ["a", "b"]);
+        assert_eq!(data.commands[1].evidence_request_ids, ["c", "d"]);
+    }
+
+    #[test]
+    fn a_word_with_a_digit_in_it_stays_as_it_is() {
+        let calls: Vec<CapturedCall> = [
+            "/oauth2/token",
+            "/api/v1/orders",
+            "/api/v2beta/items",
+            "/api/files/base64",
+            "/api/digests/sha256",
+            "/api/lists/top-10",
+            "/api/encodings/utf-8",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, path)| call(&format!("p{i}"), &format!("https://t.example{path}")))
+        .collect();
+        let data = compile(&calls);
+        assert_eq!(
+            names(&data),
+            [
+                "get-oauth2-token",
+                "get-api-v1-orders",
+                "get-api-v2beta-items",
+                "get-api-files-base64",
+                "get-api-digests-sha256",
+                "get-api-lists-top-10",
+                "get-api-encodings-utf-8",
+            ]
         );
     }
 
@@ -2874,6 +3284,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
             url: url.to_owned(),
             method: method.to_owned(),
             body: body.map(str::to_owned),
+            headers: Record::new(),
         })
     }
 
