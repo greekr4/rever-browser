@@ -643,6 +643,24 @@ impl App {
         home: &Path,
     ) -> Result<Self, String> {
         let mut command = Command::new(app);
+        if std::env::var("REVER_TEST_SCAN_MODEL").is_ok_and(|m| m.trim() == apiscan::CODEX_MODEL) {
+            let origin = url::Url::parse(url).map_err(|e| e.to_string())?;
+            if origin.host_str() != Some("127.0.0.1") || origin.port() == Some(8099) {
+                return Err("the Codex test worker needs a local copy".into());
+            }
+            let codex_home = std::env::var_os("CODEX_HOME")
+                .filter(|home| Path::new(home).is_absolute())
+                .ok_or("the Codex test worker needs an absolute CODEX_HOME")?;
+            command
+                .env("CODEX_HOME", codex_home)
+                .env("REVER_TEST_SCAN_MODEL", apiscan::CODEX_MODEL)
+                .env("REVER_BENCH_EFFORT", apiscan::CODEX_EFFORT)
+                .env("REVER_BENCH_ORIGIN", origin.origin().ascii_serialization())
+                .env(
+                    "REVER_CLAUDE_CLI",
+                    root.join("crates/scan-bench/src/codex.mjs"),
+                );
+        }
         command
             .arg(url)
             .current_dir(root)

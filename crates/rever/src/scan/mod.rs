@@ -209,9 +209,8 @@ pub(crate) const LAB_OFF_LOOPBACK: &str = "https://shop.lab-asks-first.test/";
 /// A test hook: the agent and model a scan's sessions run on when `value` names
 /// them, as `REVER_TEST_SCAN_MODEL` does for a test instance that a harness starts
 /// and no one clicks (`scan-bench api`). A `glm` model is GLM through the Claude CLI
-/// and anything else is that model of the Claude CLI, as the dialog's model chip picks
-/// them. `None`, for nothing named, leaves the app's default: a user's app never sets
-/// the variable.
+/// and the bench supplies a Codex CLI adapter for Astra. Other names stay with the
+/// Claude CLI. Nothing named leaves the app's default.
 pub fn test_scan_model_named(
     value: Option<&str>,
 ) -> Option<(rever_ui_state::constants::AcpAgentId, String)> {
@@ -219,6 +218,9 @@ pub fn test_scan_model_named(
     let model = value?.trim();
     if model.is_empty() {
         return None;
+    }
+    if model == "gpt-6.3-astra" {
+        return Some((AcpAgentId::Codex, model.to_owned()));
     }
     // `glm` alone is GLM at its own default, which the picker calls `default`.
     let glm = model.starts_with("glm");
@@ -2877,6 +2879,10 @@ mod tests {
         assert_eq!(
             named("claude-sonnet-5-5"),
             Some((AcpAgentId::ClaudeCode, "claude-sonnet-5-5".to_owned()))
+        );
+        assert_eq!(
+            named("gpt-6.3-astra"),
+            Some((AcpAgentId::Codex, "gpt-6.3-astra".to_owned()))
         );
         // `glm` alone is GLM at its own default, as the picker's `default` is.
         assert_eq!(

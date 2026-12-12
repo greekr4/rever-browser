@@ -16,7 +16,7 @@
 //! `~/.rever-e2e/scoreboard.jsonl`, and removes the data folder and the home.
 //!
 //! The model is whatever `REVER_TEST_SCAN_MODEL` names. A run counts only when the
-//! scan's log names the GLM agent and the CLI's session logs say a `glm` model answered.
+//! scan's log and the CLI's session logs agree on the agent that answered.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -312,7 +312,7 @@ fn sign_in_account(truth: &ApiTruth) -> Option<Account> {
 }
 
 /// Whether a run counts toward what the scans find: it ended on its own and its
-/// sessions ran on GLM.
+/// sessions ran on the requested model.
 fn counts(model_verified: bool, end: &str) -> bool {
     model_verified && end.starts_with("done")
 }
@@ -1051,7 +1051,8 @@ struct Line<'a> {
     model: String,
     /// The model that answered the scan's sessions, from the CLI's logs.
     session_model: String,
-    /// The scan's log names the GLM agent and a `glm` model answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<&'static str>,
     model_verified: bool,
     expected: usize,
     found: usize,
@@ -1083,7 +1084,7 @@ struct Line<'a> {
     tool_secs: u64,
     api_errors: u64,
     /// Whether the run counts toward what the scans find: it ended on its own and
-    /// its sessions ran on GLM.
+    /// its sessions ran on the requested model.
     counts: bool,
     export: Export,
 }
@@ -1472,14 +1473,20 @@ fn score_run(
         &hits,
         log_text.as_deref().unwrap_or_default(),
     );
-    // The CLI logs the sessions under `~/.claude/projects`, in a folder named after
-    // this run's data folder, which no other run has.
-    let sessions = session_stats(&logs_dir(run.data));
+    let model = log.start["model"].as_str().unwrap_or_default().to_owned();
+    // The Codex worker writes only metering data in this instance's scratch folder.
+    let codex = model.starts_with("Codex ");
+    let sessions = if codex {
+        session_stats(&run.data.join("agent-scratch"))
+    } else {
+        session_stats(&logs_dir(run.data))
+    };
     let session_model = sessions
         .iter()
         .find(|stat| !stat.model.is_empty())
         .map_or(String::new(), |stat| stat.model.clone());
-    let model = log.start["model"].as_str().unwrap_or_default().to_owned();
+    let model_verified =
+        is_glm(&model, &session_model) || verified_codex(&model, log.explored, &sessions);
     let of_end = |name: &str| {
         log.end
             .as_ref()
@@ -1525,7 +1532,8 @@ fn score_run(
             build: &build,
             model: model.clone(),
             session_model: session_model.clone(),
-            model_verified: is_glm(&model, &session_model),
+            model_verified,
+            effort: codex.then_some(CODEX_EFFORT),
             expected,
             found,
             missed: missed.clone(),
@@ -1545,7 +1553,7 @@ fn score_run(
             model_wait_secs: wait.model_secs.round() as u64,
             tool_secs: wait.tool_secs.round() as u64,
             api_errors: wait.api_errors,
-            counts: counts(is_glm(&model, &session_model), &scanned.end),
+            counts: counts(model_verified, &scanned.end),
             export: Export::default(),
         },
         url: &truth.url,
@@ -1607,9 +1615,9 @@ fn score_run(
             &session_model
         },
         if score.line.model_verified {
-            "GLM verified"
+            "model verified"
         } else {
-            "NOT a GLM run: do not count it"
+            "unverified model: do not count it"
         }
     );
     println!(
@@ -1661,15 +1669,27 @@ fn score_run(
     if let Session::Refused(why) = &scanned.session {
         return Err(format!("the sign in did not happen: {why}"));
     }
-    // A run with model workers counts only on GLM. Without them there is no model to
+    // A run with model workers needs verification. Without them there is no model to
     // prove, and the line says so with `none`.
     if options.explore && !score.line.model_verified {
         return Err(format!(
-            "the run is not on GLM (scan log {}, sessions {}): do not count it",
+            "model mismatch (scan log {}, sessions {}): do not count it",
             score.line.model, score.line.session_model
         ));
     }
     Ok(())
+}
+
+pub const CODEX_MODEL: &str = "gpt-6.3-astra";
+pub const CODEX_EFFORT: &str = "low";
+
+fn verified_codex(model: &str, workers: usize, sessions: &[logs::SessionStat]) -> bool {
+    model.strip_prefix("Codex ") == Some(CODEX_MODEL)
+        && workers > 0
+        && sessions.len() == workers
+        && sessions
+            .iter()
+            .all(|s| s.model == CODEX_MODEL && s.output_tokens > 0)
 }
 
 /// Whether the scan's log names the GLM agent and a `glm` model answered. A scan
@@ -1859,6 +1879,12 @@ const LINE_FIELDS: &[&str] = &[
     "model",
     "session_model",
     "model_verified",
+    "effort",
+    "quota_before",
+    "quota_after",
+    "quota_delta",
+    "quota_per_found",
+    "seconds_per_found",
     "expected",
     "found",
     "missed",
@@ -2446,6 +2472,24 @@ mod tests {
             tomorrow,
             downloads.join("apiscan-127.0.0.1-2026-12-12.html")
         );
+    }
+
+    #[test]
+    fn codex_requires_a_matching_response_for_every_worker() {
+        let model = "Codex gpt-6.3-astra";
+        let stat = logs::SessionStat {
+            model: "gpt-6.3-astra".into(),
+            turns: 1,
+            output_tokens: 5,
+            ..Default::default()
+        };
+        let sessions = std::slice::from_ref(&stat);
+        assert!(verified_codex(model, 1, sessions));
+        assert!(!verified_codex(model, 2, sessions));
+        assert!(!verified_codex(model, 0, &[]));
+        assert!(!verified_codex("ClaudeCode gpt-6.3-astra", 1, sessions));
+        assert!(!verified_codex("Codex gpt-other", 1, sessions));
+        assert!(!verified_codex(model, 1, &[logs::SessionStat::default()]));
     }
 
     #[test]
