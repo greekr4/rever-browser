@@ -157,14 +157,24 @@ fn dialog_frame(rx: f32, ry: f32, w: f32) -> Div {
 }
 
 /// The intensity an API scan of `target` works at, for its Risk row. Model workers
-/// click and type on a local or lab target, or on a public one the user said yes to
-/// for the scan on screen (`yes`) ("probe"). Any other target is only opened and
+/// click and type on a loopback target, or on a public or lab one the user said yes
+/// to for the scan on screen (`yes`) ("probe"). Any other target is only opened and
 /// watched ("readonly").
 fn api_scan_intensity(target: &str, yes: bool) -> &'static str {
     if crate::scan::may_explore(target, yes) {
         "probe"
     } else {
         "readonly"
+    }
+}
+
+/// The locale keys of the two lines that ask before exploring `target`: what the host
+/// is, and what a yes does to it.
+fn ask_keys(target: &str) -> (&'static str, &'static str) {
+    if crate::scan::holds_write_fence(target) {
+        ("scan.ask.public", "scan.ask.explore")
+    } else {
+        ("scan.ask.lab", "scan.ask.exploreLab")
     }
 }
 
@@ -756,8 +766,8 @@ impl Browser {
                     .when(log_open, |section| section.child(body))
             });
 
-        // A public target asks once before its API scan, as prompt lines in the log
-        // box: y explores, n or Enter keeps the watch only scan.
+        // A public or lab target off loopback asks once before its API scan, as prompt
+        // lines in the log box: y explores, n or Enter keeps the watch only scan.
         let ask_section: Option<AnyElement> = self
             .scan_public_ask
             .as_deref()
@@ -767,6 +777,7 @@ impl Browser {
                     .ok()
                     .and_then(|url| url.host_str().map(str::to_owned))
                     .unwrap_or_else(|| asked.to_owned());
+                let (host_key, explore_key) = ask_keys(asked);
                 let line = |glyph: &'static str| {
                     div()
                         .flex()
@@ -825,7 +836,7 @@ impl Browser {
                         line("»").child(
                             div()
                                 .text_color(rgb(CRT_FG))
-                                .child(lang.t("scan.ask.public").replace("{host}", &host)),
+                                .child(lang.t(host_key).replace("{host}", &host)),
                         ),
                     )
                     .child(
@@ -834,7 +845,7 @@ impl Browser {
                                 .flex_1()
                                 .text_color(rgb(CRT_FG))
                                 .line_height(relative(1.4))
-                                .child(lang.t("scan.ask.explore").replace(
+                                .child(lang.t(explore_key).replace(
                                     "{tokens}",
                                     &crate::scan::grouped(crate::scan::EXPLORE_SCAN_TOKENS),
                                 )),
@@ -1111,6 +1122,32 @@ mod tests {
     #[test]
     fn a_public_api_scan_answered_yes_is_caution() {
         assert_eq!(api_scan_intensity("https://example.com/", true), "probe");
+    }
+
+    #[test]
+    fn a_lab_host_off_loopback_is_safe_until_a_yes() {
+        let lab = crate::scan::LAB_OFF_LOOPBACK;
+        let _lab = crate::scan::lab_hosts_for_test(&[lab]);
+        assert_eq!(
+            (
+                api_scan_intensity(lab, false),
+                api_scan_intensity(lab, true)
+            ),
+            ("readonly", "probe")
+        );
+    }
+
+    #[test]
+    fn the_question_about_a_lab_host_does_not_say_public_or_held() {
+        let lab = crate::scan::LAB_OFF_LOOPBACK;
+        let _lab = crate::scan::lab_hosts_for_test(&[lab]);
+        assert_eq!(
+            (ask_keys(lab), ask_keys("https://shop.example.com/")),
+            (
+                ("scan.ask.lab", "scan.ask.exploreLab"),
+                ("scan.ask.public", "scan.ask.explore")
+            )
+        );
     }
 
     #[test]
