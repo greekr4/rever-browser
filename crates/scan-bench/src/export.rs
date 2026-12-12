@@ -342,12 +342,13 @@ pub fn run(options: &Options, _root: &Path) -> Result<(), String> {
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    let copy = copy_to_use_now(&key.url)?;
     let server = Server::start(
         &key.url,
         options.server.as_deref().or(key.server.as_deref()),
         beside_the_key,
     )?;
-    let scored = score(options, &key);
+    let scored = score(options, &key, copy == Copy::Start);
     server.stop();
     let score = scored?;
     let path = options.out.join("export-score.json");
@@ -388,6 +389,63 @@ fn record(run: &Path, score: &Score) -> Result<(), String> {
         .ok_or_else(not_a_run)?;
     let of = |count: Count| format!("{}/{}", count.ok, count.total);
     crate::apiscan::record_export(e2e, name, Some(&of(score.cli)), Some(&of(score.mcp)))
+}
+
+/// What the check does about the copy before it calls anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Copy {
+    /// Nothing listens: the check starts the copy and starts it clean.
+    Start,
+    /// The copy stands there and no scan uses it, as the server of the old
+    /// harness does. It is used as it is and not reset.
+    Use,
+    /// A scan of the program uses the copy. It is left to that scan.
+    Wait,
+}
+
+/// What to do about the copy: a port nobody listens on is the check's to start,
+/// one a scan uses is that scan's, and any other is used as it is.
+fn copy_to_use(listening: bool, scan_runs: bool) -> Copy {
+    match (listening, scan_runs) {
+        (false, _) => Copy::Start,
+        (true, false) => Copy::Use,
+        (true, true) => Copy::Wait,
+    }
+}
+
+/// How long the check waits for a scan that uses the copy.
+const COPY_WAIT_MAX: Duration = Duration::from_secs(20 * 60);
+
+/// What the check does about the copy of `url`. A scan of the program that uses
+/// the copy right now is waited for: its copy and its log are that scan's.
+fn copy_to_use_now(url: &str) -> Result<Copy, String> {
+    let Some(authority) = crate::truth::host_port(url) else {
+        return Ok(Copy::Start);
+    };
+    let mut waited = Duration::ZERO;
+    loop {
+        let listening = crate::listening(authority);
+        let scan_runs = listening && a_scan_of_the_program_runs();
+        match copy_to_use(listening, scan_runs) {
+            Copy::Wait if waited < COPY_WAIT_MAX => {
+                if waited.is_zero() {
+                    println!("Another scan uses the copy. The check waits for it.");
+                }
+                std::thread::sleep(Duration::from_secs(10));
+                waited += Duration::from_secs(10);
+            }
+            copy => return Ok(copy),
+        }
+    }
+}
+
+/// Whether a scan of the program (`scan-bench api`) runs on this machine now. The
+/// check itself runs `scan-bench export`, which the pattern does not match.
+fn a_scan_of_the_program_runs() -> bool {
+    Command::new("pgrep")
+        .args(["-f", "scan-bench api"])
+        .output()
+        .is_ok_and(|output| !output.stdout.is_empty())
 }
 
 /// How many endpoints of the key passed, of how many.
@@ -538,7 +596,7 @@ fn hit_log(options: &Options, key: &Key) -> Option<PathBuf> {
 }
 
 /// Exports the capture and calls every endpoint of the key through both runners.
-fn score(options: &Options, key: &Key) -> Result<Score, String> {
+fn score(options: &Options, key: &Key, started: bool) -> Result<Score, String> {
     fs::create_dir_all(&options.out)
         .map_err(|error| format!("{}: {error}", options.out.display()))?;
     let exported = export(options)?;
@@ -562,8 +620,14 @@ fn score(options: &Options, key: &Key) -> Result<Score, String> {
     };
     fs::create_dir_all(&callers.data_dir)
         .map_err(|error| format!("{}: {error}", callers.data_dir.display()))?;
-    // A copy that holds what the scan left starts clean, with an empty log.
-    reset(&key.url);
+    // A copy the check started begins clean before each runner, since the calls
+    // of one change what the next meets. One that stood there is used as it is:
+    // it may be another scan's.
+    let start_clean = || {
+        if started {
+            reset(&key.url);
+        }
+    };
     let mut score = Score {
         run: options.run.file_name().map_or_else(
             || options.run.display().to_string(),
@@ -574,6 +638,7 @@ fn score(options: &Options, key: &Key) -> Result<Score, String> {
     };
 
     // The command line first. Every call is a new run that reads what was kept.
+    start_clean();
     let outcomes = pass(
         &mut |_endpoint: &Endpoint, role: Option<&str>, plan| Ok(callers.command_line(role, plan)),
         &mut Session::new(key, &bundle),
@@ -587,6 +652,7 @@ fn score(options: &Options, key: &Key) -> Result<Score, String> {
     // Then the server. It keeps a sign-in in memory and reads what was kept when it
     // starts, so a bundle of its own gets a server of its own.
     let mut servers: Vec<Served> = Vec::new();
+    start_clean();
     let outcomes = pass(
         &mut |endpoint: &Endpoint, role: Option<&str>, plan| {
             let _ = endpoint;
@@ -750,7 +816,19 @@ fn pass(
         };
         let mut reasons = session.problems(endpoint.role());
         let replied = call(endpoint, endpoint.role(), plan.clone())?;
-        let outcome = Outcome::checked(&plan, endpoint, key.account_of(endpoint.role()), replied);
+        let mut outcome =
+            Outcome::checked(&plan, endpoint, key.account_of(endpoint.role()), replied);
+        // A 404 may answer an id of the key that an earlier run of the copy made.
+        // The latest answer that holds such an id is tried once.
+        if outcome.answer.status == Some(404)
+            && let Some(values) = find(session.bundle, endpoint)
+                .ok()
+                .and_then(|command| revived(command, endpoint, &session.answers))
+            && let Ok(again) = Plan::of(session, endpoint, &values)
+        {
+            let replied = call(endpoint, endpoint.role(), again.clone())?;
+            outcome = Outcome::checked(&again, endpoint, key.account_of(endpoint.role()), replied);
+        }
         reasons.extend(outcome.reasons);
         let outcome = Outcome { reasons, ..outcome };
         if let Some(body) = outcome.answer.json() {
@@ -1286,6 +1364,55 @@ fn arguments(
     Ok(arguments)
 }
 
+/// The values for a second try of `endpoint` through `command` once the copy
+/// answered 404: those of the key with every id of the path replaced by the one
+/// the latest answer holds under the name the key gives that id. An id of the key
+/// may be one of an earlier run of the copy, as a checkout left open. `None` when
+/// nothing changes.
+fn revived(
+    command: &Flags,
+    endpoint: &Endpoint,
+    answers: &[Value],
+) -> Option<BTreeMap<String, Value>> {
+    let path = segments(&command.path);
+    let key_path = segments(&endpoint.path);
+    let mut values = endpoint.example.clone();
+    let mut changed = false;
+    for name in command.params.keys() {
+        let Some(at) = path
+            .iter()
+            .position(|segment| *segment == format!("{{{name}}}"))
+        else {
+            continue;
+        };
+        // A concrete segment of the key's path names no field of an answer.
+        let Some(id) = key_path
+            .get(at)
+            .copied()
+            .filter(|segment| placeholder(segment))
+        else {
+            continue;
+        };
+        let id = id.trim_matches(['{', ':', '}']);
+        // The latest answer, and only a field of its own: a nested `id` is another record's.
+        let found = answers
+            .iter()
+            .rev()
+            .find_map(|answer| answer.get(id))
+            .filter(|value| value.is_string() || value.is_number());
+        let Some(found) = found else {
+            continue;
+        };
+        // The first try went with the id the key gives, or with none at all.
+        if values.get(id) != Some(found) {
+            values.remove(id);
+            values.insert(name.clone(), found.clone());
+            changed = true;
+        }
+    }
+    changed.then_some(values)
+}
+
 /// A value as a command line gives it: text.
 fn plain(value: &Value) -> String {
     match value {
@@ -1504,14 +1631,17 @@ struct Flags {
     #[serde(default)]
     query: BTreeMap<String, Field>,
     #[serde(default)]
+    headers: BTreeMap<String, Field>,
+    #[serde(default)]
     body: Option<Body>,
 }
 
 impl Flags {
     /// Every query field and JSON body field with whether it is required.
     fn fields(&self) -> Vec<(&str, bool)> {
-        self.query
+        self.headers
             .iter()
+            .chain(&self.query)
             .chain(
                 self.body
                     .iter()
@@ -2132,6 +2262,67 @@ mod tests {
                     "the export has no flag --nope the key gives a value".to_owned()
                 )
             );
+        }
+
+        /// The export of a checkout: every call of it has the id of the one before.
+        const CHECKOUT: &str = r#"{
+          "baseUrl": "http://127.0.0.1:8200",
+          "endpoints": [
+            { "command": { "name": "get-api-checkout-id0", "method": "GET", "path": "/api/checkout/{id0}", "params": { "id0": { "kind": "string", "required": true } }, "query": {}, "body": null } },
+            { "command": { "name": "put-api-checkout-id0-address", "method": "PUT", "path": "/api/checkout/{id0}/address", "params": { "id0": { "kind": "string", "required": true } }, "query": {},
+                "body": { "json": { "line1": { "kind": "string", "required": true } } } } }
+          ]
+        }"#;
+
+        fn checkout_endpoint() -> Endpoint {
+            serde_json::from_str(
+                r#"{ "method": "PUT", "path": "/api/checkout/{id}/address", "example": { "id": "ck_7003", "line1": "1 Main St" } }"#,
+            )
+            .expect("an endpoint")
+        }
+
+        #[test]
+        fn a_second_try_takes_each_id_from_the_latest_answer_that_holds_one() {
+            // `ck_7003` is an id of an earlier run of the copy. The checkout this
+            // run made answered with its own.
+            let (bundle, endpoint) = (bundle(CHECKOUT), checkout_endpoint());
+            let command = find(&bundle, &endpoint).expect("a command");
+            let answers = [
+                json!({ "user": { "id": "u1" } }),
+                json!({ "id": "ck_7001", "total": 55 }),
+            ];
+            let second = revived(command, &endpoint, &answers);
+            assert_eq!(
+                second,
+                Some(
+                    [
+                        ("id0".to_owned(), json!("ck_7001")),
+                        ("line1".to_owned(), json!("1 Main St")),
+                    ]
+                    .into_iter()
+                    .collect()
+                )
+            );
+        }
+
+        #[test]
+        fn there_is_no_second_try_when_no_answer_holds_such_an_id() {
+            let (bundle, endpoint) = (bundle(CHECKOUT), checkout_endpoint());
+            let command = find(&bundle, &endpoint).expect("a command");
+            let second = revived(
+                command,
+                &endpoint,
+                &[json!({ "user": { "id": "u1" } }), json!({ "ok": true })],
+            );
+            assert_eq!(second, None);
+        }
+
+        #[test]
+        fn there_is_no_second_try_when_the_latest_answer_holds_the_id_of_the_key() {
+            let (bundle, endpoint) = (bundle(CHECKOUT), checkout_endpoint());
+            let command = find(&bundle, &endpoint).expect("a command");
+            let second = revived(command, &endpoint, &[json!({ "id": "ck_7003" })]);
+            assert_eq!(second, None);
         }
 
         #[test]
@@ -2821,6 +3012,28 @@ mod tests {
                 ),
                 ("GET /api/products?category=lamp", "POST /api/reviews")
             );
+        }
+    }
+
+    mod copy {
+        use super::*;
+
+        #[test]
+        fn a_port_nobody_listens_on_is_the_check_s_to_start() {
+            assert_eq!(
+                (copy_to_use(false, false), copy_to_use(false, true)),
+                (Copy::Start, Copy::Start)
+            );
+        }
+
+        #[test]
+        fn a_copy_no_scan_uses_is_used_as_it_is() {
+            assert_eq!(copy_to_use(true, false), Copy::Use);
+        }
+
+        #[test]
+        fn a_copy_a_scan_uses_is_left_to_that_scan() {
+            assert_eq!(copy_to_use(true, true), Copy::Wait);
         }
     }
 
