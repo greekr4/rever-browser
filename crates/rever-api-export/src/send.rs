@@ -1,11 +1,13 @@
-//! The transport of both runners: [`send_verified`], the one send path that
-//! checks the server certificate.
+//! The transport of both runners: [`send_verified_same_origin`], the send path
+//! that checks the server certificate and talks to the bundle's own origin only.
 
-use rever_tools_http::{replay_spec, send_verified};
+use rever_tools_http::{replay_spec, send_verified_same_origin};
 
 use crate::call::{BoxFuture, Reply, Request, TIMEOUT, Transport};
 
-/// Sends through [`send_verified`] and gives the call core [`TIMEOUT`] for it.
+/// Sends through [`send_verified_same_origin`] and gives the call core [`TIMEOUT`]
+/// for it. A redirect to another scheme, host or port comes back as its 3xx answer:
+/// no sign-in body, header or cookie goes there, and none of its cookies is kept.
 pub struct Verified;
 
 impl Transport for Verified {
@@ -17,7 +19,7 @@ impl Transport for Verified {
                 request.headers.clone(),
                 request.body.clone(),
             );
-            let outcome = send_verified(&spec, TIMEOUT).await;
+            let outcome = send_verified_same_origin(&spec, TIMEOUT).await;
             // One pair per header, so a server that sets two cookies has two.
             let set_cookies = outcome
                 .headers
@@ -37,9 +39,116 @@ impl Transport for Verified {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use rstest::rstest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     use super::*;
+
+    /// Answers one connection after another with the next of `answers`, each once
+    /// the whole request is in, and keeps every request it got.
+    fn serve(listener: TcpListener, answers: Vec<String>) -> Arc<Mutex<Vec<String>>> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&requests);
+        tokio::spawn(async move {
+            for answer in answers {
+                let (mut socket, _) = listener.accept().await.expect("a client");
+                let mut received = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let text = String::from_utf8_lossy(&received).to_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|length| length.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if received.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                    let read = socket.read(&mut buffer).await.expect("reads");
+                    if read == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&buffer[..read]);
+                }
+                kept.lock()
+                    .expect("not poisoned")
+                    .push(String::from_utf8_lossy(&received).into_owned());
+                socket.write_all(answer.as_bytes()).await.expect("answers");
+            }
+        });
+        requests
+    }
+
+    async fn listener() -> (TcpListener, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+        let port = listener.local_addr().expect("address").port();
+        (listener, port)
+    }
+
+    fn redirect(status: u16, location: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} Moved\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    const DONE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone";
+
+    #[rstest]
+    #[case::a_302_to_another_port(302, "127.0.0.1")]
+    #[case::a_307_to_another_port(307, "127.0.0.1")]
+    #[case::a_302_to_another_host(302, "localhost")]
+    #[case::a_307_to_another_host(307, "localhost")]
+    #[tokio::test]
+    async fn a_redirect_off_the_origin_comes_back_and_nothing_goes_there(
+        #[case] status: u16,
+        #[case] host: &str,
+    ) {
+        let (site, port) = listener().await;
+        let (other, other_port) = listener().await;
+        serve(
+            site,
+            vec![redirect(
+                status,
+                &format!("http://{host}:{other_port}/take"),
+            )],
+        );
+        let reached = serve(other, vec![DONE.to_owned()]);
+
+        let reply = Verified
+            .send(&request(format!("http://127.0.0.1:{port}/api/login")))
+            .await;
+
+        assert_eq!((reply.status, reply.error.as_deref()), (status, None));
+        assert!(
+            reached.lock().expect("not poisoned").is_empty(),
+            "the other server got {:?}",
+            reached.lock().expect("not poisoned")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_within_the_origin_is_followed() {
+        let (site, port) = listener().await;
+        let requests = serve(site, vec![redirect(307, "/api/next"), DONE.to_owned()]);
+
+        let reply = Verified
+            .send(&request(format!("http://127.0.0.1:{port}/api/login")))
+            .await;
+
+        assert_eq!((reply.status, reply.body.as_str()), (200, "done"));
+        let requests = requests.lock().expect("not poisoned");
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].starts_with("POST /api/next "),
+            "{}",
+            requests[1]
+        );
+    }
 
     fn request(url: String) -> Request {
         Request {
