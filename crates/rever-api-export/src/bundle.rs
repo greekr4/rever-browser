@@ -181,6 +181,32 @@ impl SignInCall {
     }
 }
 
+/// Whether `path` signs in: its last segment is `login` or `signin`, read without
+/// its `-` and `_`, so `/api/log-in/` and `/sign_in` count too. A path with a
+/// segment that could take a request to another path never does (see [`walks`]).
+fn is_sign_in_path(path: &str) -> bool {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let segments: Vec<&str> = path.split('/').collect();
+    !segments.iter().any(|segment| walks(segment))
+        && segments.last().is_some_and(|last| {
+            !last.contains('{')
+                && path_words(last)
+                    .last()
+                    .is_some_and(|word| matches!(word.as_str(), "login" | "signin"))
+        })
+}
+
+/// Whether a path segment, or a value that fills one, could take a request to
+/// another path once a server reads it: `.` or `..`, also encoded, or one that
+/// holds a slash or a backslash, also encoded.
+pub(crate) fn walks(segment: &str) -> bool {
+    let segment = segment.to_ascii_lowercase().replace("%2e", ".");
+    matches!(segment.as_str(), "." | "..")
+        || segment.contains(['/', '\\'])
+        || segment.contains("%2f")
+        || segment.contains("%5c")
+}
+
 /// Each segment of `path` in lower case without its `-`, `_` and other marks, so
 /// `/api/Sign-In` reads as `api` and `signin`.
 fn path_words(path: &str) -> Vec<String> {
@@ -427,14 +453,13 @@ impl ApiBundle {
     }
 
     /// Whether `command` runs while writes are off: only the sign-in, and only when
-    /// it is a POST whose path has a `login` or a `signin`. A PUT, a PATCH, or a
-    /// call to a session, an auth or a token follows `writes`.
+    /// it is a POST to a sign-in path (see [`is_sign_in_path`]). A PUT, a PATCH, a
+    /// call behind a login such as `/login/otp/resend`, or a call to a session, an
+    /// auth or a token follows `writes`.
     pub fn runs_with_writes_off(&self, command: &CliCommand) -> bool {
         self.is_sign_in(command)
             && command.method.eq_ignore_ascii_case("POST")
-            && path_words(&command.path)
-                .iter()
-                .any(|word| matches!(word.as_str(), "login" | "signin"))
+            && is_sign_in_path(&command.path)
     }
 
     /// The endpoint whose command is named `command`, as `rever api call` names it.

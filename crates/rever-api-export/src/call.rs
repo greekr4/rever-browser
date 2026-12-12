@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::bundle::{ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError, SignInCall};
+use crate::bundle::{
+    ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError, SignInCall, walks,
+};
 
 /// How long one request may take.
 pub const TIMEOUT: Duration = Duration::from_secs(15);
@@ -116,6 +118,8 @@ pub struct Runner {
 pub struct KeptSignIn {
     kept: Mutex<Kept>,
     file: Option<PathBuf>,
+    /// The origin the kept sign-in is for, written into the file with it.
+    origin: Option<String>,
 }
 
 /// What a runner keeps of a site's answers.
@@ -134,14 +138,21 @@ impl KeptSignIn {
         Self {
             kept: Mutex::new(Kept::default()),
             file,
+            origin: None,
         }
     }
 
-    /// A keeper that holds what an earlier run wrote into `file`. A file that is
-    /// not there, that others can read or that does not read keeps nothing.
-    pub fn read(file: PathBuf) -> Self {
+    /// A keeper for the site at `origin` that holds what an earlier run wrote into
+    /// `file`. A file that is not there, that others can read, that does not read or
+    /// that was kept for another origin keeps nothing.
+    pub fn read(file: PathBuf, origin: &str) -> Self {
         let kept = read_sign_in_file(&file)
             .ok()
+            .filter(|kept| {
+                kept.origin
+                    .as_deref()
+                    .is_some_and(|made| same_origin(made, origin))
+            })
             .map(|file| Kept {
                 headers: (!file.headers.is_empty()).then_some(file.headers),
                 cookies: file.cookies,
@@ -150,6 +161,7 @@ impl KeptSignIn {
         Self {
             kept: Mutex::new(kept),
             file: Some(file),
+            origin: Some(origin.to_owned()),
         }
     }
 
@@ -194,6 +206,7 @@ impl KeptSignIn {
         let text = format!(
             "{}\n",
             serde_json::to_string_pretty(&SignInFile {
+                origin: self.origin.clone(),
                 headers: kept.headers.clone().unwrap_or_default(),
                 cookies: kept.cookies.clone(),
             })
@@ -292,10 +305,15 @@ impl Runner {
     ) -> Result<Request, CallError> {
         let command = &endpoint.command;
         // A POST to a login is the one write that runs while writes are off:
-        // without it no call behind it could be made.
-        if !self.bundle.runs_with_writes_off(command)
-            && run_gate(command.effect, self.bundle.writes).is_some()
-        {
+        // without it no call behind it could be made. A path value must not take it
+        // to another path.
+        let signs_in = self.bundle.runs_with_writes_off(command)
+            && command
+                .params
+                .keys()
+                .filter_map(|name| flags.get(name))
+                .all(|value| !walks(value));
+        if !signs_in && run_gate(command.effect, self.bundle.writes).is_some() {
             return Err(CallError::WritesDisabled);
         }
         let known = command_flag_names(command);
@@ -350,11 +368,20 @@ impl Runner {
         endpoint: &ApiEndpoint,
         flags: &Record<String>,
     ) -> Result<String, CallError> {
+        // A call `plan` refuses sends nothing, not even the CSRF call before it.
+        self.plan(endpoint, flags)?;
         self.fetch_csrf(endpoint).await;
         let request = self.plan(endpoint, flags)?;
         let reply = self.transport.send(&request).await;
         self.kept.as_ref().inspect(|kept| kept.keep_cookies(&reply));
         self.keep_sign_in(endpoint, &reply);
+        let reply = match self.bundle.is_sign_in(&endpoint.command) {
+            true => Reply {
+                body: masked_sign_in(&reply.body),
+                ..reply
+            },
+            false => reply,
+        };
         present(
             reply,
             endpoint.command.effect,
@@ -479,10 +506,13 @@ pub fn flags(arguments: &Map<String, Value>) -> Result<Record<String>, CallError
 
 impl Credentials {
     /// Reads the sign-in the bundle's `auth` names. `dir` is the bundle's folder,
-    /// where `auth.file` lives. `env` is the environment, which a test can hand in.
+    /// where `auth.file` lives, and `origin` the bundle's origin: a file made for
+    /// another scheme, host or port is refused. `env` is the environment, which a
+    /// test can hand in.
     pub fn load(
         auth: &Auth,
         dir: &Path,
+        origin: &str,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, LoadError> {
         Ok(match auth.mode {
@@ -491,6 +521,15 @@ impl Credentials {
             AuthMode::File => {
                 let path = dir.join(auth.file.as_deref().unwrap_or_default());
                 let file = read_sign_in_file(&path)?;
+                let made = file.origin.as_deref().unwrap_or("no origin");
+                if !same_origin(made, origin) {
+                    return Err(LoadError {
+                        path,
+                        message: format!(
+                            "it was made for {made}, not for {origin}. Export the bundle again with your sign-in included"
+                        ),
+                    });
+                }
                 if file.headers.is_empty() {
                     return Err(LoadError {
                         path,
@@ -528,10 +567,35 @@ fn env_sign_in(auth: &Auth, env: impl Fn(&str) -> Option<String>) -> Credentials
 /// writes the same shape after the call that signs in.
 #[derive(Serialize, Deserialize)]
 struct SignInFile {
+    /// The origin the sign-in is for. A file without one is for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
     #[serde(default)]
     headers: Record<String>,
     #[serde(default)]
     cookies: Record<String>,
+}
+
+/// The answer of the sign-in as it is shown: its JSON with every text value as
+/// `****`, so a token of any shape stays out of the terminal and the model. Numbers,
+/// bools and the field names stay. An answer that is no JSON is not shown.
+fn masked_sign_in(body: &str) -> String {
+    fn mask(value: &mut Value) {
+        match value {
+            Value::String(text) => "****".clone_into(text),
+            Value::Array(items) => items.iter_mut().for_each(mask),
+            Value::Object(fields) => fields.values_mut().for_each(mask),
+            _ => {}
+        }
+    }
+    match serde_json::from_str::<Value>(body) {
+        Ok(mut value) => {
+            mask(&mut value);
+            value.to_string()
+        }
+        Err(_) if body.trim().is_empty() => String::new(),
+        Err(_) => "[The answer of the sign-in is not JSON and is not shown.]".to_owned(),
+    }
 }
 
 /// What a field of a sign-in answer is called, whatever its case and its `-` or `_`.
@@ -755,6 +819,9 @@ mod tests {
     use super::*;
     use crate::test_support::{bundle as fixture, flags as values, ok, runner};
 
+    /// The origin of the fixture bundle.
+    const ORIGIN: &str = "https://api.shop.test";
+
     fn failed(error: &str) -> Reply {
         Reply {
             error: Some(error.to_owned()),
@@ -941,6 +1008,7 @@ mod tests {
         #[case::a_login("POST", "/api/auth/login")]
         #[case::a_signin("POST", "/signin")]
         #[case::a_sign_in_with_a_dash("POST", "/api/sign-in")]
+        #[case::a_log_in_with_a_dash_and_a_trailing_slash("POST", "/api/log-in/")]
         #[tokio::test]
         async fn a_post_to_a_login_or_a_signin_runs_while_writes_are_off(
             #[case] method: &str,
@@ -976,6 +1044,13 @@ mod tests {
         #[case::an_auth("POST", "/api/auth")]
         #[case::a_token("POST", "/oauth/token")]
         #[case::a_path_that_says_nothing_of_a_sign_in("POST", "/api/items")]
+        #[case::a_call_behind_a_login("POST", "/api/login/delete")]
+        #[case::a_login_in_the_middle("POST", "/login/otp/resend")]
+        #[case::a_dot_segment_past_a_signin("POST", "/signin/../admin")]
+        #[case::a_dot_segment_before_a_login("POST", "/admin/delete/../login")]
+        #[case::an_encoded_dot_segment("POST", "/admin/%2E%2E/login")]
+        #[case::an_encoded_slash("POST", "/admin%2Fdelete/login")]
+        #[case::an_encoded_backslash("POST", "/admin%5cdelete/login")]
         #[tokio::test]
         async fn any_other_sign_in_follows_writes(#[case] method: &str, #[case] path: &str) {
             let site = Site::new(200, LOGIN_ANSWER);
@@ -1005,6 +1080,43 @@ mod tests {
             assert_eq!(site.sent.lock().expect("not poisoned").len(), 1);
         }
 
+        #[rstest]
+        #[case::two_dots("..")]
+        #[case::one_dot(".")]
+        #[case::encoded_dots("%2e%2e")]
+        #[case::a_slash("a/b")]
+        #[case::a_backslash("a\\b")]
+        #[tokio::test]
+        async fn a_path_value_cannot_walk_the_sign_in_to_another_path(#[case] given: &str) {
+            let mut bundle = signing_in_at("POST", "/api/{tenant}/login", false);
+            let param = bundle.endpoints[0].command.params["id0"];
+            bundle.endpoints[1]
+                .command
+                .params
+                .insert("tenant".to_owned(), param);
+            let site = Site::new(200, LOGIN_ANSWER);
+            let runner = Runner::new(bundle, Credentials::None, site.clone());
+
+            assert_eq!(
+                failure(
+                    runner
+                        .call(&runner.bundle().endpoints[1], &values(&[("tenant", given)]))
+                        .await
+                        .expect_err("held")
+                ),
+                "writes disabled for this CLI. Set \"writes\": true in the bundle to allow it."
+            );
+            assert!(site.sent.lock().expect("not poisoned").is_empty());
+            runner
+                .call(
+                    &runner.bundle().endpoints[1],
+                    &values(&[("tenant", "acme")]),
+                )
+                .await
+                .expect("a plain value signs in");
+            assert_eq!(site.sent.lock().expect("not poisoned").len(), 1);
+        }
+
         #[tokio::test]
         async fn the_token_is_never_printed() {
             let (runner, _) = signed_in(signing_in(BY_NAME), LOGIN_ANSWER);
@@ -1020,6 +1132,36 @@ mod tests {
                 (false, true),
                 "{text}"
             );
+        }
+
+        #[tokio::test]
+        async fn a_sign_in_answer_shows_no_text_value_of_any_shape() {
+            let answer = r#"{"session":"sess_9f8e7d6c5b4a","user":{"id":"u1","roles":["admin"]},"expiresIn":3600,"ok":true}"#;
+            let (runner, _) = signed_in(signing_in(BY_NAME), answer);
+
+            let text = runner
+                .call(&runner.bundle().endpoints[1], &values(&[]))
+                .await
+                .expect("the sign-in call answers");
+
+            let (status, body) = text.split_once('\n').expect("a status line");
+            assert_eq!(status, "HTTP 200");
+            assert_eq!(
+                serde_json::from_str::<Value>(body).expect("the masked answer is JSON"),
+                json!({"session":"****","user":{"id":"****","roles":["****"]},"expiresIn":3600,"ok":true})
+            );
+        }
+
+        #[tokio::test]
+        async fn a_sign_in_answer_that_is_no_json_is_not_printed() {
+            let (runner, _) = signed_in(signing_in(BY_NAME), "token=sess_9f8e7d6c5b4a");
+
+            let text = runner
+                .call(&runner.bundle().endpoints[1], &values(&[]))
+                .await
+                .expect("the sign-in call answers");
+
+            assert!(!text.contains("sess_9f8e7d6c5b4a"), "{text}");
         }
 
         #[tokio::test]
@@ -1083,7 +1225,7 @@ mod tests {
             let file = scratch.0.join("sign-in.json");
             let (runner, _) = signed_in(signing_in(BY_NAME), LOGIN_ANSWER);
             let runner =
-                runner.keeping_sign_in(Some(Arc::new(KeptSignIn::in_file(Some(file.clone())))));
+                runner.keeping_sign_in(Some(Arc::new(KeptSignIn::read(file.clone(), ORIGIN))));
             sign_in_then_read(&runner).await;
             let text = std::fs::read_to_string(&file).expect("the file is there");
             let mode = std::fs::metadata(&file)
@@ -1100,11 +1242,38 @@ mod tests {
 
             // The next run of the command line starts with it.
             let (next, site) = signed_in(signing_in(BY_NAME), LOGIN_ANSWER);
-            let next = next.keeping_sign_in(Some(Arc::new(KeptSignIn::read(file))));
+            let next = next.keeping_sign_in(Some(Arc::new(KeptSignIn::read(file, ORIGIN))));
             next.call(&next.bundle().endpoints[0], &values(&[("id0", "7")]))
                 .await
                 .expect("the read answers");
             assert_eq!(authorizations(&site), [Some(format!("Bearer {TOKEN}"))]);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_sign_in_kept_for_another_origin_is_not_sent() {
+            let scratch = Scratch::new();
+            let file = scratch.file(
+                "sign-in.json",
+                r#"{ "origin": "http://api.shop.test", "headers": { "authorization": "Bearer old" },
+                     "cookies": { "sid": "old" } }"#,
+                0o600,
+            );
+            let (next, site) = signed_in(signing_in(BY_NAME), LOGIN_ANSWER);
+            let next = next.keeping_sign_in(Some(Arc::new(KeptSignIn::read(file, ORIGIN))));
+
+            next.call(&next.bundle().endpoints[0], &values(&[("id0", "7")]))
+                .await
+                .expect("the read answers");
+
+            let sent = requests(&site);
+            assert_eq!(
+                (
+                    header(&sent[0], "authorization"),
+                    header(&sent[0], "cookie")
+                ),
+                (None, None)
+            );
         }
 
         /// `Set-Cookie` headers of an answer.
@@ -1239,6 +1408,27 @@ mod tests {
                 (csrf(&sent[0]), csrf(&sent[1]), csrf(&sent[2])),
                 (None, Some("T1".to_owned()), Some("T1".to_owned()))
             );
+        }
+
+        #[tokio::test]
+        async fn a_call_the_write_gate_holds_sends_no_csrf_call_first() {
+            let mut value: Value = serde_json::from_str(BUNDLE).expect("the fixture is JSON");
+            value["auth"] = json!({ "mode": "none" });
+            value["signIn"] = serde_json::from_str(BY_NAME).expect("a sign-in");
+            value["csrf"] = json!("get-api-product-id0");
+            value["endpoints"][0]["command"]["path"] = json!("/api/auth/csrf");
+            value["endpoints"][0]["command"]["params"] = json!({});
+            let bundle = ApiBundle::from_json(&value.to_string()).expect("a bundle");
+            let site = Site::new(200, LOGIN_ANSWER);
+            let runner = keeping(bundle, Credentials::None, site.clone());
+
+            let error = runner
+                .call(&runner.bundle().endpoints[1], &values(&[]))
+                .await
+                .expect_err("held");
+
+            assert!(matches!(error, CallError::WritesDisabled), "{error:?}");
+            assert!(requests(&site).is_empty(), "{:?}", requests(&site));
         }
 
         #[tokio::test]
@@ -1809,10 +1999,11 @@ mod tests {
 
         #[tokio::test]
         async fn an_env_sign_in_that_is_not_set_sends_the_call_without_one() {
-            let credentials = Credentials::load(&fixture().auth, Path::new("."), |variable| {
-                (variable == "REVER_API_COOKIE").then(|| "sid=abc".to_owned())
-            })
-            .expect("reads");
+            let credentials =
+                Credentials::load(&fixture().auth, Path::new("."), ORIGIN, |variable| {
+                    (variable == "REVER_API_COOKIE").then(|| "sid=abc".to_owned())
+                })
+                .expect("reads");
             assert_eq!(
                 credentials,
                 Credentials::Missing(["REVER_API_AUTHORIZATION".to_owned()].into())
@@ -1839,10 +2030,11 @@ mod tests {
 
         #[tokio::test]
         async fn an_env_sign_in_is_read_once_at_start() {
-            let credentials = Credentials::load(&fixture().auth, Path::new("."), |variable| {
-                Some(format!("value of {variable}"))
-            })
-            .expect("reads");
+            let credentials =
+                Credentials::load(&fixture().auth, Path::new("."), ORIGIN, |variable| {
+                    Some(format!("value of {variable}"))
+                })
+                .expect("reads");
             assert_eq!(
                 credentials,
                 Credentials::Headers(
@@ -1870,7 +2062,8 @@ mod tests {
                 0o600,
             );
             let credentials =
-                Credentials::load(&file_auth("secrets.json"), &scratch.0, |_| None).expect("reads");
+                Credentials::load(&file_auth("secrets.json"), &scratch.0, ORIGIN, |_| None)
+                    .expect("reads");
             assert_eq!(
                 credentials,
                 Credentials::Headers(
@@ -1885,11 +2078,32 @@ mod tests {
         }
 
         #[cfg(unix)]
+        #[rstest]
+        #[case::another_scheme(r#""origin": "http://api.shop.test","#)]
+        #[case::another_port(r#""origin": "https://api.shop.test:8443","#)]
+        #[case::another_host(r#""origin": "https://shop.test","#)]
+        #[case::no_origin("")]
+        fn a_sign_in_file_made_for_another_origin_is_refused(#[case] origin: &str) {
+            let scratch = Scratch::new();
+            scratch.file(
+                "secrets.json",
+                &format!(r#"{{ {origin} "headers": {{ "cookie": "session=abc" }} }}"#),
+                0o600,
+            );
+            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, ORIGIN, |_| None)
+                .expect_err("refused");
+            assert!(
+                error.to_string().contains("not for https://api.shop.test"),
+                "{error}"
+            );
+        }
+
+        #[cfg(unix)]
         #[test]
         fn a_sign_in_file_that_others_can_read_is_refused() {
             let scratch = Scratch::new();
             let path = scratch.file("secrets.json", r#"{"headers":{"cookie":"a"}}"#, 0o644);
-            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, |_| None)
+            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, ORIGIN, |_| None)
                 .expect_err("refused");
             assert_eq!(
                 error.to_string(),
@@ -1905,7 +2119,7 @@ mod tests {
         fn a_sign_in_file_that_is_not_json_is_refused() {
             let scratch = Scratch::new();
             let path = scratch.file("secrets.json", "cookie=a", 0o600);
-            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, |_| None)
+            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, ORIGIN, |_| None)
                 .expect_err("refused");
             assert!(
                 error
@@ -1917,7 +2131,7 @@ mod tests {
         #[test]
         fn a_sign_in_file_that_is_not_there_says_so() {
             let scratch = Scratch::new();
-            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, |_| None)
+            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, ORIGIN, |_| None)
                 .expect_err("refused");
             assert_eq!(
                 (

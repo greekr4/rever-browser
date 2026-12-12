@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rever_cli_spec::cli_spec::{CliData, Record, command_flag_names, export_curl};
+use rever_cli_spec::cli_spec::{CliData, Record, command_flag_names, export_curl, single_quoted};
 use rever_cli_spec::shelf::ShelfSite;
 use rever_core::time::to_iso_string;
 use serde::Serialize;
@@ -170,16 +170,22 @@ impl Export {
             fs::write(&path, text).map_err(|error| failed(&path, error))?;
         }
         // Without a sign-in a `secrets.json` already in the folder is the user's and stays.
-        let mut ignored = String::new();
         if let Some(SecretText(text)) = &self.secrets {
             let secrets = self.dir.join(SECRETS_JSON);
             write_private(&secrets, text).map_err(|error| failed(&secrets, error))?;
-            ignored.push_str(SECRETS_JSON);
-            ignored.push('\n');
         }
-        if self.keeps_sign_in {
-            ignored.push_str(SIGN_IN_JSON);
-            ignored.push('\n');
+        // A sign-in file an earlier export or run left in the folder stays out of git
+        // too.
+        let there = |name: &str| fs::symlink_metadata(self.dir.join(name)).is_ok();
+        let mut ignored = String::new();
+        for (name, kept) in [
+            (SECRETS_JSON, self.secrets.is_some()),
+            (SIGN_IN_JSON, self.keeps_sign_in),
+        ] {
+            if kept || there(name) {
+                ignored.push_str(name);
+                ignored.push('\n');
+            }
         }
         if !ignored.is_empty() {
             let ignore = self.dir.join(GITIGNORE);
@@ -206,20 +212,27 @@ impl ExportFiles {
     }
 }
 
-/// Writes `text` to a file only its owner can read. The mode is set before the text
-/// goes in, so a file that was readable by others never holds it.
+/// Writes `text` to a file only its owner can read. The text goes into a new file
+/// of mode 600 beside `path`, which then takes the place of `path`: a link at
+/// `path` is replaced, and the file it points to is never written.
 #[cfg(unix)]
 pub(crate) fn write_private(path: &Path, text: &str) -> io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut file = fs::OpenOptions::new()
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let fresh = path.with_file_name(format!(".{name}.{}.new", std::process::id()));
+    let _ = fs::remove_file(&fresh);
+    let written = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(text.as_bytes())
+        .open(&fresh)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|()| fs::rename(&fresh, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&fresh);
+    }
+    written
 }
 
 #[cfg(not(unix))]
@@ -283,11 +296,12 @@ pub(crate) fn cli_data(bundle: &ApiBundle) -> CliData {
 /// things the export cannot say for itself.
 fn curl_script(bundle: &ApiBundle) -> String {
     format!(
-        "BASE=\"{}\"\nUA=\"{UA}\"\n\
+        "BASE={}\nUA=\"{UA}\"\n\
          # No sign-in is in this script or in api.json. README.md says where a sign-in goes.\n\
          # Copy one command at a time. Do not run the file whole: it lists the write endpoints too.\n\
          {}\n",
-        bundle.base_url,
+        // `api.json` may be edited by hand: the base is one word whatever it holds.
+        single_quoted(&bundle.base_url),
         export_curl(&cli_data(bundle)),
     )
 }
@@ -719,7 +733,7 @@ mod tests {
             assert_eq!(
                 lines[..4],
                 [
-                    "BASE=\"https://a.test\"",
+                    "BASE='https://a.test'",
                     "UA=\"rever-api\"",
                     "# No sign-in is in this script or in api.json. README.md says where a sign-in goes.",
                     "# Copy one command at a time. Do not run the file whole: it lists the write endpoints too.",
@@ -739,6 +753,62 @@ mod tests {
                 ),
                 (true, true)
             );
+        }
+
+        #[test]
+        fn curl_script_runs_no_command_that_a_captured_name_holds() {
+            let mut shelf = Shelf::default();
+            let hostile = CapturedCall {
+                request_headers: Some(
+                    [("x-a';touch pwned-header;'".to_owned(), "1".to_owned())]
+                        .into_iter()
+                        .collect(),
+                ),
+                request_post_data: Some(
+                    r#"{"a'$(touch pwned-quote)'b":"1","c$(touch pwned-dollar)":"2","d`touch pwned-tick`":"3"}"#
+                        .to_owned(),
+                ),
+                ..call(
+                    "1",
+                    "POST",
+                    "https://a.test/items?e$(touch%20pwned-query)=1",
+                )
+            };
+            shelf.ingest(&[hostile], 1_000);
+            let site = &shelf.sites()[0];
+            let captured = export(site, Path::new(ROOT)).files.api_curl_sh;
+            assert!(captured.contains("touch pwned-dollar"), "{captured}");
+            // A bundle edited by hand: its base and its method are any text.
+            let mut edited = ApiBundle::from_site(site, &Record::new());
+            edited.base_url =
+                "https://a.test/\"$(touch pwned-base)'$(touch pwned-base2)'".to_owned();
+            edited.endpoints[0].command.method = "POST;touch pwned-method;".to_owned();
+            let edited = curl_script(&edited);
+
+            for script in [captured, edited] {
+                let scratch = Scratch::new("curl");
+                std::fs::write(scratch.path().join(API_CURL_SH), &script).expect("writes");
+
+                // A `curl` of the shell's own stands in for the real one: nothing is sent.
+                let ran = std::process::Command::new("sh")
+                    .args(["-c", "curl() { :; }; . ./api.curl.sh"])
+                    .current_dir(scratch.path())
+                    .status()
+                    .expect("sh runs");
+
+                assert!(ran.success(), "{script}");
+                let made: Vec<String> = std::fs::read_dir(scratch.path())
+                    .expect("reads the folder")
+                    .map(|entry| {
+                        entry
+                            .expect("an entry")
+                            .file_name()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect();
+                assert_eq!(made, [API_CURL_SH], "{script}");
+            }
         }
 
         #[test]
@@ -1040,6 +1110,56 @@ mod tests {
                 "secrets.json\nsign-in.json\n"
             );
         }
+        #[cfg(unix)]
+        #[test]
+        fn a_second_export_without_the_users_sign_in_keeps_both_files_out_of_git() {
+            let scratch = Scratch::new("folder-again");
+            Export::of_bundle(
+                ApiBundle::from_site(&signed_site(), &Record::new()),
+                DAY,
+                scratch.path(),
+                Path::new(REVER),
+                Some(SignIn {
+                    headers: [("cookie".to_owned(), "sid=SECRET".to_owned())]
+                        .into_iter()
+                        .collect(),
+                    captured_at: DAY,
+                }),
+            )
+            .write()
+            .expect("writes");
+
+            signed(scratch.path()).write().expect("writes again");
+
+            assert_eq!(
+                fs::read_to_string(scratch.path().join(FOLDER).join(GITIGNORE)).expect("reads"),
+                "secrets.json\nsign-in.json\n"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_private_file_is_not_written_through_a_link() {
+            let scratch = Scratch::new("folder-link");
+            let elsewhere = scratch.path().join("elsewhere.txt");
+            fs::write(&elsewhere, "kept").expect("writes");
+            let link = scratch.path().join(SECRETS_JSON);
+            std::os::unix::fs::symlink(&elsewhere, &link).expect("links");
+
+            write_private(&link, "secret").expect("writes");
+
+            assert_eq!(
+                (
+                    fs::read_to_string(&elsewhere).expect("reads"),
+                    fs::symlink_metadata(&link)
+                        .expect("is there")
+                        .file_type()
+                        .is_symlink(),
+                    fs::read_to_string(&link).expect("reads"),
+                ),
+                ("kept".to_owned(), false, "secret".to_owned())
+            );
+        }
     }
 
     mod sign_in {
@@ -1104,7 +1224,10 @@ mod tests {
             export.write().expect("writes");
             let bundle = ApiBundle::load(&export.api_json()).expect("loads");
             let credentials =
-                crate::call::Credentials::load(&bundle.auth, &export.dir, |_| None).expect("reads");
+                crate::call::Credentials::load(&bundle.auth, &export.dir, &bundle.base_url, |_| {
+                    None
+                })
+                .expect("reads");
             assert_eq!(
                 credentials,
                 crate::call::Credentials::Headers(
