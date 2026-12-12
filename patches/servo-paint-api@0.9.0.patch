@@ -1,6 +1,6 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/rendering_context.rs b/rendering_context.rs
 --- a/rendering_context.rs	2006-07-24 10:21:28
-+++ b/rendering_context.rs	2026-12-11 10:32:15
++++ b/rendering_context.rs	2026-12-12 13:47:58
 @@ -19,7 +19,7 @@
  use log::{debug, trace, warn};
  use raw_window_handle::{DisplayHandle, WindowHandle};
@@ -10,11 +10,24 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  use surfman::{
      Adapter, Connection, Context, ContextAttributeFlags, ContextAttributes, Device, GLApi,
      GLVersion, NativeWidget, Surface, SurfaceAccess, SurfaceInfo, SurfaceTexture, SurfaceType,
-@@ -339,6 +339,29 @@
+@@ -295,6 +295,8 @@
+ /// The results of the render can be accessed via [`RenderingContext::read_to_image`].
+ pub struct SoftwareRenderingContext {
+     size: Cell<PhysicalSize<u32>>,
++    /// rever patch: see [`SoftwareRenderingContext::park`].
++    parked: Cell<bool>,
+     surfman_rendering_info: SurfmanRenderingContext,
+     swap_chain: SwapChain<Device>,
+ }
+@@ -336,10 +338,75 @@
+         let swap_chain = surfman_rendering_info.create_attached_swap_chain()?;
+         Ok(SoftwareRenderingContext {
+             size: Cell::new(size),
++            parked: Cell::new(false),
              surfman_rendering_info,
              swap_chain,
          })
-+    }
+     }
 +
 +    /// rever patch: the frame [`RenderingContext::present`] handed over last, for an
 +    /// embedder that shows it as it is instead of reading it back. The surface is the
@@ -37,6 +50,59 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +            .device
 +            .borrow()
 +            .native_surface(surface)
-     }
++    }
++
++    /// rever patch: give the surfaces back while nobody looks at what is drawn here. A
++    /// surface is a color and a depth buffer of the whole page area, and the swap chain
++    /// holds two: 54MB measured for a tab of 2040x1492 pixels. One of 1x1 stays to draw in.
++    /// [`RenderingContext::size`] still answers the real size, so the page keeps its
++    /// layout. Surfaces handed out by [`SoftwareRenderingContext::take_presented`] must
++    /// be given back first.
++    pub fn park(&self) {
++        if self.parked.replace(true) {
++            return;
++        }
++        self.resize_swap_chain(Size2D::new(1, 1));
++    }
++
++    /// rever patch: surfaces of the real size again, after
++    /// [`SoftwareRenderingContext::park`]. What is drawn next fills them.
++    pub fn unpark(&self) {
++        if !self.parked.replace(false) {
++            return;
++        }
++        let size = self.size.get();
++        self.resize_swap_chain(Size2D::new(size.width as i32, size.height as i32));
++    }
++
++    /// rever patch: whether the surfaces were given back.
++    pub fn parked(&self) -> bool {
++        self.parked.get()
++    }
++
++    /// New surfaces of `size`. Those of the old size are destroyed, the presented one
++    /// too: a resize by itself leaves that one behind.
++    fn resize_swap_chain(&self, size: euclid::default::Size2D<i32>) {
++        let device = &mut self.surfman_rendering_info.device.borrow_mut();
++        let context = &mut self.surfman_rendering_info.context.borrow_mut();
++        // Surfaces are made and destroyed in the context that is current.
++        let _ = device.make_context_current(context);
++        if let Some(presented) = self.swap_chain.take_pending_surface() {
++            self.swap_chain.recycle_surface(presented);
++        }
++        let _ = self.swap_chain.resize(device, context, size);
++    }
  }
  
+ impl Drop for SoftwareRenderingContext {
+@@ -374,6 +441,10 @@
+         }
+ 
+         self.size.set(size);
++        // rever patch: parked, the new size is only noted. `unpark` makes the surfaces.
++        if self.parked.get() {
++            return;
++        }
+ 
+         let device = &mut self.surfman_rendering_info.device.borrow_mut();
+         let context = &mut self.surfman_rendering_info.context.borrow_mut();
