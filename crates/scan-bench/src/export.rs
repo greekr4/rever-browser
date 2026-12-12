@@ -165,6 +165,21 @@ impl Key {
                 })
                 .collect();
         }
+        // The role `user` of a call means any signed-in account. A key whose
+        // accounts are an admin and an editor has none of that role, so the first
+        // account signs in for the call.
+        if let Some(first) = key
+            .sign_ins
+            .first()
+            .filter(|_| key.sign_ins.iter().all(|sign_in| sign_in.role != "user"))
+        {
+            let any = first.role.clone();
+            for endpoint in &mut key.endpoints {
+                if endpoint.auth == "user" {
+                    endpoint.auth = any.clone();
+                }
+            }
+        }
         for (at, endpoint) in key.endpoints.iter().enumerate() {
             let twice = key.endpoints[..at]
                 .iter()
@@ -1917,6 +1932,24 @@ mod tests {
                     json!("demo@example.test"),
                     json!("demo-pass")
                 )
+            );
+        }
+
+        #[test]
+        fn a_call_of_any_signed_in_user_takes_the_first_account() {
+            // The role `user` of a call means any signed-in account. The key has
+            // an admin and an editor and no account of that role.
+            let mut value: Value = serde_json::from_str(ROLES).expect("JSON");
+            value
+                .get_mut("endpoints")
+                .and_then(Value::as_array_mut)
+                .expect("a list")
+                .push(json!({ "id": "roles", "method": "GET", "path": "/api/admin/roles", "auth": "user" }));
+            let key = Key::load(&value.to_string(), Path::new("key.json")).expect("a key");
+            let roles = key.endpoint("roles").expect("the endpoint");
+            assert_eq!(
+                (roles.role(), key.account_of(roles.role())),
+                (Some("admin"), Some("admin@example.test".to_owned()))
             );
         }
 
