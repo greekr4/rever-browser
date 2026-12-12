@@ -1303,17 +1303,20 @@ fn is_http_method(method: &str) -> bool {
     )
 }
 
-/// The `sh` variable that holds the flag `name`: its letters, digits and `_`, and a
-/// `_` for any other character, so `page-size` is `page_size`.
+/// The `sh` variable that holds the flag `name`: `flag_` and the name with `_` for
+/// any character but a letter or a digit, so `page-size` is `flag_page_size`. The
+/// prefix keeps it off every name the shell or the script sets, as `_`, `PATH`,
+/// `IFS` or `BASE`. A name without a letter or a digit is named by its bytes in
+/// hex, so `-` is `flag_2d`.
 fn shell_variable(name: &str) -> String {
-    let variable: String = name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    match variable.starts_with(|c: char| c.is_ascii_digit()) || variable.is_empty() {
-        true => format!("_{variable}"),
-        false => variable,
-    }
+    let cut: String = if name.chars().any(|c| c.is_ascii_alphanumeric()) {
+        name.chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect()
+    } else {
+        name.bytes().map(|byte| format!("{byte:02x}")).collect()
+    };
+    format!("flag_{cut}")
 }
 
 /// `path` for the inside of the double-quoted URL of a curl line: each `{name}` as
@@ -2318,8 +2321,9 @@ mod tests {
         };
         let script = export_curl(&data);
         assert!(
-            script
-                .contains(r#""$BASE/api/items?a%24(id)%60id%60=$a__id__id_&page-size=$page_size""#),
+            script.contains(
+                r#""$BASE/api/items?a%24(id)%60id%60=$flag_a__id__id_&page-size=$flag_page_size""#
+            ),
             "{script}"
         );
     }
@@ -2363,11 +2367,11 @@ mod tests {
         };
         let script = export_curl(&data);
         for url in [
-            r#""$BASE/a/$_touch_pwned_paren_/x""#,
-            r#""$BASE/b/$_touch_pwned_tick_""#,
-            r#""$BASE/c/$a_touch_pwned_semi""#,
-            r#""$BASE/d/$_id_""#,
-            r#""$BASE/e/${id}x/$id0""#,
+            r#""$BASE/a/$flag__touch_pwned_paren_/x""#,
+            r#""$BASE/b/$flag__touch_pwned_tick_""#,
+            r#""$BASE/c/$flag_a_touch_pwned_semi""#,
+            r#""$BASE/d/$flag__id_""#,
+            r#""$BASE/e/${flag_id}x/$flag_id0""#,
         ] {
             assert!(script.contains(url), "{url} is missing in:\n{script}");
         }
@@ -2395,6 +2399,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(ran.success(), "{script}");
         assert_eq!(made, ["api.curl.sh"], "{script}");
+    }
+
+    #[test]
+    fn a_flag_variable_is_never_one_the_shell_or_the_script_sets() {
+        let names = ["-", "_", "1", "PATH", "HOME", "IFS", "BASE"];
+        let command = CliCommand {
+            query: record(names.map(|name| (name, optional(CliParamKind::String)))),
+            ..command("get-items", "GET", "/api/items")
+        };
+        let data = CliData {
+            commands: vec![command],
+            ..shop()
+        };
+        let script = export_curl(&data);
+        assert!(
+            script.contains(
+                r#""$BASE/api/items?-=$flag_2d&_=$flag_5f&1=$flag_1&PATH=$flag_PATH&HOME=$flag_HOME&IFS=$flag_IFS&BASE=$flag_BASE""#
+            ),
+            "{script}"
+        );
+
+        let dir = std::env::temp_dir().join(format!("rever-cli-spec-vars-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("makes the folder");
+        std::fs::write(dir.join("api.curl.sh"), &script).expect("writes");
+        // `curl` writes its arguments down instead of sending them, and the command
+        // before the script leaves a last argument in `$_`.
+        let ran = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"curl() { printf '%s\n' "$@" > args; }; BASE=https://shop.example; : left-behind; . ./api.curl.sh"#,
+            ])
+            .env("HOME", "/home/someone")
+            .current_dir(&dir)
+            .status()
+            .expect("sh runs");
+        let args = std::fs::read_to_string(dir.join("args")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ran.success(), "{script}");
+        assert!(
+            args.lines().any(
+                |line| line == "https://shop.example/api/items?-=&_=&1=&PATH=&HOME=&IFS=&BASE="
+            ),
+            "{args}"
+        );
     }
 
     #[test]
@@ -3428,13 +3477,13 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
             "# UA is your client's User-Agent, e.g. \"my-tool/1.0 (you@example.com)\". Some APIs require one.",
             "",
             "# get-orders-id0  GET /orders/{id0}  read",
-            "curl -sS -A \"$UA\" -X GET \"$BASE/orders/$id0?page=$page&a%20b=$a_b\"",
+            "curl -sS -A \"$UA\" -X GET \"$BASE/orders/$flag_id0?page=$flag_page&a%20b=$flag_a_b\"",
             "",
             "# post-items  POST /items  write",
             "curl -sS -A \"$UA\" -X POST \"$BASE/items\" -H 'content-type: application/json' --data '{\"title\":\"$title\",\"n\":$n}'",
             "",
             "# post-login  POST /login  write",
-            "curl -sS -A \"$UA\" -X POST \"$BASE/login\" --data 'user%20name=$user_name&ok=$ok'",
+            "curl -sS -A \"$UA\" -X POST \"$BASE/login\" --data 'user%20name=$flag_user_name&ok=$flag_ok'",
             "",
             "# get-search  GET /search  read",
             "# reads 3: title, link",
