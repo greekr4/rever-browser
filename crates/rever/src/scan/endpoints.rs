@@ -274,6 +274,61 @@ fn same_origin_ws(target: &str) -> Option<String> {
     }
 }
 
+/// Siblings it takes for pages under one parent to be one template.
+const TEMPLATE_SIBLINGS: usize = 3;
+
+/// The page template of each of `pages`, keyed by page: pages under one parent
+/// whose next segment differs, three or more of them, are one template
+/// (`/product/KIT-1` and `/product/LIV-2`). The key is `<segment>:<mask>`, with a
+/// `*` where the siblings differ. A page without two such siblings is a template of
+/// its own.
+pub fn page_templates<'a>(pages: &'a [&'a str]) -> std::collections::HashMap<&'a str, String> {
+    let paths: Vec<(&'a str, String)> = pages.iter().map(|page| (*page, path_of(page))).collect();
+    let mut counts: std::collections::HashMap<String, usize> = Default::default();
+    for (_, path) in &paths {
+        for (key, _) in template_masks(path) {
+            *counts.entry(key).or_default() += 1;
+        }
+    }
+    paths
+        .into_iter()
+        .map(|(page, path)| {
+            // The largest family wins. Of two as large, the one whose segment
+            // comes first.
+            let family = template_masks(&path)
+                .into_iter()
+                .filter(|(key, _)| counts[key] >= TEMPLATE_SIBLINGS)
+                .max_by_key(|(key, at)| (counts[key], std::cmp::Reverse(*at)));
+            let template = family.map_or_else(|| format!("-:{path}"), |(key, _)| key);
+            (page, template)
+        })
+        .collect()
+}
+
+/// The template keys a page can belong to, each with the position of its varying
+/// segment: one for each segment that follows a non-empty one. Top level routes
+/// (`/cart`, `/account`) share no parent, so they are never one template.
+pub(super) fn template_masks(path: &str) -> Vec<(String, usize)> {
+    let segments: Vec<&str> = path.split('/').collect();
+    let mut parent = false;
+    (0..segments.len())
+        .filter(|at| {
+            let under_parent = parent && !segments[*at].is_empty();
+            parent |= !segments[*at].is_empty();
+            under_parent
+        })
+        .map(|at| {
+            let mask = segments
+                .iter()
+                .enumerate()
+                .map(|(n, segment)| if n == at { "*" } else { segment })
+                .collect::<Vec<_>>()
+                .join("/");
+            (format!("{at}:{mask}"), at)
+        })
+        .collect()
+}
+
 pub(super) fn path_of(url: &str) -> String {
     url::Url::parse(url)
         .map(|parsed| parsed.path().to_owned())
