@@ -6,7 +6,7 @@
 //! The fork greekr4/Hycli matched that upstream at the time of the port.
 //! Values, cookies, and machine paths are not stored.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -554,6 +554,31 @@ pub fn static_asset(path: &str) -> bool {
     STATIC_EXT.iter().any(|ext| lower.ends_with(ext))
 }
 
+/// A JSONP data request looks like a script load. Recognize one callback name
+/// without evaluating any part of the request or response.
+pub fn jsonp_script(method: &str, url: &Url, mime: Option<&str>) -> bool {
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| fixed_regex(r"^[$a-zA-Z_][$a-zA-Z_0-9]*(\.[$a-zA-Z_][$a-zA-Z_0-9]*)*$"));
+    let mime = mime
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if !method.eq_ignore_ascii_case("GET")
+        || !(mime.eq_ignore_ascii_case("application/javascript")
+            || mime.eq_ignore_ascii_case("text/javascript"))
+        || static_asset(url.path())
+    {
+        return false;
+    }
+    let mut callbacks = url.query_pairs().filter(|(key, _)| key == "callback");
+    callbacks
+        .next()
+        .is_some_and(|(_, name)| NAME.is_match(&name))
+        && callbacks.next().is_none()
+}
+
 pub fn scrub_secrets(text: &str) -> String {
     let bearer = BEARER_RE.replace_all(text, "Bearer ****");
     JWT_RE.replace_all(&bearer, "****").into_owned()
@@ -645,12 +670,48 @@ fn is_letter_digit_id(seg: &str) -> bool {
     }
 }
 
-fn templify(pathname: &str) -> String {
+/// Keep v1 and v2 literal unless we read the collection itself and at least
+/// three distinct members. Only the observed members count, even on subpaths.
+fn numbered_members(calls: &[CapturedCall]) -> BTreeSet<&str> {
+    let reads: BTreeSet<_> = calls
+        .iter()
+        .filter(|call| {
+            call.method.eq_ignore_ascii_case("GET")
+                && !js_trim(&call.request_id).is_empty()
+                && matches!(call.status, Some(200..=299))
+                && looks_json(call)
+        })
+        .filter_map(|call| call.url.split(['?', '#']).next())
+        .collect();
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for &url in &reads {
+        if let Some((parent, digits)) = url.rsplit_once("/v")
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && reads.contains(parent)
+        {
+            groups.entry(parent).or_default().push(url);
+        }
+    }
+    groups
+        .into_values()
+        .filter(|ids| ids.len() >= 3)
+        .flatten()
+        .collect()
+}
+
+fn templify(pathname: &str, origin: &str, members: &BTreeSet<&str>) -> String {
     let mut idx = 0;
+    let mut offset = 0;
     pathname
         .split('/')
         .map(|seg| {
-            if !is_dynamic(seg) {
+            let end = offset + seg.len();
+            offset = end + 1;
+            let member = !members.is_empty()
+                && seg.starts_with('v')
+                && members.contains(format!("{origin}{}", &pathname[..end]).as_str());
+            if !member && !is_dynamic(seg) {
                 return seg.to_owned();
             }
             let name = format!("{{id{idx}}}");
@@ -935,6 +996,7 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
         ),
         None => None,
     };
+    let members = numbered_members(calls);
     let mut groups: IndexMap<String, Cluster> = IndexMap::new();
     for (index, call) in calls.iter().enumerate() {
         if js_trim(&call.request_id).is_empty() {
@@ -949,7 +1011,10 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
         }
         let resource_type = call.resource_type.as_deref().unwrap_or("").to_lowercase();
         let path = pathname(&url);
-        if DROPPED_TYPES.contains(&resource_type.as_str()) || static_asset(&path) {
+        let dropped = DROPPED_TYPES.contains(&resource_type.as_str())
+            && !(resource_type == "script"
+                && jsonp_script(&call.method, &url, call.mime_type.as_deref()));
+        if dropped || static_asset(&path) {
             continue;
         }
         let method = if call.method.is_empty() {
@@ -961,7 +1026,7 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
         if !is_http_method(&method) {
             continue;
         }
-        let template = templify(if path.is_empty() { "/" } else { &path });
+        let template = templify(if path.is_empty() { "/" } else { &path }, &origin, &members);
         let cluster = groups
             .entry(format!("{method} {origin} {template}"))
             .or_insert_with(|| Cluster {
@@ -3061,6 +3126,38 @@ mod tests {
         );
         assert_eq!(data.commands[0].evidence_request_ids, ["a", "b"]);
         assert_eq!(data.commands[1].evidence_request_ids, ["c", "d"]);
+    }
+
+    #[test]
+    fn version_like_members_need_a_collection_and_distinct_successful_reads() {
+        let read = |id, url| CapturedCall {
+            mime_type: Some("application/json".into()),
+            status: Some(200),
+            ..call(id, url)
+        };
+        let mut calls = vec![
+            read("a", "https://t.example/api/records/v4"),
+            read("b", "https://t.example/api/records/v6"),
+            read("c", "https://t.example/api/records/v8"),
+        ];
+        assert_eq!(compile(&calls).commands.len(), 3);
+        calls.push(read("index", "https://t.example/api/records?limit=3"));
+        calls.push(read("d", "https://t.example/api/records/v4/notes"));
+        calls.push(read("e", "https://t.example/api/records/v6/notes"));
+        let data = compile(&calls);
+        assert_eq!(
+            paths(&data),
+            [
+                "/api/records/{id0}",
+                "/api/records",
+                "/api/records/{id0}/notes"
+            ]
+        );
+        assert_eq!(data.commands[0].evidence_request_ids, ["a", "b", "c"]);
+        calls[2].status = Some(404);
+        calls.push(read("f", "https://t.example/api/records/v4"));
+        calls.push(read("g", "https://other.example/api/records/v9"));
+        assert_eq!(paths(&compile(&calls))[0], "/api/records/v4");
     }
 
     #[test]
