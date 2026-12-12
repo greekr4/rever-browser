@@ -179,19 +179,34 @@ pub struct SignInRefs {
 
 /// The sign in form of `snapshot`, when the page shows one.
 pub fn sign_in_refs(snapshot: &str) -> Option<SignInRefs> {
-    let entries: Vec<_> = snapshot.lines().filter_map(snapshot_entry).collect();
-    let (at, password) = entries.iter().enumerate().find(|(_, (_, role, name, _))| {
-        *role == "textbox" && name.to_lowercase().contains("password")
-    })?;
-    // The user field is the nearest text field before the password, in the same form.
-    let user = entries[..at]
-        .iter()
-        .rev()
-        .find(|(indent, role, _, _)| *role == "textbox" && *indent == password.0)?;
-    Some(SignInRefs {
-        user: user.3.to_owned(),
-        password: password.3.to_owned(),
-    })
+    let mut user = None;
+    for line in snapshot.lines() {
+        // A form has no ref. Flat snapshots may show only the submit button.
+        if matches!(
+            line.trim_start()
+                .strip_prefix("- ")
+                .and_then(|text| text.split_whitespace().next()),
+            Some("form" | "button")
+        ) {
+            user = None;
+        }
+        let Some((indent, "textbox", name, field)) = snapshot_entry(line) else {
+            continue;
+        };
+        if name.to_lowercase().contains("password") {
+            if let Some((level, email)) = user.take()
+                && level == indent
+            {
+                return Some(SignInRefs {
+                    user: String::from(email),
+                    password: field.to_owned(),
+                });
+            }
+        } else {
+            user = Some((indent, field));
+        }
+    }
+    None
 }
 
 /// One line of a snapshot that names something and carries a ref: its indent, its
@@ -1196,6 +1211,9 @@ fn scan(
         Some(account) => sign_in(root, user_data, account),
         None => Session::Anon,
     };
+    if let Session::Refused(why) = &session {
+        return Err(format!("the sign in did not happen: {why}"));
+    }
     let started = Instant::now();
     let reply = revb(
         root,
@@ -1664,10 +1682,6 @@ fn score_run(
     println!("  score {}", run.dir.join("score.json").display());
     if !scanned.end.starts_with("done") {
         return Err(format!("the scan did not finish: {}", scanned.end));
-    }
-    // A sign in that was asked for and did not happen is not a signed in run.
-    if let Session::Refused(why) = &scanned.session {
-        return Err(format!("the sign in did not happen: {why}"));
     }
     // A run with model workers needs verification. Without them there is no model to
     // prove, and the line says so with `none`.
@@ -2842,6 +2856,22 @@ mod tests {
         drop(lock);
         assert!(!path.exists(), "the lock goes with its run");
         CopyLock::hold_copy(&scratch.0, "shop", Duration::ZERO).expect("free again");
+    }
+
+    #[test]
+    fn a_password_in_another_form_does_not_make_a_sign_in() {
+        let snapshot = r#"  - form
+    - textbox "Order number" [ref=r3]
+    - button "Track" [ref=r4]
+  - form
+    - textbox "Password" [ref=r5]
+    - button "Delete account" [ref=r6]"#;
+        assert_eq!(sign_in_refs(snapshot), None);
+        assert_eq!(sign_in_refs(&snapshot.replace("  - form\n", "")), None);
+        assert_eq!(
+            sign_in_refs(&snapshot.replace("    - button \"Track\" [ref=r4]\n", "")),
+            None
+        );
     }
 
     #[test]
