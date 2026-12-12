@@ -353,9 +353,9 @@ impl Hits {
             .append(true)
             .open(&path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        let hits = Self(Some(Mutex::new(file)));
-        hits.clear();
-        Ok(hits)
+        // The log is not emptied here. A run empties it before it starts the copy and
+        // a copy that starts again in the middle of a run keeps what came before.
+        Ok(Self(Some(Mutex::new(file))))
     }
 
     /// A copy that keeps no log.
@@ -1183,6 +1183,32 @@ mod tests {
             401
         );
         assert_eq!((opened.status, opened.events.len()), (200, 2));
+    }
+
+    #[test]
+    fn a_log_is_appended_to_and_emptied_only_by_a_reset() {
+        let path = std::env::temp_dir().join(format!("scan-sites-keep-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "an earlier line\n").expect("an old log");
+        let hits = Hits::open(Some(path.clone())).expect("a hit log");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the hit log"),
+            "an earlier line\n"
+        );
+        answer_with(
+            "POST",
+            ADD,
+            &signed_in("editor", true),
+            BODY,
+            &Mutex::new(State::default()),
+            &hits,
+        );
+        let lines = std::fs::read_to_string(&path)
+            .expect("the hit log")
+            .lines()
+            .count();
+        assert_eq!(lines, 2);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
