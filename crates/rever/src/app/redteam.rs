@@ -167,7 +167,7 @@ impl Browser {
             .update(cx, |input, cx| input.set_text(pages.to_string(), cx));
         self.redteam_intensity = intensity;
         self.redteam_purpose = purpose;
-        // start_redteam still explores only a loopback or lab target, or a public one
+        // start_redteam still explores only a loopback target, or a public or lab one
         // the user said yes to for that scan.
         if let Some(explore) = payload.get("explore").and_then(serde_json::Value::as_bool) {
             self.scan_explore = explore;
@@ -222,8 +222,8 @@ impl Browser {
         }
     }
 
-    /// The dialog's Start: an API scan that would explore a public target asks first,
-    /// once for this scan. Every other scan starts.
+    /// The dialog's Start: an API scan that would explore a public or lab target off
+    /// loopback asks first, once for this scan. Every other scan starts.
     pub fn ask_or_start_redteam(&mut self, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
         if !self.redteam_running && asks_first(self.redteam_purpose, self.scan_explore, &target) {
@@ -1289,9 +1289,10 @@ pub(super) fn answered(asked: &mut Option<String>, yes: bool, target: &str) -> O
 }
 
 /// Whether Start asks before the scan: an API scan that explores (`explore`) a public
-/// target, whose answer only the user can give.
+/// or lab target off loopback ([`crate::scan::explore_asks`]), whose answer only the
+/// user can give.
 pub(super) fn asks_first(purpose: ScanPurpose, explore: bool, target: &str) -> bool {
-    purpose == ScanPurpose::ApiScan && explore && crate::scan::holds_write_fence(target)
+    purpose == ScanPurpose::ApiScan && explore && crate::scan::explore_asks(target)
 }
 
 /// How long agents' page commands keep to scan tabs after a public exploration gave
@@ -1459,6 +1460,26 @@ mod slot_tests {
             true,
             "https://shop.example.com/"
         ));
+    }
+
+    #[test]
+    fn an_api_scan_of_a_lab_host_off_loopback_asks_first() {
+        let _lab = crate::scan::lab_hosts_for_test(&[crate::scan::LAB_OFF_LOOPBACK]);
+        assert!(asks_first(
+            ScanPurpose::ApiScan,
+            true,
+            crate::scan::LAB_OFF_LOOPBACK
+        ));
+    }
+
+    #[test]
+    fn an_api_scan_of_a_loopback_lab_host_explores_without_asking() {
+        let target = "http://127.0.0.1:8099/";
+        let _lab = crate::scan::lab_hosts_for_test(&[target]);
+        assert!(
+            !asks_first(ScanPurpose::ApiScan, true, target)
+                && crate::scan::may_explore(target, false)
+        );
     }
 
     #[test]

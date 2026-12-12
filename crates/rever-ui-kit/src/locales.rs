@@ -650,6 +650,16 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "Explore it with the model? Page content goes to the model and writes are held. Token cap {tokens}.",
         "Explore it with the model? Page content goes to the model and writes are held. Token cap {tokens}.",
     ),
+    (
+        "scan.ask.exploreLab",
+        "Explore it with the model? Page content goes to the model and writes go through. Token cap {tokens}.",
+        "Explore it with the model? Page content goes to the model and writes go through. Token cap {tokens}.",
+    ),
+    (
+        "scan.ask.lab",
+        "{host} is marked as a lab target.",
+        "{host} is marked as a lab target.",
+    ),
     ("scan.ask.no", "watch only", "watch only"),
     (
         "scan.ask.public",

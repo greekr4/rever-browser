@@ -153,18 +153,53 @@ const EXPLORE_ACTIONS: &[&str] = &[
 ];
 
 /// Whether an API scan of `target` explores its pages with model workers without
-/// asking: a loopback or lab host, whose writes the fence passes.
+/// asking: a loopback host, lab or not.
 pub fn can_explore(target: &str) -> bool {
-    let address = rever_core::address::normalize_address(target);
-    is_loopback_host(&address) || rever_scope::fence::is_lab_host(&address)
+    is_loopback_host(&rever_core::address::normalize_address(target))
 }
 
-/// Whether an API scan of `target` may explore: [`can_explore`], or a public host
-/// ([`holds_write_fence`]) the user said yes to for this scan (`confirmed`). A
-/// private address or a local name stays closed either way.
-pub fn may_explore(target: &str, confirmed: bool) -> bool {
-    can_explore(target) || (confirmed && holds_write_fence(target))
+/// Whether exploring `target` needs the user's yes first: a public host
+/// ([`holds_write_fence`]), or a lab host off loopback, which may be a real site.
+pub fn explore_asks(target: &str) -> bool {
+    holds_write_fence(target)
+        || (!can_explore(target)
+            && rever_scope::fence::is_lab_host(&rever_core::address::normalize_address(target)))
 }
+
+/// Whether an API scan of `target` may explore: [`can_explore`], or a target that
+/// [`explore_asks`] the user said yes to for this scan (`confirmed`). A private
+/// address or a local name that is not lab stays closed either way.
+pub fn may_explore(target: &str, confirmed: bool) -> bool {
+    can_explore(target) || (confirmed && explore_asks(target))
+}
+
+/// Marks `hosts` as lab targets for one test, one such test at a time (the lab list is
+/// process wide), and clears them when dropped.
+#[cfg(test)]
+pub(crate) fn lab_hosts_for_test(hosts: &[&str]) -> LabHostsForTest {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    rever_scope::fence::set_lab_hosts(hosts);
+    LabHostsForTest { _serial: serial }
+}
+
+#[cfg(test)]
+pub(crate) struct LabHostsForTest {
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for LabHostsForTest {
+    fn drop(&mut self) {
+        rever_scope::fence::clear_lab_hosts();
+    }
+}
+
+/// A lab host off loopback for tests: a site no other test of this crate names.
+#[cfg(test)]
+pub(crate) const LAB_OFF_LOOPBACK: &str = "https://shop.lab-asks-first.test/";
 
 /// What a scan is for. Both share the dialog, the phase machine and the tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -783,8 +818,8 @@ impl ScanRun {
     }
 
     /// Explore the pages with model workers. Only an API scan of a target that
-    /// [`may_explore`] takes it, a public one only when `confirmed`. Anything else
-    /// stays without a model.
+    /// [`may_explore`] takes it, a public or lab one only when `confirmed`. Anything
+    /// else stays without a model.
     pub fn set_explore(&mut self, on: bool, confirmed: bool) {
         self.explore =
             on && self.purpose == ScanPurpose::ApiScan && may_explore(&self.target, confirmed);
@@ -5018,6 +5053,22 @@ mod api_scan_tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[test]
+    fn a_start_that_cannot_ask_does_not_explore_a_lab_host_off_loopback() {
+        let _lab = lab_hosts_for_test(&[LAB_OFF_LOOPBACK]);
+        let mut scan = ScanRun::api_scan(LAB_OFF_LOOPBACK, 3);
+        scan.set_explore(true, false);
+        assert!(!scan.explores());
+    }
+
+    #[test]
+    fn a_yes_explores_a_lab_host_off_loopback() {
+        let _lab = lab_hosts_for_test(&[LAB_OFF_LOOPBACK]);
+        let mut scan = ScanRun::api_scan(LAB_OFF_LOOPBACK, 3);
+        scan.set_explore(true, true);
+        assert!(scan.explores());
+    }
 
     const TARGET: &str = "https://shop.example.test/";
 
