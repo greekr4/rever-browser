@@ -12,6 +12,7 @@ mod admin;
 mod auth;
 mod feed;
 mod http;
+mod search;
 mod shop;
 mod site;
 mod truth;
@@ -46,6 +47,7 @@ fn copies() -> Vec<Copy> {
         copy::<feed::Feed>(serve::<feed::Feed>),
         copy::<admin::Admin>(serve::<admin::Admin>),
         copy::<video::Video>(serve::<video::Video>),
+        copy::<search::Search>(serve::<search::Search>),
     ]
 }
 
