@@ -57,8 +57,8 @@ pub struct Key {
     pub endpoints: Vec<Endpoint>,
 }
 
-/// An account of a copy: it signs in at [`LOGIN`], the answer holds its token as
-/// `accessToken`, and the bearer token names it as the caller of a call.
+/// An account of a copy: it signs in at [`LOGIN`] and the bearer token of its answer
+/// names it as the caller of a call.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
@@ -67,8 +67,8 @@ pub struct Account {
     pub role: String,
 }
 
-/// How a client signs in for a role: one call, and the request headers its answer
-/// fills.
+/// How a client signs in for a role: one call with the values of its flags. The
+/// runner keeps the token of its answer for the calls behind the sign-in.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SignIn {
@@ -78,9 +78,6 @@ pub struct SignIn {
     /// The values of the call's flags.
     #[serde(default)]
     pub values: BTreeMap<String, Value>,
-    /// A request header and its value. `{field}` stands for a field of the answer.
-    #[serde(default)]
-    pub headers: BTreeMap<String, String>,
 }
 
 /// One endpoint of the key.
@@ -163,12 +160,6 @@ impl Key {
                             Value::String(account.password.clone()),
                         ),
                     ]
-                    .into_iter()
-                    .collect(),
-                    headers: [(
-                        "authorization".to_owned(),
-                        "Bearer {accessToken}".to_owned(),
-                    )]
                     .into_iter()
                     .collect(),
                 })
@@ -550,14 +541,22 @@ fn hit_log(options: &Options, key: &Key) -> Option<PathBuf> {
 fn score(options: &Options, key: &Key) -> Result<Score, String> {
     fs::create_dir_all(&options.out)
         .map_err(|error| format!("{}: {error}", options.out.display()))?;
-    let api_json = export(options)?.join("api.json");
+    let exported = export(options)?;
+    let api_json = exported.join("api.json");
     // Writes are off in a fresh export. The README's own step turns them on.
     turn_writes_on(&api_json)?;
     let bundle = Bundle::load(&api_json)?;
     let hit_log = hit_log(options, key);
+    // Each role that signs in gets a folder of its own: a runner keeps the token of
+    // a sign-in beside the bundle.
+    let folders = Folders::for_roles(
+        &exported,
+        key.sign_ins.iter().map(|sign_in| sign_in.role.clone()),
+    )?;
     let callers = Callers {
         app: &options.app,
-        api_json: &api_json,
+        folders,
+        environment: key.environment.clone(),
         hit_log: hit_log.as_deref(),
         data_dir: options.out.join("runner-data"),
     };
@@ -574,11 +573,9 @@ fn score(options: &Options, key: &Key) -> Result<Score, String> {
         ..Score::default()
     };
 
-    // The command line first. Every call is a new process, so each gets its variables.
+    // The command line first. Every call is a new run that reads what was kept.
     let outcomes = pass(
-        &mut |_endpoint: &Endpoint, environment: &BTreeMap<String, String>, plan| {
-            Ok(callers.command_line(environment, plan))
-        },
+        &mut |_endpoint: &Endpoint, role: Option<&str>, plan| Ok(callers.command_line(role, plan)),
         &mut Session::new(key, &bundle),
     )?;
     for endpoint in key.ordered() {
@@ -587,12 +584,13 @@ fn score(options: &Options, key: &Key) -> Result<Score, String> {
         }
     }
 
-    // Then the server. It reads its variables when it starts, so each sign-in gets a
-    // server of its own.
+    // Then the server. It keeps a sign-in in memory and reads what was kept when it
+    // starts, so a bundle of its own gets a server of its own.
     let mut servers: Vec<Served> = Vec::new();
     let outcomes = pass(
-        &mut |_endpoint: &Endpoint, environment: &BTreeMap<String, String>, plan| {
-            let (replied, tools) = callers.mcp(&mut servers, environment, plan)?;
+        &mut |endpoint: &Endpoint, role: Option<&str>, plan| {
+            let _ = endpoint;
+            let (replied, tools) = callers.mcp(&mut servers, role, plan)?;
             score.tools = tools;
             Ok(replied)
         },
@@ -608,12 +606,62 @@ fn score(options: &Options, key: &Key) -> Result<Score, String> {
     Ok(score)
 }
 
+/// The export folder, and a copy of it for each role that signs in. A runner keeps
+/// the token of a sign-in beside the bundle, so each role has a bundle of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Folders {
+    exported: PathBuf,
+    roles: BTreeMap<String, PathBuf>,
+}
+
+impl Folders {
+    /// The exported folder, copied for each of `roles` before any sign-in is made.
+    fn for_roles(exported: &Path, roles: impl Iterator<Item = String>) -> Result<Self, String> {
+        let name = exported
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("export");
+        let mut folders = Self {
+            exported: exported.to_path_buf(),
+            roles: BTreeMap::new(),
+        };
+        for role in roles {
+            if folders.roles.contains_key(&role) {
+                continue;
+            }
+            let copy = exported.with_file_name(format!("{name}-{role}"));
+            copy_export(exported, &copy)?;
+            folders.roles.insert(role, copy);
+        }
+        Ok(folders)
+    }
+
+    /// The bundle a call of `role` runs with: the one of its own folder, or the one
+    /// that was exported.
+    fn api_json(&self, role: Option<&str>) -> PathBuf {
+        role.and_then(|role| self.roles.get(role))
+            .unwrap_or(&self.exported)
+            .join("api.json")
+    }
+}
+
+/// Copies the files of the export in `from` to `to`. What a runner kept in `from`
+/// stays there.
+fn copy_export(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to).map_err(|error| format!("{}: {error}", to.display()))?;
+    for name in ["api.json", "api.curl.sh", "mcp.json", "README.md"] {
+        let text = fs::read_to_string(from.join(name))
+            .map_err(|error| format!("{}: {error}", from.join(name).display()))?;
+        fs::write(to.join(name), text)
+            .map_err(|error| format!("{}: {error}", to.join(name).display()))?;
+    }
+    Ok(())
+}
+
 /// What one pass learned from its calls.
 struct Session<'a> {
     key: &'a Key,
     bundle: &'a Bundle,
-    /// Per role, the request headers its sign-in filled.
-    headers: BTreeMap<String, BTreeMap<String, String>>,
     /// Per role, why its sign-in did not pass.
     failed: BTreeMap<String, Vec<String>>,
     /// The JSON of every answer so far.
@@ -625,64 +673,35 @@ impl<'a> Session<'a> {
         Self {
             key,
             bundle,
-            headers: BTreeMap::new(),
             failed: BTreeMap::new(),
             answers: Vec::new(),
         }
     }
 
-    /// What the sign-in `sign_in` came to: the headers of its role, or why it failed.
+    /// What the sign-in `sign_in` came to.
     fn learned(&mut self, sign_in: &SignIn, outcome: &Outcome) {
         if let Some(body) = outcome.answer.json() {
             self.answers.push(body.clone());
         }
-        if outcome.reasons.is_empty() {
-            // A sign-in that passed fills the headers from its answer, as far as it goes.
-            let body = outcome.answer.json().unwrap_or(Value::Null);
-            let headers = sign_in
-                .headers
-                .iter()
-                .map(|(header, template)| (header.clone(), render(template, &body)))
-                .collect();
-            self.headers.insert(sign_in.role.clone(), headers);
-        } else {
-            self.headers.remove(&sign_in.role);
+        if !outcome.reasons.is_empty() {
             self.failed
                 .insert(sign_in.role.clone(), outcome.reasons.clone());
         }
     }
 
-    /// The environment of a call that needs `role`: the key's own variables and those
-    /// of the sign-in. With what is wrong with it before the call: a sign-in that did
-    /// not pass, a header the export names no variable for.
-    fn environment(&self, role: Option<&str>) -> (BTreeMap<String, String>, Vec<String>) {
-        let mut environment = self.key.environment.clone();
+    /// What is wrong before a call that needs `role` is made: a sign-in that did
+    /// not pass.
+    fn problems(&self, role: Option<&str>) -> Vec<String> {
         let Some(role) = role else {
-            return (environment, Vec::new());
+            return Vec::new();
         };
-        let mut problems = Vec::new();
-        if let Some(reasons) = self.failed.get(role) {
-            problems.push(format!(
-                "the sign-in for the role {role} did not pass: {}",
-                reasons.join(". ")
-            ));
-        }
-        for (header, value) in self.headers.get(role).into_iter().flatten() {
-            match self.bundle.variable_of(header) {
-                Some(variable) => {
-                    environment.insert(variable.clone(), value.clone());
-                }
-                None => {
-                    problems.push(format!(
-                        "the export names no sign-in for the {header} header"
-                    ));
-                }
-            }
-        }
-        if !self.headers.contains_key(role) {
-            problems.push(format!("no sign-in for the role {role} was made"));
-        }
-        (environment, problems)
+        let Some(reasons) = self.failed.get(role) else {
+            return Vec::new();
+        };
+        vec![format!(
+            "the sign-in for the role {role} did not pass: {}",
+            reasons.join(". ")
+        )]
     }
 
     /// The first value of a field named `name` in an earlier answer.
@@ -691,10 +710,11 @@ impl<'a> Session<'a> {
     }
 }
 
-/// Calls every endpoint of the key through `call`: what the sign-ins call first, with
-/// no sign-in, then the rest with the environment of their role. Answers by endpoint id.
+/// Calls every endpoint of the key through `call`: what the sign-ins call first,
+/// each in the folder of its role, then the rest as the key lists them. `call`
+/// gets the role a call needs its bundle for. Answers by endpoint id.
 fn pass(
-    call: &mut impl FnMut(&Endpoint, &BTreeMap<String, String>, Plan) -> Result<Replied, String>,
+    call: &mut impl FnMut(&Endpoint, Option<&str>, Plan) -> Result<Replied, String>,
     session: &mut Session<'_>,
 ) -> Result<BTreeMap<String, Outcome>, String> {
     let key = session.key;
@@ -712,7 +732,7 @@ fn pass(
                 continue;
             }
         };
-        let replied = call(endpoint, &key.environment, plan.clone())?;
+        let replied = call(endpoint, Some(&sign_in.role), plan.clone())?;
         let outcome = Outcome::checked(&plan, endpoint, key.account_of(endpoint.role()), replied);
         session.learned(sign_in, &outcome);
         outcomes.entry(endpoint.id().to_owned()).or_insert(outcome);
@@ -728,8 +748,8 @@ fn pass(
                 continue;
             }
         };
-        let (environment, mut reasons) = session.environment(endpoint.role());
-        let replied = call(endpoint, &environment, plan.clone())?;
+        let mut reasons = session.problems(endpoint.role());
+        let replied = call(endpoint, endpoint.role(), plan.clone())?;
         let outcome = Outcome::checked(&plan, endpoint, key.account_of(endpoint.role()), replied);
         reasons.extend(outcome.reasons);
         let outcome = Outcome { reasons, ..outcome };
@@ -741,18 +761,20 @@ fn pass(
     Ok(outcomes)
 }
 
-/// What the runners need: the app, its bundle, the copy's hit log and the data folder
-/// each runner is started with, so that none of them opens the user's own profile.
+/// What the runners need: the app, the bundle folders, the variables the key gives
+/// every call, the copy's hit log and the data folder each runner is started with,
+/// so that none of them opens the user's own profile.
 struct Callers<'a> {
     app: &'a Path,
-    api_json: &'a Path,
+    folders: Folders,
+    environment: BTreeMap<String, String>,
     hit_log: Option<&'a Path>,
     data_dir: PathBuf,
 }
 
-/// A running MCP server and the environment it was started with.
+/// A running MCP server and the bundle it serves.
 struct Served {
-    environment: BTreeMap<String, String>,
+    api_json: PathBuf,
     client: Client,
     tools: Vec<Tool>,
 }
@@ -777,9 +799,9 @@ impl Replied {
 }
 
 impl Callers<'_> {
-    /// `sign_in` and the data folder of this run.
-    fn environment(&self, sign_in: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-        let mut environment = sign_in.clone();
+    /// The variables of the key and the data folder of this run.
+    fn environment(&self) -> BTreeMap<String, String> {
+        let mut environment = self.environment.clone();
         environment.insert(
             "REVER_USER_DATA_DIR".to_owned(),
             self.data_dir.display().to_string(),
@@ -794,19 +816,19 @@ impl Callers<'_> {
         Some(Mark { path, lines })
     }
 
-    /// `rever api call` of the plan.
-    fn command_line(&self, environment: &BTreeMap<String, String>, plan: Plan) -> Replied {
+    /// `rever api call` of the plan, with the bundle of `role`.
+    fn command_line(&self, role: Option<&str>, plan: Plan) -> Replied {
         let mark = self.mark();
         let mut command = Command::new(self.app);
         command
             .args(["api", "call"])
-            .arg(self.api_json)
+            .arg(self.folders.api_json(role))
             .arg(&plan.command);
         for (name, value) in plan.flags() {
             command.arg(format!("--{name}")).arg(value);
         }
         let answer = match command
-            .envs(self.environment(environment))
+            .envs(self.environment())
             .stdin(Stdio::null())
             .output()
         {
@@ -826,31 +848,28 @@ impl Callers<'_> {
         }
     }
 
-    /// `tools/call` of the plan through a server started with `environment`. The
+    /// `tools/call` of the plan through the server of the bundle of `role`. The
     /// second answer is how many tools that server lists.
     fn mcp(
         &self,
         servers: &mut Vec<Served>,
-        environment: &BTreeMap<String, String>,
+        role: Option<&str>,
         plan: Plan,
     ) -> Result<(Replied, usize), String> {
-        if !servers
-            .iter()
-            .any(|served| served.environment == *environment)
-        {
-            let mut client =
-                Client::serve(self.app, self.api_json, &self.environment(environment))?;
+        let api_json = self.folders.api_json(role);
+        if !servers.iter().any(|served| served.api_json == api_json) {
+            let mut client = Client::serve(self.app, &api_json, &self.environment())?;
             client.initialize()?;
             let tools = client.tools()?;
             servers.push(Served {
-                environment: environment.clone(),
+                api_json: api_json.clone(),
                 client,
                 tools,
             });
         }
         let served = servers
             .iter_mut()
-            .find(|served| served.environment == *environment)
+            .find(|served| served.api_json == api_json)
             .expect("the server was just started or found");
         let tools = served.tools.len();
         let Some(tool) = served.tools.iter().find(|tool| tool.name == plan.command) else {
@@ -1352,29 +1371,6 @@ fn field(value: &Value, name: &str) -> Option<String> {
     }
 }
 
-/// `template` with each `{field}` filled from the top-level `field` of `body`.
-fn render(template: &str, body: &Value) -> String {
-    let mut out = String::new();
-    let mut rest = template;
-    while let Some((before, after)) = rest.split_once('{') {
-        out.push_str(before);
-        match after.split_once('}') {
-            Some((name, tail)) => {
-                if let Some(value) = body.get(name) {
-                    out.push_str(&plain(value));
-                }
-                rest = tail;
-            }
-            None => {
-                out.push('{');
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 /// One request the copy received, as its hit log says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Hit {
@@ -1488,16 +1484,7 @@ impl Mark<'_> {
 /// The export, as `rever api export` wrote it: what the runners read.
 #[derive(Clone, Debug, Deserialize)]
 struct Bundle {
-    #[serde(default)]
-    auth: ExportAuth,
     endpoints: Vec<Exported>,
-}
-
-/// The sign-in the bundle names: a header and the environment variable of each.
-#[derive(Clone, Debug, Default, Deserialize)]
-struct ExportAuth {
-    #[serde(default)]
-    env: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1555,11 +1542,6 @@ impl Bundle {
             fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
         serde_json::from_str(&text)
             .map_err(|error| format!("{}: not an API bundle: {error}", path.display()))
-    }
-
-    /// The environment variable that holds the sign-in header `name`.
-    fn variable_of(&self, name: &str) -> Option<String> {
-        self.auth.env.get(&name.to_ascii_lowercase()).cloned()
     }
 }
 
@@ -1661,8 +1643,9 @@ mod tests {
         }
     }
 
-    /// What a pass asked of the transport: the command, the environment and the flags.
-    type Asked = (String, BTreeMap<String, String>, Vec<(String, String)>);
+    /// What a pass asked of the transport: the command, the role whose bundle it
+    /// runs with, and the flags.
+    type Asked = (String, Option<String>, Vec<(String, String)>);
 
     /// A hit the old harness logs for `method path` with the query `query` (`?a=1`).
     fn hit(method: &str, path: &str, query: &str) -> Hit {
@@ -1688,15 +1671,17 @@ mod tests {
       ]
     }"#;
 
-    /// A key whose sign-in spells out the headers its answer fills.
-    const CSRF: &str = r#"{
+    /// A key with two accounts of two roles.
+    const ROLES: &str = r#"{
       "url": "http://127.0.0.1:8200/",
-      "signIns": [{ "role": "user", "call": "POST /api/auth/login",
-        "values": { "user": "demo@example.test", "password": "demo-pass" },
-        "headers": { "authorization": "Bearer {token}", "x-csrf-token": "{csrf}", "cookie": "csrf={csrf}" } }],
+      "accounts": [
+        { "user": "admin@example.test", "password": "admin-pass", "role": "admin" },
+        { "user": "editor@example.test", "password": "editor-pass", "role": "editor" }
+      ],
       "endpoints": [
-        { "method": "POST", "path": "/api/auth/login", "body": { "user": "string", "password": "string" } },
-        { "method": "POST", "path": "/api/reviews", "auth": "user", "example": { "rating": 5 } }
+        { "id": "login", "method": "POST", "path": "/api/auth/login" },
+        { "method": "GET", "path": "/api/products", "auth": "admin" },
+        { "method": "POST", "path": "/api/reviews", "auth": "editor", "danger": true, "example": { "rating": 5 } }
       ]
     }"#;
 
@@ -1767,28 +1752,37 @@ mod tests {
                     sign_ins[0].call.as_str(),
                     sign_ins[0].values["user"].clone(),
                     sign_ins[0].values["password"].clone(),
-                    sign_ins[0].headers["authorization"].as_str(),
                 ),
                 (
                     1,
                     "user",
                     "POST /api/auth/login",
                     json!("demo@example.test"),
-                    json!("demo-pass"),
-                    "Bearer {accessToken}"
+                    json!("demo-pass")
                 )
             );
         }
 
         #[test]
-        fn a_sign_in_spelled_out_is_kept_as_it_is() {
-            let key = key(CSRF);
+        fn each_account_of_the_key_signs_in_for_its_role() {
+            let key = key(ROLES);
+            let sign_ins: Vec<(&str, &str, &Value)> = key
+                .sign_ins
+                .iter()
+                .map(|sign_in| {
+                    (
+                        sign_in.role.as_str(),
+                        sign_in.call.as_str(),
+                        &sign_in.values["password"],
+                    )
+                })
+                .collect();
             assert_eq!(
-                (
-                    key.sign_ins[0].headers["cookie"].as_str(),
-                    key.sign_ins[0].values["password"].clone(),
-                ),
-                ("csrf={csrf}", json!("demo-pass"))
+                sign_ins,
+                [
+                    ("admin", "login", &json!("admin-pass")),
+                    ("editor", "login", &json!("editor-pass")),
+                ]
             );
         }
 
@@ -2480,9 +2474,8 @@ mod tests {
             let (key, bundle) = (key(key_text), bundle(export));
             let mut asked = Vec::new();
             let outcomes = pass(
-                &mut |endpoint: &Endpoint, environment: &BTreeMap<String, String>, plan: Plan| {
-                    let _ = endpoint;
-                    asked.push((plan.command.clone(), environment.clone(), plan.flags()));
+                &mut |_endpoint: &Endpoint, role: Option<&str>, plan: Plan| {
+                    asked.push((plan.command.clone(), role.map(str::to_owned), plan.flags()));
                     Ok(answer(&plan.command))
                 },
                 &mut Session::new(&key, &bundle),
@@ -2510,95 +2503,69 @@ mod tests {
             }
         }
 
+        /// The command and the role of each call.
+        fn calls(asked: &[Asked]) -> Vec<(&str, Option<&str>)> {
+            asked
+                .iter()
+                .map(|(command, role, _)| (command.as_str(), role.as_deref()))
+                .collect()
+        }
+
         #[test]
-        fn a_pass_signs_in_first_and_hands_its_token_to_the_calls_that_need_it() {
+        fn the_sign_ins_run_first_and_the_calls_of_a_role_carry_its_role() {
             let (asked, outcomes) = run(SHOP, EXPORT, copy);
             assert_eq!(
-                asked
-                    .iter()
-                    .map(|(command, _, _)| command.as_str())
-                    .collect::<Vec<_>>(),
+                calls(&asked),
                 [
-                    "post-api-auth-login",
-                    "get-api-products",
-                    "get-api-products-id0",
-                    "post-api-reviews"
+                    ("post-api-auth-login", Some("user")),
+                    ("get-api-products", None),
+                    ("get-api-products-id0", None),
+                    ("post-api-reviews", Some("user")),
                 ]
             );
+            // The sign-in goes with the account of the key, the calls with the key's examples.
+            let text = |flags: &[(String, String)]| -> Vec<(String, String)> { flags.to_vec() };
             assert_eq!(
-                (asked[0].1.clone(), asked[1].1.clone(), asked[2].2.clone()),
+                (text(&asked[0].2), text(&asked[2].2), text(&asked[3].2),),
                 (
-                    BTreeMap::<String, String>::new(),
-                    BTreeMap::<String, String>::new(),
-                    vec![("id0".to_owned(), "L-1".to_owned())]
+                    // The flags of a sign-in come in the order of the key's map.
+                    vec![
+                        ("password".to_owned(), "demo-pass".to_owned()),
+                        ("user".to_owned(), "demo@example.test".to_owned())
+                    ],
+                    vec![("id0".to_owned(), "L-1".to_owned())],
+                    vec![("rating".to_owned(), "5".to_owned())]
                 )
             );
+            assert_eq!(outcomes["POST /api/reviews"].reasons, Vec::<String>::new());
+        }
+
+        #[test]
+        fn each_role_signs_in_and_its_calls_carry_its_role() {
+            let (asked, _) = run(ROLES, EXPORT, copy);
             assert_eq!(
-                (
-                    asked[3].1.clone(),
-                    outcomes["POST /api/reviews"].reasons.clone()
-                ),
-                (
-                    [("REVER_API_AUTHORIZATION".to_owned(), "Bearer t1".to_owned())]
-                        .into_iter()
-                        .collect(),
-                    Vec::<String>::new()
-                )
+                calls(&asked),
+                [
+                    ("post-api-auth-login", Some("admin")),
+                    ("post-api-auth-login", Some("editor")),
+                    ("get-api-products", Some("admin")),
+                    ("post-api-reviews", Some("editor")),
+                ]
             );
         }
 
         #[test]
         fn a_failed_sign_in_is_said_before_what_the_calls_that_need_it_came_to() {
-            let (asked, outcomes) = run(SHOP, EXPORT, |command| match command {
+            let (_, outcomes) = run(SHOP, EXPORT, |command| match command {
                 "post-api-auth-login" => replied(
                     "HTTP 401\n{\"error\":\"bad_password\"}",
                     &[hit("POST", "/api/auth/login", "")],
                 ),
                 other => copy(other),
             });
-            let reasons = &outcomes["POST /api/reviews"].reasons;
             assert_eq!(
-                (asked[3].1.clone(), reasons.first()),
-                (
-                    BTreeMap::<String, String>::new(),
-                    Some(
-                        &"the sign-in for the role user did not pass: status 401 is no success"
-                            .to_owned()
-                    )
-                )
-            );
-        }
-
-        #[test]
-        fn the_environment_of_the_key_reaches_every_call() {
-            let static_key = r#"{
-              "url": "http://127.0.0.1:8200/",
-              "environment": { "REVER_API_X_API_KEY": "rvb_test_key" },
-              "endpoints": [
-                { "method": "GET", "path": "/api/products" },
-                { "method": "POST", "path": "/api/reviews", "auth": "user", "example": { "rating": 5 } }
-              ]
-            }"#;
-            let (asked, _) = run(static_key, EXPORT, copy);
-            let key_var = [("REVER_API_X_API_KEY".to_owned(), "rvb_test_key".to_owned())]
-                .into_iter()
-                .collect::<BTreeMap<String, String>>();
-            assert_eq!(
-                (asked[0].1.clone(), asked[1].1.clone()),
-                (key_var.clone(), key_var)
-            );
-        }
-
-        #[test]
-        fn a_header_the_export_names_no_variable_for_is_said() {
-            let (_, outcomes) = run(CSRF, EXPORT, copy);
-            let reasons = &outcomes["POST /api/reviews"].reasons;
-            assert_eq!(
-                reasons.iter().take(2).cloned().collect::<Vec<_>>(),
-                [
-                    "the export names no sign-in for the cookie header",
-                    "the export names no sign-in for the x-csrf-token header",
-                ]
+                outcomes["POST /api/reviews"].reasons,
+                ["the sign-in for the role user did not pass: status 401 is no success"]
             );
         }
 
@@ -2614,8 +2581,8 @@ mod tests {
             let bundle = bundle(EXPORT);
             let mut asked = Vec::new();
             let outcomes = pass(
-                &mut |endpoint: &Endpoint, environment: &BTreeMap<String, String>, plan: Plan| {
-                    let _ = (endpoint, environment);
+                &mut |_endpoint: &Endpoint, role: Option<&str>, plan: Plan| {
+                    let _ = role;
                     asked.push(plan.command.clone());
                     Ok(copy(&plan.command))
                 },
@@ -2633,6 +2600,75 @@ mod tests {
                     "-",
                     vec!["no command of the export is this endpoint".to_owned()]
                 )
+            );
+        }
+    }
+
+    mod folders {
+        use super::*;
+
+        /// An export folder under a folder of `name`'s own, with the four files
+        /// of an export in it.
+        fn exported(name: &str) -> (PathBuf, PathBuf) {
+            let root = crate::scratch_root().join(format!("export-folders-{name}"));
+            let _ = fs::remove_dir_all(&root);
+            let exported = root.join("rever-api-a-test-2026-12-12");
+            fs::create_dir_all(&exported).expect("an export folder");
+            for name in ["api.json", "api.curl.sh", "mcp.json", "README.md"] {
+                fs::write(exported.join(name), name).expect("a file");
+            }
+            (root, exported)
+        }
+
+        #[test]
+        fn each_role_gets_a_copy_of_the_export_once_and_its_calls_run_with_it() {
+            let (root, exported) = exported("roles");
+            let roles = ["user", "admin", "user"].map(String::from).into_iter();
+            let folders = Folders::for_roles(&exported, roles).expect("copies");
+            let copied = fs::read_to_string(root.join("rever-api-a-test-2026-12-12-user/api.json"))
+                .expect("the copy is there");
+            let _ = fs::remove_dir_all(&root);
+            assert_eq!(
+                (
+                    folders.api_json(None),
+                    folders.api_json(Some("ghost")),
+                    folders.api_json(Some("admin")),
+                    folders.roles.len(),
+                    copied,
+                ),
+                (
+                    exported.join("api.json"),
+                    exported.join("api.json"),
+                    root.join("rever-api-a-test-2026-12-12-admin/api.json"),
+                    2,
+                    "api.json".to_owned(),
+                )
+            );
+        }
+
+        #[test]
+        fn a_sign_in_a_folder_keeps_is_not_copied() {
+            let (root, exported) = exported("kept");
+            fs::write(exported.join("sign-in.json"), "{}").expect("a kept sign-in");
+            let folders = Folders::for_roles(&exported, ["user"].map(String::from).into_iter())
+                .expect("copies");
+            let copied = root.join("rever-api-a-test-2026-12-12-user/sign-in.json");
+            let _ = fs::remove_dir_all(&root);
+            assert_eq!((copied.exists(), folders.roles.len()), (false, 1));
+        }
+
+        #[test]
+        fn an_export_without_a_file_cannot_be_copied() {
+            let (root, exported) = exported("nocopy");
+            fs::remove_file(exported.join("api.json")).expect("removes the bundle");
+            let error = Folders::for_roles(&exported, ["user"].map(String::from).into_iter())
+                .expect_err("no bundle");
+            let _ = fs::remove_dir_all(&root);
+            assert!(
+                error.ends_with(
+                    "rever-api-a-test-2026-12-12/api.json: No such file or directory (os error 2)"
+                ),
+                "{error}"
             );
         }
     }
@@ -2727,19 +2763,6 @@ mod tests {
 
     mod helpers {
         use super::*;
-
-        #[test]
-        fn render_fills_each_field_of_the_sign_in_headers() {
-            let body = json!({ "token": "t1", "csrf": "c1", "expires_in": 3600 });
-            assert_eq!(
-                (
-                    render("Bearer {token}", &body).as_str(),
-                    render("csrf={csrf}", &body).as_str(),
-                    render("{expires_in} {missing} {", &body).as_str(),
-                ),
-                ("Bearer t1", "csrf=c1", "3600  {")
-            );
-        }
 
         #[test]
         fn the_shape_is_the_type_of_each_field_and_an_arrays_first_item() {

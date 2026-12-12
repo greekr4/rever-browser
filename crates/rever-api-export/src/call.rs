@@ -3,20 +3,21 @@
 //! connection: the request goes through a [`Transport`].
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use rever_cli_spec::cli_spec::{
     CliCommand, CliEffect, OUTCOME_UNKNOWN, Record, WRITES_DISABLED, build_cli_request,
     command_flag_names, run_gate, scrub_secrets,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::bundle::{ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError};
+use crate::bundle::{ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError, SignInCall};
 
 /// How long one request may take.
 pub const TIMEOUT: Duration = Duration::from_secs(15);
@@ -102,6 +103,62 @@ pub struct Runner {
     bundle: ApiBundle,
     credentials: Credentials,
     transport: Arc<dyn Transport>,
+    kept: Option<Arc<KeptSignIn>>,
+}
+
+/// The sign-in a runner keeps after the call that signs in answered: in memory, and
+/// in a file beside the bundle so that the next run of the command line has it too.
+/// The token is never printed.
+#[derive(Default)]
+pub struct KeptSignIn {
+    headers: Mutex<Option<Record<String>>>,
+    file: Option<PathBuf>,
+}
+
+impl KeptSignIn {
+    /// A keeper that also writes the sign-in into `file`. `None` keeps it in memory only.
+    pub fn in_file(file: Option<PathBuf>) -> Self {
+        Self {
+            headers: Mutex::new(None),
+            file,
+        }
+    }
+
+    /// A keeper that holds what an earlier run wrote into `file`. A file that is
+    /// not there, that others can read or that does not read keeps nothing.
+    pub fn read(file: PathBuf) -> Self {
+        let headers = read_sign_in_file(&file).ok();
+        Self {
+            headers: Mutex::new(headers),
+            file: Some(file),
+        }
+    }
+
+    /// The sign-in kept, when the sign-in call answered.
+    fn headers(&self) -> Option<Record<String>> {
+        self.headers.lock().expect("not poisoned").clone()
+    }
+
+    /// Keeps `headers` and writes them into the file, for the next run.
+    fn keep(&self, headers: Record<String>) {
+        *self.headers.lock().expect("not poisoned") = Some(headers.clone());
+        let Some(file) = &self.file else {
+            return;
+        };
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&SignInFile {
+                headers: headers.clone(),
+            })
+            .expect("a value of strings always writes")
+        );
+        if let Err(error) = crate::folder::write_private(file, &text) {
+            eprintln!(
+                "rever: the sign-in was not kept in {}: {error}",
+                file.display()
+            );
+        }
+    }
 }
 
 impl Runner {
@@ -111,7 +168,15 @@ impl Runner {
             bundle,
             credentials,
             transport,
+            kept: None,
         }
+    }
+
+    /// A runner that keeps the token of its sign-in call in `kept`. `None` keeps none.
+    #[must_use]
+    pub fn keeping_sign_in(mut self, kept: Option<Arc<KeptSignIn>>) -> Self {
+        self.kept = kept;
+        self
     }
 
     /// The bundle the runner serves.
@@ -140,7 +205,11 @@ impl Runner {
         flags: &Record<String>,
     ) -> Result<Request, CallError> {
         let command = &endpoint.command;
-        if run_gate(command.effect, self.bundle.writes).is_some() {
+        // The sign-in is the one write that runs while writes are off: without it
+        // no call behind it could be made.
+        if !self.bundle.is_sign_in(command)
+            && run_gate(command.effect, self.bundle.writes).is_some()
+        {
             return Err(CallError::WritesDisabled);
         }
         let known = command_flag_names(command);
@@ -194,11 +263,35 @@ impl Runner {
         flags: &Record<String>,
     ) -> Result<String, CallError> {
         let request = self.plan(endpoint, flags)?;
+        let reply = self.transport.send(&request).await;
+        self.keep_sign_in(endpoint, &reply);
         present(
-            self.transport.send(&request).await,
+            reply,
             endpoint.command.effect,
             &self.bundle.auth,
+            self.bundle.sign_in.as_ref(),
         )
+    }
+
+    /// Keeps the token when `endpoint` is the call that signs in and the site took
+    /// its answer. The token goes into the keeper alone: what is printed is masked.
+    fn keep_sign_in(&self, endpoint: &ApiEndpoint, reply: &Reply) {
+        let (Some(kept), Some(sign_in)) = (&self.kept, &self.bundle.sign_in) else {
+            return;
+        };
+        if sign_in.command != endpoint.command.name
+            || reply.error.is_some()
+            || !(200..300).contains(&reply.status)
+        {
+            return;
+        }
+        if let Some(token) = token_of(&reply.body, sign_in.token.as_deref()) {
+            kept.keep(
+                [("authorization".to_owned(), format!("Bearer {token}"))]
+                    .into_iter()
+                    .collect(),
+            );
+        }
     }
 
     /// The sign-in of a request to `command`: every credential and the session
@@ -207,13 +300,22 @@ impl Runner {
     /// answers the others with a 401 that names what to set. Half a sign-in is
     /// none, so a variable that is not set keeps the others home too.
     fn sign_in(&self, command: &CliCommand) -> Vec<(String, String)> {
-        match &self.credentials {
-            Credentials::None | Credentials::Missing(_) => Vec::new(),
-            Credentials::Headers(found) => found
+        let sent = |found: &Record<String>| {
+            found
                 .iter()
                 .filter(|(name, _)| !session_header(name) || command.session_headers.contains(name))
                 .map(|(name, value)| (name.clone(), value.clone()))
-                .collect(),
+                .collect()
+        };
+        match &self.credentials {
+            Credentials::Headers(found) => sent(found),
+            // What the sign-in call kept stands in for a sign-in of the bundle's own.
+            Credentials::None | Credentials::Missing(_) => self
+                .kept
+                .as_ref()
+                .and_then(|kept| kept.headers())
+                .map(|found| sent(&found))
+                .unwrap_or_default(),
         }
     }
 }
@@ -274,11 +376,63 @@ fn env_sign_in(auth: &Auth, env: impl Fn(&str) -> Option<String>) -> Credentials
     }
 }
 
-/// The file of `auth.mode` `file`: what one export saw of the sign-in.
-#[derive(Deserialize)]
+/// The file of `auth.mode` `file`: what one export saw of the sign-in. A runner
+/// writes the same shape after the call that signs in.
+#[derive(Serialize, Deserialize)]
 struct SignInFile {
     #[serde(default)]
     headers: Record<String>,
+}
+
+/// What a field of a sign-in answer is called, whatever its case and its `-` or `_`.
+const TOKEN_NAMES: &[&str] = &["accesstoken", "token", "idtoken", "authtoken", "jwt"];
+
+/// The token in the answer `body` of a sign-in call: the field the bundle names, or
+/// else the first field whose name reads as a token. The answer may carry a line
+/// after its JSON, so only its start is read. A field that is no text, or is empty,
+/// holds no token.
+fn token_of(body: &str, pointer: Option<&str>) -> Option<String> {
+    let start = body.find(['{', '['])?;
+    let value = serde_json::Deserializer::from_str(&body[start..])
+        .into_iter::<Value>()
+        .next()?
+        .ok()?;
+    let found = match pointer {
+        Some(pointer) => pointer
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .try_fold(&value, Value::get),
+        None => token_field(&value).or_else(|| {
+            ["data", "result"]
+                .iter()
+                .filter_map(|key| value.get(key))
+                .find_map(token_field)
+        }),
+    };
+    found
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+}
+
+/// The first field of the object whose name reads as a token and whose value is a
+/// text, in the order [`TOKEN_NAMES`] gives.
+fn token_field(value: &Value) -> Option<&Value> {
+    let fields = value.as_object()?;
+    TOKEN_NAMES.iter().find_map(|name| {
+        fields
+            .iter()
+            .find(|(key, value)| reads_as(key) == *name && value.is_string())
+            .map(|(_, value)| value)
+    })
+}
+
+/// `key` as lower case letters and digits, so that `access_token` and `accessToken` are one name.
+fn reads_as(key: &str) -> String {
+    key.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn read_sign_in_file(path: &Path) -> Result<Record<String>, LoadError> {
@@ -373,7 +527,12 @@ fn json_value(kind: JsonType, name: &str, text: &str) -> Result<Value, CallError
 }
 
 /// The text a call answers with, or why nothing is answered.
-fn present(reply: Reply, effect: CliEffect, auth: &Auth) -> Result<String, CallError> {
+fn present(
+    reply: Reply,
+    effect: CliEffect,
+    auth: &Auth,
+    sign_in: Option<&SignInCall>,
+) -> Result<String, CallError> {
     if let Some(error) = reply.error.as_deref().filter(|error| !error.is_empty()) {
         return Err(match effect {
             CliEffect::Read => CallError::SendFailed(scrub_secrets(error)),
@@ -389,7 +548,7 @@ fn present(reply: Reply, effect: CliEffect, auth: &Auth) -> Result<String, CallE
     }
     if matches!(reply.status, 401 | 403) {
         text.push('\n');
-        text.push_str(&sign_in_hint(auth));
+        text.push_str(&sign_in_hint(auth, sign_in));
     }
     Ok(text)
 }
@@ -405,7 +564,14 @@ fn cut(text: &str, max: usize) -> &str {
 
 /// What to do about a 401 or a 403. A sign-in is a snapshot of the session the
 /// export saw, so it goes stale.
-fn sign_in_hint(auth: &Auth) -> String {
+fn sign_in_hint(auth: &Auth, sign_in: Option<&SignInCall>) -> String {
+    // A bundle that knows its sign-in call needs nothing else of the reader.
+    if let Some(sign_in) = sign_in {
+        return format!(
+            "The sign-in is missing or has expired. Call `{}` once and the calls behind the sign-in carry it.",
+            sign_in.command
+        );
+    }
     match auth.mode {
         AuthMode::None => {
             "The bundle was exported without a sign-in. Export it again and include your sign-in."
@@ -490,6 +656,269 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    mod kept_sign_in {
+        use crate::test_support::BUNDLE;
+
+        use super::*;
+
+        /// A token as a site hands one out: masked wherever a runner prints it.
+        const TOKEN: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.c2lnbmF0dXJl";
+        const LOGIN_ANSWER: &str = concat!(
+            r#"{"accessToken":""#,
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.c2lnbmF0dXJl",
+            r#"","user":{"id":"u1"}}"#
+        );
+        const BY_NAME: &str = r#"{ "command": "post-api-items" }"#;
+
+        /// The fixture with writes on, no sign-in of its own, and `post-api-items`
+        /// as the call that signs in.
+        fn signing_in(sign_in: &str) -> ApiBundle {
+            let mut value: Value = serde_json::from_str(BUNDLE).expect("the fixture is JSON");
+            value["writes"] = json!(true);
+            value["auth"] = json!({ "mode": "none" });
+            value["signIn"] = serde_json::from_str(sign_in).expect("a sign-in");
+            ApiBundle::from_json(&value.to_string()).expect("a bundle")
+        }
+
+        /// The site: the sign-in call (a POST) answers `login`, every other call `read`.
+        struct Site {
+            login: Reply,
+            read: Reply,
+            sent: Mutex<Vec<Request>>,
+        }
+
+        impl Site {
+            fn new(status: u16, login: &str) -> Arc<Self> {
+                Arc::new(Self {
+                    login: Reply {
+                        status,
+                        body: login.to_owned(),
+                        error: None,
+                    },
+                    read: ok(""),
+                    sent: Mutex::new(Vec::new()),
+                })
+            }
+        }
+
+        impl Transport for Site {
+            fn send<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Reply> {
+                Box::pin(async move {
+                    self.sent
+                        .lock()
+                        .expect("not poisoned")
+                        .push(request.clone());
+                    match request.method.as_str() {
+                        "POST" => self.login.clone(),
+                        _ => self.read.clone(),
+                    }
+                })
+            }
+        }
+
+        /// A runner of `bundle` that keeps its sign-in in memory, on a site where the
+        /// sign-in call answers `login` with 200.
+        fn signed_in(bundle: ApiBundle, login: &'static str) -> (Runner, Arc<Site>) {
+            let site = Site::new(200, login);
+            (keeping(bundle, Credentials::None, site.clone()), site)
+        }
+
+        /// A runner that keeps its sign-in in memory.
+        fn keeping(bundle: ApiBundle, credentials: Credentials, site: Arc<Site>) -> Runner {
+            Runner::new(bundle, credentials, site)
+                .keeping_sign_in(Some(Arc::new(KeptSignIn::in_file(None))))
+        }
+
+        /// The sign-in call, then a read behind the sign-in.
+        async fn sign_in_then_read(runner: &Runner) {
+            runner
+                .call(&runner.bundle().endpoints[1], &values(&[]))
+                .await
+                .expect("the sign-in call answers");
+            runner
+                .call(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
+                .await
+                .expect("the read answers");
+        }
+
+        /// The `authorization` header of each request the site got, in order.
+        fn authorizations(site: &Site) -> Vec<Option<String>> {
+            site.sent
+                .lock()
+                .expect("not poisoned")
+                .iter()
+                .map(|request| {
+                    request
+                        .headers
+                        .iter()
+                        .find(|(name, _)| name == "authorization")
+                        .map(|(_, value)| value.clone())
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn the_sign_in_call_keeps_its_token_for_the_calls_behind_the_sign_in() {
+            let (runner, site) = signed_in(signing_in(BY_NAME), LOGIN_ANSWER);
+            sign_in_then_read(&runner).await;
+            assert_eq!(
+                authorizations(&site),
+                [None, Some(format!("Bearer {TOKEN}"))]
+            );
+        }
+
+        #[tokio::test]
+        async fn the_sign_in_call_runs_while_writes_are_off() {
+            // Writes off, as a fresh export has them, and a second write command.
+            let mut value: Value = serde_json::from_str(BUNDLE).expect("the fixture is JSON");
+            value["auth"] = json!({ "mode": "none" });
+            value["signIn"] = serde_json::from_str(BY_NAME).expect("a sign-in");
+            let mut other = value["endpoints"][1].clone();
+            other["command"]["name"] = json!("post-api-other");
+            value["endpoints"]
+                .as_array_mut()
+                .expect("endpoints")
+                .push(other);
+            let bundle = ApiBundle::from_json(&value.to_string()).expect("a bundle");
+            let site = Site::new(200, LOGIN_ANSWER);
+            let runner = Runner::new(bundle, Credentials::None, site);
+
+            runner
+                .call(&runner.bundle().endpoints[1], &values(&[]))
+                .await
+                .expect("the sign-in is not held by the write gate");
+            assert_eq!(
+                failure(
+                    runner
+                        .call(&runner.bundle().endpoints[2], &values(&[]))
+                        .await
+                        .expect_err("held")
+                ),
+                "writes disabled for this CLI. Set \"writes\": true in the bundle to allow it."
+            );
+        }
+
+        #[tokio::test]
+        async fn the_token_is_never_printed() {
+            let (runner, _) = signed_in(signing_in(BY_NAME), LOGIN_ANSWER);
+            let text = runner
+                .call(&runner.bundle().endpoints[1], &values(&[]))
+                .await
+                .expect("the sign-in call answers");
+            assert_eq!(
+                (
+                    text.contains(TOKEN),
+                    text.contains(r#""accessToken":"****""#),
+                ),
+                (false, true),
+                "{text}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_sign_in_call_that_the_site_refuses_keeps_nothing() {
+            let bundle = signing_in(BY_NAME);
+            let site = Site::new(401, r#"{"error":"bad_password"}"#);
+            let runner = keeping(bundle, Credentials::None, site.clone());
+            sign_in_then_read(&runner).await;
+            assert_eq!(authorizations(&site), [None, None]);
+        }
+
+        #[tokio::test]
+        async fn a_sign_in_answer_without_a_token_keeps_nothing() {
+            let (runner, site) = signed_in(signing_in(BY_NAME), r#"{"user":{"id":"u1"}}"#);
+            sign_in_then_read(&runner).await;
+            assert_eq!(authorizations(&site), [None, None]);
+        }
+
+        #[tokio::test]
+        async fn the_bundle_may_name_the_field_of_the_token() {
+            let bundle = signing_in(r#"{ "command": "post-api-items", "token": "/data/key" }"#);
+            let answer: &str = concat!(
+                r#"{"accessToken":""#,
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvdGhlciJ9.c2lnbmF0dXJl",
+                r#"","data":{"key":""#,
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.c2lnbmF0dXJl",
+                r#""}}"#
+            );
+            let (runner, site) = signed_in(bundle, answer);
+            sign_in_then_read(&runner).await;
+            assert_eq!(
+                authorizations(&site),
+                [None, Some(format!("Bearer {TOKEN}"))]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_sign_in_given_to_the_runner_comes_before_the_kept_one() {
+            let given = Credentials::Headers(
+                [("authorization".to_owned(), "Bearer given".to_owned())]
+                    .into_iter()
+                    .collect(),
+            );
+            let site = Site::new(200, LOGIN_ANSWER);
+            let runner = keeping(signing_in(BY_NAME), given, site.clone());
+            sign_in_then_read(&runner).await;
+            assert_eq!(
+                authorizations(&site),
+                [
+                    Some("Bearer given".to_owned()),
+                    Some("Bearer given".to_owned())
+                ]
+            );
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn the_kept_sign_in_is_written_beside_the_bundle_for_the_next_run() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let scratch = Scratch::new();
+            let file = scratch.0.join("sign-in.json");
+            let (runner, _) = signed_in(signing_in(BY_NAME), LOGIN_ANSWER);
+            let runner =
+                runner.keeping_sign_in(Some(Arc::new(KeptSignIn::in_file(Some(file.clone())))));
+            sign_in_then_read(&runner).await;
+            let text = std::fs::read_to_string(&file).expect("the file is there");
+            let mode = std::fs::metadata(&file)
+                .expect("the file is there")
+                .permissions()
+                .mode();
+            assert_eq!(
+                (
+                    text.contains(&format!(r#""authorization": "Bearer {TOKEN}""#)),
+                    mode & 0o777,
+                ),
+                (true, 0o600)
+            );
+
+            // The next run of the command line starts with it.
+            let (next, site) = signed_in(signing_in(BY_NAME), LOGIN_ANSWER);
+            let next = next.keeping_sign_in(Some(Arc::new(KeptSignIn::read(file))));
+            next.call(&next.bundle().endpoints[0], &values(&[("id0", "7")]))
+                .await
+                .expect("the read answers");
+            assert_eq!(authorizations(&site), [Some(format!("Bearer {TOKEN}"))]);
+        }
+
+        #[tokio::test]
+        async fn a_401_of_a_bundle_with_a_sign_in_call_names_that_call() {
+            let mut site = Site::new(200, LOGIN_ANSWER);
+            Arc::get_mut(&mut site).expect("one owner").read = Reply {
+                status: 401,
+                body: r#"{"error":"unauthenticated"}"#.to_owned(),
+                error: None,
+            };
+            let runner = Runner::new(signing_in(BY_NAME), Credentials::None, site);
+            let text = runner
+                .call(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
+                .await
+                .expect("the read answers");
+            assert!(text.contains(
+                "The sign-in is missing or has expired. Call `post-api-items` once and the calls behind the sign-in carry it."
+            ));
         }
     }
 

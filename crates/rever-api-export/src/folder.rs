@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rever_cli_spec::cli_spec::{CliData, Record, export_curl};
+use rever_cli_spec::cli_spec::{CliData, Record, command_flag_names, export_curl};
 use rever_cli_spec::shelf::ShelfSite;
 use rever_core::time::to_iso_string;
 use serde::Serialize;
@@ -22,6 +22,8 @@ pub const MCP_JSON: &str = "mcp.json";
 pub const README_MD: &str = "README.md";
 /// The sign-in file, written only when the user includes their sign-in.
 pub const SECRETS_JSON: &str = "secrets.json";
+/// Where a runner keeps the token of the sign-in call it made, beside the bundle.
+pub const SIGN_IN_JSON: &str = "sign-in.json";
 /// Keeps the sign-in file out of git when the folder sits in a project.
 pub const GITIGNORE: &str = ".gitignore";
 
@@ -64,6 +66,9 @@ pub struct Export {
     pub files: ExportFiles,
     /// `secrets.json`, when the export carries the user's sign-in.
     pub secrets: Option<SecretText>,
+    /// Whether the site has a call that signs in, whose token a runner then keeps
+    /// in `sign-in.json`. That file stays out of git too.
+    pub keeps_sign_in: bool,
 }
 
 /// The user's sign-in for one origin: the credential header values a call sends.
@@ -120,6 +125,7 @@ impl Export {
         rever: &Path,
         sign_in: Option<SignIn>,
     ) -> Self {
+        let keeps_sign_in = bundle.sign_in.is_some();
         let secrets = sign_in.map(|sign_in| {
             bundle.auth = Auth {
                 mode: AuthMode::File,
@@ -147,6 +153,7 @@ impl Export {
                 call_command: call_command(&bundle, &api_json, rever),
             },
             secrets,
+            keeps_sign_in,
         }
     }
 
@@ -163,12 +170,20 @@ impl Export {
             fs::write(&path, text).map_err(|error| failed(&path, error))?;
         }
         // Without a sign-in a `secrets.json` already in the folder is the user's and stays.
+        let mut ignored = String::new();
         if let Some(SecretText(text)) = &self.secrets {
             let secrets = self.dir.join(SECRETS_JSON);
             write_private(&secrets, text).map_err(|error| failed(&secrets, error))?;
+            ignored.push_str(SECRETS_JSON);
+            ignored.push('\n');
+        }
+        if self.keeps_sign_in {
+            ignored.push_str(SIGN_IN_JSON);
+            ignored.push('\n');
+        }
+        if !ignored.is_empty() {
             let ignore = self.dir.join(GITIGNORE);
-            fs::write(&ignore, format!("{SECRETS_JSON}\n"))
-                .map_err(|error| failed(&ignore, error))?;
+            fs::write(&ignore, ignored).map_err(|error| failed(&ignore, error))?;
         }
         Ok(())
     }
@@ -194,7 +209,7 @@ impl ExportFiles {
 /// Writes `text` to a file only its owner can read. The mode is set before the text
 /// goes in, so a file that was readable by others never holds it.
 #[cfg(unix)]
-fn write_private(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut file = fs::OpenOptions::new()
@@ -208,7 +223,7 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_private(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> io::Result<()> {
     fs::write(path, text)
 }
 
@@ -394,6 +409,29 @@ The server reads the variable when it starts. A call that needs the sign-in is r
         ),
     };
     // `how` is empty, or what follows the sign-in after a blank line.
+    let signing_in = bundle.sign_in.as_ref().map_or_else(String::new, |sign_in| {
+        // The flags the sign-in takes, each for the reader to fill.
+        let flags = bundle
+            .endpoint(&sign_in.command)
+            .map(|endpoint| {
+                command_flag_names(&endpoint.command)
+                    .iter()
+                    .map(|name| format!("--{name} <value>"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let flags = match flags.is_empty() {
+            true => String::new(),
+            false => format!(" {flags}"),
+        };
+        format!(
+            "## Sign in\n\nCall the sign-in once with your account:\n\n```\n\"{rever}\" api call \"{path}\" {command}{flags}\n```\n\nThe sign-in runs with writes off. The calls behind the sign-in carry its token from then on. The token is kept in `{SIGN_IN_JSON}` beside `{API_JSON}`, which only you can read, and it is never printed. Call the sign-in again when a call answers 401 or 403. Leave `{SIGN_IN_JSON}` out when you share the folder.\n\n",
+            rever = rever.display(),
+            path = api_json.display(),
+            command = sign_in.command,
+        )
+    });
     let capped = if tools < endpoints {
         format!(
             " A tool is one endpoint. Past {MAX_TOOLS} the least called ones stay in `{API_JSON}` and out of the tool list."
@@ -442,7 +480,7 @@ Another MCP client starts the same server over stdin and stdout:
 
 The commands are the `name` fields of `{API_JSON}`. `{rever} api list "{path}"` lists them with their flags. `{API_CURL_SH}` holds the same calls as curl lines. Its first lines set `BASE` and `UA`. Change `UA` to name your tool. Copy one line at a time and do not run the file whole: it lists the write endpoints too and nothing in it stops them.
 
-## Turn writes on
+{signing_in}## Turn writes on
 
 `{API_JSON}` says `"writes": false`, so a write endpoint answers that writes are off. Set it to `true` to let them run. The server reads the file when it starts, so start it again after the change.
 
@@ -454,6 +492,7 @@ The commands are the `name` fields of `{API_JSON}`. `{rever} api list "{path}"` 
         base = bundle.base_url,
         rever = rever.display(),
         path = api_json.display(),
+        signing_in = signing_in,
     )
 }
 
@@ -503,6 +542,32 @@ mod tests {
         post.url = "https://a.test/todos/8".to_owned();
         shelf.ingest(&[post, call("3", "GET", "https://a.test/items")], 2_000);
         shelf.sites()[0].clone()
+    }
+
+    /// A site with a call that signs in and a read behind the sign-in.
+    fn signed_site() -> ShelfSite {
+        let call = |id: &str, method: &str, url: &str| CapturedCall {
+            request_id: id.to_owned(),
+            method: method.to_owned(),
+            url: url.to_owned(),
+            resource_type: Some("XHR".to_owned()),
+            status: Some(200),
+            ..CapturedCall::default()
+        };
+        let mut shelf = Shelf::default();
+        shelf.ingest(
+            &[
+                call("1", "POST", "https://a.test/api/auth/login"),
+                call("2", "GET", "https://a.test/api/auth/me"),
+            ],
+            1_000,
+        );
+        shelf.sites()[0].clone()
+    }
+
+    /// The export of a site that has a sign-in call.
+    fn signed(root: &Path) -> Export {
+        export(&signed_site(), root)
     }
 
     /// A site of `count` reads, each seen once.
@@ -845,6 +910,82 @@ mod tests {
                         .starts_with(&format!("{}: ", error.path.display())),
                 ),
                 (scratch.path().join("file").join(FOLDER), true)
+            );
+        }
+    }
+
+    mod kept_sign_in {
+        use super::*;
+
+        #[test]
+        fn readme_says_how_to_sign_in_when_the_site_has_a_sign_in_call() {
+            let files = signed(Path::new(ROOT)).files;
+            for text in [
+                "Call the sign-in once with your account:",
+                &format!("\"{REVER}\" api call \"{BUNDLE}\" post-api-auth-login"),
+                "The sign-in runs with writes off.",
+                "The calls behind the sign-in carry its token from then on.",
+                "The token is kept in `sign-in.json`",
+                "it is never printed",
+                "Call the sign-in again when a call answers 401 or 403.",
+                "Leave `sign-in.json` out when you share the folder.",
+            ] {
+                assert!(
+                    files.readme.contains(text),
+                    "{text} is missing from:\n{}",
+                    files.readme
+                );
+            }
+        }
+
+        #[test]
+        fn readme_of_a_site_without_a_sign_in_call_says_nothing_about_signing_in() {
+            let readme = export(&shelf_site(), Path::new(ROOT)).files.readme;
+            assert!(!readme.contains("sign-in.json"), "{readme}");
+            assert!(!readme.contains("Call the sign-in once"), "{readme}");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn the_folder_keeps_the_kept_sign_in_out_of_git() {
+            let scratch = Scratch::new("folder-kept");
+            signed(scratch.path()).write().expect("writes");
+            assert_eq!(
+                fs::read_to_string(scratch.path().join(FOLDER).join(GITIGNORE)).expect("reads"),
+                "sign-in.json\n"
+            );
+        }
+
+        #[test]
+        fn a_folder_of_a_site_without_a_sign_in_call_writes_no_gitignore() {
+            let scratch = Scratch::new("folder-unkept");
+            export(&shelf_site(), scratch.path())
+                .write()
+                .expect("writes");
+            assert!(!scratch.path().join(FOLDER).join(GITIGNORE).exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_folder_with_the_users_sign_in_and_a_kept_one_keeps_both_out_of_git() {
+            let scratch = Scratch::new("folder-both");
+            Export::of_bundle(
+                ApiBundle::from_site(&signed_site(), &Record::new()),
+                DAY,
+                scratch.path(),
+                Path::new(REVER),
+                Some(SignIn {
+                    headers: [("cookie".to_owned(), "sid=SECRET".to_owned())]
+                        .into_iter()
+                        .collect(),
+                    captured_at: DAY,
+                }),
+            )
+            .write()
+            .expect("writes");
+            assert_eq!(
+                fs::read_to_string(scratch.path().join(FOLDER).join(GITIGNORE)).expect("reads"),
+                "secrets.json\nsign-in.json\n"
             );
         }
     }

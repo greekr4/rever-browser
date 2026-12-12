@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use rever_cli_spec::cli_spec::{
     CapturedCall, CliCommand, CliEffect, CliParamKind, Record, slug_site,
 };
-use rever_cli_spec::shelf::ShelfSite;
+use rever_cli_spec::shelf::{ShelfEndpoint, ShelfSite};
 use rever_cli_spec::tool_spec::{input_schema, tool_names};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -125,6 +125,73 @@ pub enum AuthMode {
     File,
 }
 
+/// The call that signs in. A runner keeps the token its answer holds for the calls
+/// behind the sign-in, and never shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInCall {
+    /// The command that signs in, as `rever api call` names it.
+    pub command: String,
+    /// Where the token is in the answer of that command: a JSON pointer such as
+    /// `/accessToken`. Left out, the runner takes the first field whose name reads
+    /// as a token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl SignInCall {
+    /// The call of `site` that signs in: the first write command whose path says so.
+    /// A login comes before a call to a token, a session or an auth. `None` when no
+    /// write command of the site does.
+    fn of(site: &ShelfSite) -> Option<Self> {
+        /// 0 for a login, 1 for a token, a session or an auth, and `None` for the
+        /// rest. Only a method that sends takes a sign-in. A path segment reads the
+        /// same without its `-` and `_`.
+        fn rank(endpoint: &ShelfEndpoint) -> Option<u8> {
+            if !matches!(
+                endpoint.command.method.to_ascii_uppercase().as_str(),
+                "POST" | "PUT" | "PATCH"
+            ) {
+                return None;
+            }
+            let words: Vec<String> = endpoint
+                .command
+                .path
+                .split('/')
+                .map(|segment| {
+                    segment
+                        .chars()
+                        .filter(char::is_ascii_alphanumeric)
+                        .flat_map(char::to_lowercase)
+                        .collect()
+                })
+                .collect();
+            let last = words.last()?;
+            if words
+                .iter()
+                .any(|word| matches!(word.as_str(), "login" | "signin" | "logon"))
+            {
+                Some(0)
+            } else if matches!(
+                last.as_str(),
+                "token" | "session" | "sessions" | "auth" | "authenticate"
+            ) {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        site.endpoints
+            .iter()
+            .filter_map(|endpoint| rank(endpoint).map(|rank| (rank, endpoint)))
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, endpoint)| Self {
+                command: endpoint.command.name.clone(),
+                token: None,
+            })
+    }
+}
+
 /// Where a runner takes the sign-in from. The bundle names the place and never
 /// holds a value.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +262,9 @@ pub struct ApiBundle {
     pub writes: bool,
     #[serde(default)]
     pub auth: Auth,
+    /// The call that signs in, when the site has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignInCall>,
     /// Headers most calls of the site carried and that hold no secret.
     #[serde(default, skip_serializing_if = "Record::is_empty")]
     pub headers: Record<String>,
@@ -257,6 +327,7 @@ impl ApiBundle {
             base_url: site.base_url.clone(),
             writes: false,
             auth: Auth::default(),
+            sign_in: SignInCall::of(site),
             headers: Record::new(),
             endpoints: site
                 .endpoints
@@ -315,8 +386,16 @@ impl ApiBundle {
         listed.sort_unstable();
         listed
             .into_iter()
-            .map(|index| ToolSpec::of(&self.endpoints[index], &names[index], self.writes, index))
+            .map(|index| ToolSpec::of(&self.endpoints[index], &names[index], self, index))
             .collect()
+    }
+
+    /// Whether `command` is the call that signs in: the one write that runs while
+    /// writes are off, and whose token a runner keeps.
+    pub fn is_sign_in(&self, command: &CliCommand) -> bool {
+        self.sign_in
+            .as_ref()
+            .is_some_and(|sign_in| sign_in.command == command.name)
     }
 
     /// The endpoint whose command is named `command`, as `rever api call` names it.
@@ -358,6 +437,14 @@ impl ApiBundle {
             }
             _ => {}
         }
+        if let Some(sign_in) = &self.sign_in
+            && self.endpoint(&sign_in.command).is_none()
+        {
+            return Err(format!(
+                "the sign-in names the command {:?}, which the bundle does not have",
+                sign_in.command
+            ));
+        }
         let mut names = BTreeSet::new();
         for endpoint in &self.endpoints {
             let name = endpoint.command.name.as_str();
@@ -391,10 +478,14 @@ impl ApiBundle {
 }
 
 impl ToolSpec {
-    fn of(endpoint: &ApiEndpoint, name: &str, writes: bool, index: usize) -> Self {
+    fn of(endpoint: &ApiEndpoint, name: &str, bundle: &ApiBundle, index: usize) -> Self {
         Self {
             name: name.to_owned(),
-            description: describe(endpoint, writes),
+            description: describe(
+                endpoint,
+                bundle.writes,
+                bundle.is_sign_in(&endpoint.command),
+            ),
             input_schema: input_schema_of(endpoint),
             read_only: endpoint.command.effect == CliEffect::Read,
             endpoint: index,
@@ -402,9 +493,12 @@ impl ToolSpec {
     }
 }
 
+/// What the tool of the sign-in call says in the place of the effect.
+const SIGNS_IN: &str = "Signs in. The calls behind the sign-in carry its token.";
+
 /// The summary when there is one and the compiler's line when there is none, then
-/// the effect and the request.
-fn describe(endpoint: &ApiEndpoint, writes: bool) -> String {
+/// the effect and the request. The sign-in call says that it signs in.
+fn describe(endpoint: &ApiEndpoint, writes: bool, sign_in: bool) -> String {
     let command = &endpoint.command;
     let mut parts: Vec<String> = endpoint
         .summary
@@ -415,7 +509,10 @@ fn describe(endpoint: &ApiEndpoint, writes: bool) -> String {
     if parts.is_empty() {
         parts.push(command.desc.clone());
     }
-    parts.push(effect_note(command.effect, writes).to_owned());
+    parts.push(match sign_in {
+        true => SIGNS_IN.to_owned(),
+        false => effect_note(command.effect, writes).to_owned(),
+    });
     parts.push(format!("{} {}.", command.method, command.path));
     parts.join(" ")
 }
@@ -562,6 +659,33 @@ mod tests {
         shelf.sites()[0].clone()
     }
 
+    /// The bundle of a site that saw `calls` (method and path), with no sign-in sent.
+    fn site_bundle(calls: &[(&str, &str)]) -> ApiBundle {
+        let mut shelf = Shelf::default();
+        let calls: Vec<CapturedCall> = calls
+            .iter()
+            .enumerate()
+            .map(|(n, (method, path))| CapturedCall {
+                request_id: format!("r{n}"),
+                method: (*method).to_owned(),
+                url: format!("https://a.test{path}"),
+                resource_type: Some("XHR".to_owned()),
+                status: Some(200),
+                ..CapturedCall::default()
+            })
+            .collect();
+        shelf.ingest(&calls, 1_000);
+        ApiBundle::from_capture(&shelf.sites()[0].clone(), &[])
+    }
+
+    /// The command a bundle names as its sign-in.
+    fn sign_in(bundle: &ApiBundle) -> Option<String> {
+        bundle
+            .sign_in
+            .as_ref()
+            .map(|sign_in| sign_in.command.clone())
+    }
+
     /// A GET of `url` that carries `headers` and answered 200.
     fn sent(headers: &[(&str, &str)], url: &str) -> CapturedCall {
         CapturedCall {
@@ -576,6 +700,87 @@ mod tests {
                     .collect(),
             ),
             ..CapturedCall::default()
+        }
+    }
+
+    mod sign_in {
+        use super::*;
+
+        #[test]
+        fn a_site_with_a_login_call_names_it_as_the_sign_in() {
+            let bundle = site_bundle(&[("POST", "/api/auth/login"), ("GET", "/api/auth/me")]);
+            assert_eq!(
+                bundle.sign_in,
+                Some(SignInCall {
+                    command: "post-api-auth-login".to_owned(),
+                    token: None,
+                })
+            );
+        }
+
+        #[test]
+        fn a_site_with_a_token_call_names_it_as_the_sign_in() {
+            let bundle = site_bundle(&[("POST", "/oauth/token"), ("GET", "/api/me")]);
+            assert_eq!(sign_in(&bundle).as_deref(), Some("post-oauth-token"));
+        }
+
+        #[test]
+        fn a_login_call_comes_before_a_token_call() {
+            let bundle = site_bundle(&[("POST", "/oauth/token"), ("POST", "/api/auth/login")]);
+            assert_eq!(sign_in(&bundle).as_deref(), Some("post-api-auth-login"));
+        }
+
+        #[test]
+        fn a_read_a_refresh_and_a_sign_out_are_no_sign_in() {
+            let bundle = site_bundle(&[
+                ("GET", "/api/auth/login"),
+                ("POST", "/api/auth/refresh"),
+                ("POST", "/api/auth/logout"),
+                ("GET", "/api/auth/me"),
+            ]);
+            assert_eq!(sign_in(&bundle), None);
+        }
+
+        #[test]
+        fn a_sign_in_whose_command_the_bundle_lacks_is_refused() {
+            let text = edited(|value| {
+                value["signIn"] = json!({ "command": "nope" });
+            });
+            assert_eq!(
+                rejected(&text),
+                "the sign-in names the command \"nope\", which the bundle does not have"
+            );
+        }
+
+        #[test]
+        fn a_sign_in_round_trips_and_names_its_token_field() {
+            let text = edited(|value| {
+                value["signIn"] = json!({ "command": "post-api-items", "token": "/key" });
+            });
+            let bundle = ApiBundle::from_json(&text).expect("reads");
+            assert_eq!(
+                bundle.sign_in,
+                Some(SignInCall {
+                    command: "post-api-items".to_owned(),
+                    token: Some("/key".to_owned()),
+                })
+            );
+            assert!(
+                serde_json::to_string(&bundle)
+                    .expect("writes")
+                    .contains("\"signIn\":{\"command\":\"post-api-items\",\"token\":\"/key\"}")
+            );
+        }
+
+        #[test]
+        fn a_site_without_a_sign_in_writes_no_sign_in() {
+            let bundle = site_bundle(&[("GET", "/api/items")]);
+            assert!(sign_in(&bundle).is_none());
+            assert!(
+                !serde_json::to_string(&bundle)
+                    .expect("writes")
+                    .contains("signIn")
+            );
         }
     }
 
@@ -890,6 +1095,20 @@ mod tests {
             assert_eq!(
                 bundle().tools()[1].description,
                 "Observed POST 3 time(s), last status 201. Write. Off until writes are enabled. POST /api/items."
+            );
+        }
+
+        #[test]
+        fn the_tool_of_the_sign_in_call_says_it_signs_in() {
+            // Writes off: the sign-in is the one write that runs.
+            let text = edited(|value| value["signIn"] = json!({ "command": "post-api-items" }));
+            let tool = &ApiBundle::from_json(&text).expect("loads").tools()[1];
+            assert_eq!(
+                (tool.read_only, tool.description.as_str()),
+                (
+                    false,
+                    "Observed POST 3 time(s), last status 201. Signs in. The calls behind the sign-in carry its token. POST /api/items."
+                )
             );
         }
 
