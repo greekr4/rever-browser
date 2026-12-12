@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rever_cli_spec::cli_spec::CapturedCall;
+use rever_cli_spec::cli_spec::{CapturedCall, jsonp_script};
 use rever_cli_spec::shelf::{SHELF_VERSION, Shelf, ShelfSite};
 use rever_core::har_import::{MAX_HAR_BYTES, har_text, har_to_entries};
 use rever_core::traffic::StoredRequest;
@@ -145,9 +145,14 @@ fn versioned(site: ShelfSite, path: &Path) -> Result<ShelfSite, LoadError> {
     Ok(site)
 }
 
-/// XHR and fetch are what a page calls its API with; the capture names both "XHR".
+/// Pages use XHR, fetch and, for JSONP, a script load to call their APIs.
 pub fn is_api_call(row: &StoredRequest) -> bool {
-    row.resource_type.eq_ignore_ascii_case("xhr") || row.resource_type.eq_ignore_ascii_case("fetch")
+    row.resource_type.eq_ignore_ascii_case("xhr")
+        || row.resource_type.eq_ignore_ascii_case("fetch")
+        || (row.resource_type.eq_ignore_ascii_case("script")
+            && row.url.contains('?')
+            && url::Url::parse(&row.url)
+                .is_ok_and(|url| jsonp_script(&row.method, &url, row.mime_type.as_deref())))
 }
 
 /// What the compiler reads of a captured request.
@@ -198,6 +203,38 @@ mod tests {
 
     mod load {
         use super::*;
+
+        #[test]
+        fn jsonp_is_an_api_call_but_script_assets_and_expressions_are_not() {
+            let scratch = Scratch::new("capture-jsonp");
+            let script = |url: &str| {
+                let mut row = entry(None, "GET", url, 200);
+                row["response"]["content"]["mimeType"] =
+                    Value::from("application/javascript; charset=utf-8");
+                row
+            };
+            let path = har(
+                scratch.path(),
+                &[
+                    script("https://a.test/lookup?callback=app.$show_1&q=x"),
+                    script("https://a.test/app.js?callback=init"),
+                    script("https://a.test/bootstrap"),
+                    script("https://a.test/bad?callback=run()"),
+                    script("https://a.test/empty?callback="),
+                    script("https://a.test/twice?callback=a&callback=b"),
+                    entry(
+                        Some("script"),
+                        "GET",
+                        "https://a.test/other?callback=a",
+                        200,
+                    ),
+                ],
+            );
+            let capture = Capture::load(&path).expect("reads the HAR");
+            assert_eq!(capture.calls.len(), 1);
+            assert_eq!(capture.calls[0].resource_type.as_deref(), Some("Script"));
+            assert_eq!(capture.sites[0].endpoints[0].command.name, "get-lookup");
+        }
 
         #[test]
         fn a_site_file_loads_as_its_one_site_without_calls() {
