@@ -10,6 +10,7 @@
 
 mod admin;
 mod auth;
+mod board;
 mod booking;
 mod feed;
 mod http;
@@ -54,6 +55,7 @@ fn copies() -> Vec<Copy> {
         copy::<mail::Mail>(serve::<mail::Mail>),
         copy::<booking::Booking>(serve::<booking::Booking>),
         copy::<map::Map>(serve::<map::Map>),
+        copy::<board::Board>(serve::<board::Board>),
     ]
 }
 

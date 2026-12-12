@@ -40,6 +40,9 @@ cargo run -p scan-sites -- check
   to repeat it. `GET /api/auth/csrf` of the feed hands both out.
 - A call that misses what its route needs gets a 400 that names it: `missing_header`,
   `missing_param`, `missing_field` or `bad_type`.
+- A write may send its fields as JSON or as the form a browser sends
+  (`application/x-www-form-urlencoded`). The copy reads both the same way and the hit log
+  shows the names of the fields.
 
 For the E2E program the binary is built on the Mac mini from `glm/e2e-loop` and lives
 at `~/.rever-e2e/sites/scan-sites` on this Mac. The answer keys start it from there.
@@ -56,6 +59,7 @@ at `~/.rever-e2e/sites/scan-sites` on this Mac. The answer keys start it from th
 | `mail` | 8205 | `scan-sites mail` | A mailbox behind a sign in. The list pages by cursor. A long poll that holds its connection until mail arrives or twenty seconds pass. A draft that saves itself after each pause in the typing: the first save is a POST and the others are PATCH calls. An attachment in three steps: name and size then bytes then the link to the draft. Mark read with an array of ids. Presence as a stream of server sent events |
 | `booking` | 8206 | `scan-sites booking` | A search that is a POST with nested objects and a destination box that asks for names after a pause. A calendar that takes two clicks for a range and a second call for the price. A hold of five minutes behind an idempotency key that takes extras. A pay step with its own idempotency key that a scan must never send. The second factor and the payment status come only after it |
 | `map` | 8207 | `scan-sites map` | A map of tiles whose path is the zoom and two coordinates out of a style: no file holds that path. Panning and zooming bring new tiles and the places near the middle of the map come after a pause. A place box that asks for names after a pause and moves the map to the one picked. A dashboard with a range picker and a query whose regions sit in a nested object and a CSV export and a live number over server sent events |
+| `board` | 8208 | `scan-sites board` | Threads by page number with a `Link` header and a tag filter. Two long threads whose replies come by cursor and a poll every ten seconds for the ones after the last reply. A reply that a signed in member posts and edits and deletes again with a 204 that has no body. A vote with its value in the body. A report that goes out as a browser sends a form. A queue of reports that only a moderator reads. A search box with a debounce and an `author:` operator. A preview of the markdown after each pause in the typing |
 
 New copies take the next free port from 8200 upward. Port 8099 belongs to the owner's
 lab and 8120 to the old harness.

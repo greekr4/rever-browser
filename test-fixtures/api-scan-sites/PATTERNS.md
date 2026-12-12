@@ -178,6 +178,7 @@ Threads with pages. Replies. Votes. Moderation. Search. User profiles.
 | Reply and edit and delete | click | DELETE answers 204 with no body | Post a reply then edit and delete it |
 | Vote | click | One path for up and down. The value sits in the body | Vote up then vote down |
 | Report and moderate | click | `role-gate`. A moderator sees more calls | Scan once per role |
+| Report a thread | click | `form-encoding`. The form goes out the way a browser sends it and not as JSON | Read the content type of the write. Keep the fields |
 | Search | typing | `debounce` and operators | Type one word and one operator phrase |
 | New replies | timer | Polling since the last reply id | Stay longer than the timer |
 | Preview | typing | The server renders the markdown on each pause | Type markdown and wait |

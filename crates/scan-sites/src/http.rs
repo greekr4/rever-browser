@@ -46,6 +46,12 @@ impl Request {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     }
+
+    /// The fields of the form a browser sends with `application/x-www-form-urlencoded`:
+    /// a name and a value with the escapes decoded.
+    pub fn form(&self) -> Vec<(String, String)> {
+        pairs(&String::from_utf8_lossy(&self.body))
+    }
 }
 
 /// The request that starts the bytes read so far. `None` until all of it arrived.
@@ -75,17 +81,21 @@ pub fn parse(buffer: &[u8]) -> Option<Request> {
         method: method.to_owned(),
         target: target.to_owned(),
         path: unescape(path, false),
-        query: query
-            .split('&')
-            .filter(|pair| !pair.is_empty())
-            .map(|pair| match pair.split_once('=') {
-                Some((key, value)) => (unescape(key, true), unescape(value, true)),
-                None => (unescape(pair, true), String::new()),
-            })
-            .collect(),
+        query: pairs(query),
         headers,
         body: body.to_vec(),
     })
+}
+
+/// The pairs of a query or of a form body: a name and a value with `&` between them.
+fn pairs(text: &str) -> Vec<(String, String)> {
+    text.split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((key, value)) => (unescape(key, true), unescape(value, true)),
+            None => (unescape(pair, true), String::new()),
+        })
+        .collect()
 }
 
 /// Percent escapes decoded. A plus is a space in a query and a plus in a path.
