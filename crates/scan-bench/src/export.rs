@@ -1303,9 +1303,13 @@ fn find<'a>(bundle: &'a Bundle, endpoint: &Endpoint) -> Result<&'a Flags, String
     }
 }
 
-/// A path segment that stands for any value: `{id}` in the export, `{id}` or `:id` in a key.
-fn placeholder(segment: &str) -> bool {
-    segment.starts_with('{') || (segment.starts_with(':') && segment.len() > 1)
+/// A path parameter and its fixed suffix, as in `{id}.bin` or `:id`.
+fn placeholder(segment: &str) -> Option<(&str, &str)> {
+    let (stem, suffix) = segment.split_at(segment.find('.').unwrap_or(segment.len()));
+    let name = stem
+        .strip_prefix(':')
+        .or_else(|| stem.strip_prefix('{')?.strip_suffix('}'))?;
+    (!name.is_empty()).then_some((name, suffix))
 }
 
 fn segments(path: &str) -> Vec<&str> {
@@ -1322,10 +1326,16 @@ fn segments(path: &str) -> Vec<&str> {
 fn same_path(exported: &str, key: &str) -> bool {
     let (exported, key) = (segments(exported), segments(key));
     exported.len() == key.len()
-        && exported
-            .iter()
-            .zip(&key)
-            .all(|(exported, key)| placeholder(exported) || placeholder(key) || exported == key)
+        && exported.iter().zip(&key).all(|(exported, key)| {
+            match (placeholder(exported), placeholder(key)) {
+                (Some((_, a)), Some((_, b))) => a == b,
+                (Some((_, suffix)), None) => key.len() > suffix.len() && key.ends_with(suffix),
+                (None, Some((_, suffix))) => {
+                    exported.len() > suffix.len() && exported.ends_with(suffix)
+                }
+                (None, None) => exported == key,
+            }
+        })
 }
 
 /// The value of every flag the call of `command` for `endpoint` has. A path
@@ -1344,13 +1354,16 @@ fn arguments(
     // The names of the key that gave a path placeholder its value.
     let mut named: Vec<&str> = Vec::new();
     for name in command.params.keys() {
-        let at = path
-            .iter()
-            .position(|segment| *segment == format!("{{{name}}}"));
-        let key_segment = at.and_then(|at| key_path.get(at).copied());
+        let key_segment = path.iter().zip(&key_path).find_map(|(segment, key)| {
+            let (param, suffix) = placeholder(segment)?;
+            if param != name {
+                return None;
+            }
+            key.strip_suffix(suffix)
+        });
         // The key may spell the placeholder another way: `{sku}` against `{id0}`.
-        let key_name = key_segment.map(|segment| segment.trim_matches(['{', ':', '}']));
-        let value = match key_segment.filter(|segment| !placeholder(segment)) {
+        let key_name = key_segment.and_then(placeholder).map(|(key, _)| key);
+        let value = match key_segment.filter(|_| key_name.is_none()) {
             Some(segment) => Some(Value::String(decode(segment))),
             _ => match key_name
                 .and_then(|key| values.get(key))
@@ -1408,19 +1421,14 @@ fn revived(
     for name in command.params.keys() {
         let Some(at) = path
             .iter()
-            .position(|segment| *segment == format!("{{{name}}}"))
+            .position(|segment| placeholder(segment).is_some_and(|(key, _)| key == name))
         else {
             continue;
         };
         // A concrete segment of the key's path names no field of an answer.
-        let Some(id) = key_path
-            .get(at)
-            .copied()
-            .filter(|segment| placeholder(segment))
-        else {
+        let Some((id, _)) = key_path.get(at).and_then(|segment| placeholder(segment)) else {
             continue;
         };
-        let id = id.trim_matches(['{', ':', '}']);
         // The latest answer, and only a field of its own: a nested `id` is another record's.
         let found = answers
             .iter()
@@ -2254,6 +2262,22 @@ mod tests {
 
     mod plan {
         use super::*;
+
+        #[test]
+        fn numeric_file_parameters_take_only_the_stem_of_a_matching_extension() {
+            let export = EXPORT.replace("/api/products/{id0}", "/frames/{id0}.bin");
+            for (path, values) in [
+                ("/frames/{number}.bin", json!({"number":12})),
+                ("/frames/12.bin", json!({})),
+            ] {
+                let key = json!({"method":"GET","path":path});
+                let plan = plan_through(&export, &key.to_string(), values, &[]).expect("a plan");
+                assert_eq!(plan.expected.path, "/frames/12.bin");
+                assert_eq!(plan.flags()[0].1, "12");
+            }
+            assert!(!same_path("/frames/{id0}.bin", "/frames/{number}.csv"));
+            assert!(!same_path("/frames/{id0}.bin", "/frames/12.csv"));
+        }
 
         #[test]
         fn a_path_placeholder_takes_the_segment_of_the_key_path_at_its_place() {
