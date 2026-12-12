@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +24,13 @@ const RESET: &str = "/__reset";
 
 /// The most one request may hold.
 const MAX_REQUEST: usize = 1024 * 1024;
+
+/// A patient handler is asked again every `ROUND` for at most `ROUNDS` rounds.
+const ROUNDS: usize = 40;
+const ROUND: Duration = Duration::from_millis(500);
+
+/// Wakes the patient calls of a copy after a change.
+static CHANGED: Condvar = Condvar::new();
 
 /// The name of the cookie that holds the CSRF token of a copy. Every copy binds the
 /// same host and cookies ignore the port so each copy has a cookie of its own.
@@ -69,6 +76,15 @@ impl Fail {
         Self {
             status,
             body: json!({ "error": code }),
+        }
+    }
+
+    /// What a patient handler gives while nothing changed: the connection waits
+    /// and asks again.
+    pub fn wait() -> Self {
+        Self {
+            status: 0,
+            body: Value::Null,
         }
     }
 
@@ -153,6 +169,13 @@ pub struct Route<S> {
     /// makes it a download and an empty one a stream or a manifest. The content type is
     /// empty when the answer is JSON.
     pub raw: (&'static str, &'static str),
+    /// A patient route holds a connection until something changed.
+    pub patient: bool,
+    /// A stream route answers server sent events.
+    pub stream: bool,
+    /// The access token may ride in the query as `access`. A stream that a browser
+    /// opens on its own cannot carry a header.
+    pub query_token: bool,
     pub handler: Handler<S>,
 }
 
@@ -177,6 +200,9 @@ impl<S> Route<S> {
             optional: &[],
             fields: &[],
             raw: ("", ""),
+            patient: false,
+            stream: false,
+            query_token: false,
             handler,
         }
     }
@@ -236,6 +262,26 @@ impl<S> Route<S> {
     /// The handler returns one string and the browser saves it as `filename`.
     pub const fn raw(mut self, content_type: &'static str, filename: &'static str) -> Self {
         self.raw = (content_type, filename);
+        self
+    }
+
+    /// The handler answers `Fail::wait()` while nothing changed. A connection then
+    /// holds for up to twenty seconds and asks again.
+    pub const fn long_poll(mut self) -> Self {
+        self.patient = true;
+        self
+    }
+
+    /// The handler answers `[pause, text]` pairs and each text goes out as one
+    /// server sent event after its pause.
+    pub const fn stream(mut self) -> Self {
+        self.stream = true;
+        self
+    }
+
+    /// The access token may also come as the query parameter `access`.
+    pub const fn token_in_query(mut self) -> Self {
+        self.query_token = true;
         self
     }
 
@@ -345,6 +391,17 @@ impl Hits {
 
 /// Answers one request. No network: the server and the tests call this.
 pub fn handle<S: Site>(request: Request, state: &Mutex<S::State>, hits: &Hits) -> Response {
+    reply::<S>(request, state, hits, false)
+}
+
+/// Answers one request. The files and the reset path come first. A patient route on a
+/// connection may wait for a change.
+fn reply<S: Site>(
+    request: Request,
+    state: &Mutex<S::State>,
+    hits: &Hits,
+    patient: bool,
+) -> Response {
     if request.path == RESET {
         if request.method != "POST" {
             return Response::json(405, &json!({ "error": "method_not_allowed" }));
@@ -358,14 +415,18 @@ pub fn handle<S: Site>(request: Request, state: &Mutex<S::State>, hits: &Hits) -
     {
         return Response::text(200, file.content_type, file.body);
     }
-    let (response, caller) = respond::<S>(&request, state);
+    let (response, caller) = respond::<S>(&request, state, patient);
     hits.write(&request, &response, &caller);
     response
 }
 
 /// The routes that take the path of the request answer it: the one for its method or
 /// a 405 that names their methods. A path no route takes is a page or nothing.
-fn respond<S: Site>(request: &Request, state: &Mutex<S::State>) -> (Response, String) {
+fn respond<S: Site>(
+    request: &Request,
+    state: &Mutex<S::State>,
+    patient: bool,
+) -> (Response, String) {
     let same_path: Vec<&Route<S::State>> = S::ROUTES
         .iter()
         .filter(|route| route.matches(&request.path))
@@ -388,42 +449,83 @@ fn respond<S: Site>(request: &Request, state: &Mutex<S::State>) -> (Response, St
             }
         };
     };
-    let user = auth::caller(request);
+    let user = auth::caller(request).or_else(|| {
+        route
+            .query_token
+            .then(|| request.param("access"))
+            .flatten()
+            .and_then(auth::verify)
+    });
     // The account of the call: the subject of its token.
     let caller = user
         .as_ref()
         .and_then(|claims| claims["sub"].as_str())
         .unwrap_or("anonymous")
         .to_owned();
-    let (answer, headers) = match check::<S>(route, request, user) {
+    let mut rounds = if route.patient && patient { ROUNDS } else { 1 };
+    let (mut answer, mut headers) = ask::<S>(route, request, user.clone(), state);
+    // A patient handler that has nothing yet comes back every half second until a
+    // change wakes it or the rounds run out.
+    while waiting(&answer) && rounds > 1 {
+        rounds -= 1;
+        drop(CHANGED.wait_timeout(state.lock().unwrap_or_else(PoisonError::into_inner), ROUND));
+        (answer, headers) = ask::<S>(route, request, user.clone(), state);
+    }
+    if route.method != "GET" {
+        CHANGED.notify_all();
+    }
+    let mut response = if waiting(&answer) {
+        Response::empty(204)
+    } else {
+        match answer {
+            Ok(Ok(_)) if route.ok == 204 => Response::empty(204),
+            Ok(Ok(Value::String(text))) if !route.raw.0.is_empty() => {
+                let mut response = Response::text(route.ok, route.raw.0, &text);
+                // A file name makes it a download. Without one it is a stream or a manifest.
+                if !route.raw.1.is_empty() {
+                    response = response.header(
+                        "content-disposition",
+                        &format!("attachment; filename=\"{}\"", route.raw.1),
+                    );
+                }
+                response
+            }
+            Ok(Ok(value)) if route.stream => Response::events(&value),
+            Ok(Ok(value)) => Response::json(route.ok, &value),
+            Ok(Err(fail)) => Response::json(fail.status, &fail.body),
+            Err(response) => response,
+        }
+    };
+    for (name, value) in headers {
+        response = response.header(name, &value);
+    }
+    (response, caller)
+}
+
+/// What one round of a route gives: the answer of its handler or the refusal of its
+/// checks.
+type Answer = Result<Result<Value, Fail>, Response>;
+
+/// One round of a route: its checks and then its handler.
+fn ask<S: Site>(
+    route: &Route<S::State>,
+    request: &Request,
+    user: Option<Value>,
+    state: &Mutex<S::State>,
+) -> (Answer, Vec<(&'static str, String)>) {
+    match check::<S>(route, request, user) {
         Ok(mut call) => {
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
             let answer = Ok((route.handler)(&mut state, &mut call));
             (answer, call.headers)
         }
         Err(response) => (Err(response), Vec::new()),
-    };
-    let mut response = match answer {
-        Ok(Ok(_)) if route.ok == 204 => Response::empty(204),
-        Ok(Ok(Value::String(text))) if !route.raw.0.is_empty() => {
-            let mut response = Response::text(route.ok, route.raw.0, &text);
-            // A file name makes it a download. Without one it is a stream or a manifest.
-            if !route.raw.1.is_empty() {
-                response = response.header(
-                    "content-disposition",
-                    &format!("attachment; filename=\"{}\"", route.raw.1),
-                );
-            }
-            response
-        }
-        Ok(Ok(value)) => Response::json(route.ok, &value),
-        Ok(Err(fail)) => Response::json(fail.status, &fail.body),
-        Err(response) => response,
-    };
-    for (name, value) in headers {
-        response = response.header(name, &value);
     }
-    (response, caller)
+}
+
+/// Whether a handler asked to be asked again.
+fn waiting(answer: &Answer) -> bool {
+    matches!(answer, Ok(Err(fail)) if fail.status == 0)
 }
 
 /// A path no route takes: the shell of a page or a 404.
@@ -679,7 +781,7 @@ fn answer<S: Site>(mut stream: TcpStream, state: &Mutex<S::State>, hits: &Hits) 
         };
         buffer.extend_from_slice(&chunk[..read]);
     };
-    let response = handle::<S>(request, state, hits);
+    let response = reply::<S>(request, state, hits, true);
     let _ = response.write_to(&mut stream);
 }
 
@@ -753,6 +855,8 @@ pub(crate) mod testkit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
 
     #[derive(Default)]
     struct State {
@@ -785,6 +889,13 @@ mod tests {
                 .raw("text/csv", "report.csv")
                 .for_admin(),
             Route::get("/api/clips/{name}.txt", clip),
+            Route::get("/api/wait", waiter).long_poll(),
+            Route::get("/api/live", live).stream(),
+            Route::get("/api/open", live)
+                .for_user()
+                .token_in_query()
+                .stream(),
+            Route::get("/api/closed", live).for_user().stream(),
         ];
         const KEY: &'static str = "";
     }
@@ -822,6 +933,21 @@ mod tests {
 
     fn report(_: &mut State, _: &mut Call<'_>) -> Result<Value, Fail> {
         Ok(json!("id,name\n1,a\n"))
+    }
+
+    fn waiter(state: &mut State, _: &mut Call<'_>) -> Result<Value, Fail> {
+        state.count += 1;
+        if state.count < 3 {
+            return Err(Fail::wait());
+        }
+        Ok(json!({ "rounds": state.count }))
+    }
+
+    fn live(_: &mut State, _: &mut Call<'_>) -> Result<Value, Fail> {
+        Ok(json!([
+            [0, "event: hello\ndata: {}\n\n"],
+            [5, "event: bye\ndata: {}\n\n"]
+        ]))
     }
 
     fn clip(_: &mut State, call: &mut Call<'_>) -> Result<Value, Fail> {
@@ -1044,6 +1170,75 @@ mod tests {
     fn a_time_is_written_as_utc_to_the_millisecond() {
         assert_eq!(iso_utc(1_796_981_400_928), "2026-12-11T09:30:00.928Z");
         assert_eq!(iso_utc(0), "1970-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn a_stream_takes_its_token_from_the_query_when_the_route_allows_it() {
+        let token = auth::issue("someone@example.test", "editor", 60);
+        let opened = answer("GET", &format!("/api/open?access={token}"), "", "");
+        // Without the token the gate holds and a route that did not allow it stays shut.
+        assert_eq!(answer("GET", "/api/open", "", "").status, 401);
+        assert_eq!(
+            answer("GET", &format!("/api/closed?access={token}"), "", "").status,
+            401
+        );
+        assert_eq!((opened.status, opened.events.len()), (200, 2));
+    }
+
+    #[test]
+    fn a_connection_still_gets_the_files_and_the_reset() {
+        let state = Mutex::new(State::default());
+        let page = http::parse(b"GET / HTTP/1.1\r\n\r\n").expect("a request");
+        let response = reply::<TestSite>(page, &state, &Hits::none(), true);
+        assert_eq!(
+            (response.status, response.body),
+            (200, b"<h1>shell</h1>".to_vec())
+        );
+        let reset = http::parse(b"POST /__reset HTTP/1.1\r\n\r\n").expect("a request");
+        assert_eq!(
+            reply::<TestSite>(reset, &state, &Hits::none(), true).status,
+            204
+        );
+    }
+
+    #[test]
+    fn a_patient_route_is_asked_again_on_a_connection_and_gives_up_at_once_elsewhere() {
+        // Without a connection behind it there is nothing to wait for.
+        assert_eq!(answer("GET", "/api/wait", "", "").status, 204);
+        let state = Mutex::new(State::default());
+        let request = http::parse(b"GET /api/wait HTTP/1.1\r\n\r\n").expect("a request");
+        // On a connection the waiter is asked until it has something. Other tests wake
+        // it on the way so the pauses are not measured here.
+        let (response, _) = respond::<TestSite>(&request, &state, true);
+        assert_eq!(
+            (response.status, body(&response)),
+            (200, json!({ "rounds": 3 }))
+        );
+    }
+
+    #[test]
+    fn a_stream_route_sends_its_events_one_after_another() {
+        let response = answer("GET", "/api/live", "", "");
+        assert_eq!(response.content_type, "text/event-stream; charset=utf-8");
+        assert_eq!(response.events.len(), 2);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let address = listener.local_addr().expect("the address");
+        let mut client = TcpStream::connect(address).expect("the client side");
+        let mut server = listener.accept().expect("the server side").0;
+        response.write_to(&mut server).expect("written");
+        drop(server);
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).expect("the whole stream");
+        assert_eq!(
+            raw,
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: text/event-stream; charset=utf-8\r\n\
+             Cache-Control: no-store\r\n\
+             Connection: close\r\n\
+             \r\n\
+             event: hello\ndata: {}\n\n\
+             event: bye\ndata: {}\n\n"
+        );
     }
 
     #[test]
