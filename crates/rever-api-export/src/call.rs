@@ -364,6 +364,13 @@ impl Runner {
         let reply = self.transport.send(&request).await;
         self.kept.as_ref().inspect(|kept| kept.keep_cookies(&reply));
         self.keep_sign_in(endpoint, &reply);
+        let reply = match self.bundle.is_sign_in(&endpoint.command) {
+            true => Reply {
+                body: masked_sign_in(&reply.body),
+                ..reply
+            },
+            false => reply,
+        };
         present(
             reply,
             endpoint.command.effect,
@@ -541,6 +548,28 @@ struct SignInFile {
     headers: Record<String>,
     #[serde(default)]
     cookies: Record<String>,
+}
+
+/// The answer of the sign-in as it is shown: its JSON with every text value as
+/// `****`, so a token of any shape stays out of the terminal and the model. Numbers,
+/// bools and the field names stay. An answer that is no JSON is not shown.
+fn masked_sign_in(body: &str) -> String {
+    fn mask(value: &mut Value) {
+        match value {
+            Value::String(text) => "****".clone_into(text),
+            Value::Array(items) => items.iter_mut().for_each(mask),
+            Value::Object(fields) => fields.values_mut().for_each(mask),
+            _ => {}
+        }
+    }
+    match serde_json::from_str::<Value>(body) {
+        Ok(mut value) => {
+            mask(&mut value);
+            value.to_string()
+        }
+        Err(_) if body.trim().is_empty() => String::new(),
+        Err(_) => "[The answer of the sign-in is not JSON and is not shown.]".to_owned(),
+    }
 }
 
 /// What a field of a sign-in answer is called, whatever its case and its `-` or `_`.
@@ -1074,6 +1103,36 @@ mod tests {
                 (false, true),
                 "{text}"
             );
+        }
+
+        #[tokio::test]
+        async fn a_sign_in_answer_shows_no_text_value_of_any_shape() {
+            let answer = r#"{"session":"sess_9f8e7d6c5b4a","user":{"id":"u1","roles":["admin"]},"expiresIn":3600,"ok":true}"#;
+            let (runner, _) = signed_in(signing_in(BY_NAME), answer);
+
+            let text = runner
+                .call(&runner.bundle().endpoints[1], &values(&[]))
+                .await
+                .expect("the sign-in call answers");
+
+            let (status, body) = text.split_once('\n').expect("a status line");
+            assert_eq!(status, "HTTP 200");
+            assert_eq!(
+                serde_json::from_str::<Value>(body).expect("the masked answer is JSON"),
+                json!({"session":"****","user":{"id":"****","roles":["****"]},"expiresIn":3600,"ok":true})
+            );
+        }
+
+        #[tokio::test]
+        async fn a_sign_in_answer_that_is_no_json_is_not_printed() {
+            let (runner, _) = signed_in(signing_in(BY_NAME), "token=sess_9f8e7d6c5b4a");
+
+            let text = runner
+                .call(&runner.bundle().endpoints[1], &values(&[]))
+                .await
+                .expect("the sign-in call answers");
+
+            assert!(!text.contains("sess_9f8e7d6c5b4a"), "{text}");
         }
 
         #[tokio::test]
