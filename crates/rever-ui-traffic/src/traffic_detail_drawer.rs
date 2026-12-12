@@ -9,11 +9,12 @@
 use std::sync::Mutex;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, SharedString, Window,
-    div, prelude::*, px,
+    AnyElement, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, SharedString,
+    Subscription, Window, div, prelude::*, px,
 };
 use rever_core::traffic::{Headers, StoredRequest, TrafficStore};
 use rever_ui_kit::i18n::Lang;
+use rever_ui_kit::text_area::TextArea;
 use rever_ui_kit::theme::ThemeMode;
 use url::Url;
 
@@ -176,11 +177,35 @@ pub struct TrafficDetailDrawer {
     /// resets their tree and mode as unmounting does in React.
     request_json: Option<Entity<JsonView>>,
     response_json: Option<Entity<JsonView>>,
+    /// The tables of the overview and of the headers tab, made when their tab first
+    /// shows them.
+    tables: Tables,
     lang: Lang,
     theme_mode: ThemeMode,
 }
 
 impl EventEmitter<TrafficDetailDrawerEvent> for TrafficDetailDrawer {}
+
+#[derive(Default)]
+struct Tables {
+    query: Option<Entity<PairTable>>,
+    request_headers: Option<Entity<PairTable>>,
+    response_headers: Option<Entity<PairTable>>,
+}
+
+impl Tables {
+    /// The table of `slot`, made from `pairs` the first time it is asked for.
+    fn get(
+        slot: &mut Option<Entity<PairTable>>,
+        selector: &'static str,
+        pairs: Vec<(String, String)>,
+        theme_mode: ThemeMode,
+        cx: &mut Context<TrafficDetailDrawer>,
+    ) -> Entity<PairTable> {
+        slot.get_or_insert_with(|| cx.new(|cx| PairTable::new(pairs, selector, theme_mode, cx)))
+            .clone()
+    }
+}
 
 impl TrafficDetailDrawer {
     pub fn new(
@@ -195,6 +220,7 @@ impl TrafficDetailDrawer {
             wanted: Tab::Overview,
             request_json: None,
             response_json: None,
+            tables: Tables::default(),
             lang,
             theme_mode,
         }
@@ -226,6 +252,7 @@ impl TrafficDetailDrawer {
         self.tab = tab;
         self.request_json = None;
         self.response_json = None;
+        self.tables = Tables::default();
         if tab == Tab::Body
             && let LoadState::Loaded(data) = &self.state
         {
@@ -263,9 +290,15 @@ impl TrafficDetailDrawer {
         }
     }
 
-    fn overview(&self, data: &StoredRequest, t: &Tokens) -> AnyElement {
-        let fields = overview_fields(data).into_iter().map(|(label, value)| {
-            // `<Field>`; the request id is a `<code>`.
+    fn overview(
+        &mut self,
+        fields: Vec<(&'static str, String)>,
+        params: Option<Vec<(String, String)>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lang = self.lang;
+        // `<Field>`; the request id is a `<code>`.
+        let fields = fields.into_iter().map(|(label, value)| {
             div()
                 .mb(px(8.0))
                 .child(
@@ -281,36 +314,59 @@ impl TrafficDetailDrawer {
                         .child(value),
                 )
         });
-        div()
-            .children(fields)
-            .when_some(parse_query_params(&data.url), |overview, params| {
-                overview.child(
-                    div()
-                        .mt(px(14.0))
-                        .child(heading(self.lang.t("drawer.queryParams")))
-                        .child(pair_table(params, t)),
-                )
-            })
-            .into_any_element()
+        let mut overview = div().children(fields);
+        if let Some(params) = params {
+            let table = Tables::get(
+                &mut self.tables.query,
+                "detail-query",
+                params,
+                self.theme_mode,
+                cx,
+            );
+            overview = overview.child(
+                div()
+                    .mt(px(14.0))
+                    .child(heading(lang.t("drawer.queryParams")))
+                    .child(table),
+            );
+        }
+        overview.into_any_element()
     }
 
-    fn headers(&self, data: &StoredRequest, t: &Tokens) -> AnyElement {
-        let table = |headers: Option<&Headers>| match headers.filter(|headers| !headers.is_empty())
-        {
-            Some(headers) => pair_table(
-                headers
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect(),
-                t,
-            ),
-            None => div().mt(px(6.0)).opacity(0.5).child("—"),
+    /// The headers of the request and of the response, each pair of a row. A table
+    /// without a row shows a dash.
+    fn headers(
+        &mut self,
+        request: Vec<(String, String)>,
+        response: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (lang, theme_mode) = (self.lang, self.theme_mode);
+        let table = |slot: &mut Option<Entity<PairTable>>,
+                     selector: &'static str,
+                     pairs: Vec<(String, String)>,
+                     cx: &mut Context<Self>| {
+            if pairs.is_empty() {
+                div().mt(px(6.0)).opacity(0.5).child("—").into_any_element()
+            } else {
+                Tables::get(slot, selector, pairs, theme_mode, cx).into_any_element()
+            }
         };
         div()
-            .child(heading(self.lang.t("drawer.request")))
-            .child(table(data.request_headers.as_ref()))
-            .child(heading(self.lang.t("drawer.response")).mt(px(14.0)))
-            .child(table(data.response_headers.as_ref()))
+            .child(heading(lang.t("drawer.request")))
+            .child(table(
+                &mut self.tables.request_headers,
+                "detail-request-headers",
+                request,
+                cx,
+            ))
+            .child(heading(lang.t("drawer.response")).mt(px(14.0)))
+            .child(table(
+                &mut self.tables.response_headers,
+                "detail-response-headers",
+                response,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -359,43 +415,85 @@ fn heading(label: impl Into<SharedString>) -> Div {
         .child(label.into())
 }
 
-/// The two-column table of the query parameters and the headers.
-fn pair_table(pairs: Vec<(String, String)>, t: &Tokens) -> Div {
-    div()
-        .w_full()
-        .text_size(px(11.0))
-        .children(pairs.into_iter().map(|(key, value)| {
+/// The two-column table of the query parameters and of the headers. Each cell is a
+/// read only text field, so a drag selects and Cmd+C copies.
+struct PairTable {
+    /// The name field and the value field of each row.
+    cells: Vec<(Entity<TextArea>, Entity<TextArea>)>,
+    /// A cell is as high as its text: draw again when that changes.
+    _subscriptions: Vec<Subscription>,
+    selector: &'static str,
+    theme_mode: ThemeMode,
+}
+
+impl PairTable {
+    fn new(
+        pairs: Vec<(String, String)>,
+        selector: &'static str,
+        theme_mode: ThemeMode,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut subscriptions = Vec::with_capacity(2 * pairs.len());
+        let mut cell = |text: String, cx: &mut Context<Self>| {
+            let field = cx.new(|cx| {
+                let mut field = TextArea::read_only(cx);
+                field.set_text(text, cx);
+                field
+            });
+            subscriptions.push(cx.observe(&field, |_, _, cx| cx.notify()));
+            field
+        };
+        let cells = pairs
+            .into_iter()
+            .map(|(key, value)| (cell(key, cx), cell(value, cx)))
+            .collect();
+        Self {
+            cells,
+            _subscriptions: subscriptions,
+            selector,
+            theme_mode,
+        }
+    }
+}
+
+impl Render for PairTable {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Tokens::resolve(self.theme_mode, window);
+        // A cell is a column as high as its text, of one line before the first paint.
+        let line = window.line_height();
+        let cell = |field: &Entity<TextArea>| {
             div()
+                .h(field.read(cx).content_height().max(line) + px(6.0))
                 .flex()
-                .items_start()
-                .border_b_1()
-                .border_color(t.theme.border)
-                .child(
+                .flex_col()
+                .px(px(6.0))
+                .py(px(3.0))
+                .child(field.clone())
+        };
+        let selector = self.selector;
+        div()
+            .debug_selector(move || selector.into())
+            .w_full()
+            .text_size(px(11.0))
+            .children(self.cells.iter().map(|(key, value)| {
+                div()
+                    .flex()
+                    .items_start()
+                    .border_b_1()
+                    .border_color(t.theme.border)
                     // 130px of content plus the cell's padding.
-                    div()
-                        .w(px(142.0))
-                        .flex_none()
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .child(div().opacity(0.7).child(key)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .font_family(MONO)
-                        .child(value),
-                )
-        }))
+                    .child(cell(key).w(px(142.0)).flex_none().opacity(0.7))
+                    .child(cell(value).flex_1().min_w_0().font_family(MONO))
+            }))
+    }
 }
 
 impl Render for TrafficDetailDrawer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Tokens::resolve(self.theme_mode, window);
         let lang = self.lang;
-        let content = match (&self.state, self.tab) {
+        let state = &self.state;
+        let content = match (state, self.tab) {
             (LoadState::NotFound, _) => div()
                 .mt(px(12.0))
                 .opacity(0.5)
@@ -406,8 +504,24 @@ impl Render for TrafficDetailDrawer {
                 .text_color(t.theme.status_error)
                 .child("Failed to load request details.")
                 .into_any_element(),
-            (LoadState::Loaded(data), Tab::Overview) => self.overview(data, &t),
-            (LoadState::Loaded(data), Tab::Headers) => self.headers(data, &t),
+            (LoadState::Loaded(data), Tab::Overview) => {
+                let (fields, params) = (overview_fields(data), parse_query_params(&data.url));
+                self.overview(fields, params, cx)
+            }
+            (LoadState::Loaded(data), Tab::Headers) => {
+                let pairs = |headers: &Option<Headers>| {
+                    headers
+                        .iter()
+                        .flatten()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect::<Vec<_>>()
+                };
+                self.headers(
+                    pairs(&data.request_headers),
+                    pairs(&data.response_headers),
+                    cx,
+                )
+            }
             (LoadState::Loaded(data), Tab::Body) => self.body(data, &t),
         };
         div()
@@ -844,6 +958,49 @@ mod tests {
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("true".to_owned())
+        );
+    }
+
+    #[gpui::test]
+    fn header_value_is_a_field_that_a_drag_selects_and_cmd_c_copies(cx: &mut TestAppContext) {
+        cx.update(rever_ui_kit::text_input::bind_keys);
+        let (_drawer, _, cx) = open(Some(json_exchange()), cx);
+        click("headers", cx);
+        // The one request header reads `Content-Type` and `application/json`. A cell
+        // starts 6px in and the value column is 142px further. Every glyph of the test
+        // font is 6.6px wide: the value is its columns 0 to 16.
+        let table = cx.debug_bounds("detail-request-headers").unwrap();
+        let at = |x: f32| gpui::point(table.left() + px(x), table.center().y);
+        let (button, none) = (gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(at(148.1), button, none);
+        cx.simulate_mouse_move(at(253.5), button, none);
+        cx.run_until_parked();
+        cx.simulate_mouse_up(at(253.5), button, none);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("application/json".to_owned())
+        );
+    }
+
+    #[gpui::test]
+    fn header_name_is_a_field_too(cx: &mut TestAppContext) {
+        cx.update(rever_ui_kit::text_input::bind_keys);
+        let (_drawer, _, cx) = open(Some(json_exchange()), cx);
+        click("headers", cx);
+        let table = cx.debug_bounds("detail-request-headers").unwrap();
+        let at = |x: f32| gpui::point(table.left() + px(x), table.center().y);
+        let (button, none) = (gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(at(6.1), button, none);
+        cx.simulate_mouse_move(at(85.1), button, none);
+        cx.run_until_parked();
+        cx.simulate_mouse_up(at(85.1), button, none);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("Content-Type".to_owned())
         );
     }
 
