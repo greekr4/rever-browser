@@ -1329,7 +1329,8 @@ pub fn export_curl(data: &CliData) -> String {
     for command in &data.commands {
         // "$$" is a literal dollar sign in the replacement syntax. The rest of the
         // path is text in the double-quoted URL.
-        let path = PLACEHOLDER_RE.replace_all(&double_quote_safe(&command.path), "$$${1}");
+        let path = double_quote_safe(&command.path);
+        let path = PLACEHOLDER_RE.replace_all(&path, "$$${1}");
         let query = form_pairs(&command.query);
         let question = if query.is_empty() { "" } else { "?" };
         let url = format!("$BASE{path}{question}{query}");
