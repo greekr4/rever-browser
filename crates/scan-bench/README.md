@@ -16,7 +16,7 @@ when the binary was built in another one.
 
 ## API scan: a copy and its answer key
 
-    REVER_SCAN_MODEL=glm-5.4[1m] scan-bench api <site> [--pages N] [--no-explore]
+    REVER_SCAN_MODEL=glm-5.4[1m] scan-bench api <site> [--pages N] [--no-explore] [--sign-in]
         [--instance N] [--app PATH] [--build SHA] [--timeout SECS]
 
 `<site>` is a folder of `test-fixtures/api-scan-sites` that holds a
@@ -44,6 +44,7 @@ An answer key:
 ```
 
 - `url`: where the scan starts.
+- `accounts`: accounts a harness may sign in with (`user`, `password`, `role`).
 - `server`: the command that serves the copy, started in the key's folder when
   nothing listens on the url's port.
 - `hits`: the copy's request log, relative to the key's folder. One request a line,
@@ -58,6 +59,14 @@ A run holds its copy while it runs: the lock is `~/.rever-e2e/locks/<site>.lock`
 names the process that holds it. Another run of the same copy waits for it, up to
 the run's `--timeout`, and a lock of a process that is gone is taken over. Whatever
 else uses a copy for long (the export lane's check) should hold the same lock.
+
+With `--sign-in` the test instance signs in to the copy before the scan, through the
+page's own form: the runner finds the form (or the "Sign in", "Log in" or "Account"
+link to it) in a snapshot, types the key's first account that is not an admin and
+submits. The page keeps the token where it always keeps it, so every tab of the
+scan is signed in. The model is never told the account. The row says `anon` or
+`user` in `session`. A run whose sign in did not happen ends with an error and says
+why. What the sign in itself called before the scan is not the scan's finding.
 
 Before a scan the runner asks the copy to reset itself (`POST /__reset`, which the
 copies of `test-fixtures/api-scan-sites` answer by bringing their data back and
@@ -88,7 +97,7 @@ it opened.
 `~/.rever-e2e/scoreboard.jsonl` holds one line a run:
 
 ```json
-{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"turns":61,"model_wait_secs":412,"tool_secs":38,"api_errors":7,"counts":true,"export":{"cli":"3/4","mcp":"4/4"}}
+{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","session":"anon","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"turns":61,"model_wait_secs":412,"tool_secs":38,"api_errors":7,"counts":true,"export":{"cli":"3/4","mcp":"4/4"}}
 ```
 
 - `tokens`: what the sessions spent (input, cache reads and output, from the CLI's

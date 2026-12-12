@@ -45,6 +45,15 @@ pub struct ExpectedEndpoint {
     pub note: Option<String>,
 }
 
+/// An account of a copy that a harness may sign in with.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Account {
+    pub user: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
 /// A copy's answer key: the `ground-truth.json` beside its server.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ApiTruth {
@@ -59,6 +68,9 @@ pub struct ApiTruth {
     #[serde(default)]
     pub hits: Option<String>,
     pub endpoints: Vec<ExpectedEndpoint>,
+    /// The accounts a harness may sign in with. A scan is never told them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<Account>,
 }
 
 /// One planted weakness the scan wrote a finding about.
@@ -526,6 +538,7 @@ mod tests {
             url: "http://127.0.0.1:1/".to_owned(),
             server: None,
             hits: None,
+            accounts: Vec::new(),
             endpoints,
         };
         let row = |id: &str, method: &str, path: &str| ExpectedEndpoint {
