@@ -154,18 +154,7 @@ impl SignInCall {
             ) {
                 return None;
             }
-            let words: Vec<String> = endpoint
-                .command
-                .path
-                .split('/')
-                .map(|segment| {
-                    segment
-                        .chars()
-                        .filter(char::is_ascii_alphanumeric)
-                        .flat_map(char::to_lowercase)
-                        .collect()
-                })
-                .collect();
+            let words = path_words(&endpoint.command.path);
             let last = words.last()?;
             if words
                 .iter()
@@ -192,6 +181,20 @@ impl SignInCall {
     }
 }
 
+/// Each segment of `path` in lower case without its `-`, `_` and other marks, so
+/// `/api/Sign-In` reads as `api` and `signin`.
+fn path_words(path: &str) -> Vec<String> {
+    path.split('/')
+        .map(|segment| {
+            segment
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .flat_map(char::to_lowercase)
+                .collect()
+        })
+        .collect()
+}
+
 /// The call of `site` that hands the CSRF pair out: the read command whose path
 /// has a segment that starts with `csrf` or `xsrf`, as `/api/auth/csrf` or
 /// `/sanctum/csrf-cookie`. The shortest path comes first. `None` when no read
@@ -201,18 +204,7 @@ fn csrf_call_of(site: &ShelfSite) -> Option<String> {
         if !endpoint.command.method.eq_ignore_ascii_case("GET") {
             return None;
         }
-        let segments: Vec<String> = endpoint
-            .command
-            .path
-            .split('/')
-            .map(|segment| {
-                segment
-                    .chars()
-                    .filter(char::is_ascii_alphanumeric)
-                    .flat_map(char::to_lowercase)
-                    .collect()
-            })
-            .collect();
+        let segments = path_words(&endpoint.command.path);
         segments
             .iter()
             .any(|segment| segment.starts_with("csrf") || segment.starts_with("xsrf"))
@@ -427,12 +419,22 @@ impl ApiBundle {
             .collect()
     }
 
-    /// Whether `command` is the call that signs in: the one write that runs while
-    /// writes are off, and whose token a runner keeps.
+    /// Whether `command` is the call that signs in, whose token a runner keeps.
     pub fn is_sign_in(&self, command: &CliCommand) -> bool {
         self.sign_in
             .as_ref()
             .is_some_and(|sign_in| sign_in.command == command.name)
+    }
+
+    /// Whether `command` runs while writes are off: only the sign-in, and only when
+    /// it is a POST whose path has a `login` or a `signin`. A PUT, a PATCH, or a
+    /// call to a session, an auth or a token follows `writes`.
+    pub fn runs_with_writes_off(&self, command: &CliCommand) -> bool {
+        self.is_sign_in(command)
+            && command.method.eq_ignore_ascii_case("POST")
+            && path_words(&command.path)
+                .iter()
+                .any(|word| matches!(word.as_str(), "login" | "signin"))
     }
 
     /// The endpoint whose command is named `command`, as `rever api call` names it.
@@ -528,7 +530,8 @@ impl ToolSpec {
             description: describe(
                 endpoint,
                 bundle.writes,
-                bundle.is_sign_in(&endpoint.command),
+                bundle.is_sign_in(&endpoint.command)
+                    && (bundle.writes || bundle.runs_with_writes_off(&endpoint.command)),
                 bundle.csrf.as_deref() == Some(endpoint.command.name.as_str()),
             ),
             input_schema: input_schema_of(endpoint),
@@ -1193,15 +1196,33 @@ mod tests {
 
         #[test]
         fn the_tool_of_the_sign_in_call_says_it_signs_in() {
-            // Writes off: the sign-in is the one write that runs.
-            let text = edited(|value| value["signIn"] = json!({ "command": "post-api-items" }));
+            // Writes off: a POST to a login is the one write that runs.
+            let text = edited(|value| {
+                value["signIn"] = json!({ "command": "post-api-items" });
+                value["endpoints"][1]["command"]["path"] = json!("/api/login");
+            });
             let tool = &ApiBundle::from_json(&text).expect("loads").tools()[1];
             assert_eq!(
                 (tool.read_only, tool.description.as_str()),
                 (
                     false,
-                    "Observed POST 3 time(s), last status 201. Signs in. The calls behind the sign-in carry its token. POST /api/items."
+                    "Observed POST 3 time(s), last status 201. Signs in. The calls behind the sign-in carry its token. POST /api/login."
                 )
+            );
+        }
+
+        #[test]
+        fn a_sign_in_held_while_writes_are_off_is_described_as_held() {
+            // Writes off and a sign-in that is not a POST to a login: the gate holds it.
+            let text = edited(|value| {
+                value["signIn"] = json!({ "command": "post-api-items" });
+                value["endpoints"][1]["command"]["path"] = json!("/api/session");
+            });
+            let tool = &ApiBundle::from_json(&text).expect("loads").tools()[1];
+            assert!(
+                !tool.description.contains("Signs in."),
+                "{}",
+                tool.description
             );
         }
 

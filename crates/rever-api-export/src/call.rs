@@ -291,9 +291,9 @@ impl Runner {
         flags: &Record<String>,
     ) -> Result<Request, CallError> {
         let command = &endpoint.command;
-        // The sign-in is the one write that runs while writes are off: without it
-        // no call behind it could be made.
-        if !self.bundle.is_sign_in(command)
+        // A POST to a login is the one write that runs while writes are off:
+        // without it no call behind it could be made.
+        if !self.bundle.runs_with_writes_off(command)
             && run_gate(command.effect, self.bundle.writes).is_some()
         {
             return Err(CallError::WritesDisabled);
@@ -923,21 +923,40 @@ mod tests {
             );
         }
 
-        #[tokio::test]
-        async fn the_sign_in_call_runs_while_writes_are_off() {
-            // Writes off, as a fresh export has them, and a second write command.
+        /// The fixture with `writes`, no sign-in of its own, and its write command
+        /// sent as `method` to `path` named as the call that signs in, plus a second
+        /// write command.
+        fn signing_in_at(method: &str, path: &str, writes: bool) -> ApiBundle {
             let mut value: Value = serde_json::from_str(BUNDLE).expect("the fixture is JSON");
+            value["writes"] = json!(writes);
             value["auth"] = json!({ "mode": "none" });
             value["signIn"] = serde_json::from_str(BY_NAME).expect("a sign-in");
+            value["endpoints"][1]["command"]["method"] = json!(method);
+            value["endpoints"][1]["command"]["path"] = json!(path);
             let mut other = value["endpoints"][1].clone();
             other["command"]["name"] = json!("post-api-other");
             value["endpoints"]
                 .as_array_mut()
                 .expect("endpoints")
                 .push(other);
-            let bundle = ApiBundle::from_json(&value.to_string()).expect("a bundle");
+            ApiBundle::from_json(&value.to_string()).expect("a bundle")
+        }
+
+        #[rstest]
+        #[case::a_login("POST", "/api/auth/login")]
+        #[case::a_signin("POST", "/signin")]
+        #[case::a_sign_in_with_a_dash("POST", "/api/sign-in")]
+        #[tokio::test]
+        async fn a_post_to_a_login_or_a_signin_runs_while_writes_are_off(
+            #[case] method: &str,
+            #[case] path: &str,
+        ) {
             let site = Site::new(200, LOGIN_ANSWER);
-            let runner = Runner::new(bundle, Credentials::None, site);
+            let runner = Runner::new(
+                signing_in_at(method, path, false),
+                Credentials::None,
+                site.clone(),
+            );
 
             runner
                 .call(&runner.bundle().endpoints[1], &values(&[]))
@@ -952,6 +971,43 @@ mod tests {
                 ),
                 "writes disabled for this CLI. Set \"writes\": true in the bundle to allow it."
             );
+            assert_eq!(site.sent.lock().expect("not poisoned").len(), 1);
+        }
+
+        #[rstest]
+        #[case::a_put_to_a_login("PUT", "/api/auth/login")]
+        #[case::a_patch_to_a_login("PATCH", "/api/login")]
+        #[case::a_session("POST", "/api/session")]
+        #[case::an_auth("POST", "/api/auth")]
+        #[case::a_token("POST", "/oauth/token")]
+        #[case::a_path_that_says_nothing_of_a_sign_in("POST", "/api/items")]
+        #[tokio::test]
+        async fn any_other_sign_in_follows_writes(#[case] method: &str, #[case] path: &str) {
+            let site = Site::new(200, LOGIN_ANSWER);
+            let off = Runner::new(
+                signing_in_at(method, path, false),
+                Credentials::None,
+                site.clone(),
+            );
+            assert_eq!(
+                failure(
+                    off.call(&off.bundle().endpoints[1], &values(&[]))
+                        .await
+                        .expect_err("held while writes are off")
+                ),
+                "writes disabled for this CLI. Set \"writes\": true in the bundle to allow it."
+            );
+            assert!(site.sent.lock().expect("not poisoned").is_empty());
+
+            let on = Runner::new(
+                signing_in_at(method, path, true),
+                Credentials::None,
+                site.clone(),
+            );
+            on.call(&on.bundle().endpoints[1], &values(&[]))
+                .await
+                .expect("runs once writes are on");
+            assert_eq!(site.sent.lock().expect("not poisoned").len(), 1);
         }
 
         #[tokio::test]

@@ -410,6 +410,9 @@ The server reads the variable when it starts. A call that needs the sign-in is r
     };
     // `how` is empty, or what follows the sign-in after a blank line.
     let signing_in = bundle.sign_in.as_ref().map_or_else(String::new, |sign_in| {
+        let runs_with_writes_off = bundle
+            .endpoint(&sign_in.command)
+            .is_some_and(|endpoint| bundle.runs_with_writes_off(&endpoint.command));
         // The flags the sign-in takes, each for the reader to fill.
         let flags = bundle
             .endpoint(&sign_in.command)
@@ -426,10 +429,15 @@ The server reads the variable when it starts. A call that needs the sign-in is r
             false => format!(" {flags}"),
         };
         format!(
-            "## Sign in\n\nCall the sign-in once with your account:\n\n```\n\"{rever}\" api call \"{path}\" {command}{flags}\n```\n\nThe sign-in runs with writes off. The calls behind the sign-in carry its token from then on. The token is kept in `{SIGN_IN_JSON}` beside `{API_JSON}`, which only you can read, and it is never printed. Call the sign-in again when a call answers 401 or 403. Leave `{SIGN_IN_JSON}` out when you share the folder.\n\n",
+            "## Sign in\n\nCall the sign-in once with your account:\n\n```\n\"{rever}\" api call \"{path}\" {command}{flags}\n```\n\n{gate} The calls behind the sign-in carry its token from then on. The token is kept in `{SIGN_IN_JSON}` beside `{API_JSON}`, which only you can read, and it is never printed. Call the sign-in again when a call answers 401 or 403. Leave `{SIGN_IN_JSON}` out when you share the folder.\n\n",
             rever = rever.display(),
             path = api_json.display(),
             command = sign_in.command,
+            gate = if runs_with_writes_off {
+                "The sign-in runs with writes off."
+            } else {
+                "The sign-in is a write that is not a POST to a login, so it runs once `\"writes\": true` is set."
+            },
         )
     });
     // `csrf` is empty, or the paragraph that says which call hands the token out.
@@ -940,6 +948,25 @@ mod tests {
                     files.readme
                 );
             }
+        }
+
+        #[test]
+        fn readme_says_a_sign_in_that_is_no_login_waits_for_writes() {
+            let mut shelf = Shelf::default();
+            shelf.ingest(&[call("1", "POST", "https://a.test/oauth/token")], 1_000);
+            let readme = export(&shelf.sites()[0].clone(), Path::new(ROOT))
+                .files
+                .readme;
+            assert_eq!(
+                (
+                    readme.contains("The sign-in runs with writes off."),
+                    readme.contains(
+                        "The sign-in is a write that is not a POST to a login, so it runs once `\"writes\": true` is set."
+                    ),
+                ),
+                (false, true),
+                "{readme}"
+            );
         }
 
         #[test]
