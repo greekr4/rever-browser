@@ -246,6 +246,13 @@ impl Runner {
             };
             headers.push(("content-type".to_owned(), content_type.to_owned()));
         }
+        // A header flag goes out as the request header of its name.
+        headers.extend(command.headers.keys().filter_map(|name| {
+            flags
+                .get(name)
+                .filter(|value| !value.is_empty())
+                .map(|value| (name.clone(), value.clone()))
+        }));
         headers.extend(self.sign_in(command));
         Ok(Request {
             url: built.url,
@@ -981,6 +988,33 @@ mod tests {
                     ("cookie".to_owned(), "sid=abc".to_owned()),
                     ("authorization".to_owned(), "Bearer abc".to_owned()),
                 ]
+            );
+        }
+
+        #[test]
+        fn a_header_flag_goes_out_as_the_request_header_of_its_name() {
+            let mut value: Value =
+                serde_json::from_str(crate::test_support::BUNDLE).expect("the fixture is JSON");
+            value["endpoints"][0]["command"]["headers"] =
+                json!({ "x-tenant": { "kind": "string", "required": false } });
+            let bundle = ApiBundle::from_json(&value.to_string()).expect("a bundle");
+            let (runner, _) = runner(&bundle, Credentials::None, ok(""));
+            let tenant = |flags: &Record<String>| {
+                let request = runner
+                    .plan(&runner.bundle().endpoints[0], flags)
+                    .expect("plans");
+                request
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name == "x-tenant")
+                    .map(|(_, value)| value.clone())
+            };
+            assert_eq!(
+                (
+                    tenant(&values(&[("id0", "7"), ("x-tenant", "acme")])),
+                    tenant(&values(&[("id0", "7")])),
+                ),
+                (Some("acme".to_owned()), None)
             );
         }
 

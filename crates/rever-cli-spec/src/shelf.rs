@@ -137,6 +137,7 @@ impl ShelfEndpoint {
     fn merge(&mut self, newer: CliCommand) {
         let command = &mut self.command;
         union(&mut command.query, newer.query);
+        union(&mut command.headers, newer.headers);
         if let Some(body) = newer.body {
             let known = command.body.get_or_insert_with(CliBody::default);
             union_optional(&mut known.json, body.json);

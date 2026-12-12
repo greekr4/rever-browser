@@ -34,6 +34,7 @@ fn shelf(method: &str, path: &str, desc: &str) -> ShelfEndpoint {
             body: None,
             session_headers: Vec::new(),
             response_pointers: vec!["id".to_owned()],
+            headers: Record::default(),
             extract: None,
         },
         tag: "api".to_owned(),
