@@ -645,6 +645,18 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("repeater.restore", "Restore", "복원"),
     ("repeater.send", "Send", "보내기"),
     ("repeater.sending", "Sending…", "보내는 중…"),
+    (
+        "scan.ask.explore",
+        "Explore it with the model? Page content goes to the model and writes are held. Token cap {tokens}.",
+        "Explore it with the model? Page content goes to the model and writes are held. Token cap {tokens}.",
+    ),
+    ("scan.ask.no", "watch only", "watch only"),
+    (
+        "scan.ask.public",
+        "{host} is a public site.",
+        "{host} is a public site.",
+    ),
+    ("scan.ask.yes", "explore", "explore"),
     ("scan.bar.label", "Scan", "스캔"),
     ("scan.bar.pages", "pages", "pages"),
     (

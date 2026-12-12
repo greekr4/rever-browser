@@ -29,8 +29,8 @@ use crate::ui::{
 };
 
 /// A body longer than this stays in the viewer that draws only what is in view: a
-/// text field shapes its whole text.
-const TEXT_FIELD_MAX_BYTES: usize = 100_000;
+/// text field shapes its whole text. The viewer's raw text has the same limit.
+const TEXT_FIELD_MAX_BYTES: usize = rever_ui_traffic::json_view::FIELD_MAX_BYTES;
 
 pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
@@ -1727,6 +1727,19 @@ mod tests {
             panel.response_text.read(cx).text().to_owned()
         });
         assert_eq!(text, "<h1>400 Bad Request</h1>\n");
+    }
+
+    #[gpui::test]
+    fn body_of_500kb_is_in_the_text_field_like_a_smaller_one(cx: &mut TestAppContext) {
+        let response = RepeaterResponse {
+            headers: headers(&[("content-type", "text/plain")]),
+            body: "x".repeat(500_000),
+            ..ok_response()
+        };
+        let mut stage = open(cx, Ok(response), true);
+        stage.click("repeater-send");
+        assert!(stage.shown("repeater-response-body"));
+        assert!(!stage.shown("json-raw"));
     }
 
     #[gpui::test]

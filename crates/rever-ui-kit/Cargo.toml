@@ -10,3 +10,7 @@ gpui = { workspace = true }
 gpui_platform_macos = { workspace = true }
 unicode-segmentation = "1"
 sys-locale = "0.3"
+
+[dev-dependencies]
+# TestAppContext: the text area's keys, clipboard and drags are tested in a window tree.
+gpui = { workspace = true, features = ["test-support"] }
