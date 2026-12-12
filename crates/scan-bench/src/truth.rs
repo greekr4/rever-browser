@@ -198,8 +198,8 @@ pub fn canonical_path(path: &str) -> String {
 }
 
 /// Whether `path` is the endpoint an answer key's `path` names: the same segments,
-/// where a `{name}` segment of the key takes any value. Query and fragment do not
-/// count.
+/// where a `{name}` segment takes any value and `{name}.ext` keeps the extension.
+/// Query and fragment do not count.
 pub fn endpoint_matches(template: &str, path: &str) -> bool {
     fn strip(text: &str) -> &str {
         text.split(['?', '#']).next().unwrap_or(text)
@@ -210,11 +210,20 @@ pub fn endpoint_matches(template: &str, path: &str) -> bool {
         match (template.next(), path.next()) {
             (None, None) => return true,
             (Some(expected), Some(found)) => {
-                let any = expected
-                    .strip_prefix('{')
-                    .and_then(|rest| rest.strip_suffix('}'))
-                    .is_some_and(|name| !name.is_empty());
-                if !any && expected != found {
+                if expected == found {
+                    continue;
+                }
+                let Some((name, suffix)) =
+                    expected.strip_prefix('{').and_then(|s| s.split_once('}'))
+                else {
+                    return false;
+                };
+                if name.is_empty()
+                    || (!suffix.is_empty() && !suffix.starts_with('.'))
+                    || !found
+                        .strip_suffix(suffix)
+                        .is_some_and(|value| !value.is_empty())
+                {
                     return false;
                 }
             }
@@ -532,6 +541,11 @@ mod tests {
                 true,
             ),
             ("/api/users/{id}", "/api/users/7", true),
+            ("/frames/{id}.bin", "/frames/7.bin?x=1", true),
+            ("/frames/{id}.bin", "/frames/{id0}.bin", true),
+            ("/frames/{id}.bin", "/frames/.bin", false),
+            ("/frames/{id}.bin", "/frames/7.csv", false),
+            ("/frames/{id}.bin", "/frames/7.bin.old", false),
             ("/api/users", "/api/users?x=1#top", true),
             ("/api/products/{sku}", "/api/products/KIT-1/reviews", false),
             ("/api/products/{sku}/reviews", "/api/products/KIT-1", false),
