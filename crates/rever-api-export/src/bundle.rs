@@ -192,6 +192,39 @@ impl SignInCall {
     }
 }
 
+/// The call of `site` that hands the CSRF pair out: the read command whose path
+/// has a segment that starts with `csrf` or `xsrf`, as `/api/auth/csrf` or
+/// `/sanctum/csrf-cookie`. The shortest path comes first. `None` when no read
+/// command of the site does.
+fn csrf_call_of(site: &ShelfSite) -> Option<String> {
+    fn rank(endpoint: &ShelfEndpoint) -> Option<usize> {
+        if !endpoint.command.method.eq_ignore_ascii_case("GET") {
+            return None;
+        }
+        let segments: Vec<String> = endpoint
+            .command
+            .path
+            .split('/')
+            .map(|segment| {
+                segment
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .flat_map(char::to_lowercase)
+                    .collect()
+            })
+            .collect();
+        segments
+            .iter()
+            .any(|segment| segment.starts_with("csrf") || segment.starts_with("xsrf"))
+            .then_some(segments.len())
+    }
+    site.endpoints
+        .iter()
+        .filter_map(|endpoint| rank(endpoint).map(|rank| (rank, endpoint)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, endpoint)| endpoint.command.name.clone())
+}
+
 /// Where a runner takes the sign-in from. The bundle names the place and never
 /// holds a value.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +298,9 @@ pub struct ApiBundle {
     /// The call that signs in, when the site has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<SignInCall>,
+    /// The call that hands the CSRF pair out, when the site has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csrf: Option<String>,
     /// Headers most calls of the site carried and that hold no secret.
     #[serde(default, skip_serializing_if = "Record::is_empty")]
     pub headers: Record<String>,
@@ -328,6 +364,7 @@ impl ApiBundle {
             writes: false,
             auth: Auth::default(),
             sign_in: SignInCall::of(site),
+            csrf: csrf_call_of(site),
             headers: Record::new(),
             endpoints: site
                 .endpoints
@@ -445,6 +482,13 @@ impl ApiBundle {
                 sign_in.command
             ));
         }
+        if let Some(csrf) = &self.csrf
+            && self.endpoint(csrf).is_none()
+        {
+            return Err(format!(
+                "the csrf names the command {csrf:?}, which the bundle does not have"
+            ));
+        }
         let mut names = BTreeSet::new();
         for endpoint in &self.endpoints {
             let name = endpoint.command.name.as_str();
@@ -485,6 +529,7 @@ impl ToolSpec {
                 endpoint,
                 bundle.writes,
                 bundle.is_sign_in(&endpoint.command),
+                bundle.csrf.as_deref() == Some(endpoint.command.name.as_str()),
             ),
             input_schema: input_schema_of(endpoint),
             read_only: endpoint.command.effect == CliEffect::Read,
@@ -496,9 +541,15 @@ impl ToolSpec {
 /// What the tool of the sign-in call says in the place of the effect.
 const SIGNS_IN: &str = "Signs in. The calls behind the sign-in carry its token.";
 
+/// What the tool of the call that hands the CSRF pair out says in the place of the
+/// effect.
+const HANDS_OUT_CSRF: &str =
+    "Hands the CSRF token out. The runner calls it before a call that needs it.";
+
 /// The summary when there is one and the compiler's line when there is none, then
-/// the effect and the request. The sign-in call says that it signs in.
-fn describe(endpoint: &ApiEndpoint, writes: bool, sign_in: bool) -> String {
+/// the effect and the request. The sign-in call says that it signs in, and the
+/// call that hands the CSRF pair out says that.
+fn describe(endpoint: &ApiEndpoint, writes: bool, sign_in: bool, csrf: bool) -> String {
     let command = &endpoint.command;
     let mut parts: Vec<String> = endpoint
         .summary
@@ -509,9 +560,10 @@ fn describe(endpoint: &ApiEndpoint, writes: bool, sign_in: bool) -> String {
     if parts.is_empty() {
         parts.push(command.desc.clone());
     }
-    parts.push(match sign_in {
-        true => SIGNS_IN.to_owned(),
-        false => effect_note(command.effect, writes).to_owned(),
+    parts.push(match (sign_in, csrf) {
+        (true, _) => SIGNS_IN.to_owned(),
+        (false, true) => HANDS_OUT_CSRF.to_owned(),
+        (false, false) => effect_note(command.effect, writes).to_owned(),
     });
     parts.push(format!("{} {}.", command.method, command.path));
     parts.join(" ")
@@ -769,6 +821,37 @@ mod tests {
                 serde_json::to_string(&bundle)
                     .expect("writes")
                     .contains("\"signIn\":{\"command\":\"post-api-items\",\"token\":\"/key\"}")
+            );
+        }
+
+        #[test]
+        fn a_site_names_the_call_that_hands_its_csrf_pair_out() {
+            let bundle = site_bundle(&[
+                ("GET", "/api/auth/csrf"),
+                ("POST", "/api/auth/login"),
+                ("GET", "/api/auth/me"),
+            ]);
+            assert_eq!(bundle.csrf.as_deref(), Some("get-api-auth-csrf"));
+        }
+
+        #[test]
+        fn a_csrf_that_names_no_command_is_refused() {
+            let text = edited(|value| value["csrf"] = json!("nope"));
+            assert_eq!(
+                rejected(&text),
+                "the csrf names the command \"nope\", which the bundle does not have"
+            );
+        }
+
+        #[test]
+        fn a_csrf_round_trips() {
+            let text = edited(|value| value["csrf"] = json!("post-api-items"));
+            let bundle = ApiBundle::from_json(&text).expect("reads");
+            assert_eq!(bundle.csrf.as_deref(), Some("post-api-items"));
+            assert!(
+                serde_json::to_string(&bundle)
+                    .expect("writes")
+                    .contains("\"csrf\":\"post-api-items\"")
             );
         }
 
@@ -1095,6 +1178,16 @@ mod tests {
             assert_eq!(
                 bundle().tools()[1].description,
                 "Observed POST 3 time(s), last status 201. Write. Off until writes are enabled. POST /api/items."
+            );
+        }
+
+        #[test]
+        fn the_tool_of_the_csrf_call_says_what_it_hands_out() {
+            let text = edited(|value| value["csrf"] = json!("get-api-product-id0"));
+            let tool = &ApiBundle::from_json(&text).expect("loads").tools()[0];
+            assert_eq!(
+                tool.description,
+                "Fetches one product by id. Every request carries a sig query. Hands the CSRF token out. The runner calls it before a call that needs it. GET /api/product/{id0}."
             );
         }
 

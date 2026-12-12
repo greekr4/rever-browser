@@ -22,6 +22,7 @@ impl Transport for Verified {
                 status: outcome.status,
                 body: outcome.body,
                 error: outcome.error,
+                set_cookies: Vec::new(),
             }
         })
     }
