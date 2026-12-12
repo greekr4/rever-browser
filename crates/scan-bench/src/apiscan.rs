@@ -818,6 +818,12 @@ struct Line<'a> {
     claims_refused: usize,
     /// The most the app's footprint was while the scan ran.
     peak_footprint_mb: u64,
+    /// Model responses of the sessions, the seconds they waited for the model and
+    /// for the tools, and the times the model's API refused an answer.
+    turns: u64,
+    model_wait_secs: u64,
+    tool_secs: u64,
+    api_errors: u64,
     /// Whether the run counts toward what the scans find: it ended on its own and
     /// its sessions ran on GLM.
     counts: bool,
@@ -843,6 +849,8 @@ struct Score<'a> {
     by_action: usize,
     /// What the sessions spent.
     cost: Cost,
+    /// What the sessions waited on.
+    wait: Wait,
     /// The scan's own count, from the usage events the CLI streamed.
     app_tokens: u64,
     /// Whether the HTML report was written and is in the run folder.
@@ -1068,6 +1076,33 @@ impl Cost {
     }
 }
 
+/// What the scan's sessions waited on, added up from the CLI's logs: the model and
+/// the tools. A slow scan on an idle machine is a model that answered late.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct Wait {
+    /// Model responses.
+    pub turns: u64,
+    /// Seconds from a prompt or a tool result to the model's next answer.
+    pub model_secs: f64,
+    /// Seconds from the model's call to the tool's result.
+    pub tool_secs: f64,
+    /// Times the model's API refused to answer and the CLI had to retry.
+    pub api_errors: u64,
+}
+
+impl Wait {
+    pub fn of(sessions: &[logs::SessionStat]) -> Self {
+        let mut wait = Self::default();
+        for stat in sessions {
+            wait.turns += stat.turns;
+            wait.model_secs += stat.model_wait_secs;
+            wait.tool_secs += stat.tool_secs;
+            wait.api_errors += stat.api_errors;
+        }
+        wait
+    }
+}
+
 /// The scan's log of this run: the newest `apiscan-*.jsonl` of the data folder.
 fn scan_log(scan_logs: &Path) -> Option<String> {
     let mut newest: Option<(SystemTime, PathBuf)> = None;
@@ -1158,6 +1193,7 @@ fn score_run(
         .to_owned();
     // The CLI's logs carry the input side too. With no session, the scan's own count stands in.
     let cost = Cost::of(&sessions);
+    let wait = Wait::of(&sessions);
     let tokens = if sessions.is_empty() {
         of_end("tokens")
     } else {
@@ -1199,6 +1235,10 @@ fn score_run(
             claims_made: log.claims,
             claims_refused: log.refused,
             peak_footprint_mb: scanned.peak_footprint_kb.div_ceil(1024),
+            turns: wait.turns,
+            model_wait_secs: wait.model_secs.round() as u64,
+            tool_secs: wait.tool_secs.round() as u64,
+            api_errors: wait.api_errors,
             counts: counts(is_glm(&model, &session_model), &scanned.end),
             export: Export::default(),
         },
@@ -1213,6 +1253,7 @@ fn score_run(
         on_load,
         by_action,
         cost,
+        wait,
         app_tokens: of_end("tokens"),
         report,
         window_hidden: run.hidden,
@@ -1274,6 +1315,14 @@ fn score_run(
     println!(
         "  pages {} opened {} done   workers {}   actions {}   warnings {}",
         score.pages_opened, score.pages_done, score.workers, score.line.actions, score.warnings
+    );
+    println!(
+        "  model: {} turns in {} s, waited for the model {} s and for the tools {} s, {} API refusals",
+        wait.turns,
+        grouped(of_end("secs")),
+        grouped(wait.model_secs.round() as u64),
+        grouped(wait.tool_secs.round() as u64),
+        wait.api_errors
     );
     println!(
         "  tokens {} (input {} cache read {} output {}; the scan counted {})",
@@ -1430,6 +1479,10 @@ const LINE_FIELDS: &[&str] = &[
     "claims_made",
     "claims_refused",
     "peak_footprint_mb",
+    "turns",
+    "model_wait_secs",
+    "tool_secs",
+    "api_errors",
     "counts",
     "export",
 ];
@@ -2289,6 +2342,40 @@ mod tests {
             (2, json!("another"), json!(1), None, json!(99))
         );
         assert!(rescore(&[scratch.0.join("runs").join("nope").display().to_string()]).is_err());
+    }
+
+    #[test]
+    fn what_the_sessions_waited_on_is_added_up() {
+        let log = |prompt: &str| {
+            let (first, second) = if prompt == "a" {
+                ("40", "43")
+            } else {
+                ("10", "11")
+            };
+            format!(
+                concat!(
+                    r#"{{"type":"user","timestamp":"2026-11-25T08:29:{first}.000Z","message":{{"content":[{{"type":"text","text":"{prompt}"}}]}}}}"#,
+                    "\n",
+                    r#"{{"type":"system","subtype":"api_error","error":{{"message":"429"}},"retryAttempt":1}}"#,
+                    "\n",
+                    r#"{{"type":"assistant","timestamp":"2026-11-25T08:29:{second}.000Z","message":{{"id":"m","usage":{{"output_tokens":1}},"content":[]}}}}"#
+                ),
+                first = first,
+                second = second,
+                prompt = prompt
+            )
+        };
+        let sessions = [logs::read_session(&log("a")).expect("a session")];
+        assert_eq!(
+            Wait::of(&sessions),
+            Wait {
+                turns: 1,
+                model_secs: 3.0,
+                tool_secs: 0.0,
+                api_errors: 1
+            }
+        );
+        assert_eq!(Wait::of(&[]), Wait::default());
     }
 
     #[test]
