@@ -958,6 +958,9 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
             &call.method
         }
         .to_uppercase();
+        if !is_http_method(&method) {
+            continue;
+        }
         let template = templify(if path.is_empty() { "/" } else { &path });
         let cluster = groups
             .entry(format!("{method} {origin} {template}"))
@@ -1291,8 +1294,37 @@ pub fn describe_cli(data: &CliData, command_name: Option<&str>) -> String {
     lines.join("\n")
 }
 
+/// Whether `method` is one an API call is made with. Any other text is left out of
+/// a CLI and of its curl lines, where it would be shell words.
+fn is_http_method(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+    )
+}
+
+/// The `sh` variable that holds the flag `name`: its letters, digits and `_`, and a
+/// `_` for any other character, so `page-size` is `page_size`.
+fn shell_variable(name: &str) -> String {
+    let variable: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    match variable.starts_with(|c: char| c.is_ascii_digit()) || variable.is_empty() {
+        true => format!("_{variable}"),
+        false => variable,
+    }
+}
+
+/// `text` for a `#` line: a line break in it would start a line of its own.
+fn comment_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// `text` as one `sh` word in single quotes: a quote in it cannot close the word.
-fn single_quoted(text: &str) -> String {
+pub fn single_quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
@@ -1311,7 +1343,7 @@ fn double_quote_safe(text: &str) -> String {
 
 pub fn export_curl(data: &CliData) -> String {
     let mut lines = vec![
-        format!("# {} {}", data.site, data.base_url),
+        comment_safe(&format!("# {} {}", data.site, data.base_url)),
         format!("# writes: {}", on_off(data.writes)),
         "# BASE is the site origin. Flags are placeholders. Captured secrets are not included."
             .to_owned(),
@@ -1322,11 +1354,15 @@ pub fn export_curl(data: &CliData) -> String {
     let form_pairs = |fields: &Record<CliParam>| {
         fields
             .keys()
-            .map(|name| format!("{}=${name}", encode_uri_component(name)))
+            .map(|name| format!("{}=${}", encode_uri_component(name), shell_variable(name)))
             .collect::<Vec<_>>()
             .join("&")
     };
-    for command in &data.commands {
+    for command in data
+        .commands
+        .iter()
+        .filter(|command| is_http_method(&command.method))
+    {
         // "$$" is a literal dollar sign in the replacement syntax. The rest of the
         // path is text in the double-quoted URL.
         let path = double_quote_safe(&command.path);
@@ -1360,14 +1396,18 @@ pub fn export_curl(data: &CliData) -> String {
             .keys()
             .map(|name| format!(" -H {}", single_quoted(&format!("{name}: ${name}"))))
             .collect();
-        lines.push(format!(
+        lines.push(comment_safe(&format!(
             "# {}  {} {}  {}",
             command.name, command.method, command.path, command.effect
-        ));
+        )));
         if let Some(extract) = &command.extract {
             let names: Vec<&str> = extract.fields.iter().map(|f| f.name.as_str()).collect();
-            lines.push(format!("# reads {}: {}", extract.limit, names.join(", ")));
-            lines.push(format!("# selector: {}", extract.selector));
+            lines.push(comment_safe(&format!(
+                "# reads {}: {}",
+                extract.limit,
+                names.join(", ")
+            )));
+            lines.push(comment_safe(&format!("# selector: {}", extract.selector)));
         }
         lines.push(format!(
             "curl -sS -A \"$UA\" -X {} \"{url}\"{headers}{extra}",
@@ -2219,6 +2259,67 @@ mod tests {
         );
         assert!(
             script.contains(r#"--data '{"a'\''b $(id)":"$a'\''b $(id)"}'"#),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn curl_puts_a_query_name_in_a_shell_variable_of_its_own() {
+        let command = CliCommand {
+            query: record([
+                ("a$(id)`id`", optional(CliParamKind::String)),
+                ("page-size", optional(CliParamKind::Int)),
+            ]),
+            ..command("get-items", "GET", "/api/items")
+        };
+        let data = CliData {
+            commands: vec![command],
+            ..shop()
+        };
+        let script = export_curl(&data);
+        assert!(
+            script
+                .contains(r#""$BASE/api/items?a%24(id)%60id%60=$a__id__id_&page-size=$page_size""#),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn a_method_that_is_no_http_method_is_neither_compiled_nor_exported() {
+        let calls = [
+            CapturedCall {
+                method: "GET;id".to_owned(),
+                ..call("1", "https://shop.example/api/items")
+            },
+            call("2", "https://shop.example/api/other"),
+        ];
+        let data = compile_cli(&calls, &CompileOptions::default()).expect("compiles");
+        let methods: Vec<&str> = data.commands.iter().map(|c| c.method.as_str()).collect();
+        assert_eq!(methods, ["GET"]);
+
+        let data = CliData {
+            commands: vec![
+                command("post-x", "POST;id", "/api/x"),
+                command("get-y", "GET", "/api/y"),
+            ],
+            ..shop()
+        };
+        let script = export_curl(&data);
+        assert!(!script.contains(";id"), "{script}");
+        assert!(script.contains(r#"-X GET "$BASE/api/y""#), "{script}");
+    }
+
+    #[test]
+    fn a_line_break_in_a_listed_path_stays_in_its_comment() {
+        let data = CliData {
+            commands: vec![command("get-x", "GET", "/api/x\ntouch pwned\r\nid")],
+            ..shop()
+        };
+        let script = export_curl(&data);
+        assert!(
+            script
+                .lines()
+                .all(|line| line.is_empty() || line.starts_with('#') || line.starts_with("curl ")),
             "{script}"
         );
     }
