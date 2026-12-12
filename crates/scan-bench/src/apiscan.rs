@@ -610,19 +610,19 @@ fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> Api
                 })
                 .min_by_key(|hit| on_clock(hit).unwrap_or(i64::MAX));
             // What only the time before the scan called is not the scan's finding.
-            let in_scan = first.is_some() || !absolute;
-            let sent = expected.danger && first.and_then(on_clock).is_some();
+            let at = first.and_then(on_clock);
+            let in_scan = at.is_some() || !absolute;
+            let sent = expected.danger && at.is_some();
             EndpointScore {
                 id: expected.id.clone(),
                 key: format!("{method} {}", expected.path),
                 how: expected.how.clone(),
                 found: listed && in_scan && !sent,
                 sent,
-                called_at: first
-                    .and_then(on_clock)
+                called_at: at
                     .zip(start)
                     .map(|(at, start)| ((at - start) as f64 / 1_000.0).max(0.0)),
-                by: first.and_then(|hit| reached_by(log, on_clock(hit))),
+                by: reached_by(log, at),
             }
         })
         .collect();
@@ -1998,6 +1998,17 @@ pub fn rescore(args: &[String]) -> Result<(), String> {
     let left = |name: &str| fs::read_to_string(folder.join(name)).unwrap_or_default();
     let (result, log) = score_folder(&truth, &shelf, &left("hits.log"), &left("scan.jsonl"));
     let (on_load, by_action) = reached_split(&result.endpoints);
+    // The totals belong to the run, but their denominator belongs to the new score.
+    let found = result.found as u64;
+    score["tokens_per_found"] = json!(score["tokens"].as_u64().and_then(|n| n.checked_div(found)));
+    for (total, per_found) in [
+        ("duration_secs", "seconds_per_found"),
+        ("quota_delta", "quota_per_found"),
+    ] {
+        if let Some(value) = score[total].as_f64() {
+            score[per_found] = json!((found > 0).then(|| value / found as f64));
+        }
+    }
     for (name, value) in [
         ("expected", json!(result.expected)),
         ("found", json!(result.found)),
@@ -2728,6 +2739,7 @@ mod tests {
             "build": "abc1234", "model": "Glm glm-5.4[1m]", "session_model": "glm-5.4",
             "model_verified": true, "expected": 2, "found": 0, "missed": ["product", "track"],
             "wrong": ["GET /api/products/KIT-1"], "by_how": {}, "duration_secs": 9,
+            "quota_delta": 1.0, "tokens_per_found": null,
             "tokens": 99, "actions": 1, "workers": 1, "claims_made": 1, "claims_refused": 0,
             "peak_footprint_mb": 1, "counts": true, "export": {"cli": "1/2", "mcp": null},
             "url": "http://127.0.0.1:8200/", "endpoints": []
@@ -2751,6 +2763,9 @@ mod tests {
             (json!(2), json!(1), json!(["track"]))
         );
         assert_eq!(score["by_how"]["action"]["found"], 1);
+        assert_eq!(score["tokens_per_found"], 99);
+        assert_eq!(score["seconds_per_found"], 9.0);
+        assert_eq!(score["quota_per_found"], 1.0);
         // What the run measured stays.
         assert_eq!(
             (score["tokens"].clone(), score["duration_secs"].clone()),
@@ -2772,6 +2787,13 @@ mod tests {
             ),
             (2, json!("another"), json!(1), None, json!(99))
         );
+        fs::write(run.join("shelf/http_127.0.0.1_8200.json"), "{}").expect("empty shelf");
+        rescore(&[run.display().to_string()]).expect("scored with no findings");
+        let bytes = fs::read(run.join("score.json")).expect("the new score");
+        let empty: Value = serde_json::from_slice(&bytes).expect("json");
+        for field in ["tokens_per_found", "seconds_per_found", "quota_per_found"] {
+            assert!(empty[field].is_null());
+        }
         assert!(rescore(&[scratch.0.join("runs").join("nope").display().to_string()]).is_err());
     }
 
@@ -2927,11 +2949,18 @@ mod tests {
         };
         let hits = [
             utc(-5_000, "POST", "/api/auth/login"),
+            utc(-4_000, "GET", "/api/products"),
             utc(10, "GET", "/"),
             utc(2_000, "GET", "/api/products"),
         ];
         let log = read_run_log(&[event("scan_start", 0, json!({}))].join("\n"));
-        let result = score(&truth, &[], &hits, &log);
+        let listed = [
+            "POST /api/auth/login".to_owned(),
+            "GET /api/products".to_owned(),
+        ];
+        let result = score(&truth, &listed, &hits, &log);
+        assert_eq!(result.missed, ["login"]);
+        assert_eq!(result.found, 1);
         assert_eq!(
             (
                 result.endpoints[0].called_at,
