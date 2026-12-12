@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_analysis::har_build::to_headers;
-use rever_core::har_import::har_to_entries;
+use rever_core::har_import::{MAX_HAR_BYTES, har_text, har_to_entries};
 use rever_core::traffic::{ListFilter, StoredRequest};
 use rever_tools_api::tool::{ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, ok};
@@ -26,9 +26,6 @@ const HAR_RESPONSE_SIZE_LIMIT: usize = 50 * 1024 * 1024;
 // the older remainder via the log._nextBefore/_nextBeforeId cursor, so a
 // misjudged `limit` yields a truncated result instead of a dead stream.
 const SSE_SAFE_RESPONSE_BYTES: usize = 900 * 1024;
-
-// HAR files over this are refused rather than parsed into memory.
-const MAX_HAR_BYTES: u64 = 300 * 1024 * 1024;
 
 fn set(object: &mut Value, key: &str, value: impl Into<Value>) {
     if let Some(map) = object.as_object_mut() {
@@ -338,36 +335,6 @@ fn node_fs_error(error: &std::io::Error, syscall: &str, path: &str) -> String {
     format!("{code}: {text}, {syscall} '{path}'")
 }
 
-/// Rewrites every `\uD800`–`\uDFFF` escape that has no partner to `\ufffd`.
-/// JSON.parse reads such an escape as a lone surrogate; serde_json refuses the
-/// whole document, and a Rust string could not hold one. Python writes them
-/// for bytes it could not decode (surrogateescape), so a mitmproxy HAR can
-/// carry them. U+FFFD is one UTF-16 unit too: every length stays what it was.
-fn replace_lone_surrogate_escapes(json: &mut [u8]) {
-    let unit = |json: &[u8], at: usize| {
-        let hex = json.get(at..at + 6)?.strip_prefix(b"\\u")?;
-        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
-    };
-    let mut at = 0;
-    while at < json.len() {
-        if json.get(at) != Some(&b'\\') {
-            at += 1;
-            continue;
-        }
-        at += match (unit(json, at), unit(json, at + 6)) {
-            (Some(0xD800..=0xDBFF), Some(0xDC00..=0xDFFF)) => 12,
-            (Some(0xD800..=0xDFFF), _) => {
-                if let Some(hex) = json.get_mut(at + 2..at + 6) {
-                    hex.copy_from_slice(b"fffd");
-                }
-                6
-            }
-            // Any other escape, an escaped backslash included.
-            _ => 2,
-        };
-    }
-}
-
 fn bump(counts: &mut Map<String, Value>, key: &str) {
     let count = counts.get(key).and_then(Value::as_u64).unwrap_or(0);
     counts.insert(key.to_owned(), (count + 1).into());
@@ -424,12 +391,11 @@ fn import_har(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let import_id = import_id(label, now_ms);
     // The TypeScript reads inside the same try block as JSON.parse, so a file
     // that cannot be read is reported as invalid JSON too.
-    let mut bytes = std::fs::read(file)
+    let bytes = std::fs::read(file)
         .map_err(|e| format!("not valid JSON: {}", node_fs_error(&e, "open", file)))?;
-    replace_lone_surrogate_escapes(&mut bytes);
     // Lossy, like Node's 'utf8' decoding: a stray byte must not refuse the file.
-    let parsed: Value = serde_json::from_str(&String::from_utf8_lossy(&bytes))
-        .map_err(|e| format!("not valid JSON: {e}"))?;
+    let parsed: Value =
+        serde_json::from_str(&har_text(bytes)).map_err(|e| format!("not valid JSON: {e}"))?;
     let result = har_to_entries(&parsed, &import_id).map_err(|e| e.to_string())?;
 
     let mut by_type = Map::new();
@@ -1025,30 +991,6 @@ mod tests {
             Err("not a HAR file (missing log.entries)".to_owned())
         );
         assert_eq!(lock(&ctx.traffic).import_count(), 0);
-    }
-
-    #[test]
-    fn replaces_only_lone_surrogate_escapes_with_fffd() {
-        let fixed = |json: &str| {
-            let mut bytes = json.as_bytes().to_vec();
-            replace_lone_surrogate_escapes(&mut bytes);
-            String::from_utf8(bytes).expect("utf-8")
-        };
-        // A lone low, a lone high (either hex case), a pair, a lone high after a pair.
-        assert_eq!(
-            fixed(r#""a\udcffb\uD83Dc\ud83d\ude00d\ud83d""#),
-            r#""a\ufffdb\ufffdc\ud83d\ude00d\ufffd""#
-        );
-        // Two highs in a row: the first is lone, the second has its partner.
-        assert_eq!(fixed(r#""\ud83d\ud83d\ude00""#), r#""\ufffd\ud83d\ude00""#);
-        // An escaped backslash followed by the letters "ud83d" is text.
-        assert_eq!(fixed(r#""\\ud83d \\\ud83d""#), r#""\\ud83d \\\ufffd""#);
-        // Other escapes, a cut-off escape and non-ASCII text are left alone.
-        for same in [r#""\n\u0041\"한😀""#, r#""\ud8"#, "\\", ""] {
-            assert_eq!(fixed(same), same);
-        }
-        // A high surrogate whose partner is cut off is lone.
-        assert_eq!(fixed(r#""\ud83d\ude"#), r#""\ufffd\ude"#);
     }
 
     #[tokio::test]

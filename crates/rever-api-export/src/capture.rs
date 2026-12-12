@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use rever_cli_spec::cli_spec::CapturedCall;
 use rever_cli_spec::shelf::{SHELF_VERSION, Shelf, ShelfSite};
-use rever_core::har_import::har_to_entries;
+use rever_core::har_import::{MAX_HAR_BYTES, har_text, har_to_entries};
 use rever_core::traffic::StoredRequest;
 use serde_json::Value;
 
@@ -35,8 +35,7 @@ impl Capture {
             path: path.to_owned(),
             message,
         };
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| failed(format!("cannot read it: {error}")))?;
+        let text = read_text(path)?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|error| failed(format!("neither a site file nor a HAR file: {error}")))?;
         if let Ok(imported) = har_to_entries(&value, "export") {
@@ -104,13 +103,30 @@ impl Capture {
     }
 }
 
+/// The text of the file at `path` as the app's HAR import reads it: one past
+/// [`MAX_HAR_BYTES`] is refused before it is read, and a stray byte or a lone
+/// surrogate escape does not refuse it.
+fn read_text(path: &Path) -> Result<String, LoadError> {
+    let failed = |message: String| LoadError {
+        path: path.to_owned(),
+        message,
+    };
+    let size = std::fs::metadata(path)
+        .map_err(|error| failed(format!("cannot read it: {error}")))?
+        .len();
+    if size > MAX_HAR_BYTES {
+        return Err(failed(format!(
+            "it is {size} bytes, over the {MAX_HAR_BYTES}-byte limit"
+        )));
+    }
+    let bytes = std::fs::read(path).map_err(|error| failed(format!("cannot read it: {error}")))?;
+    Ok(har_text(bytes))
+}
+
 /// The site file the Client tab keeps at `path`. A file a newer version of the app
 /// wrote is refused, so nothing of it is lost by reading it as an older one.
 pub fn read_site(path: &Path) -> Result<ShelfSite, LoadError> {
-    let text = std::fs::read_to_string(path).map_err(|error| LoadError {
-        path: path.to_owned(),
-        message: format!("cannot read it: {error}"),
-    })?;
+    let text = read_text(path)?;
     let site = serde_json::from_str(&text).map_err(|error| LoadError {
         path: path.to_owned(),
         message: format!("not a site file: {error}"),
@@ -259,6 +275,33 @@ mod tests {
                 ),
                 (path, true)
             );
+        }
+
+        #[test]
+        fn a_har_with_a_stray_byte_and_a_lone_surrogate_loads_as_the_app_reads_it() {
+            let scratch = Scratch::new("capture-lossy");
+            let text = har_text(&[entry(Some("xhr"), "GET", "https://a.test/api/items", 200)]);
+            // The creator's name is the one `"test"` of the file.
+            let at = text.find("\"test\"").expect("the creator's name");
+            let mut bytes = text.as_bytes()[..at].to_vec();
+            bytes.extend_from_slice(b"\"t\xff\\ud800t\"");
+            bytes.extend_from_slice(&text.as_bytes()[at + "\"test\"".len()..]);
+            let path = scratch.path().join("capture.har");
+            std::fs::write(&path, bytes).expect("writes the HAR");
+            let capture = Capture::load(&path).expect("reads the HAR");
+            assert_eq!(origins(&capture), vec!["https://a.test"]);
+        }
+
+        #[test]
+        fn a_file_over_the_har_limit_is_refused_before_it_is_read() {
+            let scratch = Scratch::new("capture-big");
+            let path = scratch.path().join("capture.har");
+            // A sparse file: its length is past the limit, and no byte of it is written.
+            std::fs::File::create(&path)
+                .and_then(|file| file.set_len(300 * 1024 * 1024 + 1))
+                .expect("a long file");
+            let error = Capture::load(&path).expect_err("too long");
+            assert!(error.message.contains("over the"), "{}", error.message);
         }
 
         #[test]
