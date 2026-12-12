@@ -767,6 +767,78 @@ pub struct ApiOptions {
     pub timeout: Duration,
 }
 
+/// Holds a copy for one run, so that two lanes do not use the same copy at once:
+/// a reset would empty the other's request log and its calls would land in it.
+#[derive(Debug)]
+pub struct CopyLock(PathBuf);
+
+impl CopyLock {
+    /// Take the copy `site` under `e2e`, waiting up to `wait` while a live process
+    /// holds it. The lock of a process that is gone is taken over.
+    pub fn hold_copy(e2e: &Path, site: &str, wait: Duration) -> Result<Self, String> {
+        let path = e2e.join("locks").join(format!("{site}.lock"));
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        }
+        let mut waited = Duration::ZERO;
+        loop {
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    let _ = fs::write(path.join("pid"), std::process::id().to_string());
+                    return Ok(Self(path));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(format!("{}: {error}", path.display())),
+            }
+            let holder = fs::read_to_string(path.join("pid"))
+                .ok()
+                .and_then(|pid| pid.trim().parse::<u32>().ok());
+            // A lock that names nobody is its taker's for a moment still. One that
+            // names a process that is gone is of a run that died, and is taken over.
+            let taking = holder.is_none()
+                && fs::metadata(&path)
+                    .and_then(|meta| meta.created())
+                    .is_ok_and(|created| {
+                        created
+                            .elapsed()
+                            .is_ok_and(|age| age < Duration::from_secs(10))
+                    });
+            match holder {
+                Some(pid) if alive(pid) => {}
+                None if taking => {}
+                _ => {
+                    let _ = fs::remove_dir_all(&path);
+                    continue;
+                }
+            }
+            if waited >= wait {
+                return Err(format!(
+                    "the copy {site} is held by another run ({}). Wait for it or name another copy",
+                    holder.map_or("a run that is taking it".to_owned(), |pid| format!(
+                        "process {pid}"
+                    ))
+                ));
+            }
+            std::thread::sleep(Duration::from_secs(1).min(wait - waited));
+            waited += Duration::from_secs(1);
+        }
+    }
+}
+
+impl Drop for CopyLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Whether a process with that id runs on this machine.
+fn alive(pid: u32) -> bool {
+    Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "pid="])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
 /// What one run left behind, for its score.
 struct RunFolder<'a> {
     name: &'a str,
@@ -1398,6 +1470,9 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    // Two lanes may share a copy. One uses it at a time: its reset would empty the
+    // other's request log, and its calls would land in it.
+    let _copy = CopyLock::hold_copy(&e2e, &site, options.timeout)?;
     let server = Server::start(&truth.url, truth.server.as_deref(), key)?;
     // The copy starts from its first state with an empty request log. A copy that
     // resets itself brings its data back and empties the log. Any other one has its
@@ -2376,6 +2451,36 @@ mod tests {
             }
         );
         assert_eq!(Wait::of(&[]), Wait::default());
+    }
+
+    #[test]
+    fn a_copy_is_held_by_one_run_at_a_time_and_a_dead_holder_loses_it() {
+        let scratch = Scratch::new("lock");
+        let mut child = Command::new("true").spawn().expect("starts");
+        let dead = child.id();
+        child.wait().expect("ends");
+        assert_ne!(dead, 0);
+        let path = scratch.0.join("locks").join("shop.lock");
+        fs::create_dir_all(&path).expect("the lock folder");
+        fs::write(path.join("pid"), dead.to_string()).expect("a stale lock");
+        // The lock of a process that is gone is taken over.
+        let lock = CopyLock::hold_copy(&scratch.0, "shop", Duration::ZERO).expect("taken");
+        assert_eq!(
+            fs::read_to_string(path.join("pid")).unwrap(),
+            std::process::id().to_string()
+        );
+        // Held: another taker of this live process does not get it.
+        let refused = CopyLock::hold_copy(&scratch.0, "shop", Duration::ZERO).expect_err("held");
+        assert!(
+            refused.contains(&std::process::id().to_string()),
+            "{refused}"
+        );
+        assert!(!refused.contains(&dead.to_string()), "{refused}");
+        // Another copy is not this one.
+        CopyLock::hold_copy(&scratch.0, "feed", Duration::ZERO).expect("another copy is free");
+        drop(lock);
+        assert!(!path.exists(), "the lock goes with its run");
+        CopyLock::hold_copy(&scratch.0, "shop", Duration::ZERO).expect("free again");
     }
 
     #[test]

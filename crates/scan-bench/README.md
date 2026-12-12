@@ -54,6 +54,11 @@ An answer key:
   the value of an id do not count: `/users/{id}`, `/users/7` and `/users/:id` are
   one endpoint. Any other field is left alone.
 
+A run holds its copy while it runs: the lock is `~/.rever-e2e/locks/<site>.lock` and
+names the process that holds it. Another run of the same copy waits for it, up to
+the run's `--timeout`, and a lock of a process that is gone is taken over. Whatever
+else uses a copy for long (the export lane's check) should hold the same lock.
+
 Before a scan the runner asks the copy to reset itself (`POST /__reset`, which the
 copies of `test-fixtures/api-scan-sites` answer by bringing their data back and
 emptying their request log). A copy without it has its request log emptied.
