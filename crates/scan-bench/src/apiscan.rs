@@ -32,16 +32,9 @@ use crate::{
     session_stats,
 };
 
-/// The tools of an explore worker that act on the page.
-const ACTIONS: &[&str] = &[
-    "browser_click",
-    "browser_type",
-    "browser_select_option",
-    "browser_navigate",
-];
 const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
-/// A copy's request log is to the second, so a hit can be stamped before the action
-/// that caused it had even started.
+/// A copy's request log is to the second, so a hit can be stamped before the press
+/// that caused it was claimed.
 const SLACK_MS: i64 = 1_000;
 /// Run folders kept under `~/.rever-e2e/runs`.
 const RUNS_KEPT: usize = 30;
@@ -372,6 +365,18 @@ pub fn read_hits(text: &str) -> Vec<Hit> {
         .collect()
 }
 
+/// A worker's claim on a page or on something to press, as the scan's log has it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Claim {
+    /// Epoch milliseconds, when the claim was made.
+    pub at: Option<i64>,
+    pub kind: String,
+    pub result: String,
+    pub tab: Option<u64>,
+    /// `page pressed` for an action, the page for a page.
+    pub key: String,
+}
+
 /// One call a scan worker made, as the scan's log has it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolCall {
@@ -393,6 +398,8 @@ pub struct RunLog {
     /// Each worker and when it started.
     pub opened: Vec<(String, Option<i64>)>,
     pub calls: Vec<ToolCall>,
+    /// The claims the workers made on pages and on what they pressed.
+    pub claims_made: Vec<Claim>,
     /// Page actions the workers took, added up.
     pub actions: u64,
     pub errors: usize,
@@ -433,6 +440,13 @@ pub fn read_run_log(text: &str) -> RunLog {
             }
             Some("worker_end") => log.actions += entry["actions"].as_u64().unwrap_or(0),
             Some("claim") => {
+                log.claims_made.push(Claim {
+                    at,
+                    kind: entry["kind"].as_str().unwrap_or_default().to_owned(),
+                    result: entry["result"].as_str().unwrap_or_default().to_owned(),
+                    tab: entry["tab"].as_u64(),
+                    key: entry["key"].as_str().unwrap_or_default().to_owned(),
+                });
                 log.claims += 1;
                 // Held by another worker: in progress, or done by it.
                 log.refused += usize::from(matches!(
@@ -447,46 +461,45 @@ pub fn read_run_log(text: &str) -> RunLog {
     log
 }
 
-/// The explore worker whose action was running when the page called something at
-/// `at`, for how the endpoint was reached: `w3 browser_click {"ref":"r5"}`. `None`
-/// when no action was: the page called it as it opened, or on a timer.
+/// How long after a worker pressed something a hit can be that press's: a page
+/// answers a click within a moment, a debounce or a slow copy take longer.
+const CLAIM_WINDOW_MS: i64 = 5_000;
+
+/// The action a worker claimed just before the page called something at `at`, for
+/// how the endpoint was reached: `button "Checkout" on /cart (tab 2)`. `None` when
+/// no press was claimed in the window before it: the page called it as it opened,
+/// or on a timer.
 ///
-/// An action runs from the moment its worker's previous event came back (its start,
-/// or the result of its last call) to the moment its own result came back.
+/// A claim is written when the worker presses, so it is on time. A tool call is
+/// written when its result came back, which is why an earlier reader named the
+/// wrong worker on three at once.
 fn reached_by(log: &RunLog, at: Option<i64>) -> Option<String> {
     let at = at?;
-    // Of the actions whose window holds `at`, the one that opened last.
-    let mut latest: Option<(i64, &ToolCall)> = None;
-    for call in &log.calls {
-        if !ACTIONS.contains(&call.tool.as_str()) {
-            continue;
-        }
-        let Some(end) = call.at else {
-            continue;
-        };
-        // The action runs from the moment its worker's previous event came back.
-        let opened = log
-            .opened
-            .iter()
-            .filter(|(worker, _)| *worker == call.worker)
-            .filter_map(|(_, at)| *at)
-            .chain(
-                log.calls
-                    .iter()
-                    .filter(|other| other.worker == call.worker)
-                    .filter_map(|other| other.at),
-            )
-            .filter(|time| *time < end)
-            .max();
-        let Some(opened) = opened else {
-            continue;
-        };
-        if end < at || opened > at + SLACK_MS || latest.is_some_and(|(time, _)| time >= opened) {
-            continue;
-        }
-        latest = Some((opened, call));
-    }
-    latest.map(|(_, call)| format!("{} {} {}", call.worker, call.tool, call.args))
+    log.claims_made
+        .iter()
+        .filter(|claim| claim.kind == "action" && claim.result == "won")
+        .filter_map(|claim| Some((claim.at?, claim)))
+        .filter(|(claimed, _)| *claimed <= at + SLACK_MS && at - *claimed <= CLAIM_WINDOW_MS)
+        .max_by_key(|(claimed, _)| *claimed)
+        .map(|(_, claim)| describe_claim(claim))
+}
+
+/// A claim's key is the page and what was pressed on it:
+/// `http://127.0.0.1:8200/cart button "Checkout"`.
+fn describe_claim(claim: &Claim) -> String {
+    let (page, pressed) = claim
+        .key
+        .split_once(' ')
+        .unwrap_or((claim.key.as_str(), "something"));
+    let path = page
+        .rsplit_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
+        .filter(|path| !path.is_empty())
+        .unwrap_or("/");
+    let tab = claim
+        .tab
+        .map_or("no tab".to_owned(), |tab| format!("tab {tab}"));
+    format!("{pressed} on {path} ({tab})")
 }
 
 // ── the score ──────────────────────────────────────────────────────────────────
@@ -2098,50 +2111,47 @@ mod tests {
     }
 
     #[test]
-    fn a_call_is_attributed_to_the_action_running_then_and_otherwise_to_the_page() {
-        let click = |worker: &str, r: &str| json!({"worker":worker,"tool":"browser_click","args":{"ref":r}});
+    fn a_hit_is_attributed_to_the_action_claimed_just_before_it() {
+        let claim = |at: i64, fields: Value| event("claim", at, fields);
         let text = [
             event("worker_start", 10_000, json!({"worker":"w1"})),
-            event("tool_call", 15_000, click("w1", "r5")),
-            event(
-                "tool_call",
-                17_000,
-                json!({"worker":"w1","tool":"browser_snapshot"}),
+            claim(12_000, json!({"tab":1,"kind":"page","key":"http://127.0.0.1:8099/","result":"won"})),
+            claim(
+                20_000,
+                json!({"tab":2,"kind":"action","key":"http://127.0.0.1:8099/cart button \"Checkout\"","result":"won"}),
             ),
-            event(
-                "tool_call",
-                21_000,
-                json!({"worker":"w1","tool":"browser_type","args":{"ref":"r2","text":"x"}}),
+            claim(
+                30_000,
+                json!({"tab":1,"kind":"action","key":"http://127.0.0.1:8099/ searchbox \"Search\"","result":"won"}),
             ),
-            event("worker_start", 19_500, json!({"worker":"w2"})),
-            event("tool_call", 24_000, click("w2", "r1")),
+            // Not this worker's press: another one held the button.
+            claim(
+                31_000,
+                json!({"tab":2,"kind":"action","key":"http://127.0.0.1:8099/cart button \"Remove\"","result":"pressing","by":1}),
+            ),
         ]
         .join("\n");
         let log = read_run_log(&text);
         let by = |ms: i64| reached_by(&log, Some(BASE + ms));
+        // A hit while tab 2 had just pressed Checkout: that press, by what it pressed.
         assert_eq!(
-            by(13_000).as_deref(),
-            Some(r#"w1 browser_click {"ref":"r5"}"#)
+            by(20_400).as_deref(),
+            Some(r#"button "Checkout" on /cart (tab 2)"#)
         );
+        // Of two presses near the hit, the one claimed last.
         assert_eq!(
-            by(18_000).as_deref(),
-            Some(r#"w1 browser_type {"ref":"r2","text":"x"}"#)
+            by(30_600).as_deref(),
+            Some(r#"searchbox "Search" on / (tab 1)"#)
         );
-        // Two workers acting at once: the one that opened its action later.
+        // A stamp a second early still belongs to the press claimed after it.
         assert_eq!(
-            by(20_500).as_deref(),
-            Some(r#"w2 browser_click {"ref":"r1"}"#)
+            by(19_500).as_deref(),
+            Some(r#"button "Checkout" on /cart (tab 2)"#)
         );
-        // Inside a call that does not act, and before any worker: the page's own call.
-        for ms in [15_800, 8_500] {
+        // Before any press, long after the last one, and without a time: the page's own call.
+        for ms in [11_000, 26_000, 40_000] {
             assert_eq!(by(ms), None, "{ms}");
         }
-        // A hit stamped up to a second before an action opened is that action's: a
-        // request log of whole seconds stamps it early.
-        assert_eq!(
-            by(20_700).as_deref(),
-            Some(r#"w2 browser_click {"ref":"r1"}"#)
-        );
         assert_eq!(reached_by(&log, None), None);
     }
 
@@ -2172,9 +2182,9 @@ mod tests {
                     event("scan_start", 0, json!({})),
                     event("worker_start", 10_000, json!({"worker":"w1"})),
                     event(
-                        "tool_call",
-                        15_000,
-                        json!({"worker":"w1","tool":"browser_click","args":{"ref":"r5"}}),
+                        "claim",
+                        13_000,
+                        json!({"tab":1,"kind":"action","key":"http://127.0.0.1:8120/ button \"Add to cart\"","result":"won"}),
                     ),
                 ]
                 .join("\n"),
@@ -2200,7 +2210,7 @@ mod tests {
             );
             assert_eq!(
                 (by_action.called_at, by_action.by.as_deref()),
-                (Some(13.0), Some(r#"w1 browser_click {"ref":"r5"}"#)),
+                (Some(13.0), Some(r#"button "Add to cart" on / (tab 1)"#)),
                 "{shift}"
             );
             assert_eq!(
