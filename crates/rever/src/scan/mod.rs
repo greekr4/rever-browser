@@ -354,6 +354,9 @@ pub enum TabStatus {
     Inspecting,
     Done,
     Failed,
+    /// Left out without a worker: a page of a template whose first pages were
+    /// explored. Not done.
+    Skipped,
 }
 
 #[derive(Clone, Debug)]
@@ -1050,7 +1053,7 @@ impl ScanRun {
     }
 
     /// The pages of a template that had its fill leave the queue. Their tiles read
-    /// as done, and the scan's log says which pages went into which template.
+    /// as skipped, and the scan's log says which pages went into which template.
     fn fold(&mut self, folded: Vec<(String, String, usize)>) {
         let mut by_template: Vec<(String, usize, Vec<String>)> = Vec::new();
         for (url, template, started) in folded {
@@ -1062,7 +1065,7 @@ impl ScanRun {
         for (template, started, urls) in by_template {
             self.queue.retain(|job| !urls.contains(&job.url));
             for url in &urls {
-                self.mark_tile(url, TabStatus::Done, 0);
+                self.mark_tile(url, TabStatus::Skipped, 0);
             }
             let mask = template
                 .split_once(':')
@@ -2745,11 +2748,13 @@ impl ScanRun {
                 .clone()
                 .unwrap_or_else(|| "finished".to_owned()),
         };
-        let pages_done = self
-            .tabs
-            .iter()
-            .filter(|tile| tile.status == TabStatus::Done)
-            .count();
+        let pages = |status: TabStatus| {
+            self.tabs
+                .iter()
+                .filter(|tile| tile.status == status)
+                .count()
+        };
+        let (pages_done, pages_skipped) = (pages(TabStatus::Done), pages(TabStatus::Skipped));
         self.record(
             "scan_end",
             json!({
@@ -2757,6 +2762,7 @@ impl ScanRun {
                 "secs": self.started.elapsed().as_secs(),
                 "pages_opened": self.opened.len(),
                 "pages_done": pages_done,
+                "pages_skipped": pages_skipped,
                 "endpoints": self.site_endpoints(),
                 "summaries": summaries,
                 "findings": self.findings,
@@ -6091,10 +6097,10 @@ mod api_scan_tests {
         #[test]
         fn pages_under_one_parent_are_one_template_from_three_on() {
             let page = |path: &str| format!("{LAB}{path}");
-            let (kettle, living) = (page("product/KIT-1"), page("product/LIV-2"));
+            let (kettle, living) = (page("product/101"), page("product/202"));
             let (cart, account) = (page("cart"), page("account"));
             let (order, other) = (page("orders/7/receipt"), page("orders/8/receipt"));
-            let third = page("product/KIT-3");
+            let third = page("product/303");
             let pages = [
                 kettle.as_str(),
                 third.as_str(),
@@ -6116,12 +6122,23 @@ mod api_scan_tests {
             assert_ne!(templates[cart.as_str()], templates[LAB]);
             assert_eq!(templates.len(), pages.len());
             assert!(page_templates(&[]).is_empty());
+            // Pages whose last segment is a name are different screens, however many.
+            let names = [
+                page("settings/profile"),
+                page("settings/security"),
+                page("settings/billing"),
+                page("settings/team"),
+            ];
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let templates = page_templates(&names);
+            let distinct: std::collections::HashSet<&String> = templates.values().collect();
+            assert_eq!(distinct.len(), names.len(), "{templates:?}");
         }
 
         #[test]
         fn a_page_of_its_own_template_gets_a_tab_before_the_sibling_of_a_started_one() {
             let mut scan = exploring(20);
-            let product = |n: usize| format!("{LAB}product/KIT-{n}");
+            let product = |n: usize| format!("{LAB}product/{n}");
             let mut pages: Vec<String> = (1..=5).map(product).collect();
             pages.extend([lab_page(1), lab_page(2), lab_page(3)]);
             scan.set_links(&links(&pages));
@@ -6159,7 +6176,7 @@ mod api_scan_tests {
         #[test]
         fn a_template_is_explored_twice_and_its_other_pages_are_folded() {
             let mut scan = exploring(20);
-            let product = |n: usize| format!("{LAB}product/KIT-{n}");
+            let product = |n: usize| format!("{LAB}product/{n}");
             let mut pages: Vec<String> = (1..=6).map(product).collect();
             pages.push(lab_page(1));
             scan.set_links(&links(&pages));
@@ -6185,13 +6202,52 @@ mod api_scan_tests {
                 "{:?}",
                 scan.log.iter().map(|line| &line.text).collect::<Vec<_>>()
             );
-            // The folded tiles read as done. Only the page on its way to a tab waits.
-            let opening = scan
-                .tabs
+            // The folded tiles read as skipped, never as done. Only the page on its way
+            // to a tab waits.
+            let count = |status: TabStatus| {
+                scan.tabs
+                    .iter()
+                    .filter(|tile| tile.status == status)
+                    .count()
+            };
+            assert_eq!(
+                (
+                    count(TabStatus::Skipped),
+                    count(TabStatus::Done),
+                    count(TabStatus::Opening)
+                ),
+                (4, 0, 1)
+            );
+        }
+
+        #[test]
+        fn pages_whose_names_differ_are_never_folded() {
+            let mut scan = exploring(20);
+            let pages: Vec<String> = ["profile", "security", "billing", "team", "keys"]
                 .iter()
-                .filter(|tile| tile.status == TabStatus::Opening)
-                .count();
-            assert_eq!(opening, 1);
+                .map(|name| format!("{LAB}settings/{name}"))
+                .collect();
+            scan.set_links(&links(&pages));
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(&pages[0], Some(1));
+            scan.tab_opened(&pages[1], Some(2));
+            pump(&mut scan, &mut spawned);
+            assert!(!logged(&scan, "Folded"));
+            assert!(
+                scan.tabs
+                    .iter()
+                    .all(|tile| tile.status != TabStatus::Skipped)
+            );
+            // Every settings page is still a page to explore.
+            for page in &pages {
+                assert!(
+                    queued(&scan).contains(page)
+                        || scan.tab_of.contains_key(page)
+                        || scan.loading.values().any(|loading| loading == page),
+                    "{page} left the scan"
+                );
+            }
         }
 
         #[test]

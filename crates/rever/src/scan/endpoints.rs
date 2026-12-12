@@ -1,5 +1,6 @@
 use std::sync::LazyLock;
 
+use rever_cli_spec::cli_spec::is_id_segment;
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
 use serde_json::Value;
@@ -278,10 +279,11 @@ fn same_origin_ws(target: &str) -> Option<String> {
 const TEMPLATE_SIBLINGS: usize = 3;
 
 /// The page template of each of `pages`, keyed by page: pages under one parent
-/// whose next segment differs, three or more of them, are one template
-/// (`/product/KIT-1` and `/product/LIV-2`). The key is `<segment>:<mask>`, with a
-/// `*` where the siblings differ. A page without two such siblings is a template of
-/// its own.
+/// that differ in one id segment, three or more of them, are one template
+/// (`/product/101` and `/product/202`). Pages that differ in a name
+/// (`/settings/profile` and `/settings/billing`) are different screens and never one
+/// template. The key is `<segment>:<mask>`, with a `*` where the siblings differ. A
+/// page without two such siblings is a template of its own.
 pub fn page_templates<'a>(pages: &'a [&'a str]) -> std::collections::HashMap<&'a str, String> {
     let paths: Vec<(&'a str, String)> = pages.iter().map(|page| (*page, path_of(page))).collect();
     let mut counts: std::collections::HashMap<String, usize> = Default::default();
@@ -306,8 +308,8 @@ pub fn page_templates<'a>(pages: &'a [&'a str]) -> std::collections::HashMap<&'a
 }
 
 /// The template keys a page can belong to, each with the position of its varying
-/// segment: one for each segment that follows a non-empty one. Top level routes
-/// (`/cart`, `/account`) share no parent, so they are never one template.
+/// segment: one for each id segment ([`is_id_segment`]) that follows a non-empty one.
+/// Top level routes (`/cart`, `/42`) share no parent, so they are never one template.
 pub(super) fn template_masks(path: &str) -> Vec<(String, usize)> {
     let segments: Vec<&str> = path.split('/').collect();
     let mut parent = false;
@@ -315,7 +317,7 @@ pub(super) fn template_masks(path: &str) -> Vec<(String, usize)> {
         .filter(|at| {
             let under_parent = parent && !segments[*at].is_empty();
             parent |= !segments[*at].is_empty();
-            under_parent
+            under_parent && is_id_segment(segments[*at])
         })
         .map(|at| {
             let mask = segments
