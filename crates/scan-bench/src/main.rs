@@ -47,7 +47,7 @@ const USAGE: &str = "usage: scan-bench list | run <target> [--intensity redteam|
                      | api <site> [flags] | export <run folder> [...] | \
                      export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL] | \
                      rescore <run folder> [--key <ground-truth.json>]";
-const USAGE_API: &str = "usage: scan-bench api <site> [--pages N] [--no-explore] [--sign-in] [--price IN,CACHE_READ,OUT] \
+const USAGE_API: &str = "usage: scan-bench api <site> [--pages N] [--no-explore] [--sign-in | --sign-in-as ROLE] [--price IN,CACHE_READ,OUT] \
                                         [--app PATH] [--build SHA] [--timeout SECS]";
 const USAGE_EXPORT: &str =
     "usage: scan-bench export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]";
