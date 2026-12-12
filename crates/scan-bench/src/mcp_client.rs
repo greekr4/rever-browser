@@ -5,12 +5,12 @@
 //! server, and the wire format is the contract.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -19,16 +19,37 @@ pub const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The server's lines, read by a thread into a channel so that a wait can time out.
 /// A line that cannot be read ends the channel.
-fn lines_of(reader: impl BufRead + Send + 'static) -> mpsc::Receiver<String> {
-    let (send, lines) = mpsc::channel();
+fn lines_of(mut reader: impl BufRead + Send + 'static) -> mpsc::Receiver<String> {
+    const LIMIT: usize = 1024 * 1024;
+    let (send, lines) = mpsc::sync_channel(8);
     thread::spawn(move || {
-        for line in reader.lines().map_while(Result::ok) {
-            if send.send(line).is_err() {
+        loop {
+            let mut line = String::new();
+            let size = reader
+                .by_ref()
+                .take((LIMIT + 1) as u64)
+                .read_line(&mut line);
+            if !matches!(size, Ok(1..=LIMIT)) || send.send(line).is_err() {
                 return;
             }
         }
     });
     lines
+}
+
+type Outgoing = (String, mpsc::Sender<std::io::Result<()>>);
+
+/// A server may stop reading its pipe. Only the writer thread may block on it.
+fn writes_to(mut writer: impl Write + Send + 'static) -> mpsc::SyncSender<Outgoing> {
+    let (send, messages) = mpsc::sync_channel::<Outgoing>(1);
+    thread::spawn(move || {
+        for (line, done) in messages {
+            if done.send(writeln!(writer, "{line}")).is_err() {
+                break;
+            }
+        }
+    });
+    send
 }
 
 /// A tool as `tools/list` shows it.
@@ -50,7 +71,7 @@ pub struct Called {
 pub struct Client {
     /// The server process, which ends when the client drops. `None` over a pipe.
     child: Option<Child>,
-    writer: Box<dyn Write>,
+    writer: mpsc::SyncSender<Outgoing>,
     /// The server's lines, read by a thread so that a wait can time out.
     lines: mpsc::Receiver<String>,
     timeout: Duration,
@@ -84,7 +105,7 @@ impl Client {
             .ok_or_else(|| "the server started without a stdout pipe".to_owned())?;
         Ok(Self {
             child: Some(child),
-            writer: Box::new(stdin),
+            writer: writes_to(stdin),
             lines: lines_of(BufReader::new(stdout)),
             timeout: REPLY_TIMEOUT,
             next_id: 0,
@@ -93,10 +114,13 @@ impl Client {
 
     /// A client that writes `writer` and reads the lines of `reader`.
     #[cfg(test)]
-    pub fn over(writer: impl Write + 'static, reader: impl BufRead + Send + 'static) -> Self {
+    pub fn over(
+        writer: impl Write + Send + 'static,
+        reader: impl BufRead + Send + 'static,
+    ) -> Self {
         Self {
             child: None,
-            writer: Box::new(writer),
+            writer: writes_to(writer),
             lines: lines_of(reader),
             timeout: REPLY_TIMEOUT,
             next_id: 0,
@@ -116,7 +140,10 @@ impl Client {
         if info["protocolVersion"].as_str().is_none_or(str::is_empty) {
             return Err("the server named no protocol version".to_owned());
         }
-        self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        self.send(
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            Instant::now() + self.timeout,
+        )
     }
 
     /// Every tool the server lists.
@@ -173,13 +200,20 @@ impl Client {
     /// Sends one request and waits for the answer with its id. A request the server
     /// makes meanwhile is refused: this client serves nothing.
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let deadline = Instant::now() + self.timeout;
         self.next_id += 1;
         let id = self.next_id;
-        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        self.send(
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+            deadline,
+        )?;
         loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| format!("the server did not answer {method} in time"))?;
             let line = self
                 .lines
-                .recv_timeout(self.timeout)
+                .recv_timeout(remaining)
                 .map_err(|error| match error {
                     RecvTimeoutError::Timeout => {
                         format!("the server did not answer {method} in time")
@@ -195,11 +229,14 @@ impl Client {
             let is_request = message.get("method").is_some_and(Value::is_string);
             match message.get("id") {
                 Some(_) if is_request => {
-                    let _ = self.send(&json!({
-                        "jsonrpc": "2.0",
-                        "id": message["id"],
-                        "error": { "code": -32601, "message": "this client serves nothing" },
-                    }));
+                    self.send(
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "error": { "code": -32601, "message": "this client serves nothing" },
+                        }),
+                        deadline,
+                    )?;
                 }
                 Some(answer_id) if answer_id.as_u64() == Some(id) => {
                     if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
@@ -212,8 +249,15 @@ impl Client {
         }
     }
 
-    fn send(&mut self, message: &Value) -> Result<(), String> {
-        writeln!(self.writer, "{message}").map_err(|error| format!("the server's stdin: {error}"))
+    fn send(&mut self, message: &Value, deadline: Instant) -> Result<(), String> {
+        let (done, result) = mpsc::channel();
+        self.writer
+            .try_send((message.to_string(), done))
+            .map_err(|_| "the server's stdin is unavailable")?;
+        result
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| "the server did not read its stdin in time")?
+            .map_err(|error| format!("the server's stdin: {error}"))
     }
 }
 
@@ -373,6 +417,50 @@ mod tests {
             error,
             "tools/call answered an error: {\"code\":-32602,\"message\":\"Unknown tool: nope\"}"
         );
+    }
+
+    #[test]
+    fn unrelated_lines_do_not_extend_the_request_deadline() {
+        let (from_client, to_server) = pipe().expect("a pipe");
+        let (from_server, mut to_client) = pipe().expect("a pipe");
+        thread::spawn(move || {
+            let mut line = String::new();
+            let _ = BufReader::new(from_client).read_line(&mut line);
+            for id in [2, 3, 1] {
+                thread::sleep(Duration::from_millis(40));
+                let _ = writeln!(to_client, "{}", json!({"id":id, "result":{"tools":[]}}));
+            }
+        });
+        let mut client = Client::over(to_server, BufReader::new(from_server));
+        client.timeout = Duration::from_millis(90);
+        assert_eq!(
+            client.tools().expect_err("late"),
+            "the server did not answer tools/list in time"
+        );
+    }
+
+    #[test]
+    fn a_blocked_write_uses_the_request_deadline() {
+        struct Slow;
+        impl Write for Slow {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                thread::sleep(Duration::from_millis(60));
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut client = Client::over(Slow, &b"{\"id\":1,\"result\":{\"tools\":[]}}\n"[..]);
+        client.timeout = Duration::from_millis(10);
+        assert!(client.tools().is_err());
+    }
+
+    #[test]
+    fn an_oversized_line_ends_the_connection() {
+        let bytes = vec![b'x'; 1024 * 1024 + 1];
+        assert!(lines_of(std::io::Cursor::new(bytes)).recv().is_err());
     }
 
     #[test]
