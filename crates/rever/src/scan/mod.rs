@@ -979,9 +979,6 @@ impl ScanRun {
         self.queue.push_back(Job::new(url));
     }
 
-    /// Load the next waiting page into each scan tab no worker needs. A tab is
-    /// needed while a page in the pool or the queue is on it, while it loads and
-    /// while its links are read.
     /// A tab is on its way to `url` or loading it: its template counts as started.
     fn start_page(&mut self, url: &str) {
         let waiting = self.waiting_pages();
@@ -1085,6 +1082,9 @@ impl ScanRun {
         }
     }
 
+    /// Load the next waiting page into each scan tab no worker needs. A tab is
+    /// needed while a page in the pool or the queue is on it, while it loads and
+    /// while its links are read.
     fn fill_slots(&mut self) {
         for slot in self.slots.clone() {
             let on_slot = |url: &String| self.tab_of.get(url) == Some(&slot);
