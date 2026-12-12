@@ -378,6 +378,8 @@ impl Browser {
             self.tool_context
                 .state::<rever_tools_browser::explore_share::ExploreShare>()
                 .start();
+            // GLM reports a response's usage after its tool call.
+            scan.set_usage_after_call(self.redteam_agent == AcpAgentId::Glm);
             // Each worker gets its tools up front. GLM goes without as in Red Team.
             if self.redteam_agent != AcpAgentId::Glm {
                 scan.set_tool_cards(crate::scan::explore_tool_cards(
