@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::bundle::{ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError, SignInCall};
+use crate::bundle::{
+    ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError, SignInCall, walks,
+};
 
 /// How long one request may take.
 pub const TIMEOUT: Duration = Duration::from_secs(15);
@@ -292,10 +294,15 @@ impl Runner {
     ) -> Result<Request, CallError> {
         let command = &endpoint.command;
         // A POST to a login is the one write that runs while writes are off:
-        // without it no call behind it could be made.
-        if !self.bundle.runs_with_writes_off(command)
-            && run_gate(command.effect, self.bundle.writes).is_some()
-        {
+        // without it no call behind it could be made. A path value must not take it
+        // to another path.
+        let signs_in = self.bundle.runs_with_writes_off(command)
+            && command
+                .params
+                .keys()
+                .filter_map(|name| flags.get(name))
+                .all(|value| !walks(value));
+        if !signs_in && run_gate(command.effect, self.bundle.writes).is_some() {
             return Err(CallError::WritesDisabled);
         }
         let known = command_flag_names(command);
@@ -350,6 +357,8 @@ impl Runner {
         endpoint: &ApiEndpoint,
         flags: &Record<String>,
     ) -> Result<String, CallError> {
+        // A call `plan` refuses sends nothing, not even the CSRF call before it.
+        self.plan(endpoint, flags)?;
         self.fetch_csrf(endpoint).await;
         let request = self.plan(endpoint, flags)?;
         let reply = self.transport.send(&request).await;
@@ -941,6 +950,7 @@ mod tests {
         #[case::a_login("POST", "/api/auth/login")]
         #[case::a_signin("POST", "/signin")]
         #[case::a_sign_in_with_a_dash("POST", "/api/sign-in")]
+        #[case::a_log_in_with_a_dash_and_a_trailing_slash("POST", "/api/log-in/")]
         #[tokio::test]
         async fn a_post_to_a_login_or_a_signin_runs_while_writes_are_off(
             #[case] method: &str,
@@ -976,6 +986,13 @@ mod tests {
         #[case::an_auth("POST", "/api/auth")]
         #[case::a_token("POST", "/oauth/token")]
         #[case::a_path_that_says_nothing_of_a_sign_in("POST", "/api/items")]
+        #[case::a_call_behind_a_login("POST", "/api/login/delete")]
+        #[case::a_login_in_the_middle("POST", "/login/otp/resend")]
+        #[case::a_dot_segment_past_a_signin("POST", "/signin/../admin")]
+        #[case::a_dot_segment_before_a_login("POST", "/admin/delete/../login")]
+        #[case::an_encoded_dot_segment("POST", "/admin/%2E%2E/login")]
+        #[case::an_encoded_slash("POST", "/admin%2Fdelete/login")]
+        #[case::an_encoded_backslash("POST", "/admin%5cdelete/login")]
         #[tokio::test]
         async fn any_other_sign_in_follows_writes(#[case] method: &str, #[case] path: &str) {
             let site = Site::new(200, LOGIN_ANSWER);
@@ -1002,6 +1019,43 @@ mod tests {
             on.call(&on.bundle().endpoints[1], &values(&[]))
                 .await
                 .expect("runs once writes are on");
+            assert_eq!(site.sent.lock().expect("not poisoned").len(), 1);
+        }
+
+        #[rstest]
+        #[case::two_dots("..")]
+        #[case::one_dot(".")]
+        #[case::encoded_dots("%2e%2e")]
+        #[case::a_slash("a/b")]
+        #[case::a_backslash("a\\b")]
+        #[tokio::test]
+        async fn a_path_value_cannot_walk_the_sign_in_to_another_path(#[case] given: &str) {
+            let mut bundle = signing_in_at("POST", "/api/{tenant}/login", false);
+            let param = bundle.endpoints[0].command.params["id0"].clone();
+            bundle.endpoints[1]
+                .command
+                .params
+                .insert("tenant".to_owned(), param);
+            let site = Site::new(200, LOGIN_ANSWER);
+            let runner = Runner::new(bundle, Credentials::None, site.clone());
+
+            assert_eq!(
+                failure(
+                    runner
+                        .call(&runner.bundle().endpoints[1], &values(&[("tenant", given)]))
+                        .await
+                        .expect_err("held")
+                ),
+                "writes disabled for this CLI. Set \"writes\": true in the bundle to allow it."
+            );
+            assert!(site.sent.lock().expect("not poisoned").is_empty());
+            runner
+                .call(
+                    &runner.bundle().endpoints[1],
+                    &values(&[("tenant", "acme")]),
+                )
+                .await
+                .expect("a plain value signs in");
             assert_eq!(site.sent.lock().expect("not poisoned").len(), 1);
         }
 
@@ -1239,6 +1293,27 @@ mod tests {
                 (csrf(&sent[0]), csrf(&sent[1]), csrf(&sent[2])),
                 (None, Some("T1".to_owned()), Some("T1".to_owned()))
             );
+        }
+
+        #[tokio::test]
+        async fn a_call_the_write_gate_holds_sends_no_csrf_call_first() {
+            let mut value: Value = serde_json::from_str(BUNDLE).expect("the fixture is JSON");
+            value["auth"] = json!({ "mode": "none" });
+            value["signIn"] = serde_json::from_str(BY_NAME).expect("a sign-in");
+            value["csrf"] = json!("get-api-product-id0");
+            value["endpoints"][0]["command"]["path"] = json!("/api/auth/csrf");
+            value["endpoints"][0]["command"]["params"] = json!({});
+            let bundle = ApiBundle::from_json(&value.to_string()).expect("a bundle");
+            let site = Site::new(200, LOGIN_ANSWER);
+            let runner = keeping(bundle, Credentials::None, site.clone());
+
+            let error = runner
+                .call(&runner.bundle().endpoints[1], &values(&[]))
+                .await
+                .expect_err("held");
+
+            assert!(matches!(error, CallError::WritesDisabled), "{error:?}");
+            assert!(requests(&site).is_empty(), "{:?}", requests(&site));
         }
 
         #[tokio::test]
