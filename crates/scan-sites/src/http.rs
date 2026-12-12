@@ -3,6 +3,7 @@
 
 use std::io::Write;
 use std::net::TcpStream;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -122,6 +123,8 @@ pub struct Response {
     pub content_type: String,
     pub headers: Vec<(&'static str, String)>,
     pub body: Vec<u8>,
+    /// A stream instead of a body: each event goes out after its pause in milliseconds.
+    pub events: Vec<(u64, String)>,
 }
 
 impl Response {
@@ -135,6 +138,7 @@ impl Response {
             content_type: content_type.to_owned(),
             headers: Vec::new(),
             body: body.as_bytes().to_vec(),
+            events: Vec::new(),
         }
     }
 
@@ -143,12 +147,53 @@ impl Response {
         Self::text(status, "", "")
     }
 
+    /// A stream of server sent events out of `[pause, text]` pairs. Anything that is
+    /// not an array of pairs is an empty stream.
+    pub fn events(pairs: &Value) -> Self {
+        let events = pairs
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|pair| {
+                let (pause, text) = (pair[0].as_u64()?, pair[1].as_str()?.to_owned());
+                Some((pause, text))
+            })
+            .collect();
+        Self {
+            status: 200,
+            content_type: "text/event-stream; charset=utf-8".to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            events,
+        }
+    }
+
     pub fn header(mut self, name: &'static str, value: &str) -> Self {
         self.headers.push((name, value.to_owned()));
         self
     }
 
     pub fn write_to(&self, stream: &mut TcpStream) -> std::io::Result<()> {
+        if self.events.is_empty() {
+            return self.whole(stream);
+        }
+        // The head goes out at once. The length of a stream is not known before the end.
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            self.content_type
+        );
+        stream.write_all(head.as_bytes())?;
+        stream.flush()?;
+        for (pause, event) in &self.events {
+            std::thread::sleep(Duration::from_millis(*pause));
+            stream.write_all(event.as_bytes())?;
+            stream.flush()?;
+        }
+        Ok(())
+    }
+
+    /// One answer with its length in the head.
+    fn whole(&self, stream: &mut TcpStream) -> std::io::Result<()> {
         let mut answer = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nCache-Control: no-store\r\nConnection: close\r\n",
             self.status,
