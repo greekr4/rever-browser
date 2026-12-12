@@ -229,25 +229,25 @@ pub fn endpoint_key(method: &str, path: &str) -> String {
     format!("{} {}", method.to_ascii_uppercase(), canonical_path(path))
 }
 
-/// Whether `url` is an http address of this machine: `localhost`, a `127.*` address
-/// or `[::1]`. A run resets the copy of a key, signs in to it with the key's accounts
-/// and sends its calls, so a key or a bundle that names any other host is refused.
+/// Whether `url` is an http address of this machine: `localhost`, `127.0.0.1` or
+/// `[::1]`, with no user name. The host is the one the URL parser reads, which is
+/// the one the app and the HTTP client open: `http://a.example\@127.0.0.1/` is
+/// `a.example`. A run resets the copy of a key, signs in to it with the key's
+/// accounts and sends its calls, so a key or a bundle that names any other host is
+/// refused, and so is a URL the parser does not take.
 pub fn on_this_machine(url: &str) -> bool {
-    let Some((scheme, _)) = url.split_once("://") else {
+    let Ok(url) = url::Url::parse(url) else {
         return false;
     };
-    let authority = host_of(url);
-    let host = match authority.strip_prefix('[') {
-        Some(bracketed) => bracketed.split_once(']').map_or("", |(host, _)| host),
-        None => authority
-            .rsplit_once(':')
-            .map_or(authority, |(host, _)| host),
-    };
-    matches!(scheme, "http" | "https")
-        && (host == "localhost"
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback()))
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && match url.host() {
+            Some(url::Host::Domain(host)) => host == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+            Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+            None => false,
+        }
 }
 
 /// Parse a copy's answer key.
@@ -306,8 +306,15 @@ pub fn load(text: &str) -> Result<Truth, String> {
     serde_json::from_str(text).map_err(|error| format!("ground truth is not readable: {error}"))
 }
 
-/// Make sure a truth file is usable: no empty group, no weakness nothing can match.
+/// Make sure a truth file is usable: on this machine, no empty group, no weakness
+/// nothing can match.
 pub fn check(truth: &Truth) -> Result<(), String> {
+    if !on_this_machine(&truth.url) {
+        return Err(format!(
+            "the ground truth names {}, which is not on this machine. A run scans it and sends its calls, so it only runs against 127.0.0.1 or localhost",
+            truth.url
+        ));
+    }
     for vuln in &truth.vulns {
         if vuln.any.iter().any(Vec::is_empty) {
             return Err(format!(
@@ -456,7 +463,7 @@ mod tests {
     #[test]
     fn an_empty_match_group_is_rejected_because_nothing_could_match() {
         let bad = Truth {
-            url: String::new(),
+            url: "http://127.0.0.1:8780/".to_owned(),
             server: None,
             vulns: vec![vuln(&[], &[&[]])],
         };
@@ -464,7 +471,7 @@ mod tests {
         assert!(
             check(&Truth {
                 vulns: vec![],
-                url: String::new(),
+                url: "http://127.0.0.1:8780/".to_owned(),
                 server: None
             })
             .is_ok()
@@ -605,7 +612,9 @@ mod tests {
             "http://127.0.0.1:8200/",
             "http://localhost:8200/a",
             "http://[::1]:8200/",
-            "http://127.0.0.2/",
+            // The URL parser reads both as this machine, and so does the app.
+            "http://LOCALHOST:8200/",
+            "http://127.0.0.1.:8200/",
         ] {
             assert!(api_check(&at(url)).is_ok(), "{url}");
         }
@@ -615,10 +624,33 @@ mod tests {
             "http://localhost.example:8200/",
             "http://user@shop.example/",
             "http://10.0.0.1:8200/",
+            // The app reads `\\` as `/`, so this host is evil.example.
+            "http://evil.example\\@127.0.0.1:8200/",
+            "http://127.0.0.1:8200.evil.example/",
+            "http://[::1]evil.example/",
+            "http://user@127.0.0.1:8200/",
+            "http://user:pass@localhost:8200/",
+            "http://localhost.:8200/",
+            "http://0.0.0.0:8200/",
+            "http://127.0.0.2:8200/",
+            "ftp://127.0.0.1/",
+            "127.0.0.1:8200",
         ] {
             let refused = api_check(&at(url)).expect_err(url);
             assert!(refused.contains("not on this machine"), "{url}: {refused}");
         }
+    }
+
+    #[test]
+    fn a_ground_truth_that_points_off_this_machine_is_refused() {
+        let at = |url: &str| Truth {
+            url: url.to_owned(),
+            server: None,
+            vulns: Vec::new(),
+        };
+        assert!(check(&at("http://127.0.0.1:8780/")).is_ok());
+        let refused = check(&at("http://evil.example\\@127.0.0.1:8780/")).expect_err("refused");
+        assert!(refused.contains("not on this machine"), "{refused}");
     }
 
     #[test]
