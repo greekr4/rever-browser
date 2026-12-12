@@ -609,9 +609,9 @@ impl Engine {
     }
 
     /// Paint the tab, or stop: a page nobody looks at keeps no animations running,
-    /// lets WebRender drop what it drew and gives its surfaces back (71MB a tab on a 2x
-    /// screen). The page itself stays as it is, at the size it had. No frame can be
-    /// read from it until it is painted again.
+    /// lets WebRender drop what it drew and gives its surfaces back (54MB measured for
+    /// a tab of 2040x1492 pixels). The page itself stays as it is, at the size it had.
+    /// No frame can be read from it until it is painted again.
     pub fn set_painting(&self, id: TabId, paint: bool) {
         let Some(page) = self.page(id) else {
             return;

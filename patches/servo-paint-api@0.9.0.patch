@@ -1,6 +1,6 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/rendering_context.rs b/rendering_context.rs
 --- a/rendering_context.rs	2006-07-24 10:21:28
-+++ b/rendering_context.rs	2026-12-12 13:14:56
++++ b/rendering_context.rs	2026-12-12 13:47:58
 @@ -19,7 +19,7 @@
  use log::{debug, trace, warn};
  use raw_window_handle::{DisplayHandle, WindowHandle};
@@ -54,7 +54,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +
 +    /// rever patch: give the surfaces back while nobody looks at what is drawn here. A
 +    /// surface is a color and a depth buffer of the whole page area, and the swap chain
-+    /// holds two: 71MB for a tab on a 2x screen. One of 1x1 stays to draw in.
++    /// holds two: 54MB measured for a tab of 2040x1492 pixels. One of 1x1 stays to draw in.
 +    /// [`RenderingContext::size`] still answers the real size, so the page keeps its
 +    /// layout. Surfaces handed out by [`SoftwareRenderingContext::take_presented`] must
 +    /// be given back first.
