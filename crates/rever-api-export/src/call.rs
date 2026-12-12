@@ -496,13 +496,36 @@ impl Runner {
 /// The flag values of a tool call's `arguments`. A string, a number and a bool keep
 /// their text; anything else is refused.
 pub fn flags(arguments: &Map<String, Value>) -> Result<Record<String>, CallError> {
+    flags_for(arguments, None)
+}
+
+/// Only JSON body fields declared as objects or arrays accept structured input.
+pub(crate) fn flags_for(
+    arguments: &Map<String, Value>,
+    endpoint: Option<&ApiEndpoint>,
+) -> Result<Record<String>, CallError> {
     arguments
         .iter()
         .map(|(name, value)| {
-            let text = match value {
-                Value::String(text) => text.clone(),
-                Value::Number(number) => number.to_string(),
-                Value::Bool(flag) => flag.to_string(),
+            let kind = endpoint.and_then(|endpoint| {
+                let param = endpoint.command.body.as_ref()?.json.as_ref()?.get(name)?;
+                Some(JsonType::of(
+                    endpoint.json_types.get(name).copied(),
+                    param.kind,
+                ))
+            });
+            let text = match (kind, value) {
+                (Some(JsonType::Object), Value::Object(_))
+                | (Some(JsonType::Array), Value::Array(_)) => value.to_string(),
+                (Some(kind @ (JsonType::Object | JsonType::Array)), _) => {
+                    return Err(CallError::Refused(format!(
+                        "{name} must have JSON type {}.",
+                        kind.schema_type()
+                    )));
+                }
+                (_, Value::String(text)) => text.clone(),
+                (_, Value::Number(number)) => number.to_string(),
+                (_, Value::Bool(flag)) => flag.to_string(),
                 _ => return Err(CallError::NotScalar(name.clone())),
             };
             Ok((name.clone(), text))
@@ -731,6 +754,19 @@ fn json_body(endpoint: &ApiEndpoint, flags: &Record<String>) -> Result<Option<St
 fn json_value(kind: JsonType, name: &str, text: &str) -> Result<Value, CallError> {
     match kind {
         JsonType::String => Ok(Value::String(text.to_owned())),
+        JsonType::Array | JsonType::Object => serde_json::from_str(text)
+            .ok()
+            .filter(if kind == JsonType::Object {
+                Value::is_object
+            } else {
+                Value::is_array
+            })
+            .ok_or_else(|| {
+                CallError::Refused(format!(
+                    "{name} must have JSON type {}.",
+                    kind.schema_type()
+                ))
+            }),
         JsonType::Number => serde_json::from_str(text)
             .ok()
             .filter(Value::is_number)
@@ -1828,6 +1864,28 @@ mod tests {
                 failure(error),
                 "unknown command \"nope\". The bundle has get-api-product-id0 post-api-items."
             );
+        }
+
+        #[test]
+        fn nested_json_arguments_follow_the_declared_body_types() {
+            let mut bundle = fixture();
+            let endpoint = &mut bundle.endpoints[1];
+            let body = endpoint.command.body.as_mut().expect("body");
+            let fields = body.json.as_mut().expect("JSON");
+            fields.get_mut("title").expect("title").kind = CliParamKind::Object;
+            endpoint.json_types.insert("done".into(), JsonType::Array);
+            let input = json!({"title":{"a":[1,true]},"done":[{"b":3}]});
+            let flags =
+                flags_for(input.as_object().expect("object"), Some(endpoint)).expect("flags");
+            let body = json_body(endpoint, &flags)
+                .expect("valid body")
+                .expect("body");
+            assert_eq!(serde_json::from_str::<Value>(&body).expect("JSON"), input);
+            assert!(json_body(endpoint, &values(&[("title", "[]")])).is_err());
+            assert!(json_body(endpoint, &values(&[("done", "invalid")])).is_err());
+            for wrong in [json!({"title":[]}), json!({"done":{}}), json!({"id0":[]})] {
+                assert!(flags_for(wrong.as_object().expect("object"), Some(endpoint)).is_err());
+            }
         }
 
         #[test]

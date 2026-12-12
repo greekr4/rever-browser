@@ -46,6 +46,8 @@ pub enum CliParamKind {
     String,
     Int,
     Bool,
+    Object,
+    Array,
 }
 
 impl fmt::Display for CliParamKind {
@@ -54,6 +56,8 @@ impl fmt::Display for CliParamKind {
             Self::String => "string",
             Self::Int => "int",
             Self::Bool => "bool",
+            Self::Object => "object",
+            Self::Array => "array",
         })
     }
 }
@@ -500,11 +504,13 @@ fn json_object(text: &str) -> Option<Record<Box<RawValue>>> {
 }
 
 /// The kind of a JSON body field: the type the capture held, whatever its text reads
-/// as. A quoted `"7"` is a string and every JSON number is an int flag. A null, an
-/// object or an array is a string flag, as its empty text always was.
+/// as. A quoted `"7"` is a string and every JSON number is an int flag. A null
+/// keeps the default string kind.
 fn json_kind(raw: &RawValue) -> CliParamKind {
     match raw.get().as_bytes().first() {
         Some(b't' | b'f') => CliParamKind::Bool,
+        Some(b'{') => CliParamKind::Object,
+        Some(b'[') => CliParamKind::Array,
         Some(b'-' | b'0'..=b'9') => CliParamKind::Int,
         _ => CliParamKind::String,
     }
@@ -1484,8 +1490,11 @@ pub fn export_curl(data: &CliData) -> String {
             let pairs: Vec<String> = json
                 .iter()
                 .map(|(name, param)| match param.kind {
-                    // Without quotes the flag has to hold a number or a bool.
-                    CliParamKind::Int | CliParamKind::Bool => format!("\"{name}\":${name}"),
+                    // Non-string fields take a complete JSON value.
+                    CliParamKind::Int
+                    | CliParamKind::Bool
+                    | CliParamKind::Array
+                    | CliParamKind::Object => format!("\"{name}\":${name}"),
                     CliParamKind::String => format!("\"{name}\":\"${name}\""),
                 })
                 .collect();
@@ -1566,6 +1575,14 @@ fn set_pair(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
 fn json_field(kind: CliParamKind, text: &str) -> Value {
     match kind {
         CliParamKind::String => Value::String(text.to_owned()),
+        CliParamKind::Object | CliParamKind::Array => serde_json::from_str(text)
+            .ok()
+            .filter(if kind == CliParamKind::Object {
+                Value::is_object
+            } else {
+                Value::is_array
+            })
+            .unwrap_or_else(|| Value::String(text.to_owned())),
         CliParamKind::Bool => match text {
             "true" => Value::Bool(true),
             "false" => Value::Bool(false),
@@ -1580,8 +1597,7 @@ fn json_field(kind: CliParamKind, text: &str) -> Value {
 }
 
 /// Err is `missing <flag>`, or the message of the error the TypeScript throws
-/// when the base URL does not parse. A JSON body holds an int or bool flag as
-/// a number or a bool, and every other flag as a string.
+/// when the base URL does not parse. JSON fields follow their captured types.
 pub fn build_cli_request(
     base_url: &str,
     command: &CliCommand,
@@ -3221,7 +3237,7 @@ mod tests {
         assert_eq!(kind(json, "t"), Some(CliParamKind::Bool));
         assert_eq!(kind(json, "st"), Some(CliParamKind::String));
         assert_eq!(kind(json, "nul"), Some(CliParamKind::String));
-        assert_eq!(kind(json, "o"), Some(CliParamKind::String));
+        assert_eq!(kind(json, "o"), Some(CliParamKind::Object));
         assert!(json.values().all(|param| !param.required));
     }
 
@@ -3872,8 +3888,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn nested_values_of_a_captured_json_body_are_string_flags() {
-        // The compiler keeps a scalar only, so an array or an object goes out as text.
+    fn nested_json_flags_keep_their_captured_shape() {
         let data = compile(&[post(
             "p",
             "https://shop.example/api/items",
@@ -3891,7 +3906,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
         .expect("builds");
         assert_eq!(
             built.body.as_deref(),
-            Some(r#"{"tags":"[\"a\",\"b\"]","meta":"{\"x\":1}","qty":3}"#)
+            Some(r#"{"tags":["a","b"],"meta":{"x":1},"qty":3}"#)
         );
     }
 

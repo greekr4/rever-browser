@@ -62,6 +62,8 @@ pub enum JsonType {
     String,
     Number,
     Bool,
+    Object,
+    Array,
 }
 
 impl JsonType {
@@ -71,6 +73,8 @@ impl JsonType {
             Self::String => "string",
             Self::Number => "number",
             Self::Bool => "boolean",
+            Self::Object => "object",
+            Self::Array => "array",
         }
     }
 
@@ -81,6 +85,8 @@ impl JsonType {
             CliParamKind::String => Self::String,
             CliParamKind::Int => Self::Number,
             CliParamKind::Bool => Self::Bool,
+            CliParamKind::Object => Self::Object,
+            CliParamKind::Array => Self::Array,
         })
     }
 }
@@ -1142,6 +1148,33 @@ mod tests {
                     Auth::default(),
                 )
             );
+        }
+
+        #[test]
+        fn nested_json_types_reach_the_tool_schema_without_captured_values() {
+            let mut shelf = Shelf::default();
+            shelf.ingest(
+                &[CapturedCall {
+                    request_id: "1".to_owned(),
+                    method: "POST".to_owned(),
+                    url: "https://a.test/orders".to_owned(),
+                    resource_type: Some("XHR".to_owned()),
+                    status: Some(200),
+                    request_post_data: Some(
+                        r#"{"tags":["private"],"details":{"hidden":1},"label":"[]"}"#.to_owned(),
+                    ),
+                    ..CapturedCall::default()
+                }],
+                1000,
+            );
+            let bundle = ApiBundle::from_site(&shelf.sites()[0], &Record::new());
+            let encoded = serde_json::to_string(&bundle).expect("bundle");
+            assert!(!encoded.contains("private") && !encoded.contains("hidden"));
+            let loaded = ApiBundle::from_json(&encoded).expect("loads");
+            let schema = input_schema_of(&loaded.endpoints[0]);
+            assert_eq!(schema["properties"]["tags"]["type"], "array");
+            assert_eq!(schema["properties"]["details"]["type"], "object");
+            assert_eq!(schema["properties"]["label"]["type"], "string");
         }
 
         #[test]

@@ -22,7 +22,7 @@ use rmcp::{
 use rever_cli_spec::cli_spec::describe_cli;
 
 use crate::bundle::{ApiBundle, ToolSpec};
-use crate::call::{Credentials, Runner, Transport, flags};
+use crate::call::{Credentials, Runner, Transport, flags_for};
 use crate::folder::cli_data;
 
 /// The one resource: the whole API as Markdown, which an agent reads once.
@@ -145,7 +145,12 @@ impl ServerHandler for ApiServer {
             ));
         };
         let endpoint = &self.runner.bundle().endpoints[tool.endpoint];
-        let called = match request.arguments.as_ref().map(flags).transpose() {
+        let called = match request
+            .arguments
+            .as_ref()
+            .map(|args| flags_for(args, Some(endpoint)))
+            .transpose()
+        {
             Err(error) => Err(error),
             Ok(arguments) => {
                 self.runner
