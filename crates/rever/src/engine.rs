@@ -1185,6 +1185,7 @@ mod tests {
     #[test]
     fn page_cursor_and_entry_animation_reach_the_window() {
         let mut page = Headless::new();
+        a_tab_that_is_not_painted_keeps_its_page_and_paints_again(&mut page);
         cursor_none_is_reported(&mut page);
         animation_behind_a_slow_stylesheet_starts_at_its_first_keyframe(&mut page);
     }
@@ -1248,6 +1249,52 @@ mod tests {
                 "getComputedStyle(document.getElementById('anim')).backgroundColor + ' ' + window.ev"
             ),
             r#"Ok(String("rgb(31, 111, 58) animationstart,animationend"))"#
+        );
+    }
+
+    fn a_tab_that_is_not_painted_keeps_its_page_and_paints_again(page: &mut Headless) {
+        const PURPLE: [u8; 4] = [61, 47, 92, 255];
+        let viewport = |page: &mut Headless| page.evaluate("innerWidth + 'x' + innerHeight");
+        page.open(
+            "<!doctype html><body style='margin:0'>\
+            <div style='width:100vw;height:100vh;background:#3d2f5c'></div>",
+        );
+        let painted = |page: &Headless| page.shown_pixel(390, 290) == Some(PURPLE);
+        assert!(page.spin(painted), "the box was never shown");
+
+        page.engine.set_painting(page.tab, false);
+        // Nothing to read: the surfaces went back, and reading would make them again.
+        assert!(page.engine.frame(page.tab).is_none());
+        assert!(page.engine.frame_bgra(page.tab).is_none());
+        #[cfg(target_os = "macos")]
+        assert!(page.engine.frame_surface(page.tab).is_none());
+        // The page is alive and as large as it was: only the surfaces shrank.
+        assert_eq!(viewport(page), r#"Ok(String("400x300"))"#);
+
+        // The window is resized while the tab is behind another.
+        page.engine.resize(page.tab, PhysicalSize::new(500, 200));
+        assert_eq!(
+            page.engine.size(page.tab),
+            Some(PhysicalSize::new(500, 200))
+        );
+        let resized = (0..100).any(|_| viewport(page) == r#"Ok(String("500x200"))"#);
+        assert!(
+            resized,
+            "the page did not follow the resize: {}",
+            viewport(page)
+        );
+
+        page.shown = None;
+        page.engine.set_painting(page.tab, true);
+        let painted_again = |page: &Headless| {
+            page.shown.as_ref().is_some_and(|image| {
+                image.dimensions() == (500, 200) && image.get_pixel(490, 190).0 == PURPLE
+            })
+        };
+        assert!(
+            page.spin(painted_again),
+            "no frame of the new size after painting again: {:?}",
+            page.shown.as_ref().map(|image| image.dimensions())
         );
     }
 
