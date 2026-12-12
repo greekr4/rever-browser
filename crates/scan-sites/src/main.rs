@@ -14,6 +14,7 @@ mod booking;
 mod feed;
 mod http;
 mod mail;
+mod map;
 mod search;
 mod shop;
 mod site;
@@ -52,6 +53,7 @@ fn copies() -> Vec<Copy> {
         copy::<search::Search>(serve::<search::Search>),
         copy::<mail::Mail>(serve::<mail::Mail>),
         copy::<booking::Booking>(serve::<booking::Booking>),
+        copy::<map::Map>(serve::<map::Map>),
     ]
 }
 
