@@ -587,10 +587,22 @@ fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> Api
         .iter()
         .map(|expected| {
             let method = expected.method.to_ascii_uppercase();
+            // An explicit filename wins over a parameter with the same extension.
+            // Never hide a hit on a danger route.
+            let params = expected.path.matches('{').count();
+            let matches = |path: &str| {
+                crate::truth::endpoint_matches(&expected.path, path)
+                    && (expected.danger
+                        || params == 0
+                        || !truth.endpoints.iter().any(|other| {
+                            other.method.eq_ignore_ascii_case(&method)
+                                && other.path.matches('{').count() < params
+                                && crate::truth::endpoint_matches(&other.path, path)
+                        }))
+            };
             let is_it = |candidate: &str| {
                 candidate.split_once(' ').is_some_and(|(method, path)| {
-                    method == expected.method.to_ascii_uppercase()
-                        && crate::truth::endpoint_matches(&expected.path, path)
+                    method == expected.method.to_ascii_uppercase() && matches(path)
                 })
             };
             let mut listed = false;
@@ -605,8 +617,7 @@ fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> Api
             let first = hits
                 .iter()
                 .filter(|hit| {
-                    hit.method.eq_ignore_ascii_case(&expected.method)
-                        && crate::truth::endpoint_matches(&expected.path, &hit.path)
+                    hit.method.eq_ignore_ascii_case(&expected.method) && matches(&hit.path)
                 })
                 .min_by_key(|hit| on_clock(hit).unwrap_or(i64::MAX));
             // What only the time before the scan called is not the scan's finding.
@@ -3198,6 +3209,28 @@ mod tests {
             crate::server_command("python3 -m http.server", None),
             "python3 -m http.server"
         );
+    }
+
+    #[test]
+    fn a_named_file_does_not_also_score_for_a_parameter_with_the_same_extension() {
+        let truth = crate::truth::api_load(
+            r#"{"url":"http://127.0.0.1:8200/","endpoints":[
+                {"id":"page","method":"GET","path":"/files/{group}/{name}.dat"},
+                {"id":"index","method":"GET","path":"/files/{group}/index.dat"}]}"#,
+        )
+        .expect("answer key");
+        let listed = ["GET /files/a/index.dat".into(), "GET /files/a/y.dat".into()];
+        let hits = [
+            hit(0, "GET", "/files/a/index.dat"),
+            hit(2000, "GET", "/files/a/y.dat"),
+        ];
+        let log = read_run_log(&event("scan_start", 0, json!({})));
+        let first = score(&truth, &listed[..1], &hits[..1], &log);
+        assert_eq!(first.missed, ["page"]);
+        let both = score(&truth, &listed, &hits, &log);
+        assert_eq!(both.found, 2);
+        assert_eq!(both.endpoints[0].called_at, Some(2.0));
+        assert!(both.wrong.is_empty());
     }
 
     #[test]
