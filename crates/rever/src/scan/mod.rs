@@ -788,6 +788,8 @@ pub struct ScanRun {
     started_templates: std::collections::HashSet<String>,
     /// Pages started so far, per template key.
     started_count: std::collections::HashMap<String, usize>,
+    /// Pages where an explore worker finished with at least one action.
+    explored_details: std::collections::HashSet<String>,
     /// Slots whose links the app is reading. Such a slot keeps its page until then.
     collecting: std::collections::HashSet<usize>,
     /// Pages an exploring scan queued so far. It stops at `pages`.
@@ -870,6 +872,7 @@ impl ScanRun {
             awaiting_tab: std::collections::HashSet::new(),
             started_templates: std::collections::HashSet::new(),
             started_count: std::collections::HashMap::new(),
+            explored_details: Default::default(),
             collecting: std::collections::HashSet::new(),
             explore_queued: 0,
             passed: Vec::new(),
@@ -1114,8 +1117,11 @@ impl ScanRun {
     }
 
     /// A numeric suffix can be part of a screen name. Treat it as a record id
-    /// only after two started siblings fetched their ids from the same collection.
+    /// only after two explored siblings fetched their ids from the same collection.
     fn fold_observed_details(&mut self, captured: &[CapturedRequest]) {
+        if self.explored_details.len() < PAGES_PER_TEMPLATE {
+            return;
+        }
         let Ok(target) = url::Url::parse(&self.target) else {
             return;
         };
@@ -1153,9 +1159,9 @@ impl ScanRun {
                 || page.origin() != target.origin()
                 || page.query().is_some()
                 || page.fragment().is_some()
-                || self
-                    .started_count
-                    .contains_key(&format!("-:{}", page.path()))
+                || self.tab_of.contains_key(&job.url)
+                || self.awaiting_tab.contains(&job.url)
+                || self.loading.values().any(|url| url == &job.url)
             {
                 continue;
             }
@@ -1164,9 +1170,7 @@ impl ScanRun {
                     .iter()
                     .filter(|other| {
                         other.trim_end_matches(|c: char| c.is_ascii_digit()) == prefix
-                            && self
-                                .started_count
-                                .contains_key(&format!("-:{parent}/{other}"))
+                            && self.explored_details.contains(&format!("{parent}/{other}"))
                     })
                     .count();
                 if started >= PAGES_PER_TEMPLATE {
@@ -2218,6 +2222,9 @@ impl ScanRun {
                     TabStatus::Failed
                 };
                 self.mark_tile(url, status, turn.outcome.finding_adds);
+                if self.explore && failed.is_none() && turn.actions > 0 {
+                    self.explored_details.insert(path_of(url));
+                }
                 if self.explore
                     && again.is_none()
                     && let Some(&tab) = self.tab_of.get(url)
@@ -3047,10 +3054,11 @@ mod tests {
     }
 
     #[test]
-    fn coded_siblings_need_matching_data_calls_from_two_started_pages() {
+    fn coded_siblings_need_matching_data_calls_from_two_explored_pages() {
         let root = "https://example.test/";
         let mut scan = ScanRun::api_scan(root, 10);
-        scan.set_explore(true, false);
+        scan.set_explore(true, true);
+        assert!(scan.explore);
         let page = |id: &str| format!("{root}items/{id}");
         for id in ["ref-11", "ref-12", "ref-13", "other-14", "details"] {
             scan.queue_page(page(id));
@@ -3061,6 +3069,17 @@ mod tests {
         }
         let first = api_call("a", "GET", "https://example.test/data/ref-11", Some(200));
         let second = api_call("b", "GET", "https://example.test/data/ref-12", Some(200));
+        // A tab can load and then be skipped when another worker claims it.
+        scan.fold_observed_details(&[first.clone(), second.clone()]);
+        assert_eq!(scan.queue.len(), 3);
+        for id in ["ref-11", "ref-12"] {
+            let mut turn = turn_with(None, Instant::now());
+            turn.url = Some(page(id));
+            turn.actions = 1;
+            turn.done = true;
+            scan.pool.push(turn);
+        }
+        scan.reap_pool();
         for other in [
             first.clone(),
             api_call("c", "GET", "https://other.test/data/ref-12", Some(200)),
