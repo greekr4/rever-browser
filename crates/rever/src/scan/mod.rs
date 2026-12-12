@@ -2353,7 +2353,13 @@ impl ScanRun {
             } else if self.explore {
                 let site = scope_key(&self.target).unwrap_or_default();
                 (
-                    explore_prompt(tab.unwrap_or_default(), url, &site, self.explore_tools()),
+                    explore_prompt(
+                        tab.unwrap_or_default(),
+                        url,
+                        &site,
+                        self.explore_tools(),
+                        url == &self.target,
+                    ),
                     Some(short_tag(url)),
                 )
             } else {
@@ -6288,19 +6294,21 @@ mod api_scan_tests {
             assert_eq!(asked.len(), 1);
             assert!(asked[0].starts_with("탭 0 이 이 페이지다(URL http://127.0.0.1:8099/)"));
             assert!(asked[0].contains("DONE <"));
+            assert!(asked[0].contains("첫 화면의 검색"));
+            assert!(!asked[0].contains("공통 메뉴만 남았으면"));
             assert!(!asked[0].contains("finding_add 로 기록"));
         }
 
         #[test]
         fn the_explore_prompt_says_to_pass_over_what_another_worker_pressed() {
-            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS);
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
             assert!(prompt.contains("(worker N pressed"), "{prompt}");
             assert!(prompt.contains("Skipped:"), "{prompt}");
         }
 
         #[test]
         fn the_explore_prompt_prioritizes_controls_unique_to_the_page() {
-            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS);
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
             assert!(prompt.contains("이 페이지에만 있는 동작을 먼저"));
             assert!(prompt.contains("공통 메뉴"));
             assert!(prompt.contains("다른 워커"));
@@ -6308,7 +6316,7 @@ mod api_scan_tests {
 
         #[test]
         fn the_explore_prompt_checks_pagination_before_repeating_rows() {
-            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS);
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
             assert!(prompt.contains("목록과 검색 결과"), "{prompt}");
             assert!(prompt.contains("다음 페이지"), "{prompt}");
             assert!(prompt.contains("반복만 남으면"), "{prompt}");
@@ -6316,7 +6324,7 @@ mod api_scan_tests {
 
         #[test]
         fn the_explore_prompt_lets_a_worker_press_what_was_pressed_on_another_page() {
-            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS);
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
             let line = prompt
                 .lines()
                 .find(|line| line.contains("누르지 말고"))

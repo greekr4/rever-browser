@@ -77,12 +77,17 @@ pub fn worker_prompt(tab: Option<usize>, url: &str, aggressive: bool) -> String 
 /// What an exploring API scan's worker does on its own tab: press what calls the
 /// API and leave the rest to the capture. `site` is the target's scope key and
 /// `tools` the scan's allow list.
-pub fn explore_prompt(tab: usize, url: &str, site: &str, tools: &[&str]) -> String {
+pub fn explore_prompt(tab: usize, url: &str, site: &str, tools: &[&str], initial: bool) -> String {
+    let focus = if initial {
+        "첫 화면의 검색과 목록은 이 탭이 맡는다. 상세로 가기 전에 검색창이 있으면 검색하고 결과도 살핀다."
+    } else {
+        "이 페이지에만 있는 동작을 먼저 살핀다. 다른 워커가 맡은 화면으로 가는 공통 메뉴나 상단 검색을 매번 반복하지 않는다. 내 동작으로 바뀐 화면은 이어서 확인한다. 공통 메뉴만 남았으면 DONE 으로 끝낸다."
+    };
     let tools = tools.join(" ");
     format!(
         "탭 {tab} 이 이 페이지다(URL {url}). 그 탭만 다룬다. 모든 호출에 \"tab\":{tab} 을 넣는다.\n\
 - 목적은 이 페이지가 부르는 API 엔드포인트를 드러내는 것이다. 취약점은 찾지 않는다. finding_add 는 부르지 않는다. 화면이 부른 요청은 캡처에 저절로 남는다.\n\
-- 이 페이지에만 있는 동작을 먼저 살핀다. 다른 워커가 맡은 화면으로 가는 공통 메뉴나 상단 검색을 매번 반복하지 않는다. 본문에 새로 시도할 동작이 없고 공통 메뉴만 남았으면 DONE 으로 끝낸다.\n\
+- {focus}\n\
 - 쓸 수 있는 도구는 이것뿐이다: {tools}. 다른 도구와 Terminal/Bash/셸/curl/wget/ToolSearch 는 거절된다.\n\
 - 순서: browser_snapshot({{\"tab\":{tab}}}) 로 화면을 본다. 아직 누르지 않은 것 중 API 를 부를 만한 것 하나를 고른다(화면 진입 버튼 또는 목록 행 또는 탭 전환 또는 모달 열기 또는 검색 또는 페이지 넘김 또는 폼). browser_click({{\"tab\":{tab},\"ref\":\"rK\"}}) 이나 browser_type({{\"tab\":{tab},\"ref\":\"rK\",\"text\":\"...\",\"submit\":true}}) 로 실행한다. 결과 끝의 triggered requests 를 읽고 새 엔드포인트면 그 근처의 다른 동작(예: 상세의 하위 탭)을 살핀다. 결과에 새 스냅샷이 붙어 오니 browser_snapshot 을 다시 부르지 않는다.\n\
 - 목록과 검색 결과에서는 각각 상세로 떠나기 전에 다음 페이지나 더 보기를 한 번 눌러 추가 요청의 매개변수를 확인한다. 같은 형태의 행은 하나만 열고, 다른 행보다 아직 안 해 본 필터·탭·상세 동작을 먼저 살핀다. 항목 ID만 바뀌는 반복만 남으면 바로 DONE 으로 끝낸다.\n\
