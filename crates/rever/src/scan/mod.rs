@@ -6299,6 +6299,14 @@ mod api_scan_tests {
         }
 
         #[test]
+        fn the_explore_prompt_prioritizes_controls_unique_to_the_page() {
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS);
+            assert!(prompt.contains("이 페이지에만 있는 동작을 먼저"));
+            assert!(prompt.contains("공통 메뉴"));
+            assert!(prompt.contains("다른 워커"));
+        }
+
+        #[test]
         fn the_explore_prompt_checks_pagination_before_repeating_rows() {
             let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS);
             assert!(prompt.contains("목록과 검색 결과"), "{prompt}");
