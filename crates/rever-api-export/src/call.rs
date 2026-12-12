@@ -1089,7 +1089,7 @@ mod tests {
         #[tokio::test]
         async fn a_path_value_cannot_walk_the_sign_in_to_another_path(#[case] given: &str) {
             let mut bundle = signing_in_at("POST", "/api/{tenant}/login", false);
-            let param = bundle.endpoints[0].command.params["id0"].clone();
+            let param = bundle.endpoints[0].command.params["id0"];
             bundle.endpoints[1]
                 .command
                 .params
