@@ -1283,6 +1283,7 @@ mod tests {
                 let read = stream.read(&mut request).unwrap_or(0);
                 let body = if request[..read].starts_with(b"GET /set ") {
                     "<!doctype html><script>sessionStorage.setItem('signin', 'start tab');\
+                    sessionStorage.setItem('blob', 'x'.repeat(400000));\
                     window.first = 'set';</script>"
                 } else {
                     "<!doctype html><script>\
@@ -1313,15 +1314,46 @@ mod tests {
         read
     }
 
+    /// The bytes Servo holds as session storage, for all tabs together.
+    fn session_storage_bytes(page: &mut Headless) -> usize {
+        use servo::profile_traits::mem::MemoryReportResult;
+        let answer = Arc::new(Mutex::new(None));
+        let slot = answer.clone();
+        let answered = servo_base::generic_channel::GenericCallback::new(
+            move |result: Result<MemoryReportResult, _>| {
+                let Ok(result) = result else { return };
+                let bytes = result
+                    .results
+                    .into_iter()
+                    .flat_map(|process| process.reports)
+                    .filter(|report| report.path == ["storage", "session"])
+                    .map(|report| report.size)
+                    .sum();
+                *slot.lock().unwrap() = Some(bytes);
+            },
+        )
+        .unwrap();
+        page.engine.servo.create_memory_report(answered);
+        assert!(
+            page.spin(|_| answer.lock().unwrap().is_some()),
+            "no memory report"
+        );
+        answer.lock().unwrap().take().unwrap()
+    }
+
     /// The tab a scan opens: it has the entries of the tab it was given when its first
-    /// script runs. A tab opened as any other has none of them.
+    /// script runs, and they are let go when it closes. A tab opened as any other has
+    /// none of them.
     fn a_tab_opened_with_the_session_of_another_starts_with_its_entries(page: &mut Headless) {
+        const BLOB: usize = 400_000;
         let site = session_site();
         let size = PhysicalSize::new(400, 300);
         let url = |path: &str| Url::parse(&format!("{site}{path}")).unwrap();
         let start = page.engine.open(url("/set"), size).unwrap();
         page.tab = start;
         assert_eq!(first_read(page), r#"Ok(String("set"))"#);
+        let alone = session_storage_bytes(page);
+        assert!(alone >= BLOB, "the start tab holds {alone} bytes");
 
         page.tab = page.engine.open(url("/read"), size).unwrap();
         assert_eq!(first_read(page), r#"Ok(String("null"))"#, "an ordinary tab");
@@ -1336,12 +1368,29 @@ mod tests {
             r#"Ok(String("start tab"))"#,
             "a tab opened with the start tab's session storage"
         );
+        let copied = session_storage_bytes(page);
+        assert!(
+            copied >= alone + BLOB,
+            "the copy holds {copied} bytes, the start tab alone {alone}"
+        );
         // The start tab keeps its own: the copy is not a move.
         page.engine.close(page.tab);
         page.tab = start;
         assert_eq!(
             page.evaluate("sessionStorage.getItem('signin')"),
             r#"Ok(String("start tab"))"#
+        );
+        let mut left = copied;
+        for _ in 0..50 {
+            left = session_storage_bytes(page);
+            if left < alone + BLOB / 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            left < alone + BLOB / 2,
+            "a closed tab's copy is still held: {left} bytes, the start tab alone {alone}"
         );
         page.engine.close(start);
     }
