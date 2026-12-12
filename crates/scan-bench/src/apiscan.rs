@@ -1260,14 +1260,48 @@ fn scan(
 /// What the capture holds after the scan, for the export check: a HAR without
 /// bodies, as the `har_export` tool prints it.
 fn capture(root: &Path, user_data: &Path) -> Option<String> {
-    revb(
-        root,
-        user_data,
-        "har_export",
-        &json!({ "includeBodies": false, "limit": 2000 }),
-    )
-    .ok()
-    .filter(|har| har.contains("\"log\""))
+    capture_pages(|args| revb(root, user_data, "har_export", args).ok())
+}
+
+fn capture_pages(mut fetch: impl FnMut(&Value) -> Option<String>) -> Option<String> {
+    let mut args = json!({ "includeBodies": false, "limit": 2000 });
+    let first = fetch(&args)?;
+    let mut har: Value = serde_json::from_str(&first).ok()?;
+    har["log"]["entries"].as_array()?;
+    if har["log"]["_truncated"] != true {
+        return Some(first);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let log = har.get_mut("log")?.as_object_mut()?;
+    let mut entries = log.remove("entries")?;
+    let mut page = Value::Object(log.clone());
+    while page["_truncated"] == true {
+        // har_export returns newest first. The id distinguishes requests that
+        // started in the same millisecond, including those at a page boundary.
+        let before = page["_nextBefore"].as_u64()?;
+        let id = page["_nextBeforeId"].as_str()?;
+        if !seen.insert((before, id.to_owned())) {
+            return None;
+        }
+        args["before"] = json!(before);
+        args["beforeId"] = json!(id);
+        let mut next: Value = serde_json::from_str(&fetch(&args)?).ok()?;
+        page = next.get_mut("log")?.take();
+        entries
+            .as_array_mut()?
+            .append(page.get_mut("entries")?.as_array_mut()?);
+    }
+    for key in [
+        "_truncated",
+        "_droppedEntries",
+        "_nextBefore",
+        "_nextBeforeId",
+        "_continuationHint",
+    ] {
+        log.remove(key);
+    }
+    log.insert("entries".into(), entries);
+    Some(har.to_string())
 }
 
 /// Where the app writes an API scan's HTML report: `apiscan-<host>-<day>.html` in the
@@ -2486,6 +2520,46 @@ mod tests {
         assert_eq!(hostname("api.shop.test"), "api.shop.test");
         assert_eq!(hostname("user@api.shop.test:443"), "api.shop.test");
         assert_eq!(hostname(""), "");
+    }
+
+    #[test]
+    fn capture_pages_follows_the_cursor_across_equal_timestamps() {
+        let mut pages = [
+            json!({"log":{"version":"1.2","entries":[3],"_truncated":true,
+                "_nextBefore":10,"_nextBeforeId":"c","_droppedEntries":2,"_continuationHint":"more"}}),
+            json!({"log":{"entries":[2],"_truncated":true,"_nextBefore":10,"_nextBeforeId":"b"}}),
+            json!({"log":{"entries":[1]}}),
+        ].into_iter();
+        let mut calls = Vec::new();
+        let har = capture_pages(|args| {
+            calls.push(args.clone());
+            pages.next().map(|page| page.to_string())
+        })
+        .expect("a complete capture");
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[1],
+            json!({"includeBodies":false,"limit":2000,"before":10,"beforeId":"c"})
+        );
+        assert_eq!(calls[2]["beforeId"], "b");
+        assert_eq!(
+            serde_json::from_str::<Value>(&har).expect("HAR"),
+            json!({"log":{"version":"1.2","entries":[3,2,1]}})
+        );
+    }
+
+    #[test]
+    fn capture_pages_never_saves_an_incomplete_or_repeated_page() {
+        let page = json!({"log":{"entries":[3],"_truncated":true,
+            "_nextBefore":10,"_nextBeforeId":"c"}})
+        .to_string();
+        let mut pages = [page.clone(), page].into_iter();
+        assert!(capture_pages(|_| pages.next()).is_none());
+        assert_eq!(pages.len(), 0);
+        assert!(
+            capture_pages(|_| Some(r#"{"log":{"_truncated":true,"entries":[1]}}"#.into()))
+                .is_none()
+        );
     }
 
     #[test]
