@@ -1,3 +1,20 @@
+--- a/painter.rs	2006-07-24 10:21:28
++++ b/painter.rs	2026-12-12 22:29:07
+@@ -261,6 +261,14 @@
+                 render_backend_hooks: Some(Box::new(BoostWebRenderThread)),
+                 scene_builder_hooks: Some(Box::new(BoostWebRenderThread)),
+                 shared_font_namespace: Some(painter_id.into()),
++                // rever patch: every WebRender puts a 1x1 fallback image into this atlas on
++                // its first frame, so each tab held a whole 2048x2048 texture (16MB) for
++                // one pixel. At 512 the texture is 1MB. Items wider or taller than half
++                // the atlas get a texture of their own size.
++                texture_cache_config: webrender::TextureCacheConfig {
++                    color8_linear_texture_size: 512,
++                    ..webrender::TextureCacheConfig::DEFAULT
++                },
+                 ..Default::default()
+             },
+             None,
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/webview_renderer.rs b/webview_renderer.rs
 --- a/webview_renderer.rs	2006-07-24 10:21:28
 +++ b/webview_renderer.rs	2026-12-11 10:32:15
