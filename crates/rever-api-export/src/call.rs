@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::bundle::{
-    ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError, SignInCall, walks,
+    ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError, SignInCall, is_sign_in_path, walks,
 };
 
 /// How long one request may take.
@@ -313,7 +313,8 @@ impl Runner {
                 .keys()
                 .filter_map(|name| flags.get(name))
                 .all(|value| !walks(value));
-        if !signs_in && run_gate(command.effect, self.bundle.writes).is_some() {
+        let gated = run_gate(command.effect, self.bundle.writes).is_some();
+        if !signs_in && gated {
             return Err(CallError::WritesDisabled);
         }
         let known = command_flag_names(command);
@@ -330,6 +331,11 @@ impl Runner {
         // A path edited by hand must not send the sign-in to another host.
         if !same_origin(&built.url, &self.bundle.base_url) {
             return Err(CallError::OutsideOrigin(built.url));
+        }
+        // The exception holds for the path the request goes to: the path of the URL
+        // as it is sent, without its query and its fragment.
+        if gated && !Url::parse(&built.url).is_ok_and(|url| is_sign_in_path(url.path())) {
+            return Err(CallError::WritesDisabled);
         }
         // The request builder types a JSON field off its text. The body is made
         // here instead, at the type the capture held.
@@ -1051,6 +1057,8 @@ mod tests {
         #[case::an_encoded_dot_segment("POST", "/admin/%2E%2E/login")]
         #[case::an_encoded_slash("POST", "/admin%2Fdelete/login")]
         #[case::an_encoded_backslash("POST", "/admin%5cdelete/login")]
+        #[case::a_login_after_a_fragment("POST", "/api/items#/login")]
+        #[case::a_login_after_a_query("POST", "/api/items?/login")]
         #[tokio::test]
         async fn any_other_sign_in_follows_writes(#[case] method: &str, #[case] path: &str) {
             let site = Site::new(200, LOGIN_ANSWER);

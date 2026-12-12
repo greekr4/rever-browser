@@ -183,8 +183,12 @@ impl SignInCall {
 
 /// Whether `path` signs in: its last segment is `login` or `signin`, read without
 /// its `-` and `_`, so `/api/log-in/` and `/sign_in` count too. A path with a
-/// segment that could take a request to another path never does (see [`walks`]).
-fn is_sign_in_path(path: &str) -> bool {
+/// query or a fragment, or with a segment that could take a request to another path
+/// (see [`walks`]), never does.
+pub(crate) fn is_sign_in_path(path: &str) -> bool {
+    if path.contains(['?', '#']) {
+        return false;
+    }
     let path = path.strip_suffix('/').unwrap_or(path);
     let segments: Vec<&str> = path.split('/').collect();
     !segments.iter().any(|segment| walks(segment))
