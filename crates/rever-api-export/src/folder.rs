@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rever_cli_spec::cli_spec::{CliData, Record, command_flag_names, export_curl};
+use rever_cli_spec::cli_spec::{CliData, Record, command_flag_names, export_curl, single_quoted};
 use rever_cli_spec::shelf::ShelfSite;
 use rever_core::time::to_iso_string;
 use serde::Serialize;
@@ -283,11 +283,12 @@ pub(crate) fn cli_data(bundle: &ApiBundle) -> CliData {
 /// things the export cannot say for itself.
 fn curl_script(bundle: &ApiBundle) -> String {
     format!(
-        "BASE=\"{}\"\nUA=\"{UA}\"\n\
+        "BASE={}\nUA=\"{UA}\"\n\
          # No sign-in is in this script or in api.json. README.md says where a sign-in goes.\n\
          # Copy one command at a time. Do not run the file whole: it lists the write endpoints too.\n\
          {}\n",
-        bundle.base_url,
+        // `api.json` may be edited by hand: the base is one word whatever it holds.
+        single_quoted(&bundle.base_url),
         export_curl(&cli_data(bundle)),
     )
 }
@@ -719,7 +720,7 @@ mod tests {
             assert_eq!(
                 lines[..4],
                 [
-                    "BASE=\"https://a.test\"",
+                    "BASE='https://a.test'",
                     "UA=\"rever-api\"",
                     "# No sign-in is in this script or in api.json. README.md says where a sign-in goes.",
                     "# Copy one command at a time. Do not run the file whole: it lists the write endpoints too.",
@@ -739,6 +740,62 @@ mod tests {
                 ),
                 (true, true)
             );
+        }
+
+        #[test]
+        fn curl_script_runs_no_command_that_a_captured_name_holds() {
+            let mut shelf = Shelf::default();
+            let hostile = CapturedCall {
+                request_headers: Some(
+                    [("x-a';touch pwned-header;'".to_owned(), "1".to_owned())]
+                        .into_iter()
+                        .collect(),
+                ),
+                request_post_data: Some(
+                    r#"{"a'$(touch pwned-quote)'b":"1","c$(touch pwned-dollar)":"2","d`touch pwned-tick`":"3"}"#
+                        .to_owned(),
+                ),
+                ..call(
+                    "1",
+                    "POST",
+                    "https://a.test/items?e$(touch%20pwned-query)=1",
+                )
+            };
+            shelf.ingest(&[hostile], 1_000);
+            let site = &shelf.sites()[0];
+            let captured = export(site, Path::new(ROOT)).files.api_curl_sh;
+            assert!(captured.contains("touch pwned-dollar"), "{captured}");
+            // A bundle edited by hand: its base and its method are any text.
+            let mut edited = ApiBundle::from_site(site, &Record::new());
+            edited.base_url =
+                "https://a.test/\"$(touch pwned-base)'$(touch pwned-base2)'".to_owned();
+            edited.endpoints[0].command.method = "POST;touch pwned-method;".to_owned();
+            let edited = curl_script(&edited);
+
+            for script in [captured, edited] {
+                let scratch = Scratch::new("curl");
+                std::fs::write(scratch.path().join(API_CURL_SH), &script).expect("writes");
+
+                // A `curl` of the shell's own stands in for the real one: nothing is sent.
+                let ran = std::process::Command::new("sh")
+                    .args(["-c", "curl() { :; }; . ./api.curl.sh"])
+                    .current_dir(scratch.path())
+                    .status()
+                    .expect("sh runs");
+
+                assert!(ran.success(), "{script}");
+                let made: Vec<String> = std::fs::read_dir(scratch.path())
+                    .expect("reads the folder")
+                    .map(|entry| {
+                        entry
+                            .expect("an entry")
+                            .file_name()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect();
+                assert_eq!(made, [API_CURL_SH], "{script}");
+            }
         }
 
         #[test]
