@@ -28,7 +28,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    App, Scan, Server, USAGE_API, USAGE_EXPORT, git_head, grouped, logs, revb, session_stats,
+    ApiCopy, App, Scan, USAGE_API, USAGE_EXPORT, git_head, grouped, logs, revb, session_stats,
 };
 
 const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
@@ -142,30 +142,6 @@ fn by_how(endpoints: &[EndpointScore]) -> std::collections::BTreeMap<String, ByH
         count.found += usize::from(endpoint.found);
     }
     split
-}
-
-/// Bring a copy back to its first state before a run. The copies of
-/// `test-fixtures/api-scan-sites` answer `POST /__reset` by bringing their data back
-/// and emptying their request log. Whether the copy answered.
-fn reset(url: &str) -> bool {
-    use std::io::{Read, Write};
-    let Some(authority) = crate::truth::host_port(url) else {
-        return false;
-    };
-    let Ok(mut stream) = std::net::TcpStream::connect(authority) else {
-        return false;
-    };
-    let request = format!(
-        "POST /__reset HTTP/1.1\r\nHost: {authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    );
-    if stream.write_all(request.as_bytes()).is_err() {
-        return false;
-    }
-    let mut answer = String::new();
-    if stream.read_to_string(&mut answer).is_err() {
-        return false;
-    }
-    answer.starts_with("HTTP/1.1 2")
 }
 
 /// The fields of a sign in form in a page snapshot, as `browser_snapshot` prints
@@ -1597,13 +1573,12 @@ fn score_run(
         .unwrap_or("no scan_end in the log")
         .to_owned();
     // The CLI's logs carry the input side too. With no session, the scan's own count stands in.
-    let cost = Cost::of(&sessions);
+    let mut cost = Cost::of(&sessions);
     let wait = Wait::of(&sessions);
-    let tokens = if !model_verified {
-        of_end("tokens").max(cost.total)
-    } else {
-        cost.total
-    };
+    if !model_verified {
+        cost.total = cost.total.max(of_end("tokens"));
+    }
+    let tokens = cost.total;
     let time = iso_utc(run.now);
     let build = if options.build.is_empty() {
         build_of(app).map(str::to_owned).unwrap_or_else(git_head)
@@ -1644,7 +1619,7 @@ fn score_run(
             claims_made: log.claims,
             claims_refused: log.refused,
             peak_footprint_mb: scanned.peak_footprint_kb.div_ceil(1024),
-            tokens_per_found: (found > 0).then(|| tokens / found as u64),
+            tokens_per_found: cost.per_found(found),
             cost_usd: options.price.map(|price| price.of(&cost)),
             turns: wait.turns,
             model_wait_secs: wait.model_secs.round() as u64,
@@ -1804,13 +1779,17 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         ));
     }
     let site = site_name(&options.truth);
+    crate::truth::api_origin(&site, &truth.url)?;
     let e2e = e2e_root();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
     let name = format!("{}-{site}", stamp(now));
     let dir = e2e.join("runs").join(&name);
-    fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    for folder in ["runs", "data", "homes"] {
+        fs::create_dir_all(e2e.join(folder)).map_err(|e| e.to_string())?;
+    }
+    crate::fresh_dir(&dir)?;
     let (data, home) = instance_folders(&e2e, &stamp(now), std::process::id());
     if data.join("control.sock").display().to_string().len() > 104 {
         return Err(format!(
@@ -1818,43 +1797,12 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
             data.display()
         ));
     }
-    fs::create_dir_all(&data).map_err(|error| format!("{}: {error}", data.display()))?;
-    let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    if let Err(error) = shadow_home(&real_home, &home) {
-        let _ = fs::remove_dir_all(&data);
-        let _ = fs::remove_dir_all(&home);
-        return Err(error);
-    }
-    let key = options
-        .truth
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    // Two runs may want the same copy. One uses it at a time: its reset would empty the
-    // other's request log, and its calls would land in it.
     let _copy = CopyLock::hold_copy(&e2e, &site, options.timeout)?;
-    // A copy the run starts writes its hit log into the run's data folder, never
-    // into the key's folder. One that stood already writes where the key says.
-    let started_hits = data.join("hits.log");
-    let server = Server::start(
-        &truth.url,
-        truth.server.as_deref(),
-        key,
-        Some(&started_hits),
-    )?;
-    let hits = if server.started() {
-        Some(started_hits)
-    } else {
-        truth.hits.as_deref().map(|hits| key.join(hits))
-    };
-    // The copy starts from its first state with an empty request log. A copy that
-    // resets itself brings its data back and empties the log. Any other one has its
-    // log emptied here.
-    if !reset(&truth.url)
-        && let Some(hits) = &hits
-    {
-        fs::write(hits, "").map_err(|error| format!("{}: {error}", hits.display()))?;
-    }
+    let _data = RunDir::new(&data)?;
+    let _home = RunDir::new(&home)?;
+    fs::create_dir(home.join("Downloads")).map_err(|e| e.to_string())?;
+    let hits = data.join("hits.log");
+    let mut server = ApiCopy::start(&site, &truth.url, &hits)?;
     let binary = if options.app.as_os_str().is_empty() {
         newest_app().ok_or_else(|| {
             format!("{USAGE_API}: no app under ~/.rever-e2e/builds. Build one or pass --app")
@@ -1863,16 +1811,12 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         options.app.clone()
     };
     let launched = SystemTime::now();
-    let mut app = match App::start(&binary, root, &truth.url, &data, &home) {
-        Ok(app) => app,
-        Err(error) => {
-            server.stop();
-            let _ = fs::remove_dir_all(&data);
-            let _ = fs::remove_dir_all(&home);
-            return Err(error);
-        }
-    };
+    let mut app = App::start(&binary, root, &truth.url, &data, &home)?;
     let hidden = hide_window(app.id());
+    if let Err(error) = server.running() {
+        app.stop();
+        return Err(error);
+    }
     let mut earlier = Vec::new();
     let scanned = scan(options, root, &truth.url, &data, &mut app, &mut earlier);
     // The scan's log ends after its last line on stderr.
@@ -1884,8 +1828,8 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         .map(|har| har.to_string());
     let stderr = app.stderr();
     app.stop();
-    server.stop();
-    let outcome = score_run(
+    drop(server);
+    score_run(
         options,
         &RunFolder {
             name: &name,
@@ -1898,17 +1842,14 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
             now,
             hidden,
             truth: &truth,
-            hits: hits.as_deref(),
+            hits: Some(&hits),
             key_text: &text,
             capture: capture.as_deref(),
         },
         scanned,
         &stderr,
         &binary,
-    );
-    let _ = fs::remove_dir_all(&data);
-    let _ = fs::remove_dir_all(&home);
-    outcome
+    )
 }
 
 /// The data folder and the home of the test instance of one run, named for the run's
@@ -1920,45 +1861,20 @@ fn instance_folders(e2e: &Path, stamp: &str, pid: u32) -> (PathBuf, PathBuf) {
     (e2e.join("data").join(&name), e2e.join("homes").join(name))
 }
 
-/// What the test instance's home links to the real one: what the app and the agent
-/// command lines it starts read. Their sign-in (`.claude`, `.claude.json`, `.codex`,
-/// `.grok`, the login keychain under `Library`), their settings (`.config`) and the
-/// folders the app looks for them in (`.local`, `.cargo`, `.bun`, `.volta`, `.nvm`,
-/// `.npm`). A write through a link reaches the real folder: an agent's session log
-/// lands in the real `~/.claude/projects`. Nothing else of the home is linked, and the
-/// program's own `.rever-e2e` never is.
-const HOME_LINKS: [&str; 12] = [
-    ".claude",
-    ".claude.json",
-    ".codex",
-    ".grok",
-    "Library",
-    ".config",
-    ".local",
-    ".cargo",
-    ".bun",
-    ".volta",
-    ".nvm",
-    ".npm",
-];
+/// Remove only a private folder this invocation successfully created.
+struct RunDir<'a>(&'a Path);
 
-/// Make `at` the home of a test instance: each of [`HOME_LINKS`] the `real` home has
-/// is a link to the real one, so the CLI finds its sign-in and settings, and
-/// `Downloads` is a folder of its own, so the reports and the downloads of the
-/// instance stay out of the user's. Removing `at` removes the links and not what they
-/// point at.
-fn shadow_home(real: &Path, at: &Path) -> Result<(), String> {
-    let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
-    fs::create_dir_all(at.join("Downloads")).map_err(|error| failed(at, error))?;
-    for name in HOME_LINKS {
-        let entry = real.join(name);
-        if fs::symlink_metadata(&entry).is_err() {
-            continue;
-        }
-        std::os::unix::fs::symlink(&entry, at.join(name))
-            .map_err(|error| failed(&at.join(name), error))?;
+impl<'a> RunDir<'a> {
+    fn new(path: &'a Path) -> Result<Self, String> {
+        crate::fresh_dir(path)?;
+        Ok(Self(path))
     }
-    Ok(())
+}
+
+impl Drop for RunDir<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.0);
+    }
 }
 
 const USAGE_RESCORE: &str = "usage: scan-bench rescore <run folder> [--key <ground-truth.json>]";
@@ -2863,25 +2779,12 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_is_asked_to_reset_and_a_silent_one_is_not_reset() {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
-        let url = format!("http://{}/", listener.local_addr().expect("address"));
-        let copy = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().expect("a client");
-            let mut request = [0u8; 512];
-            let read = socket.read(&mut request).unwrap_or(0);
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                .expect("answers");
-            String::from_utf8_lossy(&request[..read]).into_owned()
-        });
-        assert!(reset(&url));
-        let request = copy.join().expect("the copy's thread");
-        assert!(request.starts_with("POST /__reset HTTP/1.1"), "{request}");
-        // Nothing listens there any more.
-        assert!(!reset(&url));
-        assert!(!reset("http://example.test/"));
+    fn stale_run_directories_are_never_reused_or_emptied() {
+        let root = Scratch::new("occupied");
+        let marker = root.0.join("existing");
+        fs::write(&marker, "keep").expect("write");
+        assert!(crate::fresh_dir(&root.0).is_err());
+        assert_eq!(fs::read_to_string(marker).unwrap(), "keep");
     }
 
     #[test]
@@ -3238,7 +3141,7 @@ mod tests {
     }
 
     #[test]
-    fn the_test_instance_s_home_is_the_real_one_with_downloads_of_its_own() {
+    fn the_test_instance_home_has_no_links_to_the_real_home() {
         let scratch = Scratch::new("home");
         let real = scratch.0.join("real");
         fs::create_dir_all(real.join("Downloads")).expect("Downloads");
@@ -3248,14 +3151,16 @@ mod tests {
         fs::create_dir_all(real.join("Documents")).expect("a folder");
         fs::create_dir_all(real.join(".rever-e2e/homes")).expect("the program's folder");
         let home = scratch.0.join("home");
-        shadow_home(&real, &home).expect("a home");
-        assert_eq!(
-            fs::read_link(home.join(".claude")).ok(),
-            Some(real.join(".claude"))
-        );
-        // Only what the app and its agents read is linked. The program's own folder
-        // is not, so a home never holds the folder it sits in.
-        for name in [".zshrc", "Documents", ".rever-e2e"] {
+        let guard = RunDir::new(&home).expect("a home");
+        fs::create_dir(home.join("Downloads")).expect("Downloads");
+        for name in [
+            ".claude",
+            ".codex",
+            "Library",
+            ".zshrc",
+            "Documents",
+            ".rever-e2e",
+        ] {
             assert!(
                 fs::symlink_metadata(home.join(name)).is_err(),
                 "{name} is linked"
@@ -3270,7 +3175,8 @@ mod tests {
             0
         );
         fs::write(home.join("Downloads/apiscan.html"), "the instance's").expect("a report");
-        fs::remove_dir_all(&home).expect("the home goes");
+        drop(guard);
+        assert!(!home.exists());
         assert_eq!(
             fs::read_to_string(real.join("Downloads/mine.html"))
                 .ok()

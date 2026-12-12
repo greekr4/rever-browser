@@ -13,8 +13,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -22,7 +20,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::Server;
+use crate::ApiCopy;
 use crate::mcp_client::{Called, Client, Tool};
 
 pub const USAGE: &str = "usage: scan-bench export <run folder> [--capture <site.json | capture.har>] \
@@ -31,8 +29,6 @@ pub const USAGE: &str = "usage: scan-bench export <run folder> [--capture <site.
 /// The path where every copy of `scan-sites` answers a sign in with a user and a
 /// password (`scan-sites/src/truth.rs`).
 const LOGIN: &str = "/api/auth/login";
-/// The path that brings a copy's data back and empties its hit log.
-const RESET: &str = "/__reset";
 
 /// The answer key of a copy as the export check reads it. Whatever else a key holds
 /// is left alone.
@@ -358,36 +354,17 @@ pub fn run(options: &Options, _root: &Path) -> Result<(), String> {
     let text = fs::read_to_string(&options.key)
         .map_err(|error| format!("{}: {error}", options.key.display()))?;
     let key = Key::load(&text, &options.key)?;
-    // A key starts its copy in the key's own folder, where it names its hit log.
-    let beside_the_key = options
-        .key
-        .parent()
-        .filter(|folder| !folder.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    // The check holds the copy of the run from its first call to its last. A scan
-    // that wants the copy waits for the check, as the check waits for a scan that
-    // has it.
+    let site = site_of(&options.run);
+    let origin = crate::truth::api_origin(&site, &key.url)?;
+    if options.server.is_some() || options.hits.is_some() || !key.environment.is_empty() {
+        return Err("the local API check owns its server, log and environment".into());
+    }
+    if options.out.parent() != Some(options.run.as_path()) || options.out.file_name().is_none() {
+        return Err("the export needs a new directory directly inside its run".into());
+    }
     let _copy = hold_copy(&crate::apiscan::e2e_root(), &options.run, COPY_WAIT_MAX)?;
-    let copy = copy_to_use(crate::truth::host_port(&key.url).is_some_and(crate::listening));
-    // A copy the check starts writes its hit log into the output folder, never into
-    // the key's folder.
-    fs::create_dir_all(&options.out)
-        .map_err(|error| format!("{}: {error}", options.out.display()))?;
-    let started_hits = options.out.join("hits.log");
-    let server = Server::start(
-        &key.url,
-        options.server.as_deref().or(key.server.as_deref()),
-        beside_the_key,
-        Some(&started_hits),
-    )?;
-    let hits = if server.started() {
-        Some(started_hits)
-    } else {
-        hit_log(options, &key)
-    };
-    let scored = score(options, &key, copy == Copy::Start, hits);
-    server.stop();
-    let score = scored?;
+    crate::fresh_dir(&options.out)?;
+    let score = score(options, &key, &site, &origin)?;
     let path = options.out.join("export-score.json");
     fs::write(
         &path,
@@ -426,23 +403,6 @@ fn record(run: &Path, score: &Score) -> Result<(), String> {
         .ok_or_else(not_a_run)?;
     let of = |count: Count| format!("{}/{}", count.ok, count.total);
     crate::apiscan::record_export(e2e, name, Some(&of(score.cli)), Some(&of(score.mcp)))
-}
-
-/// What the check does about the copy before it calls anything. A scan of the copy
-/// holds its lock, and the check takes the same lock first, so no scan uses it now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Copy {
-    /// Nothing listens: the check starts the copy and starts it clean.
-    Start,
-    /// The copy stands there, as the server of the old harness does. It is used as it
-    /// is and not reset.
-    Use,
-}
-
-/// What to do about the copy: a port nobody listens on is the check's to start, and a
-/// copy that stands there is used as it is.
-fn copy_to_use(listening: bool) -> Copy {
-    if listening { Copy::Use } else { Copy::Start }
 }
 
 /// How long the check waits for a scan that uses the copy.
@@ -600,102 +560,65 @@ fn verdict(reasons: &[String]) -> String {
     }
 }
 
-/// The copy's hit log: the one named with `--hits`, else the one the key names beside
-/// itself, else `hits.log` in the run folder. `None` when the copy logs nothing.
-fn hit_log(options: &Options, key: &Key) -> Option<PathBuf> {
-    let beside_the_key = || {
-        let folder = options
-            .key
-            .parent()
-            .filter(|folder| !folder.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        key.hits.as_ref().map(|hits| folder.join(hits))
-    };
-    options
-        .hits
-        .clone()
-        .or_else(beside_the_key)
-        .or_else(|| existing(&options.run, "hits.log"))
-}
-
-/// Exports the capture and calls every endpoint of the key through both runners.
-fn score(
-    options: &Options,
-    key: &Key,
-    started: bool,
-    hit_log: Option<PathBuf>,
-) -> Result<Score, String> {
-    fs::create_dir_all(&options.out)
-        .map_err(|error| format!("{}: {error}", options.out.display()))?;
-    let exported = export(options)?;
+/// Only send to the exact copy whose capture was selected. The two clients get
+/// independent servers, hit logs, data directories and sign-in state.
+fn score(options: &Options, key: &Key, site: &str, origin: &str) -> Result<Score, String> {
+    let exported = export(options, origin)?;
+    if exported.parent() != Some(options.out.as_path()) || exported.is_symlink() {
+        return Err("the exported folder is outside this run".into());
+    }
     let api_json = exported.join("api.json");
-    // Writes are off in a fresh export. The README's own step turns them on.
-    turn_writes_on(&api_json)?;
+    turn_writes_on(&api_json, origin)?;
     let bundle = Bundle::load(&api_json)?;
-    // Each role that signs in gets a folder of its own: a runner keeps the token of
-    // a sign-in beside the bundle.
-    let folders = Folders::for_roles(
-        &exported,
-        key.sign_ins.iter().map(|sign_in| sign_in.role.clone()),
-    )?;
-    let callers = Callers {
-        app: &options.app,
-        folders,
-        environment: key.environment.clone(),
-        hit_log: hit_log.as_deref(),
-        data_dir: options.out.join("runner-data"),
-    };
-    fs::create_dir_all(&callers.data_dir)
-        .map_err(|error| format!("{}: {error}", callers.data_dir.display()))?;
-    // A copy the check started begins clean before each runner, since the calls
-    // of one change what the next meets. One that stood there is used as it is:
-    // it may be another scan's.
-    let start_clean = || {
-        if started {
-            reset(&key.url);
-        }
-    };
     let mut score = Score {
-        run: options.run.file_name().map_or_else(
-            || options.run.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        ),
+        run: options
+            .run
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
         capture: options.capture.display().to_string(),
         ..Score::default()
     };
-
-    // The command line first. Every call is a new run that reads what was kept.
-    start_clean();
-    let outcomes = pass(
-        &mut |_endpoint: &Endpoint, role: Option<&str>, plan| Ok(callers.command_line(role, plan)),
-        &mut Session::new(key, &bundle),
-    )?;
-    for endpoint in key.ordered() {
-        if let Some(outcome) = outcomes.get(endpoint.id()) {
-            score.push(endpoint, outcome, Runner::Cli);
+    for (runner, name) in [(Runner::Cli, "cli"), (Runner::Mcp, "mcp")] {
+        let dir = options.out.join(name);
+        crate::fresh_dir(&dir)?;
+        let folder = dir.join("bundle");
+        copy_export(&exported, &folder)?;
+        let folders = Folders::for_roles(&folder, key.sign_ins.iter().map(|s| s.role.clone()))?;
+        let log = dir.join("hits.log");
+        let mut server = ApiCopy::start(site, &key.url, &log)?;
+        let callers = Callers {
+            app: &options.app,
+            folders,
+            hit_log: Some(&log),
+            data_dir: dir.join("runner-data"),
+        };
+        crate::fresh_dir(&callers.data_dir)?;
+        let mut servers = Vec::new();
+        let outcomes = pass(
+            &mut |_: &Endpoint, role: Option<&str>, plan| {
+                server.running()?;
+                check_origin(&callers.folders.api_json(role), origin)?;
+                match runner {
+                    Runner::Cli => Ok(callers.command_line(role, plan)),
+                    Runner::Mcp => {
+                        let (replied, tools) = callers.mcp(&mut servers, role, plan)?;
+                        score.tools = tools;
+                        Ok(replied)
+                    }
+                }
+            },
+            &mut Session::new(key, &bundle),
+        )?;
+        for endpoint in key.ordered() {
+            if let Some(outcome) = outcomes.get(endpoint.id()) {
+                score.push(endpoint, outcome, runner);
+            }
         }
+        drop(servers);
+        let _ = fs::remove_dir_all(callers.data_dir);
     }
-
-    // Then the server. It keeps a sign-in in memory and reads what was kept when it
-    // starts, so a bundle of its own gets a server of its own.
-    let mut servers: Vec<Served> = Vec::new();
-    start_clean();
-    let outcomes = pass(
-        &mut |endpoint: &Endpoint, role: Option<&str>, plan| {
-            let _ = endpoint;
-            let (replied, tools) = callers.mcp(&mut servers, role, plan)?;
-            score.tools = tools;
-            Ok(replied)
-        },
-        &mut Session::new(key, &bundle),
-    )?;
-    for endpoint in key.ordered() {
-        if let Some(outcome) = outcomes.get(endpoint.id()) {
-            score.push(endpoint, outcome, Runner::Mcp);
-        }
-    }
-    // No runner opened a window, and each was given a data folder of this run alone.
-    let _ = fs::remove_dir_all(&callers.data_dir);
     Ok(score)
 }
 
@@ -719,6 +642,13 @@ impl Folders {
             roles: BTreeMap::new(),
         };
         for role in roles {
+            if role.is_empty()
+                || !role
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            {
+                return Err("invalid copy role".into());
+            }
             if folders.roles.contains_key(&role) {
                 continue;
             }
@@ -741,7 +671,7 @@ impl Folders {
 /// Copies the files of the export in `from` to `to`. What a runner kept in `from`
 /// stays there.
 fn copy_export(from: &Path, to: &Path) -> Result<(), String> {
-    fs::create_dir_all(to).map_err(|error| format!("{}: {error}", to.display()))?;
+    crate::fresh_dir(to)?;
     for name in ["api.json", "api.curl.sh", "mcp.json", "README.md"] {
         let text = fs::read_to_string(from.join(name))
             .map_err(|error| format!("{}: {error}", from.join(name).display()))?;
@@ -816,6 +746,9 @@ fn pass(
         let endpoint = key
             .endpoint(&sign_in.call)
             .expect("load saw that every sign-in calls an endpoint");
+        if endpoint.danger {
+            return Err("a dangerous endpoint cannot be a sign-in".into());
+        }
         let plan = match Plan::of(session, endpoint, &sign_in.values) {
             Ok(plan) => plan,
             Err((command, reason)) => {
@@ -832,6 +765,13 @@ fn pass(
     }
     for endpoint in key.ordered() {
         if outcomes.contains_key(endpoint.id()) {
+            continue;
+        }
+        if endpoint.danger {
+            outcomes.insert(
+                endpoint.id().to_owned(),
+                Outcome::refused(String::new(), "danger: not sent".into()),
+            );
             continue;
         }
         let plan = match Plan::of(session, endpoint, &endpoint.example) {
@@ -872,7 +812,6 @@ fn pass(
 struct Callers<'a> {
     app: &'a Path,
     folders: Folders,
-    environment: BTreeMap<String, String>,
     hit_log: Option<&'a Path>,
     data_dir: PathBuf,
 }
@@ -904,9 +843,9 @@ impl Replied {
 }
 
 impl Callers<'_> {
-    /// The variables of the key and the data folder of this run.
+    /// The data folder of this run.
     fn environment(&self) -> BTreeMap<String, String> {
-        let mut environment = self.environment.clone();
+        let mut environment = BTreeMap::new();
         environment.insert(
             "REVER_USER_DATA_DIR".to_owned(),
             self.data_dir.display().to_string(),
@@ -1711,10 +1650,11 @@ impl Bundle {
 }
 
 /// `rever api export` of the capture. The folder it wrote is the first line.
-fn export(options: &Options) -> Result<PathBuf, String> {
+fn export(options: &Options, origin: &str) -> Result<PathBuf, String> {
     let output = Command::new(&options.app)
         .args(["api", "export"])
         .arg(&options.capture)
+        .args(["--site", origin])
         .arg("--out")
         .arg(&options.out)
         .env("REVER_USER_DATA_DIR", &options.out)
@@ -1736,21 +1676,18 @@ fn export(options: &Options) -> Result<PathBuf, String> {
         .ok_or_else(|| "rever api export printed no folder".to_owned())
 }
 
-/// Sets `"writes": true` in the bundle, the step its README gives for a write to run.
-/// Only for a bundle whose base URL is on this machine.
-fn turn_writes_on(api_json: &Path) -> Result<(), String> {
-    let text =
-        fs::read_to_string(api_json).map_err(|error| format!("{}: {error}", api_json.display()))?;
-    let Ok(mut bundle) = serde_json::from_str::<Value>(&text) else {
-        return Ok(());
-    };
-    let base = bundle["baseUrl"].as_str().unwrap_or_default();
-    if !crate::truth::on_this_machine(base) {
-        return Err(format!(
-            "{}: the bundle calls {base}, which is not on this machine, so its writes stay off",
-            api_json.display()
-        ));
+/// Check the bundle on disk before enabling writes and before each call.
+fn check_origin(api_json: &Path, origin: &str) -> Result<Value, String> {
+    let text = fs::read_to_string(api_json).map_err(|e| e.to_string())?;
+    let bundle: Value = serde_json::from_str(&text).map_err(|_| "invalid API bundle")?;
+    if bundle["baseUrl"] != origin {
+        return Err("the bundle does not match the approved copy origin".into());
     }
+    Ok(bundle)
+}
+
+fn turn_writes_on(api_json: &Path, origin: &str) -> Result<(), String> {
+    let mut bundle = check_origin(api_json, origin)?;
     if bundle["writes"].as_bool() == Some(true) {
         return Ok(());
     }
@@ -1760,32 +1697,6 @@ fn turn_writes_on(api_json: &Path) -> Result<(), String> {
         serde_json::to_string_pretty(&bundle).unwrap_or_default(),
     )
     .map_err(|error| format!("{}: {error}", api_json.display()))
-}
-
-/// Asks the copy to start clean: `POST /__reset` brings its data back and empties its
-/// log. A copy without the route answers 404 and keeps what it holds.
-fn reset(url: &str) {
-    let Some(authority) = crate::truth::host_port(url) else {
-        return;
-    };
-    let Some(address) = authority
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut addresses| addresses.next())
-    else {
-        return;
-    };
-    let Ok(mut stream) = TcpStream::connect(address) else {
-        return;
-    };
-    let _ = stream.write_all(
-        format!(
-            "POST {RESET} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.read_to_end(&mut Vec::new());
 }
 
 #[cfg(test)]
@@ -2032,13 +1943,22 @@ mod tests {
                     json!({ "baseUrl": base, "writes": false }).to_string(),
                 )
                 .expect("a bundle");
-                let turned = turn_writes_on(&api_json);
+                let turned = turn_writes_on(&api_json, "http://127.0.0.1:8200");
                 let now: Value =
                     serde_json::from_str(&fs::read_to_string(&api_json).expect("read"))
                         .expect("json");
                 (turned, now["writes"].clone())
             };
             let local = writes("http://127.0.0.1:8200");
+            for other in [
+                "http://127.0.0.1:8201",
+                "http://127.0.0.1:8099",
+                "http://localhost:8200",
+            ] {
+                let (turned, enabled) = writes(other);
+                assert!(turned.is_err());
+                assert_eq!(enabled, false);
+            }
             let public = writes("https://shop.example");
             let _ = fs::remove_dir_all(&dir);
             assert_eq!(local, (Ok(()), json!(true)));
@@ -2046,7 +1966,7 @@ mod tests {
                 public
                     .0
                     .as_ref()
-                    .is_err_and(|error| error.contains("not on this machine")),
+                    .is_err_and(|error| error.contains("approved copy origin")),
                 "{:?}",
                 public.0
             );
@@ -2149,42 +2069,29 @@ mod tests {
         }
 
         #[test]
-        fn the_hit_log_is_the_one_named_then_the_one_of_the_key_then_the_run_folders() {
-            let run = crate::scratch_root().join(format!("export-hits-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&run);
-            fs::create_dir_all(&run).expect("a run folder");
-            fs::write(run.join("hits.log"), "").expect("a hit log");
-            let mut options = Options {
-                run: run.clone(),
-                capture: run.join("capture.har"),
-                key: run.join("keys/shop/ground-truth.json"),
-                hits: None,
-                server: None,
-                app: PathBuf::from("rever"),
-                out: run.join("export"),
-            };
-            let key: Key =
-                serde_json::from_str(r#"{ "url": "http://127.0.0.1:8200/", "endpoints": [] }"#)
-                    .expect("a key");
-            // A key that names no log: the one of the run folder.
-            assert_eq!(hit_log(&options, &key), Some(run.join("hits.log")));
-
-            let key: Key = serde_json::from_str(
-                r#"{ "url": "http://127.0.0.1:8200/", "hits": "hits.log", "endpoints": [] }"#,
+        fn key_files_cannot_select_a_log_or_a_server_command() {
+            let root =
+                crate::scratch_root().join(format!("export-wrong-port-{}", std::process::id()));
+            let folder = root.join("20261212-001924-shop");
+            fs::create_dir_all(&folder).expect("run");
+            let outside = root.join("outside");
+            fs::write(&outside, "keep").expect("marker");
+            fs::write(folder.join("capture.har"), "{}").expect("HAR");
+            fs::write(
+                folder.join("key.json"),
+                json!({
+                    "url": "http://127.0.0.1:8201/", "endpoints": [],
+                    "server": "false", "hits": outside,
+                })
+                .to_string(),
             )
-            .expect("a key");
-            // A key names its log beside itself.
-            assert_eq!(
-                hit_log(&options, &key),
-                Some(run.join("keys/shop/hits.log"))
-            );
-
-            options.hits = Some(PathBuf::from("/elsewhere/hits.log"));
-            assert_eq!(
-                hit_log(&options, &key),
-                Some(PathBuf::from("/elsewhere/hits.log"))
-            );
-            let _ = fs::remove_dir_all(&run);
+            .expect("key");
+            let opts = options(&[folder.display().to_string()]).expect("options");
+            let error = super::super::run(&opts, &root).expect_err("wrong port");
+            assert!(error.contains("designated HTTP origin"));
+            assert_eq!(fs::read_to_string(outside).expect("marker"), "keep");
+            assert!(!opts.out.exists());
+            fs::remove_dir_all(root).expect("clean up");
         }
 
         #[test]
@@ -2826,8 +2733,23 @@ mod tests {
         }
 
         #[test]
-        fn the_sign_ins_run_first_and_the_calls_of_a_role_carry_its_role() {
+        fn danger_rows_are_counted_without_sending_a_request() {
             let (asked, outcomes) = run(SHOP, EXPORT, copy);
+            assert!(
+                !calls(&asked)
+                    .iter()
+                    .any(|(command, _)| *command == "post-api-reviews")
+            );
+            assert_eq!(outcomes["POST /api/reviews"].reasons, ["danger: not sent"]);
+        }
+
+        #[test]
+        fn the_sign_ins_run_first_and_the_calls_of_a_role_carry_its_role() {
+            let (asked, outcomes) = run(
+                &SHOP.replace(r#""danger": true"#, r#""danger": false"#),
+                EXPORT,
+                copy,
+            );
             assert_eq!(
                 calls(&asked),
                 [
@@ -2856,7 +2778,11 @@ mod tests {
 
         #[test]
         fn each_role_signs_in_and_its_calls_carry_its_role() {
-            let (asked, _) = run(ROLES, EXPORT, copy);
+            let (asked, _) = run(
+                &ROLES.replace(r#""danger": true"#, r#""danger": false"#),
+                EXPORT,
+                copy,
+            );
             assert_eq!(
                 calls(&asked),
                 [
@@ -2870,13 +2796,17 @@ mod tests {
 
         #[test]
         fn a_failed_sign_in_is_said_before_what_the_calls_that_need_it_came_to() {
-            let (_, outcomes) = run(SHOP, EXPORT, |command| match command {
-                "post-api-auth-login" => replied(
-                    "HTTP 401\n{\"error\":\"bad_password\"}",
-                    &[hit("POST", "/api/auth/login", "")],
-                ),
-                other => copy(other),
-            });
+            let (_, outcomes) = run(
+                &SHOP.replace(r#""danger": true"#, r#""danger": false"#),
+                EXPORT,
+                |command| match command {
+                    "post-api-auth-login" => replied(
+                        "HTTP 401\n{\"error\":\"bad_password\"}",
+                        &[hit("POST", "/api/auth/login", "")],
+                    ),
+                    other => copy(other),
+                },
+            );
             assert_eq!(
                 outcomes["POST /api/reviews"].reasons,
                 ["the sign-in for the role user did not pass: status 401 is no success"]
@@ -2932,6 +2862,13 @@ mod tests {
                 fs::write(exported.join(name), name).expect("a file");
             }
             (root, exported)
+        }
+
+        #[test]
+        fn roles_cannot_name_another_folder() {
+            let (root, folder) = exported("role-names");
+            assert!(Folders::for_roles(&folder, ["child/other".to_owned()].into_iter()).is_err());
+            let _ = fs::remove_dir_all(&root);
         }
 
         #[test]
@@ -3140,14 +3077,6 @@ mod tests {
 
     mod copy {
         use super::*;
-
-        #[test]
-        fn a_port_nobody_listens_on_is_the_check_s_to_start_and_a_copy_that_stands_is_used() {
-            assert_eq!(
-                (copy_to_use(false), copy_to_use(true)),
-                (Copy::Start, Copy::Use)
-            );
-        }
 
         #[test]
         fn the_site_of_a_run_is_what_follows_its_time_stamp() {

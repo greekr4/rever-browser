@@ -57,7 +57,7 @@ async function worker(preflight) {
   const child = spawn("codex", ["app-server", "--stdio", "--disable", "shell_tool",
     "--disable", "apps", "--disable", "plugins", "--disable", "computer_use",
     "--disable", "hooks", "--disable", "multi_agent", "-c", 'web_search="disabled"'],
-    {stdio: ["pipe", "pipe", "ignore"]});
+    {stdio: ["pipe", "pipe", "ignore"], timeout: preflight ? 30000 : 0});
   const rpc = data => child.stdin.write(JSON.stringify({jsonrpc: "2.0", ...data}) + "\n");
   rpc({id: 1, method: "initialize", params: {clientInfo: {name: "scan-bench", version: "1"},
     capabilities: {experimentalApi: true}}});

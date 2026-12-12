@@ -491,6 +491,64 @@ fn revb(root: &Path, user_data: &Path, tool: &str, args: &Value) -> Result<Strin
     Ok(text)
 }
 
+/// Only the sibling scan-sites executable can own an API bench listener.
+/// It binds before creating its log, so an occupied port never counts as ready.
+struct ApiCopy(Child);
+
+impl ApiCopy {
+    fn start(site: &str, url: &str, hits: &Path) -> Result<Self, String> {
+        let origin = truth::api_origin(site, url)?;
+        if hits.symlink_metadata().is_ok() {
+            return Err("the copy needs a fresh hit log".into());
+        }
+        let program = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("scan-sites");
+        let child = Command::new(program)
+            .arg(site)
+            .arg("--hits")
+            .arg(hits)
+            .env("REVER_BENCH_ORIGIN", origin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("scan-sites: {e}"))?;
+        let mut copy = Self(child);
+        for _ in 0..100 {
+            copy.running()?;
+            if hits.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                return Ok(copy);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err("scan-sites did not create its own hit log".into())
+    }
+
+    fn running(&mut self) -> Result<(), String> {
+        if self.0.try_wait().map_err(|e| e.to_string())?.is_some() {
+            return Err("the dedicated copy exited or could not bind its port".into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ApiCopy {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A private directory that was not present before this run.
+fn fresh_dir(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
 /// The fixture's server, started here when nothing listens on the target's port. Its
 /// stderr is kept for the error message when it does not come up.
 struct Server(Option<Child>);
@@ -546,11 +604,6 @@ impl Server {
             "{command} did not start listening on {authority}: {}",
             said.trim()
         ))
-    }
-
-    /// Whether this run started the server.
-    fn started(&self) -> bool {
-        self.0.is_some()
     }
 
     fn stop(self) {

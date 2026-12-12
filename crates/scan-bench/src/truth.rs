@@ -62,12 +62,10 @@ pub struct Account {
 pub struct ApiTruth {
     /// Where the scan starts.
     pub url: String,
-    /// The command that serves the copy, started in the answer key's folder when
-    /// nothing listens on the url's port.
+    /// Legacy metadata. The bench always launches its own scan-sites binary.
     #[serde(default)]
     pub server: Option<String>,
-    /// The copy's request log, one `METHOD path` a line, relative to the answer
-    /// key's folder. A run empties it first and reads it after the scan.
+    /// Legacy metadata. The bench creates its own private hit log for each run.
     #[serde(default)]
     pub hits: Option<String>,
     pub endpoints: Vec<ExpectedEndpoint>,
@@ -259,6 +257,24 @@ pub fn on_this_machine(url: &str) -> bool {
         }
 }
 
+/// The local fixtures have one dedicated port each. No address from a key
+/// chooses the server, a command line, or an alternate listener.
+const API_COPIES: [&str; 9] = [
+    "shop", "feed", "admin", "video", "search", "mail", "booking", "map", "board",
+];
+
+pub fn api_origin(site: &str, url: &str) -> Result<String, String> {
+    let index = API_COPIES
+        .iter()
+        .position(|name| *name == site)
+        .ok_or("unknown API copy")?;
+    let origin = format!("http://127.0.0.1:{}", 8200 + index);
+    if url != format!("{origin}/") {
+        return Err("the key does not name this copy's designated HTTP origin".into());
+    }
+    Ok(origin)
+}
+
 /// Parse a copy's answer key.
 pub fn api_load(text: &str) -> Result<ApiTruth, String> {
     serde_json::from_str(text).map_err(|error| format!("the answer key is not readable: {error}"))
@@ -301,11 +317,11 @@ pub fn api_check(truth: &ApiTruth) -> Result<(), String> {
     if truth.url.is_empty() {
         return Err("the answer key names no url".to_owned());
     }
-    if !on_this_machine(&truth.url) {
-        return Err(format!(
-            "the answer key names {}, which is not on this machine. A run resets the copy, signs in to it and sends its calls, so it only runs against 127.0.0.1 or localhost",
-            truth.url
-        ));
+    if !API_COPIES
+        .iter()
+        .any(|site| api_origin(site, &truth.url).is_ok())
+    {
+        return Err("not on this machine's approved API copy ports".into());
     }
     Ok(())
 }
@@ -586,7 +602,7 @@ mod tests {
         assert!(api_load("{").is_err());
 
         let with = |endpoints: Vec<ExpectedEndpoint>| ApiTruth {
-            url: "http://127.0.0.1:1/".to_owned(),
+            url: "http://127.0.0.1:8200/".to_owned(),
             server: None,
             hits: None,
             accounts: Vec::new(),
@@ -622,17 +638,16 @@ mod tests {
             accounts: Vec::new(),
             endpoints: Vec::new(),
         };
+        assert!(api_origin("shop", "http://127.0.0.1:8201/").is_err());
+        assert!(api_origin("unknown", "http://127.0.0.1:8200/").is_err());
+        assert!(api_check(&at("http://127.0.0.1:8200/")).is_ok());
         for url in [
-            "http://127.0.0.1:8200/",
+            "http://127.0.0.1:8099/",
+            "http://127.0.0.1:8209/",
             "http://localhost:8200/a",
             "http://[::1]:8200/",
-            // The URL parser reads both as this machine, and so does the app.
             "http://LOCALHOST:8200/",
             "http://127.0.0.1.:8200/",
-        ] {
-            assert!(api_check(&at(url)).is_ok(), "{url}");
-        }
-        for url in [
             "https://shop.example/",
             "http://127.0.0.1.example/",
             "http://localhost.example:8200/",

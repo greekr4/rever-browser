@@ -353,6 +353,7 @@ impl Hits {
         // line at its new end.
         let file = OpenOptions::new()
             .create(true)
+            .create_new(std::env::var_os("REVER_BENCH_ORIGIN").is_some())
             .append(true)
             .open(&path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -762,6 +763,11 @@ pub fn shape(value: &Value) -> Value {
 
 /// Serves a copy on its fixed port until the process ends.
 pub fn serve<S: Site>(hits: Option<PathBuf>) -> Result<(), String> {
+    if let Ok(expected) = std::env::var("REVER_BENCH_ORIGIN")
+        && expected != format!("http://127.0.0.1:{}", S::PORT)
+    {
+        return Err("wrong origin for this copy".into());
+    }
     let listener = TcpListener::bind(("127.0.0.1", S::PORT)).map_err(|error| {
         format!(
             "{} cannot listen on port {port}: {error}. An old run may hold the port",
