@@ -145,9 +145,18 @@ fn versioned(site: ShelfSite, path: &Path) -> Result<ShelfSite, LoadError> {
     Ok(site)
 }
 
-/// XHR and fetch are what a page calls its API with; the capture names both "XHR".
+/// A HAR without resource types labels EventSource responses as Other.
 pub fn is_api_call(row: &StoredRequest) -> bool {
-    row.resource_type.eq_ignore_ascii_case("xhr") || row.resource_type.eq_ignore_ascii_case("fetch")
+    let kind = &row.resource_type;
+    kind.eq_ignore_ascii_case("xhr")
+        || kind.eq_ignore_ascii_case("fetch")
+        || ((kind.eq_ignore_ascii_case("other") || kind.eq_ignore_ascii_case("eventsource"))
+            && row.method.eq_ignore_ascii_case("GET")
+            && row
+                .mime_type
+                .as_deref()
+                .and_then(|mime| mime.split(';').next())
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream")))
 }
 
 /// What the compiler reads of a captured request.
@@ -198,6 +207,28 @@ mod tests {
 
     mod load {
         use super::*;
+
+        #[test]
+        fn a_har_without_resource_types_keeps_server_sent_events() {
+            let scratch = Scratch::new("capture-events");
+            let row = |method: &str, mime: &str| {
+                let mut row = entry(None, method, "https://a.test/updates", 200);
+                row["response"]["content"]["mimeType"] = Value::from(mime);
+                row
+            };
+            let path = har(
+                scratch.path(),
+                &[
+                    row("GET", "Text/Event-Stream; charset=utf-8"),
+                    row("GET", "text/event-stream-extra"),
+                    row("POST", "text/event-stream"),
+                    row("GET", "text/plain"),
+                ],
+            );
+            let capture = Capture::load(&path).expect("reads the HAR");
+            assert_eq!(capture.calls.len(), 1);
+            assert_eq!(capture.sites[0].endpoints[0].command.name, "get-updates");
+        }
 
         #[test]
         fn a_site_file_loads_as_its_one_site_without_calls() {
