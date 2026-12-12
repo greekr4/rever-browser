@@ -283,26 +283,19 @@ const TEMPLATE_SIBLINGS: usize = 3;
 /// `*` where the siblings differ. A page without two such siblings is a template of
 /// its own.
 pub fn page_templates<'a>(pages: &'a [&'a str]) -> std::collections::HashMap<&'a str, String> {
-    let masks: Vec<(&'a str, String, Vec<(String, usize)>)> = pages
-        .iter()
-        .map(|page| (*page, path_of(page)))
-        .map(|(page, path)| {
-            let keys = template_masks(&path);
-            (page, path, keys)
-        })
-        .collect();
+    let paths: Vec<(&'a str, String)> = pages.iter().map(|page| (*page, path_of(page))).collect();
     let mut counts: std::collections::HashMap<String, usize> = Default::default();
-    for (_, _, keys) in &masks {
-        for (key, _) in keys {
-            *counts.entry(key.clone()).or_default() += 1;
+    for (_, path) in &paths {
+        for (key, _) in template_masks(path) {
+            *counts.entry(key).or_default() += 1;
         }
     }
-    masks
+    paths
         .into_iter()
-        .map(|(page, path, keys)| {
+        .map(|(page, path)| {
             // The largest family wins. Of two as large, the one whose segment
             // comes first.
-            let family = keys
+            let family = template_masks(&path)
                 .into_iter()
                 .filter(|(key, _)| counts[key] >= TEMPLATE_SIBLINGS)
                 .max_by_key(|(key, at)| (counts[key], std::cmp::Reverse(*at)));
