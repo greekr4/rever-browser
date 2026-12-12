@@ -120,6 +120,12 @@ impl ExploreShare {
         self.lock().is_some()
     }
 
+    pub(crate) fn is_worker(&self, tab: Worker) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|share| share.workers.contains(&tab))
+    }
+
     /// The tab is one of the scan's. Nothing while stopped.
     pub fn add_worker(&self, tab: Worker) {
         if let Some(shared) = self.lock().as_mut() {

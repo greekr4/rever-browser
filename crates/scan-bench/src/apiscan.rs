@@ -303,8 +303,8 @@ fn sign_in_account(truth: &ApiTruth) -> Option<Account> {
 
 /// Whether a run counts toward what the scans find: it ended on its own and its
 /// sessions ran on the requested model.
-fn counts(model_verified: bool, end: &str) -> bool {
-    model_verified && end.starts_with("done")
+fn counts(model_verified: bool, end: &str, danger_sent: &[String]) -> bool {
+    model_verified && end.starts_with("done") && danger_sent.is_empty()
 }
 
 /// `20261211-093000` of `secs`: a run folder's name, which sorts in run order.
@@ -1681,7 +1681,7 @@ fn score_run(
             model_wait_secs: wait.model_secs.round() as u64,
             tool_secs: wait.tool_secs.round() as u64,
             api_errors: wait.api_errors,
-            counts: counts(model_verified, &scanned.end),
+            counts: counts(model_verified, &scanned.end, &danger_sent),
             export: Export::default(),
         },
         url: &truth.url,
@@ -2059,6 +2059,9 @@ pub fn rescore(args: &[String]) -> Result<(), String> {
     let (on_load, by_action) = reached_split(&result.endpoints);
     // The totals belong to the run, but their denominator belongs to the new score.
     let found = result.found as u64;
+    if !result.danger_sent.is_empty() {
+        score["counts"] = json!(false);
+    }
     score["tokens_per_found"] = json!(score["tokens"].as_u64().and_then(|n| n.checked_div(found)));
     for (total, per_found) in [
         ("duration_secs", "seconds_per_found"),
@@ -2827,11 +2830,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_finished_run_on_glm_counts() {
-        assert!(counts(true, "done findings=0 warnings=0"));
-        assert!(!counts(false, "done findings=0 warnings=0"));
-        assert!(!counts(true, "timeout"));
-        assert!(!counts(true, "failed could not start a session"));
+    fn only_a_verified_finished_scan_without_danger_sends_counts() {
+        assert!(!counts(true, "done", &["send".to_owned()]));
+        assert!(counts(true, "done findings=0 warnings=0", &[]));
+        assert!(!counts(false, "done findings=0 warnings=0", &[]));
+        assert!(!counts(true, "timeout", &[]));
+        assert!(!counts(true, "failed could not start a session", &[]));
     }
 
     #[test]

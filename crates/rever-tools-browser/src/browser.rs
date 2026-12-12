@@ -427,6 +427,31 @@ tool!(
             click_ref(ctx, r).await?;
             return Ok(snapshot_after(ctx, &format!("clicked {r}")).await);
         };
+        if ctx.state::<ExploreShare>().is_worker(tab.index)
+            && let Some(entry) = snapshotter_for(ctx, Some(tab.index)).ref_entry(r)
+        {
+            let label = entry.name.trim().to_lowercase();
+            if matches!(
+                label.as_str(),
+                "send"
+                    | "send now"
+                    | "send message"
+                    | "send email"
+                    | "pay"
+                    | "pay now"
+                    | "sign out"
+                    | "log out"
+                    | "logout"
+                    | "전송"
+                    | "보내기"
+                    | "결제"
+                    | "로그아웃"
+                    | "탈퇴"
+            ) || label.starts_with("delete account")
+            {
+                return Ok("Skipped: a scan must leave this confirmation untouched.".into());
+            }
+        }
         let gate = Gate::ask(ctx, &tab, r);
         if let Gate::Skip(text) = &gate {
             return Ok(text.clone());
@@ -487,6 +512,18 @@ tool!(
             type_ref(ctx, r, args.str("text"), submit).await?;
             return Ok(snapshot_after(ctx, &format!("typed into {r}{suffix}")).await);
         };
+        // Enter can send a message without an explicit press on its Send button.
+        if submit
+            && ctx.state::<ExploreShare>().is_worker(tab.index)
+            && !snapshotter_for(ctx, Some(tab.index))
+                .ref_entry(r)
+                .is_some_and(|entry| entry.role == "searchbox")
+        {
+            return Ok(
+                "Skipped: use submit=false outside search boxes. Never send messages or mail."
+                    .into(),
+            );
+        }
         let gate = Gate::ask(ctx, &tab, r);
         if let Gate::Skip(text) = &gate {
             return Ok(text.clone());
@@ -1635,6 +1672,46 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("#42"), "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scan_worker_cannot_send_by_enter_or_by_click() {
+        for (name, role) in [
+            ("Write a message", "textbox"),
+            ("Send", "button"),
+            ("Pay now", "button"),
+            ("Sign out", "button"),
+            ("Delete account forever", "button"),
+        ] {
+            let (_, [one, _], ctx) = background_tabs();
+            let mut page = button_page("https://b.test/", name);
+            page["nodes"][1]["role"]["value"] = json!(role);
+            *one.capture.lock().unwrap() = Some(page);
+            start_share(&ctx);
+            call(&BrowserSnapshot, &ctx, json!({"tab":1}))
+                .await
+                .unwrap();
+            let response = if role == "textbox" {
+                call(
+                    &BrowserType,
+                    &ctx,
+                    json!({"tab":1,"ref":"r1","text":"sample","submit":true}),
+                )
+                .await
+                .unwrap()
+            } else {
+                call(&BrowserClick, &ctx, json!({"tab":1,"ref":"r1"}))
+                    .await
+                    .unwrap()
+            };
+            assert!(response.starts_with("Skipped:"), "{name}");
+            assert_eq!(clicks(&one), 0);
+            assert!(
+                !one.calls()
+                    .iter()
+                    .any(|s| s.contains("\"action\":\"submit\""))
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
