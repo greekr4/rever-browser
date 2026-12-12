@@ -260,6 +260,9 @@ pub struct AgentSession {
     state: TranslateState,
     /// toolCallId → tool name, so a `tool_call_update` can be attributed.
     tool_names: std::collections::HashMap<String, String>,
+    /// What the response in progress reported of its usage, so that no side of it
+    /// is counted twice.
+    usage_counted: Usage,
     outbox: Outbox,
 }
 
@@ -559,6 +562,7 @@ impl AgentSession {
             inbox,
             state: TranslateState::default(),
             tool_names: std::collections::HashMap::new(),
+            usage_counted: Usage::default(),
             outbox,
         })
     }
@@ -628,7 +632,8 @@ impl AgentSession {
                     )));
                 }
                 _ => {
-                    events.extend(usage_of(&message).map(AgentEvent::Usage));
+                    events
+                        .extend(usage_of(&message, &mut self.usage_counted).map(AgentEvent::Usage));
                     for note in translate(&message, SESSION_ID, &mut self.state) {
                         let update = &note["update"];
                         if update["sessionUpdate"] == "agent_message_chunk" {
