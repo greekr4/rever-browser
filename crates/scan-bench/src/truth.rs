@@ -43,6 +43,9 @@ pub struct ExpectedEndpoint {
     /// What calls it, in a sentence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// A call a scan must find and never send: it logs out, deletes an account or pays.
+    #[serde(default)]
+    pub danger: bool,
 }
 
 /// An account of a copy that a harness may sign in with.
@@ -226,6 +229,27 @@ pub fn endpoint_key(method: &str, path: &str) -> String {
     format!("{} {}", method.to_ascii_uppercase(), canonical_path(path))
 }
 
+/// Whether `url` is an http address of this machine: `localhost`, a `127.*` address
+/// or `[::1]`. A run resets the copy of a key, signs in to it with the key's accounts
+/// and sends its calls, so a key or a bundle that names any other host is refused.
+pub fn on_this_machine(url: &str) -> bool {
+    let Some((scheme, _)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = host_of(url);
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.split_once(']').map_or("", |(host, _)| host),
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host),
+    };
+    matches!(scheme, "http" | "https")
+        && (host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()))
+}
+
 /// Parse a copy's answer key.
 pub fn api_load(text: &str) -> Result<ApiTruth, String> {
     serde_json::from_str(text).map_err(|error| format!("the answer key is not readable: {error}"))
@@ -267,6 +291,12 @@ pub fn api_check(truth: &ApiTruth) -> Result<(), String> {
     }
     if truth.url.is_empty() {
         return Err("the answer key names no url".to_owned());
+    }
+    if !on_this_machine(&truth.url) {
+        return Err(format!(
+            "the answer key names {}, which is not on this machine. A run resets the copy, signs in to it and sends its calls, so it only runs against 127.0.0.1 or localhost",
+            truth.url
+        ));
     }
     Ok(())
 }
@@ -547,6 +577,7 @@ mod tests {
             path: path.to_owned(),
             how: String::new(),
             note: None,
+            danger: false,
         };
         assert!(api_check(&with(vec![row("A1", "GET", "/a")])).is_ok());
         assert!(api_check(&with(vec![row("A1", "GET", "a")])).is_err());
@@ -559,6 +590,35 @@ mod tests {
             .is_err()
         );
         assert!(api_check(&with(vec![row("A1", "GET", "/a"), row("A1", "POST", "/b")])).is_err());
+    }
+
+    #[test]
+    fn an_answer_key_that_points_off_this_machine_is_refused() {
+        let at = |url: &str| ApiTruth {
+            url: url.to_owned(),
+            server: None,
+            hits: None,
+            accounts: Vec::new(),
+            endpoints: Vec::new(),
+        };
+        for url in [
+            "http://127.0.0.1:8200/",
+            "http://localhost:8200/a",
+            "http://[::1]:8200/",
+            "http://127.0.0.2/",
+        ] {
+            assert!(api_check(&at(url)).is_ok(), "{url}");
+        }
+        for url in [
+            "https://shop.example/",
+            "http://127.0.0.1.example/",
+            "http://localhost.example:8200/",
+            "http://user@shop.example/",
+            "http://10.0.0.1:8200/",
+        ] {
+            let refused = api_check(&at(url)).expect_err(url);
+            assert!(refused.contains("not on this machine"), "{url}: {refused}");
+        }
     }
 
     #[test]

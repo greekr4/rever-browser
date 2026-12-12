@@ -130,6 +130,13 @@ impl Key {
     pub fn load(text: &str, path: &Path) -> Result<Self, String> {
         let mut key: Self = serde_json::from_str(text)
             .map_err(|error| format!("{}: the key is not readable: {error}", path.display()))?;
+        if !crate::truth::on_this_machine(&key.url) {
+            return Err(format!(
+                "{}: the key names {}, which is not on this machine. The check signs in and sends every call of the key with writes on, so it only runs against 127.0.0.1 or localhost",
+                path.display(),
+                key.url
+            ));
+        }
         for endpoint in &mut key.endpoints {
             endpoint
                 .id
@@ -361,7 +368,7 @@ pub fn run(options: &Options, _root: &Path) -> Result<(), String> {
     // that wants the copy waits for the check, as the check waits for a scan that
     // has it.
     let _copy = hold_copy(&crate::apiscan::e2e_root(), &options.run, COPY_WAIT_MAX)?;
-    let copy = copy_to_use_now(&key.url)?;
+    let copy = copy_to_use(crate::truth::host_port(&key.url).is_some_and(crate::listening));
     let server = Server::start(
         &key.url,
         options.server.as_deref().or(key.server.as_deref()),
@@ -410,26 +417,21 @@ fn record(run: &Path, score: &Score) -> Result<(), String> {
     crate::apiscan::record_export(e2e, name, Some(&of(score.cli)), Some(&of(score.mcp)))
 }
 
-/// What the check does about the copy before it calls anything.
+/// What the check does about the copy before it calls anything. A scan of the copy
+/// holds its lock, and the check takes the same lock first, so no scan uses it now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Copy {
     /// Nothing listens: the check starts the copy and starts it clean.
     Start,
-    /// The copy stands there and no scan uses it, as the server of the old
-    /// harness does. It is used as it is and not reset.
+    /// The copy stands there, as the server of the old harness does. It is used as it
+    /// is and not reset.
     Use,
-    /// A scan of the program uses the copy. It is left to that scan.
-    Wait,
 }
 
-/// What to do about the copy: a port nobody listens on is the check's to start,
-/// one a scan uses is that scan's, and any other is used as it is.
-fn copy_to_use(listening: bool, scan_runs: bool) -> Copy {
-    match (listening, scan_runs) {
-        (false, _) => Copy::Start,
-        (true, false) => Copy::Use,
-        (true, true) => Copy::Wait,
-    }
+/// What to do about the copy: a port nobody listens on is the check's to start, and a
+/// copy that stands there is used as it is.
+fn copy_to_use(listening: bool) -> Copy {
+    if listening { Copy::Use } else { Copy::Start }
 }
 
 /// How long the check waits for a scan that uses the copy.
@@ -456,38 +458,6 @@ fn site_of(run: &Path) -> String {
 /// run that holds it.
 fn hold_copy(e2e: &Path, run: &Path, wait: Duration) -> Result<crate::apiscan::CopyLock, String> {
     crate::apiscan::CopyLock::hold_copy(e2e, &site_of(run), wait)
-}
-
-/// What the check does about the copy of `url`. A scan of the program that uses
-/// the copy right now is waited for: its copy and its log are that scan's.
-fn copy_to_use_now(url: &str) -> Result<Copy, String> {
-    let Some(authority) = crate::truth::host_port(url) else {
-        return Ok(Copy::Start);
-    };
-    let mut waited = Duration::ZERO;
-    loop {
-        let listening = crate::listening(authority);
-        let scan_runs = listening && a_scan_of_the_program_runs();
-        match copy_to_use(listening, scan_runs) {
-            Copy::Wait if waited < COPY_WAIT_MAX => {
-                if waited.is_zero() {
-                    println!("Another scan uses the copy. The check waits for it.");
-                }
-                std::thread::sleep(Duration::from_secs(10));
-                waited += Duration::from_secs(10);
-            }
-            copy => return Ok(copy),
-        }
-    }
-}
-
-/// Whether a scan of the program (`scan-bench api`) runs on this machine now. The
-/// check itself runs `scan-bench export`, which the pattern does not match.
-fn a_scan_of_the_program_runs() -> bool {
-    Command::new("pgrep")
-        .args(["-f", "scan-bench api"])
-        .output()
-        .is_ok_and(|output| !output.stdout.is_empty())
 }
 
 /// How many endpoints of the key passed, of how many.
@@ -1744,12 +1714,20 @@ fn export(options: &Options) -> Result<PathBuf, String> {
 }
 
 /// Sets `"writes": true` in the bundle, the step its README gives for a write to run.
+/// Only for a bundle whose base URL is on this machine.
 fn turn_writes_on(api_json: &Path) -> Result<(), String> {
     let text =
         fs::read_to_string(api_json).map_err(|error| format!("{}: {error}", api_json.display()))?;
     let Ok(mut bundle) = serde_json::from_str::<Value>(&text) else {
         return Ok(());
     };
+    let base = bundle["baseUrl"].as_str().unwrap_or_default();
+    if !crate::truth::on_this_machine(base) {
+        return Err(format!(
+            "{}: the bundle calls {base}, which is not on this machine, so its writes stay off",
+            api_json.display()
+        ));
+    }
     if bundle["writes"].as_bool() == Some(true) {
         return Ok(());
     }
@@ -1995,7 +1973,7 @@ mod tests {
         #[test]
         fn a_sign_in_that_calls_no_endpoint_is_refused() {
             let error = Key::load(
-                r#"{ "url": "http://a.test/", "accounts": [{ "user": "u", "password": "p", "role": "user" }],
+                r#"{ "url": "http://127.0.0.1:8200/", "accounts": [{ "user": "u", "password": "p", "role": "user" }],
                     "endpoints": [{ "id": "A", "method": "GET", "path": "/api/a" }] }"#,
                 Path::new("k.json"),
             )
@@ -2007,9 +1985,55 @@ mod tests {
         }
 
         #[test]
+        fn a_key_whose_copy_is_not_on_this_machine_is_refused() {
+            let error = Key::load(
+                r#"{ "url": "https://shop.example/", "endpoints": [{ "method": "GET", "path": "/api/a" }] }"#,
+                Path::new("k.json"),
+            )
+            .expect_err("a public host");
+            assert!(
+                error.starts_with("k.json: ") && error.contains("not on this machine"),
+                "{error}"
+            );
+        }
+
+        #[test]
+        fn writes_are_turned_on_only_for_a_bundle_of_a_copy_on_this_machine() {
+            let dir =
+                std::env::temp_dir().join(format!("scan-bench-writes-{}", std::process::id()));
+            fs::create_dir_all(&dir).expect("a folder");
+            let api_json = dir.join("api.json");
+            let writes = |base: &str| {
+                fs::write(
+                    &api_json,
+                    json!({ "baseUrl": base, "writes": false }).to_string(),
+                )
+                .expect("a bundle");
+                let turned = turn_writes_on(&api_json);
+                let now: Value =
+                    serde_json::from_str(&fs::read_to_string(&api_json).expect("read"))
+                        .expect("json");
+                (turned, now["writes"].clone())
+            };
+            let local = writes("http://127.0.0.1:8200");
+            let public = writes("https://shop.example");
+            let _ = fs::remove_dir_all(&dir);
+            assert_eq!(local, (Ok(()), json!(true)));
+            assert!(
+                public
+                    .0
+                    .as_ref()
+                    .is_err_and(|error| error.contains("not on this machine")),
+                "{:?}",
+                public.0
+            );
+            assert_eq!(public.1, json!(false));
+        }
+
+        #[test]
         fn an_endpoint_listed_twice_is_refused() {
             let error = Key::load(
-                r#"{ "url": "http://a.test/", "endpoints": [
+                r#"{ "url": "http://127.0.0.1:8200/", "endpoints": [
                     { "method": "GET", "path": "/api/a" }, { "id": "GET /api/a", "method": "GET", "path": "/api/a" } ] }"#,
                 Path::new("k.json"),
             )
@@ -3079,21 +3103,11 @@ mod tests {
         use super::*;
 
         #[test]
-        fn a_port_nobody_listens_on_is_the_check_s_to_start() {
+        fn a_port_nobody_listens_on_is_the_check_s_to_start_and_a_copy_that_stands_is_used() {
             assert_eq!(
-                (copy_to_use(false, false), copy_to_use(false, true)),
-                (Copy::Start, Copy::Start)
+                (copy_to_use(false), copy_to_use(true)),
+                (Copy::Start, Copy::Use)
             );
-        }
-
-        #[test]
-        fn a_copy_no_scan_uses_is_used_as_it_is() {
-            assert_eq!(copy_to_use(true, false), Copy::Use);
-        }
-
-        #[test]
-        fn a_copy_a_scan_uses_is_left_to_that_scan() {
-            assert_eq!(copy_to_use(true, true), Copy::Wait);
         }
 
         #[test]
