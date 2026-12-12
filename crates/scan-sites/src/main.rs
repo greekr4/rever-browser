@@ -10,6 +10,7 @@
 
 mod admin;
 mod auth;
+mod booking;
 mod feed;
 mod http;
 mod mail;
@@ -50,6 +51,7 @@ fn copies() -> Vec<Copy> {
         copy::<video::Video>(serve::<video::Video>),
         copy::<search::Search>(serve::<search::Search>),
         copy::<mail::Mail>(serve::<mail::Mail>),
+        copy::<booking::Booking>(serve::<booking::Booking>),
     ]
 }
 

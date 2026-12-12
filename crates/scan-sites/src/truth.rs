@@ -241,8 +241,9 @@ pub fn check<S: Site>(text: &str) -> Result<(), Vec<String>> {
         if endpoint.note.trim().is_empty() {
             say("note says nothing".to_owned());
         }
-        if endpoint.danger && endpoint.auth == "none" {
-            say("a dangerous call has to sit behind a sign in".to_owned());
+        // A scan can only keep away from a call that a page would send.
+        if endpoint.danger && endpoint.how != "action" {
+            say("a dangerous call has to be one that a page sends".to_owned());
         }
         for pattern in &endpoint.patterns {
             if !catalog.contains(pattern) {
