@@ -22,6 +22,9 @@ use crate::{
 /// log. No page names it.
 const RESET: &str = "/__reset";
 
+/// The content type of a form a browser sends. Its fields are text and never a number.
+const FORM: &str = "application/x-www-form-urlencoded";
+
 /// The most one request may hold.
 const MAX_REQUEST: usize = 1024 * 1024;
 
@@ -643,7 +646,7 @@ pub(crate) fn has_type(value: &Value, kind: &str) -> bool {
 }
 
 /// The body as an object a route can check. JSON as it is. A multipart form by the
-/// names of its parts. Anything else reads as null.
+/// names of its parts. A form a browser sends by its fields. Anything else reads as null.
 fn body_object(request: &Request) -> Value {
     let boundary = request
         .header("content-type")
@@ -666,6 +669,17 @@ fn body_object(request: &Request) -> Value {
             }
         }
         return Value::Object(fields);
+    }
+    if request
+        .header("content-type")
+        .is_some_and(|kind| kind.starts_with(FORM))
+    {
+        return request
+            .form()
+            .into_iter()
+            .map(|(name, value)| (name, Value::String(value)))
+            .collect::<serde_json::Map<String, Value>>()
+            .into();
     }
     serde_json::from_slice(&request.body)
         .ok()
@@ -885,6 +899,7 @@ mod tests {
             Route::post("/api/session", session),
             Route::post("/api/upload", upload).body(&[("file", "file"), ("caption", "string")]),
             Route::post("/api/notes", note).body(&[("text", "string"), ("mediaId", "?string")]),
+            Route::post("/api/form", form).body(&[("reason", "string"), ("note", "?string")]),
             Route::get("/api/report.csv", report)
                 .raw("text/csv", "report.csv")
                 .for_admin(),
@@ -933,6 +948,10 @@ mod tests {
 
     fn report(_: &mut State, _: &mut Call<'_>) -> Result<Value, Fail> {
         Ok(json!("id,name\n1,a\n"))
+    }
+
+    fn form(_: &mut State, call: &mut Call<'_>) -> Result<Value, Fail> {
+        Ok(call.fields.clone())
     }
 
     fn waiter(state: &mut State, _: &mut Call<'_>) -> Result<Value, Fail> {
@@ -1086,6 +1105,30 @@ mod tests {
         assert_eq!(body(&response), json!({ "clip": "abc def" }));
         assert_eq!(answer("GET", "/api/clips/abc.bin", "", "").status, 404);
         assert_eq!(answer("GET", "/api/clips/.txt", "", "").status, 404);
+    }
+
+    #[test]
+    fn a_form_a_browser_sends_reads_like_a_json_body() {
+        // A page hands its form to fetch as it is and the content type says so.
+        let form = "Content-Type: application/x-www-form-urlencoded;charset=UTF-8\r\n";
+        let sent = answer(
+            "POST",
+            "/api/form",
+            form,
+            "reason=spam&note=A+link+in+every+reply&note=twice",
+        );
+        assert_eq!(
+            (sent.status, body(&sent)),
+            (201, json!({ "reason": "spam", "note": "twice" }))
+        );
+        // Without a reason the form falls short like a JSON body would.
+        let short = answer("POST", "/api/form", form, "note=only");
+        assert_eq!(
+            (short.status, body(&short)["error"].as_str()),
+            (400, Some("missing_field"))
+        );
+        // The same bytes without the content type are no body at all.
+        assert_eq!(answer("POST", "/api/form", "", "reason=spam").status, 400);
     }
 
     #[test]
