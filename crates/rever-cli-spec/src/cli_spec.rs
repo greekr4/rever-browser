@@ -129,6 +129,13 @@ pub struct CliCommand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<CliBody>,
     pub session_headers: Vec<String>,
+    /// Header flags: each goes out as the request header of its name.
+    #[serde(
+        default,
+        deserialize_with = "saved_flags",
+        skip_serializing_if = "Record::is_empty"
+    )]
+    pub headers: Record<CliParam>,
     pub response_pointers: Vec<String>,
     /// Saved once. Later runs return these fields instead of the raw page.
     #[serde(
@@ -711,6 +718,17 @@ fn header_name(name: &str) -> Option<String> {
     kept.then_some(lower)
 }
 
+/// A request header the site asks for on its own, as the flag it becomes: its name
+/// in lower case. An `x-` name and `idempotency-key` are the site's own. One a page's
+/// library adds (`x-requested-with`), a session header and one that holds a sign-in
+/// are not: their values come from elsewhere.
+fn header_flag(name: &str) -> Option<String> {
+    let lower = name.to_lowercase();
+    let own =
+        (lower.starts_with("x-") && lower != "x-requested-with") || lower == "idempotency-key";
+    (own && !secret_field(&lower) && header_name(&lower).is_none()).then_some(lower)
+}
+
 fn json_pointers(body: Option<&str>) -> Vec<String> {
     json_object(body.unwrap_or(""))
         .unwrap_or_default()
@@ -746,6 +764,7 @@ struct Cluster {
     query: Record<CliParamKind>,
     json_body: Record<CliParamKind>,
     form_body: Record<CliParamKind>,
+    header_flags: Record<CliParamKind>,
     session_headers: BTreeSet<String>,
     pointers: Vec<String>,
     raw_for_effect: String,
@@ -849,6 +868,13 @@ fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url) {
             cluster.session_headers.insert(kept);
         }
     }
+    add_fields(
+        &mut cluster.header_flags,
+        headers
+            .into_iter()
+            .flat_map(|headers| headers.keys())
+            .filter_map(|name| Some((header_flag(name)?, ""))),
+    );
     let pointers = json_pointers(call.response_body.as_deref());
     if pointers.len() > cluster.pointers.len() {
         cluster.pointers = pointers;
@@ -1030,6 +1056,7 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
             evidence_request_ids: cluster.ids,
             params,
             query: to_params(&cluster.query, false),
+            headers: to_params(&cluster.header_flags, false),
             body,
             session_headers: cluster.session_headers.into_iter().collect(),
             response_pointers: cluster.pointers,
@@ -1057,6 +1084,7 @@ pub(crate) fn form_fields(command: &CliCommand) -> Option<&Record<CliParam>> {
 fn flag_lines(command: &CliCommand) -> Vec<String> {
     let groups = [
         ("path", Some(&command.params)),
+        ("header", Some(&command.headers)),
         ("query", Some(&command.query)),
         ("json", json_fields(command)),
         ("form", form_fields(command)),
@@ -1075,6 +1103,7 @@ pub fn command_flag_names(command: &CliCommand) -> Vec<&str> {
     command
         .params
         .keys()
+        .chain(command.headers.keys())
         .chain(command.query.keys())
         .chain(
             json_fields(command)
@@ -1123,7 +1152,13 @@ pub fn captured_flag_values(command: &CliCommand, calls: &[CapturedFlagSource]) 
     let names = command_flag_names(command);
     let mut out: Record<String> = Record::new();
     let mut take = |key: &str, value: &str| {
-        if !names.contains(&key) || out.contains_key(key) || secret_field(key) {
+        // A header flag is never filled: the value of a header is often a key or a
+        // token, and it is the caller's to give.
+        if !names.contains(&key)
+            || command.headers.contains_key(key)
+            || out.contains_key(key)
+            || secret_field(key)
+        {
             return;
         }
         if let Some(safe) = safe_flag_value(value) {
@@ -1294,6 +1329,12 @@ pub fn export_curl(data: &CliData) -> String {
         } else {
             String::new()
         };
+        // A header flag goes out as the request header of its name.
+        let headers: String = command
+            .headers
+            .keys()
+            .map(|name| format!(" -H '{name}: ${name}'"))
+            .collect();
         lines.push(format!(
             "# {}  {} {}  {}",
             command.name, command.method, command.path, command.effect
@@ -1304,7 +1345,7 @@ pub fn export_curl(data: &CliData) -> String {
             lines.push(format!("# selector: {}", extract.selector));
         }
         lines.push(format!(
-            "curl -sS -A \"$UA\" -X {} \"{url}\"{extra}",
+            "curl -sS -A \"$UA\" -X {} \"{url}\"{headers}{extra}",
             command.method
         ));
         lines.push(String::new());
@@ -1826,6 +1867,7 @@ mod tests {
             body: None,
             session_headers: Vec::new(),
             response_pointers: Vec::new(),
+            headers: Record::new(),
             extract: None,
         }
     }
@@ -2003,6 +2045,91 @@ mod tests {
                 .expect("serializes")
                 .contains("hunter2")
         );
+    }
+
+    /// The names of the header flags of `command`.
+    fn headers(command: &CliCommand) -> Vec<&str> {
+        command.headers.keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn a_header_the_site_asks_for_becomes_a_flag_that_no_capture_fills() {
+        let data = compile(&[CapturedCall {
+            resource_type: Some("Fetch".to_owned()),
+            status: Some(201),
+            request_headers: Some(strings([
+                ("Idempotency-Key", "k-1"),
+                ("X-Tenant", "acme"),
+                ("X-Requested-With", "XMLHttpRequest"),
+                ("Accept", "application/json"),
+                ("X-Api-Key", "SECRET-KEY"),
+                ("X-Csrf-Token", "t1"),
+            ])),
+            ..post(
+                "post",
+                "https://shop.example/api/checkout",
+                r#"{"email":"a@b.test"}"#,
+            )
+        }]);
+        let command = &data.commands[0];
+        // A header of the site's own is a flag. One a browser adds, one that holds
+        // a sign-in and a session header are not.
+        assert_eq!(
+            (headers(command), command_flag_names(command)),
+            (
+                vec!["idempotency-key", "x-tenant"],
+                vec!["idempotency-key", "x-tenant", "email"]
+            )
+        );
+        assert!(command.headers.values().all(|param| !param.required));
+        let filled = captured_flag_values(
+            command,
+            &[CapturedFlagSource {
+                url: "https://shop.example/api/checkout".to_owned(),
+                request_post_data: Some(r#"{"email":"a@b.test"}"#.to_owned()),
+                request_headers: Some(strings([("Idempotency-Key", "k-1"), ("X-Tenant", "acme")])),
+            }],
+        );
+        assert_eq!(filled, strings([("email", "a@b.test")]));
+        let saved = serde_json::to_string(&data).expect("serializes");
+        for value in ["k-1", "SECRET-KEY", "acme"] {
+            assert!(!saved.contains(value), "{value} reached the spec");
+        }
+    }
+
+    #[test]
+    fn a_command_without_a_header_flag_writes_none() {
+        let data = compile(&[post("post", "https://shop.example/api/items", "{}")]);
+        assert!(data.commands[0].headers.is_empty());
+        assert!(
+            !serde_json::to_string(&data.commands[0])
+                .expect("serializes")
+                .contains("headers")
+        );
+    }
+
+    #[test]
+    fn a_header_flag_is_listed_and_exported_as_a_header() {
+        let listed = CliCommand {
+            headers: record([("idempotency-key", optional(CliParamKind::String))]),
+            ..command("post-checkout", "POST", "/api/checkout")
+        };
+        let data = CliData {
+            site: "shop".to_owned(),
+            title: "shop.example".to_owned(),
+            base_url: "https://shop.example".to_owned(),
+            commands: vec![listed],
+            writes: false,
+        };
+        assert_eq!(
+            describe_cli(&data, None).lines().nth(6),
+            Some("  --idempotency-key string header")
+        );
+        assert!(export_curl(&data).contains("-H 'idempotency-key: $idempotency-key'"));
+        let example: Value =
+            serde_json::from_str(&cli_run_example("r1", &data.commands[0], &Record::new()))
+                .expect("JSON");
+        assert_eq!(example["inputs"], json!({ "idempotency-key": "" }));
     }
 
     #[test]
