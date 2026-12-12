@@ -554,6 +554,31 @@ pub fn static_asset(path: &str) -> bool {
     STATIC_EXT.iter().any(|ext| lower.ends_with(ext))
 }
 
+/// A JSONP data request looks like a script load. Recognize one callback name
+/// without evaluating any part of the request or response.
+pub fn jsonp_script(method: &str, url: &Url, mime: Option<&str>) -> bool {
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| fixed_regex(r"^[$a-zA-Z_][$a-zA-Z_0-9]*(\.[$a-zA-Z_][$a-zA-Z_0-9]*)*$"));
+    let mime = mime
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if !method.eq_ignore_ascii_case("GET")
+        || !(mime.eq_ignore_ascii_case("application/javascript")
+            || mime.eq_ignore_ascii_case("text/javascript"))
+        || static_asset(url.path())
+    {
+        return false;
+    }
+    let mut callbacks = url.query_pairs().filter(|(key, _)| key == "callback");
+    callbacks
+        .next()
+        .is_some_and(|(_, name)| NAME.is_match(&name))
+        && callbacks.next().is_none()
+}
+
 pub fn scrub_secrets(text: &str) -> String {
     let bearer = BEARER_RE.replace_all(text, "Bearer ****");
     JWT_RE.replace_all(&bearer, "****").into_owned()
@@ -949,7 +974,10 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
         }
         let resource_type = call.resource_type.as_deref().unwrap_or("").to_lowercase();
         let path = pathname(&url);
-        if DROPPED_TYPES.contains(&resource_type.as_str()) || static_asset(&path) {
+        let dropped = DROPPED_TYPES.contains(&resource_type.as_str())
+            && !(resource_type == "script"
+                && jsonp_script(&call.method, &url, call.mime_type.as_deref()));
+        if dropped || static_asset(&path) {
             continue;
         }
         let method = if call.method.is_empty() {
