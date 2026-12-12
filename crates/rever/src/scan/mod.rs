@@ -45,7 +45,8 @@ pub(crate) use run_log::Scratch;
 
 use checks::{MACHINE_CHECKS, checklist_for, checklist_keeping};
 use endpoints::{
-    api_endpoints, capture_note, connected_hosts, merge_query_endpoints, page_key, parse_links,
+    api_endpoints, capture_note, connected_hosts, merge_query_endpoints, page_key, page_templates,
+    parse_links, path_of, template_masks,
 };
 use log::{
     finding_saved, finding_title, machine_finding, named_tab, shell_summary, short_tag, tool_action,
@@ -111,6 +112,10 @@ const EXPLORE_DEADLINE: Duration = Duration::from_secs(3 * 60);
 const EXPLORE_PARALLEL: usize = 3;
 /// Page actions one explore worker may take. Its session ends on the result of the last.
 const EXPLORE_ACTION_CAP: u8 = 12;
+/// Pages of one template an exploring scan starts at most. The rest of the
+/// template's pages leave the queue: the product pages of a shop have the same
+/// controls, and on 2026-12-12 six of nine workers went to six of them.
+const PAGES_PER_TEMPLATE: usize = 2;
 /// Tokens one explore page may spend, its retries included: input, cache writes,
 /// cache reads and output together. Checked when a usage event arrives, so a worker
 /// passes it by at most one model call.
@@ -200,6 +205,41 @@ impl Drop for LabHostsForTest {
 /// A lab host off loopback for tests: a site no other test of this crate names.
 #[cfg(test)]
 pub(crate) const LAB_OFF_LOOPBACK: &str = "https://shop.lab-asks-first.test/";
+
+/// A test hook: the agent and model a scan's sessions run on when `value` names
+/// them, as `REVER_TEST_SCAN_MODEL` does for a test instance that a harness starts
+/// and no one clicks (`scan-bench api`). A `glm` model is GLM through the Claude CLI
+/// and anything else is that model of the Claude CLI, as the dialog's model chip picks
+/// them. `None`, for nothing named, leaves the app's default: a user's app never sets
+/// the variable.
+pub fn test_scan_model_named(
+    value: Option<&str>,
+) -> Option<(rever_ui_state::constants::AcpAgentId, String)> {
+    use rever_ui_state::constants::AcpAgentId;
+    let model = value?.trim();
+    if model.is_empty() {
+        return None;
+    }
+    // `glm` alone is GLM at its own default, which the picker calls `default`.
+    let glm = model.starts_with("glm");
+    Some((
+        if glm {
+            AcpAgentId::Glm
+        } else {
+            AcpAgentId::ClaudeCode
+        },
+        match (glm, model) {
+            (true, "glm") => "default".to_owned(),
+            _ => model.to_owned(),
+        },
+    ))
+}
+
+/// The test hook [`test_scan_model_named`] for this process's environment
+/// (`REVER_TEST_SCAN_MODEL`).
+pub fn test_scan_model_from_env() -> Option<(rever_ui_state::constants::AcpAgentId, String)> {
+    test_scan_model_named(std::env::var("REVER_TEST_SCAN_MODEL").ok().as_deref())
+}
 
 /// What a scan is for. Both share the dialog, the phase machine and the tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -314,6 +354,9 @@ pub enum TabStatus {
     Inspecting,
     Done,
     Failed,
+    /// Left out without a worker: a page of a template whose first pages were
+    /// explored. Not done.
+    Skipped,
 }
 
 #[derive(Clone, Debug)]
@@ -717,6 +760,11 @@ pub struct ScanRun {
     loading: std::collections::HashMap<usize, String>,
     /// Pages whose new tab the app is opening: no slot loads them meanwhile.
     awaiting_tab: std::collections::HashSet<String>,
+    /// The template keys of the pages a tab was asked for or loaded. A page of a
+    /// template nobody started on goes before the sibling of one somebody did.
+    started_templates: std::collections::HashSet<String>,
+    /// Pages started so far, per template key.
+    started_count: std::collections::HashMap<String, usize>,
     /// Slots whose links the app is reading. Such a slot keeps its page until then.
     collecting: std::collections::HashSet<usize>,
     /// Pages an exploring scan queued so far. It stops at `pages`.
@@ -797,6 +845,8 @@ impl ScanRun {
             slots: Vec::new(),
             loading: std::collections::HashMap::new(),
             awaiting_tab: std::collections::HashSet::new(),
+            started_templates: std::collections::HashSet::new(),
+            started_count: std::collections::HashMap::new(),
             collecting: std::collections::HashSet::new(),
             explore_queued: 0,
             passed: Vec::new(),
@@ -937,6 +987,109 @@ impl ScanRun {
         self.queue.push_back(Job::new(url));
     }
 
+    /// A tab is on its way to `url` or loading it: its template counts as started.
+    fn start_page(&mut self, url: &str) {
+        let waiting = self.waiting_pages();
+        if let Some(template) = page_templates(&waiting).get(url) {
+            *self.started_count.entry(template.clone()).or_default() += 1;
+        }
+        self.started_templates.extend(
+            template_masks(&path_of(url))
+                .into_iter()
+                .map(|(key, _)| key),
+        );
+    }
+
+    /// The pages that wait for a tab or for a worker on one.
+    fn waiting_pages(&self) -> Vec<&str> {
+        self.queue
+            .iter()
+            .map(|job| job.url.as_str())
+            .chain(self.pool.iter().filter_map(|turn| turn.url.as_deref()))
+            .chain(self.awaiting_tab.iter().map(String::as_str))
+            .chain(self.loading.values().map(String::as_str))
+            .collect()
+    }
+
+    /// Where in the queue the next page is: the first that passes `ready`. A page
+    /// of a template nobody started on goes before the sibling of one somebody did.
+    /// The pages of a template that had [`PAGES_PER_TEMPLATE`] started leave the
+    /// queue here, so they wait for no worker.
+    fn next_page(&mut self, ready: impl Fn(&Job) -> bool) -> Option<usize> {
+        let (fresh_page, folded) = {
+            let waiting = self.waiting_pages();
+            let templates = page_templates(&waiting);
+            let fresh = |at: usize| {
+                templates
+                    .get(self.queue[at].url.as_str())
+                    .is_none_or(|template| !self.started_templates.contains(template))
+            };
+            let fresh_page = self
+                .queue
+                .iter()
+                .enumerate()
+                .position(|(at, job)| ready(job) && fresh(at));
+            // Every page left belongs to a template somebody started on. Of a
+            // template that had its fill, the pages are folded.
+            let folded: Vec<(String, String, usize)> = self
+                .queue
+                .iter()
+                .enumerate()
+                .filter(|(at, job)| ready(job) && !fresh(*at))
+                .filter_map(|(_, job)| {
+                    let template = templates.get(job.url.as_str())?;
+                    let started = *self.started_count.get(template)?;
+                    (started >= PAGES_PER_TEMPLATE)
+                        .then(|| (job.url.clone(), template.clone(), started))
+                })
+                .collect();
+            (fresh_page, folded)
+        };
+        if let Some(at) = fresh_page {
+            return Some(at);
+        }
+        if !folded.is_empty() {
+            self.fold(folded);
+        }
+        self.queue
+            .iter()
+            .enumerate()
+            .position(|(_, job)| ready(job))
+    }
+
+    /// The pages of a template that had its fill leave the queue. Their tiles read
+    /// as skipped, and the scan's log says which pages went into which template.
+    fn fold(&mut self, folded: Vec<(String, String, usize)>) {
+        let mut by_template: Vec<(String, usize, Vec<String>)> = Vec::new();
+        for (url, template, started) in folded {
+            match by_template.iter_mut().find(|(key, _, _)| *key == template) {
+                Some((_, _, urls)) => urls.push(url),
+                None => by_template.push((template, started, vec![url])),
+            }
+        }
+        for (template, started, urls) in by_template {
+            self.queue.retain(|job| !urls.contains(&job.url));
+            for url in &urls {
+                self.mark_tile(url, TabStatus::Skipped, 0);
+            }
+            let mask = template
+                .split_once(':')
+                .map_or(template.as_str(), |(_, mask)| mask);
+            self.log(
+                LineKind::Phase,
+                format!(
+                    "Folded {} page(s) into {mask}: {started} of the template were started",
+                    urls.len()
+                ),
+                None,
+            );
+            self.record(
+                "fold",
+                json!({ "template": mask, "started": started, "pages": urls }),
+            );
+        }
+    }
+
     /// Load the next waiting page into each scan tab no worker needs. A tab is
     /// needed while a page in the pool or the queue is on it, while it loads and
     /// while its links are read.
@@ -953,14 +1106,19 @@ impl ScanRun {
             if busy {
                 continue;
             }
-            let Some(job) = self.queue.iter().find(|job| {
-                !self.tab_of.contains_key(&job.url)
-                    && !self.is_loading(&job.url)
-                    && !self.awaiting_tab.contains(&job.url)
-            }) else {
+            let on_a_tab: Vec<String> = self.tab_of.keys().cloned().collect();
+            let loading: Vec<String> = self.loading.values().cloned().collect();
+            let awaiting: Vec<String> = self.awaiting_tab.iter().cloned().collect();
+            let waiting = |job: &Job| {
+                !on_a_tab.contains(&job.url)
+                    && !loading.contains(&job.url)
+                    && !awaiting.contains(&job.url)
+            };
+            let Some(at) = self.next_page(waiting) else {
                 return;
             };
-            let url = job.url.clone();
+            let url = self.queue[at].url.clone();
+            self.start_page(&url);
             self.loading.insert(slot, url.clone());
             self.explore_actions.push(ScanAction::LoadInTab(slot, url));
         }
@@ -2215,10 +2373,19 @@ impl ScanRun {
             self.queue_page(url.clone());
             pages.push(url);
         }
-        // The target has its tab. The next pages get one each up to the pool's size.
-        for url in pages.iter().skip(1).take(EXPLORE_PARALLEL - 1) {
+        // The target has its tab. The next pages get one each up to the pool's size:
+        // a page of a template nobody started on before the sibling of one that has.
+        let target = self.target.clone();
+        for _ in 0..EXPLORE_PARALLEL - 1 {
+            let awaiting: Vec<String> = self.awaiting_tab.iter().cloned().collect();
+            let other = |job: &Job| job.url != target && !awaiting.contains(&job.url);
+            let Some(at) = self.next_page(other) else {
+                break;
+            };
+            let url = self.queue[at].url.clone();
+            self.start_page(&url);
             self.awaiting_tab.insert(url.clone());
-            actions.push(ScanAction::OpenTab(url.clone()));
+            actions.push(ScanAction::OpenTab(url));
         }
         self.explore_since = Some(Instant::now());
         self.log(
@@ -2599,11 +2766,13 @@ impl ScanRun {
                 .clone()
                 .unwrap_or_else(|| "finished".to_owned()),
         };
-        let pages_done = self
-            .tabs
-            .iter()
-            .filter(|tile| tile.status == TabStatus::Done)
-            .count();
+        let pages = |status: TabStatus| {
+            self.tabs
+                .iter()
+                .filter(|tile| tile.status == status)
+                .count()
+        };
+        let (pages_done, pages_skipped) = (pages(TabStatus::Done), pages(TabStatus::Skipped));
         self.record(
             "scan_end",
             json!({
@@ -2611,6 +2780,7 @@ impl ScanRun {
                 "secs": self.started.elapsed().as_secs(),
                 "pages_opened": self.opened.len(),
                 "pages_done": pages_done,
+                "pages_skipped": pages_skipped,
                 "endpoints": self.site_endpoints(),
                 "summaries": summaries,
                 "findings": self.findings,
@@ -2695,6 +2865,29 @@ mod tests {
     use super::probes::{body_params, probes_for};
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_scan_model_named_for_a_test_instance_tells_the_agent_from_its_name() {
+        use rever_ui_state::constants::AcpAgentId;
+        let named = |value: &str| test_scan_model_named(Some(value));
+        assert_eq!(
+            named("glm-5.4[1m]"),
+            Some((AcpAgentId::Glm, "glm-5.4[1m]".to_owned()))
+        );
+        assert_eq!(
+            named("claude-sonnet-5-5"),
+            Some((AcpAgentId::ClaudeCode, "claude-sonnet-5-5".to_owned()))
+        );
+        // `glm` alone is GLM at its own default, as the picker's `default` is.
+        assert_eq!(
+            named("  glm  "),
+            Some((AcpAgentId::Glm, "default".to_owned()))
+        );
+        // Nothing named leaves the app's default.
+        for value in [None, Some(""), Some("  ")] {
+            assert_eq!(test_scan_model_named(value), None, "{value:?}");
+        }
+    }
 
     #[test]
     fn extracts_only_same_site_page_links_excluding_assets() {
@@ -5919,6 +6112,162 @@ mod api_scan_tests {
                 !avoid.contains("(pressed on") && rest.contains("(pressed on"),
                 "{line}"
             );
+        }
+
+        #[test]
+        fn pages_under_one_parent_are_one_template_from_three_on() {
+            let page = |path: &str| format!("{LAB}{path}");
+            let (kettle, living) = (page("product/101"), page("product/202"));
+            let (cart, account) = (page("cart"), page("account"));
+            let (order, other) = (page("orders/7/receipt"), page("orders/8/receipt"));
+            let third = page("product/303");
+            let pages = [
+                kettle.as_str(),
+                third.as_str(),
+                living.as_str(),
+                cart.as_str(),
+                account.as_str(),
+                LAB,
+                order.as_str(),
+                other.as_str(),
+            ];
+            let templates = page_templates(&pages);
+            // Three pages under one parent: one template.
+            assert_eq!(templates[kettle.as_str()], templates[third.as_str()]);
+            assert_eq!(templates[kettle.as_str()], templates[living.as_str()]);
+            // Two siblings are not three: each is a page of its own.
+            assert_ne!(templates[order.as_str()], templates[other.as_str()]);
+            // Top level routes share no parent: none is the sibling of another.
+            assert_ne!(templates[cart.as_str()], templates[account.as_str()]);
+            assert_ne!(templates[cart.as_str()], templates[LAB]);
+            assert_eq!(templates.len(), pages.len());
+            assert!(page_templates(&[]).is_empty());
+            // Pages whose last segment is a name are different screens, however many.
+            let names = [
+                page("settings/profile"),
+                page("settings/security"),
+                page("settings/billing"),
+                page("settings/team"),
+            ];
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let templates = page_templates(&names);
+            let distinct: std::collections::HashSet<&String> = templates.values().collect();
+            assert_eq!(distinct.len(), names.len(), "{templates:?}");
+        }
+
+        #[test]
+        fn a_page_of_its_own_template_gets_a_tab_before_the_sibling_of_a_started_one() {
+            let mut scan = exploring(20);
+            let product = |n: usize| format!("{LAB}product/{n}");
+            let mut pages: Vec<String> = (1..=5).map(product).collect();
+            pages.extend([lab_page(1), lab_page(2), lab_page(3)]);
+            scan.set_links(&links(&pages));
+            let mut spawned = 0;
+            let actions = pump(&mut scan, &mut spawned);
+            // The tabs after the target's go to the first product page and to a page of
+            // its own, not to two product pages.
+            let opened: Vec<String> = actions
+                .into_iter()
+                .filter_map(|action| match action {
+                    ScanAction::OpenTab(url) => Some(url),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(opened, [product(1), lab_page(1)]);
+            scan.tab_opened(&product(1), Some(1));
+            scan.tab_opened(&lab_page(1), Some(2));
+            // No worker runs, so every tab is free for the next page: the two pages of
+            // their own template that waited behind the product pages, and only then
+            // another product page.
+            let actions = pump(&mut scan, &mut spawned);
+            let loaded: Vec<(usize, String)> = actions
+                .into_iter()
+                .filter_map(|action| match action {
+                    ScanAction::LoadInTab(slot, url) => Some((slot, url)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                loaded,
+                [(0, lab_page(2)), (1, lab_page(3)), (2, product(2)),]
+            );
+        }
+
+        #[test]
+        fn a_template_is_explored_twice_and_its_other_pages_are_folded() {
+            let mut scan = exploring(20);
+            let product = |n: usize| format!("{LAB}product/{n}");
+            let mut pages: Vec<String> = (1..=6).map(product).collect();
+            pages.push(lab_page(1));
+            scan.set_links(&links(&pages));
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(&product(1), Some(1));
+            scan.tab_opened(&lab_page(1), Some(2));
+            let actions = pump(&mut scan, &mut spawned);
+            let loaded: Vec<(usize, String)> = actions
+                .into_iter()
+                .filter_map(|action| match action {
+                    ScanAction::LoadInTab(slot, url) => Some((slot, url)),
+                    _ => None,
+                })
+                .collect();
+            // Every tab is free. The second product page gets one. The other four
+            // wait for no worker: two pages of their template were started already.
+            assert_eq!(loaded, [(0, product(2))]);
+            // The page on its way to a tab waits in the queue until its worker takes it.
+            assert_eq!(queued(&scan), [product(2)]);
+            assert!(
+                logged(&scan, "Folded 4 page(s) into /product/*"),
+                "{:?}",
+                scan.log.iter().map(|line| &line.text).collect::<Vec<_>>()
+            );
+            // The folded tiles read as skipped, never as done. Only the page on its way
+            // to a tab waits.
+            let count = |status: TabStatus| {
+                scan.tabs
+                    .iter()
+                    .filter(|tile| tile.status == status)
+                    .count()
+            };
+            assert_eq!(
+                (
+                    count(TabStatus::Skipped),
+                    count(TabStatus::Done),
+                    count(TabStatus::Opening)
+                ),
+                (4, 0, 1)
+            );
+        }
+
+        #[test]
+        fn pages_whose_names_differ_are_never_folded() {
+            let mut scan = exploring(20);
+            let pages: Vec<String> = ["profile", "security", "billing", "team", "keys"]
+                .iter()
+                .map(|name| format!("{LAB}settings/{name}"))
+                .collect();
+            scan.set_links(&links(&pages));
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(&pages[0], Some(1));
+            scan.tab_opened(&pages[1], Some(2));
+            pump(&mut scan, &mut spawned);
+            assert!(!logged(&scan, "Folded"));
+            assert!(
+                scan.tabs
+                    .iter()
+                    .all(|tile| tile.status != TabStatus::Skipped)
+            );
+            // Every settings page is still a page to explore.
+            for page in &pages {
+                assert!(
+                    queued(&scan).contains(page)
+                        || scan.tab_of.contains_key(page)
+                        || scan.loading.values().any(|loading| loading == page),
+                    "{page} left the scan"
+                );
+            }
         }
 
         #[test]

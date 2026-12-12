@@ -661,6 +661,12 @@ fn templify(pathname: &str) -> String {
         .join("/")
 }
 
+/// Whether a path segment is an id, as the compiler reads one when it makes a
+/// template of a path: digits, a UUID, a long hex run.
+pub fn is_id_segment(seg: &str) -> bool {
+    is_dynamic(seg)
+}
+
 fn slugify(method: &str, template: &str) -> String {
     let mut body = String::with_capacity(template.len());
     for c in template.to_lowercase().chars() {
