@@ -415,6 +415,7 @@ pub async fn execute_cli(ctx: &ToolContext, input: CliRun<'_>) -> CliRunResult {
     if let Some(content_type) = content_type {
         headers.insert("content-type".to_owned(), content_type.to_owned());
     }
+    headers.extend(built.headers);
     headers.extend(session_header_values(
         ctx,
         input.base_url,
@@ -801,6 +802,29 @@ mod tests {
                 ("content-type", "application/json"),
                 ("x-csrf-token", "tok2")
             ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_header_flag_goes_out_as_its_header() {
+        let ctx = context();
+        capture(
+            &ctx,
+            "h1",
+            "POST",
+            "https://shop.test/api/checkout",
+            |patch| {
+                patch.request_headers = headers(&[("X-Tenant", "acme")]);
+            },
+        );
+        let data =
+            compile_captured(&ctx, &["h1".to_owned()], &names(&[("h1", "checkout")])).unwrap();
+        let sender = FakeSender::body(&ctx, 200, "{}");
+        let result = run(&ctx, &data, "checkout", true, &[("x-tenant", "beta")]).await;
+        assert!(result.ok);
+        assert_eq!(
+            lock(&sender.sent)[0].headers,
+            inputs(&[("x-tenant", "beta")])
         );
     }
 
