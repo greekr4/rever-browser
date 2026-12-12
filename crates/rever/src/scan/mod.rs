@@ -490,6 +490,8 @@ struct Turn {
     limit: Option<Duration>,
     /// Page actions an explore worker took ([`EXPLORE_ACTIONS`]).
     actions: u8,
+    /// Tool calls the worker made so far.
+    calls: u8,
     /// A usage event with tokens in it arrived for this worker.
     counted: bool,
     /// The worker's number in the scan's log (`w1`, `w2` and on).
@@ -527,6 +529,8 @@ impl Turn {
             started: Instant::now(),
             limit,
             actions: 0,
+
+            calls: 0,
             counted: false,
             id,
             tokens: 0,
@@ -558,7 +562,7 @@ impl Turn {
         }
         let secs = self.limit.map_or(0, |limit| limit.as_secs());
         self.session = None;
-        self.failed = Some(format!("{secs}초 시간 상한 — 워커를 중단했다"));
+        self.failed = Some(format!("Stopped at the {secs} s time cap"));
         self.stopped = true;
         self.done = true;
         Some(secs)
@@ -1084,7 +1088,7 @@ impl ScanRun {
         );
         let turn = &mut self.pool[at];
         turn.session = None;
-        turn.failed = Some("사용자가 워커를 중단했다".to_owned());
+        turn.failed = Some("Stopped by the user".to_owned());
         turn.stopped = true;
         turn.done = true;
         true
@@ -1403,10 +1407,13 @@ impl ScanRun {
                     // cut off at its deadline, or refused by the dedup/noise gate,
                     // persisted nothing yet still bumped the count.
                     turn.outcome.pending_cli = !calls.is_empty();
+                    turn.calls = turn.calls.saturating_add(1);
                     // The model answered, so its call was counted before this: no
                     // count means the caps cannot see the spend. A public target
-                    // stops rather than run blind. A lab target only says so.
-                    if self.explore && !turn.done && !turn.counted {
+                    // stops rather than run blind. A lab target only says so. A
+                    // model that reports usage gives it after the call (GLM does),
+                    // so the first call of a worker is not judged.
+                    if self.explore && !turn.done && !turn.counted && turn.calls > 1 {
                         if self.holds_fence() {
                             self.stop_for("No token count from the model. The worker stopped");
                             self.cut_turn(turn, "fail_closed");
@@ -2515,6 +2522,8 @@ impl ScanRun {
                     job: None,
                     stopped: false,
                     actions: 0,
+
+                    calls: 0,
                     counted: false,
                     id,
                     tokens: 0,
@@ -4719,6 +4728,8 @@ mod tests {
             job: None,
             stopped: false,
             actions: 0,
+
+            calls: 0,
             counted: false,
             id: 0,
             tokens: 0,
@@ -4775,10 +4786,7 @@ mod tests {
         let mut run = run_with_workers(&["http://a.test/one", "http://a.test/two"]);
         assert!(run.stop_worker("http://a.test/one"));
         assert!(run.pool[0].done);
-        assert_eq!(
-            run.pool[0].failed.as_deref(),
-            Some("사용자가 워커를 중단했다")
-        );
+        assert_eq!(run.pool[0].failed.as_deref(), Some("Stopped by the user"));
         assert!(!run.pool[1].done);
         // 이미 끝난 워커와 없는 주소는 건드리지 않는다.
         assert!(!run.stop_worker("http://a.test/one"));
@@ -4822,10 +4830,7 @@ mod tests {
         turn.enforce_deadline();
         assert!(turn.done);
         assert!(turn.session.is_none());
-        assert_eq!(
-            turn.failed.as_deref(),
-            Some("60초 시간 상한 — 워커를 중단했다")
-        );
+        assert_eq!(turn.failed.as_deref(), Some("Stopped at the 60 s time cap"));
     }
 
     #[test]
@@ -4991,7 +4996,7 @@ mod tests {
             status: TabStatus::Inspecting,
             findings: 0,
         }];
-        let mut stopped = failed_turn("http://a.test/one", 0, "360초 시간 상한 — 워커를 중단했다");
+        let mut stopped = failed_turn("http://a.test/one", 0, "Stopped at the 360 s time cap");
         stopped.stopped = true;
         scan.pool = vec![stopped];
         scan.reap_pool();
@@ -5410,6 +5415,8 @@ mod api_scan_tests {
                 started: Instant::now(),
                 limit: Some(EXPLORE_DEADLINE),
                 actions: 0,
+
+                calls: 0,
                 counted: false,
                 id: 1,
                 tokens: 0,
@@ -6343,10 +6350,18 @@ mod api_scan_tests {
         #[test]
         fn a_tool_call_without_a_token_count_stops_the_scan() {
             let mut scan = exploring_public();
+            // The worker's own tab is 0, the tab its calls name.
+            scan.tab_of.insert(LAB.to_owned(), 0);
             let mut turn = live_turn(LAB);
-            let mut call = action("browser_click", LAB);
-            call.remove(0);
-            scan.apply_events(&mut turn, call);
+            let uncounted = || {
+                let mut call = action("browser_click", TARGET);
+                call.remove(0);
+                call
+            };
+            scan.apply_events(&mut turn, uncounted());
+            // A model that reports usage gives it after the call: the first call is not judged.
+            assert_eq!((turn.done, scan.stop), (false, false));
+            scan.apply_events(&mut turn, uncounted());
             assert_eq!((turn.done, turn.stopped, scan.stop), (true, true, true));
             let mut spawned = 0;
             pump(&mut scan, &mut spawned);
@@ -6355,12 +6370,46 @@ mod api_scan_tests {
         }
 
         #[test]
+        fn the_usage_of_a_response_that_comes_after_its_call_is_seen_in_full() {
+            // What GLM through Z.ai sends: zeros when the response starts and the
+            // input side when it ends, after the tool call.
+            let mut scan = exploring_public();
+            // The worker's own tab is 0, the tab its calls name.
+            scan.tab_of.insert(LAB.to_owned(), 0);
+            let mut turn = live_turn(LAB);
+            let mut call = action("browser_click", TARGET);
+            call.remove(0);
+            scan.apply_events(&mut turn, call);
+            let zero = usage(0, 0);
+            let end = AgentEvent::Usage(Usage {
+                input: 3_037,
+                cache_read: 2_112,
+                output: 34,
+                ..Usage::default()
+            });
+            scan.apply_events(&mut turn, vec![zero, end]);
+            assert_eq!(scan.tokens_total, 5_183);
+            let mut call = action("browser_click", TARGET);
+            call.remove(0);
+            scan.apply_events(&mut turn, call);
+            assert_eq!((turn.done, scan.stop), (false, false));
+            assert!(!logged(&scan, "No token count"));
+        }
+
+        #[test]
         fn a_count_of_zero_is_no_count() {
             let mut scan = exploring_public();
+            // The worker's own tab is 0, the tab its calls name.
+            scan.tab_of.insert(LAB.to_owned(), 0);
             let mut turn = live_turn(LAB);
-            let mut call = action("browser_click", LAB);
-            call[0] = usage(0, 0);
-            scan.apply_events(&mut turn, call);
+            let zero_count = || {
+                let mut call = action("browser_click", TARGET);
+                call[0] = usage(0, 0);
+                call
+            };
+            scan.apply_events(&mut turn, zero_count());
+            assert_eq!((turn.done, scan.stop), (false, false));
+            scan.apply_events(&mut turn, zero_count());
             assert_eq!((turn.done, scan.stop), (true, true));
         }
 
