@@ -793,13 +793,11 @@ fn header_name(name: &str) -> Option<String> {
 }
 
 /// A request header the site asks for on its own, as the flag it becomes: its name
-/// in lower case. An `x-` name and `idempotency-key` are the site's own. One a page's
-/// library adds (`x-requested-with`), a session header and one that holds a sign-in
-/// are not: their values come from elsewhere.
+/// in lower case. This includes library headers such as `x-requested-with`.
+/// Session and sign-in headers get their values elsewhere.
 fn header_flag(name: &str) -> Option<String> {
     let lower = name.to_lowercase();
-    let own =
-        (lower.starts_with("x-") && lower != "x-requested-with") || lower == "idempotency-key";
+    let own = lower.starts_with("x-") || lower == "idempotency-key";
     // The name goes into the curl script and a request line: letters, digits and `-`.
     let plain = (1..=80).contains(&lower.len())
         && lower
@@ -2284,13 +2282,12 @@ mod tests {
             )
         }]);
         let command = &data.commands[0];
-        // A header of the site's own is a flag. One a browser adds, one that holds
-        // a sign-in and a session header are not.
+        // A library's request marker can be required by the server too.
         assert_eq!(
             (headers(command), command_flag_names(command)),
             (
-                vec!["idempotency-key", "x-tenant"],
-                vec!["idempotency-key", "x-tenant", "email"]
+                vec!["idempotency-key", "x-tenant", "x-requested-with"],
+                vec!["idempotency-key", "x-tenant", "x-requested-with", "email"]
             )
         );
         assert!(command.headers.values().all(|param| !param.required));
@@ -2299,12 +2296,16 @@ mod tests {
             &[CapturedFlagSource {
                 url: "https://shop.example/api/checkout".to_owned(),
                 request_post_data: Some(r#"{"email":"a@b.test"}"#.to_owned()),
-                request_headers: Some(strings([("Idempotency-Key", "k-1"), ("X-Tenant", "acme")])),
+                request_headers: Some(strings([
+                    ("Idempotency-Key", "k-1"),
+                    ("X-Tenant", "acme"),
+                    ("X-Requested-With", "XMLHttpRequest"),
+                ])),
             }],
         );
         assert_eq!(filled, strings([("email", "a@b.test")]));
         let saved = serde_json::to_string(&data).expect("serializes");
-        for value in ["k-1", "SECRET-KEY", "acme"] {
+        for value in ["k-1", "SECRET-KEY", "acme", "XMLHttpRequest"] {
             assert!(!saved.contains(value), "{value} reached the spec");
         }
     }
