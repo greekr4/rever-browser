@@ -333,12 +333,7 @@ impl Runner {
             headers.push(("content-type".to_owned(), content_type.to_owned()));
         }
         // A header flag goes out as the request header of its name.
-        headers.extend(command.headers.keys().filter_map(|name| {
-            flags
-                .get(name)
-                .filter(|value| !value.is_empty())
-                .map(|value| (name.clone(), value.clone()))
-        }));
+        headers.extend(built.headers);
         headers.extend(self.sign_in(command));
         Ok(Request {
             url: built.url,
