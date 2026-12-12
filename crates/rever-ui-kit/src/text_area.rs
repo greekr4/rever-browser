@@ -22,6 +22,8 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use crate::text_input as kit;
+use crate::text_input::Submitted;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId,
@@ -29,8 +31,6 @@ use gpui::{
     Pixels, Point, ScrollEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, WrappedLine, div, fill, point, prelude::*, px, relative, rgba, size,
 };
-use rever_ui_kit::text_input as kit;
-use rever_ui_kit::text_input::Submitted;
 use unicode_segmentation::UnicodeSegmentation;
 
 impl EventEmitter<Submitted> for TextArea {}

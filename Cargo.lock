@@ -7281,7 +7281,6 @@ dependencies = [
  "rever-ui-websocket",
  "serde",
  "serde_json",
- "unicode-segmentation",
 ]
 
 [[package]]
