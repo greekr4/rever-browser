@@ -8,7 +8,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use rever_cli_spec::shelf::{SHELF_VERSION, ShelfSite};
+use rever_api_export::capture;
+use rever_cli_spec::shelf::ShelfSite;
 
 /// The file of a site: its origin with everything but letters, digits, `.` and `-`
 /// turned into `_`, e.g. `https_api.example.com.json`.
@@ -89,12 +90,9 @@ impl ShelfFiles {
     }
 }
 
+/// The one reader of a site file: `rever api export` reads the same file the same way.
 fn read_site(path: &Path) -> io::Result<ShelfSite> {
-    let site: ShelfSite = serde_json::from_str(&fs::read_to_string(path)?)?;
-    if site.version > SHELF_VERSION {
-        return Err(io::Error::other("written by a newer version of the app"));
-    }
-    Ok(site)
+    capture::read_site(path).map_err(io::Error::other)
 }
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {
@@ -130,7 +128,7 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use rever_cli_spec::cli_spec::CapturedCall;
-    use rever_cli_spec::shelf::Shelf;
+    use rever_cli_spec::shelf::{SHELF_VERSION, Shelf};
 
     use super::*;
 
