@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>City map</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/map.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/">City map</a>
+  <form id="where" class="search" autocomplete="off">
+    <input id="q" type="search" placeholder="Find a place" aria-label="Find a place">
+    <ul id="found" class="suggestions" hidden></ul>
+  </form>
+  <nav><a href="/account">Account</a></nav>
+</header>
+<main id="view"></main>
+<script src="/app.js"></script>
+</body>
+</html>
