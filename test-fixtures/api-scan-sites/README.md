@@ -44,8 +44,9 @@ cargo run -p scan-sites -- check
   (`application/x-www-form-urlencoded`). The copy reads both the same way and the hit log
   shows the names of the fields.
 
-For the E2E program the binary is built on the Mac mini from `glm/e2e-loop` and lives
-at `~/.rever-e2e/sites/scan-sites` on this Mac. The answer keys start it from there.
+The `server` of each answer key is `cargo run -q -p scan-sites -- <copy> --hits hits.log`,
+so a harness that finds nothing on the port builds and starts the copy from this
+checkout.
 
 ## Copies
 
@@ -61,8 +62,8 @@ at `~/.rever-e2e/sites/scan-sites` on this Mac. The answer keys start it from th
 | `map` | 8207 | `scan-sites map` | A map of tiles whose path is the zoom and two coordinates out of a style: no file holds that path. Panning and zooming bring new tiles and the places near the middle of the map come after a pause. A place box that asks for names after a pause and moves the map to the one picked. A dashboard with a range picker and a query whose regions sit in a nested object and a CSV export and a live number over server sent events |
 | `board` | 8208 | `scan-sites board` | Threads by page number with a `Link` header and a tag filter. Two long threads whose replies come by cursor and a poll every ten seconds for the ones after the last reply. A reply that a signed in member posts and edits and deletes again with a 204 that has no body. A vote with its value in the body. A report that goes out as a browser sends a form. A queue of reports that only a moderator reads. A search box with a debounce and an `author:` operator. A preview of the markdown after each pause in the typing |
 
-New copies take the next free port from 8200 upward. Port 8099 belongs to the owner's
-lab and 8120 to the old harness.
+New copies take the next free port from 8200 upward. Ports 8099 and 8120 are taken by
+other local fixtures.
 
 ## Answer key
 

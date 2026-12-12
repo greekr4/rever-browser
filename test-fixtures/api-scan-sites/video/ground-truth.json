@@ -1,6 +1,6 @@
 {
   "url": "http://127.0.0.1:8203/",
-  "server": "\"$HOME/.rever-e2e/sites/scan-sites\" video --hits hits.log",
+  "server": "cargo run -q -p scan-sites -- video --hits hits.log",
   "hits": "hits.log",
   "accounts": [{"user": "demo@example.test", "password": "demo-pass", "role": "user"}],
   "endpoints": [

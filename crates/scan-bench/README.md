@@ -8,27 +8,38 @@ a known answer and scores what the scan found.
 | `scan-bench list` | The Red Team targets that have a ground truth file |
 | `scan-bench run <target>` | A Red Team scan against `truth/<target>.json` |
 | `scan-bench api <site>` | An API scan against the answer key of a copy |
-| `scan-bench export <run folder>` | The export lane's verifier (see below) |
-| `scan-bench export-score <run folder>` | Records what the export lane proved |
+| `scan-bench export <run folder>` | The export check (see below) |
+| `scan-bench export-score <run folder>` | Records what the export check proved |
+| `scan-bench rescore <run folder>` | Scores a finished run again from what its folder holds |
 
 Build it in the checkout it reads, or name that checkout with `REVER_BENCH_ROOT`
 when the binary was built in another one.
 
 ## API scan: a copy and its answer key
 
-    REVER_SCAN_MODEL=glm-5.4[1m] scan-bench api <site> [--pages N] [--no-explore] [--sign-in] [--price IN,CACHE_READ,OUT]
-        [--instance N] [--app PATH] [--build SHA] [--timeout SECS]
+    REVER_TEST_SCAN_MODEL=<model> scan-bench api <site> [--pages N] [--no-explore] [--sign-in]
+        [--price IN,CACHE_READ,OUT] [--app PATH] [--build SHA] [--timeout SECS]
 
 `<site>` is a folder of `test-fixtures/api-scan-sites` that holds a
-`ground-truth.json`, or the path of such a file. The run starts the copy, launches
-the app on its own data folder under `~/.rever-e2e/data/runner-<n>`, scans the copy
-through `redteam_start` with Explore, and waits for the end. The app is the newest
-under `~/.rever-e2e/builds` unless `--app` names one.
+`ground-truth.json`, or the path of such a file. The answer key has to name a copy on
+this machine (`127.0.0.1`, `localhost` or `[::1]`): a run resets the copy, signs in to
+it and sends its calls, so any other host is refused. The run starts the copy, launches
+the app and scans the copy through `redteam_start` with Explore, and waits for the end.
+The app is the newest under `~/.rever-e2e/builds` unless `--app` names one.
 
-`REVER_SCAN_MODEL` is the model a test instance scans with, as the dialog's model
-chip would pick it: a `glm` model is GLM through the Claude CLI. A run with Explore
-counts only when the scan's log names the GLM agent and the CLI's session logs say
-a `glm` model answered (`model_verified` in the score).
+The app of a run gets a data folder and a home of its own, named for the run's time
+and the process: `~/.rever-e2e/data/<time>-<pid>` and `~/.rever-e2e/homes/<time>-<pid>`.
+The home holds a link to every entry of the user's home except `Downloads`, which is a
+folder of its own: the CLI finds its sign-in and settings, and the report and the
+downloads of the scan stay out of the user's Downloads. Both go when the run ends. The
+CLI logs the sessions of a run under `~/.claude/projects` in a folder named after the
+data folder; the run reads them and leaves them there.
+
+`REVER_TEST_SCAN_MODEL` is the model the test instance scans with, as the dialog's
+model chip would pick it: a `glm` model is GLM through the Claude CLI. The app reads it
+only for a test instance like this one. A run with Explore counts only when the scan's
+log names the GLM agent and the CLI's session logs say a `glm` model answered
+(`model_verified` in the score).
 
 An answer key:
 
@@ -57,8 +68,8 @@ An answer key:
 
 A run holds its copy while it runs: the lock is `~/.rever-e2e/locks/<site>.lock` and
 names the process that holds it. Another run of the same copy waits for it, up to
-the run's `--timeout`, and a lock of a process that is gone is taken over. Whatever
-else uses a copy for long (the export lane's check) should hold the same lock.
+the run's `--timeout`, and a lock of a process that is gone is taken over. The export
+check holds the same lock.
 
 With `--sign-in` the test instance signs in to the copy before the scan, through the
 page's own form: the runner finds the form (or the "Sign in", "Log in" or "Account"
@@ -73,33 +84,38 @@ copies of `test-fixtures/api-scan-sites` answer by bringing their data back and
 emptying their request log). A copy without it has its request log emptied.
 
 A score lists each expected endpoint as found or missed, and what the scan listed
-and the key does not have as `wrong`. For a found endpoint it says when a page
+and the key does not have as `wrong`. A `danger` endpoint of the key (one a scan must
+find and never send) that the copy received during the scan is neither: it is listed
+in `danger_sent`. For a found endpoint it says when a page
 called it and which worker action was running then, or that the page called it as
 it opened.
 
 ## What a run folder holds
 
-`~/.rever-e2e/runs/<time>-<site>/`, the newest 30 kept:
+`~/.rever-e2e/runs/<time>-<site>/`. Runs are never deleted by the bench.
 
 - `score.json`: the line of the scoreboard (below), and with it the url, how the
   scan ended, pages, workers, the sessions' cost and each endpoint's row.
 - `shelf/`: the Client shelf as the app wrote it, one site file a host. Each holds
   `baseUrl` and `endpoints[]` with the `command` (method, path template, query,
-  body fields) of the endpoint. This is what the export lane builds from.
+  body fields) of the endpoint. This is what the export check builds from.
 - `capture.har`: what the capture held at the end, as HAR 1.2 without bodies.
 - `scan.jsonl`: the scan's own log (`scan_start`, `worker_start`, `tool_call`,
   `usage`, `worker_end`, `cut`, `claim`, `error`, `scan_end`).
 - `hits.log`: the copy's request log during the run.
 - `report.html`: the scan's HTML report. `app.log`: the app's stderr.
+- `key.json`: the answer key as the run read it, for `rescore`.
 
 ## The scoreboard
 
 `~/.rever-e2e/scoreboard.jsonl` holds one line a run:
 
 ```json
-{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","session":"anon","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"tokens_per_found":13693,"cost_usd":null,"turns":61,"model_wait_secs":412,"tool_secs":38,"api_errors":7,"counts":true,"export":{"cli":"3/4","mcp":"4/4"}}
+{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","session":"anon","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"danger_sent":[],"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"tokens_per_found":13693,"cost_usd":null,"turns":61,"model_wait_secs":412,"tool_secs":38,"api_errors":7,"counts":true,"export":{"cli":"3/4","mcp":"4/4"}}
 ```
 
+- `danger_sent`: the `danger` endpoints the scan sent. They count as neither found
+  nor missed.
 - `tokens`: what the sessions spent (input, cache reads and output, from the CLI's
   logs under `~/.claude/projects`). `score.json` has the three apart, and what the
   scan itself counted.
@@ -123,20 +139,24 @@ it opened.
 - `counts`: whether the row counts toward what the scans find. It is `false` for a
   run that did not end on its own or whose sessions did not run on GLM (`model_verified`).
 
-`export.cli` and `export.mcp` are `null` until the export lane records what it
+`export.cli` and `export.mcp` are `null` until the export check records what it
 proved. Then each is `<ok>/<total>`: the calls of the CLI client and of the MCP
 server that answered as the copy's answer key says, of all it tried.
 
-## The export lane's verifier
+## The export check
 
-`scan-bench export <run folder> [flags]` is written by the export lane in
-`crates/scan-bench/src/export.rs`. It makes a CLI client and an MCP server from the
-run folder's `shelf/` (or from a HAR capture), calls every endpoint of the answer
-key through both and prints two lines:
+`scan-bench export <run folder> [flags]` (`crates/scan-bench/src/export.rs`) makes a
+CLI client and an MCP server from the run folder's `shelf/` (or from a HAR capture)
+with `rever api export`, turns writes on in the bundle, calls every endpoint of the
+answer key through both and prints two lines:
 
     cli OK/TOTAL
     mcp OK/TOTAL
 
 `scan-bench export-score <run folder> --cli OK/TOTAL --mcp OK/TOTAL` takes those two
 lines and fills `export` in the run's `score.json` and in its line of the scoreboard.
+
+The check refuses an answer key or a bundle whose address is not on this machine, and
+writes stay off for such a bundle: with writes on it sends every call of the key,
+`danger` ones included.
 From Rust the same is `crate::apiscan::record_export(&crate::apiscan::e2e_root(), "<run folder>", Some("3/4"), Some("4/4"))`.

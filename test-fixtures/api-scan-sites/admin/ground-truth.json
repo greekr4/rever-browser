@@ -1,6 +1,6 @@
 {
   "url": "http://127.0.0.1:8202/",
-  "server": "\"$HOME/.rever-e2e/sites/scan-sites\" admin --hits hits.log",
+  "server": "cargo run -q -p scan-sites -- admin --hits hits.log",
   "hits": "hits.log",
   "accounts": [{"user": "admin@example.test", "password": "admin-pass", "role": "admin"}, {"user": "editor@example.test", "password": "editor-pass", "role": "editor"}],
   "endpoints": [
