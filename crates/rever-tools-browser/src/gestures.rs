@@ -103,6 +103,10 @@ pub(crate) async fn type_ref_in(
         .act_on_ref(browser, r, RefAction::SetValue(text.to_owned()))
         .await?;
     if submit {
+        // Submitting immediately cancels a search field's debounced suggestions.
+        if entry.role == "searchbox" && ctx.state::<crate::explore_share::ExploreShare>().active() {
+            sleep_ms(350.0).await;
+        }
         snapshotter
             .act_on_ref(browser, r, RefAction::Submit)
             .await?;

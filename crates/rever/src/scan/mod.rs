@@ -1119,6 +1119,21 @@ impl ScanRun {
     /// A numeric suffix can be part of a screen name. Treat it as a record id
     /// only after two explored siblings fetched their ids from the same collection.
     fn fold_observed_details(&mut self, captured: &[CapturedRequest]) {
+        // In a code like ABC-123 the letters can identify a category in the
+        // same collection. Keep ordinary labels such as tab-1 distinct.
+        fn code_prefix(id: &str) -> Option<&str> {
+            let prefix = id.trim_end_matches(|c: char| c.is_ascii_digit());
+            if prefix.is_empty() || prefix == id {
+                return None;
+            }
+            match prefix.strip_suffix('-') {
+                Some(code) if !code.is_empty() && code.bytes().all(|b| b.is_ascii_uppercase()) => {
+                    Some("*-")
+                }
+                _ => Some(prefix),
+            }
+        }
+
         if self.explored_details.len() < PAGES_PER_TEMPLATE {
             return;
         }
@@ -1152,10 +1167,10 @@ impl ScanRun {
             let Some((parent, id)) = page.path().rsplit_once('/') else {
                 continue;
             };
-            let prefix = id.trim_end_matches(|c: char| c.is_ascii_digit());
+            let Some(prefix) = code_prefix(id) else {
+                continue;
+            };
             if parent.is_empty()
-                || prefix.is_empty()
-                || prefix == id
                 || page.origin() != target.origin()
                 || page.query().is_some()
                 || page.fragment().is_some()
@@ -1169,7 +1184,7 @@ impl ScanRun {
                 let started = ids
                     .iter()
                     .filter(|other| {
-                        other.trim_end_matches(|c: char| c.is_ascii_digit()) == prefix
+                        code_prefix(other) == Some(prefix)
                             && self.explored_details.contains(&format!("{parent}/{other}"))
                     })
                     .count();
@@ -2338,7 +2353,13 @@ impl ScanRun {
             } else if self.explore {
                 let site = scope_key(&self.target).unwrap_or_default();
                 (
-                    explore_prompt(tab.unwrap_or_default(), url, &site, self.explore_tools()),
+                    explore_prompt(
+                        tab.unwrap_or_default(),
+                        url,
+                        &site,
+                        self.explore_tools(),
+                        url == &self.target,
+                    ),
                     Some(short_tag(url)),
                 )
             } else {
@@ -3051,6 +3072,25 @@ mod tests {
             response_proxy: false,
             initiator: None,
         }
+    }
+
+    #[test]
+    fn matching_collections_can_span_different_uppercase_codes() {
+        let root = "https://example.test/";
+        let mut scan = ScanRun::api_scan(root, 10);
+        scan.set_explore(true, true);
+        for code in ["ABC-1", "DEF-2"] {
+            scan.explored_details.insert(format!("/items/{code}"));
+        }
+        for id in ["XYZ-3", "tab-3", "V3", "3"] {
+            scan.queue_page(format!("{root}items/{id}"));
+        }
+        scan.fold_observed_details(&[
+            api_call("a", "GET", "https://example.test/data/ABC-1", Some(200)),
+            api_call("b", "GET", "https://example.test/data/DEF-2", Some(200)),
+        ]);
+        assert_eq!(scan.queue.len(), 3);
+        assert!(scan.queue.iter().all(|job| !job.url.ends_with("/XYZ-3")));
     }
 
     #[test]
@@ -6254,19 +6294,37 @@ mod api_scan_tests {
             assert_eq!(asked.len(), 1);
             assert!(asked[0].starts_with("탭 0 이 이 페이지다(URL http://127.0.0.1:8099/)"));
             assert!(asked[0].contains("DONE <"));
+            assert!(asked[0].contains("첫 화면의 검색"));
+            assert!(!asked[0].contains("공통 메뉴만 남았으면"));
             assert!(!asked[0].contains("finding_add 로 기록"));
         }
 
         #[test]
         fn the_explore_prompt_says_to_pass_over_what_another_worker_pressed() {
-            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS);
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
             assert!(prompt.contains("(worker N pressed"), "{prompt}");
             assert!(prompt.contains("Skipped:"), "{prompt}");
         }
 
         #[test]
+        fn the_explore_prompt_prioritizes_controls_unique_to_the_page() {
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
+            assert!(prompt.contains("이 페이지에만 있는 동작을 먼저"));
+            assert!(prompt.contains("공통 메뉴"));
+            assert!(prompt.contains("다른 워커"));
+        }
+
+        #[test]
+        fn the_explore_prompt_checks_pagination_before_repeating_rows() {
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
+            assert!(prompt.contains("목록과 검색 결과"), "{prompt}");
+            assert!(prompt.contains("다음 페이지"), "{prompt}");
+            assert!(prompt.contains("반복만 남으면"), "{prompt}");
+        }
+
+        #[test]
         fn the_explore_prompt_lets_a_worker_press_what_was_pressed_on_another_page() {
-            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS);
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
             let line = prompt
                 .lines()
                 .find(|line| line.contains("누르지 말고"))

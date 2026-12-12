@@ -77,14 +77,21 @@ pub fn worker_prompt(tab: Option<usize>, url: &str, aggressive: bool) -> String 
 /// What an exploring API scan's worker does on its own tab: press what calls the
 /// API and leave the rest to the capture. `site` is the target's scope key and
 /// `tools` the scan's allow list.
-pub fn explore_prompt(tab: usize, url: &str, site: &str, tools: &[&str]) -> String {
+pub fn explore_prompt(tab: usize, url: &str, site: &str, tools: &[&str], initial: bool) -> String {
+    let focus = if initial {
+        "첫 화면의 검색과 목록은 이 탭이 맡는다. 상세로 가기 전에 검색창이 있으면 검색하고 결과도 살핀다."
+    } else {
+        "이 페이지에만 있는 동작을 먼저 살핀다. 다른 워커가 맡은 화면으로 가는 공통 메뉴나 상단 검색을 매번 반복하지 않는다. 내 동작으로 바뀐 화면은 이어서 확인한다. 공통 메뉴만 남았으면 DONE 으로 끝낸다."
+    };
     let tools = tools.join(" ");
     format!(
         "탭 {tab} 이 이 페이지다(URL {url}). 그 탭만 다룬다. 모든 호출에 \"tab\":{tab} 을 넣는다.\n\
 - 목적은 이 페이지가 부르는 API 엔드포인트를 드러내는 것이다. 취약점은 찾지 않는다. finding_add 는 부르지 않는다. 화면이 부른 요청은 캡처에 저절로 남는다.\n\
+- {focus}\n\
 - 쓸 수 있는 도구는 이것뿐이다: {tools}. 다른 도구와 Terminal/Bash/셸/curl/wget/ToolSearch 는 거절된다.\n\
-- 순서: browser_snapshot({{\"tab\":{tab}}}) 로 화면을 본다. 아직 누르지 않은 것 중 API 를 부를 만한 것 하나를 고른다(화면 진입 버튼 또는 목록 행 또는 탭 전환 또는 모달 열기 또는 검색 또는 페이지 넘김 또는 폼). browser_click({{\"tab\":{tab},\"ref\":\"rK\"}}) 이나 browser_type({{\"tab\":{tab},\"ref\":\"rK\",\"text\":\"...\",\"submit\":true}}) 로 실행한다. 결과 끝의 triggered requests 를 읽고 새 엔드포인트면 그 근처(목록의 다음 행이나 상세의 하위 탭)를 더 판다. 결과에 새 스냅샷이 붙어 오니 browser_snapshot 을 다시 부르지 않는다.\n\
-- 같은 라벨은 한 번만 누른다. 로그아웃과 탈퇴와 삭제 확인과 결제는 누르지 않는다.\n\
+- 순서: browser_snapshot({{\"tab\":{tab}}}) 로 화면을 본다. 아직 누르지 않은 것 중 API 를 부를 만한 것 하나를 고른다(화면 진입 버튼 또는 목록 행 또는 탭 전환 또는 모달 열기 또는 검색 또는 페이지 넘김 또는 폼). browser_click({{\"tab\":{tab},\"ref\":\"rK\"}}) 이나 browser_type({{\"tab\":{tab},\"ref\":\"rK\",\"text\":\"...\",\"submit\":true}}) 로 실행한다. 결과 끝의 triggered requests 를 읽고 새 엔드포인트면 그 근처의 다른 동작(예: 상세의 하위 탭)을 살핀다. 결과에 새 스냅샷이 붙어 오니 browser_snapshot 을 다시 부르지 않는다.\n\
+- 목록과 검색 결과에서는 각각 상세로 떠나기 전에 다음 페이지나 더 보기를 한 번 눌러 추가 요청의 매개변수를 확인한다. 같은 형태의 행은 하나만 열고, 다른 행보다 아직 안 해 본 필터·탭·상세 동작을 먼저 살핀다. 항목 ID만 바뀌는 반복만 남으면 바로 DONE 으로 끝낸다.\n\
+- 같은 라벨은 한 번만 누른다. 페이지 넘김은 목록별로 한 번씩이다. 로그아웃과 탈퇴와 삭제 확인과 결제는 누르지 않는다.\n\
 - 스냅샷 줄 끝에 (worker N pressed: ...) 나 (worker N pressing) 표시가 붙은 요소는 다른 워커가 이 페이지에서 이미 눌렀다. 누르지 말고 다른 것을 고른다. (pressed on /경로: ...) 표시는 다른 페이지에서 같은 이름의 요소가 부른 API 를 알려 줄 뿐이다. 이 페이지의 그 요소는 눌러도 된다. 결과가 Skipped: 로 시작하면 그 요소를 건너뛰고 다른 것을 고른다.\n\
 - 폼에는 그럴듯한 가짜 값을 넣는다(이름 테스트. 이메일 test@example.com). 로그인 폼은 채우지 않고 있다는 것만 본다.\n\
 - 결과 머리의 url 이 {site} 밖이면 browser_navigate({{\"tab\":{tab},\"url\":\"{url}\"}}) 로 돌아온다. browser_navigate 는 이 사이트 안에서만 쓴다. 사이트 밖에 머물면 스캔이 세션을 끊는다.\n\
