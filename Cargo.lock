@@ -8035,8 +8035,6 @@ dependencies = [
 [[package]]
 name = "servo"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5de0c1cc3153484a47e50d950e9e03c2b9137e38bb18914005bdb0b141973e4f"
 dependencies = [
  "accesskit",
  "arboard",

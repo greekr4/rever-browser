@@ -554,6 +554,21 @@ impl Engine {
         Ok(id)
     }
 
+    /// Open a tab that starts with a copy of the session storage of the tab `source`:
+    /// the whole-tab copy a window that `source` opens gets, made before the page's
+    /// first script runs. Each origin still reads its own area only. Without a page
+    /// in `source` the tab opens as any other.
+    pub fn open_with_session_of(
+        &mut self,
+        url: Url,
+        size: PhysicalSize<u32>,
+        source: TabId,
+    ) -> Result<TabId, String> {
+        let id = self.reserve();
+        self.open_page(id, url, size, Some(source))?;
+        Ok(id)
+    }
+
     /// An id for a tab whose page is opened later with [`Engine::open_as`].
     pub fn reserve(&self) -> TabId {
         let id = TabId(self.next_id.get());
@@ -563,6 +578,16 @@ impl Engine {
 
     /// Open the page of the tab `id`: one that was reserved, or closed to sleep.
     pub fn open_as(&mut self, id: TabId, url: Url, size: PhysicalSize<u32>) -> Result<(), String> {
+        self.open_page(id, url, size, None)
+    }
+
+    fn open_page(
+        &mut self,
+        id: TabId,
+        url: Url,
+        size: PhysicalSize<u32>,
+        session_of: Option<TabId>,
+    ) -> Result<(), String> {
         let context = Rc::new(
             SoftwareRenderingContext::new(size)
                 .map_err(|error| format!("could not create a rendering surface: {error:?}"))?,
@@ -574,7 +599,12 @@ impl Engine {
             rever_inject::visualizer::VISUALIZER_INIT_SCRIPT.to_owned(),
             None,
         )));
-        let webview = WebViewBuilder::new(&self.servo, context.clone())
+        let mut builder = WebViewBuilder::new(&self.servo, context.clone());
+        // Asked of Servo before the page: no script of it runs ahead of the copy.
+        if let Some(source) = session_of.and_then(|tab| self.page(tab)) {
+            builder = builder.clone_session_storage_from(&source.webview);
+        }
+        let webview = builder
             .user_content_manager(scripts.clone())
             .url(url)
             .hidpi_scale_factor(euclid::Scale::new(self.scale))
@@ -1234,10 +1264,86 @@ mod tests {
     #[test]
     fn page_cursor_and_entry_animation_reach_the_window() {
         let mut page = Headless::new();
+        a_tab_opened_with_the_session_of_another_starts_with_its_entries(&mut page);
         a_tab_that_is_not_painted_keeps_its_page_and_paints_again(&mut page);
         cursor_none_is_reported(&mut page);
         animation_behind_a_slow_stylesheet_starts_at_its_first_keyframe(&mut page);
         a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
+    }
+
+    /// A site of two pages on one origin: `/set` writes the session storage, and any
+    /// other path keeps what its first script read there in `window.first`.
+    fn session_site() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let body = if request[..read].starts_with(b"GET /set ") {
+                    "<!doctype html><script>sessionStorage.setItem('signin', 'start tab');\
+                    window.first = 'set';</script>"
+                } else {
+                    "<!doctype html><script>\
+                    window.first = String(sessionStorage.getItem('signin'));</script>"
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                        Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        format!("http://{address}")
+    }
+
+    /// What the page's first script left in `window.first`.
+    fn first_read(page: &mut Headless) -> String {
+        let mut read = String::new();
+        for _ in 0..200 {
+            read = page.evaluate("window.first");
+            if read.starts_with("Ok(String(") {
+                break;
+            }
+        }
+        read
+    }
+
+    /// The tab a scan opens: it has the entries of the tab it was given when its first
+    /// script runs. A tab opened as any other has none of them.
+    fn a_tab_opened_with_the_session_of_another_starts_with_its_entries(page: &mut Headless) {
+        let site = session_site();
+        let size = PhysicalSize::new(400, 300);
+        let url = |path: &str| Url::parse(&format!("{site}{path}")).unwrap();
+        let start = page.engine.open(url("/set"), size).unwrap();
+        page.tab = start;
+        assert_eq!(first_read(page), r#"Ok(String("set"))"#);
+
+        page.tab = page.engine.open(url("/read"), size).unwrap();
+        assert_eq!(first_read(page), r#"Ok(String("null"))"#, "an ordinary tab");
+        page.engine.close(page.tab);
+
+        page.tab = page
+            .engine
+            .open_with_session_of(url("/read"), size, start)
+            .unwrap();
+        assert_eq!(
+            first_read(page),
+            r#"Ok(String("start tab"))"#,
+            "a tab opened with the start tab's session storage"
+        );
+        // The start tab keeps its own: the copy is not a move.
+        page.engine.close(page.tab);
+        page.tab = start;
+        assert_eq!(
+            page.evaluate("sessionStorage.getItem('signin')"),
+            r#"Ok(String("start tab"))"#
+        );
+        page.engine.close(start);
     }
 
     /// A scan tab's beacon (sent with no tab), a `MERGE`, a form POST and a WebSocket

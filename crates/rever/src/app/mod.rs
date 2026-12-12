@@ -1258,6 +1258,9 @@ pub(crate) struct Browser {
     /// The same tabs by id and the windows its explore workers opened. A tab whose
     /// page moved on is closed by its id.
     pub scan_tab_ids: Vec<TabId>,
+    /// The tab an API scan was started from. A tab the scan opens starts with a copy
+    /// of its session storage, where a site may keep its sign in.
+    scan_start_tab: Option<TabId>,
     /// The tab the scan was told it has at each index, so a page an explore worker's
     /// tab takes next is loaded only while that tab is still at that index.
     pub scan_slot_ids: std::collections::HashMap<usize, TabId>,
@@ -2355,6 +2358,7 @@ impl Browser {
             scan: None,
             scan_tabs: Vec::new(),
             scan_tab_ids: Vec::new(),
+            scan_start_tab: None,
             scan_slot_ids: std::collections::HashMap::new(),
             redteam_w: 720.0,
             redteam_size_drag: None,
@@ -3960,7 +3964,10 @@ impl Browser {
                         .map_err(|error| format!("invalid URL: {error}"))
                         .and_then(|url| {
                             let address = url.to_string();
-                            let id = self.engine.open(url, size)?;
+                            let id = match redteam::session_source(scan_tab, self.scan_start_tab) {
+                                Some(start) => self.engine.open_with_session_of(url, size, start),
+                                None => self.engine.open(url, size),
+                            }?;
                             // A scan worker's tab gets a space of its own (the
                             // ego-Lite shape: one live tile per worker in the
                             // grid, which dies with the tab when the scan ends).

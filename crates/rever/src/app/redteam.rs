@@ -300,6 +300,8 @@ impl Browser {
             eprintln!("[scan] dropped {cleared} old finding(s) for this site");
         }
         crate::agent::REDTEAM_SCAN.store(true, Ordering::Relaxed);
+        // A Red Team scan signs in with an account of its own.
+        self.scan_start_tab = None;
         // The scan's worker spaces open in the grid view as they arrive; the
         // wake brings the pump, which opens it where a window is at hand.
         self.scan_spaces_due = true;
@@ -396,6 +398,7 @@ impl Browser {
         self.ws_probed.clear();
         self.scan_mcp = None;
         self.scan_export_notice = None;
+        self.scan_start_tab = self.tabs.get(self.active).map(|tab| tab.id);
         self.scan = Some(scan);
         self.run_scan(cx);
     }
@@ -1390,9 +1393,25 @@ fn load_outcome(
     }
 }
 
+/// The tab whose session storage a tab opened by [`bridge::Command::OpenTab`] starts
+/// with: the tab the scan was started from (`start`) for the scan's own tab
+/// (`scan_tab`), and none for a tab anybody else opens.
+pub(super) fn session_source(scan_tab: bool, start: Option<TabId>) -> Option<TabId> {
+    start.filter(|_| scan_tab)
+}
+
 #[cfg(test)]
 mod slot_tests {
     use super::*;
+
+    #[test]
+    fn only_a_scan_tab_starts_with_the_start_tabs_session_storage() {
+        assert_eq!(session_source(true, Some(TabId(3))), Some(TabId(3)));
+        // A tab a tool, a menu or the owner opens while the scan runs.
+        assert_eq!(session_source(false, Some(TabId(3))), None);
+        // A Red Team scan has no start tab.
+        assert_eq!(session_source(true, None), None);
+    }
 
     #[test]
     fn a_public_worker_command_acts_only_on_a_scan_tab() {
