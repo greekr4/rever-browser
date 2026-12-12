@@ -1299,7 +1299,7 @@ pub fn describe_cli(data: &CliData, command_name: Option<&str>) -> String {
 fn is_http_method(method: &str) -> bool {
     matches!(
         method.to_ascii_uppercase().as_str(),
-        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "TRACE"
     )
 }
 
@@ -1314,6 +1314,23 @@ fn shell_variable(name: &str) -> String {
         true => format!("_{variable}"),
         false => variable,
     }
+}
+
+/// `path` with each control character percent-encoded, as a URL holds it: a line
+/// break stays inside the quoted URL of its curl line.
+fn encode_controls(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for c in path.chars() {
+        if c.is_control() {
+            let mut bytes = [0u8; 4];
+            for byte in c.encode_utf8(&mut bytes).bytes() {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            encoded.push(c);
+        }
+    }
+    encoded
 }
 
 /// `text` for a `#` line: a line break in it would start a line of its own.
@@ -1365,7 +1382,7 @@ pub fn export_curl(data: &CliData) -> String {
     {
         // "$$" is a literal dollar sign in the replacement syntax. The rest of the
         // path is text in the double-quoted URL.
-        let path = double_quote_safe(&command.path);
+        let path = double_quote_safe(&encode_controls(&command.path));
         let path = PLACEHOLDER_RE.replace_all(&path, "$$${1}");
         let query = form_pairs(&command.query);
         let question = if query.is_empty() { "" } else { "?" };
@@ -3340,13 +3357,13 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
             "# UA is your client's User-Agent, e.g. \"my-tool/1.0 (you@example.com)\". Some APIs require one.",
             "",
             "# get-orders-id0  GET /orders/{id0}  read",
-            "curl -sS -A \"$UA\" -X GET \"$BASE/orders/$id0?page=$page&a%20b=$a b\"",
+            "curl -sS -A \"$UA\" -X GET \"$BASE/orders/$id0?page=$page&a%20b=$a_b\"",
             "",
             "# post-items  POST /items  write",
             "curl -sS -A \"$UA\" -X POST \"$BASE/items\" -H 'content-type: application/json' --data '{\"title\":\"$title\",\"n\":$n}'",
             "",
             "# post-login  POST /login  write",
-            "curl -sS -A \"$UA\" -X POST \"$BASE/login\" --data 'user%20name=$user name&ok=$ok'",
+            "curl -sS -A \"$UA\" -X POST \"$BASE/login\" --data 'user%20name=$user_name&ok=$ok'",
             "",
             "# get-search  GET /search  read",
             "# reads 3: title, link",
