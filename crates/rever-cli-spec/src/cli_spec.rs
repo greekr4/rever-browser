@@ -726,7 +726,12 @@ fn header_flag(name: &str) -> Option<String> {
     let lower = name.to_lowercase();
     let own =
         (lower.starts_with("x-") && lower != "x-requested-with") || lower == "idempotency-key";
-    (own && !secret_field(&lower) && header_name(&lower).is_none()).then_some(lower)
+    // The name goes into the curl script and a request line: letters, digits and `-`.
+    let plain = (1..=80).contains(&lower.len())
+        && lower
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    (own && plain && !secret_field(&lower) && header_name(&lower).is_none()).then_some(lower)
 }
 
 fn json_pointers(body: Option<&str>) -> Vec<String> {
@@ -1286,6 +1291,24 @@ pub fn describe_cli(data: &CliData, command_name: Option<&str>) -> String {
     lines.join("\n")
 }
 
+/// `text` as one `sh` word in single quotes: a quote in it cannot close the word.
+fn single_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// `text` for the inside of a double-quoted `sh` word: `$`, a backtick, `"` and `\`
+/// stay text.
+fn double_quote_safe(text: &str) -> String {
+    let mut safe = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '$' | '`' | '"' | '\\') {
+            safe.push('\\');
+        }
+        safe.push(c);
+    }
+    safe
+}
+
 pub fn export_curl(data: &CliData) -> String {
     let mut lines = vec![
         format!("# {} {}", data.site, data.base_url),
@@ -1304,8 +1327,10 @@ pub fn export_curl(data: &CliData) -> String {
             .join("&")
     };
     for command in &data.commands {
-        // "$$" is a literal dollar sign in the replacement syntax.
-        let path = PLACEHOLDER_RE.replace_all(&command.path, "$$${1}");
+        // "$$" is a literal dollar sign in the replacement syntax. The rest of the
+        // path is text in the double-quoted URL.
+        let path = double_quote_safe(&command.path);
+        let path = PLACEHOLDER_RE.replace_all(&path, "$$${1}");
         let query = form_pairs(&command.query);
         let question = if query.is_empty() { "" } else { "?" };
         let url = format!("$BASE{path}{question}{query}");
@@ -1321,11 +1346,11 @@ pub fn export_curl(data: &CliData) -> String {
                 })
                 .collect();
             format!(
-                " -H 'content-type: application/json' --data '{{{}}}'",
-                pairs.join(",")
+                " -H 'content-type: application/json' --data {}",
+                single_quoted(&format!("{{{}}}", pairs.join(",")))
             )
         } else if let Some(form) = form {
-            format!(" --data '{}'", form_pairs(form))
+            format!(" --data {}", single_quoted(&form_pairs(form)))
         } else {
             String::new()
         };
@@ -1333,7 +1358,7 @@ pub fn export_curl(data: &CliData) -> String {
         let headers: String = command
             .headers
             .keys()
-            .map(|name| format!(" -H '{name}: ${name}'"))
+            .map(|name| format!(" -H {}", single_quoted(&format!("{name}: ${name}"))))
             .collect();
         lines.push(format!(
             "# {}  {} {}  {}",
@@ -1359,6 +1384,9 @@ pub struct BuiltCliRequest {
     pub method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// The header flags that have a value, by header name.
+    #[serde(default, skip_serializing_if = "Record::is_empty")]
+    pub headers: Record<String>,
 }
 
 /// `URLSearchParams.set`: the first pair of that name takes the value and the
@@ -1477,6 +1505,17 @@ pub fn build_cli_request(
             );
         }
     }
+    // A header flag goes out as the request header of its name. A line break in its
+    // value would start a header of its own.
+    let mut headers = Record::new();
+    for name in command.headers.keys() {
+        if let Some(value) = input(name) {
+            if value.chars().any(|c| c.is_control() && c != '\t') {
+                return Err(format!("{name} holds a line break or a control character"));
+            }
+            headers.insert(name.clone(), value.clone());
+        }
+    }
     if url.path().contains('^') && !url.cannot_be_a_base() {
         url.set_path(&pathname(&url));
     }
@@ -1484,6 +1523,7 @@ pub fn build_cli_request(
         url: url.into(),
         method: command.method.clone(),
         body: body.filter(|body| !body.is_empty()),
+        headers,
     })
 }
 
@@ -2105,6 +2145,81 @@ mod tests {
             !serde_json::to_string(&data.commands[0])
                 .expect("serializes")
                 .contains("headers")
+        );
+    }
+
+    #[test]
+    fn a_header_name_with_a_quote_a_line_break_or_a_shell_word_is_no_flag() {
+        let data = compile(&[CapturedCall {
+            resource_type: Some("Fetch".to_owned()),
+            status: Some(201),
+            request_headers: Some(strings([
+                ("X-Tenant", "acme"),
+                ("x-a'b", "1"),
+                ("x-a\nb", "1"),
+                ("x-$(id)", "1"),
+                ("x-`id`", "1"),
+            ])),
+            ..post(
+                "post",
+                "https://shop.example/api/checkout",
+                r#"{"email":"a@b.test"}"#,
+            )
+        }]);
+        assert_eq!(headers(&data.commands[0]), vec!["x-tenant"]);
+        let script = export_curl(&data);
+        for word in ["x-a'b", "x-a\nb", "$(id)", "`id`"] {
+            assert!(!script.contains(word), "{word} reached:\n{script}");
+        }
+    }
+
+    #[test]
+    fn a_header_flag_value_goes_out_as_it_is_and_a_line_break_is_refused() {
+        let command = CliCommand {
+            headers: record([("x-tenant", optional(CliParamKind::String))]),
+            ..command("post-checkout", "POST", "/api/checkout")
+        };
+        let built = build_cli_request(
+            "https://shop.example",
+            &command,
+            &strings([("x-tenant", "a'b $(id) `id`")]),
+        )
+        .expect("builds");
+        assert_eq!(built.headers, strings([("x-tenant", "a'b $(id) `id`")]));
+        for value in ["a\nb", "a\rb", "a\u{0}b"] {
+            assert_eq!(
+                build_cli_request(
+                    "https://shop.example",
+                    &command,
+                    &strings([("x-tenant", value)]),
+                ),
+                Err("x-tenant holds a line break or a control character".to_owned()),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn curl_quotes_a_field_name_and_a_path_that_hold_shell_characters() {
+        let command = CliCommand {
+            body: Some(CliBody {
+                json: Some(record([("a'b $(id)", optional(CliParamKind::String))])),
+                form: None,
+            }),
+            ..command("post-items", "POST", "/api/$(id)/`id`/\"x\"")
+        };
+        let data = CliData {
+            commands: vec![command],
+            ..shop()
+        };
+        let script = export_curl(&data);
+        assert!(
+            script.contains(r#""$BASE/api/\$(id)/\`id\`/\"x\"""#),
+            "{script}"
+        );
+        assert!(
+            script.contains(r#"--data '{"a'\''b $(id)":"$a'\''b $(id)"}'"#),
+            "{script}"
         );
     }
 
@@ -3169,6 +3284,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
             url: url.to_owned(),
             method: method.to_owned(),
             body: body.map(str::to_owned),
+            headers: Record::new(),
         })
     }
 
