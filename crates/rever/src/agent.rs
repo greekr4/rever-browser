@@ -116,18 +116,58 @@ impl Outbox {
 pub static REDTEAM_SCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The only tools a scan's workers may call while it is set. An exploring API scan
-/// puts its seven page tools here: its workers run without `REDTEAM_SCAN` and the
+/// puts its page tools here: its workers run without `REDTEAM_SCAN` and the
 /// probe tools would otherwise pass as not risky. A call outside the list asks for
 /// permission and the scan refuses it. Chat turns do not run with a scan.
 pub static SCAN_TOOL_ALLOW: Mutex<Option<&'static [&'static str]>> = Mutex::new(None);
 
 /// Whether `command` is `revb` tool calls or reads only and every tool it calls is
-/// in `allow`.
+/// in `allow`. Under a public exploration's list every call also passes
+/// [`public_call_refusal`].
 fn allow_list_allows(command: &str, allow: &[&str]) -> bool {
     scan_allows(command)
         && own_cli_calls(command)
             .iter()
             .all(|(tool, _)| allow.contains(&tool.as_str()))
+        && (allow != crate::scan::EXPLORE_TOOLS_PUBLIC || public_call_refusal(command).is_none())
+}
+
+/// Why a public exploration refuses `command` before it runs: every call names its
+/// tab in a JSON argument, and `list_endpoints` reads that tab and not every site.
+/// The app checks the tab is the scan's when the call acts on it.
+fn public_call_refusal(command: &str) -> Option<&'static str> {
+    let narrow = |tool: &str, args: Option<&Value>| {
+        let Some(args) = args.and_then(Value::as_object) else {
+            return false;
+        };
+        let tab = args.get("tab").is_some_and(|tab| tab.as_u64().is_some());
+        let wide = tool == "list_endpoints"
+            && (args.contains_key("host") || args.get("all").is_some_and(|all| all != false));
+        tab && !wide
+    };
+    let refused = own_cli_calls(command)
+        .iter()
+        .any(|(tool, args)| !narrow(tool, args.as_ref()));
+    refused.then_some(PUBLIC_DENIAL)
+}
+
+/// What a public exploration's worker is told when a call does not name its tab.
+pub const PUBLIC_DENIAL: &str = "Not allowed while this scan explores a public site. \
+    Every call names your own tab in one JSON argument, for example \
+    revb call browser_snapshot '{\"tab\":3}' with the tab index from your instructions. \
+    list_endpoints takes only \"tab\" and \"limit\": no \"all\" and no \"host\".";
+
+/// The denial for a call a public exploration refuses ([`public_call_refusal`]), when
+/// the scan holds that tool list.
+fn public_denial(request: &Value) -> Option<&'static str> {
+    let public = *SCAN_TOOL_ALLOW
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        == Some(crate::scan::EXPLORE_TOOLS_PUBLIC);
+    let command = request.pointer("/input/command").and_then(Value::as_str)?;
+    (public && is_own_cli(command))
+        .then(|| public_call_refusal(command))
+        .flatten()
 }
 
 /// Why a scan refused a tool call. A scan has nobody to ask, so the model is told
@@ -554,6 +594,8 @@ impl AgentSession {
                         let allow =
                             json!({ "outcome": { "outcome": "selected", "optionId": "allow" } });
                         permission_response(id, &allow, request.get("input"))
+                    } else if let Some(reason) = public_denial(request) {
+                        permission_denied(id, reason)
                     } else if REDTEAM_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
                         permission_denied(id, SCAN_DENIAL)
                     } else {
@@ -906,6 +948,36 @@ mod tests {
             "Read",
             json!({ "file_path": "/etc/passwd" })
         )));
+    }
+
+    #[test]
+    fn a_public_worker_call_needs_its_own_tab() {
+        let public = crate::scan::EXPLORE_TOOLS_PUBLIC;
+        for refused in [
+            "revb call browser_snapshot '{}'",
+            "revb call browser_click --ref r3",
+            "revb call list_endpoints '{\"all\":true,\"tab\":2}'",
+            "revb call list_endpoints '{\"host\":\"bank\",\"tab\":2}'",
+            "revb call list_endpoints '{}'",
+        ] {
+            assert!(!allow_list_allows(refused, public), "{refused}");
+            assert_eq!(
+                public_call_refusal(refused),
+                Some(PUBLIC_DENIAL),
+                "{refused}"
+            );
+        }
+        for allowed in [
+            "revb call browser_click '{\"tab\":2,\"ref\":\"r3\"}'",
+            "revb call list_endpoints '{\"tab\":2,\"limit\":20}'",
+        ] {
+            assert!(allow_list_allows(allowed, public), "{allowed}");
+        }
+        // A lab exploration keeps its list without the tab rule.
+        assert!(allow_list_allows(
+            "revb call browser_snapshot '{}'",
+            crate::scan::EXPLORE_TOOLS
+        ));
     }
 
     #[test]
