@@ -1192,6 +1192,7 @@ fn scan(
     url: &str,
     user_data: &Path,
     app: &mut App,
+    earlier: &mut Vec<Value>,
 ) -> Result<Scan, String> {
     let endpoint = user_data.join("control-endpoint.json");
     let mut waited = Duration::ZERO;
@@ -1232,6 +1233,7 @@ fn scan(
     }
     // The app's memory, sampled while the scan runs: the project is for low memory.
     let mut peak = footprint_of(app.id());
+    let mut saved = Instant::now();
     loop {
         if let Some((end, end_secs)) = app.scan_end() {
             return Ok(Scan {
@@ -1252,6 +1254,16 @@ fn scan(
                 options.timeout.as_secs()
             ));
         }
+        // A busy run can outlive the browser's traffic ring. Keep the history
+        // in the bench, not in the browser whose footprint we measure.
+        if saved.elapsed() >= Duration::from_secs(60) {
+            if let Some(mut har) = capture(root, user_data, earlier)
+                && let Some(entries) = har["log"]["entries"].as_array_mut()
+            {
+                *earlier = std::mem::take(entries);
+            }
+            saved = Instant::now();
+        }
         std::thread::sleep(Duration::from_secs(1));
         peak = peak.max(footprint_of(app.id()));
     }
@@ -1259,15 +1271,71 @@ fn scan(
 
 /// What the capture holds after the scan, for the export check: a HAR without
 /// bodies, as the `har_export` tool prints it.
-fn capture(root: &Path, user_data: &Path) -> Option<String> {
-    revb(
-        root,
-        user_data,
-        "har_export",
-        &json!({ "includeBodies": false, "limit": 2000 }),
-    )
-    .ok()
-    .filter(|har| har.contains("\"log\""))
+fn capture(root: &Path, user_data: &Path, earlier: &mut Vec<Value>) -> Option<Value> {
+    let mut har = capture_pages(|args| revb(root, user_data, "har_export", args).ok())?;
+    restore_older(har["log"]["entries"].as_array_mut()?, earlier);
+    Some(har)
+}
+
+/// Both lists are newest first, with fixed-width UTC timestamps. The oldest
+/// millisecond of the new list can still contain several requests of the old one.
+fn restore_older(entries: &mut Vec<Value>, earlier: &mut Vec<Value>) {
+    let Some(boundary) = entries.last().and_then(|e| e["startedDateTime"].as_str()) else {
+        entries.append(earlier);
+        return;
+    };
+    let shared = entries
+        .iter()
+        .rev()
+        .take_while(|e| e["startedDateTime"] == boundary)
+        .count();
+    let start = earlier.partition_point(|e| e["startedDateTime"].as_str() > Some(boundary));
+    let skip = earlier[start..]
+        .iter()
+        .take(shared)
+        .take_while(|e| e["startedDateTime"] == boundary)
+        .count();
+    entries.extend(earlier.drain(start + skip..));
+}
+
+fn capture_pages(mut fetch: impl FnMut(&Value) -> Option<String>) -> Option<Value> {
+    let mut args = json!({ "includeBodies": false, "limit": 2000 });
+    let mut har: Value = serde_json::from_str(&fetch(&args)?).ok()?;
+    har["log"]["entries"].as_array()?;
+    if har["log"]["_truncated"] != true {
+        return Some(har);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let log = har.get_mut("log")?.as_object_mut()?;
+    let mut entries = log.remove("entries")?;
+    let mut page = Value::Object(log.clone());
+    while page["_truncated"] == true {
+        // har_export returns newest first. The id distinguishes requests that
+        // started in the same millisecond, including those at a page boundary.
+        let before = page["_nextBefore"].as_u64()?;
+        let id = page["_nextBeforeId"].as_str()?;
+        if !seen.insert((before, id.to_owned())) {
+            return None;
+        }
+        args["before"] = json!(before);
+        args["beforeId"] = json!(id);
+        let mut next: Value = serde_json::from_str(&fetch(&args)?).ok()?;
+        page = next.get_mut("log")?.take();
+        entries
+            .as_array_mut()?
+            .append(page.get_mut("entries")?.as_array_mut()?);
+    }
+    for key in [
+        "_truncated",
+        "_droppedEntries",
+        "_nextBefore",
+        "_nextBeforeId",
+        "_continuationHint",
+    ] {
+        log.remove(key);
+    }
+    log.insert("entries".into(), entries);
+    Some(har)
 }
 
 /// Where the app writes an API scan's HTML report: `apiscan-<host>-<day>.html` in the
@@ -1798,10 +1866,15 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         }
     };
     let hidden = hide_window(app.id());
-    let scanned = scan(options, root, &truth.url, &data, &mut app);
+    let mut earlier = Vec::new();
+    let scanned = scan(options, root, &truth.url, &data, &mut app, &mut earlier);
     // The scan's log ends after its last line on stderr.
     let _ = wait_settled(&scanned, &data);
-    let capture = scanned.as_ref().ok().and_then(|_| capture(root, &data));
+    let capture = scanned
+        .as_ref()
+        .ok()
+        .and_then(|_| capture(root, &data, &mut earlier))
+        .map(|har| har.to_string());
     let stderr = app.stderr();
     app.stop();
     server.stop();
@@ -2486,6 +2559,69 @@ mod tests {
         assert_eq!(hostname("api.shop.test"), "api.shop.test");
         assert_eq!(hostname("user@api.shop.test:443"), "api.shop.test");
         assert_eq!(hostname(""), "");
+    }
+
+    #[test]
+    fn restore_older_retains_evicted_siblings_and_the_newest_reply() {
+        let entry = |time, status| json!({"startedDateTime":time,"response":{"status":status}});
+        let mut old = vec![
+            entry("3", 0),
+            entry("2", 0),
+            entry("2", 200),
+            entry("1", 200),
+        ];
+        let mut latest = vec![entry("4", 200), entry("3", 200), entry("2", 201)];
+        restore_older(&mut latest, &mut old);
+        assert_eq!(
+            latest,
+            [
+                entry("4", 200),
+                entry("3", 200),
+                entry("2", 201),
+                entry("2", 200),
+                entry("1", 200)
+            ]
+        );
+        let mut next = latest.clone();
+        restore_older(&mut next, &mut latest);
+        assert_eq!(next.len(), 5);
+    }
+
+    #[test]
+    fn capture_pages_follows_the_cursor_across_equal_timestamps() {
+        let mut pages = [
+            json!({"log":{"version":"1.2","entries":[3],"_truncated":true,
+                "_nextBefore":10,"_nextBeforeId":"c","_droppedEntries":2,"_continuationHint":"more"}}),
+            json!({"log":{"entries":[2],"_truncated":true,"_nextBefore":10,"_nextBeforeId":"b"}}),
+            json!({"log":{"entries":[1]}}),
+        ].into_iter();
+        let mut calls = Vec::new();
+        let har = capture_pages(|args| {
+            calls.push(args.clone());
+            pages.next().map(|page| page.to_string())
+        })
+        .expect("a complete capture");
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[1],
+            json!({"includeBodies":false,"limit":2000,"before":10,"beforeId":"c"})
+        );
+        assert_eq!(calls[2]["beforeId"], "b");
+        assert_eq!(har, json!({"log":{"version":"1.2","entries":[3,2,1]}}));
+    }
+
+    #[test]
+    fn capture_pages_never_saves_an_incomplete_or_repeated_page() {
+        let page = json!({"log":{"entries":[3],"_truncated":true,
+            "_nextBefore":10,"_nextBeforeId":"c"}})
+        .to_string();
+        let mut pages = [page.clone(), page].into_iter();
+        assert!(capture_pages(|_| pages.next()).is_none());
+        assert_eq!(pages.len(), 0);
+        assert!(
+            capture_pages(|_| Some(r#"{"log":{"_truncated":true,"entries":[1]}}"#.into()))
+                .is_none()
+        );
     }
 
     #[test]

@@ -6265,6 +6265,14 @@ mod api_scan_tests {
         }
 
         #[test]
+        fn the_explore_prompt_checks_pagination_before_repeating_rows() {
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS);
+            assert!(prompt.contains("목록과 검색 결과"), "{prompt}");
+            assert!(prompt.contains("다음 페이지"), "{prompt}");
+            assert!(prompt.contains("반복만 남으면"), "{prompt}");
+        }
+
+        #[test]
         fn the_explore_prompt_lets_a_worker_press_what_was_pressed_on_another_page() {
             let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS);
             let line = prompt
