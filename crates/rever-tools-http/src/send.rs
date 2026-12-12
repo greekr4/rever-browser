@@ -70,17 +70,59 @@ impl SendOutcome {
 /// state → recorded and returned as 204, not sent. Every probe must go through
 /// here so none can open its own socket and leak past the safety net.
 pub async fn send(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
-    send_gated(spec, timeout, false).await
+    send_gated(spec, timeout, false, Redirects::Any).await
 }
 
 /// [`send`] for a request a person sends by hand to any site: the same scope and
 /// fence gates, and the server certificate is checked. A self-signed host fails
 /// with a TLS error.
 pub async fn send_verified(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
-    send_gated(spec, timeout, true).await
+    send_gated(spec, timeout, true, Redirects::Any).await
 }
 
-async fn send_gated(spec: &RequestSpec, timeout: Duration, verify_tls: bool) -> SendOutcome {
+/// [`send_verified`] that follows a redirect only to the scheme, host and port of
+/// `spec.url`. A redirect anywhere else comes back as its 3xx answer, so neither
+/// the body nor a header of the request goes there.
+pub async fn send_verified_same_origin(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
+    send_gated(spec, timeout, true, Redirects::SameOrigin).await
+}
+
+/// The most redirects one send follows.
+const MAX_REDIRECTS: usize = 20;
+
+/// Which redirects a send follows.
+#[derive(Clone, Copy)]
+enum Redirects {
+    /// Up to [`MAX_REDIRECTS`], to any host.
+    Any,
+    /// Up to [`MAX_REDIRECTS`], to the origin of the first URL only.
+    SameOrigin,
+}
+
+impl Redirects {
+    fn policy(self) -> reqwest::redirect::Policy {
+        match self {
+            Self::Any => reqwest::redirect::Policy::limited(MAX_REDIRECTS),
+            Self::SameOrigin => reqwest::redirect::Policy::custom(|attempt| {
+                let first = attempt.previous().first().map(reqwest::Url::origin);
+                if attempt.previous().len() >= MAX_REDIRECTS {
+                    attempt.error("too many redirects")
+                } else if first == Some(attempt.url().origin()) {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }),
+        }
+    }
+}
+
+async fn send_gated(
+    spec: &RequestSpec,
+    timeout: Duration,
+    verify_tls: bool,
+    redirects: Redirects,
+) -> SendOutcome {
     if let Some(block) = scope_block_for_url(Some(&spec.url)) {
         return SendOutcome::refused(block);
     }
@@ -114,12 +156,17 @@ async fn send_gated(spec: &RequestSpec, timeout: Duration, verify_tls: bool) -> 
             ..SendOutcome::default()
         };
     }
-    send_unfenced(spec, timeout, verify_tls).await
+    send_unfenced(spec, timeout, verify_tls, redirects).await
 }
 
 /// The transport, with no scope/fence check — keep this private so the gate
 /// above is the only entry point.
-async fn send_unfenced(spec: &RequestSpec, timeout: Duration, verify_tls: bool) -> SendOutcome {
+async fn send_unfenced(
+    spec: &RequestSpec,
+    timeout: Duration,
+    verify_tls: bool,
+    redirects: Redirects,
+) -> SendOutcome {
     let started = Instant::now();
     let method = match reqwest::Method::from_bytes(spec.method.as_bytes()) {
         Ok(method) => method,
@@ -146,7 +193,7 @@ async fn send_unfenced(spec: &RequestSpec, timeout: Duration, verify_tls: bool) 
     // AcceptAnyCert. A hand-sent request goes to any site, so it verifies.
     let client = match reqwest::Client::builder()
         .danger_accept_invalid_certs(!verify_tls)
-        .redirect(reqwest::redirect::Policy::limited(20))
+        .redirect(redirects.policy())
         .timeout(timeout)
         .build()
     {

@@ -5,8 +5,10 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use rever_cli_spec::cli_spec::{CliCommand, CliEffect, CliParamKind, Record, slug_site};
-use rever_cli_spec::shelf::ShelfSite;
+use rever_cli_spec::cli_spec::{
+    CapturedCall, CliCommand, CliEffect, CliParamKind, Record, slug_site,
+};
+use rever_cli_spec::shelf::{ShelfEndpoint, ShelfSite};
 use rever_cli_spec::tool_spec::{input_schema, tool_names};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,6 +33,26 @@ pub fn swept(command: &CliCommand) -> bool {
 }
 /// The most characters of one line of a model-written summary.
 const SUMMARY_LINE_MAX: usize = 200;
+
+/// The entries of [`CREDENTIALS`] whose header a call to `origin` sent. A call to
+/// another origin says nothing about the sign-in of this one.
+fn credentials_sent(calls: &[CapturedCall], origin: &str) -> Vec<(&'static str, &'static str)> {
+    let to_site = |call: &CapturedCall| {
+        Url::parse(&call.url).is_ok_and(|url| url.origin().ascii_serialization() == origin)
+    };
+    CREDENTIALS
+        .iter()
+        .copied()
+        .filter(|(name, _)| {
+            calls.iter().filter(|call| to_site(call)).any(|call| {
+                call.request_headers
+                    .iter()
+                    .flatten()
+                    .any(|(key, value)| key.eq_ignore_ascii_case(name) && !value.is_empty())
+            })
+        })
+        .collect()
+}
 
 /// The JSON type a captured body field had. It is what the field goes out as, and
 /// it does not depend on how the value reads: `"01234"` is a string.
@@ -103,6 +125,128 @@ pub enum AuthMode {
     File,
 }
 
+/// The call that signs in. A runner keeps the token its answer holds for the calls
+/// behind the sign-in, and never shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInCall {
+    /// The command that signs in, as `rever api call` names it.
+    pub command: String,
+    /// Where the token is in the answer of that command: a JSON pointer such as
+    /// `/accessToken`. Left out, the runner takes the first field whose name reads
+    /// as a token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl SignInCall {
+    /// The call of `site` that signs in: the first write command whose path says so.
+    /// A login comes before a call to a token, a session or an auth. `None` when no
+    /// write command of the site does.
+    fn of(site: &ShelfSite) -> Option<Self> {
+        /// 0 for a login, 1 for a token, a session or an auth, and `None` for the
+        /// rest. Only a method that sends takes a sign-in. A path segment reads the
+        /// same without its `-` and `_`.
+        fn rank(endpoint: &ShelfEndpoint) -> Option<u8> {
+            if !matches!(
+                endpoint.command.method.to_ascii_uppercase().as_str(),
+                "POST" | "PUT" | "PATCH"
+            ) {
+                return None;
+            }
+            let words = path_words(&endpoint.command.path);
+            let last = words.last()?;
+            if words
+                .iter()
+                .any(|word| matches!(word.as_str(), "login" | "signin" | "logon"))
+            {
+                Some(0)
+            } else if matches!(
+                last.as_str(),
+                "token" | "session" | "sessions" | "auth" | "authenticate"
+            ) {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        site.endpoints
+            .iter()
+            .filter_map(|endpoint| rank(endpoint).map(|rank| (rank, endpoint)))
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, endpoint)| Self {
+                command: endpoint.command.name.clone(),
+                token: None,
+            })
+    }
+}
+
+/// Whether `path` signs in: its last segment is `login` or `signin`, read without
+/// its `-` and `_`, so `/api/log-in/` and `/sign_in` count too. A path with a
+/// query or a fragment, or with a segment that could take a request to another path
+/// (see [`walks`]), never does.
+pub(crate) fn is_sign_in_path(path: &str) -> bool {
+    if path.contains(['?', '#']) {
+        return false;
+    }
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let segments: Vec<&str> = path.split('/').collect();
+    !segments.iter().any(|segment| walks(segment))
+        && segments.last().is_some_and(|last| {
+            !last.contains('{')
+                && path_words(last)
+                    .last()
+                    .is_some_and(|word| matches!(word.as_str(), "login" | "signin"))
+        })
+}
+
+/// Whether a path segment, or a value that fills one, could take a request to
+/// another path once a server reads it: `.` or `..`, also encoded, or one that
+/// holds a slash or a backslash, also encoded.
+pub(crate) fn walks(segment: &str) -> bool {
+    let segment = segment.to_ascii_lowercase().replace("%2e", ".");
+    matches!(segment.as_str(), "." | "..")
+        || segment.contains(['/', '\\'])
+        || segment.contains("%2f")
+        || segment.contains("%5c")
+}
+
+/// Each segment of `path` in lower case without its `-`, `_` and other marks, so
+/// `/api/Sign-In` reads as `api` and `signin`.
+fn path_words(path: &str) -> Vec<String> {
+    path.split('/')
+        .map(|segment| {
+            segment
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .flat_map(char::to_lowercase)
+                .collect()
+        })
+        .collect()
+}
+
+/// The call of `site` that hands the CSRF pair out: the read command whose path
+/// has a segment that starts with `csrf` or `xsrf`, as `/api/auth/csrf` or
+/// `/sanctum/csrf-cookie`. The shortest path comes first. `None` when no read
+/// command of the site does.
+fn csrf_call_of(site: &ShelfSite) -> Option<String> {
+    fn rank(endpoint: &ShelfEndpoint) -> Option<usize> {
+        if !endpoint.command.method.eq_ignore_ascii_case("GET") {
+            return None;
+        }
+        let segments = path_words(&endpoint.command.path);
+        segments
+            .iter()
+            .any(|segment| segment.starts_with("csrf") || segment.starts_with("xsrf"))
+            .then_some(segments.len())
+    }
+    site.endpoints
+        .iter()
+        .filter_map(|endpoint| rank(endpoint).map(|rank| (rank, endpoint)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, endpoint)| endpoint.command.name.clone())
+}
+
 /// Where a runner takes the sign-in from. The bundle names the place and never
 /// holds a value.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +260,16 @@ pub struct Auth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 }
+
+/// The credential headers a sign-in carries, each with the environment variable a
+/// runner reads it from when the export does not carry its value.
+// shortcut: a second copy of `CREDENTIALS` in the app's `scan_report`, which the app's
+// own export reads. Share one when that module can read this crate's table.
+pub const CREDENTIALS: [(&str, &str); 3] = [
+    ("cookie", "REVER_API_COOKIE"),
+    ("authorization", "REVER_API_AUTHORIZATION"),
+    ("x-api-key", "REVER_API_X_API_KEY"),
+];
 
 /// The API of one origin as data. This is the whole of a small one:
 ///
@@ -163,6 +317,12 @@ pub struct ApiBundle {
     pub writes: bool,
     #[serde(default)]
     pub auth: Auth,
+    /// The call that signs in, when the site has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignInCall>,
+    /// The call that hands the CSRF pair out, when the site has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csrf: Option<String>,
     /// Headers most calls of the site carried and that hold no secret.
     #[serde(default, skip_serializing_if = "Record::is_empty")]
     pub headers: Record<String>,
@@ -225,6 +385,8 @@ impl ApiBundle {
             base_url: site.base_url.clone(),
             writes: false,
             auth: Auth::default(),
+            sign_in: SignInCall::of(site),
+            csrf: csrf_call_of(site),
             headers: Record::new(),
             endpoints: site
                 .endpoints
@@ -246,6 +408,25 @@ impl ApiBundle {
         }
     }
 
+    /// [`Self::from_site`] with an `env` sign-in for each credential header the
+    /// `calls` to the site's origin sent. A site no call sent one to needs no sign-in.
+    pub fn from_capture(site: &ShelfSite, calls: &[CapturedCall]) -> Self {
+        let mut bundle = Self::from_site(site, &Record::new());
+        let sent = credentials_sent(calls, &site.base_url);
+        if !sent.is_empty() {
+            bundle.auth = Auth {
+                mode: AuthMode::Env,
+                env: Some(
+                    sent.into_iter()
+                        .map(|(name, variable)| (name.to_owned(), variable.to_owned()))
+                        .collect(),
+                ),
+                file: None,
+            };
+        }
+        bundle
+    }
+
     /// The endpoints served as tools: the [`MAX_TOOLS`] the pages called, most called
     /// first, with what the sweep could have sent ([`swept`]) last, in bundle order
     /// as the report lists them. A tool is named after its command cut
@@ -264,8 +445,25 @@ impl ApiBundle {
         listed.sort_unstable();
         listed
             .into_iter()
-            .map(|index| ToolSpec::of(&self.endpoints[index], &names[index], self.writes, index))
+            .map(|index| ToolSpec::of(&self.endpoints[index], &names[index], self, index))
             .collect()
+    }
+
+    /// Whether `command` is the call that signs in, whose token a runner keeps.
+    pub fn is_sign_in(&self, command: &CliCommand) -> bool {
+        self.sign_in
+            .as_ref()
+            .is_some_and(|sign_in| sign_in.command == command.name)
+    }
+
+    /// Whether `command` runs while writes are off: only the sign-in, and only when
+    /// it is a POST to a sign-in path (see [`is_sign_in_path`]). A PUT, a PATCH, a
+    /// call behind a login such as `/login/otp/resend`, or a call to a session, an
+    /// auth or a token follows `writes`.
+    pub fn runs_with_writes_off(&self, command: &CliCommand) -> bool {
+        self.is_sign_in(command)
+            && command.method.eq_ignore_ascii_case("POST")
+            && is_sign_in_path(&command.path)
     }
 
     /// The endpoint whose command is named `command`, as `rever api call` names it.
@@ -307,6 +505,21 @@ impl ApiBundle {
             }
             _ => {}
         }
+        if let Some(sign_in) = &self.sign_in
+            && self.endpoint(&sign_in.command).is_none()
+        {
+            return Err(format!(
+                "the sign-in names the command {:?}, which the bundle does not have",
+                sign_in.command
+            ));
+        }
+        if let Some(csrf) = &self.csrf
+            && self.endpoint(csrf).is_none()
+        {
+            return Err(format!(
+                "the csrf names the command {csrf:?}, which the bundle does not have"
+            ));
+        }
         let mut names = BTreeSet::new();
         for endpoint in &self.endpoints {
             let name = endpoint.command.name.as_str();
@@ -340,10 +553,16 @@ impl ApiBundle {
 }
 
 impl ToolSpec {
-    fn of(endpoint: &ApiEndpoint, name: &str, writes: bool, index: usize) -> Self {
+    fn of(endpoint: &ApiEndpoint, name: &str, bundle: &ApiBundle, index: usize) -> Self {
         Self {
             name: name.to_owned(),
-            description: describe(endpoint, writes),
+            description: describe(
+                endpoint,
+                bundle.writes,
+                bundle.is_sign_in(&endpoint.command)
+                    && (bundle.writes || bundle.runs_with_writes_off(&endpoint.command)),
+                bundle.csrf.as_deref() == Some(endpoint.command.name.as_str()),
+            ),
             input_schema: input_schema_of(endpoint),
             read_only: endpoint.command.effect == CliEffect::Read,
             endpoint: index,
@@ -351,9 +570,18 @@ impl ToolSpec {
     }
 }
 
+/// What the tool of the sign-in call says in the place of the effect.
+const SIGNS_IN: &str = "Signs in. The calls behind the sign-in carry its token.";
+
+/// What the tool of the call that hands the CSRF pair out says in the place of the
+/// effect.
+const HANDS_OUT_CSRF: &str =
+    "Hands the CSRF token out. The runner calls it before a call that needs it.";
+
 /// The summary when there is one and the compiler's line when there is none, then
-/// the effect and the request.
-fn describe(endpoint: &ApiEndpoint, writes: bool) -> String {
+/// the effect and the request. The sign-in call says that it signs in, and the
+/// call that hands the CSRF pair out says that.
+fn describe(endpoint: &ApiEndpoint, writes: bool, sign_in: bool, csrf: bool) -> String {
     let command = &endpoint.command;
     let mut parts: Vec<String> = endpoint
         .summary
@@ -364,7 +592,11 @@ fn describe(endpoint: &ApiEndpoint, writes: bool) -> String {
     if parts.is_empty() {
         parts.push(command.desc.clone());
     }
-    parts.push(effect_note(command.effect, writes).to_owned());
+    parts.push(match (sign_in, csrf) {
+        (true, _) => SIGNS_IN.to_owned(),
+        (false, true) => HANDS_OUT_CSRF.to_owned(),
+        (false, false) => effect_note(command.effect, writes).to_owned(),
+    });
     parts.push(format!("{} {}.", command.method, command.path));
     parts.join(" ")
 }
@@ -433,7 +665,7 @@ fn input_schema_of(endpoint: &ApiEndpoint) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rever_cli_spec::cli_spec::{CapturedCall, CliParam};
+    use rever_cli_spec::cli_spec::CliParam;
     use rever_cli_spec::shelf::Shelf;
     use rstest::rstest;
 
@@ -509,6 +741,216 @@ mod tests {
             2_000,
         );
         shelf.sites()[0].clone()
+    }
+
+    /// The bundle of a site that saw `calls` (method and path), with no sign-in sent.
+    fn site_bundle(calls: &[(&str, &str)]) -> ApiBundle {
+        let mut shelf = Shelf::default();
+        let calls: Vec<CapturedCall> = calls
+            .iter()
+            .enumerate()
+            .map(|(n, (method, path))| CapturedCall {
+                request_id: format!("r{n}"),
+                method: (*method).to_owned(),
+                url: format!("https://a.test{path}"),
+                resource_type: Some("XHR".to_owned()),
+                status: Some(200),
+                ..CapturedCall::default()
+            })
+            .collect();
+        shelf.ingest(&calls, 1_000);
+        ApiBundle::from_capture(&shelf.sites()[0].clone(), &[])
+    }
+
+    /// The command a bundle names as its sign-in.
+    fn sign_in(bundle: &ApiBundle) -> Option<String> {
+        bundle
+            .sign_in
+            .as_ref()
+            .map(|sign_in| sign_in.command.clone())
+    }
+
+    /// A GET of `url` that carries `headers` and answered 200.
+    fn sent(headers: &[(&str, &str)], url: &str) -> CapturedCall {
+        CapturedCall {
+            request_id: url.to_owned(),
+            method: "GET".to_owned(),
+            url: url.to_owned(),
+            status: Some(200),
+            request_headers: Some(
+                headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+            ),
+            ..CapturedCall::default()
+        }
+    }
+
+    mod sign_in {
+        use super::*;
+
+        #[test]
+        fn a_site_with_a_login_call_names_it_as_the_sign_in() {
+            let bundle = site_bundle(&[("POST", "/api/auth/login"), ("GET", "/api/auth/me")]);
+            assert_eq!(
+                bundle.sign_in,
+                Some(SignInCall {
+                    command: "post-api-auth-login".to_owned(),
+                    token: None,
+                })
+            );
+        }
+
+        #[test]
+        fn a_site_with_a_token_call_names_it_as_the_sign_in() {
+            let bundle = site_bundle(&[("POST", "/oauth/token"), ("GET", "/api/me")]);
+            assert_eq!(sign_in(&bundle).as_deref(), Some("post-oauth-token"));
+        }
+
+        #[test]
+        fn a_login_call_comes_before_a_token_call() {
+            let bundle = site_bundle(&[("POST", "/oauth/token"), ("POST", "/api/auth/login")]);
+            assert_eq!(sign_in(&bundle).as_deref(), Some("post-api-auth-login"));
+        }
+
+        #[test]
+        fn a_read_a_refresh_and_a_sign_out_are_no_sign_in() {
+            let bundle = site_bundle(&[
+                ("GET", "/api/auth/login"),
+                ("POST", "/api/auth/refresh"),
+                ("POST", "/api/auth/logout"),
+                ("GET", "/api/auth/me"),
+            ]);
+            assert_eq!(sign_in(&bundle), None);
+        }
+
+        #[test]
+        fn a_sign_in_whose_command_the_bundle_lacks_is_refused() {
+            let text = edited(|value| {
+                value["signIn"] = json!({ "command": "nope" });
+            });
+            assert_eq!(
+                rejected(&text),
+                "the sign-in names the command \"nope\", which the bundle does not have"
+            );
+        }
+
+        #[test]
+        fn a_sign_in_round_trips_and_names_its_token_field() {
+            let text = edited(|value| {
+                value["signIn"] = json!({ "command": "post-api-items", "token": "/key" });
+            });
+            let bundle = ApiBundle::from_json(&text).expect("reads");
+            assert_eq!(
+                bundle.sign_in,
+                Some(SignInCall {
+                    command: "post-api-items".to_owned(),
+                    token: Some("/key".to_owned()),
+                })
+            );
+            assert!(
+                serde_json::to_string(&bundle)
+                    .expect("writes")
+                    .contains("\"signIn\":{\"command\":\"post-api-items\",\"token\":\"/key\"}")
+            );
+        }
+
+        #[test]
+        fn a_site_names_the_call_that_hands_its_csrf_pair_out() {
+            let bundle = site_bundle(&[
+                ("GET", "/api/auth/csrf"),
+                ("POST", "/api/auth/login"),
+                ("GET", "/api/auth/me"),
+            ]);
+            assert_eq!(bundle.csrf.as_deref(), Some("get-api-auth-csrf"));
+        }
+
+        #[test]
+        fn a_csrf_that_names_no_command_is_refused() {
+            let text = edited(|value| value["csrf"] = json!("nope"));
+            assert_eq!(
+                rejected(&text),
+                "the csrf names the command \"nope\", which the bundle does not have"
+            );
+        }
+
+        #[test]
+        fn a_csrf_round_trips() {
+            let text = edited(|value| value["csrf"] = json!("post-api-items"));
+            let bundle = ApiBundle::from_json(&text).expect("reads");
+            assert_eq!(bundle.csrf.as_deref(), Some("post-api-items"));
+            assert!(
+                serde_json::to_string(&bundle)
+                    .expect("writes")
+                    .contains("\"csrf\":\"post-api-items\"")
+            );
+        }
+
+        #[test]
+        fn a_site_without_a_sign_in_writes_no_sign_in() {
+            let bundle = site_bundle(&[("GET", "/api/items")]);
+            assert!(sign_in(&bundle).is_none());
+            assert!(
+                !serde_json::to_string(&bundle)
+                    .expect("writes")
+                    .contains("signIn")
+            );
+        }
+    }
+
+    mod from_capture {
+        use super::*;
+
+        /// `from_capture` of the fixture site and `calls`: the sign-in as the runner
+        /// reads it, or None when the bundle needs none.
+        fn sign_in(calls: &[CapturedCall]) -> Option<Record<String>> {
+            ApiBundle::from_capture(&shelf_site(), calls).auth.env
+        }
+
+        #[test]
+        fn a_variable_is_named_for_each_credential_header_the_site_was_sent() {
+            let calls = [
+                sent(&[("Authorization", "Bearer one")], "https://a.test/todos/7"),
+                sent(&[("X-Api-Key", "k")], "https://a.test/items"),
+                sent(&[("Authorization", "Bearer two")], "https://a.test/todos/8"),
+            ];
+            assert_eq!(
+                sign_in(&calls),
+                Some(
+                    [
+                        (
+                            "authorization".to_owned(),
+                            "REVER_API_AUTHORIZATION".to_owned()
+                        ),
+                        ("x-api-key".to_owned(), "REVER_API_X_API_KEY".to_owned()),
+                    ]
+                    .into_iter()
+                    .collect()
+                )
+            );
+        }
+
+        #[test]
+        fn a_credential_sent_to_another_origin_is_not_the_sign_in() {
+            let calls = [sent(&[("Cookie", "sid=1")], "https://b.test/x")];
+            assert_eq!(sign_in(&calls), None);
+        }
+
+        #[test]
+        fn calls_without_a_credential_need_no_sign_in() {
+            let calls = [
+                sent(&[], "https://a.test/items"),
+                sent(&[("X-Csrf-Token", "t")], "https://a.test/todos/7"),
+                sent(&[("Authorization", "")], "https://a.test/todos/8"),
+            ];
+            assert_eq!(sign_in(&calls), None);
+        }
+
+        #[test]
+        fn no_call_needs_no_sign_in() {
+            assert_eq!(sign_in(&[]), None);
+        }
     }
 
     mod load {
@@ -768,6 +1210,48 @@ mod tests {
             assert_eq!(
                 bundle().tools()[1].description,
                 "Observed POST 3 time(s), last status 201. Write. Off until writes are enabled. POST /api/items."
+            );
+        }
+
+        #[test]
+        fn the_tool_of_the_csrf_call_says_what_it_hands_out() {
+            let text = edited(|value| value["csrf"] = json!("get-api-product-id0"));
+            let tool = &ApiBundle::from_json(&text).expect("loads").tools()[0];
+            assert_eq!(
+                tool.description,
+                "Fetches one product by id. Every request carries a sig query. Hands the CSRF token out. The runner calls it before a call that needs it. GET /api/product/{id0}."
+            );
+        }
+
+        #[test]
+        fn the_tool_of_the_sign_in_call_says_it_signs_in() {
+            // Writes off: a POST to a login is the one write that runs.
+            let text = edited(|value| {
+                value["signIn"] = json!({ "command": "post-api-items" });
+                value["endpoints"][1]["command"]["path"] = json!("/api/login");
+            });
+            let tool = &ApiBundle::from_json(&text).expect("loads").tools()[1];
+            assert_eq!(
+                (tool.read_only, tool.description.as_str()),
+                (
+                    false,
+                    "Observed POST 3 time(s), last status 201. Signs in. The calls behind the sign-in carry its token. POST /api/login."
+                )
+            );
+        }
+
+        #[test]
+        fn a_sign_in_held_while_writes_are_off_is_described_as_held() {
+            // Writes off and a sign-in that is not a POST to a login: the gate holds it.
+            let text = edited(|value| {
+                value["signIn"] = json!({ "command": "post-api-items" });
+                value["endpoints"][1]["command"]["path"] = json!("/api/session");
+            });
+            let tool = &ApiBundle::from_json(&text).expect("loads").tools()[1];
+            assert!(
+                !tool.description.contains("Signs in."),
+                "{}",
+                tool.description
             );
         }
 

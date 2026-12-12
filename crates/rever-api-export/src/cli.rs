@@ -1,17 +1,21 @@
 //! `rever mcp serve` and `rever api call`: the two ways a person or an agent runs a
 //! bundle. Both read the bundle once, with the sign-in it names, and send through
-//! the verified transport.
+//! the verified transport. `rever api export` makes the folder both read, from a
+//! saved capture and without the app's window.
 
 use std::ffi::OsString;
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rever_cli_spec::cli_spec::Record;
+use rever_cli_spec::cli_spec::{Record, describe_cli};
 use rmcp::transport::stdio;
 
 use crate::bundle::{ApiBundle, LoadError};
-use crate::call::{Credentials, Runner};
+use crate::call::{Credentials, KeptSignIn, Runner, Transport};
+use crate::capture::Capture;
+use crate::folder::{Export, SIGN_IN_JSON, default_root};
 use crate::mcp::{self, ApiServer};
 use crate::send::Verified;
 
@@ -19,7 +23,11 @@ const USAGE: &str = "usage:
   rever mcp serve <api.json>
     Serve the endpoints of an API bundle as MCP tools over stdin and stdout.
   rever api call <api.json> <command> [--flag value ...]
-    Run one command of an API bundle and print the answer.";
+    Run one command of an API bundle and print the answer.
+  rever api export <site.json | capture.har> [--out <dir>] [--site <origin>]
+    Write the CLI client and the MCP server of a saved site or a HAR capture.
+  rever api list <api.json> [command]
+    List the commands of an API bundle with their flags, or one command.";
 
 /// What `rever` was asked to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +39,17 @@ pub enum Command {
         bundle: PathBuf,
         command: String,
         flags: Vec<(String, String)>,
+    },
+    /// `rever api export <file> [--out <dir>] [--site <origin>]`
+    Export {
+        input: PathBuf,
+        out: PathBuf,
+        site: Option<String>,
+    },
+    /// `rever api list <api.json> [command]`
+    List {
+        bundle: PathBuf,
+        command: Option<String>,
     },
 }
 
@@ -44,6 +63,15 @@ impl Command {
             })),
             ["mcp", ..] => Err(USAGE.to_owned()),
             ["api", "call", rest @ ..] => call_command(rest).map(Some),
+            ["api", "export", rest @ ..] => export_command(rest).map(Some),
+            ["api", "list", bundle] => Ok(Some(Self::List {
+                bundle: bundle.into(),
+                command: None,
+            })),
+            ["api", "list", bundle, command] => Ok(Some(Self::List {
+                bundle: bundle.into(),
+                command: Some((*command).to_owned()),
+            })),
             ["api", ..] => Err(USAGE.to_owned()),
             _ => Ok(None),
         }
@@ -75,6 +103,32 @@ fn call_command(words: &[&str]) -> Result<Command, String> {
         bundle: bundle.into(),
         command: command.to_string(),
         flags,
+    })
+}
+
+/// `rever api export` from the words after `export`.
+fn export_command(words: &[&str]) -> Result<Command, String> {
+    let [input, rest @ ..] = words else {
+        return Err(USAGE.to_owned());
+    };
+    let (mut out, mut site) = (default_root(), None);
+    let mut rest = rest.iter();
+    while let Some(word) = rest.next() {
+        let flag = word
+            .strip_prefix("--")
+            .filter(|flag| !flag.is_empty())
+            .ok_or_else(|| USAGE.to_owned())?;
+        let mut value = || rest.next().ok_or_else(|| USAGE.to_owned());
+        match flag {
+            "out" => out = PathBuf::from(value()?),
+            "site" => site = Some((*value()?).to_owned()),
+            _ => return Err(USAGE.to_owned()),
+        }
+    }
+    Ok(Command::Export {
+        input: input.into(),
+        out,
+        site,
     })
 }
 
@@ -120,12 +174,93 @@ fn execute(command: Command, version: &str) -> i32 {
             flags,
         } => {
             let runner = match open(&bundle) {
-                Ok((bundle, credentials)) => Runner::new(bundle, credentials, Arc::new(Verified)),
+                Ok(opened) => opened.runner(Arc::new(Verified)),
                 Err(error) => return print(failed(format!("rever api: {error}"))),
             };
             print(runtime.block_on(call(runner, &command, &flags)))
         }
+        Command::Export { input, out, site } => print(export(
+            &input,
+            &out,
+            site.as_deref(),
+            now_ms(),
+            &current_rever(),
+            version,
+        )),
+        Command::List { bundle, command } => print(match ApiBundle::load(&bundle) {
+            Ok(bundle) => list(&bundle, command.as_deref()),
+            Err(error) => failed(format!("rever api: {error}")),
+        }),
     }
+}
+
+/// `rever api list`: every command of the bundle with its flags, or one command.
+pub fn list(bundle: &ApiBundle, command: Option<&str>) -> Output {
+    let listed = describe_cli(&crate::folder::cli_data(bundle), command);
+    let known = command.is_none_or(|command| bundle.endpoint(command).is_some());
+    Output {
+        stdout: format!("{}\n", listed.trim_end()),
+        code: if known { 0 } else { 1 },
+        ..Output::default()
+    }
+}
+
+/// `rever api export` of the capture file at `input`: the bundle folder under `out`,
+/// written. The site is the one of `origin`, or the one with the most endpoints.
+/// `rever` is the binary that will serve the bundle and `version` its version. 0 once
+/// the folder is written and its `api.json` reads back. The first line of stdout is
+/// the folder.
+pub fn export(
+    input: &Path,
+    out: &Path,
+    origin: Option<&str>,
+    now: u64,
+    rever: &Path,
+    version: &str,
+) -> Output {
+    let export = Capture::load(input).and_then(|capture| {
+        let (site, calls) = capture.site(origin)?;
+        let mut bundle = ApiBundle::from_capture(site, calls);
+        bundle.generator = format!("rever {version}");
+        Ok::<_, LoadError>(Export::of_bundle(bundle, now, out, rever, None))
+    });
+    let export = match export {
+        Ok(export) => export,
+        Err(error) => return failed(format!("rever api: {error}")),
+    };
+    if let Err(error) = export.write() {
+        return failed(format!("rever api: {error}"));
+    }
+    let bundle = match ApiBundle::load(&export.api_json()) {
+        Ok(bundle) => bundle,
+        Err(error) => return failed(format!("rever api: {error}")),
+    };
+    Output {
+        stdout: format!(
+            "{}\n{} endpoint(s). MCP tools: {}.\n\nCall one from a terminal:\n{}\n\nAttach the server to Claude Code:\n{}\n\nREADME.md in the folder says how both work.\n",
+            export.dir.display(),
+            bundle.endpoints.len(),
+            bundle.tools().len(),
+            export.files.call_command,
+            export.files.attach_command,
+        ),
+        ..Output::default()
+    }
+}
+
+/// The time now, in epoch milliseconds.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u64::try_from(since.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// The binary that serves the bundle: this one. Only a broken process has no path of
+/// its own, and the command is then the bare `rever`.
+fn current_rever() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rever"))
 }
 
 /// `rever mcp serve`: the server runs under an MCP client, which talks to it over
@@ -142,11 +277,11 @@ fn serve(runtime: &tokio::runtime::Runtime, bundle: &Path, version: &str) -> i32
             ..Output::default()
         });
     }
-    let (bundle, credentials) = match open(bundle) {
-        Ok(opened) => opened,
+    let server = match open(bundle) {
+        Ok(opened) => opened.server(Arc::new(Verified)),
         Err(error) => return print(failed(format!("rever mcp: {error}"))),
-    };
-    let server = ApiServer::new(bundle, credentials, Arc::new(Verified)).with_version(version);
+    }
+    .with_version(version);
     match runtime.block_on(mcp::serve(server, stdio())) {
         Ok(_) => 0,
         Err(error) if error.closed_before_start() => 0,
@@ -154,17 +289,47 @@ fn serve(runtime: &tokio::runtime::Runtime, bundle: &Path, version: &str) -> i32
     }
 }
 
+/// A bundle file opened for its runners: the bundle, the sign-in it names, and the
+/// sign-in an earlier sign-in call kept beside it.
+pub(crate) struct Opened {
+    bundle: ApiBundle,
+    credentials: Credentials,
+    kept: Option<Arc<KeptSignIn>>,
+}
+
+impl Opened {
+    /// The runner of one command of the bundle over `transport`.
+    pub(crate) fn runner(self, transport: Arc<dyn Transport>) -> Runner {
+        Runner::new(self.bundle, self.credentials, transport).keeping_sign_in(self.kept)
+    }
+
+    /// The MCP server of the bundle over `transport`.
+    pub(crate) fn server(self, transport: Arc<dyn Transport>) -> ApiServer {
+        ApiServer::with_runner(self.runner(transport))
+    }
+}
+
 /// The bundle file at `path` and the sign-in it names. A sign-in file is named
 /// relative to the bundle, so it sits in its folder.
-pub(crate) fn open(path: &Path) -> Result<(ApiBundle, Credentials), LoadError> {
+pub(crate) fn open(path: &Path) -> Result<Opened, LoadError> {
     let bundle = ApiBundle::load(path)?;
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let credentials =
-        Credentials::load(&bundle.auth, dir, |variable| std::env::var(variable).ok())?;
-    Ok((bundle, credentials))
+    let credentials = Credentials::load(&bundle.auth, dir, &bundle.base_url, |variable| {
+        std::env::var(variable).ok()
+    })?;
+    // A bundle that knows its sign-in call starts with the token an earlier call kept.
+    let kept = bundle
+        .sign_in
+        .as_ref()
+        .map(|_| Arc::new(KeptSignIn::read(dir.join(SIGN_IN_JSON), &bundle.base_url)));
+    Ok(Opened {
+        bundle,
+        credentials,
+        kept,
+    })
 }
 
 /// `rever api call` of one command. 0 when the site answered, 1 when it did not.
@@ -201,10 +366,13 @@ fn print(output: Output) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use rstest::rstest;
+    use serde_json::{Value, json};
 
     use super::*;
-    use crate::test_support::{Fake, bundle as fixture, ok};
+    use crate::test_support::{Fake, Scratch, bundle as fixture, flags, ok};
 
     fn call_of(command: &str, flags: &[(&str, &str)]) -> Command {
         Command::Call {
@@ -259,6 +427,38 @@ mod tests {
             );
         }
 
+        #[test]
+        fn export_takes_a_capture_file_an_output_folder_and_a_site() {
+            assert_eq!(
+                Command::parse(&[
+                    "api",
+                    "export",
+                    "capture.har",
+                    "--out",
+                    "/tmp/export",
+                    "--site",
+                    "https://a.test",
+                ]),
+                Ok(Some(Command::Export {
+                    input: "capture.har".into(),
+                    out: "/tmp/export".into(),
+                    site: Some("https://a.test".to_owned()),
+                }))
+            );
+        }
+
+        #[test]
+        fn export_writes_under_the_downloads_folder_unless_told_otherwise() {
+            assert_eq!(
+                Command::parse(&["api", "export", "site.json"]),
+                Ok(Some(Command::Export {
+                    input: "site.json".into(),
+                    out: default_root(),
+                    site: None,
+                }))
+            );
+        }
+
         #[rstest]
         #[case::mcp_alone(&["mcp"][..])]
         #[case::serve_without_a_bundle(&["mcp", "serve"][..])]
@@ -269,6 +469,12 @@ mod tests {
         #[case::a_flag_without_a_value(&["api", "call", "api.json", "c", "--id0"][..])]
         #[case::a_bare_word(&["api", "call", "api.json", "c", "id0", "7"][..])]
         #[case::an_empty_flag(&["api", "call", "api.json", "c", "--=7"][..])]
+        #[case::export_without_a_file(&["api", "export"][..])]
+        #[case::export_out_without_a_folder(&["api", "export", "a.har", "--out"][..])]
+        #[case::export_site_without_an_origin(&["api", "export", "a.har", "--site"][..])]
+        #[case::export_with_a_unknown_flag(&["api", "export", "a.har", "--writes"][..])]
+        #[case::list_without_a_bundle(&["api", "list"][..])]
+        #[case::list_with_more(&["api", "list", "a.json", "b", "c"][..])]
         fn a_wrong_subcommand_is_a_usage_error(#[case] words: &[&str]) {
             assert_eq!(Command::parse(words).expect_err("the usage"), USAGE);
         }
@@ -324,9 +530,286 @@ mod tests {
         );
     }
 
+    /// The fixture with `post-api-items` as the call that signs in, as a file in `dir`.
+    fn bundle_with_a_sign_in(dir: &Path) -> PathBuf {
+        let mut value: Value = serde_json::from_str(crate::test_support::BUNDLE).expect("JSON");
+        value["signIn"] = json!({ "command": "post-api-items" });
+        let path = dir.join("api.json");
+        fs::write(&path, value.to_string()).expect("writes the bundle");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sign_in_kept_beside_the_bundle_is_read_at_start() {
+        let scratch = Scratch::new("open-kept");
+        let bundle = bundle_with_a_sign_in(scratch.path());
+        let kept = scratch.path().join(SIGN_IN_JSON);
+        crate::folder::write_private(
+            &kept,
+            r#"{"origin":"https://api.shop.test","headers":{"authorization":"Bearer kept"}}"#,
+        )
+        .expect("writes the kept sign-in");
+
+        let opened = open(&bundle).expect("opens");
+        let read = opened.bundle.endpoints[0].clone();
+        let runner = opened.runner(Arc::new(Fake::default()));
+        let request = runner.plan(&read, &flags(&[("id0", "7")])).expect("plans");
+
+        assert_eq!(
+            request
+                .headers
+                .iter()
+                .find(|(name, _)| name == "authorization"),
+            Some(&("authorization".to_owned(), "Bearer kept".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_kept_sign_in_of_a_bundle_without_a_sign_in_call_is_not_read() {
+        let scratch = Scratch::new("open-unkept");
+        let bundle = scratch.path().join("api.json");
+        fs::write(&bundle, crate::test_support::BUNDLE).expect("writes the bundle");
+        let kept = scratch.path().join(SIGN_IN_JSON);
+        fs::write(&kept, r#"{"headers":{"authorization":"Bearer kept"}}"#).expect("writes");
+
+        let opened = open(&bundle).expect("opens");
+        let read = opened.bundle.endpoints[0].clone();
+        let runner = opened.runner(Arc::new(Fake::default()));
+        let request = runner.plan(&read, &flags(&[("id0", "7")])).expect("plans");
+
+        assert!(
+            !request
+                .headers
+                .iter()
+                .any(|(name, _)| name == "authorization")
+        );
+    }
+
     #[test]
     fn a_bundle_that_is_not_there_is_named() {
-        let error = open(Path::new("/no/such/api.json")).expect_err("no file");
+        let Err(error) = open(Path::new("/no/such/api.json")) else {
+            panic!("the file is not there");
+        };
         assert_eq!(error.path, PathBuf::from("/no/such/api.json"));
+    }
+
+    mod list {
+        use super::*;
+
+        #[test]
+        fn list_takes_a_bundle_and_one_command() {
+            assert_eq!(
+                Command::parse(&["api", "list", "api.json", "post-api-items"]),
+                Ok(Some(Command::List {
+                    bundle: "api.json".into(),
+                    command: Some("post-api-items".to_owned()),
+                }))
+            );
+            assert_eq!(
+                Command::parse(&["api", "list", "api.json"]),
+                Ok(Some(Command::List {
+                    bundle: "api.json".into(),
+                    command: None,
+                }))
+            );
+        }
+
+        #[test]
+        fn list_prints_every_command_with_its_flags() {
+            let output = list(&fixture(), None);
+            let lines: Vec<&str> = output.stdout.lines().collect();
+            assert_eq!(
+                (
+                    output.code,
+                    lines[..5].to_vec(),
+                    output.stdout.contains("--id0 string required path"),
+                    output.stdout.contains("--zip"),
+                ),
+                (
+                    0,
+                    vec![
+                        "api-shop-test  https://api.shop.test",
+                        "writes: off",
+                        "",
+                        "get-api-product-id0",
+                        "  GET /api/product/{id0}",
+                    ],
+                    true,
+                    true,
+                )
+            );
+        }
+
+        #[test]
+        fn list_prints_one_command_alone() {
+            let output = list(&fixture(), Some("post-api-items"));
+            assert_eq!(
+                (
+                    output.code,
+                    output
+                        .stdout
+                        .contains("post-api-items\n  POST /api/items\n"),
+                    output.stdout.contains("get-api-product-id0"),
+                ),
+                (0, true, false)
+            );
+        }
+
+        #[test]
+        fn a_command_the_bundle_does_not_have_exits_one() {
+            let output = list(&fixture(), Some("nope"));
+            assert_eq!(
+                (output.code, output.stdout.contains("Unknown action: nope"),),
+                (1, true)
+            );
+        }
+    }
+
+    mod export {
+        use std::fs;
+
+        use super::*;
+        use crate::bundle::AuthMode;
+        use crate::test_support::{Scratch, har, har_entry, site_file};
+
+        /// 2026-12-10T00:00:00Z.
+        const DAY: u64 = 1_796_860_800_000;
+        /// The rever that serves the export: a path with a space, as the app's is.
+        const REVER: &str = "/Applications/Rever Browser.app/Contents/MacOS/rever";
+        const FOLDER: &str = "rever-api-a-test-2026-12-10";
+
+        /// A HAR at `dir/capture.har` of one answered call to the site that carries
+        /// a bearer token.
+        fn token_har(dir: &Path) -> PathBuf {
+            let path = dir.join("capture.har");
+            fs::write(
+                &path,
+                har(&[har_entry(
+                    Some("xhr"),
+                    "GET",
+                    "https://a.test/api/items",
+                    200,
+                    &[("Authorization", "Bearer SECRET")],
+                )]),
+            )
+            .expect("writes the HAR");
+            path
+        }
+
+        /// The export of `input` under `out` on the day of `DAY`.
+        fn exported(input: &Path, out: &Path, origin: Option<&str>) -> Output {
+            export(input, out, origin, DAY, Path::new(REVER), "1.2.3")
+        }
+
+        #[test]
+        fn a_har_is_written_as_a_folder_whose_bundle_the_runner_reads() {
+            let scratch = Scratch::new("cli-export-har");
+            let output = exported(
+                &token_har(scratch.path()),
+                &scratch.path().join("out"),
+                None,
+            );
+            let bundle = ApiBundle::load(&scratch.path().join("out").join(FOLDER).join("api.json"))
+                .expect("the written bundle reads back");
+            assert_eq!(
+                (
+                    output.code,
+                    bundle.endpoints[0].command.name.as_str(),
+                    bundle.auth.mode,
+                    bundle.generator.as_str(),
+                ),
+                (0, "get-api-items", AuthMode::Env, "rever 1.2.3")
+            );
+        }
+
+        #[test]
+        fn stdout_starts_with_the_folder_and_shows_what_to_run_next() {
+            let scratch = Scratch::new("cli-export-stdout");
+            let out = scratch.path().join("out");
+            let output = exported(&token_har(scratch.path()), &out, None);
+            let folder = out.join(FOLDER);
+            let api_json = folder.join("api.json");
+            assert_eq!(
+                output.stdout.lines().collect::<Vec<_>>(),
+                [
+                    folder.to_str().expect("UTF-8"),
+                    "1 endpoint(s). MCP tools: 1.",
+                    "",
+                    "Call one from a terminal:",
+                    &format!("'{REVER}' api call '{}' get-api-items", api_json.display()),
+                    "",
+                    "Attach the server to Claude Code:",
+                    &format!(
+                        "claude mcp add --transport stdio rever-api-a-test -- '{REVER}' mcp serve '{}'",
+                        api_json.display()
+                    ),
+                    "",
+                    "README.md in the folder says how both work.",
+                ]
+            );
+        }
+
+        #[test]
+        fn a_site_file_is_written_without_a_sign_in() {
+            let scratch = Scratch::new("cli-export-site");
+            let out = scratch.path().join("out");
+            exported(&site_file(scratch.path()), &out, None);
+            let bundle = ApiBundle::load(&out.join(FOLDER).join("api.json"))
+                .expect("the written bundle reads back");
+            assert_eq!(
+                (bundle.auth.mode, bundle.generator.as_str()),
+                (AuthMode::None, "rever 1.2.3")
+            );
+        }
+
+        #[test]
+        fn no_captured_secret_reaches_the_folder() {
+            let scratch = Scratch::new("cli-export-secret");
+            let out = scratch.path().join("out");
+            exported(&token_har(scratch.path()), &out, None);
+            for name in ["api.json", "api.curl.sh", "mcp.json", "README.md"] {
+                let text =
+                    fs::read_to_string(out.join(FOLDER).join(name)).expect("the file is there");
+                assert!(!text.contains("SECRET"), "{name}: {text}");
+            }
+        }
+
+        #[test]
+        fn an_origin_the_capture_lacks_exits_one_and_names_the_file() {
+            let scratch = Scratch::new("cli-export-origin");
+            let input = token_har(scratch.path());
+            let output = exported(&input, &scratch.path().join("out"), Some("https://b.test"));
+            assert_eq!(
+                (output.code, output.stdout.as_str(), output.stderr.as_str()),
+                (
+                    1,
+                    "",
+                    format!(
+                        "rever api: {}: it holds no site of https://b.test. It holds https://a.test.\n",
+                        input.display()
+                    )
+                    .as_str(),
+                )
+            );
+        }
+
+        #[test]
+        fn a_file_that_is_not_a_capture_exits_one() {
+            let scratch = Scratch::new("cli-export-neither");
+            let input = scratch.path().join("notes.json");
+            fs::write(&input, "{ not json").expect("writes the file");
+            let output = exported(&input, &scratch.path().join("out"), None);
+            assert_eq!(
+                (
+                    output.code,
+                    output.stderr.starts_with(&format!(
+                        "rever api: {}: neither a site file nor a HAR file: ",
+                        input.display()
+                    )),
+                ),
+                (1, true)
+            );
+        }
     }
 }
