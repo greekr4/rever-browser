@@ -29,11 +29,15 @@ The app is the newest under `~/.rever-e2e/builds` unless `--app` names one.
 
 The app of a run gets a data folder and a home of its own, named for the run's time
 and the process: `~/.rever-e2e/data/<time>-<pid>` and `~/.rever-e2e/homes/<time>-<pid>`.
-The home holds a link to every entry of the user's home except `Downloads`, which is a
-folder of its own: the CLI finds its sign-in and settings, and the report and the
-downloads of the scan stay out of the user's Downloads. Both go when the run ends. The
-CLI logs the sessions of a run under `~/.claude/projects` in a folder named after the
-data folder; the run reads them and leaves them there.
+The home links only what the app and the agent command lines read: their sign-in
+(`.claude`, `.claude.json`, `.codex`, `.grok`, the login keychain under `Library`),
+their settings (`.config`) and the folders the app looks for them in (`.local`,
+`.cargo`, `.bun`, `.volta`, `.nvm`, `.npm`). `Downloads` is a folder of its own, so the
+report and the downloads of the scan stay out of the user's Downloads. Both folders go
+when the run ends, and removing them removes the links only. A write through a link
+still reaches the real folder: the CLI logs the sessions of a run under
+`~/.claude/projects` in a folder named after the data folder, and the run reads them
+and leaves them there.
 
 `REVER_TEST_SCAN_MODEL` is the model the test instance scans with, as the dialog's
 model chip would pick it: a `glm` model is GLM through the Claude CLI. The app reads it
@@ -57,9 +61,12 @@ An answer key:
 - `url`: where the scan starts.
 - `accounts`: accounts a harness may sign in with (`user`, `password`, `role`).
 - `server`: the command that serves the copy, started in the key's folder when
-  nothing listens on the url's port.
-- `hits`: the copy's request log, relative to the key's folder. One request a line,
-  `METHOD path`, with a time in front of it or without one. A run empties it first.
+  nothing listens on the url's port. `{hits}` in it is the hit log the run reads: in
+  the run's data folder for `scan-bench api`, in the output folder for the export
+  check. A run never writes into the key's folder.
+- `hits`: the request log of a copy that was already running, relative to the key's
+  folder. One request a line, `METHOD path`, with a time in front of it or without one.
+  A run empties it first.
 - `endpoints`: `id` (apart in the key), `method`, `path` and `how` (`load` when a
   page calls it as it opens, `action` when a click, a typed form or a route change
   does, `source` when only the code names it). `note` is free text. The query and

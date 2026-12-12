@@ -39,7 +39,8 @@ pub struct Key {
     pub url: String,
     /// The command that serves the copy. It runs in the folder of the key.
     pub server: String,
-    /// The hit log of the copy. A path in the folder of the key.
+    /// The hit log of a copy that was already running: a file name in the folder of
+    /// the key. A copy the harness starts writes the run's own log (`{hits}`).
     pub hits: String,
     pub accounts: Vec<Account>,
     pub endpoints: Vec<Endpoint>,
@@ -113,11 +114,19 @@ pub fn check<S: Site>(text: &str) -> Result<(), Vec<String>> {
             key.server
         ));
     }
-    let writes = format!("--hits {}", key.hits);
-    if !key.server.contains(&writes) {
+    // The harness writes the path of the run's own hit log in place of `{hits}`.
+    let writes = "--hits {hits}";
+    if !key.server.contains(writes) {
         problems.push(format!(
-            "server does not write the hit log the key names: {} names no {writes}",
+            "server does not write the run's hit log: {} names no {writes}",
             key.server
+        ));
+    }
+    // A copy that was already running logs here, beside the key.
+    if key.hits.is_empty() || key.hits.contains('/') || key.hits.starts_with('.') {
+        problems.push(format!(
+            "hits is {} and not a file name in the folder of the key",
+            key.hits
         ));
     }
     let mut ids = BTreeSet::new();
@@ -563,7 +572,7 @@ mod tests {
 
     const KEY: &str = r#"{
       "url": "http://127.0.0.1:8298/",
-      "server": "scan-sites demo --hits hits.log",
+      "server": "scan-sites demo --hits {hits}",
       "hits": "hits.log",
       "accounts": [{ "user": "demo@example.test", "password": "demo-pass", "role": "admin" }],
       "endpoints": [
@@ -679,16 +688,25 @@ mod tests {
     }
 
     #[test]
+    fn a_hit_log_outside_the_key_s_folder_is_a_problem() {
+        let other = KEY.replace("\"hits\": \"hits.log\"", "\"hits\": \"../hits.log\"");
+        assert_eq!(
+            problems(&other),
+            ["hits is ../hits.log and not a file name in the folder of the key"]
+        );
+    }
+
+    #[test]
     fn a_server_command_for_another_copy_or_another_log_is_a_problem() {
         let other = KEY.replace(
-            "scan-sites demo --hits hits.log",
-            "scan-sites shop --hits other.log",
+            "scan-sites demo --hits {hits}",
+            "scan-sites shop --hits hits.log",
         );
         assert_eq!(
             problems(&other),
             [
-                "server does not start the demo copy: scan-sites shop --hits other.log",
-                "server does not write the hit log the key names: scan-sites shop --hits other.log names no --hits hits.log",
+                "server does not start the demo copy: scan-sites shop --hits hits.log",
+                "server does not write the run's hit log: scan-sites shop --hits hits.log names no --hits {hits}",
             ]
         );
     }

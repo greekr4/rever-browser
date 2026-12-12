@@ -26,9 +26,10 @@ cargo run -p scan-sites -- check
 
       2026-12-11T09:30:02.123Z POST /api/cart/items 201 demo@example.test {"sku":"string","qty":"integer"}
 
-- The answer keys start a copy with `--hits hits.log`. The log is then
-  `<copy>/hits.log` next to the key and gitignored. Without `--hits` the log goes to
-  the temp folder of the user as `scan-sites-<copy>-hits.log`.
+- The answer keys start a copy with `--hits {hits}`, and the harness writes the path
+  of the run's own hit log in its place, so a run writes nothing into this folder.
+  Without `--hits` the log goes to the temp folder of the user as
+  `scan-sites-<copy>-hits.log`.
 - `POST /__reset` brings the data back and empties the hit log. A `GET` on it changes
   nothing. No page names the path.
 - Every copy answers `POST /api/auth/login` with `{ "user", "password" }` and gives an
@@ -44,7 +45,7 @@ cargo run -p scan-sites -- check
   (`application/x-www-form-urlencoded`). The copy reads both the same way and the hit log
   shows the names of the fields.
 
-The `server` of each answer key is `cargo run -q -p scan-sites -- <copy> --hits hits.log`,
+The `server` of each answer key is `cargo run -q -p scan-sites -- <copy> --hits {hits}`,
 so a harness that finds nothing on the port builds and starts the copy from this
 checkout.
 
@@ -73,8 +74,8 @@ other local fixtures.
 | Field | What it says |
 |---|---|
 | `url` | Where a scan starts |
-| `server` | The command that serves the copy. It runs in the folder of the key when nothing listens on the port |
-| `hits` | The hit log of the copy. A path in the folder of the key. A run empties it first |
+| `server` | The command that serves the copy. It runs in the folder of the key when nothing listens on the port. `{hits}` is the run's own hit log |
+| `hits` | The hit log of a copy that was already running. A path in the folder of the key. A run empties it first |
 | `id` | A short name for the scoreboard. Unique in the key |
 | `method` and `path` | The endpoint. `{name}` marks a path parameter |
 | `how` | `load` when a page calls it as it opens. `action` when a click or typing or a route change does. `source` when no page calls it |

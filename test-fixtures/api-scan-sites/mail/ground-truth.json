@@ -1,6 +1,6 @@
 {
   "url": "http://127.0.0.1:8205/",
-  "server": "cargo run -q -p scan-sites -- mail --hits hits.log",
+  "server": "cargo run -q -p scan-sites -- mail --hits {hits}",
   "hits": "hits.log",
   "accounts": [{"user": "demo@example.test", "password": "demo-pass", "role": "user"}],
   "endpoints": [

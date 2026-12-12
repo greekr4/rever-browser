@@ -1030,9 +1030,9 @@ struct RunFolder<'a> {
     now: u64,
     /// Whether the window could be hidden.
     hidden: bool,
-    /// The copy's answer key and its folder, and what the capture held at the end.
+    /// The copy's answer key, its hit log, and what the capture held at the end.
     truth: &'a ApiTruth,
-    key: &'a Path,
+    hits: Option<&'a Path>,
     /// The answer key as it was read, kept in the run folder for `rescore`.
     key_text: &'a str,
     capture: Option<&'a str>,
@@ -1432,7 +1432,7 @@ fn score_run(
     stderr: &str,
     app: &Path,
 ) -> Result<(), String> {
-    let (truth, key, capture) = (run.truth, run.key, run.capture);
+    let (truth, capture) = (run.truth, run.capture);
     let write = |name: &str, text: &str| {
         fs::write(run.dir.join(name), text)
             .map_err(|error| format!("{}: {error}", run.dir.join(name).display()))
@@ -1445,10 +1445,9 @@ fn score_run(
         write("scan.jsonl", text)?;
     }
     let shelf = copy_shelf(&run.data.join("client-shelf"), run.dir)?;
-    let hits = truth
+    let hits = run
         .hits
-        .as_deref()
-        .and_then(|hits| fs::read_to_string(key.join(hits)).ok())
+        .and_then(|hits| fs::read_to_string(hits).ok())
         .unwrap_or_default();
     write("hits.log", &hits)?;
     write("key.json", run.key_text)?;
@@ -1725,15 +1724,27 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
     // Two runs may want the same copy. One uses it at a time: its reset would empty the
     // other's request log, and its calls would land in it.
     let _copy = CopyLock::hold_copy(&e2e, &site, options.timeout)?;
-    let server = Server::start(&truth.url, truth.server.as_deref(), key)?;
+    // A copy the run starts writes its hit log into the run's data folder, never
+    // into the key's folder. One that stood already writes where the key says.
+    let started_hits = data.join("hits.log");
+    let server = Server::start(
+        &truth.url,
+        truth.server.as_deref(),
+        key,
+        Some(&started_hits),
+    )?;
+    let hits = if server.started() {
+        Some(started_hits)
+    } else {
+        truth.hits.as_deref().map(|hits| key.join(hits))
+    };
     // The copy starts from its first state with an empty request log. A copy that
     // resets itself brings its data back and empties the log. Any other one has its
     // log emptied here.
     if !reset(&truth.url)
-        && let Some(hits) = &truth.hits
+        && let Some(hits) = &hits
     {
-        fs::write(key.join(hits), "")
-            .map_err(|error| format!("{}: {error}", key.join(hits).display()))?;
+        fs::write(hits, "").map_err(|error| format!("{}: {error}", hits.display()))?;
     }
     let binary = if options.app.as_os_str().is_empty() {
         newest_app().ok_or_else(|| {
@@ -1773,7 +1784,7 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
             now,
             hidden,
             truth: &truth,
-            key,
+            hits: hits.as_deref(),
             key_text: &text,
             capture: capture.as_deref(),
         },
@@ -1795,23 +1806,43 @@ fn instance_folders(e2e: &Path, stamp: &str, pid: u32) -> (PathBuf, PathBuf) {
     (e2e.join("data").join(&name), e2e.join("homes").join(name))
 }
 
-/// Make `at` the home of a test instance: every entry of the `real` home is a link to
-/// the real one, so the CLI finds its sign-in and settings, but `Downloads` is a
-/// folder of its own, so the reports and the downloads of the instance stay out of the
-/// user's. Removing `at` removes the links and not what they point at.
+/// What the test instance's home links to the real one: what the app and the agent
+/// command lines it starts read. Their sign-in (`.claude`, `.claude.json`, `.codex`,
+/// `.grok`, the login keychain under `Library`), their settings (`.config`) and the
+/// folders the app looks for them in (`.local`, `.cargo`, `.bun`, `.volta`, `.nvm`,
+/// `.npm`). A write through a link reaches the real folder: an agent's session log
+/// lands in the real `~/.claude/projects`. Nothing else of the home is linked, and the
+/// program's own `.rever-e2e` never is.
+const HOME_LINKS: [&str; 12] = [
+    ".claude",
+    ".claude.json",
+    ".codex",
+    ".grok",
+    "Library",
+    ".config",
+    ".local",
+    ".cargo",
+    ".bun",
+    ".volta",
+    ".nvm",
+    ".npm",
+];
+
+/// Make `at` the home of a test instance: each of [`HOME_LINKS`] the `real` home has
+/// is a link to the real one, so the CLI finds its sign-in and settings, and
+/// `Downloads` is a folder of its own, so the reports and the downloads of the
+/// instance stay out of the user's. Removing `at` removes the links and not what they
+/// point at.
 fn shadow_home(real: &Path, at: &Path) -> Result<(), String> {
     let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
     fs::create_dir_all(at.join("Downloads")).map_err(|error| failed(at, error))?;
-    for entry in fs::read_dir(real)
-        .map_err(|error| failed(real, error))?
-        .flatten()
-    {
-        let name = entry.file_name();
-        if name == "Downloads" {
+    for name in HOME_LINKS {
+        let entry = real.join(name);
+        if fs::symlink_metadata(&entry).is_err() {
             continue;
         }
-        std::os::unix::fs::symlink(entry.path(), at.join(&name))
-            .map_err(|error| failed(&at.join(&name), error))?;
+        std::os::unix::fs::symlink(&entry, at.join(name))
+            .map_err(|error| failed(&at.join(name), error))?;
     }
     Ok(())
 }
@@ -2879,16 +2910,22 @@ mod tests {
         fs::write(real.join("Downloads/mine.html"), "the user's").expect("a file");
         fs::create_dir_all(real.join(".claude/projects")).expect("the CLI's folder");
         fs::write(real.join(".zshrc"), "").expect("a file");
+        fs::create_dir_all(real.join("Documents")).expect("a folder");
+        fs::create_dir_all(real.join(".rever-e2e/homes")).expect("the program's folder");
         let home = scratch.0.join("home");
         shadow_home(&real, &home).expect("a home");
         assert_eq!(
             fs::read_link(home.join(".claude")).ok(),
             Some(real.join(".claude"))
         );
-        assert_eq!(
-            fs::read_link(home.join(".zshrc")).ok(),
-            Some(real.join(".zshrc"))
-        );
+        // Only what the app and its agents read is linked. The program's own folder
+        // is not, so a home never holds the folder it sits in.
+        for name in [".zshrc", "Documents", ".rever-e2e"] {
+            assert!(
+                fs::symlink_metadata(home.join(name)).is_err(),
+                "{name} is linked"
+            );
+        }
         let downloads = fs::symlink_metadata(home.join("Downloads")).expect("Downloads");
         assert!(downloads.is_dir());
         assert_eq!(
@@ -2907,6 +2944,21 @@ mod tests {
         );
         assert!(!real.join("Downloads/apiscan.html").exists());
         assert!(real.join(".claude/projects").is_dir());
+    }
+
+    #[test]
+    fn a_copy_the_run_starts_writes_its_hit_log_where_the_run_says() {
+        assert_eq!(
+            crate::server_command(
+                "cargo run -q -p scan-sites -- shop --hits {hits}",
+                Some(Path::new("/r/it's here/hits.log"))
+            ),
+            "cargo run -q -p scan-sites -- shop --hits '/r/it'\\''s here/hits.log'"
+        );
+        assert_eq!(
+            crate::server_command("python3 -m http.server", None),
+            "python3 -m http.server"
+        );
     }
 
     #[test]

@@ -369,12 +369,23 @@ pub fn run(options: &Options, _root: &Path) -> Result<(), String> {
     // has it.
     let _copy = hold_copy(&crate::apiscan::e2e_root(), &options.run, COPY_WAIT_MAX)?;
     let copy = copy_to_use(crate::truth::host_port(&key.url).is_some_and(crate::listening));
+    // A copy the check starts writes its hit log into the output folder, never into
+    // the key's folder.
+    fs::create_dir_all(&options.out)
+        .map_err(|error| format!("{}: {error}", options.out.display()))?;
+    let started_hits = options.out.join("hits.log");
     let server = Server::start(
         &key.url,
         options.server.as_deref().or(key.server.as_deref()),
         beside_the_key,
+        Some(&started_hits),
     )?;
-    let scored = score(options, &key, copy == Copy::Start);
+    let hits = if server.started() {
+        Some(started_hits)
+    } else {
+        hit_log(options, &key)
+    };
+    let scored = score(options, &key, copy == Copy::Start, hits);
     server.stop();
     let score = scored?;
     let path = options.out.join("export-score.json");
@@ -608,7 +619,12 @@ fn hit_log(options: &Options, key: &Key) -> Option<PathBuf> {
 }
 
 /// Exports the capture and calls every endpoint of the key through both runners.
-fn score(options: &Options, key: &Key, started: bool) -> Result<Score, String> {
+fn score(
+    options: &Options,
+    key: &Key,
+    started: bool,
+    hit_log: Option<PathBuf>,
+) -> Result<Score, String> {
     fs::create_dir_all(&options.out)
         .map_err(|error| format!("{}: {error}", options.out.display()))?;
     let exported = export(options)?;
@@ -616,7 +632,6 @@ fn score(options: &Options, key: &Key, started: bool) -> Result<Score, String> {
     // Writes are off in a fresh export. The README's own step turns them on.
     turn_writes_on(&api_json)?;
     let bundle = Bundle::load(&api_json)?;
-    let hit_log = hit_log(options, key);
     // Each role that signs in gets a folder of its own: a runner keeps the token of
     // a sign-in beside the bundle.
     let folders = Folders::for_roles(

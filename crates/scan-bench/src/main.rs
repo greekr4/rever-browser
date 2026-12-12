@@ -188,7 +188,7 @@ fn run(options: &Options, root: &Path) -> Result<(), String> {
         ));
     }
 
-    let server = Server::start(&truth.url, truth.server.as_deref(), root)?;
+    let server = Server::start(&truth.url, truth.server.as_deref(), root, None)?;
     let scanned =
         App::launch(options, &out_dir, root, &truth.url, &user_data).and_then(|mut app| {
             let scanned = scan(options, root, &truth.url, &user_data, &mut app);
@@ -496,10 +496,18 @@ fn revb(root: &Path, user_data: &Path, tool: &str, args: &Value) -> Result<Strin
 struct Server(Option<Child>);
 
 impl Server {
-    fn start(url: &str, command: Option<&str>, root: &Path) -> Result<Self, String> {
+    /// Start `command` in `root` unless something listens on the port of `url`. A
+    /// `{hits}` in the command names the hit log `hits`.
+    fn start(
+        url: &str,
+        command: Option<&str>,
+        root: &Path,
+        hits: Option<&Path>,
+    ) -> Result<Self, String> {
         let Some((command, authority)) = command.zip(truth::host_port(url)) else {
             return Ok(Self(None));
         };
+        let command = &server_command(command, hits);
         if listening(authority) {
             return Ok(Self(None));
         }
@@ -514,17 +522,22 @@ impl Server {
             .spawn()
             .map_err(|error| format!("{command}: {error}"))?;
         // `cargo run` may build the server first.
+        let mut reaped = false;
         for _ in 0..1_200 {
             if listening(authority) {
                 return Ok(Self(Some(child)));
             }
             if child.try_wait().is_ok_and(|status| status.is_some()) {
+                reaped = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
         let stderr = child.stderr.take();
-        stop_group(&mut child);
+        // A reaped leader's id may be another process's by now: its group is not signalled.
+        if !reaped {
+            stop_group(&mut child);
+        }
         let mut said = String::new();
         if let Some(mut stderr) = stderr {
             let _ = stderr.read_to_string(&mut said);
@@ -535,10 +548,27 @@ impl Server {
         ))
     }
 
+    /// Whether this run started the server.
+    fn started(&self) -> bool {
+        self.0.is_some()
+    }
+
     fn stop(self) {
         if let Some(mut child) = self.0 {
             stop_group(&mut child);
         }
+    }
+}
+
+/// `command` with each `{hits}` written as the path `hits`, quoted for `sh`. Without
+/// `hits` the command stays as it is.
+fn server_command(command: &str, hits: Option<&Path>) -> String {
+    match hits {
+        Some(hits) => command.replace(
+            "{hits}",
+            &format!("'{}'", hits.display().to_string().replace('\'', "'\\''")),
+        ),
+        None => command.to_owned(),
     }
 }
 
