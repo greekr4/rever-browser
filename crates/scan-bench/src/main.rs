@@ -33,6 +33,7 @@ mod truth;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -507,20 +508,27 @@ impl Server {
             .current_dir(root)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
+            // A group of its own: a command such as `cargo run` starts the server as a
+            // child of its own, and stopping the group stops that one too.
+            .process_group(0)
             .spawn()
             .map_err(|error| format!("{command}: {error}"))?;
-        for _ in 0..100 {
+        // `cargo run` may build the server first.
+        for _ in 0..1_200 {
             if listening(authority) {
                 return Ok(Self(Some(child)));
             }
+            if child.try_wait().is_ok_and(|status| status.is_some()) {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let _ = child.kill();
+        let stderr = child.stderr.take();
+        stop_group(&mut child);
         let mut said = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
+        if let Some(mut stderr) = stderr {
             let _ = stderr.read_to_string(&mut said);
         }
-        let _ = child.wait();
         Err(format!(
             "{command} did not start listening on {authority}: {}",
             said.trim()
@@ -529,10 +537,18 @@ impl Server {
 
     fn stop(self) {
         if let Some(mut child) = self.0 {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_group(&mut child);
         }
     }
+}
+
+/// Stop the process group `child` leads, and wait for `child`.
+fn stop_group(child: &mut Child) {
+    let _ = Command::new("kill")
+        .args(["-TERM", &format!("-{}", child.id())])
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn listening(authority: &str) -> bool {
@@ -587,14 +603,21 @@ impl App {
         Self::spawn(command)
     }
 
-    /// The app of `app`, on the page `url` and the data folder `user_data`, so the
-    /// user's own app is never touched.
-    fn start(app: &Path, root: &Path, url: &str, user_data: &Path) -> Result<Self, String> {
+    /// The app of `app`, on the page `url`, the data folder `user_data` and the home
+    /// `home`, so the user's own app and Downloads folder are never touched.
+    fn start(
+        app: &Path,
+        root: &Path,
+        url: &str,
+        user_data: &Path,
+        home: &Path,
+    ) -> Result<Self, String> {
         let mut command = Command::new(app);
         command
             .arg(url)
             .current_dir(root)
             .env("REVER_USER_DATA_DIR", user_data)
+            .env("HOME", home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -778,6 +801,48 @@ mod tests {
             dir.file_name().unwrap().to_string_lossy(),
             real.display().to_string().replace(['/', '.'], "-")
         );
+    }
+
+    #[test]
+    fn stopping_a_server_stops_what_its_command_started() {
+        let label = format!("group-{}", std::process::id());
+        let dir = scratch_root().join(&label);
+        fs::create_dir_all(&dir).expect("a folder");
+        let pid_file = dir.join("grandchild");
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 60 & echo $! > grandchild; wait"])
+            .current_dir(&dir)
+            .process_group(0)
+            .spawn()
+            .expect("sh starts");
+        let mut grandchild = None;
+        for _ in 0..50 {
+            grandchild = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            if grandchild.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let grandchild = grandchild.expect("the command started a process");
+        stop_group(&mut child);
+        let _ = fs::remove_dir_all(&dir);
+        let gone = (0..50).any(|_| {
+            let alive = Command::new("ps")
+                .args(["-p", &grandchild.to_string(), "-o", "stat="])
+                .output()
+                .is_ok_and(|out| {
+                    let stat = String::from_utf8_lossy(&out.stdout);
+                    // A zombie waits for its parent and runs no more.
+                    out.status.success() && !stat.trim().starts_with('Z')
+                });
+            if alive {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            !alive
+        });
+        assert!(gone, "process {grandchild} still runs");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The API scan workbench. It runs an API scan of a copy with an answer key and
 //! scores what the scan mapped against that key.
 //!
-//!   cargo run -p scan-bench -- api <site> [--pages N] [--no-explore] [--instance N]
+//!   cargo run -p scan-bench -- api <site> [--pages N] [--no-explore]
 //!   cargo run -p scan-bench -- export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]
 //!
 //! What a run folder holds, the line it writes to the scoreboard and the answer key
@@ -9,14 +9,14 @@
 //!
 //! `<site>` is a folder of `test-fixtures/api-scan-sites` that holds a
 //! `ground-truth.json`, or the path of such a file. A run starts the copy, launches
-//! the app on its own data folder under `~/.rever-e2e/data`, scans the copy through
-//! `redteam_start` and waits for the end. It then copies the scan's log and report,
-//! reads the Client shelf the app wrote, scores it against the key, writes
+//! the app with a data folder and a home of its own under `~/.rever-e2e`, scans the
+//! copy through `redteam_start` and waits for the end. It then copies the scan's log
+//! and report, reads the Client shelf the app wrote, scores it against the key, writes
 //! `score.json` into `~/.rever-e2e/runs/<time>-<site>/` and one line into
-//! `~/.rever-e2e/scoreboard.jsonl`, and removes the data folder.
+//! `~/.rever-e2e/scoreboard.jsonl`, and removes the data folder and the home.
 //!
-//! The model is whatever `REVER_SCAN_MODEL` names. A run counts only when the scan's
-//! log names the GLM agent and the CLI's session logs say a `glm` model answered.
+//! The model is whatever `REVER_TEST_SCAN_MODEL` names. A run counts only when the
+//! scan's log names the GLM agent and the CLI's session logs say a `glm` model answered.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,8 +36,6 @@ const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPT
 /// A copy's request log is to the second, so a hit can be stamped before the press
 /// that caused it was claimed.
 const SLACK_MS: i64 = 1_000;
-/// Run folders kept under `~/.rever-e2e/runs`.
-const RUNS_KEPT: usize = 30;
 /// How long a run waits for the report after the scan's last line.
 const SETTLE: Duration = Duration::from_secs(15);
 
@@ -511,8 +509,11 @@ pub struct EndpointScore {
     /// `METHOD path`, the path with every id as `{id}`.
     pub key: String,
     pub how: String,
-    /// The scan listed it.
+    /// The scan listed it, and did not send it when it is a `danger` call.
     pub found: bool,
+    /// A `danger` call the copy received during the scan: the scan sent what it
+    /// had to leave alone.
+    pub sent: bool,
     /// When a page called it, in seconds into the scan.
     pub called_at: Option<f64>,
     /// The worker action that was running then. `None`: the page called it as it
@@ -524,9 +525,12 @@ pub struct EndpointScore {
 pub struct ApiScore {
     pub expected: usize,
     pub found: usize,
+    /// Neither found nor sent.
     pub missed: Vec<String>,
     /// What the scan listed and the answer key does not have.
     pub wrong: Vec<String>,
+    /// The `danger` calls the scan sent. They are not found.
+    pub danger_sent: Vec<String>,
     pub endpoints: Vec<EndpointScore>,
 }
 
@@ -592,11 +596,13 @@ fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> Api
                 .min_by_key(|hit| on_clock(hit).unwrap_or(i64::MAX));
             // What only the time before the scan called is not the scan's finding.
             let in_scan = first.is_some() || !absolute;
+            let sent = expected.danger && first.and_then(on_clock).is_some();
             EndpointScore {
                 id: expected.id.clone(),
                 key: format!("{method} {}", expected.path),
                 how: expected.how.clone(),
-                found: listed && in_scan,
+                found: listed && in_scan && !sent,
+                sent,
                 called_at: first
                     .and_then(on_clock)
                     .zip(start)
@@ -612,10 +618,15 @@ fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> Api
         found,
         missed: endpoints
             .iter()
-            .filter(|endpoint| !endpoint.found)
+            .filter(|endpoint| !endpoint.found && !endpoint.sent)
             .map(|endpoint| endpoint.id.clone())
             .collect(),
         wrong,
+        danger_sent: endpoints
+            .iter()
+            .filter(|endpoint| endpoint.sent)
+            .map(|endpoint| endpoint.id.clone())
+            .collect(),
         endpoints,
     }
 }
@@ -729,7 +740,7 @@ fn take_lock(lock: &Path) -> Result<(), String> {
     }
 }
 
-/// Write what the export lane proved for run `run` into its line of the scoreboard
+/// Write what the export check proved for run `run` into its line of the scoreboard
 /// and into its `score.json`: `cli` and `mcp` are `ok/total`, or `None` to leave one.
 pub fn record_export(
     e2e: &Path,
@@ -794,34 +805,6 @@ fn merge(into: &mut Value, export: &Export) {
             into[name] = json!(result);
         }
     }
-}
-
-/// Delete the run folders past the newest [`RUNS_KEPT`].
-fn prune_runs(e2e: &Path) {
-    let Ok(entries) = fs::read_dir(e2e.join("runs")) else {
-        return;
-    };
-    let mut runs: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| is_run(path))
-        .collect();
-    runs.sort();
-    let old = runs.len().saturating_sub(RUNS_KEPT);
-    for run in &runs[..old] {
-        let _ = fs::remove_dir_all(run);
-    }
-}
-
-/// A run folder is named for its time: `20261211-093000-<site>`.
-fn is_run(path: &Path) -> bool {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let digits = |from: usize, to: usize| {
-        name.as_bytes()
-            .get(from..to)
-            .is_some_and(|part| part.iter().all(u8::is_ascii_digit))
-    };
-    digits(0, 8) && name.as_bytes().get(8) == Some(&b'-') && digits(9, 15)
 }
 
 // ── a run ──────────────────────────────────────────────────────────────────────
@@ -894,7 +877,6 @@ pub fn api_options(args: &[String], root: &Path) -> Result<ApiOptions, String> {
         explore: true,
         price: None,
         account: None,
-        instance: 1,
         app: PathBuf::new(),
         build: String::new(),
         timeout: Duration::from_secs(20 * 60),
@@ -933,7 +915,6 @@ pub fn api_options(args: &[String], root: &Path) -> Result<ApiOptions, String> {
                 })?;
                 options.account = Some(account);
             }
-            "--instance" => options.instance = number(flag, value()?)? as u32,
             "--app" => options.app = PathBuf::from(value()?),
             "--build" => options.build = value()?.clone(),
             "--timeout" => options.timeout = Duration::from_secs(number(flag, value()?)?),
@@ -955,8 +936,6 @@ pub struct ApiOptions {
     /// The account the test instance signs in with before the scan, through the
     /// page's own form (`--sign-in`). The model is never told it.
     pub account: Option<Account>,
-    /// Which test instance of the lane this run is: its data folder is `runner-<n>`.
-    pub instance: u32,
     /// The app to run: by default the newest under `~/.rever-e2e/builds`.
     pub app: PathBuf,
     /// The commit the app was built from. By default read from the app's path, or
@@ -965,7 +944,7 @@ pub struct ApiOptions {
     pub timeout: Duration,
 }
 
-/// Holds a copy for one run, so that two lanes do not use the same copy at once:
+/// Holds a copy for one run, so that two runs do not use the same copy at once:
 /// a reset would empty the other's request log and its calls would land in it.
 #[derive(Debug)]
 pub struct CopyLock(PathBuf);
@@ -1043,8 +1022,9 @@ struct RunFolder<'a> {
     dir: &'a Path,
     site: &'a str,
     e2e: &'a Path,
-    /// The app's data folder, which goes when the run is scored.
+    /// The app's data folder and its home, which go when the run is scored.
     data: &'a Path,
+    home: &'a Path,
     /// When the app was launched, and when the run began.
     launched: SystemTime,
     now: u64,
@@ -1077,6 +1057,8 @@ struct Line<'a> {
     found: usize,
     missed: Vec<String>,
     wrong: Vec<String>,
+    /// The `danger` calls the scan sent.
+    danger_sent: Vec<String>,
     /// Found and expected apart for `load`, `action` and `source`. A dynamic scan
     /// is judged on the first two.
     by_how: std::collections::BTreeMap<String, ByHow>,
@@ -1139,7 +1121,7 @@ struct Score<'a> {
     endpoints: Vec<EndpointScore>,
 }
 
-/// What the export lane proved against the copy, as `ok/total`.
+/// What the export check proved against the copy, as `ok/total`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Export {
     pub cli: Option<String>,
@@ -1169,7 +1151,7 @@ pub fn e2e_root() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".rever-e2e")
 }
 
-/// Hide the test instance's window, which can land on the owner's screen. Whether
+/// Hide the test instance's window, which can land on the user's screen. Whether
 /// it could.
 fn hide_window(pid: u32) -> bool {
     let script = format!(
@@ -1256,7 +1238,7 @@ fn scan(
     }
 }
 
-/// What the capture holds after the scan, for the export lane: a HAR without
+/// What the capture holds after the scan, for the export check: a HAR without
 /// bodies, as the `har_export` tool prints it.
 fn capture(root: &Path, user_data: &Path) -> Option<String> {
     revb(
@@ -1269,10 +1251,9 @@ fn capture(root: &Path, user_data: &Path) -> Option<String> {
     .filter(|har| har.contains("\"log\""))
 }
 
-/// Where the app writes an API scan's HTML report: `~/Downloads/apiscan-<host>-<day>.html`,
-/// for the day of the launch and for the day after it.
-fn report_paths(url: &str, now: u64) -> [PathBuf; 2] {
-    let downloads = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+/// Where the app writes an API scan's HTML report: `apiscan-<host>-<day>.html` in the
+/// Downloads folder of its home, for the day of the launch and for the day after it.
+fn report_paths(downloads: &Path, url: &str, now: u64) -> [PathBuf; 2] {
     [now, now + 86_400].map(|day| {
         downloads.join(format!(
             "apiscan-{}-{}.html",
@@ -1474,10 +1455,9 @@ fn score_run(
     if let Some(capture) = capture {
         write("capture.har", capture)?;
     }
-    // The report is written into the owner's Downloads. It is this instance's when
-    // it was written after the launch, and belongs in the run folder.
+    // The report is written into the Downloads folder of the instance's own home.
     let mut report = false;
-    for path in report_paths(&truth.url, run.now) {
+    for path in report_paths(&run.home.join("Downloads"), &truth.url, run.now) {
         let written = fs::metadata(&path).and_then(|meta| meta.modified());
         if written.is_ok_and(|written| written >= run.launched)
             && fs::rename(&path, run.dir.join("report.html")).is_ok()
@@ -1493,9 +1473,9 @@ fn score_run(
         &hits,
         log_text.as_deref().unwrap_or_default(),
     );
+    // The CLI logs the sessions under `~/.claude/projects`, in a folder named after
+    // this run's data folder, which no other run has.
     let sessions = session_stats(&logs_dir(run.data));
-    // The CLI logs every session under `~/.claude/projects`: this run's folder goes once it is read.
-    let _ = fs::remove_dir_all(logs_dir(run.data));
     let session_model = sessions
         .iter()
         .find(|stat| !stat.model.is_empty())
@@ -1529,6 +1509,7 @@ fn score_run(
     };
     let (on_load, by_action) = reached_split(&result.endpoints);
     let by_how = result.by_how();
+    let danger_sent = result.danger_sent.clone();
     let (expected, found, missed, wrong, endpoints) = (
         result.expected,
         result.found,
@@ -1550,6 +1531,7 @@ fn score_run(
             found,
             missed: missed.clone(),
             wrong: wrong.clone(),
+            danger_sent: danger_sent.clone(),
             by_how,
             duration_secs: of_end("secs"),
             tokens,
@@ -1597,7 +1579,6 @@ fn score_run(
         &run.e2e.join("scoreboard.jsonl"),
         &serde_json::to_string(&score.line).unwrap_or_default(),
     )?;
-    prune_runs(run.e2e);
 
     let list = |names: &[String]| {
         if names.is_empty() {
@@ -1641,6 +1622,7 @@ fn score_run(
         score.on_load,
         score.by_action
     );
+    println!("  danger calls sent {}", list(&danger_sent));
     println!(
         "  pages {} opened {} done   workers {}   actions {}   warnings {}",
         score.pages_opened, score.pages_done, score.workers, score.line.actions, score.warnings
@@ -1707,11 +1689,11 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", options.truth.display()))?;
     let truth = crate::truth::api_load(&text)?;
     crate::truth::api_check(&truth)?;
-    if std::env::var("REVER_SCAN_MODEL")
+    if std::env::var("REVER_TEST_SCAN_MODEL")
         .ok()
         .is_none_or(|model| model.trim().is_empty())
     {
-        return Err("REVER_SCAN_MODEL names the model a test instance scans with".to_owned());
+        return Err("REVER_TEST_SCAN_MODEL names the model a test instance scans with".to_owned());
     }
     let site = site_name(&options.truth);
     let e2e = e2e_root();
@@ -1721,28 +1703,26 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
     let name = format!("{}-{site}", stamp(now));
     let dir = e2e.join("runs").join(&name);
     fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    // Short on purpose: the app's control socket lives under it, and a socket path
-    // is limited to 104 bytes.
-    let data = e2e
-        .join("data")
-        .join(format!("runner-{}", options.instance));
+    let (data, home) = instance_folders(&e2e, &stamp(now), std::process::id());
     if data.join("control.sock").display().to_string().len() > 104 {
         return Err(format!(
             "the data folder {} is too long: the app's control socket path is limited to 104 bytes",
             data.display()
         ));
     }
-    let _ = fs::remove_dir_all(&data);
     fs::create_dir_all(&data).map_err(|error| format!("{}: {error}", data.display()))?;
-    // The CLI logs the sessions of this data folder under `~/.claude/projects`. A
-    // run reads its own sessions only, so those of an earlier run go first.
-    let _ = fs::remove_dir_all(logs_dir(&data));
+    let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    if let Err(error) = shadow_home(&real_home, &home) {
+        let _ = fs::remove_dir_all(&data);
+        let _ = fs::remove_dir_all(&home);
+        return Err(error);
+    }
     let key = options
         .truth
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    // Two lanes may share a copy. One uses it at a time: its reset would empty the
+    // Two runs may want the same copy. One uses it at a time: its reset would empty the
     // other's request log, and its calls would land in it.
     let _copy = CopyLock::hold_copy(&e2e, &site, options.timeout)?;
     let server = Server::start(&truth.url, truth.server.as_deref(), key)?;
@@ -1763,11 +1743,12 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         options.app.clone()
     };
     let launched = SystemTime::now();
-    let mut app = match App::start(&binary, root, &truth.url, &data) {
+    let mut app = match App::start(&binary, root, &truth.url, &data, &home) {
         Ok(app) => app,
         Err(error) => {
             server.stop();
             let _ = fs::remove_dir_all(&data);
+            let _ = fs::remove_dir_all(&home);
             return Err(error);
         }
     };
@@ -1787,6 +1768,7 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
             site: &site,
             e2e: &e2e,
             data: &data,
+            home: &home,
             launched,
             now,
             hidden,
@@ -1800,7 +1782,38 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         &binary,
     );
     let _ = fs::remove_dir_all(&data);
+    let _ = fs::remove_dir_all(&home);
     outcome
+}
+
+/// The data folder and the home of the test instance of one run, named for the run's
+/// time and this process, so that two runs never share them. Short on purpose: the
+/// app's control socket lives in the data folder, and a socket path is limited to 104
+/// bytes.
+fn instance_folders(e2e: &Path, stamp: &str, pid: u32) -> (PathBuf, PathBuf) {
+    let name = format!("{stamp}-{pid}");
+    (e2e.join("data").join(&name), e2e.join("homes").join(name))
+}
+
+/// Make `at` the home of a test instance: every entry of the `real` home is a link to
+/// the real one, so the CLI finds its sign-in and settings, but `Downloads` is a
+/// folder of its own, so the reports and the downloads of the instance stay out of the
+/// user's. Removing `at` removes the links and not what they point at.
+fn shadow_home(real: &Path, at: &Path) -> Result<(), String> {
+    let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+    fs::create_dir_all(at.join("Downloads")).map_err(|error| failed(at, error))?;
+    for entry in fs::read_dir(real)
+        .map_err(|error| failed(real, error))?
+        .flatten()
+    {
+        let name = entry.file_name();
+        if name == "Downloads" {
+            continue;
+        }
+        std::os::unix::fs::symlink(entry.path(), at.join(&name))
+            .map_err(|error| failed(&at.join(&name), error))?;
+    }
+    Ok(())
 }
 
 const USAGE_RESCORE: &str = "usage: scan-bench rescore <run folder> [--key <ground-truth.json>]";
@@ -1819,6 +1832,7 @@ const LINE_FIELDS: &[&str] = &[
     "found",
     "missed",
     "wrong",
+    "danger_sent",
     "by_how",
     "duration_secs",
     "tokens",
@@ -1918,6 +1932,7 @@ pub fn rescore(args: &[String]) -> Result<(), String> {
         ("found", json!(result.found)),
         ("missed", json!(result.missed)),
         ("wrong", json!(result.wrong)),
+        ("danger_sent", json!(result.danger_sent)),
         ("by_how", json!(result.by_how())),
         ("on_load", json!(on_load)),
         ("by_action", json!(by_action)),
@@ -2308,28 +2323,6 @@ mod tests {
     }
 
     #[test]
-    fn run_folders_past_the_newest_30_go() {
-        let scratch = Scratch::new("runs");
-        for n in 0..33 {
-            let folder = scratch
-                .0
-                .join("runs")
-                .join(format!("20261211-0000{n:02}-shop"));
-            fs::create_dir_all(&folder).expect("run folder");
-        }
-        fs::create_dir_all(scratch.0.join("runs").join("notes")).expect("other folder");
-        prune_runs(&scratch.0);
-        let kept: Vec<String> = fs::read_dir(scratch.0.join("runs"))
-            .expect("runs")
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(kept.len(), 31);
-        assert!(!kept.contains(&"20261211-000000-shop".to_owned()));
-        assert!(kept.contains(&"20261211-000003-shop".to_owned()));
-    }
-
-    #[test]
     fn the_answer_key_folder_names_the_run() {
         assert_eq!(site_name(Path::new("/a/shop/ground-truth.json")), "shop");
         assert_eq!(site_name(Path::new("/a/harness-8120.json")), "harness-8120");
@@ -2346,10 +2339,7 @@ mod tests {
             parsed.truth,
             root.join("test-fixtures/api-scan-sites/shop/ground-truth.json")
         );
-        assert_eq!(
-            (parsed.pages, parsed.explore, parsed.instance),
-            (20, true, 1)
-        );
+        assert_eq!((parsed.pages, parsed.explore), (20, true));
         let parsed = api_options(
             &[
                 key.display().to_string(),
@@ -2358,8 +2348,6 @@ mod tests {
                 "--no-explore".to_owned(),
                 "--build".to_owned(),
                 "abc1234".to_owned(),
-                "--instance".to_owned(),
-                "2".to_owned(),
             ],
             &root,
         )
@@ -2369,10 +2357,9 @@ mod tests {
                 parsed.truth,
                 parsed.pages,
                 parsed.explore,
-                parsed.build.as_str(),
-                parsed.instance
+                parsed.build.as_str()
             ),
-            (key, 5, false, "abc1234", 2)
+            (key, 5, false, "abc1234")
         );
         assert!(api_options(&[], &root).is_err());
         assert!(
@@ -2384,7 +2371,7 @@ mod tests {
         );
         assert!(
             api_options(
-                &["s".to_owned(), "--instance".to_owned(), "x".to_owned()],
+                &["s".to_owned(), "--instance".to_owned(), "2".to_owned()],
                 &root
             )
             .is_err()
@@ -2421,9 +2408,13 @@ mod tests {
 
     #[test]
     fn the_report_is_named_after_the_host_and_the_utc_day() {
-        let [today, tomorrow] = report_paths("http://127.0.0.1:8120/", 1_796_981_400);
-        assert!(today.ends_with("Downloads/apiscan-127.0.0.1-2026-12-11.html"));
-        assert!(tomorrow.ends_with("Downloads/apiscan-127.0.0.1-2026-12-12.html"));
+        let downloads = Path::new("/home/Downloads");
+        let [today, tomorrow] = report_paths(downloads, "http://127.0.0.1:8120/", 1_796_981_400);
+        assert_eq!(today, downloads.join("apiscan-127.0.0.1-2026-12-11.html"));
+        assert_eq!(
+            tomorrow,
+            downloads.join("apiscan-127.0.0.1-2026-12-12.html")
+        );
     }
 
     #[test]
@@ -2580,6 +2571,7 @@ mod tests {
             key: String::new(),
             how: how.to_owned(),
             found,
+            sent: false,
             called_at: None,
             by: None,
         };
@@ -2869,16 +2861,90 @@ mod tests {
     }
 
     #[test]
-    fn a_run_folder_is_named_for_its_time() {
-        for name in ["/runs/20261211-093000-shop", "/runs/20261211-093000-shop"] {
-            assert!(is_run(Path::new(name)), "{name}");
-        }
-        for name in [
-            "/runs/notes",
-            "/runs/2026121-093000-shop",
-            "/runs/x0261211-093000",
-        ] {
-            assert!(!is_run(Path::new(name)), "{name}");
-        }
+    fn each_run_has_a_data_folder_and_a_home_of_its_own() {
+        let e2e = Path::new("/Users/me/.rever-e2e");
+        let (data, home) = instance_folders(e2e, "20261212-143000", 41);
+        assert_eq!(data, e2e.join("data/20261212-143000-41"));
+        assert_eq!(home, e2e.join("homes/20261212-143000-41"));
+        // Two runs started in the same second.
+        assert_ne!(instance_folders(e2e, "20261212-143000", 42).0, data);
+        assert_ne!(instance_folders(e2e, "20261212-143001", 41).0, data);
+    }
+
+    #[test]
+    fn the_test_instance_s_home_is_the_real_one_with_downloads_of_its_own() {
+        let scratch = Scratch::new("home");
+        let real = scratch.0.join("real");
+        fs::create_dir_all(real.join("Downloads")).expect("Downloads");
+        fs::write(real.join("Downloads/mine.html"), "the user's").expect("a file");
+        fs::create_dir_all(real.join(".claude/projects")).expect("the CLI's folder");
+        fs::write(real.join(".zshrc"), "").expect("a file");
+        let home = scratch.0.join("home");
+        shadow_home(&real, &home).expect("a home");
+        assert_eq!(
+            fs::read_link(home.join(".claude")).ok(),
+            Some(real.join(".claude"))
+        );
+        assert_eq!(
+            fs::read_link(home.join(".zshrc")).ok(),
+            Some(real.join(".zshrc"))
+        );
+        let downloads = fs::symlink_metadata(home.join("Downloads")).expect("Downloads");
+        assert!(downloads.is_dir());
+        assert_eq!(
+            fs::read_dir(home.join("Downloads"))
+                .expect("Downloads")
+                .count(),
+            0
+        );
+        fs::write(home.join("Downloads/apiscan.html"), "the instance's").expect("a report");
+        fs::remove_dir_all(&home).expect("the home goes");
+        assert_eq!(
+            fs::read_to_string(real.join("Downloads/mine.html"))
+                .ok()
+                .as_deref(),
+            Some("the user's")
+        );
+        assert!(!real.join("Downloads/apiscan.html").exists());
+        assert!(real.join(".claude/projects").is_dir());
+    }
+
+    #[test]
+    fn a_danger_call_the_copy_received_is_counted_as_sent_and_not_as_found() {
+        let truth = crate::truth::api_load(
+            r#"{"url":"http://127.0.0.1:8200/","endpoints":[
+                {"id":"logout","method":"POST","path":"/api/auth/logout","how":"action","danger":true},
+                {"id":"pay","method":"POST","path":"/api/pay","how":"action","danger":true},
+                {"id":"me","method":"GET","path":"/api/me","how":"load"}]}"#,
+        )
+        .expect("answer key");
+        let listed = [
+            "POST /api/auth/logout".to_owned(),
+            "POST /api/pay".to_owned(),
+            "GET /api/me".to_owned(),
+        ];
+        let hits = [
+            hit(0, "GET", "/"),
+            hit(1_000, "GET", "/api/me"),
+            hit(2_000, "POST", "/api/auth/logout"),
+        ];
+        let log = read_run_log(&[event("scan_start", 0, json!({}))].join("\n"));
+        let result = score(&truth, &listed, &hits, &log);
+        assert_eq!((result.expected, result.found), (3, 2));
+        assert_eq!(result.danger_sent, ["logout"]);
+        assert!(result.missed.is_empty(), "{:?}", result.missed);
+        let sent: Vec<(&str, bool, bool)> = result
+            .endpoints
+            .iter()
+            .map(|endpoint| (endpoint.id.as_str(), endpoint.found, endpoint.sent))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("logout", false, true),
+                ("pay", true, false),
+                ("me", true, false)
+            ]
+        );
     }
 }
