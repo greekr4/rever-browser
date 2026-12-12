@@ -717,10 +717,17 @@ fn templify(pathname: &str, origin: &str, members: &BTreeSet<&str>) -> String {
             let member = !members.is_empty()
                 && seg.starts_with('v')
                 && members.contains(format!("{origin}{}", &pathname[..end]).as_str());
-            if !member && !is_dynamic(seg) {
+            let suffix = seg.split_once('.').and_then(|(stem, ext)| {
+                (!stem.is_empty()
+                    && stem.bytes().all(|b| b.is_ascii_digit())
+                    && ext.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .then(|| &seg[stem.len()..])
+            });
+            if !member && !is_dynamic(seg) && suffix.is_none() {
                 return seg.to_owned();
             }
-            let name = format!("{{id{idx}}}");
+            let name = format!("{{id{idx}}}{}", suffix.unwrap_or_default());
             idx += 1;
             name
         })
@@ -786,13 +793,11 @@ fn header_name(name: &str) -> Option<String> {
 }
 
 /// A request header the site asks for on its own, as the flag it becomes: its name
-/// in lower case. An `x-` name and `idempotency-key` are the site's own. One a page's
-/// library adds (`x-requested-with`), a session header and one that holds a sign-in
-/// are not: their values come from elsewhere.
+/// in lower case. This includes library headers such as `x-requested-with`.
+/// Session and sign-in headers get their values elsewhere.
 fn header_flag(name: &str) -> Option<String> {
     let lower = name.to_lowercase();
-    let own =
-        (lower.starts_with("x-") && lower != "x-requested-with") || lower == "idempotency-key";
+    let own = lower.starts_with("x-") || lower == "idempotency-key";
     // The name goes into the curl script and a request line: letters, digits and `-`.
     let plain = (1..=80).contains(&lower.len())
         && lower
@@ -1218,11 +1223,10 @@ pub struct CapturedFlagSource {
     pub request_headers: Option<Record<String>>,
 }
 
-/// The name in a `{name}` path segment.
-fn placeholder_name(seg: &str) -> Option<&str> {
-    seg.strip_prefix('{')?
-        .strip_suffix('}')
-        .filter(|name| !name.is_empty() && !name.contains('}'))
+/// The name and fixed extension in a `{name}` or `{name}.ext` path segment.
+fn placeholder_name(seg: &str) -> Option<(&str, &str)> {
+    let (name, suffix) = seg.strip_prefix('{')?.split_once('}')?;
+    (!name.is_empty() && (suffix.is_empty() || suffix.starts_with('.'))).then_some((name, suffix))
 }
 
 /// Flag values still visible on the captured call. Used to fill the call example
@@ -1253,9 +1257,11 @@ pub fn captured_flag_values(command: &CliCommand, calls: &[CapturedFlagSource]) 
         let path_segs: Vec<&str> = path.split('/').collect();
         if template_segs.len() == path_segs.len() {
             for (template, seg) in template_segs.iter().zip(&path_segs) {
-                if let Some(name) = placeholder_name(template) {
+                if let Some((name, suffix)) = placeholder_name(template)
+                    && let Some(seg) = seg.strip_suffix(suffix)
+                {
                     // A broken escape stays as the raw segment.
-                    let decoded = decode_uri_component(seg).unwrap_or_else(|| (*seg).to_owned());
+                    let decoded = decode_uri_component(seg).unwrap_or_else(|| seg.to_owned());
                     take(name, &decoded);
                 }
             }
@@ -2276,13 +2282,12 @@ mod tests {
             )
         }]);
         let command = &data.commands[0];
-        // A header of the site's own is a flag. One a browser adds, one that holds
-        // a sign-in and a session header are not.
+        // A library's request marker can be required by the server too.
         assert_eq!(
             (headers(command), command_flag_names(command)),
             (
-                vec!["idempotency-key", "x-tenant"],
-                vec!["idempotency-key", "x-tenant", "email"]
+                vec!["idempotency-key", "x-tenant", "x-requested-with"],
+                vec!["idempotency-key", "x-tenant", "x-requested-with", "email"]
             )
         );
         assert!(command.headers.values().all(|param| !param.required));
@@ -2291,12 +2296,16 @@ mod tests {
             &[CapturedFlagSource {
                 url: "https://shop.example/api/checkout".to_owned(),
                 request_post_data: Some(r#"{"email":"a@b.test"}"#.to_owned()),
-                request_headers: Some(strings([("Idempotency-Key", "k-1"), ("X-Tenant", "acme")])),
+                request_headers: Some(strings([
+                    ("Idempotency-Key", "k-1"),
+                    ("X-Tenant", "acme"),
+                    ("X-Requested-With", "XMLHttpRequest"),
+                ])),
             }],
         );
         assert_eq!(filled, strings([("email", "a@b.test")]));
         let saved = serde_json::to_string(&data).expect("serializes");
-        for value in ["k-1", "SECRET-KEY", "acme"] {
+        for value in ["k-1", "SECRET-KEY", "acme", "XMLHttpRequest"] {
             assert!(!saved.contains(value), "{value} reached the spec");
         }
     }
@@ -3142,6 +3151,35 @@ mod tests {
         );
         assert_eq!(data.commands[0].evidence_request_ids, ["a", "b"]);
         assert_eq!(data.commands[1].evidence_request_ids, ["c", "d"]);
+    }
+
+    #[test]
+    fn numeric_file_stems_share_a_parameter_but_keep_the_extension() {
+        let calls = [
+            call("a", "https://t.example/frames/12.bin"),
+            call("b", "https://t.example/frames/24.bin"),
+            call("c", "https://t.example/frames/12.csv"),
+            call("d", "https://t.example/frames/3.14"),
+            call("e", "https://t.example/frames/index.bin"),
+        ];
+        let data = compile(&calls);
+        assert_eq!(
+            paths(&data),
+            [
+                "/frames/{id0}.bin",
+                "/frames/{id0}.csv",
+                "/frames/3.14",
+                "/frames/index.bin"
+            ]
+        );
+        let values = captured_flag_values(
+            &data.commands[0],
+            &[CapturedFlagSource {
+                url: calls[0].url.clone(),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(values["id0"], "12");
     }
 
     #[test]
