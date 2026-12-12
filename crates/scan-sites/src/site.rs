@@ -90,8 +90,8 @@ pub struct Call<'a> {
     pub fields: Value,
     /// The path parameters by the names they have in the route.
     pub path: Vec<(&'static str, &'a str)>,
-    /// The cookies the handler wants set with its answer.
-    pub cookies: Vec<String>,
+    /// The headers the handler wants with its answer. A cookie is one of them.
+    pub headers: Vec<(&'static str, String)>,
 }
 
 impl Call<'_> {
@@ -121,8 +121,15 @@ impl Call<'_> {
     /// read is `http_only`.
     pub fn set_cookie(&mut self, name: &str, value: &str, http_only: bool) {
         let flags = if http_only { "; HttpOnly" } else { "" };
-        self.cookies
-            .push(format!("{name}={value}; Path=/; SameSite=Lax{flags}"));
+        self.headers.push((
+            "set-cookie",
+            format!("{name}={value}; Path=/; SameSite=Lax{flags}"),
+        ));
+    }
+
+    /// A header that goes with the answer of the handler: a `Link` to the next page.
+    pub fn set_header(&mut self, name: &'static str, value: &str) {
+        self.headers.push((name, value.to_owned()));
     }
 }
 
@@ -388,11 +395,11 @@ fn respond<S: Site>(request: &Request, state: &Mutex<S::State>) -> (Response, St
         .and_then(|claims| claims["sub"].as_str())
         .unwrap_or("anonymous")
         .to_owned();
-    let (answer, cookies) = match check::<S>(route, request, user) {
+    let (answer, headers) = match check::<S>(route, request, user) {
         Ok(mut call) => {
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
             let answer = Ok((route.handler)(&mut state, &mut call));
-            (answer, call.cookies)
+            (answer, call.headers)
         }
         Err(response) => (Err(response), Vec::new()),
     };
@@ -413,8 +420,8 @@ fn respond<S: Site>(request: &Request, state: &Mutex<S::State>) -> (Response, St
         Ok(Err(fail)) => Response::json(fail.status, &fail.body),
         Err(response) => response,
     };
-    for cookie in cookies {
-        response = response.header("set-cookie", &cookie);
+    for (name, value) in headers {
+        response = response.header(name, &value);
     }
     (response, caller)
 }
@@ -506,7 +513,7 @@ fn check<'a, S: Site>(
         user: user.unwrap_or(Value::Null),
         fields,
         path,
-        cookies: Vec::new(),
+        headers: Vec::new(),
     })
 }
 
@@ -801,6 +808,7 @@ mod tests {
 
     fn session(_: &mut State, call: &mut Call<'_>) -> Result<Value, Fail> {
         call.set_cookie("sid", "abc", true);
+        call.set_header("link", "</api/items?page=2>; rel=\"next\"");
         Ok(json!({ "ok": true }))
     }
 
@@ -1039,15 +1047,18 @@ mod tests {
     }
 
     #[test]
-    fn a_handler_sets_a_cookie_with_its_answer() {
+    fn a_handler_sets_a_cookie_and_a_header_with_its_answer() {
         let response = answer("POST", "/api/session", "", "{}");
         assert_eq!(response.status, 201);
         assert_eq!(
             response.headers,
-            [(
-                "set-cookie",
-                "sid=abc; Path=/; SameSite=Lax; HttpOnly".to_owned()
-            )]
+            [
+                (
+                    "set-cookie",
+                    "sid=abc; Path=/; SameSite=Lax; HttpOnly".to_owned()
+                ),
+                ("link", "</api/items?page=2>; rel=\"next\"".to_owned()),
+            ]
         );
     }
 

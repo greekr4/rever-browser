@@ -47,6 +47,9 @@ A trigger is the event that makes the page send a call.
 | `chained-ids` | A call needs an id that only an earlier answer carries | Take ids from real answers. Note which call feeds which |
 | `form-encoding` | The body is `application/x-www-form-urlencoded` and not JSON | Read the content type of each write. Keep the encoding in the export |
 | `file-download` | The answer is CSV or PDF or a zip. The request may set `Accept` | Save the body as a file in the export |
+| `jsonp` | The answer is JavaScript that calls a function of the page. A script tag asks for it and no `fetch` does | Notice the script request. Read the function name from the query. Turn the answer into JSON for the export |
+| `send-beacon` | The page hands an event to `navigator.sendBeacon` when it clicks or leaves. Nothing reads the answer and the body is text | Watch for a POST on click and on unload. Keep the body shape. Do not wait for an answer in the export |
+| `link-header` | The next page sits in a `Link` header and not in the body | Read the headers of a paged answer. Follow the `next` relation |
 
 ## Online shop
 
