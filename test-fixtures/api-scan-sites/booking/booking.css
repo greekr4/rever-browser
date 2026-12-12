@@ -1,0 +1,195 @@
+body {
+  margin: 0;
+  font: 16px/1.5 system-ui, sans-serif;
+  color: #1d1d1f;
+}
+
+.top {
+  align-items: center;
+  border-bottom: 1px solid #d2d2d7;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 12px 24px;
+}
+
+.brand {
+  color: inherit;
+  font-size: 22px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.search {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.where {
+  position: relative;
+}
+
+.search input {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font-size: 16px;
+  padding: 6px 10px;
+  width: 240px;
+}
+
+.suggestions {
+  background: #fff;
+  border: 1px solid #d2d2d7;
+  border-radius: 6px;
+  left: 0;
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 4px 0;
+  position: absolute;
+  right: 0;
+}
+
+.suggestions li {
+  padding: 4px 10px;
+}
+
+.top nav {
+  margin-left: auto;
+}
+
+.top nav a {
+  color: #06c;
+}
+
+main {
+  padding: 16px 24px 48px;
+}
+
+.results {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  margin-top: 16px;
+}
+
+.stay {
+  border: 1px solid #d2d2d7;
+  border-radius: 8px;
+  display: block;
+  padding: 12px;
+  text-decoration: none;
+}
+
+.stay .view {
+  aspect-ratio: 16 / 9;
+  border-radius: 6px;
+  display: block;
+  margin-bottom: 8px;
+}
+
+.stay h3 {
+  margin: 0 0 4px;
+}
+
+.stay p {
+  color: #6e6e73;
+  margin: 0 0 8px;
+}
+
+button {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font: inherit;
+  padding: 6px 12px;
+}
+
+button.primary {
+  background: #06c;
+  border-color: #06c;
+  color: #fff;
+}
+
+button.danger {
+  background: #c00;
+  border-color: #c00;
+  color: #fff;
+}
+
+button:disabled {
+  color: #a1a1a6;
+}
+
+.calendar {
+  display: grid;
+  gap: 4px;
+  grid-template-columns: repeat(7, 44px);
+  margin: 16px 0;
+}
+
+.calendar button {
+  padding: 6px 0;
+}
+
+.calendar .on {
+  background: #d9ecff;
+  border-color: #06c;
+  font-weight: 600;
+}
+
+.wizard {
+  border: 1px solid #d2d2d7;
+  border-radius: 8px;
+  margin-top: 16px;
+  padding: 8px 16px 16px;
+}
+
+.wizard label {
+  display: block;
+  margin: 8px 0;
+}
+
+.wizard input {
+  margin-right: 6px;
+}
+
+.note,
+.pager {
+  color: #6e6e73;
+}
+
+.review {
+  border-top: 1px solid #d2d2d7;
+  padding: 8px 0;
+}
+
+.more {
+  display: block;
+  margin: 16px 0;
+}
+
+.panel {
+  border: 1px solid #d2d2d7;
+  border-radius: 8px;
+  margin: 24px auto;
+  max-width: 420px;
+  padding: 8px 16px 16px;
+}
+
+.panel label {
+  display: block;
+  margin: 12px 0;
+}
+
+.panel input {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font: inherit;
+  margin-left: 8px;
+  padding: 6px;
+}
+
+.hint {
+  color: #6e6e73;
+}

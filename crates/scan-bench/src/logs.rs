@@ -18,6 +18,7 @@ pub const PHASES: &[&str] = &[
     "discovery",
     "scope-add",
     "worker",
+    "explore",
     "collect",
     "path-probe",
     "probe",
@@ -41,6 +42,10 @@ pub struct SessionStat {
     pub refused_calls: u64,
     /// Times the model's API refused to answer and the CLI had to retry.
     pub api_errors: u64,
+    /// Seconds from a prompt or a tool result to the model's next answer.
+    pub model_wait_secs: f64,
+    /// Seconds from the model's call to the tool's result.
+    pub tool_secs: f64,
     pub model: String,
 }
 
@@ -61,8 +66,12 @@ pub struct PhaseTotal {
 /// Which phase a session belongs to, by the prompt that started it.
 pub fn phase_of(prompt: &str) -> &'static str {
     let start = |n| start(prompt, n);
+    // An API scan's explore worker opens like a page worker and says its purpose next.
+    if start(1000).contains("이 페이지가 부르는 API 엔드포인트를 드러내는 것이다")
+    {
+        "explore"
     // A worker told its tab gets another first sentence than one that has to find it.
-    if start(600).contains("여러 탭이 열려 있다") || start(600).contains("이 페이지다(URL")
+    } else if start(600).contains("여러 탭이 열려 있다") || start(600).contains("이 페이지다(URL")
     {
         "worker"
     } else if start(60).starts_with("Red Team 단일 엔드포인트") {
@@ -132,6 +141,7 @@ fn text_of(content: &Value) -> String {
 pub fn read_session(text: &str) -> Option<SessionStat> {
     let mut stat = SessionStat::default();
     let mut first = None;
+    // The time of the last line that carried one: a prompt, an answer or a tool result.
     let mut last = None;
     let mut seen = HashSet::new();
     for line in text.lines() {
@@ -145,10 +155,16 @@ pub fn read_session(text: &str) -> Option<SessionStat> {
             stat.api_errors += 1;
             continue;
         }
-        if let Some(at) = entry["timestamp"].as_str().and_then(clock) {
+        let at = entry["timestamp"].as_str().and_then(clock);
+        if let Some(at) = at {
             first.get_or_insert(at);
-            last = Some(at);
         }
+        // The time since the last line is the model's (before an answer) or the
+        // tool's (before a result).
+        let since = |tool: bool| match (at, last) {
+            (Some(at), Some(last)) if tool == (entry["type"] == "user") => Some(at - last),
+            _ => None,
+        };
         let message = &entry["message"];
         match entry["type"].as_str() {
             Some("user") if stat.phase.is_empty() && entry["isMeta"] != true => {
@@ -160,6 +176,7 @@ pub fn read_session(text: &str) -> Option<SessionStat> {
                 let id = message["id"].as_str().unwrap_or_default();
                 if seen.insert(id.to_owned()) {
                     stat.turns += 1;
+                    stat.model_wait_secs += since(false).unwrap_or_default();
                     stat.model = message["model"].as_str().unwrap_or_default().to_owned();
                     for (field, slot) in [
                         ("output_tokens", &mut stat.output_tokens),
@@ -189,10 +206,12 @@ pub fn read_session(text: &str) -> Option<SessionStat> {
                     {
                         stat.refused_calls += 1;
                     }
+                    stat.tool_secs += since(true).unwrap_or_default();
                 }
             }
             _ => {}
         }
+        last = at.or(last);
     }
     stat.secs = match (first, last) {
         (Some(first), Some(last)) => (last - first).max(0.0),
@@ -282,6 +301,32 @@ mod tests {
     }
 
     #[test]
+    fn the_time_waited_for_the_model_is_read_between_the_lines() {
+        let result = |at: &str, id: &str| {
+            format!(
+                r#"{{"type":"user","timestamp":"{at}","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":"ok"}}]}}}}"#
+            )
+        };
+        let text = [
+            r#"{"type":"user","timestamp":"2026-11-25T08:29:40.000Z","message":{"content":[{"type":"text","text":"scope_add({ hosts: [] })"}]}}"#.to_owned(),
+            response("a", "2026-11-25T08:29:41.000Z", 1, r#"{"type":"tool_use","name":"Bash","id":"t1"}"#),
+            result("2026-11-25T08:29:41.500Z", "t1"),
+            response("b", "2026-11-25T08:29:45.000Z", 1, r#"{"type":"tool_use","name":"Bash","id":"t2"}"#),
+            result("2026-11-25T08:29:45.400Z", "t2"),
+            response("c", "2026-11-25T08:29:46.000Z", 1, r#"{"type":"text","text":"0"}"#),
+        ]
+        .join("\n");
+        let stat = read_session(&text).expect("a session");
+        let near = |was: f64, expected: f64| (was - expected).abs() < 1e-3;
+        assert!(
+            near(stat.model_wait_secs, 5.1) && near(stat.tool_secs, 0.9),
+            "{} {}",
+            stat.model_wait_secs,
+            stat.tool_secs
+        );
+    }
+
+    #[test]
     fn session_time_runs_from_its_first_to_its_last_stamp() {
         let text = [
             r#"{"type":"user","timestamp":"2026-11-25T23:59:57.000Z","message":{"content":[{"type":"text","text":"scope_add({ hosts: [] })"}]}}"#.to_owned(),
@@ -336,6 +381,12 @@ mod tests {
             "discovery"
         );
         assert_eq!(phase_of("scope_add({ hosts: [] }) 로"), "scope-add");
+        assert_eq!(
+            phase_of(
+                "탭 3 이 이 페이지다(URL http://a.test/x). 그 탭만 다룬다. 모든 호출에 \"tab\":3 을 넣는다.\n- 목적은 이 페이지가 부르는 API 엔드포인트를 드러내는 것이다."
+            ),
+            "explore"
+        );
         assert_eq!(phase_of("여러 탭이 열려 있다. browser_tabs"), "worker");
         assert_eq!(
             phase_of("탭 3 이 이 페이지다(URL http://a.test/x)."),
