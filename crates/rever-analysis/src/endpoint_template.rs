@@ -5,9 +5,10 @@ fn is_hex(bytes: &[u8]) -> bool {
     bytes.iter().all(u8::is_ascii_hexdigit)
 }
 
+/// Whether a path segment is an id: digits, a hex run of 16 or more, or a UUID.
 // Mirrors the three patterns of the TypeScript, which are ASCII-only: `\d`
 // there never matches other scripts' digits.
-fn is_id(seg: &str) -> bool {
+pub fn is_id(seg: &str) -> bool {
     let b = seg.as_bytes();
     // ^\d+$
     b.iter().all(u8::is_ascii_digit)
