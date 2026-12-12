@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use rever_cli_spec::cli_spec::is_id_segment;
+use rever_analysis::endpoint_template::is_id;
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
 use serde_json::Value;
@@ -308,7 +308,9 @@ pub fn page_templates<'a>(pages: &'a [&'a str]) -> std::collections::HashMap<&'a
 }
 
 /// The template keys a page can belong to, each with the position of its varying
-/// segment: one for each id segment ([`is_id_segment`]) that follows a non-empty one.
+/// segment: one for each id segment ([`is_id`], the rule the explore ledger keys pages by:
+/// digits, a long hex run, a UUID) that follows a non-empty one. A name with a digit
+/// in it (`q1`, `s3`) is not an id, so its page is explored.
 /// Top level routes (`/cart`, `/42`) share no parent, so they are never one template.
 pub(super) fn template_masks(path: &str) -> Vec<(String, usize)> {
     let segments: Vec<&str> = path.split('/').collect();
@@ -317,7 +319,7 @@ pub(super) fn template_masks(path: &str) -> Vec<(String, usize)> {
         .filter(|at| {
             let under_parent = parent && !segments[*at].is_empty();
             parent |= !segments[*at].is_empty();
-            under_parent && is_id_segment(segments[*at])
+            under_parent && is_id(segments[*at])
         })
         .map(|at| {
             let mask = segments

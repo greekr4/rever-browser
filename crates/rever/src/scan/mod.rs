@@ -114,7 +114,7 @@ const EXPLORE_PARALLEL: usize = 3;
 const EXPLORE_ACTION_CAP: u8 = 12;
 /// Pages of one template an exploring scan starts at most. The rest of the
 /// template's pages leave the queue: the product pages of a shop have the same
-/// controls, and on 2026-12-12 six of nine workers went to six of them.
+/// controls.
 const PAGES_PER_TEMPLATE: usize = 2;
 /// Tokens one explore page may spend, its retries included: input, cache writes,
 /// cache reads and output together. Checked when a usage event arrives, so a worker
@@ -235,10 +235,31 @@ pub fn test_scan_model_named(
     ))
 }
 
+/// Whether this build reads test hooks: a debug build, or one built with
+/// `--features test-hooks` for a harness. A release build a user runs reads none.
+const TEST_HOOKS: bool = cfg!(any(debug_assertions, feature = "test-hooks"));
+
+/// [`test_scan_model_named`] when the build reads test hooks (`hooks`), else `None`.
+fn test_scan_model_gated(
+    hooks: bool,
+    value: Option<&str>,
+) -> Option<(rever_ui_state::constants::AcpAgentId, String)> {
+    if hooks {
+        test_scan_model_named(value)
+    } else {
+        None
+    }
+}
+
 /// The test hook [`test_scan_model_named`] for this process's environment
-/// (`REVER_TEST_SCAN_MODEL`).
+/// (`REVER_TEST_SCAN_MODEL`), read only by a build with test hooks ([`TEST_HOOKS`]).
+/// It names the default agent and model of the scan dialog and nothing else: no
+/// fence and no cap reads it.
 pub fn test_scan_model_from_env() -> Option<(rever_ui_state::constants::AcpAgentId, String)> {
-    test_scan_model_named(std::env::var("REVER_TEST_SCAN_MODEL").ok().as_deref())
+    test_scan_model_gated(
+        TEST_HOOKS,
+        std::env::var("REVER_TEST_SCAN_MODEL").ok().as_deref(),
+    )
 }
 
 /// What a scan is for. Both share the dialog, the phase machine and the tabs.
@@ -354,8 +375,8 @@ pub enum TabStatus {
     Inspecting,
     Done,
     Failed,
-    /// Left out without a worker: a page of a template whose first pages were
-    /// explored. Not done.
+    /// Left out without a worker: a page of a template whose first two pages were
+    /// started. Not done.
     Skipped,
 }
 
@@ -2869,6 +2890,16 @@ mod tests {
         for value in [None, Some(""), Some("  ")] {
             assert_eq!(test_scan_model_named(value), None, "{value:?}");
         }
+    }
+
+    #[test]
+    fn a_build_without_test_hooks_never_reads_the_scan_model() {
+        use rever_ui_state::constants::AcpAgentId;
+        assert_eq!(test_scan_model_gated(false, Some("glm")), None);
+        assert_eq!(
+            test_scan_model_gated(true, Some("glm")),
+            Some((AcpAgentId::Glm, "default".to_owned()))
+        );
     }
 
     #[test]
@@ -6248,6 +6279,51 @@ mod api_scan_tests {
                     "{page} left the scan"
                 );
             }
+        }
+
+        #[test]
+        fn pages_named_with_a_letter_and_a_digit_are_never_folded() {
+            // Names, not ids: the compiler of saved sites may read some of them as
+            // ids, and the fold must not follow it.
+            for names in [
+                ["reports/q1", "reports/q2", "reports/q3", "reports/q4"],
+                ["docs/s3", "docs/x86", "docs/h264", "docs/v2"],
+            ] {
+                let pages: Vec<String> = names.iter().map(|name| format!("{LAB}{name}")).collect();
+                let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+                let templates = page_templates(&pages);
+                let distinct: std::collections::HashSet<&String> = templates.values().collect();
+                assert_eq!(distinct.len(), pages.len(), "{templates:?}");
+            }
+        }
+
+        #[test]
+        fn with_the_shared_ledger_on_a_digit_sibling_never_reaches_the_queue() {
+            // The app runs a share. Its ledger keys a page by its template, so the
+            // second product page is the first one's page and is never queued.
+            let mut scan = sharing(20);
+            let product = |n: usize| format!("{LAB}product/{n}");
+            let pages: Vec<String> = (1..=6).map(product).collect();
+            scan.set_links(&links(&pages));
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            let in_scan = |page: &String| {
+                queued(&scan).contains(page)
+                    || scan.tab_of.contains_key(page)
+                    || scan.loading.values().any(|loading| loading == page)
+            };
+            assert_eq!(
+                pages.iter().filter(|page| in_scan(page)).count(),
+                1,
+                "{:?}",
+                queued(&scan)
+            );
+            assert!(!logged(&scan, "Folded"));
+            assert!(
+                scan.tabs
+                    .iter()
+                    .all(|tile| tile.status != TabStatus::Skipped)
+            );
         }
 
         #[test]
