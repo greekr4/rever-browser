@@ -145,11 +145,18 @@ fn versioned(site: ShelfSite, path: &Path) -> Result<ShelfSite, LoadError> {
     Ok(site)
 }
 
-/// A HAR without resource types labels EventSource responses as Other.
+/// A HAR without resource types labels streams and binary fetches as Other.
 pub fn is_api_call(row: &StoredRequest) -> bool {
     let kind = &row.resource_type;
     kind.eq_ignore_ascii_case("xhr")
         || kind.eq_ignore_ascii_case("fetch")
+        || (kind.eq_ignore_ascii_case("other")
+            && row.request_headers.as_ref().is_some_and(|headers| {
+                headers.iter().any(|(key, value)| {
+                    key.eq_ignore_ascii_case("sec-fetch-dest")
+                        && value.trim().eq_ignore_ascii_case("empty")
+                })
+            }))
         || ((kind.eq_ignore_ascii_case("other") || kind.eq_ignore_ascii_case("eventsource"))
             && row.method.eq_ignore_ascii_case("GET")
             && row
@@ -242,6 +249,32 @@ mod tests {
             assert_eq!(capture.calls.len(), 1);
             assert_eq!(capture.calls[0].resource_type.as_deref(), Some("Script"));
             assert_eq!(capture.sites[0].endpoints[0].command.name, "get-lookup");
+        }
+
+        #[test]
+        fn a_script_fetched_binary_response_survives_a_har_without_resource_types() {
+            let scratch = Scratch::new("capture-binary");
+            let row = |destination| {
+                let mut row = har_entry(
+                    None,
+                    "GET",
+                    "https://a.test/records/1.bin",
+                    200,
+                    &[("Sec-Fetch-Dest", destination)],
+                );
+                row["response"]["content"]["mimeType"] = Value::from("application/octet-stream");
+                row
+            };
+            let path = har(
+                scratch.path(),
+                &[row("empty"), row("image"), row("document")],
+            );
+            let capture = Capture::load(&path).expect("reads the HAR");
+            assert_eq!(capture.calls.len(), 1);
+            assert_eq!(
+                capture.sites[0].endpoints[0].command.path,
+                "/records/{id0}.bin"
+            );
         }
 
         #[test]
