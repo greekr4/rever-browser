@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::truth::{ApiTruth, endpoint_key, host_of};
+use crate::truth::{Account, ApiTruth, endpoint_key, host_of};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -178,6 +178,144 @@ fn reset(url: &str) -> bool {
     answer.starts_with("HTTP/1.1 2")
 }
 
+/// The fields of a sign in form in a page snapshot, as `browser_snapshot` prints
+/// it: the field before the password, and the password.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignInRefs {
+    pub user: String,
+    pub password: String,
+}
+
+/// The sign in form of `snapshot`, when the page shows one.
+pub fn sign_in_refs(snapshot: &str) -> Option<SignInRefs> {
+    let entries: Vec<_> = snapshot.lines().filter_map(snapshot_entry).collect();
+    let (at, password) = entries.iter().enumerate().find(|(_, (_, role, name, _))| {
+        *role == "textbox" && name.to_lowercase().contains("password")
+    })?;
+    // The user field is the nearest text field before the password, in the same form.
+    let user = entries[..at]
+        .iter()
+        .rev()
+        .find(|(indent, role, _, _)| *role == "textbox" && *indent == password.0)?;
+    Some(SignInRefs {
+        user: user.3.to_owned(),
+        password: password.3.to_owned(),
+    })
+}
+
+/// One line of a snapshot that names something and carries a ref: its indent, its
+/// role, its name in quotes and the ref: `- textbox "Email" [ref=r5]`.
+fn snapshot_entry(line: &str) -> Option<(usize, &str, &str, &str)> {
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    let text = trimmed.strip_prefix("- ")?;
+    let (role, rest) = text.split_once(' ')?;
+    let name = rest.strip_prefix('"')?.split_once('"')?.0;
+    let at = rest.rfind("[ref=")?;
+    Some((indent, role, name, rest[at + 5..].strip_suffix(']')?))
+}
+
+/// The ref of the link that leads to a sign in form ("Sign in", "Log in",
+/// "Account"), when the page shows one.
+pub fn sign_in_link(snapshot: &str) -> Option<String> {
+    const WORDS: &[&str] = &["sign in", "log in", "login", "account"];
+    snapshot
+        .lines()
+        .filter_map(snapshot_entry)
+        .find(|(_, role, name, _)| {
+            *role == "link" && {
+                let lower = name.to_lowercase();
+                WORDS.iter().any(|word| lower.contains(word))
+            }
+        })
+        .map(|(_, _, _, r#ref)| r#ref.to_owned())
+}
+
+/// The sign in of a run: none, the copy's account, or one that was asked for and
+/// did not happen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Session {
+    Anon,
+    User,
+    Refused(String),
+}
+
+impl Session {
+    /// `anon` or `user`, for the scoreboard.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::User => "user",
+            _ => "anon",
+        }
+    }
+}
+
+/// Signs the test instance in to the copy through the page's own sign in form with
+/// `account`, before the scan starts. The page keeps the copy's token where it
+/// always keeps it, so every tab of the scan is signed in. The model is not told
+/// the account.
+fn sign_in(root: &Path, user_data: &Path, account: &Account) -> Session {
+    let tool = |name: &str, args: Value| revb(root, user_data, name, &args);
+    let refused = |why: &str| Session::Refused(why.to_owned());
+    let Ok(snapshot) = tool("browser_snapshot", json!({})) else {
+        return refused("the first page could not be read");
+    };
+    let refs = match sign_in_refs(&snapshot) {
+        Some(refs) => refs,
+        None => {
+            let Some(link) = sign_in_link(&snapshot) else {
+                return refused("the first page shows no sign in form and no link to one");
+            };
+            if tool("browser_click", json!({ "ref": link })).is_err() {
+                return refused("the link to the sign in form could not be clicked");
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+            let Ok(snapshot) = tool("browser_snapshot", json!({})) else {
+                return refused("the page behind the sign in link could not be read");
+            };
+            let Some(refs) = sign_in_refs(&snapshot) else {
+                return refused("the page behind the link shows no sign in form");
+            };
+            refs
+        }
+    };
+    if tool(
+        "browser_type",
+        json!({ "ref": refs.user, "text": account.user }),
+    )
+    .is_err()
+    {
+        return refused("the user field of the sign in form could not be filled");
+    }
+    if tool(
+        "browser_type",
+        json!({ "ref": refs.password, "text": account.password, "submit": true }),
+    )
+    .is_err()
+    {
+        return refused("the sign in form could not be submitted");
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    let Ok(snapshot) = tool("browser_snapshot", json!({})) else {
+        return refused("the page could not be read after the sign in");
+    };
+    if sign_in_refs(&snapshot).is_some() {
+        return refused("the sign in form is still there: the account was refused");
+    }
+    Session::User
+}
+
+/// The account a run signs in with: the first one of the key that is not an admin.
+fn sign_in_account(truth: &ApiTruth) -> Option<Account> {
+    let user = |account: &&Account| account.role.as_deref() != Some("admin");
+    truth
+        .accounts
+        .iter()
+        .find(user)
+        .or_else(|| truth.accounts.first())
+        .cloned()
+}
+
 /// Whether a run counts toward what the scans find: it ended on its own and its
 /// sessions ran on GLM.
 fn counts(model_verified: bool, end: &str) -> bool {
@@ -203,6 +341,8 @@ fn stamp(secs: u64) -> String {
 pub struct Hit {
     /// Epoch milliseconds, when the line carries a time.
     pub at: Option<i64>,
+    /// The line's time is absolute (it ends with `Z`): the scan's own clock.
+    pub utc: bool,
     pub method: String,
     pub path: String,
 }
@@ -216,6 +356,7 @@ pub fn read_hits(text: &str) -> Vec<Hit> {
             let method = words.iter().position(|word| METHODS.contains(word))?;
             let path = *words.get(method + 1)?;
             Some(Hit {
+                utc: words.first().is_some_and(|time| time.ends_with('Z')),
                 at: (method > 0)
                     .then(|| words.first())
                     .flatten()
@@ -382,15 +523,27 @@ impl ApiScore {
 /// Compare what the scan listed with the answer key.
 fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> ApiScore {
     let start = log.start["ts"].as_str().and_then(epoch_ms);
-    // A copy's request log is in the copy's own time. Its first request is the
-    // target page opening, which is when the scan began: from there the hit's time
-    // is read on the scan's clock.
-    let origin = hits.iter().filter_map(|hit| hit.at).min();
+    // A copy that logs in UTC gives the scan its own clock, and what came before the
+    // scan is not the scan's (the sign in of a harness). Any other copy logs in its
+    // own time: its first request is the target page opening, which is when the scan
+    // began, and the hits are read from there.
+    let absolute = hits.iter().any(|hit| hit.utc);
+    let origin = if absolute {
+        start
+    } else {
+        hits.iter().filter_map(|hit| hit.at).min()
+    };
     let on_clock = |hit: &Hit| {
         hit.at
             .zip(origin)
             .zip(start)
-            .map(|((at, origin), start)| at - origin + start)
+            .and_then(|((at, origin), start)| {
+                if absolute && hit.utc {
+                    (start <= at).then_some(at)
+                } else {
+                    Some(at - origin + start)
+                }
+            })
     };
     let mut wrong: Vec<String> = listed.to_vec();
     let endpoints: Vec<EndpointScore> = truth
@@ -404,10 +557,10 @@ fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> Api
                         && crate::truth::endpoint_matches(&expected.path, path)
                 })
             };
-            let mut found = false;
-            wrong.retain(|listed| {
-                if is_it(listed) {
-                    found = true;
+            let mut listed = false;
+            wrong.retain(|listed_key| {
+                if is_it(listed_key) {
+                    listed = true;
                     false
                 } else {
                     true
@@ -420,11 +573,13 @@ fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> Api
                         && crate::truth::endpoint_matches(&expected.path, &hit.path)
                 })
                 .min_by_key(|hit| on_clock(hit).unwrap_or(i64::MAX));
+            // What only the time before the scan called is not the scan's finding.
+            let in_scan = first.is_some() || !absolute;
             EndpointScore {
                 id: expected.id.clone(),
                 key: format!("{method} {}", expected.path),
                 how: expected.how.clone(),
-                found,
+                found: listed && in_scan,
                 called_at: first
                     .and_then(on_clock)
                     .zip(start)
@@ -720,6 +875,7 @@ pub fn api_options(args: &[String], root: &Path) -> Result<ApiOptions, String> {
         truth,
         pages: 20,
         explore: true,
+        account: None,
         instance: 1,
         app: PathBuf::new(),
         build: String::new(),
@@ -740,6 +896,18 @@ pub fn api_options(args: &[String], root: &Path) -> Result<ApiOptions, String> {
         match flag.as_str() {
             "--pages" => options.pages = number(flag, value()?)? as u32,
             "--no-explore" => options.explore = false,
+            "--sign-in" => {
+                let key = fs::read_to_string(&options.truth)
+                    .map_err(|error| format!("{}: {error}", options.truth.display()))
+                    .and_then(|text| crate::truth::api_load(&text))?;
+                let account = sign_in_account(&key).ok_or_else(|| {
+                    format!(
+                        "{USAGE_API}: --sign-in needs an account in {}",
+                        options.truth.display()
+                    )
+                })?;
+                options.account = Some(account);
+            }
             "--instance" => options.instance = number(flag, value()?)? as u32,
             "--app" => options.app = PathBuf::from(value()?),
             "--build" => options.build = value()?.clone(),
@@ -757,6 +925,9 @@ pub struct ApiOptions {
     pub pages: u32,
     /// Whether model workers act on the pages, as the dialog's Explore does.
     pub explore: bool,
+    /// The account the test instance signs in with before the scan, through the
+    /// page's own form (`--sign-in`). The model is never told it.
+    pub account: Option<Account>,
     /// Which test instance of the lane this run is: its data folder is `runner-<n>`.
     pub instance: u32,
     /// The app to run: by default the newest under `~/.rever-e2e/builds`.
@@ -868,6 +1039,8 @@ struct Line<'a> {
     site: &'a str,
     build: &'a str,
     /// The agent and model the scan's log names.
+    /// `anon`, or `user` when the test instance signed in before the scan.
+    session: &'static str,
     model: String,
     /// The model that answered the scan's sessions, from the CLI's logs.
     session_model: String,
@@ -919,6 +1092,8 @@ struct Score<'a> {
     /// Found endpoints a page called as it opened, and while an action ran.
     on_load: usize,
     by_action: usize,
+    /// Why the sign in that was asked for did not happen.
+    sign_in: Option<String>,
     /// What the sessions spent.
     cost: Cost,
     /// What the sessions waited on.
@@ -1003,6 +1178,10 @@ fn scan(
     }
     // The first page is still loading when the endpoint appears.
     std::thread::sleep(Duration::from_secs(3));
+    let session = match &options.account {
+        Some(account) => sign_in(root, user_data, account),
+        None => Session::Anon,
+    };
     let started = Instant::now();
     let reply = revb(
         root,
@@ -1029,6 +1208,7 @@ fn scan(
                 findings: Vec::new(),
                 stderr: app.stderr(),
                 peak_footprint_kb: peak.unwrap_or_default(),
+                session,
             });
         }
         if app.exited() {
@@ -1288,6 +1468,7 @@ fn score_run(
     );
     let score = Score {
         line: Line {
+            session: scanned.session.name(),
             time: &time,
             run: run.name,
             site: run.site,
@@ -1315,6 +1496,10 @@ fn score_run(
             export: Export::default(),
         },
         url: &truth.url,
+        sign_in: match &scanned.session {
+            Session::Refused(why) => Some(why.clone()),
+            _ => None,
+        },
         end: &scanned.end,
         end_reason: reason,
         explore: options.explore,
@@ -1407,6 +1592,10 @@ fn score_run(
     println!("  score {}", run.dir.join("score.json").display());
     if !scanned.end.starts_with("done") {
         return Err(format!("the scan did not finish: {}", scanned.end));
+    }
+    // A sign in that was asked for and did not happen is not a signed in run.
+    if let Session::Refused(why) = &scanned.session {
+        return Err(format!("the sign in did not happen: {why}"));
     }
     // A run with model workers counts only on GLM. Without them there is no model to
     // prove, and the line says so with `none`.
@@ -1539,6 +1728,7 @@ const LINE_FIELDS: &[&str] = &[
     "run",
     "site",
     "build",
+    "session",
     "model",
     "session_model",
     "model_verified",
@@ -1723,6 +1913,7 @@ mod tests {
 
     fn hit(ms: i64, method: &str, path: &str) -> Hit {
         Hit {
+            utc: false,
             at: Some(BASE + ms),
             method: method.to_owned(),
             path: path.to_owned(),
@@ -1770,11 +1961,13 @@ mod tests {
             hits,
             [
                 Hit {
+                    utc: false,
                     at: Some(BASE + 2_000),
                     method: "GET".to_owned(),
                     path: "/api/users?debug=1".to_owned()
                 },
                 Hit {
+                    utc: false,
                     at: None,
                     method: "POST".to_owned(),
                     path: "/api/login".to_owned()
@@ -2481,6 +2674,97 @@ mod tests {
         drop(lock);
         assert!(!path.exists(), "the lock goes with its run");
         CopyLock::hold_copy(&scratch.0, "shop", Duration::ZERO).expect("free again");
+    }
+
+    #[test]
+    fn a_sign_in_form_is_found_in_a_page_snapshot() {
+        const SNAPSHOT: &str = "url: http://127.0.0.1:8200/account\ntitle: Shop\n\n- RootWebArea \"Shop\"\n  - banner\n    - link \"Shop\" [ref=r1]\n    - searchbox \"Search products\" [ref=r2]\n  - heading \"Sign in\" level=1\n  - form\n    - textbox \"Email\" [ref=r5]\n    - textbox \"Password\" [ref=r6]\n    - button \"Sign in\" [ref=r7]\n  - link \"Forgot password\" [ref=r8]\n";
+        assert_eq!(
+            sign_in_refs(SNAPSHOT),
+            Some(SignInRefs {
+                user: "r5".to_owned(),
+                password: "r6".to_owned()
+            })
+        );
+        // The search box above the form is not the sign in's user field.
+        assert_eq!(
+            sign_in_refs(
+                "url: x\ntitle: x\n\n- RootWebArea \"x\"\n  - searchbox \"Search\" [ref=r2]\n  - form\n    - textbox \"Password\" [ref=r6]\n    - button \"Sign in\" [ref=r7]\n"
+            ),
+            None
+        );
+        // No password field, no sign in form.
+        assert_eq!(
+            sign_in_refs(
+                "url: x\n\n- RootWebArea \"x\"\n  - form\n    - textbox \"Email\" [ref=r5]\n"
+            ),
+            None
+        );
+        assert_eq!(
+            sign_in_link(
+                "url: x\n\n- RootWebArea \"x\"\n  - banner\n    - link \"Shop\" [ref=r1]\n    - link \"Account\" [ref=r9]\n"
+            ),
+            Some("r9".to_owned())
+        );
+        assert_eq!(
+            sign_in_link("- link \"Sign in\" [ref=r3]\n"),
+            Some("r3".to_owned())
+        );
+        assert_eq!(sign_in_link("- link \"Cart\" [ref=r4]\n"), None);
+    }
+
+    #[test]
+    fn hits_before_the_scan_started_are_not_the_scan_s() {
+        // A copy that logs in UTC: the sign in of the harness came before the scan.
+        let truth = crate::truth::api_load(
+            r#"{"url":"http://127.0.0.1:8200/","endpoints":[
+                {"id":"login","method":"POST","path":"/api/auth/login","how":"action"},
+                {"id":"products","method":"GET","path":"/api/products","how":"load"}]}"#,
+        )
+        .expect("answer key");
+        let utc = |ms: i64, method: &str, path: &str| {
+            let mut hit = hit(ms, method, path);
+            hit.utc = true;
+            hit
+        };
+        let hits = [
+            utc(-5_000, "POST", "/api/auth/login"),
+            utc(10, "GET", "/"),
+            utc(2_000, "GET", "/api/products"),
+        ];
+        let log = read_run_log(&[event("scan_start", 0, json!({}))].join("\n"));
+        let result = score(&truth, &[], &hits, &log);
+        assert_eq!(
+            (
+                result.endpoints[0].called_at,
+                result.endpoints[0].by.as_deref()
+            ),
+            (None, None)
+        );
+        assert_eq!(result.endpoints[1].called_at, Some(2.0));
+    }
+
+    #[test]
+    fn the_first_account_that_is_not_an_admin_signs_in() {
+        let key = crate::truth::api_load(
+            r#"{"url":"http://127.0.0.1:8200/","endpoints":[],"accounts":[
+                {"user":"root","password":"a","role":"admin"},
+                {"user":"demo@example.test","password":"demo-pass","role":"user"},
+                {"user":"editor","password":"c","role":"editor"}]}"#,
+        )
+        .expect("answer key");
+        assert_eq!(
+            sign_in_account(&key).map(|account| account.user),
+            Some("demo@example.test".to_owned())
+        );
+        let admins = crate::truth::api_load(
+            r#"{"url":"http://127.0.0.1:8200/","endpoints":[],"accounts":[{"user":"root","password":"a","role":"admin"}]}"#,
+        )
+        .expect("answer key");
+        assert_eq!(
+            sign_in_account(&admins).map(|account| account.user),
+            Some("root".to_owned())
+        );
     }
 
     #[test]

@@ -74,6 +74,8 @@ struct Scan {
     /// The most the app's footprint was while the scan ran, in kilobytes. An API
     /// scan samples it; a Red Team run does not.
     peak_footprint_kb: u64,
+    /// How the test instance signed in before an API scan. A Red Team run does not.
+    session: apiscan::Session,
 }
 
 fn main() {
@@ -266,6 +268,7 @@ fn scan(
         findings,
         stderr: app.stderr(),
         peak_footprint_kb: 0,
+        session: apiscan::Session::Anon,
     })
 }
 
