@@ -18,10 +18,18 @@ impl Transport for Verified {
                 request.body.clone(),
             );
             let outcome = send_verified(&spec, TIMEOUT).await;
+            // One pair per header, so a server that sets two cookies has two.
+            let set_cookies = outcome
+                .headers
+                .iter()
+                .filter(|(name, _)| name == "set-cookie")
+                .map(|(_, value)| value.clone())
+                .collect();
             Reply {
                 status: outcome.status,
                 body: outcome.body,
                 error: outcome.error,
+                set_cookies,
             }
         })
     }
@@ -69,7 +77,7 @@ mod tests {
             }
             socket
                 .write_all(
-                    b"HTTP/1.1 201 Created\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"a\":1}",
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 7\r\nSet-Cookie: sid=abc; Path=/\r\nSet-Cookie: theme=; Max-Age=0\r\nConnection: close\r\n\r\n{\"a\":1}",
                 )
                 .await
                 .expect("answers");
@@ -93,6 +101,8 @@ mod tests {
         }
         // The client writes the Host header itself.
         assert!(!received.contains("another.example"), "{received}");
+        // Every cookie the server set comes back, one per `Set-Cookie` header.
+        assert_eq!(reply.set_cookies, ["sid=abc; Path=/", "theme=; Max-Age=0"]);
     }
 
     #[tokio::test]

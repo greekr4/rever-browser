@@ -1,10 +1,12 @@
 //! scan-bench: the Red Team workbench. It runs the app's scan against a fixture with
 //! planted weaknesses and scores what the scan found, so a change to the scan gets a
-//! before and an after.
+//! before and an after. `api` does the same for an API scan of a copy with an answer
+//! key ([`apiscan`]).
 //!
 //!   cargo run -p scan-bench -- list
 //!   cargo run -p scan-bench -- run <target> [--intensity redteam|probe|readonly] [--pages N]
 //!                                       [--label NAME] [--fake] [--app PATH]
+//!   cargo run -p scan-bench -- api <site> [--pages N] [--no-explore] [--app PATH]
 //!
 //! The model is whatever the `claude` CLI resolves where the bench is started; the
 //! result records the one the sessions ran on.
@@ -13,9 +15,19 @@
 //! prompt at once: the plumbing only, no tokens. One run writes `target/sb/<label>/`
 //! (`result.json` and the app's log) and reads the session logs the CLI wrote under
 //! `~/.claude/projects`.
+//!
+//! `export` is the step after a scan of a copy: it turns the scan result into the CLI
+//! client and the MCP server and calls every endpoint of the answer key through both.
+//!
+//! The bench is built in the checkout it reads (`bin/revb.mjs`, `truth/`, the
+//! fixtures). One built elsewhere, as the E2E program's is, is told where the
+//! checkout is with `REVER_BENCH_ROOT`.
 
+mod apiscan;
+mod export;
 mod fake;
 mod logs;
+mod mcp_client;
 mod truth;
 
 use std::fs;
@@ -30,7 +42,14 @@ use serde_json::{Value, json};
 use truth::Truth;
 
 const USAGE: &str = "usage: scan-bench list | run <target> [--intensity redteam|probe|readonly] \
-                     [--pages N] [--label NAME] [--fake] [--app PATH] [--timeout SECS]";
+                     [--pages N] [--label NAME] [--fake] [--app PATH] [--timeout SECS] \
+                     | api <site> [flags] | export <run folder> [...] | \
+                     export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL] | \
+                     rescore <run folder> [--key <ground-truth.json>]";
+const USAGE_API: &str = "usage: scan-bench api <site> [--pages N] [--no-explore] [--sign-in] [--price IN,CACHE_READ,OUT] \
+                                        [--app PATH] [--build SHA] [--timeout SECS]";
+const USAGE_EXPORT: &str =
+    "usage: scan-bench export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]";
 
 struct Options {
     target: String,
@@ -52,6 +71,11 @@ struct Scan {
     findings: Vec<Value>,
     /// Every line the app printed on stderr.
     stderr: String,
+    /// The most the app's footprint was while the scan ran, in kilobytes. An API
+    /// scan samples it; a Red Team run does not.
+    peak_footprint_kb: u64,
+    /// How the test instance signed in before an API scan. A Red Team run does not.
+    session: apiscan::Session,
 }
 
 fn main() {
@@ -65,6 +89,13 @@ fn main() {
             Ok(())
         }
         Some("run") => options(&args[1..]).and_then(|options| run(&options, &root)),
+        Some("api") => apiscan::api_options(&args[1..], &root)
+            .and_then(|options| apiscan::run(&options, &root)),
+        Some("export") => {
+            export::options(&args[1..]).and_then(|options| export::run(&options, &root))
+        }
+        Some("export-score") => apiscan::export_score(&args[1..]),
+        Some("rescore") => apiscan::rescore(&args[1..]),
         _ => Err(USAGE.to_owned()),
     };
     if let Err(error) = result {
@@ -73,12 +104,19 @@ fn main() {
     }
 }
 
+/// The checkout this crate is part of. `REVER_BENCH_ROOT` names it for a binary that
+/// was built in another one.
 fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap_or(Path::new("."))
-        .to_path_buf()
+    std::env::var("REVER_BENCH_ROOT").map_or_else(
+        |_| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .unwrap_or(Path::new("."))
+                .to_path_buf()
+        },
+        PathBuf::from,
+    )
 }
 
 fn options(args: &[String]) -> Result<Options, String> {
@@ -149,7 +187,7 @@ fn run(options: &Options, root: &Path) -> Result<(), String> {
         ));
     }
 
-    let server = Server::start(&truth, root)?;
+    let server = Server::start(&truth.url, truth.server.as_deref(), root)?;
     let scanned =
         App::launch(options, &out_dir, root, &truth.url, &user_data).and_then(|mut app| {
             let scanned = scan(options, root, &truth.url, &user_data, &mut app);
@@ -229,6 +267,8 @@ fn scan(
         end_secs,
         findings,
         stderr: app.stderr(),
+        peak_footprint_kb: 0,
+        session: apiscan::Session::Anon,
     })
 }
 
@@ -413,11 +453,12 @@ fn session_stats(logs_dir: &Path) -> Vec<logs::SessionStat> {
 /// directory's path under `~/.claude/projects`, with every `/` a `-`.
 fn logs_dir(user_data: &Path) -> PathBuf {
     let scratch = user_data.join("agent-scratch");
-    // The CLI names the folder after the real path (`/tmp` is `/private/tmp` on macOS).
+    // The CLI names the folder after the real path (`/tmp` is `/private/tmp` on macOS),
+    // with a dash for every slash and every dot.
     let real = std::fs::canonicalize(&scratch).unwrap_or(scratch);
     PathBuf::from(std::env::var("HOME").unwrap_or_default())
         .join(".claude/projects")
-        .join(real.display().to_string().replace('/', "-"))
+        .join(real.display().to_string().replace(['/', '.'], "-"))
 }
 
 fn git_head() -> String {
@@ -454,9 +495,8 @@ fn revb(root: &Path, user_data: &Path, tool: &str, args: &Value) -> Result<Strin
 struct Server(Option<Child>);
 
 impl Server {
-    fn start(truth: &Truth, root: &Path) -> Result<Self, String> {
-        let Some((command, authority)) = truth.server.as_deref().zip(truth::host_port(&truth.url))
-        else {
+    fn start(url: &str, command: Option<&str>, root: &Path) -> Result<Self, String> {
+        let Some((command, authority)) = command.zip(truth::host_port(url)) else {
             return Ok(Self(None));
         };
         if listening(authority) {
@@ -544,12 +584,29 @@ impl App {
                 .env("REVER_CLAUDE_CLI", &script)
                 .env("SCAN_BENCH_ORIGIN", origin);
         }
-        let mut child = command.spawn().map_err(|error| {
-            format!(
-                "{}: {error} (build it with: cargo build -p rever)",
-                options.app.display()
-            )
-        })?;
+        Self::spawn(command)
+    }
+
+    /// The app of `app`, on the page `url` and the data folder `user_data`, so the
+    /// user's own app is never touched.
+    fn start(app: &Path, root: &Path, url: &str, user_data: &Path) -> Result<Self, String> {
+        let mut command = Command::new(app);
+        command
+            .arg(url)
+            .current_dir(root)
+            .env("REVER_USER_DATA_DIR", user_data)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        Self::spawn(command)
+    }
+
+    /// The process behind `command`, with its stderr read line by line.
+    fn spawn(mut command: Command) -> Result<Self, String> {
+        let app = command.get_program().to_string_lossy().into_owned();
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("{app}: {error} (build it with: cargo build -p rever)",))?;
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let lines = stderr.clone();
         let pipe = child
@@ -565,6 +622,11 @@ impl App {
             }
         });
         Ok(Self { child, stderr })
+    }
+
+    /// Its process id.
+    fn id(&self) -> u32 {
+        self.child.id()
     }
 
     /// Every stderr line so far, joined.
@@ -701,6 +763,21 @@ mod tests {
             Some(("done findings=2 warnings=1".to_owned(), 91.0))
         );
         drop(ended);
+    }
+
+    #[test]
+    fn the_cli_folder_name_has_a_dash_for_every_slash_and_dot_of_the_scratch_path() {
+        let label = format!("logs.dotted-{}", std::process::id());
+        let run = scratch_root().join(&label).join("ud");
+        fs::create_dir_all(run.join("agent-scratch")).expect("a scratch folder");
+        // The CLI names the folder after the real path: on macOS `/tmp` is `/private/tmp`.
+        let real = fs::canonicalize(run.join("agent-scratch")).expect("the real path");
+        let dir = logs_dir(&run);
+        let _ = fs::remove_dir_all(scratch_root().join(&label));
+        assert_eq!(
+            dir.file_name().unwrap().to_string_lossy(),
+            real.display().to_string().replace(['/', '.'], "-")
+        );
     }
 
     #[test]

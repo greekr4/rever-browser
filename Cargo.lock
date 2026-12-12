@@ -7717,6 +7717,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "scan-sites"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
