@@ -390,6 +390,8 @@ pub struct CapturedRequest {
     pub request_id: String,
     /// What the page used the request for: `XHR`, `Fetch`, `Document`, `Image`, …
     pub resource_type: String,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(super) script: Option<(u64, String)>,
     /// The request body as it was sent, for the names of its parameters.
     pub body: Option<String>,
     /// The captured response's `Access-Control-Allow-Origin`, when it returned
@@ -433,6 +435,8 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
             status: request.status,
             request_id: request.request_id.clone(),
             resource_type: request.resource_type.clone(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            script: super::source::script(request),
             body: request.request_post_data.clone(),
             response_acao: request.response_headers.as_ref().and_then(|headers| {
                 headers
