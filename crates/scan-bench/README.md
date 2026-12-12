@@ -16,7 +16,7 @@ when the binary was built in another one.
 
 ## API scan: a copy and its answer key
 
-    REVER_SCAN_MODEL=glm-5.4[1m] scan-bench api <site> [--pages N] [--no-explore] [--sign-in]
+    REVER_SCAN_MODEL=glm-5.4[1m] scan-bench api <site> [--pages N] [--no-explore] [--sign-in] [--price IN,CACHE_READ,OUT]
         [--instance N] [--app PATH] [--build SHA] [--timeout SECS]
 
 `<site>` is a folder of `test-fixtures/api-scan-sites` that holds a
@@ -97,7 +97,7 @@ it opened.
 `~/.rever-e2e/scoreboard.jsonl` holds one line a run:
 
 ```json
-{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","session":"anon","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"turns":61,"model_wait_secs":412,"tool_secs":38,"api_errors":7,"counts":true,"export":{"cli":"3/4","mcp":"4/4"}}
+{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","session":"anon","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"tokens_per_found":13693,"cost_usd":null,"turns":61,"model_wait_secs":412,"tool_secs":38,"api_errors":7,"counts":true,"export":{"cli":"3/4","mcp":"4/4"}}
 ```
 
 - `tokens`: what the sessions spent (input, cache reads and output, from the CLI's
@@ -115,6 +115,11 @@ it opened.
   sessions, the seconds they waited for the model's answers and for the tools'
   results, and the times the model's API refused an answer (the CLI's own retries).
   A long scan on an idle machine is a model that answered late.
+- `tokens_per_found`: the tokens one found endpoint cost. `None` when nothing was
+  found.
+- `cost_usd`: what the tokens come to at the price the run named with
+  `--price IN,CACHE_READ,OUT` (dollars per million tokens). `None` without one: the
+  CLI's own estimate says its basis is unknown for GLM.
 - `counts`: whether the row counts toward what the scans find. It is `false` for a
   run that did not end on its own or whose sessions did not run on GLM (`model_verified`).
 
