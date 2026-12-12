@@ -13,9 +13,9 @@ use rever_cli_spec::cli_spec::{Record, describe_cli};
 use rmcp::transport::stdio;
 
 use crate::bundle::{ApiBundle, LoadError};
-use crate::call::{Credentials, Runner};
+use crate::call::{Credentials, KeptSignIn, Runner, Transport};
 use crate::capture::Capture;
-use crate::folder::{Export, default_root};
+use crate::folder::{Export, SIGN_IN_JSON, default_root};
 use crate::mcp::{self, ApiServer};
 use crate::send::Verified;
 
@@ -174,7 +174,7 @@ fn execute(command: Command, version: &str) -> i32 {
             flags,
         } => {
             let runner = match open(&bundle) {
-                Ok((bundle, credentials)) => Runner::new(bundle, credentials, Arc::new(Verified)),
+                Ok(opened) => opened.runner(Arc::new(Verified)),
                 Err(error) => return print(failed(format!("rever api: {error}"))),
             };
             print(runtime.block_on(call(runner, &command, &flags)))
@@ -277,11 +277,11 @@ fn serve(runtime: &tokio::runtime::Runtime, bundle: &Path, version: &str) -> i32
             ..Output::default()
         });
     }
-    let (bundle, credentials) = match open(bundle) {
-        Ok(opened) => opened,
+    let server = match open(bundle) {
+        Ok(opened) => opened.server(Arc::new(Verified)),
         Err(error) => return print(failed(format!("rever mcp: {error}"))),
-    };
-    let server = ApiServer::new(bundle, credentials, Arc::new(Verified)).with_version(version);
+    }
+    .with_version(version);
     match runtime.block_on(mcp::serve(server, stdio())) {
         Ok(_) => 0,
         Err(error) if error.closed_before_start() => 0,
@@ -289,9 +289,29 @@ fn serve(runtime: &tokio::runtime::Runtime, bundle: &Path, version: &str) -> i32
     }
 }
 
+/// A bundle file opened for its runners: the bundle, the sign-in it names, and the
+/// sign-in an earlier sign-in call kept beside it.
+pub(crate) struct Opened {
+    bundle: ApiBundle,
+    credentials: Credentials,
+    kept: Option<Arc<KeptSignIn>>,
+}
+
+impl Opened {
+    /// The runner of one command of the bundle over `transport`.
+    pub(crate) fn runner(self, transport: Arc<dyn Transport>) -> Runner {
+        Runner::new(self.bundle, self.credentials, transport).keeping_sign_in(self.kept)
+    }
+
+    /// The MCP server of the bundle over `transport`.
+    pub(crate) fn server(self, transport: Arc<dyn Transport>) -> ApiServer {
+        ApiServer::with_runner(self.runner(transport))
+    }
+}
+
 /// The bundle file at `path` and the sign-in it names. A sign-in file is named
 /// relative to the bundle, so it sits in its folder.
-pub(crate) fn open(path: &Path) -> Result<(ApiBundle, Credentials), LoadError> {
+pub(crate) fn open(path: &Path) -> Result<Opened, LoadError> {
     let bundle = ApiBundle::load(path)?;
     let dir = path
         .parent()
@@ -299,7 +319,16 @@ pub(crate) fn open(path: &Path) -> Result<(ApiBundle, Credentials), LoadError> {
         .unwrap_or(Path::new("."));
     let credentials =
         Credentials::load(&bundle.auth, dir, |variable| std::env::var(variable).ok())?;
-    Ok((bundle, credentials))
+    // A bundle that knows its sign-in call starts with the token an earlier call kept.
+    let kept = bundle
+        .sign_in
+        .as_ref()
+        .map(|_| Arc::new(KeptSignIn::read(dir.join(SIGN_IN_JSON))));
+    Ok(Opened {
+        bundle,
+        credentials,
+        kept,
+    })
 }
 
 /// `rever api call` of one command. 0 when the site answered, 1 when it did not.
@@ -336,10 +365,13 @@ fn print(output: Output) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use rstest::rstest;
+    use serde_json::{Value, json};
 
     use super::*;
-    use crate::test_support::{Fake, bundle as fixture, ok};
+    use crate::test_support::{Fake, Scratch, bundle as fixture, flags, ok};
 
     fn call_of(command: &str, flags: &[(&str, &str)]) -> Command {
         Command::Call {
@@ -497,9 +529,64 @@ mod tests {
         );
     }
 
+    /// The fixture with `post-api-items` as the call that signs in, as a file in `dir`.
+    fn bundle_with_a_sign_in(dir: &Path) -> PathBuf {
+        let mut value: Value = serde_json::from_str(crate::test_support::BUNDLE).expect("JSON");
+        value["signIn"] = json!({ "command": "post-api-items" });
+        let path = dir.join("api.json");
+        fs::write(&path, value.to_string()).expect("writes the bundle");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sign_in_kept_beside_the_bundle_is_read_at_start() {
+        let scratch = Scratch::new("open-kept");
+        let bundle = bundle_with_a_sign_in(scratch.path());
+        let kept = scratch.path().join(SIGN_IN_JSON);
+        crate::folder::write_private(&kept, r#"{"headers":{"authorization":"Bearer kept"}}"#)
+            .expect("writes the kept sign-in");
+
+        let opened = open(&bundle).expect("opens");
+        let read = opened.bundle.endpoints[0].clone();
+        let runner = opened.runner(Arc::new(Fake::default()));
+        let request = runner.plan(&read, &flags(&[("id0", "7")])).expect("plans");
+
+        assert_eq!(
+            request
+                .headers
+                .iter()
+                .find(|(name, _)| name == "authorization"),
+            Some(&("authorization".to_owned(), "Bearer kept".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_kept_sign_in_of_a_bundle_without_a_sign_in_call_is_not_read() {
+        let scratch = Scratch::new("open-unkept");
+        let bundle = scratch.path().join("api.json");
+        fs::write(&bundle, crate::test_support::BUNDLE).expect("writes the bundle");
+        let kept = scratch.path().join(SIGN_IN_JSON);
+        fs::write(&kept, r#"{"headers":{"authorization":"Bearer kept"}}"#).expect("writes");
+
+        let opened = open(&bundle).expect("opens");
+        let read = opened.bundle.endpoints[0].clone();
+        let runner = opened.runner(Arc::new(Fake::default()));
+        let request = runner.plan(&read, &flags(&[("id0", "7")])).expect("plans");
+
+        assert!(
+            !request
+                .headers
+                .iter()
+                .any(|(name, _)| name == "authorization")
+        );
+    }
+
     #[test]
     fn a_bundle_that_is_not_there_is_named() {
-        let error = open(Path::new("/no/such/api.json")).expect_err("no file");
+        let Err(error) = open(Path::new("/no/such/api.json")) else {
+            panic!("the file is not there");
+        };
         assert_eq!(error.path, PathBuf::from("/no/such/api.json"));
     }
 
