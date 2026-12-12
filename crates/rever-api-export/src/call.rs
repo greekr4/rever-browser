@@ -118,6 +118,8 @@ pub struct Runner {
 pub struct KeptSignIn {
     kept: Mutex<Kept>,
     file: Option<PathBuf>,
+    /// The origin the kept sign-in is for, written into the file with it.
+    origin: Option<String>,
 }
 
 /// What a runner keeps of a site's answers.
@@ -136,14 +138,21 @@ impl KeptSignIn {
         Self {
             kept: Mutex::new(Kept::default()),
             file,
+            origin: None,
         }
     }
 
-    /// A keeper that holds what an earlier run wrote into `file`. A file that is
-    /// not there, that others can read or that does not read keeps nothing.
-    pub fn read(file: PathBuf) -> Self {
+    /// A keeper for the site at `origin` that holds what an earlier run wrote into
+    /// `file`. A file that is not there, that others can read, that does not read or
+    /// that was kept for another origin keeps nothing.
+    pub fn read(file: PathBuf, origin: &str) -> Self {
         let kept = read_sign_in_file(&file)
             .ok()
+            .filter(|kept| {
+                kept.origin
+                    .as_deref()
+                    .is_some_and(|made| same_origin(made, origin))
+            })
             .map(|file| Kept {
                 headers: (!file.headers.is_empty()).then_some(file.headers),
                 cookies: file.cookies,
@@ -152,6 +161,7 @@ impl KeptSignIn {
         Self {
             kept: Mutex::new(kept),
             file: Some(file),
+            origin: Some(origin.to_owned()),
         }
     }
 
@@ -196,6 +206,7 @@ impl KeptSignIn {
         let text = format!(
             "{}\n",
             serde_json::to_string_pretty(&SignInFile {
+                origin: self.origin.clone(),
                 headers: kept.headers.clone().unwrap_or_default(),
                 cookies: kept.cookies.clone(),
             })
@@ -495,10 +506,13 @@ pub fn flags(arguments: &Map<String, Value>) -> Result<Record<String>, CallError
 
 impl Credentials {
     /// Reads the sign-in the bundle's `auth` names. `dir` is the bundle's folder,
-    /// where `auth.file` lives. `env` is the environment, which a test can hand in.
+    /// where `auth.file` lives, and `origin` the bundle's origin: a file made for
+    /// another scheme, host or port is refused. `env` is the environment, which a
+    /// test can hand in.
     pub fn load(
         auth: &Auth,
         dir: &Path,
+        origin: &str,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, LoadError> {
         Ok(match auth.mode {
@@ -507,6 +521,15 @@ impl Credentials {
             AuthMode::File => {
                 let path = dir.join(auth.file.as_deref().unwrap_or_default());
                 let file = read_sign_in_file(&path)?;
+                let made = file.origin.as_deref().unwrap_or("no origin");
+                if !same_origin(made, origin) {
+                    return Err(LoadError {
+                        path,
+                        message: format!(
+                            "it was made for {made}, not for {origin}. Export the bundle again with your sign-in included"
+                        ),
+                    });
+                }
                 if file.headers.is_empty() {
                     return Err(LoadError {
                         path,
@@ -544,6 +567,9 @@ fn env_sign_in(auth: &Auth, env: impl Fn(&str) -> Option<String>) -> Credentials
 /// writes the same shape after the call that signs in.
 #[derive(Serialize, Deserialize)]
 struct SignInFile {
+    /// The origin the sign-in is for. A file without one is for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
     #[serde(default)]
     headers: Record<String>,
     #[serde(default)]
@@ -792,6 +818,9 @@ mod tests {
 
     use super::*;
     use crate::test_support::{bundle as fixture, flags as values, ok, runner};
+
+    /// The origin of the fixture bundle.
+    const ORIGIN: &str = "https://api.shop.test";
 
     fn failed(error: &str) -> Reply {
         Reply {
@@ -1196,7 +1225,7 @@ mod tests {
             let file = scratch.0.join("sign-in.json");
             let (runner, _) = signed_in(signing_in(BY_NAME), LOGIN_ANSWER);
             let runner =
-                runner.keeping_sign_in(Some(Arc::new(KeptSignIn::in_file(Some(file.clone())))));
+                runner.keeping_sign_in(Some(Arc::new(KeptSignIn::read(file.clone(), ORIGIN))));
             sign_in_then_read(&runner).await;
             let text = std::fs::read_to_string(&file).expect("the file is there");
             let mode = std::fs::metadata(&file)
@@ -1213,11 +1242,38 @@ mod tests {
 
             // The next run of the command line starts with it.
             let (next, site) = signed_in(signing_in(BY_NAME), LOGIN_ANSWER);
-            let next = next.keeping_sign_in(Some(Arc::new(KeptSignIn::read(file))));
+            let next = next.keeping_sign_in(Some(Arc::new(KeptSignIn::read(file, ORIGIN))));
             next.call(&next.bundle().endpoints[0], &values(&[("id0", "7")]))
                 .await
                 .expect("the read answers");
             assert_eq!(authorizations(&site), [Some(format!("Bearer {TOKEN}"))]);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_sign_in_kept_for_another_origin_is_not_sent() {
+            let scratch = Scratch::new();
+            let file = scratch.file(
+                "sign-in.json",
+                r#"{ "origin": "http://api.shop.test", "headers": { "authorization": "Bearer old" },
+                     "cookies": { "sid": "old" } }"#,
+                0o600,
+            );
+            let (next, site) = signed_in(signing_in(BY_NAME), LOGIN_ANSWER);
+            let next = next.keeping_sign_in(Some(Arc::new(KeptSignIn::read(file, ORIGIN))));
+
+            next.call(&next.bundle().endpoints[0], &values(&[("id0", "7")]))
+                .await
+                .expect("the read answers");
+
+            let sent = requests(&site);
+            assert_eq!(
+                (
+                    header(&sent[0], "authorization"),
+                    header(&sent[0], "cookie")
+                ),
+                (None, None)
+            );
         }
 
         /// `Set-Cookie` headers of an answer.
@@ -1943,10 +1999,11 @@ mod tests {
 
         #[tokio::test]
         async fn an_env_sign_in_that_is_not_set_sends_the_call_without_one() {
-            let credentials = Credentials::load(&fixture().auth, Path::new("."), |variable| {
-                (variable == "REVER_API_COOKIE").then(|| "sid=abc".to_owned())
-            })
-            .expect("reads");
+            let credentials =
+                Credentials::load(&fixture().auth, Path::new("."), ORIGIN, |variable| {
+                    (variable == "REVER_API_COOKIE").then(|| "sid=abc".to_owned())
+                })
+                .expect("reads");
             assert_eq!(
                 credentials,
                 Credentials::Missing(["REVER_API_AUTHORIZATION".to_owned()].into())
@@ -1973,10 +2030,11 @@ mod tests {
 
         #[tokio::test]
         async fn an_env_sign_in_is_read_once_at_start() {
-            let credentials = Credentials::load(&fixture().auth, Path::new("."), |variable| {
-                Some(format!("value of {variable}"))
-            })
-            .expect("reads");
+            let credentials =
+                Credentials::load(&fixture().auth, Path::new("."), ORIGIN, |variable| {
+                    Some(format!("value of {variable}"))
+                })
+                .expect("reads");
             assert_eq!(
                 credentials,
                 Credentials::Headers(
@@ -2004,7 +2062,8 @@ mod tests {
                 0o600,
             );
             let credentials =
-                Credentials::load(&file_auth("secrets.json"), &scratch.0, |_| None).expect("reads");
+                Credentials::load(&file_auth("secrets.json"), &scratch.0, ORIGIN, |_| None)
+                    .expect("reads");
             assert_eq!(
                 credentials,
                 Credentials::Headers(
@@ -2019,11 +2078,32 @@ mod tests {
         }
 
         #[cfg(unix)]
+        #[rstest]
+        #[case::another_scheme(r#""origin": "http://api.shop.test","#)]
+        #[case::another_port(r#""origin": "https://api.shop.test:8443","#)]
+        #[case::another_host(r#""origin": "https://shop.test","#)]
+        #[case::no_origin("")]
+        fn a_sign_in_file_made_for_another_origin_is_refused(#[case] origin: &str) {
+            let scratch = Scratch::new();
+            scratch.file(
+                "secrets.json",
+                &format!(r#"{{ {origin} "headers": {{ "cookie": "session=abc" }} }}"#),
+                0o600,
+            );
+            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, ORIGIN, |_| None)
+                .expect_err("refused");
+            assert!(
+                error.to_string().contains("not for https://api.shop.test"),
+                "{error}"
+            );
+        }
+
+        #[cfg(unix)]
         #[test]
         fn a_sign_in_file_that_others_can_read_is_refused() {
             let scratch = Scratch::new();
             let path = scratch.file("secrets.json", r#"{"headers":{"cookie":"a"}}"#, 0o644);
-            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, |_| None)
+            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, ORIGIN, |_| None)
                 .expect_err("refused");
             assert_eq!(
                 error.to_string(),
@@ -2039,7 +2119,7 @@ mod tests {
         fn a_sign_in_file_that_is_not_json_is_refused() {
             let scratch = Scratch::new();
             let path = scratch.file("secrets.json", "cookie=a", 0o600);
-            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, |_| None)
+            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, ORIGIN, |_| None)
                 .expect_err("refused");
             assert!(
                 error
@@ -2051,7 +2131,7 @@ mod tests {
         #[test]
         fn a_sign_in_file_that_is_not_there_says_so() {
             let scratch = Scratch::new();
-            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, |_| None)
+            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, ORIGIN, |_| None)
                 .expect_err("refused");
             assert_eq!(
                 (

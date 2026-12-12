@@ -170,16 +170,22 @@ impl Export {
             fs::write(&path, text).map_err(|error| failed(&path, error))?;
         }
         // Without a sign-in a `secrets.json` already in the folder is the user's and stays.
-        let mut ignored = String::new();
         if let Some(SecretText(text)) = &self.secrets {
             let secrets = self.dir.join(SECRETS_JSON);
             write_private(&secrets, text).map_err(|error| failed(&secrets, error))?;
-            ignored.push_str(SECRETS_JSON);
-            ignored.push('\n');
         }
-        if self.keeps_sign_in {
-            ignored.push_str(SIGN_IN_JSON);
-            ignored.push('\n');
+        // A sign-in file an earlier export or run left in the folder stays out of git
+        // too.
+        let there = |name: &str| fs::symlink_metadata(self.dir.join(name)).is_ok();
+        let mut ignored = String::new();
+        for (name, kept) in [
+            (SECRETS_JSON, self.secrets.is_some()),
+            (SIGN_IN_JSON, self.keeps_sign_in),
+        ] {
+            if kept || there(name) {
+                ignored.push_str(name);
+                ignored.push('\n');
+            }
         }
         if !ignored.is_empty() {
             let ignore = self.dir.join(GITIGNORE);
@@ -206,20 +212,27 @@ impl ExportFiles {
     }
 }
 
-/// Writes `text` to a file only its owner can read. The mode is set before the text
-/// goes in, so a file that was readable by others never holds it.
+/// Writes `text` to a file only its owner can read. The text goes into a new file
+/// of mode 600 beside `path`, which then takes the place of `path`: a link at
+/// `path` is replaced, and the file it points to is never written.
 #[cfg(unix)]
 pub(crate) fn write_private(path: &Path, text: &str) -> io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut file = fs::OpenOptions::new()
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let fresh = path.with_file_name(format!(".{name}.{}.new", std::process::id()));
+    let _ = fs::remove_file(&fresh);
+    let written = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(text.as_bytes())
+        .open(&fresh)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|()| fs::rename(&fresh, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&fresh);
+    }
+    written
 }
 
 #[cfg(not(unix))]
@@ -1097,6 +1110,56 @@ mod tests {
                 "secrets.json\nsign-in.json\n"
             );
         }
+        #[cfg(unix)]
+        #[test]
+        fn a_second_export_without_the_users_sign_in_keeps_both_files_out_of_git() {
+            let scratch = Scratch::new("folder-again");
+            Export::of_bundle(
+                ApiBundle::from_site(&signed_site(), &Record::new()),
+                DAY,
+                scratch.path(),
+                Path::new(REVER),
+                Some(SignIn {
+                    headers: [("cookie".to_owned(), "sid=SECRET".to_owned())]
+                        .into_iter()
+                        .collect(),
+                    captured_at: DAY,
+                }),
+            )
+            .write()
+            .expect("writes");
+
+            signed(scratch.path()).write().expect("writes again");
+
+            assert_eq!(
+                fs::read_to_string(scratch.path().join(FOLDER).join(GITIGNORE)).expect("reads"),
+                "secrets.json\nsign-in.json\n"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_private_file_is_not_written_through_a_link() {
+            let scratch = Scratch::new("folder-link");
+            let elsewhere = scratch.path().join("elsewhere.txt");
+            fs::write(&elsewhere, "kept").expect("writes");
+            let link = scratch.path().join(SECRETS_JSON);
+            std::os::unix::fs::symlink(&elsewhere, &link).expect("links");
+
+            write_private(&link, "secret").expect("writes");
+
+            assert_eq!(
+                (
+                    fs::read_to_string(&elsewhere).expect("reads"),
+                    fs::symlink_metadata(&link)
+                        .expect("is there")
+                        .file_type()
+                        .is_symlink(),
+                    fs::read_to_string(&link).expect("reads"),
+                ),
+                ("kept".to_owned(), false, "secret".to_owned())
+            );
+        }
     }
 
     mod sign_in {
@@ -1161,7 +1224,10 @@ mod tests {
             export.write().expect("writes");
             let bundle = ApiBundle::load(&export.api_json()).expect("loads");
             let credentials =
-                crate::call::Credentials::load(&bundle.auth, &export.dir, |_| None).expect("reads");
+                crate::call::Credentials::load(&bundle.auth, &export.dir, &bundle.base_url, |_| {
+                    None
+                })
+                .expect("reads");
             assert_eq!(
                 credentials,
                 crate::call::Credentials::Headers(

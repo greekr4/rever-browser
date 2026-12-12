@@ -317,13 +317,14 @@ pub(crate) fn open(path: &Path) -> Result<Opened, LoadError> {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let credentials =
-        Credentials::load(&bundle.auth, dir, |variable| std::env::var(variable).ok())?;
+    let credentials = Credentials::load(&bundle.auth, dir, &bundle.base_url, |variable| {
+        std::env::var(variable).ok()
+    })?;
     // A bundle that knows its sign-in call starts with the token an earlier call kept.
     let kept = bundle
         .sign_in
         .as_ref()
-        .map(|_| Arc::new(KeptSignIn::read(dir.join(SIGN_IN_JSON))));
+        .map(|_| Arc::new(KeptSignIn::read(dir.join(SIGN_IN_JSON), &bundle.base_url)));
     Ok(Opened {
         bundle,
         credentials,
@@ -544,8 +545,11 @@ mod tests {
         let scratch = Scratch::new("open-kept");
         let bundle = bundle_with_a_sign_in(scratch.path());
         let kept = scratch.path().join(SIGN_IN_JSON);
-        crate::folder::write_private(&kept, r#"{"headers":{"authorization":"Bearer kept"}}"#)
-            .expect("writes the kept sign-in");
+        crate::folder::write_private(
+            &kept,
+            r#"{"origin":"https://api.shop.test","headers":{"authorization":"Bearer kept"}}"#,
+        )
+        .expect("writes the kept sign-in");
 
         let opened = open(&bundle).expect("opens");
         let read = opened.bundle.endpoints[0].clone();
