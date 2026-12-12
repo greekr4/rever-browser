@@ -36,6 +36,8 @@ mod log;
 mod probes;
 mod prompts;
 mod run_log;
+#[cfg(any(test, feature = "test-hooks"))]
+mod source;
 
 pub(crate) use endpoints::{CapturedRequest, ws_candidates};
 pub(crate) use log::short_loc;
@@ -748,6 +750,8 @@ pub struct ScanRun {
     /// Epoch milliseconds the API scan started at: a page call recorded before it may
     /// be a Red Team sweep's (`scan_report::api_shelf`). 0 for a Red Team scan.
     pub since_ms: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    scripts: std::collections::HashSet<String>,
     pub log: Vec<ScanLine>,
     /// One tile per opened tab: what its worker is doing (the tab grid).
     pub tabs: Vec<ScanTab>,
@@ -855,6 +859,8 @@ impl ScanRun {
             html: String::new(),
             endpoints: Default::default(),
             since_ms: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            scripts: Default::default(),
             log: Vec::new(),
             tabs: Vec::new(),
             started: std::time::Instant::now(),
@@ -1881,6 +1887,8 @@ impl ScanRun {
         if !self.running() {
             return actions;
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.record_scripts(captured);
         // 1. Drain everyone. Events route into `self`, so each drained turn
         // is taken out and put back.
         for turn in std::mem::take(&mut self.pool) {
@@ -3069,6 +3077,8 @@ mod tests {
             status,
             request_id: id.to_owned(),
             resource_type: "XHR".to_owned(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            script: None,
             body: None,
             response_acao: None,
             authorization: None,
@@ -5379,6 +5389,8 @@ mod tests {
             status,
             request_id: id.to_owned(),
             resource_type: "XHR".to_owned(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            script: None,
             body: None,
             response_acao: None,
             authorization: None,

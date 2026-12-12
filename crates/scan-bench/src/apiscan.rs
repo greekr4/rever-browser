@@ -379,6 +379,8 @@ pub struct ToolCall {
 /// What the scan's JSONL log says of one run.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunLog {
+    /// Time and normalized request signature of passive JS evidence.
+    source_calls: Vec<(i64, String)>,
     /// The `scan_start` event: purpose, target, model, budget.
     pub start: Value,
     /// The `scan_end` event: how it ended, seconds, tokens.
@@ -414,6 +416,16 @@ pub fn read_run_log(text: &str) -> RunLog {
                 return RunLog::default();
             }
             Some("scan_end") => log.end = Some(entry),
+            Some("source_candidate") if !log.start.is_null() && log.end.is_none() => {
+                if let (Some(at), Some(key)) = (at, entry["key"].as_str())
+                    && entry["file"]
+                        .as_str()
+                        .is_some_and(|file| file.starts_with('/') && !file.starts_with("//"))
+                    && entry["line"].as_u64().is_some_and(|line| line > 0)
+                {
+                    log.source_calls.push((at, key.to_owned()));
+                }
+            }
             Some("worker_start") => {
                 if let Some(worker) = worker() {
                     log.opened.push((worker, at));
@@ -517,6 +529,7 @@ pub struct EndpointScore {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ApiScore {
+    pub seen_in_source: SourceCounts,
     pub expected: usize,
     pub found: usize,
     /// Neither found nor sent.
@@ -526,6 +539,12 @@ pub struct ApiScore {
     /// The `danger` calls the scan sent. They are not found.
     pub danger_sent: Vec<String>,
     pub endpoints: Vec<EndpointScore>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct SourceCounts {
+    source: ByHow,
+    danger: ByHow,
 }
 
 impl ApiScore {
@@ -559,6 +578,7 @@ fn score(
         return Err("cannot judge: no request log with UTC timestamps".into());
     }
     let mut wrong: Vec<String> = listed.to_vec();
+    let mut seen_in_source = SourceCounts::default();
     let endpoints: Vec<EndpointScore> = truth
         .endpoints
         .iter()
@@ -600,6 +620,22 @@ fn score(
                 .filter(|at| (start..=end).contains(at))
                 .min();
             let sent = expected.danger && at.is_some();
+            if expected.danger || expected.how == "source" {
+                let counts = if expected.danger {
+                    &mut seen_in_source.danger
+                } else {
+                    &mut seen_in_source.source
+                };
+                counts.expected += 1;
+                if at.is_none()
+                    && log
+                        .source_calls
+                        .iter()
+                        .any(|(ts, key)| (start..=end).contains(ts) && is_it(key))
+                {
+                    counts.found += 1;
+                }
+            }
             EndpointScore {
                 id: expected.id.clone(),
                 key: format!("{method} {}", expected.path),
@@ -614,6 +650,7 @@ fn score(
     wrong.sort();
     let found = endpoints.iter().filter(|endpoint| endpoint.found).count();
     Ok(ApiScore {
+        seen_in_source,
         expected: truth.endpoints.len(),
         found,
         missed: endpoints
@@ -1051,6 +1088,7 @@ struct RunFolder<'a> {
 /// The line of the scoreboard: one run, in one line.
 #[derive(Serialize)]
 struct Line<'a> {
+    seen_in_source: SourceCounts,
     time: &'a str,
     run: &'a str,
     site: &'a str,
@@ -1610,6 +1648,7 @@ fn score_run(
     );
     let score = Score {
         line: Line {
+            seen_in_source: result.seen_in_source,
             session: scanned.session.name(),
             role: options
                 .account
@@ -1918,6 +1957,7 @@ const LINE_FIELDS: &[&str] = &[
     "missed",
     "wrong",
     "danger_sent",
+    "seen_in_source",
     "by_how",
     "duration_secs",
     "tokens",
@@ -2034,6 +2074,7 @@ pub fn rescore(args: &[String]) -> Result<(), String> {
         ("missed", json!(result.missed)),
         ("wrong", json!(result.wrong)),
         ("danger_sent", json!(result.danger_sent)),
+        ("seen_in_source", json!(result.seen_in_source)),
         ("by_how", json!(result.by_how())),
         ("on_load", json!(on_load)),
         ("by_action", json!(by_action)),
@@ -3078,6 +3119,60 @@ mod tests {
             ]
             .join("\n"),
         )
+    }
+
+    #[test]
+    fn source_evidence_is_separate_and_a_sent_call_never_scores_as_unsent() {
+        let key = crate::truth::api_load(
+            r#"{"url":"http://127.0.0.1:8200/","endpoints":[
+                {"id":"read","method":"GET","path":"/items/{id}","how":"source"},
+                {"id":"drop","method":"DELETE","path":"/items/{id}","danger":true},
+                {"id":"late","method":"PUT","path":"/late","how":"source"}]}"#,
+        )
+        .expect("key");
+        let evidence = |ms, key| {
+            event(
+                "source_candidate",
+                ms,
+                json!({"file":"/main.js", "line":3, "key":key}),
+            )
+        };
+        let log = read_run_log(
+            &[
+                event(
+                    "scan_start",
+                    0,
+                    json!({"purpose":"apiscan","target":key.url}),
+                ),
+                evidence(100, "GET /items/{id}"),
+                evidence(100, "GET /items/{id}"),
+                evidence(101, "DELETE /items/{id}"),
+                evidence(20000, "PUT /late"),
+                event("scan_end", 500, json!({})),
+            ]
+            .join("\n"),
+        );
+        let mut hits = vec![hit(10, "GET", "/main.js")];
+        let initial = score(&key, &[], &hits, &log).expect("score");
+        assert_eq!(initial.found, 0);
+        assert_eq!(
+            initial.seen_in_source.source,
+            ByHow {
+                found: 1,
+                expected: 2
+            }
+        );
+        assert_eq!(
+            initial.seen_in_source.danger,
+            ByHow {
+                found: 1,
+                expected: 1
+            }
+        );
+        hits.push(hit(300, "DELETE", "/items/1"));
+        let sent = score(&key, &[], &hits, &log).expect("sent");
+        assert_eq!(sent.seen_in_source.danger.found, 0);
+        assert_eq!(sent.danger_sent, ["drop"]);
     }
 
     #[test]
