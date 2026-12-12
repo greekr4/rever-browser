@@ -902,13 +902,24 @@ pub fn api_options(args: &[String], root: &Path) -> Result<ApiOptions, String> {
                     )
                 })?);
             }
-            "--sign-in" => {
+            "--sign-in" | "--sign-in-as" => {
+                if options.account.is_some() {
+                    return Err(format!("{USAGE_API}: choose one sign-in account"));
+                }
                 let key = fs::read_to_string(&options.truth)
                     .map_err(|error| format!("{}: {error}", options.truth.display()))
                     .and_then(|text| crate::truth::api_load(&text))?;
-                let account = sign_in_account(&key).ok_or_else(|| {
+                let account = if flag == "--sign-in-as" {
+                    let role = value()?;
+                    key.accounts
+                        .into_iter()
+                        .find(|account| account.role.as_ref() == Some(role))
+                } else {
+                    sign_in_account(&key)
+                }
+                .ok_or_else(|| {
                     format!(
-                        "{USAGE_API}: --sign-in needs an account in {}",
+                        "{USAGE_API}: no matching account in {}",
                         options.truth.display()
                     )
                 })?;
@@ -1044,9 +1055,11 @@ struct Line<'a> {
     run: &'a str,
     site: &'a str,
     build: &'a str,
-    /// The agent and model the scan's log names.
     /// `anon`, or `user` when the test instance signed in before the scan.
     session: &'static str,
+    /// Role prepared by the harness, independent of what a fresh worker tab saw.
+    role: Option<&'a str>,
+    /// The agent and model the scan's log names.
     model: String,
     /// The model that answered the scan's sessions, from the CLI's logs.
     session_model: String,
@@ -1598,6 +1611,10 @@ fn score_run(
     let score = Score {
         line: Line {
             session: scanned.session.name(),
+            role: options
+                .account
+                .as_ref()
+                .and_then(|account| account.role.as_deref()),
             time: &time,
             run: run.name,
             site: run.site,
@@ -1886,6 +1903,7 @@ const LINE_FIELDS: &[&str] = &[
     "site",
     "build",
     "session",
+    "role",
     "model",
     "session_model",
     "model_verified",
@@ -2417,6 +2435,33 @@ mod tests {
     fn the_answer_key_folder_names_the_run() {
         assert_eq!(site_name(Path::new("/a/shop/ground-truth.json")), "shop");
         assert_eq!(site_name(Path::new("/a/harness-8120.json")), "harness-8120");
+    }
+
+    #[test]
+    fn explicit_sign_in_role_requires_an_exact_account_and_is_recorded() {
+        let scratch = Scratch::new("roles");
+        let path = scratch.0.join("key.json");
+        fs::write(
+            &path,
+            r#"{"url":"http://127.0.0.1:8200/","endpoints":[],"accounts":[
+            {"user":"reader","password":"a","role":"user"},
+            {"user":"moderator","password":"b","role":"admin"}]}"#,
+        )
+        .expect("key");
+        let choose = |role: &str| {
+            api_options(
+                &[
+                    path.display().to_string(),
+                    "--sign-in-as".into(),
+                    role.into(),
+                ],
+                &scratch.0,
+            )
+        };
+        let account = choose("admin").expect("role").account.expect("account");
+        assert_eq!(account.role.as_deref(), Some("admin"));
+        assert!(choose("editor").is_err());
+        assert!(LINE_FIELDS.contains(&"role"));
     }
 
     #[test]
