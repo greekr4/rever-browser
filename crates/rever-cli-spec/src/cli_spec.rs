@@ -1316,6 +1316,32 @@ fn shell_variable(name: &str) -> String {
     }
 }
 
+/// `path` for the inside of the double-quoted URL of a curl line: each `{name}` as
+/// the shell variable of its name (see [`shell_variable`]), in braces when a letter,
+/// a digit or `_` follows, and the rest as text. The variable is made from the name
+/// before anything is escaped, so no text of a capture becomes an expansion.
+fn curl_path(path: &str) -> String {
+    let path = encode_controls(path);
+    let mut quoted = String::with_capacity(path.len());
+    let mut rest = 0;
+    for captures in PLACEHOLDER_RE.captures_iter(&path) {
+        let (Some(whole), Some(name)) = (captures.get(0), captures.get(1)) else {
+            continue;
+        };
+        quoted.push_str(&double_quote_safe(&path[rest..whole.start()]));
+        let variable = shell_variable(name.as_str());
+        let joined =
+            path[whole.end()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        match joined {
+            true => quoted.push_str(&format!("${{{variable}}}")),
+            false => quoted.push_str(&format!("${variable}")),
+        }
+        rest = whole.end();
+    }
+    quoted.push_str(&double_quote_safe(&path[rest..]));
+    quoted
+}
+
 /// `path` with each control character percent-encoded, as a URL holds it: a line
 /// break stays inside the quoted URL of its curl line.
 fn encode_controls(path: &str) -> String {
@@ -1380,10 +1406,7 @@ pub fn export_curl(data: &CliData) -> String {
         .iter()
         .filter(|command| is_http_method(&command.method))
     {
-        // "$$" is a literal dollar sign in the replacement syntax. The rest of the
-        // path is text in the double-quoted URL.
-        let path = double_quote_safe(&encode_controls(&command.path));
-        let path = PLACEHOLDER_RE.replace_all(&path, "$$${1}");
+        let path = curl_path(&command.path);
         let query = form_pairs(&command.query);
         let question = if query.is_empty() { "" } else { "?" };
         let url = format!("$BASE{path}{question}{query}");
@@ -2324,6 +2347,54 @@ mod tests {
         let script = export_curl(&data);
         assert!(!script.contains(";id"), "{script}");
         assert!(script.contains(r#"-X GET "$BASE/api/y""#), "{script}");
+    }
+
+    #[test]
+    fn curl_names_a_path_flag_by_a_shell_variable_and_runs_nothing_of_its_name() {
+        let data = CliData {
+            commands: vec![
+                command("get-a", "GET", "/a/{(touch pwned-paren)}/x"),
+                command("get-b", "GET", "/b/{`touch pwned-tick`}"),
+                command("get-c", "GET", "/c/{a;touch pwned-semi}"),
+                command("get-d", "GET", "/d/{(id)}"),
+                command("get-e", "GET", "/e/{id}x/{id0}"),
+            ],
+            ..shop()
+        };
+        let script = export_curl(&data);
+        for url in [
+            r#""$BASE/a/$_touch_pwned_paren_/x""#,
+            r#""$BASE/b/$_touch_pwned_tick_""#,
+            r#""$BASE/c/$a_touch_pwned_semi""#,
+            r#""$BASE/d/$_id_""#,
+            r#""$BASE/e/${id}x/$id0""#,
+        ] {
+            assert!(script.contains(url), "{url} is missing in:\n{script}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("rever-cli-spec-curl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("makes the folder");
+        std::fs::write(dir.join("api.curl.sh"), &script).expect("writes");
+        // A `curl` of the shell's own stands in for the real one: nothing is sent.
+        let ran = std::process::Command::new("sh")
+            .args(["-c", "curl() { :; }; . ./api.curl.sh"])
+            .current_dir(&dir)
+            .status()
+            .expect("sh runs");
+        let made: Vec<String> = std::fs::read_dir(&dir)
+            .expect("reads the folder")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ran.success(), "{script}");
+        assert_eq!(made, ["api.curl.sh"], "{script}");
     }
 
     #[test]
