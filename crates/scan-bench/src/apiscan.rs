@@ -28,8 +28,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    App, Scan, Server, USAGE_API, USAGE_EXPORT, git_head, grouped, logs, logs_dir, revb,
-    session_stats,
+    App, Scan, Server, USAGE_API, USAGE_EXPORT, git_head, grouped, logs, revb, session_stats,
 };
 
 const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
@@ -1219,6 +1218,13 @@ fn scan(
     }
     // The first page is still loading when the endpoint appears.
     std::thread::sleep(Duration::from_secs(3));
+    if !app
+        .stderr()
+        .lines()
+        .any(|line| line == format!("[scan-bench] Codex {CODEX_MODEL}"))
+    {
+        return Err("the test build did not confirm its Codex scan hook".into());
+    }
     let session = match &options.account {
         Some(account) => sign_in(root, user_data, account),
         None => Session::Anon,
@@ -1573,17 +1579,13 @@ fn score_run(
     let model = log.start["model"].as_str().unwrap_or_default().to_owned();
     // The Codex worker writes only metering data in this instance's scratch folder.
     let codex = model.starts_with("Codex ");
-    let sessions = if codex {
-        session_stats(&run.data.join("agent-scratch"))
-    } else {
-        session_stats(&logs_dir(run.data))
-    };
+    let sessions = session_stats(&run.data.join("agent-scratch"));
     let session_model = sessions
         .iter()
         .find(|stat| !stat.model.is_empty())
         .map_or(String::new(), |stat| stat.model.clone());
     let model_verified =
-        is_glm(&model, &session_model) || verified_codex(&model, log.explored, &sessions);
+        log.opened.len() == log.explored && verified_codex(&model, log.explored, &sessions);
     let of_end = |name: &str| {
         log.end
             .as_ref()
@@ -1599,8 +1601,8 @@ fn score_run(
     // The CLI's logs carry the input side too. With no session, the scan's own count stands in.
     let cost = Cost::of(&sessions);
     let wait = Wait::of(&sessions);
-    let tokens = if sessions.is_empty() {
-        of_end("tokens")
+    let tokens = if !model_verified {
+        of_end("tokens").max(cost.total)
     } else {
         cost.total
     };
@@ -1644,7 +1646,7 @@ fn score_run(
             claims_made: log.claims,
             claims_refused: log.refused,
             peak_footprint_mb: scanned.peak_footprint_kb.div_ceil(1024),
-            tokens_per_found: cost.per_found(found),
+            tokens_per_found: (found > 0).then(|| tokens / found as u64),
             cost_usd: options.price.map(|price| price.of(&cost)),
             turns: wait.turns,
             model_wait_secs: wait.model_secs.round() as u64,
@@ -1780,15 +1782,12 @@ fn verified_codex(model: &str, workers: usize, sessions: &[logs::SessionStat]) -
     model.strip_prefix("Codex ") == Some(CODEX_MODEL)
         && workers > 0
         && sessions.len() == workers
-        && sessions
-            .iter()
-            .all(|s| s.model == CODEX_MODEL && s.output_tokens > 0)
-}
-
-/// Whether the scan's log names the GLM agent and a `glm` model answered. A scan
-/// without model workers names no agent and is not on GLM either.
-fn is_glm(model: &str, session_model: &str) -> bool {
-    model.starts_with("Glm") && session_model.starts_with("glm")
+        && sessions.iter().all(|s| {
+            s.model == CODEX_MODEL
+                && s.turns > 0
+                && s.output_tokens > 0
+                && (s.fresh_input_tokens > 0 || s.cache_read_tokens > 0)
+        })
 }
 
 fn yes_no(yes: bool) -> &'static str {
@@ -1801,11 +1800,10 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", options.truth.display()))?;
     let truth = crate::truth::api_load(&text)?;
     crate::truth::api_check(&truth)?;
-    if std::env::var("REVER_TEST_SCAN_MODEL")
-        .ok()
-        .is_none_or(|model| model.trim().is_empty())
-    {
-        return Err("REVER_TEST_SCAN_MODEL names the model a test instance scans with".to_owned());
+    if std::env::var("REVER_TEST_SCAN_MODEL").as_deref() != Ok(CODEX_MODEL) {
+        return Err(format!(
+            "API scans require REVER_TEST_SCAN_MODEL={CODEX_MODEL}"
+        ));
     }
     let site = site_name(&options.truth);
     let e2e = e2e_root();
@@ -2652,6 +2650,7 @@ mod tests {
         let stat = logs::SessionStat {
             model: "gpt-6.3-astra".into(),
             turns: 1,
+            fresh_input_tokens: 7,
             output_tokens: 5,
             ..Default::default()
         };
@@ -2662,14 +2661,25 @@ mod tests {
         assert!(!verified_codex("ClaudeCode gpt-6.3-astra", 1, sessions));
         assert!(!verified_codex("Codex gpt-other", 1, sessions));
         assert!(!verified_codex(model, 1, &[logs::SessionStat::default()]));
-    }
-
-    #[test]
-    fn a_run_counts_as_glm_only_when_the_log_and_the_sessions_say_so() {
-        assert!(is_glm("Glm glm-5.4[1m]", "glm-5.4"));
-        assert!(!is_glm("Glm glm-5.4[1m]", "claude-opus-5-5"));
-        assert!(!is_glm("ClaudeCode default", "glm-5.4"));
-        assert!(!is_glm("none", ""));
+        assert!(!verified_codex(
+            model,
+            1,
+            &[logs::SessionStat {
+                fresh_input_tokens: 0,
+                ..stat.clone()
+            }]
+        ));
+        assert!(!verified_codex(
+            model,
+            2,
+            &[
+                stat.clone(),
+                logs::SessionStat {
+                    output_tokens: 0,
+                    ..stat
+                }
+            ]
+        ));
     }
 
     #[test]

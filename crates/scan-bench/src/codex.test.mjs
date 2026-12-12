@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { callArgs, allowed, usage } from "./codex.mjs";
+import { callArgs, allowed, usage, verified } from "./codex.mjs";
+
+test("only_the_requested_codex_provider_model_and_effort_can_start", () => {
+  const good = {modelProvider: "openai", model: "gpt-6.3-astra", reasoningEffort: "low"};
+  assert.equal(verified(good), true);
+  for (const field of Object.keys(good)) assert.equal(verified({...good, [field]: "other"}), false);
+});
 
 const origin = "http://127.0.0.1:1234";
 test("only_same_tab_and_origin_are_accepted", () => {

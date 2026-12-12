@@ -258,10 +258,17 @@ fn test_scan_model_gated(
 /// It names the default agent and model of the scan dialog and nothing else: no
 /// fence and no cap reads it.
 pub fn test_scan_model_from_env() -> Option<(rever_ui_state::constants::AcpAgentId, String)> {
-    test_scan_model_gated(
+    let selected = test_scan_model_gated(
         TEST_HOOKS,
         std::env::var("REVER_TEST_SCAN_MODEL").ok().as_deref(),
-    )
+    );
+    if let Some((rever_ui_state::constants::AcpAgentId::Codex, model)) = &selected
+        && std::env::var_os("REVER_BENCH_ORIGIN").is_some()
+        && std::env::var_os("REVER_CLAUDE_CLI").is_some()
+    {
+        eprintln!("[scan-bench] Codex {model}");
+    }
+    selected
 }
 
 /// What a scan is for. Both share the dialog, the phase machine and the tabs.

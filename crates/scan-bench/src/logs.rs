@@ -177,7 +177,19 @@ pub fn read_session(text: &str) -> Option<SessionStat> {
                 if seen.insert(id.to_owned()) {
                     stat.turns += 1;
                     stat.model_wait_secs += since(false).unwrap_or_default();
-                    stat.model = message["model"].as_str().unwrap_or_default().to_owned();
+                    let model = message["model"].as_str().unwrap_or_default();
+                    if stat.turns == 1 {
+                        stat.model = model.to_owned();
+                    }
+                    let usage = &message["usage"];
+                    if stat.model != model
+                        || id.is_empty()
+                        || usage["output_tokens"].as_u64().unwrap_or(0) == 0
+                        || (usage["input_tokens"].as_u64().unwrap_or(0) == 0
+                            && usage["cache_read_input_tokens"].as_u64().unwrap_or(0) == 0)
+                    {
+                        stat.model.clear();
+                    }
                     for (field, slot) in [
                         ("output_tokens", &mut stat.output_tokens),
                         ("cache_read_input_tokens", &mut stat.cache_read_tokens),
@@ -282,6 +294,20 @@ mod tests {
         format!(
             r#"{{"type":"assistant","timestamp":"{at}","message":{{"id":"{id}","model":"m1","usage":{{"output_tokens":{output},"cache_read_input_tokens":10,"input_tokens":2}},"content":[{part}]}}}}"#
         )
+    }
+
+    #[test]
+    fn a_good_last_turn_cannot_certify_a_mixed_or_unmetered_session() {
+        let at = "2026-11-25T08:29:40.000Z";
+        let prompt = r#"{"type":"user","message":{"content":[{"text":"browser_navigate(x)"}]}}"#;
+        let good = response("b", at, 7, "{}");
+        for first in [
+            response("a", at, 7, "{}").replace("m1", "m2"),
+            response("a", at, 0, "{}"),
+        ] {
+            let stat = read_session(&format!("{prompt}\n{first}\n{good}")).expect("session");
+            assert_ne!(stat.model, "m1");
+        }
     }
 
     #[test]
