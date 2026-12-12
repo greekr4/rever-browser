@@ -875,6 +875,7 @@ pub fn api_options(args: &[String], root: &Path) -> Result<ApiOptions, String> {
         truth,
         pages: 20,
         explore: true,
+        price: None,
         account: None,
         instance: 1,
         app: PathBuf::new(),
@@ -896,6 +897,13 @@ pub fn api_options(args: &[String], root: &Path) -> Result<ApiOptions, String> {
         match flag.as_str() {
             "--pages" => options.pages = number(flag, value()?)? as u32,
             "--no-explore" => options.explore = false,
+            "--price" => {
+                options.price = Some(Price::parse(value()?).ok_or_else(|| {
+                    format!(
+                        "{USAGE_API}: --price is IN,CACHE_READ,OUT in dollars per million tokens"
+                    )
+                })?);
+            }
             "--sign-in" => {
                 let key = fs::read_to_string(&options.truth)
                     .map_err(|error| format!("{}: {error}", options.truth.display()))
@@ -925,6 +933,8 @@ pub struct ApiOptions {
     pub pages: u32,
     /// Whether model workers act on the pages, as the dialog's Explore does.
     pub explore: bool,
+    /// The price the row counts its tokens at (`--price IN,CACHE_READ,OUT`).
+    pub price: Option<Price>,
     /// The account the test instance signs in with before the scan, through the
     /// page's own form (`--sign-in`). The model is never told it.
     pub account: Option<Account>,
@@ -1063,6 +1073,10 @@ struct Line<'a> {
     claims_refused: usize,
     /// The most the app's footprint was while the scan ran.
     peak_footprint_mb: u64,
+    /// The tokens one found endpoint cost. `None` when nothing was found.
+    tokens_per_found: Option<u64>,
+    /// What the tokens come to at the price the run named. `None` without one.
+    cost_usd: Option<f64>,
     /// Model responses of the sessions, the seconds they waited for the model and
     /// for the tools, and the times the model's API refused an answer.
     turns: u64,
@@ -1316,6 +1330,11 @@ pub struct Cost {
 }
 
 impl Cost {
+    /// The tokens one found endpoint cost. `None` when nothing was found.
+    pub fn per_found(&self, found: usize) -> Option<u64> {
+        (found > 0).then(|| self.total / found as u64)
+    }
+
     pub fn of(sessions: &[logs::SessionStat]) -> Self {
         let mut cost = Self::default();
         for stat in sessions {
@@ -1330,6 +1349,40 @@ impl Cost {
 
 /// What the scan's sessions waited on, added up from the CLI's logs: the model and
 /// the tools. A slow scan on an idle machine is a model that answered late.
+/// Dollars per million tokens: input, cache read and output. The CLI's own estimate
+/// says its basis is unknown for GLM, so a run names the price it counts with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Price {
+    pub input: f64,
+    pub cache_read: f64,
+    pub output: f64,
+}
+
+impl Price {
+    /// `IN,CACHE_READ,OUT` in dollars per million tokens. `None` for anything else.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split(',').map(|part| part.trim().parse::<f64>().ok());
+        let (input, cache_read, output) = (parts.next()??, parts.next()??, parts.next()??);
+        parts
+            .next()
+            .is_none()
+            .then_some(Self {
+                input,
+                cache_read,
+                output,
+            })
+            .filter(|price| price.input >= 0.0 && price.cache_read >= 0.0 && price.output >= 0.0)
+    }
+
+    /// What `cost` comes to at this price.
+    pub fn of(&self, cost: &Cost) -> f64 {
+        (self.input * cost.input as f64
+            + self.cache_read * cost.cache_read as f64
+            + self.output * cost.output as f64)
+            / 1_000_000.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct Wait {
     /// Model responses.
@@ -1488,6 +1541,8 @@ fn score_run(
             claims_made: log.claims,
             claims_refused: log.refused,
             peak_footprint_mb: scanned.peak_footprint_kb.div_ceil(1024),
+            tokens_per_found: cost.per_found(found),
+            cost_usd: options.price.map(|price| price.of(&cost)),
             turns: wait.turns,
             model_wait_secs: wait.model_secs.round() as u64,
             tool_secs: wait.tool_secs.round() as u64,
@@ -1588,6 +1643,17 @@ fn score_run(
         grouped(score.cost.cache_read),
         grouped(score.cost.output),
         grouped(score.app_tokens)
+    );
+    println!(
+        "  tokens per found endpoint {}   cost {}",
+        score
+            .line
+            .tokens_per_found
+            .map_or("none".to_owned(), grouped),
+        score
+            .line
+            .cost_usd
+            .map_or("no price named".to_owned(), |usd| format!("${usd:.4}"))
     );
     println!("  score {}", run.dir.join("score.json").display());
     if !scanned.end.starts_with("done") {
@@ -1744,6 +1810,8 @@ const LINE_FIELDS: &[&str] = &[
     "claims_made",
     "claims_refused",
     "peak_footprint_mb",
+    "tokens_per_found",
+    "cost_usd",
     "turns",
     "model_wait_secs",
     "tool_secs",
@@ -2610,6 +2678,25 @@ mod tests {
             (2, json!("another"), json!(1), None, json!(99))
         );
         assert!(rescore(&[scratch.0.join("runs").join("nope").display().to_string()]).is_err());
+    }
+
+    #[test]
+    fn the_cost_of_a_run_is_its_tokens_per_found_endpoint_and_what_a_price_makes_of_them() {
+        let cost = Cost {
+            input: 2_000_000,
+            cache_read: 1_000_000,
+            output: 100_000,
+            total: 3_100_000,
+        };
+        assert_eq!(cost.per_found(10), Some(310_000));
+        assert_eq!(cost.per_found(0), None);
+        let price = Price::parse("1,0.5,10").expect("a price");
+        assert_eq!(price.of(&cost), 3.5);
+        assert_eq!(price.of(&Cost::default()), 0.0);
+        assert_eq!(Price::parse("1,0.5"), None);
+        assert_eq!(Price::parse("1,0.5,10,7"), None);
+        assert_eq!(Price::parse("a,b,c"), None);
+        assert_eq!(Price::parse("1,-0.5,10"), None);
     }
 
     #[test]
