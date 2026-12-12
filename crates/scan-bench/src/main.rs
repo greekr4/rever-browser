@@ -491,6 +491,64 @@ fn revb(root: &Path, user_data: &Path, tool: &str, args: &Value) -> Result<Strin
     Ok(text)
 }
 
+/// Only the sibling scan-sites executable can own an API bench listener.
+/// It binds before creating its log, so an occupied port never counts as ready.
+struct ApiCopy(Child);
+
+impl ApiCopy {
+    fn start(site: &str, url: &str, hits: &Path) -> Result<Self, String> {
+        let origin = truth::api_origin(site, url)?;
+        if hits.symlink_metadata().is_ok() {
+            return Err("the copy needs a fresh hit log".into());
+        }
+        let program = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("scan-sites");
+        let child = Command::new(program)
+            .arg(site)
+            .arg("--hits")
+            .arg(hits)
+            .env("REVER_BENCH_ORIGIN", origin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("scan-sites: {e}"))?;
+        let mut copy = Self(child);
+        for _ in 0..100 {
+            copy.running()?;
+            if hits.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                return Ok(copy);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err("scan-sites did not create its own hit log".into())
+    }
+
+    fn running(&mut self) -> Result<(), String> {
+        if self.0.try_wait().map_err(|e| e.to_string())?.is_some() {
+            return Err("the dedicated copy exited or could not bind its port".into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ApiCopy {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A private directory that was not present before this run.
+fn fresh_dir(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
 /// The fixture's server, started here when nothing listens on the target's port. Its
 /// stderr is kept for the error message when it does not come up.
 struct Server(Option<Child>);
@@ -546,11 +604,6 @@ impl Server {
             "{command} did not start listening on {authority}: {}",
             said.trim()
         ))
-    }
-
-    /// Whether this run started the server.
-    fn started(&self) -> bool {
-        self.0.is_some()
     }
 
     fn stop(self) {
@@ -642,30 +695,50 @@ impl App {
         user_data: &Path,
         home: &Path,
     ) -> Result<Self, String> {
-        let mut command = Command::new(app);
-        if std::env::var("REVER_TEST_SCAN_MODEL").is_ok_and(|m| m.trim() == apiscan::CODEX_MODEL) {
-            let origin = url::Url::parse(url).map_err(|e| e.to_string())?;
-            if origin.host_str() != Some("127.0.0.1") || origin.port() == Some(8099) {
-                return Err("the Codex test worker needs a local copy".into());
-            }
-            let codex_home = std::env::var_os("CODEX_HOME")
-                .filter(|home| Path::new(home).is_absolute())
-                .ok_or("the Codex test worker needs an absolute CODEX_HOME")?;
+        use std::os::unix::fs::PermissionsExt;
+        let origin = url::Url::parse(url).map_err(|e| e.to_string())?;
+        if origin.scheme() != "http"
+            || origin.host_str() != Some("127.0.0.1")
+            || !matches!(origin.port(), Some(8200..=8208))
+        {
+            return Err("the Codex test worker needs an approved local copy".into());
+        }
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .filter(|home| Path::new(home).is_absolute() && Path::new(home).is_dir())
+            .ok_or("the Codex test worker needs an absolute CODEX_HOME")?;
+        let worker = user_data.join("codex.mjs");
+        fs::write(&worker, include_bytes!("codex.mjs"))
+            .and_then(|()| fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)))
+            .map_err(|e| e.to_string())?;
+        let setup = |command: &mut Command| {
             command
-                .env("CODEX_HOME", codex_home)
+                .env("CODEX_HOME", &codex_home)
                 .env("REVER_TEST_SCAN_MODEL", apiscan::CODEX_MODEL)
                 .env("REVER_BENCH_EFFORT", apiscan::CODEX_EFFORT)
                 .env("REVER_BENCH_ORIGIN", origin.origin().ascii_serialization())
-                .env(
-                    "REVER_CLAUDE_CLI",
-                    root.join("crates/scan-bench/src/codex.mjs"),
-                );
+                .env("REVER_CLAUDE_CLI", &worker)
+                .env("REVER_USER_DATA_DIR", user_data)
+                .env("HOME", home);
+        };
+        // Confirm the actual provider, model and effort without starting a turn.
+        let mut check = Command::new(&worker);
+        setup(&mut check);
+        let proof = check
+            .current_dir(user_data)
+            .arg("--preflight")
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !proof.status.success()
+            || serde_json::from_slice::<Value>(&proof.stdout).ok()
+                != Some(json!({"model": apiscan::CODEX_MODEL, "effort": apiscan::CODEX_EFFORT}))
+        {
+            return Err("Codex did not confirm the required model and effort".into());
         }
+        let mut command = Command::new(app);
+        setup(&mut command);
         command
             .arg(url)
             .current_dir(root)
-            .env("REVER_USER_DATA_DIR", user_data)
-            .env("HOME", home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

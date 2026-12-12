@@ -34,26 +34,30 @@ const send = message => process.stdout.write(JSON.stringify(message) + "\n");
 const stream = event => send({type: "stream_event", event});
 const lines = input => createInterface({input})[Symbol.asyncIterator]();
 
-async function worker() {
+export function verified(result) {
+  return result?.modelProvider === "openai" && result.model === "gpt-6.3-astra" &&
+    result.reasoningEffort === "low";
+}
+
+async function worker(preflight) {
   const app = lines(process.stdin);
-  const prompt = JSON.parse((await app.next()).value).message.content[0].text;
+  const prompt = preflight ? "" : JSON.parse((await app.next()).value).message.content[0].text;
   const env = process.env;
   const model = env.REVER_TEST_SCAN_MODEL;
   const origin = env.REVER_BENCH_ORIGIN;
   const match = /^탭 (\d+) .*?\(URL (\S+)\)\./u.exec(prompt);
-  if (!match || !env.CODEX_HOME || model !== "gpt-6.3-astra" ||
-      process.argv.at(-1) !== model || new URL(match[2]).origin !== origin ||
-      new URL(origin).hostname !== "127.0.0.1" || new URL(origin).port === "8099")
+  if (!env.CODEX_HOME?.startsWith("/") || model !== "gpt-6.3-astra" ||
+      env.REVER_BENCH_EFFORT !== "low" || !/^http:\/\/127\.0\.0\.1:820[0-8]$/.test(origin) ||
+      (!preflight && (!match || process.argv.at(-1) !== model || new URL(match[2]).origin !== origin)))
     throw Error("expected a local API scan");
-  const tab = Number(match[1]);
+  const tab = Number(match?.[1]);
   const log = join(env.REVER_USER_DATA_DIR, "agent-scratch", "codex-" + process.pid + ".jsonl");
   const record = (type, message) => appendFileSync(log,
     JSON.stringify({timestamp: new Date().toISOString(), type, message}) + "\n");
-  record("user", {content: [{text: prompt.split("\n")[1]}]});
   const child = spawn("codex", ["app-server", "--stdio", "--disable", "shell_tool",
     "--disable", "apps", "--disable", "plugins", "--disable", "computer_use",
     "--disable", "hooks", "--disable", "multi_agent", "-c", 'web_search="disabled"'],
-    {stdio: ["pipe", "pipe", "ignore"]});
+    {stdio: ["pipe", "pipe", "ignore"], timeout: preflight ? 30000 : 0});
   const rpc = data => child.stdin.write(JSON.stringify({jsonrpc: "2.0", ...data}) + "\n");
   rpc({id: 1, method: "initialize", params: {clientInfo: {name: "scan-bench", version: "1"},
     capabilities: {experimentalApi: true}}});
@@ -74,7 +78,12 @@ async function worker() {
               required: ["tool", "args"], additionalProperties: false}}]
         }});
       } else if (!method && id === 2) {
-        if (result.model !== model || result.reasoningEffort !== effort) throw Error("wrong model or effort");
+        if (!verified(result)) throw Error("wrong Codex provider, model or effort");
+        if (preflight) {
+          send({model: result.model, effort: result.reasoningEffort});
+          return;
+        }
+        record("user", {content: [{text: prompt.split("\n")[1]}]});
         rpc({id: 3, method: "turn/start", params: {threadId: result.thread.id, effort,
           input: [{type: "text", text: prompt}]}});
       } else if (method === "thread/tokenUsage/updated") {
@@ -122,7 +131,7 @@ async function worker() {
   }
 }
 
-if (import.meta.main) worker().catch(() => {
+if (import.meta.main) worker(process.argv[2] === "--preflight").catch(() => {
   console.error("Codex API test worker failed");
   process.exit(1);
 });
