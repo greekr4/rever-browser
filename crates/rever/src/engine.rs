@@ -1341,6 +1341,9 @@ mod tests {
         answer.lock().unwrap().take().unwrap()
     }
 
+    /// How often the session check opens two tabs and closes them at once.
+    const SESSION_ROUNDS: usize = 20;
+
     /// The tab a scan opens: it has the entries of the tab it was given when its first
     /// script runs, and they are let go when it closes. A tab opened as any other has
     /// none of them.
@@ -1380,6 +1383,24 @@ mod tests {
             page.evaluate("sessionStorage.getItem('signin')"),
             r#"Ok(String("start tab"))"#
         );
+        // Opened and closed at once, many times: a close that overtakes the page's load,
+        // a copy taken from a tab that closes the same moment, and a close with no
+        // turn of Servo in between.
+        for round in 0..SESSION_ROUNDS {
+            let tab = page
+                .engine
+                .open_with_session_of(url("/read"), size, start)
+                .unwrap();
+            let child = page
+                .engine
+                .open_with_session_of(url("/read"), size, tab)
+                .unwrap();
+            if round % 2 == 0 {
+                page.engine.pump();
+            }
+            page.engine.close(tab);
+            page.engine.close(child);
+        }
         let mut left = copied;
         for _ in 0..50 {
             left = session_storage_bytes(page);
