@@ -83,7 +83,7 @@ it opened.
 `~/.rever-e2e/scoreboard.jsonl` holds one line a run:
 
 ```json
-{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"counts":true,"export":{"cli":"3/4","mcp":"4/4"}}
+{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"turns":61,"model_wait_secs":412,"tool_secs":38,"api_errors":7,"counts":true,"export":{"cli":"3/4","mcp":"4/4"}}
 ```
 
 - `tokens`: what the sessions spent (input, cache reads and output, from the CLI's
@@ -97,6 +97,10 @@ it opened.
   because another worker held the page or the action.
 - `peak_footprint_mb`: the most the app's footprint was while the scan ran, sampled
   from the test instance with the `footprint` tool.
+- `turns`, `model_wait_secs`, `tool_secs`, `api_errors`: the model responses of the
+  sessions, the seconds they waited for the model's answers and for the tools'
+  results, and the times the model's API refused an answer (the CLI's own retries).
+  A long scan on an idle machine is a model that answered late.
 - `counts`: whether the row counts toward what the scans find. It is `false` for a
   run that did not end on its own or whose sessions did not run on GLM (`model_verified`).
 
