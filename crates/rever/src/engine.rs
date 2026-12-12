@@ -608,8 +608,10 @@ impl Engine {
         self.page(id).is_some_and(|page| !page.hidden.get())
     }
 
-    /// Paint the tab, or stop: a page nobody looks at keeps no animations running and
-    /// lets WebRender drop what it drew. Its last frame stays readable.
+    /// Paint the tab, or stop: a page nobody looks at keeps no animations running,
+    /// lets WebRender drop what it drew and gives its surfaces back (71MB a tab on a 2x
+    /// screen). The page itself stays as it is, at the size it had. No frame can be
+    /// read from it until it is painted again.
     pub fn set_painting(&self, id: TabId, paint: bool) {
         let Some(page) = self.page(id) else {
             return;
@@ -619,9 +621,16 @@ impl Engine {
         }
         page.hidden.set(!paint);
         if paint {
+            page.context.unpark();
             page.webview.show();
         } else {
             page.webview.hide();
+            // The frames the window was given are surfaces too.
+            #[cfg(target_os = "macos")]
+            for surface in page.shown.borrow_mut().drain(..) {
+                page.context.recycle_presented(surface);
+            }
+            page.context.park();
         }
     }
 
@@ -719,8 +728,13 @@ impl Engine {
         }
     }
 
+    /// The page of a tab that is painted: one that is not has no surface to read.
+    fn painted_page(&self, id: TabId) -> Option<&Page> {
+        self.page(id).filter(|page| !page.hidden.get())
+    }
+
     pub fn frame(&self, id: TabId) -> Option<RgbaImage> {
-        let page = self.page(id)?;
+        let page = self.painted_page(id)?;
         page.webview.paint();
         let size = page.context.size();
         let area =
@@ -735,7 +749,7 @@ impl Engine {
     /// driver convert every pixel and the app convert it back. Those two were the top of
     /// a profile taken while scrolling.
     pub fn frame_bgra(&self, id: TabId) -> Option<RgbaImage> {
-        let page = self.page(id)?;
+        let page = self.painted_page(id)?;
         page.webview.paint();
         let size = page.context.size();
         page.context.make_current().ok()?;
@@ -765,7 +779,7 @@ impl Engine {
         &self,
         id: TabId,
     ) -> Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>> {
-        let page = self.page(id)?;
+        let page = self.painted_page(id)?;
         page.webview.paint();
         page.context.present();
         let surface = page.context.take_presented()?;
@@ -1349,7 +1363,9 @@ mod tests {
         let painted = |page: &Headless| page.shown_pixel(390, 290) == Some(PURPLE);
         assert!(page.spin(painted), "the box was never shown");
 
+        let parked = |page: &Headless| page.engine.page(page.tab).unwrap().context.parked();
         page.engine.set_painting(page.tab, false);
+        assert!(parked(page), "the surfaces were not given back");
         // Nothing to read: the surfaces went back, and reading would make them again.
         assert!(page.engine.frame(page.tab).is_none());
         assert!(page.engine.frame_bgra(page.tab).is_none());
@@ -1371,8 +1387,14 @@ mod tests {
             viewport(page)
         );
 
+        assert!(
+            parked(page),
+            "a resize made surfaces for a tab nobody looks at"
+        );
+
         page.shown = None;
         page.engine.set_painting(page.tab, true);
+        assert!(!parked(page));
         let painted_again = |page: &Headless| {
             page.shown.as_ref().is_some_and(|image| {
                 image.dimensions() == (500, 200) && image.get_pixel(490, 190).0 == PURPLE

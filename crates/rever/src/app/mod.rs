@@ -3010,6 +3010,11 @@ impl Browser {
         // none: `active` still names its place, which may be past the end.
         if let Some(left) = self.tabs.get_mut(self.active) {
             left.used = Instant::now();
+            // Its picture holds a surface of the page. The tab is painted again when
+            // it is picked, before the window draws it.
+            if let Some(frame) = left.frame.take() {
+                frame.release(window);
+            }
         }
         self.active = index;
         // The preedit drawn over the tab being left belongs to that page.
