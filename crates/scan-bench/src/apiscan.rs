@@ -295,14 +295,18 @@ fn sign_in(root: &Path, user_data: &Path, account: &Account) -> Session {
     {
         return refused("the sign in form could not be submitted");
     }
-    std::thread::sleep(Duration::from_millis(1500));
-    let Ok(snapshot) = tool("browser_snapshot", json!({})) else {
-        return refused("the page could not be read after the sign in");
-    };
-    if sign_in_refs(&snapshot).is_some() {
-        return refused("the sign in form is still there: the account was refused");
+    // The page shows the form until the copy answered and it rendered the signed in
+    // view. On 2026-12-12 that took longer than a moment on the first run.
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(500));
+        let Ok(snapshot) = tool("browser_snapshot", json!({})) else {
+            return refused("the page could not be read after the sign in");
+        };
+        if sign_in_refs(&snapshot).is_none() {
+            return Session::User;
+        }
     }
-    Session::User
+    refused("the sign in form is still there after 10 s: the account was refused")
 }
 
 /// The account a run signs in with: the first one of the key that is not an admin.
