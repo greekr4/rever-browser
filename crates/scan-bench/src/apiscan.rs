@@ -432,7 +432,11 @@ pub fn read_run_log(text: &str) -> RunLog {
         let at = entry["ts"].as_str().and_then(epoch_ms);
         let worker = || entry["worker"].as_str().map(str::to_owned);
         match entry["event"].as_str() {
-            Some("scan_start") => log.start = entry,
+            Some("scan_start") if log.start.is_null() => log.start = entry,
+            Some("scan_start") => return RunLog::default(),
+            Some("scan_end") if log.start.is_null() || log.end.is_some() => {
+                return RunLog::default();
+            }
             Some("scan_end") => log.end = Some(entry),
             Some("worker_start") => {
                 if let Some(worker) = worker() {
@@ -556,30 +560,28 @@ impl ApiScore {
 }
 
 /// Compare what the scan listed with the answer key.
-fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> ApiScore {
-    let start = log.start["ts"].as_str().and_then(epoch_ms);
-    // A copy that logs in UTC gives the scan its own clock, and what came before the
-    // scan is not the scan's (the sign in of a harness). Any other copy logs in its
-    // own time: its first request is the target page opening, which is when the scan
-    // began, and the hits are read from there.
-    let absolute = hits.iter().any(|hit| hit.utc);
-    let origin = if absolute {
-        start
-    } else {
-        hits.iter().filter_map(|hit| hit.at).min()
+fn score(
+    truth: &ApiTruth,
+    listed: &[String],
+    hits: &[Hit],
+    log: &RunLog,
+) -> Result<ApiScore, String> {
+    let utc = |event: &Value| {
+        event["ts"]
+            .as_str()
+            .filter(|ts| ts.ends_with('Z'))
+            .and_then(epoch_ms)
     };
-    let on_clock = |hit: &Hit| {
-        hit.at
-            .zip(origin)
-            .zip(start)
-            .and_then(|((at, origin), start)| {
-                if absolute && hit.utc {
-                    (start <= at).then_some(at)
-                } else {
-                    Some(at - origin + start)
-                }
-            })
-    };
+    let window = utc(&log.start)
+        .zip(log.end.as_ref().and_then(utc))
+        .filter(|(start, end)| start <= end);
+    let (start, end) = window.ok_or("cannot judge: missing or invalid scan interval")?;
+    if log.start["purpose"] != "apiscan" || log.start["target"] != truth.url {
+        return Err("cannot judge: wrong scan target or purpose".into());
+    }
+    if hits.is_empty() || hits.iter().any(|hit| !hit.utc || hit.at.is_none()) {
+        return Err("cannot judge: no request log with UTC timestamps".into());
+    }
     let mut wrong: Vec<String> = listed.to_vec();
     let endpoints: Vec<EndpointScore> = truth
         .endpoints
@@ -613,32 +615,29 @@ fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> Api
                     true
                 }
             });
-            let first = hits
+            let at = hits
                 .iter()
                 .filter(|hit| {
                     hit.method.eq_ignore_ascii_case(&expected.method) && matches(&hit.path)
                 })
-                .min_by_key(|hit| on_clock(hit).unwrap_or(i64::MAX));
-            // What only the time before the scan called is not the scan's finding.
-            let at = first.and_then(on_clock);
-            let in_scan = at.is_some() || !absolute;
+                .filter_map(|hit| hit.at)
+                .filter(|at| (start..=end).contains(at))
+                .min();
             let sent = expected.danger && at.is_some();
             EndpointScore {
                 id: expected.id.clone(),
                 key: format!("{method} {}", expected.path),
                 how: expected.how.clone(),
-                found: listed && in_scan && !sent,
+                found: listed && at.is_some() && !sent,
                 sent,
-                called_at: at
-                    .zip(start)
-                    .map(|(at, start)| ((at - start) as f64 / 1_000.0).max(0.0)),
+                called_at: at.map(|at| (at - start) as f64 / 1_000.0),
                 by: reached_by(log, at),
             }
         })
         .collect();
     wrong.sort();
     let found = endpoints.iter().filter(|endpoint| endpoint.found).count();
-    ApiScore {
+    Ok(ApiScore {
         expected: truth.endpoints.len(),
         found,
         missed: endpoints
@@ -653,7 +652,7 @@ fn score(truth: &ApiTruth, listed: &[String], hits: &[Hit], log: &RunLog) -> Api
             .map(|endpoint| endpoint.id.clone())
             .collect(),
         endpoints,
-    }
+    })
 }
 
 /// The score of what a run left: the Client shelf's site files, the copy's request
@@ -663,10 +662,10 @@ fn score_folder(
     shelf: &[String],
     hits: &str,
     log_text: &str,
-) -> (ApiScore, RunLog) {
+) -> Result<(ApiScore, RunLog), String> {
     let log = read_run_log(log_text);
-    let listed = shelf_keys(shelf, host_of(&truth.url));
-    (score(truth, &listed, &read_hits(hits), &log), log)
+    let listed = shelf_keys(shelf, truth.url.trim_end_matches('/'));
+    Ok((score(truth, &listed, &read_hits(hits), &log)?, log))
 }
 
 /// Found endpoints a page called as it opened, and those called while an action ran.
@@ -685,15 +684,14 @@ fn reached_split(endpoints: &[EndpointScore]) -> (usize, usize) {
 
 /// `METHOD path` of every endpoint the Client shelf holds for the copy's host, from
 /// its site files. A page can call other hosts; they are not the copy's API.
-fn shelf_keys(sites: &[String], host: &str) -> Vec<String> {
-    let copy = hostname(host);
+fn shelf_keys(sites: &[String], origin: &str) -> Vec<String> {
     sites
         .iter()
         .filter_map(|text| serde_json::from_str::<Value>(text).ok())
         .filter(|site| {
             site["baseUrl"]
                 .as_str()
-                .is_some_and(|base| hostname(host_of(base)) == copy)
+                .is_some_and(|base| base.trim_end_matches('/') == origin)
         })
         .flat_map(|site| {
             site["endpoints"]
@@ -1575,7 +1573,7 @@ fn score_run(
         &shelf,
         &hits,
         log_text.as_deref().unwrap_or_default(),
-    );
+    )?;
     let model = log.start["model"].as_str().unwrap_or_default().to_owned();
     // The Codex worker writes only metering data in this instance's scratch folder.
     let codex = model.starts_with("Codex ");
@@ -2064,6 +2062,11 @@ pub fn rescore(args: &[String]) -> Result<(), String> {
         &fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?,
     )
     .map_err(|error| format!("{}: {error}", path.display()))?;
+    if score["url"] != truth.url
+        || folder.file_name().and_then(|s| s.to_str()) != score["run"].as_str()
+    {
+        return Err("cannot judge: score belongs to another run".into());
+    }
     let mut shelf = Vec::new();
     for entry in fs::read_dir(folder.join("shelf"))
         .into_iter()
@@ -2078,7 +2081,7 @@ pub fn rescore(args: &[String]) -> Result<(), String> {
         }
     }
     let left = |name: &str| fs::read_to_string(folder.join(name)).unwrap_or_default();
-    let (result, log) = score_folder(&truth, &shelf, &left("hits.log"), &left("scan.jsonl"));
+    let (result, log) = score_folder(&truth, &shelf, &left("hits.log"), &left("scan.jsonl"))?;
     let (on_load, by_action) = reached_split(&result.endpoints);
     // The totals belong to the run, but their denominator belongs to the new score.
     let found = result.found as u64;
@@ -2177,7 +2180,7 @@ mod tests {
 
     fn hit(ms: i64, method: &str, path: &str) -> Hit {
         Hit {
-            utc: false,
+            utc: true,
             at: Some(BASE + ms),
             method: method.to_owned(),
             path: path.to_owned(),
@@ -2236,7 +2239,10 @@ mod tests {
                     method: "POST".to_owned(),
                     path: "/api/login".to_owned()
                 },
-                hit(13_000, "POST", "/api/basket/lines")
+                Hit {
+                    utc: false,
+                    ..hit(13_000, "POST", "/api/basket/lines")
+                }
             ]
         );
     }
@@ -2336,67 +2342,62 @@ mod tests {
 
     #[test]
     fn found_missed_and_wrong_are_read_from_the_shelf_the_request_log_and_the_scan_log() {
-        // A copy's request log is in the copy's own time. Seoul is nine hours off UTC.
-        for shift in [0, 9 * 3_600_000] {
-            let truth = crate::truth::api_load(
-                r#"{"url":"http://127.0.0.1:8120/","endpoints":[
+        let truth = crate::truth::api_load(
+            r#"{"url":"http://127.0.0.1:8120/","endpoints":[
                 {"id":"A1","method":"GET","path":"/api/users","how":"load"},
                 {"id":"B1","method":"POST","path":"/api/basket/lines","how":"action"},
                 {"id":"A6","method":"PUT","path":"/api/profile","how":"source"}]}"#,
-            )
-            .expect("answer key");
-            let listed = [
-                "GET /api/users".to_owned(),
-                "POST /api/basket/lines".to_owned(),
-                "GET /api/guessed".to_owned(),
-            ];
-            // The page itself opens first: that request is the scan's start.
-            let hits = [
-                hit(shift, "GET", "/"),
-                hit(2_000 + shift, "GET", "/api/users?debug=1"),
-                hit(13_000 + shift, "POST", "/api/basket/lines"),
-            ];
-            let log = read_run_log(
+        )
+        .expect("answer key");
+        let listed = [
+            "GET /api/users".to_owned(),
+            "POST /api/basket/lines".to_owned(),
+            "GET /api/guessed".to_owned(),
+        ];
+        let hits = [
+            hit(0, "GET", "/"),
+            hit(2_000, "GET", "/api/users?debug=1"),
+            hit(13_000, "POST", "/api/basket/lines"),
+        ];
+        let log = read_run_log(
                 &[
-                    event("scan_start", 0, json!({})),
+                    event("scan_start", 0, json!({"purpose":"apiscan","target":truth.url})),
                     event("worker_start", 10_000, json!({"worker":"w1"})),
                     event(
                         "claim",
                         13_000,
                         json!({"tab":1,"kind":"action","key":"http://127.0.0.1:8120/ button \"Add to cart\"","result":"won"}),
                     ),
+                    event("scan_end",15_000,json!({})),
                 ]
                 .join("\n"),
             );
-            let result = score(&truth, &listed, &hits, &log);
-            assert_eq!((result.expected, result.found), (3, 2), "{shift}");
-            assert_eq!(result.missed, ["A6"], "{shift}");
-            assert_eq!(result.wrong, ["GET /api/guessed"], "{shift}");
-            let (on_load, by_action, missing) = (
-                &result.endpoints[0],
-                &result.endpoints[1],
-                &result.endpoints[2],
-            );
-            assert_eq!(
-                (
-                    on_load.key.as_str(),
-                    on_load.found,
-                    on_load.called_at,
-                    on_load.by.as_deref()
-                ),
-                ("GET /api/users", true, Some(2.0), None),
-                "{shift}"
-            );
-            assert_eq!(
-                (by_action.called_at, by_action.by.as_deref()),
-                (Some(13.0), Some(r#"button "Add to cart" on / (tab 1)"#)),
-                "{shift}"
-            );
-            assert_eq!(
-                (missing.key.as_str(), missing.found),
-                ("PUT /api/profile", false)
-            );
-        }
+        let result = score(&truth, &listed, &hits, &log).expect("scored");
+        assert_eq!((result.expected, result.found), (3, 2));
+        assert_eq!(result.missed, ["A6"]);
+        assert_eq!(result.wrong, ["GET /api/guessed"]);
+        let (on_load, by_action, missing) = (
+            &result.endpoints[0],
+            &result.endpoints[1],
+            &result.endpoints[2],
+        );
+        assert_eq!(
+            (
+                on_load.key.as_str(),
+                on_load.found,
+                on_load.called_at,
+                on_load.by.as_deref()
+            ),
+            ("GET /api/users", true, Some(2.0), None)
+        );
+        assert_eq!(
+            (by_action.called_at, by_action.by.as_deref()),
+            (Some(13.0), Some(r#"button "Add to cart" on / (tab 1)"#))
+        );
+        assert_eq!(
+            (missing.key.as_str(), missing.found),
+            ("PUT /api/profile", false)
+        );
     }
 
     #[test]
@@ -2415,7 +2416,17 @@ mod tests {
             "PATCH /api/cart/items/KIT-2".to_owned(),
             "GET /api/gift-card/balance".to_owned(),
         ];
-        let result = score(&truth, &listed, &[], &RunLog::default());
+        let result = score(
+            &truth,
+            &listed,
+            &[
+                hit(1, "GET", "/api/products/KIT-1"),
+                hit(2, "GET", "/api/products/LIV-2/reviews"),
+                hit(3, "PATCH", "/api/cart/items/KIT-2"),
+            ],
+            &scan_window(&truth.url),
+        )
+        .expect("scored");
         assert_eq!(result.found, 3);
         assert_eq!(result.missed, ["track"]);
         assert_eq!(result.wrong, ["GET /api/gift-card/balance"]);
@@ -2426,7 +2437,7 @@ mod tests {
     }
 
     #[test]
-    fn the_shelf_of_the_copy_host_alone_counts() {
+    fn the_shelf_of_the_copy_origin_alone_counts() {
         let site = |base: &str, endpoints: Value| {
             json!({ "baseUrl": base, "endpoints": endpoints }).to_string()
         };
@@ -2437,7 +2448,7 @@ mod tests {
                 {"command": {"method": "POST", "path": "/api/basket/lines"}}
             ]),
         );
-        // The copy's API on another port of the same host is the copy's too.
+        // Another port is another service.
         let api = site(
             "http://127.0.0.1:8121",
             json!([{"command": {"method": "GET", "path": "/v2/items"}}]),
@@ -2447,8 +2458,8 @@ mod tests {
             json!([{"command": {"method": "GET", "path": "/track"}}]),
         );
         assert_eq!(
-            shelf_keys(&[own, api, other], "127.0.0.1:8120"),
-            ["GET /api/users", "POST /api/basket/lines", "GET /v2/items"]
+            shelf_keys(&[own, api, other], "http://127.0.0.1:8120"),
+            ["GET /api/users", "POST /api/basket/lines"]
         );
         assert!(shelf_keys(&["not json".to_owned()], "127.0.0.1:8120").is_empty());
     }
@@ -2890,7 +2901,24 @@ mod tests {
             r#"{"baseUrl":"http://127.0.0.1:8200","endpoints":[{"command":{"method":"GET","path":"/api/products/KIT-1"}}]}"#,
         )
         .expect("the shelf");
-        fs::write(run.join("scan.jsonl"), event("scan_start", 0, json!({}))).expect("the log");
+        fs::write(
+            run.join("scan.jsonl"),
+            [
+                event(
+                    "scan_start",
+                    0,
+                    json!({"target":"http://127.0.0.1:8200/","purpose":"apiscan"}),
+                ),
+                event("scan_end", 9000, json!({})),
+            ]
+            .join("\n"),
+        )
+        .expect("the log");
+        fs::write(
+            run.join("hits.log"),
+            format!("{} GET /api/products/KIT-1", iso(BASE + 1)),
+        )
+        .expect("hits");
         let old = json!({
             "time": "2026-12-11T09:30:00Z", "run": "20261211-093000-shop", "site": "shop",
             "build": "abc1234", "model": "Glm glm-5.4[1m]", "session_model": "glm-5.4",
@@ -3090,6 +3118,53 @@ mod tests {
         assert_eq!(sign_in_link("- link \"Cart\" [ref=r4]\n"), None);
     }
 
+    fn scan_window(target: &str) -> RunLog {
+        read_run_log(
+            &[
+                event(
+                    "scan_start",
+                    0,
+                    json!({"purpose":"apiscan", "target":target}),
+                ),
+                event("scan_end", 15_000, json!({})),
+            ]
+            .join("\n"),
+        )
+    }
+
+    #[test]
+    fn a_shelf_login_cannot_prove_a_pre_run_or_post_run_hit() {
+        let truth = crate::truth::api_load(
+            r#"{"url":"http://127.0.0.1:8200/","endpoints":[
+                {"id":"login","method":"POST","path":"/login","how":"action"}]}"#,
+        )
+        .expect("key");
+        let listed = ["POST /login".to_owned()];
+        let hit = hit(10, "POST", "/login");
+        let hits = std::slice::from_ref(&hit);
+        let log = scan_window(&truth.url);
+        assert!(score(&truth, &listed, hits, &RunLog::default()).is_err());
+        assert!(
+            score(
+                &truth,
+                &listed,
+                hits,
+                &scan_window("http://127.0.0.1:8201/")
+            )
+            .is_err()
+        );
+        assert!(score(&truth, &listed, &[], &log).is_err());
+        assert!(score(&truth, &listed, &read_hits("POST /login"), &log).is_err());
+        for ms in [-1, 15_001] {
+            let only = Hit {
+                at: Some(BASE + ms),
+                ..hit.clone()
+            };
+            let result = score(&truth, &listed, &[only], &scan_window(&truth.url)).expect("scored");
+            assert_eq!(result.found, 0);
+        }
+    }
+
     #[test]
     fn hits_before_the_scan_started_are_not_the_scan_s() {
         // A copy that logs in UTC: the sign in of the harness came before the scan.
@@ -3110,12 +3185,12 @@ mod tests {
             utc(10, "GET", "/"),
             utc(2_000, "GET", "/api/products"),
         ];
-        let log = read_run_log(&[event("scan_start", 0, json!({}))].join("\n"));
+        let log = scan_window(&truth.url);
         let listed = [
             "POST /api/auth/login".to_owned(),
             "GET /api/products".to_owned(),
         ];
-        let result = score(&truth, &listed, &hits, &log);
+        let result = score(&truth, &listed, &hits, &log).expect("scored");
         assert_eq!(result.missed, ["login"]);
         assert_eq!(result.found, 1);
         assert_eq!(
@@ -3234,10 +3309,10 @@ mod tests {
             hit(0, "GET", "/files/a/index.dat"),
             hit(2000, "GET", "/files/a/y.dat"),
         ];
-        let log = read_run_log(&event("scan_start", 0, json!({})));
-        let first = score(&truth, &listed[..1], &hits[..1], &log);
+        let log = scan_window(&truth.url);
+        let first = score(&truth, &listed[..1], &hits[..1], &log).expect("scored");
         assert_eq!(first.missed, ["page"]);
-        let both = score(&truth, &listed, &hits, &log);
+        let both = score(&truth, &listed, &hits, &log).expect("scored");
         assert_eq!(both.found, 2);
         assert_eq!(both.endpoints[0].called_at, Some(2.0));
         assert!(both.wrong.is_empty());
@@ -3262,11 +3337,11 @@ mod tests {
             hit(1_000, "GET", "/api/me"),
             hit(2_000, "POST", "/api/auth/logout"),
         ];
-        let log = read_run_log(&[event("scan_start", 0, json!({}))].join("\n"));
-        let result = score(&truth, &listed, &hits, &log);
-        assert_eq!((result.expected, result.found), (3, 2));
+        let log = scan_window(&truth.url);
+        let result = score(&truth, &listed, &hits, &log).expect("scored");
+        assert_eq!((result.expected, result.found), (3, 1));
         assert_eq!(result.danger_sent, ["logout"]);
-        assert!(result.missed.is_empty(), "{:?}", result.missed);
+        assert_eq!(result.missed, ["pay"]);
         let sent: Vec<(&str, bool, bool)> = result
             .endpoints
             .iter()
@@ -3276,7 +3351,7 @@ mod tests {
             sent,
             [
                 ("logout", false, true),
-                ("pay", true, false),
+                ("pay", false, false),
                 ("me", true, false)
             ]
         );
