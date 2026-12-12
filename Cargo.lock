@@ -6938,6 +6938,7 @@ dependencies = [
 name = "rever-scope"
 version = "0.0.0"
 dependencies = [
+ "percent-encoding",
  "regex",
  "serde",
  "serde_json",
@@ -7280,7 +7281,6 @@ dependencies = [
  "rever-ui-websocket",
  "serde",
  "serde_json",
- "unicode-segmentation",
 ]
 
 [[package]]

@@ -233,7 +233,7 @@ impl TrafficDetailDrawer {
             let mut viewer = |body: Option<&str>, headers: Option<&Headers>| {
                 let body = body.filter(|body| !body.is_empty())?;
                 let content_type = header_value(headers, "content-type");
-                let view = JsonView::new(body, content_type, lang, theme_mode);
+                let view = JsonView::raw(body, content_type, lang, theme_mode);
                 Some(cx.new(|_| view))
             };
             self.request_json = viewer(
@@ -815,6 +815,44 @@ mod tests {
             assert!(drawer.response_json.is_none());
         });
         assert!(cx.debug_bounds("json-pretty").is_none());
+    }
+
+    #[gpui::test]
+    fn body_tab_opens_on_the_raw_text_and_a_drag_in_it_copies(cx: &mut TestAppContext) {
+        cx.update(rever_ui_kit::text_input::bind_keys);
+        let (_drawer, _, cx) = open(Some(json_exchange()), cx);
+        click("body", cx);
+        // The text field opens, not the tree.
+        assert!(cx.debug_bounds("json-tree").is_none());
+        // Both bodies are drawn in a box of the same name and the response body is the
+        // last of them: it reads `{"ok":true}`, where `true` is its columns 6 to 10.
+        // Every glyph of the test font is 6.6px wide, and the text starts 10px inside the box.
+        let raw = cx.debug_bounds("json-raw").unwrap();
+        let at = |column: f32| {
+            gpui::point(
+                raw.left() + px(10.0 + 6.6 * column),
+                raw.top() + px(10.0 + 6.6),
+            )
+        };
+        let (button, none) = (gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(at(6.1), button, none);
+        cx.simulate_mouse_move(at(9.9), button, none);
+        cx.run_until_parked();
+        cx.simulate_mouse_up(at(9.9), button, none);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("true".to_owned())
+        );
+    }
+
+    #[gpui::test]
+    fn pretty_button_shows_the_tree_of_a_body(cx: &mut TestAppContext) {
+        let (_drawer, _, cx) = open(Some(json_exchange()), cx);
+        click("body", cx);
+        click("json-pretty", cx);
+        assert!(cx.debug_bounds("json-tree").is_some());
     }
 
     #[gpui::test]

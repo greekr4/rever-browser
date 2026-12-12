@@ -13,7 +13,7 @@ use servo::{
     PermissionFeature, PermissionRequest, PrefValue, RenderingContext, Servo, ServoBuilder,
     ServoDelegate, SoftwareRenderingContext, Theme, UserContentManager, UserScript,
     WebDriverCommandMsg, WebDriverFrameId, WebDriverScriptCommand, WebResourceLoad, WebView,
-    WebViewBuilder, WebViewDelegate,
+    WebViewBuilder, WebViewDelegate, WebViewId,
 };
 use servo_base::generic_channel;
 use servo_base::id::BrowsingContextId;
@@ -90,8 +90,12 @@ pub struct TabId(pub u32);
 /// What happened inside the engine since the last [`Engine::pump`].
 pub enum EngineEvent {
     FrameReady(TabId),
-    /// The page opened a window (`target="_blank"`, `window.open`): it is a new tab.
-    Opened(TabId),
+    /// The page `opener` opened a window (`target="_blank"`, `window.open`): it is a
+    /// new tab.
+    Opened {
+        id: TabId,
+        opener: TabId,
+    },
     /// The page closed itself with `window.close()`.
     Closed(TabId),
     Title(TabId, String),
@@ -191,7 +195,18 @@ type Controls = Rc<RefCell<Vec<(TabId, EmbedderControl)>>>;
 /// cannot (a contenteditable editing host), and preedit text must not be inserted.
 type ImeControl = Rc<Cell<Option<EmbedderControlId>>>;
 /// Decides each HTTP request before it is sent; dropping the load sends it.
-type LoadHook = Rc<RefCell<Option<Box<dyn FnMut(WebResourceLoad)>>>>;
+/// The app's request hook: the requesting tab's [`webview_key`] (`None` for a load
+/// no tab sent, such as a beacon) and the load.
+type LoadHook = Rc<RefCell<Option<Box<dyn FnMut(Option<u64>, WebResourceLoad)>>>>;
+
+/// A WebView id hashed to a u64: the same fixed-seed hash the network tap stamps
+/// onto captured requests, so a request the app answers itself names its tab too.
+fn webview_key(id: WebViewId) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
+}
 
 struct Delegate {
     tab: TabId,
@@ -250,6 +265,11 @@ impl WebViewDelegate for Delegate {
                 ime_control: self.ime_control.clone(),
             }))
             .build();
+        // A scan tab's window is the scan's from its first request on: the app hears of
+        // the window only after Servo may have sent that request.
+        if rever_scope::fence::is_scan_tab(webview_key(parent.id())) {
+            rever_scope::fence::add_scan_tab(webview_key(webview.id()));
+        }
         self.opened.borrow_mut().push(Page {
             id,
             webview,
@@ -259,12 +279,15 @@ impl WebViewDelegate for Delegate {
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
-        self.push(EngineEvent::Opened(id));
+        self.push(EngineEvent::Opened {
+            id,
+            opener: self.tab,
+        });
     }
 
-    fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
+    fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
         if let Some(hook) = self.loads.borrow_mut().as_mut() {
-            hook(load);
+            hook(Some(webview_key(webview.id())), load);
         }
     }
 
@@ -337,11 +360,22 @@ impl WebViewDelegate for Delegate {
 /// the app is its only client, anyone else is refused by default.
 type Devtools = Rc<RefCell<Option<(u16, String)>>>;
 
-struct AppDelegate(Devtools);
+struct AppDelegate {
+    devtools: Devtools,
+    loads: LoadHook,
+}
 
 impl ServoDelegate for AppDelegate {
     fn notify_devtools_server_started(&self, port: u16, token: String) {
-        *self.0.borrow_mut() = Some((port, token));
+        *self.devtools.borrow_mut() = Some((port, token));
+    }
+
+    // A load no tab sent (`navigator.sendBeacon`) comes here and not to a tab's
+    // delegate. Unhandled it would go out past every fence.
+    fn load_web_resource(&self, load: WebResourceLoad) {
+        if let Some(hook) = self.loads.borrow_mut().as_mut() {
+            hook(None, load);
+        }
     }
 }
 
@@ -487,7 +521,11 @@ impl Engine {
             .event_loop_waker(Box::new(Waker(wake.clone())))
             .build();
         let devtools = Devtools::default();
-        servo.set_delegate(Rc::new(AppDelegate(devtools.clone())));
+        let loads = LoadHook::default();
+        servo.set_delegate(Rc::new(AppDelegate {
+            devtools: devtools.clone(),
+            loads: loads.clone(),
+        }));
         Self {
             devtools,
             servo,
@@ -497,7 +535,7 @@ impl Engine {
             next_id: Rc::new(Cell::new(1)),
             opened: Rc::default(),
             controls: Rc::default(),
-            loads: Rc::default(),
+            loads,
             notifications: Rc::default(),
             ime_control: Rc::default(),
             desktop_user_agent: servo::prefs::get().user_agent.clone(),
@@ -595,11 +633,7 @@ impl Engine {
     /// stamps onto captured requests (same fixed-seed hash of the same
     /// WebViewId), so a tab index resolves to its captured requests.
     pub fn webview_u64(&self, id: TabId) -> Option<u64> {
-        use std::hash::{Hash, Hasher};
-        let wid = self.page(id)?.webview.id();
-        let mut hasher = std::hash::DefaultHasher::new();
-        wid.hash(&mut hasher);
-        Some(hasher.finish())
+        Some(webview_key(self.page(id)?.webview.id()))
     }
 
     fn page(&self, id: TabId) -> Option<&Page> {
@@ -654,8 +688,9 @@ impl Engine {
     }
 
     /// Paint the tab's page and read it back as RGBA.
-    /// Have `hook` decide every HTTP request of every tab before it is sent.
-    pub fn on_resource_load(&self, hook: impl FnMut(WebResourceLoad) + 'static) {
+    /// Have `hook` decide every HTTP request of every tab before it is sent. It gets
+    /// the requesting tab's webview key with each load.
+    pub fn on_resource_load(&self, hook: impl FnMut(Option<u64>, WebResourceLoad) + 'static) {
         *self.loads.borrow_mut() = Some(Box::new(hook));
     }
 
@@ -1187,6 +1222,58 @@ mod tests {
         let mut page = Headless::new();
         cursor_none_is_reported(&mut page);
         animation_behind_a_slow_stylesheet_starts_at_its_first_keyframe(&mut page);
+        a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
+    }
+
+    /// A scan tab's beacon (sent with no tab), a `MERGE`, a form POST and a WebSocket
+    /// to a public host: the strict fence answers each with a 204 and records it.
+    fn a_beacon_and_a_custom_method_are_held_under_the_strict_fence(page: &mut Headless) {
+        use rever_scope::fence;
+        let _serial = crate::intercept::fence_serial();
+        let notes = Rc::new(RefCell::new(Vec::new()));
+        let noted = notes.clone();
+        page.engine.on_resource_load(crate::intercept::on_load(
+            Arc::default(),
+            crate::intercept::Held::default(),
+            move |patch| noted.borrow_mut().push(patch),
+        ));
+        fence::acquire_strict_fence();
+        // `.test` never resolves: a request the fence let through goes nowhere.
+        page.open(
+            "<!doctype html><form id=f method=post action='http://fence.test/form'>\
+            <input name=a value=1></form><script>\
+            navigator.sendBeacon('http://fence.test/beacon', 'x');\
+            fetch('http://fence.test/merge', { method: 'MERGE' }).catch(function () {});\
+            new WebSocket('ws://fence.test/socket');\
+            document.getElementById('f').submit();</script>",
+        );
+        // Enrolled before Servo runs again, as the app enrols a scan's tab.
+        fence::add_scan_tab(page.engine.webview_u64(page.tab).unwrap());
+        let wanted = [
+            ("http://fence.test/beacon", fence::FenceReason::Mutation),
+            ("http://fence.test/merge", fence::FenceReason::Mutation),
+            ("http://fence.test/form", fence::FenceReason::Mutation),
+            ("http://fence.test/socket", fence::FenceReason::WebSocket),
+        ];
+        let held = |_: &Headless| {
+            let blocks = fence::get_fence_blocks();
+            wanted.iter().all(|(url, reason)| {
+                blocks
+                    .iter()
+                    .any(|block| block.url == *url && block.reason == *reason)
+            })
+        };
+        let all_held = page.spin(held);
+        let blocks = fence::get_fence_blocks();
+        fence::release_strict_fence();
+        page.engine.on_resource_load(|_, _| {});
+        assert!(all_held, "held: {blocks:?}");
+        let beacon_tab = notes
+            .borrow()
+            .iter()
+            .find(|patch| patch.url.as_deref() == Some("http://fence.test/beacon"))
+            .map(|patch| patch.tab_id);
+        assert_eq!(beacon_tab, Some(None), "the beacon is no tab's request");
     }
 
     fn cursor_none_is_reported(page: &mut Headless) {
