@@ -6938,6 +6938,7 @@ dependencies = [
 name = "rever-scope"
 version = "0.0.0"
 dependencies = [
+ "percent-encoding",
  "regex",
  "serde",
  "serde_json",

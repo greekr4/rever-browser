@@ -49,7 +49,8 @@ pub enum Command {
     Tabs(Answer<Vec<TabInfo>>),
     SelectTab(usize, Answer<()>),
     /// Open a URL in a tab without selecting it; answers the new tab's index and id.
-    OpenTab(String, Answer<(usize, crate::engine::TabId)>),
+    /// `true` marks the scan's own tab: it is enrolled before it sends a request.
+    OpenTab(String, bool, Answer<(usize, crate::engine::TabId)>),
     ArmDialog(bool, Option<String>, Answer<()>),
     DialogHistory(usize, Answer<(bool, Vec<DialogRecord>)>),
     ClearDialogs(Answer<()>),
@@ -77,6 +78,57 @@ pub enum Command {
     ),
     /// A command an MCP client's tool call sent: the agent's, not the app's own.
     ByAgent(Box<Command>),
+}
+
+/// Which tab a command acts on, for a public exploration's rule on agents' commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// The tab at this index, or the active tab when `None`.
+    Index(Option<usize>),
+    /// The active tab, which no argument can change.
+    Active,
+    /// It selects another tab, so the owner's view changes.
+    Switch,
+    /// No page in particular.
+    Free,
+}
+
+impl Command {
+    /// The tab this command acts on.
+    pub fn reach(&self) -> Reach {
+        match self {
+            Command::Page(target, _)
+            | Command::Navigate(target, ..)
+            | Command::Evaluate(target, ..)
+            | Command::Screenshot(target, _)
+            | Command::EvaluateIn(target, ..)
+            | Command::FrameOf(target, ..) => Reach::Index(*target),
+            Command::Back(_) | Command::Forward(_) | Command::Reload(_) | Command::Input(..) => {
+                Reach::Active
+            }
+            Command::SelectTab(..) => Reach::Switch,
+            _ => Reach::Free,
+        }
+    }
+
+    /// Answer the command with `error` instead of running it. A command that acts on
+    /// no page is dropped, which answers that the window is closed.
+    pub fn refuse(self, error: String) {
+        match self {
+            Command::Page(_, answer) => drop(answer.send(Err(error))),
+            Command::Evaluate(_, _, answer) => drop(answer.send(Err(error))),
+            Command::Screenshot(_, answer) => drop(answer.send(Err(error))),
+            Command::EvaluateIn(_, _, _, answer) => drop(answer.send(Err(error))),
+            Command::FrameOf(_, _, _, answer) => drop(answer.send(Err(error))),
+            Command::Navigate(_, _, answer)
+            | Command::Back(answer)
+            | Command::Forward(answer)
+            | Command::Reload(answer)
+            | Command::Input(_, answer)
+            | Command::SelectTab(_, answer) => drop(answer.send(Err(error))),
+            _ => {}
+        }
+    }
 }
 
 pub struct AppBrowser {
@@ -218,7 +270,7 @@ impl Browser for AppBrowser {
     }
 
     fn open_tab<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<usize, String>> {
-        let opened = self.ask(|answer| Command::OpenTab(url.to_owned(), answer));
+        let opened = self.ask(|answer| Command::OpenTab(url.to_owned(), false, answer));
         Box::pin(async move { opened.await.map(|(index, _)| index) })
     }
 
