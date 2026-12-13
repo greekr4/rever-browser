@@ -833,6 +833,9 @@ impl Browser {
         // A finished scan lands its report in the report window — after the
         // scan is back in place (open_report_window reads self.scan).
         let finished = was_running && !scan.running();
+        if finished {
+            self.scan_start_tab = None;
+        }
         let finished_with_report = finished && !scan.report.is_empty();
         let finished_with_html = finished && !scan.html.is_empty();
         if !scan.running() {

@@ -3965,7 +3965,15 @@ impl Browser {
                         .and_then(|url| {
                             let address = url.to_string();
                             let id = match redteam::session_source(scan_tab, self.scan_start_tab) {
-                                Some(start) => self.engine.open_with_session_of(url, size, start),
+                                Some(start) => {
+                                    if self.engine.webview_u64(start).is_none() {
+                                        eprintln!(
+                                            "[scan] the tab the scan was started from is closed or asleep: \
+                                            this scan tab opens without its session storage"
+                                        );
+                                    }
+                                    self.engine.open_with_session_of(url, size, start)
+                                }
                                 None => self.engine.open(url, size),
                             }?;
                             // A scan worker's tab gets a space of its own (the
