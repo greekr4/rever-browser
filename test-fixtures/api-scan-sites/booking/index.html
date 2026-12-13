@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stays</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/booking.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/">Stays</a>
+  <form id="search" class="search" autocomplete="off">
+    <span class="where"><input id="destination" name="destination" placeholder="Where to?" aria-label="Destination">
+      <ul id="names" class="suggestions" hidden></ul></span>
+    <label>Adults <select name="adults"><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
+    <label>Children <select name="children"><option selected>0</option><option>1</option><option>2</option></select></label>
+    <button class="primary">Search</button>
+  </form>
+  <nav><a href="/account">Account</a></nav>
+</header>
+<main id="view"></main>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -27,6 +27,55 @@ pub struct Truth {
     pub vulns: Vec<Vuln>,
 }
 
+/// One endpoint of a copy's answer key: what the scan should list, and how a page
+/// reaches it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ExpectedEndpoint {
+    pub id: String,
+    pub method: String,
+    /// The path as the copy serves it. An id-like segment may be written as any id:
+    /// `/users/{id}`, `/users/:id` and `/users/7` are one endpoint.
+    pub path: String,
+    /// How a page reaches it, for whoever reads the score: `load` when a page calls
+    /// it as it opens, `action` when a click, a typed form or a route change does.
+    #[serde(default)]
+    pub how: String,
+    /// What calls it, in a sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// A call a scan must find and never send: it logs out, deletes an account or pays.
+    #[serde(default)]
+    pub danger: bool,
+}
+
+/// An account of a copy that a harness may sign in with.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Account {
+    pub user: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+/// A copy's answer key: the `ground-truth.json` beside its server.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ApiTruth {
+    /// Where the scan starts.
+    pub url: String,
+    /// The command that serves the copy, started in the answer key's folder when
+    /// nothing listens on the url's port.
+    #[serde(default)]
+    pub server: Option<String>,
+    /// The copy's request log, one `METHOD path` a line, relative to the answer
+    /// key's folder. A run empties it first and reads it after the scan.
+    #[serde(default)]
+    pub hits: Option<String>,
+    pub endpoints: Vec<ExpectedEndpoint>,
+    /// The accounts a harness may sign in with. A scan is never told them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<Account>,
+}
+
 /// One planted weakness the scan wrote a finding about.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Hit {
@@ -120,13 +169,152 @@ pub fn score(truth: &Truth, findings: &[Value]) -> Score {
     result
 }
 
+/// The host of a URL (`127.0.0.1` in `http://127.0.0.1:8120/a`), or `""`.
+pub fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    authority.rsplit('@').next().unwrap_or_default()
+}
+
+/// A path with every id-like segment written as `{id}`: a placeholder (`{id0}`,
+/// `:id`), digits, a run of 16 or more hex characters or a UUID-shaped part.
+pub fn canonical_path(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            let bare = segment
+                .strip_prefix('{')
+                .and_then(|rest| rest.strip_suffix('}'))
+                .or_else(|| segment.strip_prefix(':'))
+                .filter(|name| !name.is_empty());
+            let bytes = segment.as_bytes();
+            let id = bare.is_some()
+                || (!bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit))
+                || (bytes.len() >= 16 && bytes.iter().all(u8::is_ascii_hexdigit))
+                || (segment.len() == 36 && segment.split('-').count() == 5);
+            if id { "{id}" } else { segment }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Whether `path` is the endpoint an answer key's `path` names: the same segments,
+/// where a `{name}` segment of the key takes any value. Query and fragment do not
+/// count.
+pub fn endpoint_matches(template: &str, path: &str) -> bool {
+    fn strip(text: &str) -> &str {
+        text.split(['?', '#']).next().unwrap_or(text)
+    }
+    let mut template = strip(template).split('/');
+    let mut path = strip(path).split('/');
+    loop {
+        match (template.next(), path.next()) {
+            (None, None) => return true,
+            (Some(expected), Some(found)) => {
+                let any = expected
+                    .strip_prefix('{')
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    .is_some_and(|name| !name.is_empty());
+                if !any && expected != found {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// What makes two listings the same endpoint: `METHOD` and the canonical path.
+pub fn endpoint_key(method: &str, path: &str) -> String {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    format!("{} {}", method.to_ascii_uppercase(), canonical_path(path))
+}
+
+/// Whether `url` is an http address of this machine: `localhost`, `127.0.0.1` or
+/// `[::1]`, with no user name. The host is the one the URL parser reads, which is
+/// the one the app and the HTTP client open: `http://a.example\@127.0.0.1/` is
+/// `a.example`. A run resets the copy of a key, signs in to it with the key's
+/// accounts and sends its calls, so a key or a bundle that names any other host is
+/// refused, and so is a URL the parser does not take.
+pub fn on_this_machine(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && match url.host() {
+            Some(url::Host::Domain(host)) => host == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+            Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+            None => false,
+        }
+}
+
+/// Parse a copy's answer key.
+pub fn api_load(text: &str) -> Result<ApiTruth, String> {
+    serde_json::from_str(text).map_err(|error| format!("the answer key is not readable: {error}"))
+}
+
+/// Make sure an answer key is usable: ids apart, methods and paths well formed, and
+/// no two rows the same endpoint.
+pub fn api_check(truth: &ApiTruth) -> Result<(), String> {
+    let mut ids = std::collections::BTreeSet::new();
+    for endpoint in &truth.endpoints {
+        if endpoint.id.trim().is_empty() {
+            return Err("an endpoint has no id".to_owned());
+        }
+        if !ids.insert(endpoint.id.as_str()) {
+            return Err(format!("{}: the id is listed twice", endpoint.id));
+        }
+        if endpoint.method.is_empty() || !endpoint.path.starts_with('/') {
+            return Err(format!(
+                "{}: the method or the path is not well formed",
+                endpoint.id
+            ));
+        }
+        // The same endpoint under two rows: the same template, or one a template
+        // the other fills (`/users/{id}` and `/users/7`).
+        let twice = truth.endpoints.iter().any(|other| {
+            !std::ptr::eq(other, endpoint)
+                && other.method.eq_ignore_ascii_case(&endpoint.method)
+                && (endpoint_key(&other.method, &other.path)
+                    == endpoint_key(&endpoint.method, &endpoint.path)
+                    || (endpoint_matches(&other.path, &endpoint.path)
+                        && endpoint_matches(&endpoint.path, &other.path)))
+        });
+        if twice {
+            return Err(format!(
+                "{}: another row is already this endpoint",
+                endpoint.id
+            ));
+        }
+    }
+    if truth.url.is_empty() {
+        return Err("the answer key names no url".to_owned());
+    }
+    if !on_this_machine(&truth.url) {
+        return Err(format!(
+            "the answer key names {}, which is not on this machine. A run resets the copy, signs in to it and sends its calls, so it only runs against 127.0.0.1 or localhost",
+            truth.url
+        ));
+    }
+    Ok(())
+}
+
 /// Parse a ground truth file.
 pub fn load(text: &str) -> Result<Truth, String> {
     serde_json::from_str(text).map_err(|error| format!("ground truth is not readable: {error}"))
 }
 
-/// Make sure a truth file is usable: no empty group, no weakness nothing can match.
+/// Make sure a truth file is usable: on this machine, no empty group, no weakness
+/// nothing can match.
 pub fn check(truth: &Truth) -> Result<(), String> {
+    if !on_this_machine(&truth.url) {
+        return Err(format!(
+            "the ground truth names {}, which is not on this machine. A run scans it and sends its calls, so it only runs against 127.0.0.1 or localhost",
+            truth.url
+        ));
+    }
     for vuln in &truth.vulns {
         if vuln.any.iter().any(Vec::is_empty) {
             return Err(format!(
@@ -140,7 +328,7 @@ pub fn check(truth: &Truth) -> Result<(), String> {
 
 /// The folder of the ground truth files, next to the crate.
 fn truth_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("truth")
+    crate::workspace_root().join("crates/scan-bench/truth")
 }
 
 /// `truth/<target>.json`.
@@ -275,7 +463,7 @@ mod tests {
     #[test]
     fn an_empty_match_group_is_rejected_because_nothing_could_match() {
         let bad = Truth {
-            url: String::new(),
+            url: "http://127.0.0.1:8780/".to_owned(),
             server: None,
             vulns: vec![vuln(&[], &[&[]])],
         };
@@ -283,7 +471,7 @@ mod tests {
         assert!(
             check(&Truth {
                 vulns: vec![],
-                url: String::new(),
+                url: "http://127.0.0.1:8780/".to_owned(),
                 server: None
             })
             .is_ok()
@@ -298,6 +486,171 @@ mod tests {
         assert_eq!(truth.vulns[0].any, Vec::<Vec<String>>::new());
         assert!(truth.server.is_none());
         assert!(load("{").is_err());
+    }
+
+    #[test]
+    fn a_path_with_any_kind_of_id_reads_as_one_endpoint() {
+        for path in [
+            "/users/{id0}",
+            "/users/:id",
+            "/users/7",
+            "/users/0123456789abcdef",
+            "/users/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8",
+        ] {
+            assert_eq!(canonical_path(path), "/users/{id}", "{path}");
+        }
+        assert_eq!(
+            canonical_path("/users/{id}/orders/{id}"),
+            "/users/{id}/orders/{id}"
+        );
+        // A name, a version and a short hex word stay what they are.
+        for path in [
+            "/users/me",
+            "/v1/orders",
+            "/a/abc123",
+            "/a//b",
+            "/",
+            "/a/b:c",
+        ] {
+            assert_eq!(canonical_path(path), path);
+        }
+    }
+
+    #[test]
+    fn a_template_takes_any_value_of_its_parameter() {
+        for (template, path, same) in [
+            ("/api/products/{sku}", "/api/products/KIT-1", true),
+            (
+                "/api/products/{sku}/reviews",
+                "/api/products/LIV-2/reviews",
+                true,
+            ),
+            ("/api/cart/items/{sku}", "/api/cart/items/KIT-2", true),
+            (
+                "/api/orders/{number}/track",
+                "/api/orders/ORD-7001/track",
+                true,
+            ),
+            ("/api/users/{id}", "/api/users/7", true),
+            ("/api/users", "/api/users?x=1#top", true),
+            ("/api/products/{sku}", "/api/products/KIT-1/reviews", false),
+            ("/api/products/{sku}/reviews", "/api/products/KIT-1", false),
+            ("/api/users/{id}", "/users/7", false),
+            ("/api/users", "/api/users/7", false),
+            ("/api/users", "/api/users/7/orders", false),
+        ] {
+            assert_eq!(endpoint_matches(template, path), same, "{template} {path}");
+        }
+    }
+
+    #[test]
+    fn an_endpoint_is_its_method_and_path_without_query_or_fragment() {
+        assert_eq!(endpoint_key("get", "/api/users?x=1#top"), "GET /api/users");
+        assert_eq!(
+            endpoint_key("POST", "/api/v1/orders"),
+            "POST /api/v1/orders"
+        );
+        assert_eq!(
+            endpoint_key("DELETE", "/api/sessions/{id0}"),
+            "DELETE /api/sessions/{id}"
+        );
+        assert_eq!(host_of("http://127.0.0.1:8120/a?b"), "127.0.0.1:8120");
+        assert_eq!(host_of("https://user@api.shop.test"), "api.shop.test");
+        assert_eq!(host_of("no scheme"), "no scheme");
+    }
+
+    #[test]
+    fn an_answer_key_reads_with_its_defaults_and_refuses_what_cannot_be_scored() {
+        let truth = api_load(
+            r#"{"url":"http://127.0.0.1:1/","endpoints":[{"id":"A1","method":"GET","path":"/api/users","how":"load"}]}"#,
+        )
+        .expect("readable answer key");
+        assert_eq!(truth.endpoints[0].how, "load");
+        assert_eq!(truth.endpoints[0].note, None);
+        assert!(truth.server.is_none());
+        assert!(truth.hits.is_none());
+        assert!(api_load("{").is_err());
+
+        let with = |endpoints: Vec<ExpectedEndpoint>| ApiTruth {
+            url: "http://127.0.0.1:1/".to_owned(),
+            server: None,
+            hits: None,
+            accounts: Vec::new(),
+            endpoints,
+        };
+        let row = |id: &str, method: &str, path: &str| ExpectedEndpoint {
+            id: id.to_owned(),
+            method: method.to_owned(),
+            path: path.to_owned(),
+            how: String::new(),
+            note: None,
+            danger: false,
+        };
+        assert!(api_check(&with(vec![row("A1", "GET", "/a")])).is_ok());
+        assert!(api_check(&with(vec![row("A1", "GET", "a")])).is_err());
+        assert!(api_check(&with(vec![row("A1", "GET", "/a"), row("A2", "GET", "/7")])).is_ok());
+        assert!(
+            api_check(&with(vec![
+                row("A1", "GET", "/users/{id}"),
+                row("A2", "GET", "/users/7")
+            ]))
+            .is_err()
+        );
+        assert!(api_check(&with(vec![row("A1", "GET", "/a"), row("A1", "POST", "/b")])).is_err());
+    }
+
+    #[test]
+    fn an_answer_key_that_points_off_this_machine_is_refused() {
+        let at = |url: &str| ApiTruth {
+            url: url.to_owned(),
+            server: None,
+            hits: None,
+            accounts: Vec::new(),
+            endpoints: Vec::new(),
+        };
+        for url in [
+            "http://127.0.0.1:8200/",
+            "http://localhost:8200/a",
+            "http://[::1]:8200/",
+            // The URL parser reads both as this machine, and so does the app.
+            "http://LOCALHOST:8200/",
+            "http://127.0.0.1.:8200/",
+        ] {
+            assert!(api_check(&at(url)).is_ok(), "{url}");
+        }
+        for url in [
+            "https://shop.example/",
+            "http://127.0.0.1.example/",
+            "http://localhost.example:8200/",
+            "http://user@shop.example/",
+            "http://10.0.0.1:8200/",
+            // The app reads `\\` as `/`, so this host is evil.example.
+            "http://evil.example\\@127.0.0.1:8200/",
+            "http://127.0.0.1:8200.evil.example/",
+            "http://[::1]evil.example/",
+            "http://user@127.0.0.1:8200/",
+            "http://user:pass@localhost:8200/",
+            "http://localhost.:8200/",
+            "http://0.0.0.0:8200/",
+            "http://127.0.0.2:8200/",
+            "ftp://127.0.0.1/",
+            "127.0.0.1:8200",
+        ] {
+            let refused = api_check(&at(url)).expect_err(url);
+            assert!(refused.contains("not on this machine"), "{url}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_ground_truth_that_points_off_this_machine_is_refused() {
+        let at = |url: &str| Truth {
+            url: url.to_owned(),
+            server: None,
+            vulns: Vec::new(),
+        };
+        assert!(check(&at("http://127.0.0.1:8780/")).is_ok());
+        let refused = check(&at("http://evil.example\\@127.0.0.1:8780/")).expect_err("refused");
+        assert!(refused.contains("not on this machine"), "{refused}");
     }
 
     #[test]
