@@ -562,7 +562,8 @@ pub fn static_asset(path: &str) -> bool {
 
 /// A JSONP data request looks like a script load. Recognize one callback name
 /// without evaluating any part of the request or response. A captured `body` must
-/// start with that name and `(`.
+/// start with that name and `(`, after an optional `/**/` and the
+/// `typeof name === 'function' &&` guard that Express's `res.jsonp` writes.
 pub fn jsonp_script(method: &str, url: &Url, mime: Option<&str>, body: Option<&str>) -> bool {
     static NAME: LazyLock<Regex> =
         LazyLock::new(|| fixed_regex(r"^[$a-zA-Z_][$a-zA-Z_0-9]*(\.[$a-zA-Z_][$a-zA-Z_0-9]*)*$"));
@@ -581,13 +582,29 @@ pub fn jsonp_script(method: &str, url: &Url, mime: Option<&str>, body: Option<&s
     }
     let mut callbacks = url.query_pairs().filter(|(key, _)| key == "callback");
     callbacks.next().is_some_and(|(_, name)| {
-        NAME.is_match(&name)
-            && body.is_none_or(|body| {
-                body.trim_start()
-                    .strip_prefix(name.as_ref())
-                    .is_some_and(|rest| rest.starts_with('('))
-            })
+        NAME.is_match(&name) && body.is_none_or(|body| jsonp_body(body, &name))
     }) && callbacks.next().is_none()
+}
+
+/// Whether `body` starts as a call of `name`, read as text only. An empty body is
+/// one the capture did not keep.
+fn jsonp_body(body: &str, name: &str) -> bool {
+    let calls = |text: &str| {
+        text.strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('('))
+    };
+    let start = body.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let start = start.strip_prefix("/**/").unwrap_or(start).trim_start();
+    let guarded = |kind: &str| {
+        start
+            .strip_prefix("typeof ")
+            .and_then(|rest| rest.strip_prefix(name))
+            .and_then(|rest| rest.trim_start().strip_prefix("==="))
+            .and_then(|rest| rest.trim_start().strip_prefix(kind))
+            .and_then(|rest| rest.trim_start().strip_prefix("&&"))
+            .is_some_and(|rest| calls(rest.trim_start()))
+    };
+    body.is_empty() || calls(start) || guarded("'function'") || guarded("\"function\"")
 }
 
 pub fn scrub_secrets(text: &str) -> String {
@@ -3367,6 +3384,32 @@ mod tests {
         for different in [r#"{"id":"v3","n":"3"}"#, r#"{"id":"other","n":3}"#] {
             calls[3].response_body = Some(different.into());
             assert_eq!(compile(&calls).commands.len(), 4);
+        }
+    }
+
+    #[test]
+    fn a_jsonp_body_may_start_with_a_comment_or_the_express_guard() {
+        let url = Url::parse("https://a.test/data?callback=app.cb").expect("a URL");
+        let jsonp = |body| jsonp_script("GET", &url, Some("text/javascript"), Some(body));
+        for body in [
+            "app.cb({})",
+            " /**/app.cb({})",
+            "/**/ typeof app.cb === 'function' && app.cb({\"a\":1});",
+            "typeof app.cb === \"function\" && app.cb([])",
+            "\u{feff}app.cb(1)",
+            "",
+        ] {
+            assert!(jsonp(body), "{body}");
+        }
+        for body in [
+            "var app = {};",
+            "(function () { app.cb({}) })()",
+            "/**/ typeof app.cb === 'function' && other({})",
+            "typeof app.cb === 'function' || app.cb({})",
+            "app.cbx({})",
+            "/**/",
+        ] {
+            assert!(!jsonp(body), "{body}");
         }
     }
 

@@ -48,7 +48,20 @@ pub struct SendOutcome {
     pub error: Option<String>,
 }
 
+/// The start of the error of a reply whose body broke off after its status came.
+const BODY_BROKE_OFF: &str = "sent, but the response body could not be read";
+
 impl SendOutcome {
+    /// The server answered with a status, even if the body broke off later. A refused,
+    /// held (the fence's 204) or failed send did not.
+    pub fn answered(&self) -> bool {
+        self.status != 0
+            && self
+                .error
+                .as_deref()
+                .is_none_or(|error| error.starts_with(BODY_BROKE_OFF))
+    }
+
     fn refused(error: String) -> Self {
         SendOutcome {
             error: Some(error),
@@ -187,12 +200,7 @@ async fn send_unfenced(spec: &RequestSpec, timeout: Duration, verify_tls: bool) 
             let slice = &bytes[..bytes.len().min(MAX_BODY_BYTES)];
             (String::from_utf8_lossy(slice).into_owned(), None)
         }
-        Err(error) => (
-            String::new(),
-            Some(format!(
-                "sent, but the response body could not be read: {error}"
-            )),
-        ),
+        Err(error) => (String::new(), Some(format!("{BODY_BROKE_OFF}: {error}"))),
     };
 
     SendOutcome {
@@ -245,6 +253,7 @@ mod tests {
         let out = send(&spec("https://evil.test/x", "GET"), Duration::from_secs(1)).await;
         assert_eq!(out.status, 0);
         assert!(out.error.as_deref().unwrap_or("").contains("Out of scope"));
+        assert!(!out.answered());
         rever_scope::scope::clear_scope();
     }
 
@@ -344,6 +353,7 @@ mod tests {
             "{:?}",
             out.error
         );
+        assert!(out.answered());
     }
 
     /// A throwaway self-signed certificate for 127.0.0.1 and its key, DER in
@@ -432,6 +442,8 @@ mod tests {
                 .unwrap_or("")
                 .contains("recorded, not sent")
         );
+        // A held request is a 204 that never left: it is not an answer.
+        assert!(!out.answered());
     }
 
     #[tokio::test]

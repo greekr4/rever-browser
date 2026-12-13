@@ -346,7 +346,7 @@ impl Tool for CorsProbe {
                 let mut variant = base.clone();
                 set_header(&mut variant, "Origin", &origin);
                 let out = send(&variant, SEND_TIMEOUT).await;
-                let sent = out.status != 0 && out.status != 204 && out.error.is_none();
+                let sent = out.status != 204 && out.answered();
                 let got_acao = out.header("access-control-allow-origin").map(str::to_owned);
                 let got_acac = credentials_allowed(out.header("access-control-allow-credentials"));
                 let issue = if sent {
@@ -527,6 +527,50 @@ mod tests {
         assert_eq!(out["findingsCount"], json!(findings.len()));
         assert_eq!(findings[0]["severity"], "high");
         assert_eq!(findings[0]["status"], "validated");
+    }
+
+    #[tokio::test]
+    async fn a_reflected_origin_is_found_even_when_the_body_breaks_off() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let read = socket.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..read]).into_owned();
+            let origin = request
+                .lines()
+                .find_map(|line| line.strip_prefix("origin: "))
+                .unwrap_or_default()
+                .to_owned();
+            // The headers come in full; the body stops short of its length.
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: {origin}\r\n\
+                 Access-Control-Allow-Credentials: true\r\nContent-Length: 100\r\n\r\nshort"
+            );
+            socket.write_all(reply.as_bytes()).unwrap();
+        });
+        let ctx = ToolContext::for_tests();
+        let url = format!("http://127.0.0.1:{port}/api/me");
+        ctx.traffic.lock().unwrap().upsert(
+            rever_core::traffic::RequestPatch {
+                request_id: "r1".to_owned(),
+                url: Some(url),
+                method: Some("GET".to_owned()),
+                resource_type: Some("XHR".to_owned()),
+                status: Some(200),
+                ..Default::default()
+            },
+            0,
+        );
+        let result = CorsProbe.call(&ctx, json!({ "requestId": "r1" })).await;
+        server.join().unwrap();
+        let result = serde_json::to_value(&result).unwrap();
+        let out: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap())
+            .expect("the report");
+        assert_eq!(out["active"]["sent"], json!(true), "{out}");
+        assert_eq!(out["vulnerable"], json!(true), "{out}");
     }
 
     #[test]
