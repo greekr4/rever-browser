@@ -25,6 +25,12 @@ pub const SECRETS_JSON: &str = "secrets.json";
 /// Keeps the sign-in file out of git when the folder sits in a project.
 pub const GITIGNORE: &str = ".gitignore";
 
+/// The folder an export is written under when nobody names one. The app keeps its
+/// reports in `~/Downloads`, and an export goes to a folder of its own in it.
+pub fn default_root() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads")
+}
+
 /// The User-Agent the curl script sends until the user changes it to their own.
 const UA: &str = "rever-api";
 

@@ -55,7 +55,24 @@ fn resource_type_of(kind: &str) -> Option<&'static str> {
     })
 }
 
-fn guess_resource_type(mime_type: &str) -> &'static str {
+/// Whether a script of the page asked for the answer. A HAR without `_resourceType`
+/// says it only here: `fetch` and `XMLHttpRequest` send `Sec-Fetch-Dest: empty`, and
+/// a page, an image or a script asks for its own kind.
+fn asked_by_a_script(request: Option<&Value>) -> bool {
+    request
+        .and_then(|request| request.get("headers"))
+        .and_then(Value::as_array)
+        .is_some_and(|headers| {
+            headers.iter().any(|header| {
+                text(Some(header), "name")
+                    .is_some_and(|name| name.eq_ignore_ascii_case("sec-fetch-dest"))
+                    && text(Some(header), "value")
+                        .is_some_and(|value| value.trim().eq_ignore_ascii_case("empty"))
+            })
+        })
+}
+
+fn guess_resource_type(mime_type: &str, by_a_script: bool) -> &'static str {
     let has = |part| mime_type.contains(part);
     if has("javascript") || has("ecmascript") {
         "Script"
@@ -69,6 +86,9 @@ fn guess_resource_type(mime_type: &str) -> &'static str {
         "Image"
     } else if mime_type.starts_with("font/") || has("woff") || has("ttf") || has("otf") {
         "Font"
+    } else if mime_type.is_empty() && by_a_script {
+        // An answer with no content, as a 204, names no type of its own.
+        "Fetch"
     } else {
         "Other"
     }
@@ -258,7 +278,7 @@ fn to_entry(raw: &Value, request_id: String) -> Option<StoredRequest> {
         host,
         method: text(request, "method").unwrap_or("GET").to_owned(),
         resource_type: resource_type_of(text(Some(raw), "_resourceType").unwrap_or_default())
-            .unwrap_or_else(|| guess_resource_type(mime_type))
+            .unwrap_or_else(|| guess_resource_type(mime_type, asked_by_a_script(request)))
             .to_owned(),
         started_at,
         // shortcut: a fractional HAR `time` is floored to whole ms (the TypeScript keeps
@@ -297,6 +317,47 @@ fn to_entry(raw: &Value, request_id: String) -> Option<StoredRequest> {
         }),
         ..StoredRequest::default()
     })
+}
+
+/// HAR files over this are refused rather than parsed into memory.
+pub const MAX_HAR_BYTES: u64 = 300 * 1024 * 1024;
+
+/// The text of a HAR file's `bytes` as the app reads it: a lone surrogate escape
+/// becomes U+FFFD and a stray byte does not refuse the file (lossy, like Node's
+/// `utf8` decoding).
+pub fn har_text(mut bytes: Vec<u8>) -> String {
+    replace_lone_surrogate_escapes(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Rewrites every `\uD800`–`\uDFFF` escape that has no partner to `\ufffd`.
+/// JSON.parse reads such an escape as a lone surrogate; serde_json refuses the
+/// whole document, and a Rust string could not hold one. Python writes them
+/// for bytes it could not decode (surrogateescape), so a mitmproxy HAR can
+/// carry them. U+FFFD is one UTF-16 unit too: every length stays what it was.
+fn replace_lone_surrogate_escapes(json: &mut [u8]) {
+    let unit = |json: &[u8], at: usize| {
+        let hex = json.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    };
+    let mut at = 0;
+    while at < json.len() {
+        if json.get(at) != Some(&b'\\') {
+            at += 1;
+            continue;
+        }
+        at += match (unit(json, at), unit(json, at + 6)) {
+            (Some(0xD800..=0xDBFF), Some(0xDC00..=0xDFFF)) => 12,
+            (Some(0xD800..=0xDFFF), _) => {
+                if let Some(hex) = json.get_mut(at + 2..at + 6) {
+                    hex.copy_from_slice(b"fffd");
+                }
+                6
+            }
+            // Any other escape, an escaped backslash included.
+            _ => 2,
+        };
+    }
 }
 
 pub fn har_to_entries(har: &Value, import_id: &str) -> Result<HarImportResult, NotAHar> {
@@ -338,6 +399,32 @@ pub fn har_to_entries(har: &Value, import_id: &str) -> Result<HarImportResult, N
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    use super::replace_lone_surrogate_escapes;
+
+    #[test]
+    fn replaces_only_lone_surrogate_escapes_with_fffd() {
+        let fixed = |json: &str| {
+            let mut bytes = json.as_bytes().to_vec();
+            replace_lone_surrogate_escapes(&mut bytes);
+            String::from_utf8(bytes).expect("utf-8")
+        };
+        // A lone low, a lone high (either hex case), a pair, a lone high after a pair.
+        assert_eq!(
+            fixed(r#""a\udcffb\uD83Dc\ud83d\ude00d\ud83d""#),
+            r#""a\ufffdb\ufffdc\ud83d\ude00d\ufffd""#
+        );
+        // Two highs in a row: the first is lone, the second has its partner.
+        assert_eq!(fixed(r#""\ud83d\ud83d\ude00""#), r#""\ufffd\ud83d\ude00""#);
+        // An escaped backslash followed by the letters "ud83d" is text.
+        assert_eq!(fixed(r#""\\ud83d \\\ud83d""#), r#""\\ud83d \\\ufffd""#);
+        // Other escapes, a cut-off escape and non-ASCII text are left alone.
+        for same in [r#""\n\u0041\"한😀""#, r#""\ud8"#, "\\", ""] {
+            assert_eq!(fixed(same), same);
+        }
+        // A high surrogate whose partner is cut off is lone.
+        assert_eq!(fixed(r#""\ud83d\ude"#), r#""\ufffd\ude"#);
+    }
 
     use super::*;
 
@@ -440,6 +527,38 @@ mod tests {
                 ..StoredRequest::default()
             }
         );
+    }
+
+    /// An entry without `_resourceType` whose answer is a 204: no content of any
+    /// type. `request_headers` are the headers of the request.
+    fn no_content(request_headers: Value) -> Value {
+        json!({
+            "startedDateTime": "2026-10-08T00:00:00Z",
+            "time": 12,
+            "request": {
+                "method": "DELETE",
+                "url": "https://x.io/api/cart/items/1",
+                "headers": request_headers
+            },
+            "response": { "status": 204, "headers": [], "content": { "size": 0, "mimeType": "" } }
+        })
+    }
+
+    #[test]
+    fn a_call_a_script_made_that_is_answered_with_no_content_type_is_a_fetch() {
+        // A HAR without `_resourceType` names the kind by the type of the answer,
+        // and a 204 has none. The request says who made it: a fetch sends
+        // `Sec-Fetch-Dest: empty`.
+        let entry = no_content(json!([{ "name": "Sec-Fetch-Dest", "value": "empty" }]));
+        let result = har_to_entries(&har(vec![entry]), "i").unwrap();
+        assert_eq!(result.entries[0].resource_type, "Fetch");
+    }
+
+    #[test]
+    fn an_answer_with_no_content_type_is_other_when_no_script_asked_for_it() {
+        let entry = no_content(json!([]));
+        let result = har_to_entries(&har(vec![entry]), "i").unwrap();
+        assert_eq!(result.entries[0].resource_type, "Other");
     }
 
     #[test]

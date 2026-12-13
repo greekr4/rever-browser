@@ -79,7 +79,7 @@ pub trait ClientHost: RepeaterSender {
     /// The folder an export is written under. The app keeps its reports in
     /// `~/Downloads`, and an export goes to a folder of its own in it.
     fn exports_dir(&self) -> PathBuf {
-        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads")
+        rever_api_export::folder::default_root()
     }
 
     /// Shows `path` where the user keeps files, selected in its folder. Finder on
