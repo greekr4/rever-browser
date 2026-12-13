@@ -490,6 +490,8 @@ struct Turn {
     limit: Option<Duration>,
     /// Page actions an explore worker took ([`EXPLORE_ACTIONS`]).
     actions: u8,
+    /// Tool calls the worker made so far.
+    calls: u8,
     /// A usage event with tokens in it arrived for this worker.
     counted: bool,
     /// The worker's number in the scan's log (`w1`, `w2` and on).
@@ -527,6 +529,7 @@ impl Turn {
             started: Instant::now(),
             limit,
             actions: 0,
+            calls: 0,
             counted: false,
             id,
             tokens: 0,
@@ -641,6 +644,10 @@ pub struct ScanRun {
     pause_until: Option<Instant>,
     /// The one-line tool signatures the app adds to every prompt ([`tool_cards`]).
     tool_cards: String,
+    /// The model reports a response's usage when the response ends, after its tool
+    /// call (GLM through the Claude CLI). A worker's first call is then not judged
+    /// for a missing count.
+    usage_after_call: bool,
     /// Each page's tab index in `browser_tabs`, once the app opened the tab.
     tab_of: std::collections::HashMap<String, usize>,
     /// For each endpoint waiting for its probes: where its probes are in the list
@@ -756,6 +763,7 @@ impl ScanRun {
             parallel: *MAX_PARALLEL,
             pause_until: None,
             tool_cards: String::new(),
+            usage_after_call: false,
             tab_of: Default::default(),
             probe_plan: Vec::new(),
             probe_notes: Default::default(),
@@ -1243,6 +1251,11 @@ impl ScanRun {
         self.tool_cards = cards;
     }
 
+    /// Say that the workers' model reports usage only after a tool call (GLM).
+    pub fn set_usage_after_call(&mut self, late: bool) {
+        self.usage_after_call = late;
+    }
+
     /// The prompt as a session gets it: with the tool signatures under it.
     fn with_cards(&self, prompt: impl AsRef<str>) -> String {
         if self.tool_cards.is_empty() {
@@ -1358,10 +1371,14 @@ impl ScanRun {
                     // cut off at its deadline, or refused by the dedup/noise gate,
                     // persisted nothing yet still bumped the count.
                     turn.outcome.pending_cli = !calls.is_empty();
+                    turn.calls = turn.calls.saturating_add(1);
                     // The model answered, so its call was counted before this: no
                     // count means the caps cannot see the spend. A public target
-                    // stops rather than run blind. A lab target only says so.
-                    if self.explore && !turn.done && !turn.counted {
+                    // stops rather than run blind. A lab target only says so. A
+                    // model that reports usage after the call (GLM) is judged from
+                    // the worker's second call.
+                    let judged = turn.calls > 1 || !self.usage_after_call;
+                    if self.explore && !turn.done && !turn.counted && judged {
                         if self.holds_fence() {
                             self.stop_for("No token count from the model. The worker stopped");
                             self.cut_turn(turn, "fail_closed");
@@ -2462,6 +2479,7 @@ impl ScanRun {
                     job: None,
                     stopped: false,
                     actions: 0,
+                    calls: 0,
                     counted: false,
                     id,
                     tokens: 0,
@@ -4643,6 +4661,7 @@ mod tests {
             job: None,
             stopped: false,
             actions: 0,
+            calls: 0,
             counted: false,
             id: 0,
             tokens: 0,
@@ -5350,6 +5369,7 @@ mod api_scan_tests {
                 started: Instant::now(),
                 limit: Some(EXPLORE_DEADLINE),
                 actions: 0,
+                calls: 0,
                 counted: false,
                 id: 1,
                 tokens: 0,
@@ -6234,6 +6254,55 @@ mod api_scan_tests {
             call[0] = usage(0, 0);
             scan.apply_events(&mut turn, call);
             assert_eq!((turn.done, scan.stop), (true, true));
+        }
+
+        #[test]
+        fn a_glm_worker_s_first_call_is_not_judged_for_its_token_count() {
+            let mut scan = exploring_public();
+            scan.set_usage_after_call(true);
+            // The worker's own tab is 0, the tab its calls name.
+            scan.tab_of.insert(LAB.to_owned(), 0);
+            let mut turn = live_turn(LAB);
+            let uncounted = || {
+                let mut call = action("browser_click", TARGET);
+                call.remove(0);
+                call
+            };
+            scan.apply_events(&mut turn, uncounted());
+            // GLM gives the usage of a response after its tool call.
+            assert_eq!((turn.done, scan.stop), (false, false));
+            scan.apply_events(&mut turn, uncounted());
+            assert_eq!((turn.done, turn.stopped, scan.stop), (true, true, true));
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            assert!(logged(&scan, "No token count from the model"));
+        }
+
+        #[test]
+        fn the_usage_a_glm_response_gives_after_its_call_counts_in_full() {
+            let mut scan = exploring_public();
+            scan.set_usage_after_call(true);
+            // The worker's own tab is 0, the tab its calls name.
+            scan.tab_of.insert(LAB.to_owned(), 0);
+            let mut turn = live_turn(LAB);
+            let uncounted = || {
+                let mut call = action("browser_click", TARGET);
+                call.remove(0);
+                call
+            };
+            scan.apply_events(&mut turn, uncounted());
+            // Zeros when the response starts and the input side when it ends.
+            let end = AgentEvent::Usage(Usage {
+                input: 3_037,
+                cache_read: 2_112,
+                output: 34,
+                ..Usage::default()
+            });
+            scan.apply_events(&mut turn, vec![usage(0, 0), end]);
+            assert_eq!(scan.tokens_total, 5_183);
+            scan.apply_events(&mut turn, uncounted());
+            assert_eq!((turn.done, scan.stop), (false, false));
+            assert!(!logged(&scan, "No token count"));
         }
 
         #[test]
