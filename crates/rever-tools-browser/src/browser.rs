@@ -412,8 +412,9 @@ tool!(
 );
 
 /// What a call is told when it would act outside the tabs of the scan that explores.
-const SCAN_TAB_ONLY: &str = "Skipped: while a scan explores, a page action needs \"tab\" \
-    with the index of a scan tab, the one from your instructions.";
+const SCAN_TAB_ONLY: &str = "Skipped: an API scan is exploring, and until it ends a page \
+    action runs only in the scan's own tabs. A scan worker passes \"tab\" with the index \
+    from its instructions. Any other caller waits for the scan to end and does not retry.";
 
 /// Why a click, a typed text, a select or a navigation may not go to `tab` now: while
 /// an API scan explores, on any host, they act on the scan's worker tabs only. A call
@@ -435,8 +436,8 @@ const NEVER_PRESSED: &str = "Skipped: a scan never sends a message or mail, pays
 /// scan to see its call). Sign out is here because it ends the session the scan runs
 /// on. A control with no name cannot be judged and passes.
 fn sends_pays_or_leaves(name: &str) -> bool {
-    const WORDS: [&str; 5] = ["send", "pay", "purchase", "logout", "signout"];
-    const PARTS: [&str; 19] = [
+    const WORDS: [&str; 4] = ["send", "purchase", "logout", "signout"];
+    const PARTS: [&str; 24] = [
         "sign out",
         "log out",
         "place order",
@@ -450,18 +451,48 @@ fn sends_pays_or_leaves(name: &str) -> bool {
         "보내기",
         "발송",
         "결제",
+        // A common misspelling of 결제하기.
+        "결재하기",
         "구매하기",
+        "바로구매",
         "주문하기",
+        "송금",
+        "이체",
         "로그아웃",
+        "로그 아웃",
         "탈퇴",
         "계정 삭제",
         "계정삭제",
     ];
+    // Opening a list or a settings page pays and sends nothing.
+    const VIEWS: [&str; 5] = ["내역", "조회", "관리", "수단", "history"];
+    // "Apple Pay" picks a method. "Pay with Apple Pay" pays.
+    const PAY_BRANDS: [&str; 7] = [
+        "apple", "google", "samsung", "naver", "kakao", "amazon", "shop",
+    ];
     // "내보내기" is an export and holds "보내기".
     let name = name.to_lowercase().replace("내보내기", "");
-    let spaced = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    name.split(|c: char| !c.is_alphanumeric())
-        .any(|word| WORDS.contains(&word))
+    if VIEWS.iter().any(|view| name.contains(view)) {
+        return false;
+    }
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let pays = |at: usize| at == 0 || !PAY_BRANDS.contains(&words[at - 1]);
+    // "sign-out" and "log  out" read as "sign out" and "log out".
+    let spaced = name
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    words.iter().any(|word| WORDS.contains(word))
+        || (0..words.len()).any(|at| words[at] == "pay" && pays(at))
+        || (words.contains(&"payment")
+            && (["submit", "make", "complete"]
+                .iter()
+                .any(|verb| words.contains(verb))
+                || spaced.contains("proceed to")))
         || PARTS.iter().any(|part| spaced.contains(part))
 }
 
@@ -1791,6 +1822,18 @@ mod tests {
             "주문하기",
             "로그아웃",
             "계정 삭제",
+            "Submit payment",
+            "Make a payment",
+            "Complete payment",
+            "Proceed to payment",
+            "Pay with Apple Pay",
+            "Sign-out",
+            "Log-out",
+            "로그 아웃",
+            "바로구매",
+            "결재하기",
+            "송금",
+            "계좌 이체",
         ] {
             assert!(sends_pays_or_leaves(name), "{name}");
         }
@@ -1809,6 +1852,24 @@ mod tests {
             "삭제",
             "CSV 내보내기",
             "",
+            // Lists and settings: nothing is paid or sent by opening them.
+            "결제 내역",
+            "결제 수단",
+            "결제 정보 관리",
+            "주문 조회",
+            "발송 조회",
+            "발송 내역",
+            "Purchase history",
+            // A method picker.
+            "Apple Pay",
+            "Naver Pay",
+            // Too wide for "only sending, paying and leaving".
+            "Buy",
+            "Subscribe",
+            "Checkout",
+            "제출",
+            "구매",
+            "주문",
         ] {
             assert!(!sends_pays_or_leaves(name), "{name}");
         }
@@ -1976,9 +2037,7 @@ mod tests {
             ];
             for answer in answers {
                 assert!(
-                    answer
-                        .as_ref()
-                        .is_ok_and(|text| text.starts_with("Skipped: while a scan explores")),
+                    answer.as_ref().is_ok_and(|text| text == SCAN_TAB_ONLY),
                     "tab {tab:?}: {answer:?}"
                 );
             }
