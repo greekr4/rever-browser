@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Needs Node 24.2 or later for import.meta.main.
 // The API bench's stream-json worker. Codex supplies structured tool requests.
 // The app decides on each request before revb runs, exactly as for its CLI worker.
 import { spawn, spawnSync } from "node:child_process";
@@ -34,6 +35,13 @@ const send = message => process.stdout.write(JSON.stringify(message) + "\n");
 const stream = event => send({type: "stream_event", event});
 const lines = input => createInterface({input})[Symbol.asyncIterator]();
 
+// No shell, apps, plugins, web search or MCP server. An empty mcp_servers adds none;
+// scan-bench refuses a CODEX_HOME whose config.toml names one.
+export const CODEX_ARGS = ["app-server", "--stdio", "--disable", "shell_tool",
+  "--disable", "apps", "--disable", "plugins", "--disable", "computer_use",
+  "--disable", "hooks", "--disable", "multi_agent", "-c", 'web_search="disabled"',
+  "-c", "mcp_servers={}"];
+
 export function verified(result) {
   return result?.modelProvider === "openai" && result.model === "gpt-6.3-astra" &&
     result.reasoningEffort === "low";
@@ -54,9 +62,7 @@ async function worker(preflight) {
   const log = join(env.REVER_USER_DATA_DIR, "agent-scratch", "codex-" + process.pid + ".jsonl");
   const record = (type, message) => appendFileSync(log,
     JSON.stringify({timestamp: new Date().toISOString(), type, message}) + "\n");
-  const child = spawn("codex", ["app-server", "--stdio", "--disable", "shell_tool",
-    "--disable", "apps", "--disable", "plugins", "--disable", "computer_use",
-    "--disable", "hooks", "--disable", "multi_agent", "-c", 'web_search="disabled"'],
+  const child = spawn("codex", CODEX_ARGS,
     {stdio: ["pipe", "pipe", "ignore"], timeout: preflight ? 30000 : 0});
   const rpc = data => child.stdin.write(JSON.stringify({jsonrpc: "2.0", ...data}) + "\n");
   rpc({id: 1, method: "initialize", params: {clientInfo: {name: "scan-bench", version: "1"},

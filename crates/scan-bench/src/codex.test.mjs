@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { callArgs, allowed, usage, verified } from "./codex.mjs";
+import { callArgs, allowed, usage, verified, CODEX_ARGS } from "./codex.mjs";
+
+test("codex_starts_with_no_shell_web_search_or_mcp_server", () => {
+  const overrides = CODEX_ARGS.flatMap((arg, i) => CODEX_ARGS[i - 1] === "-c" ? [arg] : []);
+  assert.deepEqual(overrides, ['web_search="disabled"', "mcp_servers={}"]);
+  assert.ok(CODEX_ARGS.includes("shell_tool"));
+});
 
 test("only_the_requested_codex_provider_model_and_effort_can_start", () => {
   const good = {modelProvider: "openai", model: "gpt-6.3-astra", reasoningEffort: "low"};

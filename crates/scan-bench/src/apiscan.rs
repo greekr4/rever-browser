@@ -17,6 +17,8 @@
 //!
 //! The model is whatever `REVER_TEST_SCAN_MODEL` names. A run counts only when the
 //! scan's log and the CLI's session logs agree on the agent that answered.
+//! Codex reads `CODEX_HOME`, which must be a folder made for the bench under
+//! `~/.rever-e2e` with no MCP server in its `config.toml`, never `~/.codex`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1769,6 +1771,43 @@ fn score_run(
 pub const CODEX_MODEL: &str = "gpt-6.3-astra";
 pub const CODEX_EFFORT: &str = "low";
 
+/// The Codex home of a run: a folder made for the bench under `~/.rever-e2e` of
+/// `home`, never the user's own `~/.codex`, with no MCP server in its config. Only
+/// `config.toml` is read here.
+pub fn bench_codex_home(
+    codex_home: Option<&std::ffi::OsStr>,
+    home: &Path,
+) -> Result<PathBuf, String> {
+    const MAKE_ONE: &str = "make a CODEX_HOME for the bench under ~/.rever-e2e";
+    let given = codex_home
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or(format!(
+            "the Codex test worker needs an absolute CODEX_HOME: {MAKE_ONE}"
+        ))?;
+    let found = fs::canonicalize(given).map_err(|e| format!("CODEX_HOME: {e}"))?;
+    if fs::canonicalize(home.join(".codex")).is_ok_and(|own| own == found) {
+        return Err(format!("CODEX_HOME is the user's own ~/.codex: {MAKE_ONE}"));
+    }
+    let e2e =
+        fs::canonicalize(home.join(".rever-e2e")).map_err(|e| format!("~/.rever-e2e: {e}"))?;
+    if found == e2e || !found.starts_with(&e2e) || !found.is_dir() {
+        return Err(format!(
+            "CODEX_HOME is not a folder of the bench: {MAKE_ONE}"
+        ));
+    }
+    // `-c mcp_servers={}` cannot remove a server: Codex merges a config table key by key.
+    match fs::read_to_string(found.join("config.toml")) {
+        Ok(config) if config.contains("mcp_servers") => Err(
+            "the bench CODEX_HOME configures MCP servers: remove them from its config.toml".into(),
+        ),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("CODEX_HOME config.toml: {e}"))
+        }
+        _ => Ok(found),
+    }
+}
+
 fn verified_codex(model: &str, workers: usize, sessions: &[logs::SessionStat]) -> bool {
     model.strip_prefix("Codex ") == Some(CODEX_MODEL)
         && workers > 0
@@ -3177,6 +3216,37 @@ mod tests {
             sign_in_account(&admins).map(|account| account.user),
             Some("root".to_owned())
         );
+    }
+
+    #[test]
+    fn only_a_codex_home_made_for_the_bench_is_accepted() {
+        let scratch = Scratch::new("codex-home");
+        let home = scratch.0.join("real");
+        let own = home.join(".codex");
+        let bench = home.join(".rever-e2e/codex");
+        fs::create_dir_all(&own).expect("the user's Codex home");
+        fs::create_dir_all(&bench).expect("the bench's Codex home");
+        let check = |path: &Path| bench_codex_home(Some(path.as_os_str()), &home);
+        assert_eq!(
+            check(&bench),
+            Ok(fs::canonicalize(&bench).expect("real path"))
+        );
+        assert!(check(&own).expect_err("own").contains("own ~/.codex"));
+        // A link to the user's home under the bench folder is still the user's home.
+        std::os::unix::fs::symlink(&own, home.join(".rever-e2e/linked")).expect("a link");
+        assert!(check(&home.join(".rever-e2e/linked")).is_err());
+        assert!(check(&home.join(".rever-e2e")).is_err());
+        assert!(check(&home).is_err());
+        assert!(bench_codex_home(None, &home).is_err());
+        assert!(bench_codex_home(Some("relative".as_ref()), &home).is_err());
+        fs::write(
+            bench.join("config.toml"),
+            "[mcp_servers.notes]\ncommand = \"x\"\n",
+        )
+        .expect("a config");
+        assert!(check(&bench).expect_err("servers").contains("MCP servers"));
+        fs::write(bench.join("config.toml"), "model = \"x\"\n").expect("a config");
+        assert!(check(&bench).is_ok());
     }
 
     #[test]

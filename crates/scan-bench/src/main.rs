@@ -711,9 +711,10 @@ impl App {
         {
             return Err("the Codex test worker needs an approved local copy".into());
         }
-        let codex_home = std::env::var_os("CODEX_HOME")
-            .filter(|home| Path::new(home).is_absolute() && Path::new(home).is_dir())
-            .ok_or("the Codex test worker needs an absolute CODEX_HOME")?;
+        let codex_home = apiscan::bench_codex_home(
+            std::env::var_os("CODEX_HOME").as_deref(),
+            Path::new(&std::env::var_os("HOME").unwrap_or_default()),
+        )?;
         let worker = user_data.join("codex.mjs");
         fs::write(&worker, include_bytes!("codex.mjs"))
             .and_then(|()| fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)))
