@@ -101,6 +101,8 @@ fn schema_type(kind: CliParamKind) -> &'static str {
         CliParamKind::String => "string",
         CliParamKind::Int => "integer",
         CliParamKind::Bool => "boolean",
+        CliParamKind::Object => "object",
+        CliParamKind::Array => "array",
     }
 }
 

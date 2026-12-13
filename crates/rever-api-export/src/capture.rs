@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rever_cli_spec::cli_spec::CapturedCall;
+use rever_cli_spec::cli_spec::{CapturedCall, jsonp_script};
 use rever_cli_spec::shelf::{SHELF_VERSION, Shelf, ShelfSite};
 use rever_core::har_import::{MAX_HAR_BYTES, har_text, har_to_entries};
 use rever_core::traffic::StoredRequest;
@@ -145,9 +145,29 @@ fn versioned(site: ShelfSite, path: &Path) -> Result<ShelfSite, LoadError> {
     Ok(site)
 }
 
-/// XHR and fetch are what a page calls its API with; the capture names both "XHR".
+/// A HAR without resource types labels streams and binary fetches as Other.
 pub fn is_api_call(row: &StoredRequest) -> bool {
-    row.resource_type.eq_ignore_ascii_case("xhr") || row.resource_type.eq_ignore_ascii_case("fetch")
+    let kind = &row.resource_type;
+    kind.eq_ignore_ascii_case("xhr")
+        || kind.eq_ignore_ascii_case("fetch")
+        || (kind.eq_ignore_ascii_case("other")
+            && row.request_headers.as_ref().is_some_and(|headers| {
+                headers.iter().any(|(key, value)| {
+                    key.eq_ignore_ascii_case("sec-fetch-dest")
+                        && value.trim().eq_ignore_ascii_case("empty")
+                })
+            }))
+        || ((kind.eq_ignore_ascii_case("other") || kind.eq_ignore_ascii_case("eventsource"))
+            && row.method.eq_ignore_ascii_case("GET")
+            && row
+                .mime_type
+                .as_deref()
+                .and_then(|mime| mime.split(';').next())
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream")))
+        || (kind.eq_ignore_ascii_case("script")
+            && row.url.contains('?')
+            && url::Url::parse(&row.url)
+                .is_ok_and(|url| jsonp_script(&row.method, &url, row.mime_type.as_deref())))
 }
 
 /// What the compiler reads of a captured request.
@@ -198,6 +218,86 @@ mod tests {
 
     mod load {
         use super::*;
+
+        #[test]
+        fn jsonp_is_an_api_call_but_script_assets_and_expressions_are_not() {
+            let scratch = Scratch::new("capture-jsonp");
+            let script = |url: &str| {
+                let mut row = entry(None, "GET", url, 200);
+                row["response"]["content"]["mimeType"] =
+                    Value::from("application/javascript; charset=utf-8");
+                row
+            };
+            let path = har(
+                scratch.path(),
+                &[
+                    script("https://a.test/lookup?callback=app.$show_1&q=x"),
+                    script("https://a.test/app.js?callback=init"),
+                    script("https://a.test/bootstrap"),
+                    script("https://a.test/bad?callback=run()"),
+                    script("https://a.test/empty?callback="),
+                    script("https://a.test/twice?callback=a&callback=b"),
+                    entry(
+                        Some("script"),
+                        "GET",
+                        "https://a.test/other?callback=a",
+                        200,
+                    ),
+                ],
+            );
+            let capture = Capture::load(&path).expect("reads the HAR");
+            assert_eq!(capture.calls.len(), 1);
+            assert_eq!(capture.calls[0].resource_type.as_deref(), Some("Script"));
+            assert_eq!(capture.sites[0].endpoints[0].command.name, "get-lookup");
+        }
+
+        #[test]
+        fn a_script_fetched_binary_response_survives_a_har_without_resource_types() {
+            let scratch = Scratch::new("capture-binary");
+            let row = |destination| {
+                let mut row = har_entry(
+                    None,
+                    "GET",
+                    "https://a.test/records/1.bin",
+                    200,
+                    &[("Sec-Fetch-Dest", destination)],
+                );
+                row["response"]["content"]["mimeType"] = Value::from("application/octet-stream");
+                row
+            };
+            let path = har(
+                scratch.path(),
+                &[row("empty"), row("image"), row("document")],
+            );
+            let capture = Capture::load(&path).expect("reads the HAR");
+            assert_eq!(capture.calls.len(), 1);
+            assert_eq!(
+                capture.sites[0].endpoints[0].command.path,
+                "/records/{id0}.bin"
+            );
+        }
+
+        #[test]
+        fn a_har_without_resource_types_keeps_server_sent_events() {
+            let scratch = Scratch::new("capture-events");
+            let row = |method: &str, mime: &str| {
+                let mut row = entry(None, method, "https://a.test/updates", 200);
+                row["response"]["content"]["mimeType"] = Value::from(mime);
+                row
+            };
+            let path = har(
+                scratch.path(),
+                &[
+                    row("GET", "Text/Event-Stream; charset=utf-8"),
+                    row("GET", "text/event-stream-extra"),
+                    row("POST", "text/event-stream"),
+                    row("GET", "text/plain"),
+                ],
+            );
+            let capture = Capture::load(&path).expect("reads the HAR");
+            assert_eq!(capture.calls.len(), 1);
+            assert_eq!(capture.sites[0].endpoints[0].command.name, "get-updates");
+        }
 
         #[test]
         fn a_site_file_loads_as_its_one_site_without_calls() {

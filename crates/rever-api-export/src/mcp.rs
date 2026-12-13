@@ -22,7 +22,7 @@ use rmcp::{
 use rever_cli_spec::cli_spec::describe_cli;
 
 use crate::bundle::{ApiBundle, ToolSpec};
-use crate::call::{Credentials, Runner, Transport, flags};
+use crate::call::{Credentials, Runner, Transport, flags_for};
 use crate::folder::cli_data;
 
 /// The one resource: the whole API as Markdown, which an agent reads once.
@@ -38,8 +38,7 @@ pub struct ApiServer {
 }
 
 impl ApiServer {
-    /// A server of the [`MAX_TOOLS`](crate::bundle::MAX_TOOLS) endpoints with the
-    /// most calls, as [`ApiBundle::tools`] lists them.
+    /// A server of the endpoints selected by [`ApiBundle::tools`].
     pub fn new(bundle: ApiBundle, credentials: Credentials, transport: Arc<dyn Transport>) -> Self {
         let runner = Arc::new(Runner::new(bundle, credentials, transport));
         let tools = runner.bundle().tools();
@@ -140,7 +139,12 @@ impl ServerHandler for ApiServer {
             ));
         };
         let endpoint = &self.runner.bundle().endpoints[tool.endpoint];
-        let called = match request.arguments.as_ref().map(flags).transpose() {
+        let called = match request
+            .arguments
+            .as_ref()
+            .map(|args| flags_for(args, Some(endpoint)))
+            .transpose()
+        {
             Err(error) => Err(error),
             Ok(arguments) => {
                 self.runner

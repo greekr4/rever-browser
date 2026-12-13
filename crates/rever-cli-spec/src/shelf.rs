@@ -97,6 +97,8 @@ impl ShelfEndpoint {
                         CliParamKind::String => Value::from(""),
                         CliParamKind::Int => Value::from(0),
                         CliParamKind::Bool => Value::from(false),
+                        CliParamKind::Object => Value::Object(Map::new()),
+                        CliParamKind::Array => Value::Array(Vec::new()),
                     };
                     (name.clone(), empty)
                 })
