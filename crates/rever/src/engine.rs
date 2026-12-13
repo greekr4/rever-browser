@@ -1271,8 +1271,9 @@ mod tests {
         a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
     }
 
-    /// A site of two pages on one origin: `/set` writes the session storage, and any
-    /// other path keeps what its first script read there in `window.first`.
+    /// A site on an origin of its own (its port): `/set` and `/set-other` write the
+    /// session storage, and any other path keeps what its first script read there in
+    /// `window.first`.
     fn session_site() -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1285,6 +1286,9 @@ mod tests {
                     "<!doctype html><script>sessionStorage.setItem('signin', 'start tab');\
                     sessionStorage.setItem('blob', 'x'.repeat(400000));\
                     window.first = 'set';</script>"
+                } else if request[..read].starts_with(b"GET /set-other ") {
+                    "<!doctype html><script>sessionStorage.setItem('signin', 'other origin');\
+                    window.first = 'set other';</script>"
                 } else {
                     "<!doctype html><script>\
                     window.first = String(sessionStorage.getItem('signin'));</script>"
@@ -1355,6 +1359,12 @@ mod tests {
         let start = page.engine.open(url("/set"), size).unwrap();
         page.tab = start;
         assert_eq!(first_read(page), r#"Ok(String("set"))"#);
+        // The start tab goes on to another origin and writes the same key there.
+        let other = session_site();
+        let other_url = |path: &str| Url::parse(&format!("{other}{path}")).unwrap();
+        page.engine.load(start, other_url("/set-other"));
+        let moved = (0..200).any(|_| page.evaluate("window.first") == r#"Ok(String("set other"))"#);
+        assert!(moved, "the start tab did not reach the other origin");
         let alone = session_storage_bytes(page);
         assert!(alone >= BLOB, "the start tab holds {alone} bytes");
 
@@ -1376,12 +1386,19 @@ mod tests {
             copied >= alone + BLOB,
             "the copy holds {copied} bytes, the start tab alone {alone}"
         );
+        page.engine.close(page.tab);
+        // The whole tab was copied, and each origin reads its own area only.
+        page.tab = page
+            .engine
+            .open_with_session_of(other_url("/read"), size, start)
+            .unwrap();
+        assert_eq!(first_read(page), r#"Ok(String("other origin"))"#);
         // The start tab keeps its own: the copy is not a move.
         page.engine.close(page.tab);
         page.tab = start;
         assert_eq!(
             page.evaluate("sessionStorage.getItem('signin')"),
-            r#"Ok(String("start tab"))"#
+            r#"Ok(String("other origin"))"#
         );
         // Opened and closed at once, many times: a close that overtakes the page's load,
         // a copy taken from a tab that closes the same moment, and a close with no
