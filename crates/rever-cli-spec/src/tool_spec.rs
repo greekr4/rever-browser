@@ -57,8 +57,11 @@ pub fn input_schema(command: &CliCommand) -> Value {
     // The builder sends the JSON body of a command that has both, so its form flags cannot be set.
     let json = json_fields(command).filter(|fields| !fields.is_empty());
     let body = json.or_else(|| form_fields(command).filter(|fields| !fields.is_empty()));
-    let property =
-        |kind: Option<CliParamKind>| json!({ "type": kind.map_or("string", schema_type) });
+    // Some MCP clients refuse an array schema without `items`.
+    let property = |kind: Option<CliParamKind>| match kind {
+        Some(CliParamKind::Array) => json!({ "type": "array", "items": {} }),
+        kind => json!({ "type": kind.map_or("string", schema_type) }),
+    };
     let mut properties: Record<Value> = command
         .params
         .iter()

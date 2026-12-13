@@ -561,8 +561,9 @@ pub fn static_asset(path: &str) -> bool {
 }
 
 /// A JSONP data request looks like a script load. Recognize one callback name
-/// without evaluating any part of the request or response.
-pub fn jsonp_script(method: &str, url: &Url, mime: Option<&str>) -> bool {
+/// without evaluating any part of the request or response. A captured `body` must
+/// start with that name and `(`.
+pub fn jsonp_script(method: &str, url: &Url, mime: Option<&str>, body: Option<&str>) -> bool {
     static NAME: LazyLock<Regex> =
         LazyLock::new(|| fixed_regex(r"^[$a-zA-Z_][$a-zA-Z_0-9]*(\.[$a-zA-Z_][$a-zA-Z_0-9]*)*$"));
     let mime = mime
@@ -579,10 +580,14 @@ pub fn jsonp_script(method: &str, url: &Url, mime: Option<&str>) -> bool {
         return false;
     }
     let mut callbacks = url.query_pairs().filter(|(key, _)| key == "callback");
-    callbacks
-        .next()
-        .is_some_and(|(_, name)| NAME.is_match(&name))
-        && callbacks.next().is_none()
+    callbacks.next().is_some_and(|(_, name)| {
+        NAME.is_match(&name)
+            && body.is_none_or(|body| {
+                body.trim_start()
+                    .strip_prefix(name.as_ref())
+                    .is_some_and(|rest| rest.starts_with('('))
+            })
+    }) && callbacks.next().is_none()
 }
 
 pub fn scrub_secrets(text: &str) -> String {
@@ -696,36 +701,39 @@ fn same_metadata(a: &CapturedCall, b: &CapturedCall) -> bool {
     a.status == b.status && a.mime_type == b.mime_type
 }
 
-/// A pair alone might be two API versions. Require matching item IDs and
-/// shapes, or, for metadata-only HARs, paging and two shared child routes.
-fn paired_members(reads: &JsonReads<'_>, parent: &str, a: &str, b: &str) -> bool {
-    let first = reads[a][0];
+/// Members with bodies must each be the detail of their own ID, all of one shape.
+/// `None` when no member has a body, so only the metadata could be compared.
+fn bodies_agree(reads: &JsonReads<'_>, ids: &[&str]) -> Option<bool> {
+    let first = reads[ids[0]][0];
     let mut shape = None;
-    for url in [a, b] {
+    for url in ids {
         for call in &reads[url] {
             if !same_metadata(call, first)
                 || call.response_body.is_some() != first.response_body.is_some()
             {
-                return false;
+                return Some(false);
             }
             if let Some(body) = &call.response_body {
                 let Ok(item) = serde_json::from_str::<Value>(body) else {
-                    return false;
+                    return Some(false);
                 };
                 if item.get("id").and_then(Value::as_str) != url.rsplit('/').next()
                     || shape
                         .as_ref()
                         .is_some_and(|prev| !same_json_shape(prev, &item))
                 {
-                    return false;
+                    return Some(false);
                 }
                 shape = Some(item);
             }
         }
     }
-    if shape.is_some() {
-        return true;
-    }
+    shape.map(|_| true)
+}
+
+/// A bodyless pair alone might be two API versions: require paging and two shared
+/// child routes.
+fn paired_members(reads: &JsonReads<'_>, parent: &str, a: &str, b: &str) -> bool {
     let paged = reads[parent].iter().any(|call| {
         Url::parse(&call.url).is_ok_and(|url| {
             url.query_pairs()
@@ -784,8 +792,11 @@ fn numbered_members(calls: &[CapturedCall]) -> BTreeSet<&str> {
     groups
         .into_iter()
         .filter(|(parent, ids)| {
-            ids.len() >= 3
-                || matches!(ids.as_slice(), [a, b] if paired_members(&reads, parent, a, b))
+            ids.len() >= 2
+                && bodies_agree(&reads, ids).unwrap_or_else(|| {
+                    ids.len() >= 3
+                        || matches!(ids.as_slice(), [a, b] if paired_members(&reads, parent, a, b))
+                })
         })
         .flat_map(|(_, ids)| ids)
         .collect()
@@ -1109,7 +1120,12 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
         let path = pathname(&url);
         let dropped = DROPPED_TYPES.contains(&resource_type.as_str())
             && !(resource_type == "script"
-                && jsonp_script(&call.method, &url, call.mime_type.as_deref()));
+                && jsonp_script(
+                    &call.method,
+                    &url,
+                    call.mime_type.as_deref(),
+                    call.response_body.as_deref(),
+                ));
         if dropped || static_asset(&path) {
             continue;
         }
@@ -3328,6 +3344,29 @@ mod tests {
         ] {
             calls[2].response_body = Some(different.into());
             assert_eq!(compile(&calls).commands.len(), 3);
+        }
+    }
+
+    #[test]
+    fn three_numbered_members_with_bodies_need_matching_ids_and_shapes() {
+        let mut calls: Vec<_> = [
+            ("https://t.example/items", "[]"),
+            ("https://t.example/items/v1", r#"{"id":"v1","n":1}"#),
+            ("https://t.example/items/v2", r#"{"id":"v2","n":2}"#),
+            ("https://t.example/items/v3", r#"{"id":"v3","n":3}"#),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (url, body))| CapturedCall {
+            status: Some(200),
+            response_body: Some(body.into()),
+            ..call(&i.to_string(), url)
+        })
+        .collect();
+        assert_eq!(paths(&compile(&calls)), ["/items", "/items/{id0}"]);
+        for different in [r#"{"id":"v3","n":"3"}"#, r#"{"id":"other","n":3}"#] {
+            calls[3].response_body = Some(different.into());
+            assert_eq!(compile(&calls).commands.len(), 4);
         }
     }
 

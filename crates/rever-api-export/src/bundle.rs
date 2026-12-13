@@ -430,6 +430,15 @@ fn input_schema_of(endpoint: &ApiEndpoint) -> Value {
         for (field, kind) in &endpoint.json_types {
             if let Some(property) = properties.get_mut(field) {
                 property["type"] = json!(kind.schema_type());
+                // Some MCP clients refuse an array schema without `items`.
+                match kind {
+                    JsonType::Array => property["items"] = json!({}),
+                    _ => {
+                        if let Some(property) = property.as_object_mut() {
+                            property.remove("items");
+                        }
+                    }
+                }
             }
         }
     }
@@ -731,7 +740,9 @@ mod tests {
             let loaded = ApiBundle::from_json(&encoded).expect("loads");
             let schema = input_schema_of(&loaded.endpoints[0]);
             assert_eq!(schema["properties"]["tags"]["type"], "array");
+            assert_eq!(schema["properties"]["tags"]["items"], json!({}));
             assert_eq!(schema["properties"]["details"]["type"], "object");
+            assert!(schema["properties"]["details"].get("items").is_none());
             assert_eq!(schema["properties"]["label"]["type"], "string");
         }
 

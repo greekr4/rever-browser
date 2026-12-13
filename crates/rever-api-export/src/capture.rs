@@ -166,8 +166,14 @@ pub fn is_api_call(row: &StoredRequest) -> bool {
                 .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream")))
         || (kind.eq_ignore_ascii_case("script")
             && row.url.contains('?')
-            && url::Url::parse(&row.url)
-                .is_ok_and(|url| jsonp_script(&row.method, &url, row.mime_type.as_deref())))
+            && url::Url::parse(&row.url).is_ok_and(|url| {
+                // A base64 body is not read here: JSONP is text.
+                let body = row
+                    .response_body
+                    .as_deref()
+                    .filter(|_| row.response_body_base64 != Some(true));
+                jsonp_script(&row.method, &url, row.mime_type.as_deref(), body)
+            }))
 }
 
 /// What the compiler reads of a captured request.
@@ -209,6 +215,12 @@ mod tests {
         har_entry(kind, method, url, status, &[("Accept", "application/json")])
     }
 
+    /// `entry` with the response text `body`.
+    fn with_body(mut entry: Value, body: &str) -> Value {
+        entry["response"]["content"]["text"] = Value::from(body);
+        entry
+    }
+
     /// A HAR file of `entries` at `dir/capture.har`.
     fn har(dir: &Path, entries: &[Value]) -> PathBuf {
         let path = dir.join("capture.har");
@@ -237,6 +249,7 @@ mod tests {
                     script("https://a.test/bad?callback=run()"),
                     script("https://a.test/empty?callback="),
                     script("https://a.test/twice?callback=a&callback=b"),
+                    with_body(script("https://a.test/plain?callback=cb"), "var cb = 1;"),
                     entry(
                         Some("script"),
                         "GET",
@@ -248,6 +261,14 @@ mod tests {
             let capture = Capture::load(&path).expect("reads the HAR");
             assert_eq!(capture.calls.len(), 1);
             assert_eq!(capture.calls[0].resource_type.as_deref(), Some("Script"));
+            let path = har(
+                scratch.path(),
+                &[with_body(
+                    script("https://a.test/data?callback=app.cb"),
+                    " app.cb({\"a\":1})",
+                )],
+            );
+            assert_eq!(Capture::load(&path).expect("reads the HAR").calls.len(), 1);
             assert_eq!(capture.sites[0].endpoints[0].command.name, "get-lookup");
         }
 

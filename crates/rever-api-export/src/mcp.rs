@@ -401,6 +401,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_numbered_file_path_goes_from_the_capture_to_the_call_url() {
+        use rever_cli_spec::cli_spec::{CapturedCall, Record};
+        use rever_cli_spec::shelf::Shelf;
+        let mut shelf = Shelf::default();
+        shelf.ingest(
+            &[CapturedCall {
+                request_id: "1".to_owned(),
+                method: "GET".to_owned(),
+                url: "https://a.test/records/12.bin".to_owned(),
+                resource_type: Some("Fetch".to_owned()),
+                status: Some(200),
+                ..CapturedCall::default()
+            }],
+            1000,
+        );
+        let bundle = ApiBundle::from_site(&shelf.sites()[0], &Record::new());
+        let name = bundle.endpoints[0].command.name.clone();
+        assert_eq!(bundle.endpoints[0].command.path, "/records/{id0}.bin");
+        let (client_side, server, fake) = serving(bundle, ok("x"));
+        let client = ().serve(client_side).await.expect("the client starts");
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new(name).with_arguments(
+                    json!({ "id0": "7" })
+                        .as_object()
+                        .expect("an object")
+                        .clone(),
+                ),
+            )
+            .await
+            .expect("the call is answered");
+        assert_eq!(result.is_error, Some(false), "{}", text(&result));
+        assert_eq!(fake.sent()[0].url, "https://a.test/records/7.bin");
+        finish(client, server).await;
+    }
+
+    #[tokio::test]
     async fn a_write_tool_answers_that_writes_are_off() {
         let (client, server, fake) = connected(ok("")).await;
         let result = client
