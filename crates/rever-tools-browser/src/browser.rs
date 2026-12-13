@@ -1638,6 +1638,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn only_an_exploring_search_submit_waits_for_suggestions() {
+        for (role, explore, submit) in [
+            ("searchbox", true, true),
+            ("searchbox", false, true),
+            ("searchbox", true, false),
+            ("textbox", true, true),
+        ] {
+            let (_, [one, _], ctx) = background_tabs();
+            let mut page = button_page("https://b.test/", "Query");
+            page["nodes"][1]["role"]["value"] = json!(role);
+            *one.capture.lock().unwrap() = Some(page);
+            call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+                .await
+                .unwrap();
+            if explore {
+                ctx.state::<ExploreShare>().start();
+            }
+            let tab = Tab {
+                index: 1,
+                browser: one.clone(),
+            };
+            let started = tokio::time::Instant::now();
+            type_ref_in(&ctx, &tab, "r1", "hello", submit)
+                .await
+                .unwrap();
+            let waited = started.elapsed().as_millis();
+            if explore && submit && role == "searchbox" {
+                assert!((300..=500).contains(&waited), "{waited}");
+            } else {
+                assert_eq!(waited, 0);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn type_in_tab_sets_value_then_submits_its_form() {
         let (browser, [one, _], ctx) = background_tabs();
         call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
