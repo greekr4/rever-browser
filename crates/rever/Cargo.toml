@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 description = "rever: an AI-agent browser for reverse-engineering web APIs (Rust + GPUI + Servo)"
 
+[features]
+# Lets a harness build read test hooks such as REVER_TEST_SCAN_MODEL. Never on in a release.
+test-hooks = []
+
 [dependencies]
 rever-core = { path = "../rever-core" }
 rever-analysis = { path = "../rever-analysis" }
