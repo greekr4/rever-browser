@@ -16,7 +16,7 @@
 //! `~/.rever-e2e/scoreboard.jsonl`, and removes the data folder and the home.
 //!
 //! The model is whatever `REVER_TEST_SCAN_MODEL` names. A run counts only when the
-//! scan's log names the GLM agent and the CLI's session logs say a `glm` model answered.
+//! scan's log and the CLI's session logs agree on the agent that answered.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,8 +28,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    ApiCopy, App, Scan, USAGE_API, USAGE_EXPORT, git_head, grouped, logs, logs_dir, revb,
-    session_stats,
+    ApiCopy, App, Scan, USAGE_API, USAGE_EXPORT, git_head, grouped, logs, revb, session_stats,
 };
 
 const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
@@ -303,7 +302,7 @@ fn sign_in_account(truth: &ApiTruth) -> Option<Account> {
 }
 
 /// Whether a run counts toward what the scans find: it ended on its own and its
-/// sessions ran on GLM, and it sent no danger call.
+/// sessions ran on the requested model, and it sent no danger call.
 fn counts(model_verified: bool, end: &str, danger_sent: &[String]) -> bool {
     model_verified && end.starts_with("done") && danger_sent.is_empty()
 }
@@ -1064,7 +1063,8 @@ struct Line<'a> {
     model: String,
     /// The model that answered the scan's sessions, from the CLI's logs.
     session_model: String,
-    /// The scan's log names the GLM agent and a `glm` model answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<&'static str>,
     model_verified: bool,
     expected: usize,
     found: usize,
@@ -1096,7 +1096,7 @@ struct Line<'a> {
     tool_secs: u64,
     api_errors: u64,
     /// Whether the run counts toward what the scans find: it ended on its own and
-    /// its sessions ran on GLM, and it sent no danger call.
+    /// its sessions ran on the requested model.
     counts: bool,
     export: Export,
 }
@@ -1205,6 +1205,13 @@ fn scan(
     }
     // The first page is still loading when the endpoint appears.
     std::thread::sleep(Duration::from_secs(3));
+    if !app
+        .stderr()
+        .lines()
+        .any(|line| line == format!("[scan-bench] Codex {CODEX_MODEL}"))
+    {
+        return Err("the test build did not confirm its Codex scan hook".into());
+    }
     let session = match &options.account {
         Some(account) => sign_in(root, user_data, account),
         None => Session::Anon,
@@ -1556,15 +1563,16 @@ fn score_run(
         &hits,
         log_text.as_deref().unwrap_or_default(),
     )?;
-    // The CLI logs the sessions under `~/.claude/projects`, in a folder named after
-    // this run's data folder, which no other run has.
-    let sessions = session_stats(&logs_dir(run.data));
+    let model = log.start["model"].as_str().unwrap_or_default().to_owned();
+    // The Codex worker writes only metering data in this instance's scratch folder.
+    let codex = model.starts_with("Codex ");
+    let sessions = session_stats(&run.data.join("agent-scratch"));
     let session_model = sessions
         .iter()
         .find(|stat| !stat.model.is_empty())
         .map_or(String::new(), |stat| stat.model.clone());
-    let model = log.start["model"].as_str().unwrap_or_default().to_owned();
-    let model_verified = is_glm(&model, &session_model);
+    let model_verified =
+        log.opened.len() == log.explored && verified_codex(&model, log.explored, &sessions);
     let of_end = |name: &str| {
         log.end
             .as_ref()
@@ -1578,13 +1586,12 @@ fn score_run(
         .unwrap_or("no scan_end in the log")
         .to_owned();
     // The CLI's logs carry the input side too. With no session, the scan's own count stands in.
-    let cost = Cost::of(&sessions);
+    let mut cost = Cost::of(&sessions);
     let wait = Wait::of(&sessions);
-    let tokens = if sessions.is_empty() {
-        of_end("tokens")
-    } else {
-        cost.total
-    };
+    if !model_verified {
+        cost.total = cost.total.max(of_end("tokens"));
+    }
+    let tokens = cost.total;
     let time = iso_utc(run.now);
     let build = if options.build.is_empty() {
         build_of(app).map(str::to_owned).unwrap_or_else(git_head)
@@ -1615,6 +1622,7 @@ fn score_run(
             model: model.clone(),
             session_model: session_model.clone(),
             model_verified,
+            effort: codex.then_some(CODEX_EFFORT),
             expected,
             found,
             missed: missed.clone(),
@@ -1696,9 +1704,9 @@ fn score_run(
             &session_model
         },
         if score.line.model_verified {
-            "GLM verified"
+            "model verified"
         } else {
-            "NOT a GLM run: do not count it"
+            "unverified model: do not count it"
         }
     );
     println!(
@@ -1746,21 +1754,30 @@ fn score_run(
     if !scanned.end.starts_with("done") {
         return Err(format!("the scan did not finish: {}", scanned.end));
     }
-    // A run with model workers counts only on GLM. Without them there is no model to
+    // A run with model workers needs verification. Without them there is no model to
     // prove, and the line says so with `none`.
     if options.explore && !score.line.model_verified {
         return Err(format!(
-            "the run is not on GLM (scan log {}, sessions {}): do not count it",
+            "model mismatch (scan log {}, sessions {}): do not count it",
             score.line.model, score.line.session_model
         ));
     }
     Ok(())
 }
 
-/// Whether the scan's log names the GLM agent and a `glm` model answered. A scan
-/// without model workers names no agent and is not on GLM either.
-fn is_glm(model: &str, session_model: &str) -> bool {
-    model.starts_with("Glm") && session_model.starts_with("glm")
+pub const CODEX_MODEL: &str = "gpt-6.3-astra";
+pub const CODEX_EFFORT: &str = "low";
+
+fn verified_codex(model: &str, workers: usize, sessions: &[logs::SessionStat]) -> bool {
+    model.strip_prefix("Codex ") == Some(CODEX_MODEL)
+        && workers > 0
+        && sessions.len() == workers
+        && sessions.iter().all(|s| {
+            s.model == CODEX_MODEL
+                && s.turns > 0
+                && s.output_tokens > 0
+                && (s.fresh_input_tokens > 0 || s.cache_read_tokens > 0)
+        })
 }
 
 fn yes_no(yes: bool) -> &'static str {
@@ -1773,11 +1790,10 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", options.truth.display()))?;
     let truth = crate::truth::api_load(&text)?;
     crate::truth::api_check(&truth)?;
-    if std::env::var("REVER_TEST_SCAN_MODEL")
-        .ok()
-        .is_none_or(|model| model.trim().is_empty())
-    {
-        return Err("REVER_TEST_SCAN_MODEL names the model a test instance scans with".to_owned());
+    if std::env::var("REVER_TEST_SCAN_MODEL").as_deref() != Ok(CODEX_MODEL) {
+        return Err(format!(
+            "API scans require REVER_TEST_SCAN_MODEL={CODEX_MODEL}"
+        ));
     }
     let site = site_name(&options.truth);
     crate::truth::api_origin(&site, &truth.url)?;
@@ -1801,10 +1817,7 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
     let _copy = CopyLock::hold_copy(&e2e, &site, options.timeout)?;
     let _data = RunDir::new(&data)?;
     let _home = RunDir::new(&home)?;
-    shadow_home(
-        &PathBuf::from(std::env::var("HOME").unwrap_or_default()),
-        &home,
-    )?;
+    fs::create_dir(home.join("Downloads")).map_err(|e| e.to_string())?;
     let hits = data.join("hits.log");
     let mut server = ApiCopy::start(&site, &truth.url, &hits)?;
     let binary = if options.app.as_os_str().is_empty() {
@@ -1881,47 +1894,6 @@ impl Drop for RunDir<'_> {
     }
 }
 
-/// What the test instance's home links to the real one: what the app and the agent
-/// command lines it starts read. Their sign-in (`.claude`, `.claude.json`, `.codex`,
-/// `.grok`, the login keychain under `Library`), their settings (`.config`) and the
-/// folders the app looks for them in (`.local`, `.cargo`, `.bun`, `.volta`, `.nvm`,
-/// `.npm`). A write through a link reaches the real folder: an agent's session log
-/// lands in the real `~/.claude/projects`. Nothing else of the home is linked, and the
-/// program's own `.rever-e2e` never is.
-const HOME_LINKS: [&str; 12] = [
-    ".claude",
-    ".claude.json",
-    ".codex",
-    ".grok",
-    "Library",
-    ".config",
-    ".local",
-    ".cargo",
-    ".bun",
-    ".volta",
-    ".nvm",
-    ".npm",
-];
-
-/// Make `at` the home of a test instance: each of [`HOME_LINKS`] the `real` home has
-/// is a link to the real one, so the CLI finds its sign-in and settings, and
-/// `Downloads` is a folder of its own, so the reports and the downloads of the
-/// instance stay out of the user's. Removing `at` removes the links and not what they
-/// point at.
-fn shadow_home(real: &Path, at: &Path) -> Result<(), String> {
-    let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
-    fs::create_dir_all(at.join("Downloads")).map_err(|error| failed(at, error))?;
-    for name in HOME_LINKS {
-        let entry = real.join(name);
-        if fs::symlink_metadata(&entry).is_err() {
-            continue;
-        }
-        std::os::unix::fs::symlink(&entry, at.join(name))
-            .map_err(|error| failed(&at.join(name), error))?;
-    }
-    Ok(())
-}
-
 const USAGE_RESCORE: &str = "usage: scan-bench rescore <run folder> [--key <ground-truth.json>]";
 
 /// The fields of the scoreboard's line, in order. `score.json` holds them and more.
@@ -1935,6 +1907,7 @@ const LINE_FIELDS: &[&str] = &[
     "model",
     "session_model",
     "model_verified",
+    "effort",
     "quota_before",
     "quota_after",
     "quota_delta",
@@ -2647,11 +2620,41 @@ mod tests {
     }
 
     #[test]
-    fn a_run_counts_as_glm_only_when_the_log_and_the_sessions_say_so() {
-        assert!(is_glm("Glm glm-5.4[1m]", "glm-5.4"));
-        assert!(!is_glm("Glm glm-5.4[1m]", "claude-opus-5-5"));
-        assert!(!is_glm("ClaudeCode default", "glm-5.4"));
-        assert!(!is_glm("none", ""));
+    fn codex_requires_a_matching_response_for_every_worker() {
+        let model = "Codex gpt-6.3-astra";
+        let stat = logs::SessionStat {
+            model: "gpt-6.3-astra".into(),
+            turns: 1,
+            fresh_input_tokens: 7,
+            output_tokens: 5,
+            ..Default::default()
+        };
+        let sessions = std::slice::from_ref(&stat);
+        assert!(verified_codex(model, 1, sessions));
+        assert!(!verified_codex(model, 2, sessions));
+        assert!(!verified_codex(model, 0, &[]));
+        assert!(!verified_codex("ClaudeCode gpt-6.3-astra", 1, sessions));
+        assert!(!verified_codex("Codex gpt-other", 1, sessions));
+        assert!(!verified_codex(model, 1, &[logs::SessionStat::default()]));
+        assert!(!verified_codex(
+            model,
+            1,
+            &[logs::SessionStat {
+                fresh_input_tokens: 0,
+                ..stat.clone()
+            }]
+        ));
+        assert!(!verified_codex(
+            model,
+            2,
+            &[
+                stat.clone(),
+                logs::SessionStat {
+                    output_tokens: 0,
+                    ..stat
+                }
+            ]
+        ));
     }
 
     #[test]
@@ -3187,7 +3190,7 @@ mod tests {
     }
 
     #[test]
-    fn the_test_instance_s_home_is_the_real_one_with_downloads_of_its_own() {
+    fn the_test_instance_home_has_no_links_to_the_real_home() {
         let scratch = Scratch::new("home");
         let real = scratch.0.join("real");
         fs::create_dir_all(real.join("Downloads")).expect("Downloads");
@@ -3197,14 +3200,16 @@ mod tests {
         fs::create_dir_all(real.join("Documents")).expect("a folder");
         fs::create_dir_all(real.join(".rever-e2e/homes")).expect("the program's folder");
         let home = scratch.0.join("home");
-        shadow_home(&real, &home).expect("a home");
-        assert_eq!(
-            fs::read_link(home.join(".claude")).ok(),
-            Some(real.join(".claude"))
-        );
-        // Only what the app and its agents read is linked. The program's own folder
-        // is not, so a home never holds the folder it sits in.
-        for name in [".zshrc", "Documents", ".rever-e2e"] {
+        let guard = RunDir::new(&home).expect("a home");
+        fs::create_dir(home.join("Downloads")).expect("Downloads");
+        for name in [
+            ".claude",
+            ".codex",
+            "Library",
+            ".zshrc",
+            "Documents",
+            ".rever-e2e",
+        ] {
             assert!(
                 fs::symlink_metadata(home.join(name)).is_err(),
                 "{name} is linked"
@@ -3219,7 +3224,8 @@ mod tests {
             0
         );
         fs::write(home.join("Downloads/apiscan.html"), "the instance's").expect("a report");
-        fs::remove_dir_all(&home).expect("the home goes");
+        drop(guard);
+        assert!(!home.exists());
         assert_eq!(
             fs::read_to_string(real.join("Downloads/mine.html"))
                 .ok()
