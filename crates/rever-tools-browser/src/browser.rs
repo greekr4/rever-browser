@@ -349,6 +349,9 @@ tool!(
             return Err(block);
         }
         let tab = tab_target(ctx, args)?;
+        if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
+            return Ok(refusal);
+        }
         if let Some(tab) = &tab
             && let Some(text) = ctx.state::<ExploreShare>().claim_move(tab.index, url)
         {
@@ -408,6 +411,60 @@ tool!(
     }
 );
 
+/// What a call is told when it would act outside the tabs of the scan that explores.
+const SCAN_TAB_ONLY: &str = "Skipped: while a scan explores, a page action needs \"tab\" \
+    with the index of a scan tab, the one from your instructions.";
+
+/// Why a click, a typed text, a select or a navigation may not go to `tab` now: while
+/// an API scan explores, on any host, they act on the scan's worker tabs only. A call
+/// with no `tab` lands in the owner's active tab, signed in, where a typed newline is
+/// an Enter key. Any caller is held to it, as under a public exploration.
+fn scan_tab_refusal(ctx: &ToolContext, tab: Option<&Tab>) -> Option<String> {
+    let share = ctx.state::<ExploreShare>();
+    let own = tab.is_some_and(|tab| share.is_worker(tab.index));
+    (share.active() && !own).then(|| SCAN_TAB_ONLY.to_owned())
+}
+
+/// What a scan worker is told about a control [`sends_pays_or_leaves`] names.
+const NEVER_PRESSED: &str = "Skipped: a scan never sends a message or mail, pays, signs out \
+    or deletes an account. Pick another element.";
+
+/// Whether a control named `name` sends a message or mail, pays, signs out or ends
+/// the account: the only presses a scan worker is kept from on a host with no fence
+/// (a lab is the owner's own site, and a reply or a saved draft has to go out for the
+/// scan to see its call). Sign out is here because it ends the session the scan runs
+/// on. A control with no name cannot be judged and passes.
+fn sends_pays_or_leaves(name: &str) -> bool {
+    const WORDS: [&str; 5] = ["send", "pay", "purchase", "logout", "signout"];
+    const PARTS: [&str; 19] = [
+        "sign out",
+        "log out",
+        "place order",
+        "buy now",
+        "delete account",
+        "delete my account",
+        "close account",
+        "close my account",
+        "deactivate account",
+        "전송",
+        "보내기",
+        "발송",
+        "결제",
+        "구매하기",
+        "주문하기",
+        "로그아웃",
+        "탈퇴",
+        "계정 삭제",
+        "계정삭제",
+    ];
+    // "내보내기" is an export and holds "보내기".
+    let name = name.to_lowercase().replace("내보내기", "");
+    let spaced = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    name.split(|c: char| !c.is_alphanumeric())
+        .any(|word| WORDS.contains(&word))
+        || PARTS.iter().any(|part| spaced.contains(part))
+}
+
 tool!(
     BrowserClick,
     ToolDef::new(
@@ -423,34 +480,21 @@ tool!(
     ),
     |ctx, args| {
         let r = args.str("ref");
-        let Some(tab) = tab_target(ctx, args)? else {
+        let tab = tab_target(ctx, args)?;
+        if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
+            return Ok(refusal);
+        }
+        let Some(tab) = tab else {
             click_ref(ctx, r).await?;
             return Ok(snapshot_after(ctx, &format!("clicked {r}")).await);
         };
         if ctx.state::<ExploreShare>().is_worker(tab.index)
             && let Some(entry) = snapshotter_for(ctx, Some(tab.index)).ref_entry(r)
+            // Pressing a field only puts the caret in it.
+            && !matches!(entry.role.as_str(), "textbox" | "searchbox")
+            && sends_pays_or_leaves(&entry.name)
         {
-            let label = entry.name.trim().to_lowercase();
-            if matches!(
-                label.as_str(),
-                "send"
-                    | "send now"
-                    | "send message"
-                    | "send email"
-                    | "pay"
-                    | "pay now"
-                    | "sign out"
-                    | "log out"
-                    | "logout"
-                    | "전송"
-                    | "보내기"
-                    | "결제"
-                    | "로그아웃"
-                    | "탈퇴"
-            ) || label.starts_with("delete account")
-            {
-                return Ok("Skipped: a scan must leave this confirmation untouched.".into());
-            }
+            return Ok(NEVER_PRESSED.into());
         }
         let gate = Gate::ask(ctx, &tab, r);
         if let Gate::Skip(text) = &gate {
@@ -508,7 +552,11 @@ tool!(
     |ctx, args| {
         let (r, submit) = (args.str("ref"), args.opt_bool("submit").unwrap_or(false));
         let suffix = if submit { " + submit" } else { "" };
-        let Some(tab) = tab_target(ctx, args)? else {
+        let tab = tab_target(ctx, args)?;
+        if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
+            return Ok(refusal);
+        }
+        let Some(tab) = tab else {
             type_ref(ctx, r, args.str("text"), submit).await?;
             return Ok(snapshot_after(ctx, &format!("typed into {r}{suffix}")).await);
         };
@@ -921,7 +969,11 @@ tool!(
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let Some(tab) = tab_target(ctx, args)? else {
+        let tab = tab_target(ctx, args)?;
+        if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
+            return Ok(refusal);
+        }
+        let Some(tab) = tab else {
             let picked = snapshotter(ctx)
                 .select_ref(ctx.browser.as_ref(), r, &values)
                 .await?;
@@ -1682,6 +1734,11 @@ mod tests {
             ("Pay now", "button"),
             ("Sign out", "button"),
             ("Delete account forever", "button"),
+            ("결제하기", "button"),
+            ("Pay now ➤", "button"),
+            ("메일 보내기", "button"),
+            ("Send reply", "button"),
+            ("회원 탈퇴", "link"),
         ] {
             let (_, [one, _], ctx) = background_tabs();
             let mut page = button_page("https://b.test/", name);
@@ -1711,6 +1768,77 @@ mod tests {
                     .iter()
                     .any(|s| s.contains("\"action\":\"submit\""))
             );
+        }
+    }
+
+    #[test]
+    fn a_name_that_sends_pays_or_leaves_is_told_from_one_that_writes() {
+        for name in [
+            "Send",
+            "SEND NOW",
+            "Send email",
+            "Pay",
+            "Pay $12.00",
+            "Purchase",
+            "Place order",
+            "Log  out",
+            "Logout",
+            "Delete my account",
+            "Deactivate account",
+            "전송",
+            "쪽지 보내기",
+            "결제",
+            "주문하기",
+            "로그아웃",
+            "계정 삭제",
+        ] {
+            assert!(sends_pays_or_leaves(name), "{name}");
+        }
+        for name in [
+            "Sender",
+            "Sent",
+            "Payment methods",
+            "Repay schedule",
+            "Delete",
+            "Delete post",
+            "Account",
+            "Comment",
+            "Submit",
+            "저장",
+            "댓글 등록",
+            "삭제",
+            "CSV 내보내기",
+            "",
+        ] {
+            assert!(!sends_pays_or_leaves(name), "{name}");
+        }
+    }
+
+    /// The owner's rule for a lab: a write that is not a message, a payment, a sign
+    /// out or the end of the account goes out, or the scan never sees its call.
+    #[tokio::test(start_paused = true)]
+    async fn a_scan_worker_still_posts_replies_and_saves() {
+        for name in [
+            "Post",
+            "Reply",
+            "Save draft",
+            "Like",
+            "Resend code",
+            "Payment history",
+            "등록",
+            "답글 달기",
+            "내보내기",
+            // An icon button: nothing to judge it by.
+            "",
+        ] {
+            let (_, [one, _], ctx) = background_tabs();
+            *one.capture.lock().unwrap() = Some(button_page("https://b.test/", name));
+            start_share(&ctx);
+            call(&BrowserSnapshot, &ctx, json!({"tab":1}))
+                .await
+                .unwrap();
+            let response = call(&BrowserClick, &ctx, json!({"tab":1,"ref":"r1"})).await;
+            assert_eq!(clicks(&one), 1, "{name}: {response:?}");
         }
     }
 
@@ -1804,19 +1932,64 @@ mod tests {
         share.add_worker(2);
     }
 
+    /// While a scan explores, a call with no `tab` would act in the owner's active tab,
+    /// signed in, and one with the owner's tab index too: both are refused.
     #[tokio::test(start_paused = true)]
-    async fn with_a_share_a_tab_outside_the_scan_presses_freely() {
-        let (tabs, ctx) = same_page_tabs();
+    async fn with_a_share_a_call_outside_the_scan_tabs_is_refused() {
+        let (browser, [one, two], ctx) = background_tabs();
         let share = ctx.state::<ExploreShare>();
         share.start();
         share.add_worker(1);
-        snapshot_both(&ctx).await;
-        for tab in [1, 2, 2] {
-            call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": tab }))
+        for tab in [1, 2] {
+            call(&BrowserSnapshot, &ctx, json!({ "tab": tab }))
                 .await
                 .unwrap();
         }
-        assert_eq!(tabs.each_ref().map(|tab| clicks(tab)), [1, 2]);
+        let before = (browser.calls(), one.calls(), two.calls());
+        for tab in [None, Some(0), Some(2)] {
+            let with_tab = |mut args: Value| {
+                if let Some(tab) = tab {
+                    args["tab"] = json!(tab);
+                }
+                args
+            };
+            let answers = [
+                call(&BrowserClick, &ctx, with_tab(json!({ "ref": "r1" }))).await,
+                call(
+                    &BrowserType,
+                    &ctx,
+                    with_tab(json!({ "ref": "r1", "text": "hi\n" })),
+                )
+                .await,
+                call(
+                    &BrowserSelectOption,
+                    &ctx,
+                    with_tab(json!({ "ref": "r1", "values": ["a"] })),
+                )
+                .await,
+                call(
+                    &BrowserNavigate,
+                    &ctx,
+                    with_tab(json!({ "url": "https://b.test/next" })),
+                )
+                .await,
+            ];
+            for answer in answers {
+                assert!(
+                    answer
+                        .as_ref()
+                        .is_ok_and(|text| text.starts_with("Skipped: while a scan explores")),
+                    "tab {tab:?}: {answer:?}"
+                );
+            }
+        }
+        assert!(browser.inputs().is_empty() && two.inputs().is_empty());
+        assert_eq!((browser.calls(), one.calls(), two.calls()), before);
+        // The worker's own tab is still its to press.
+        call(&BrowserClick, &ctx, json!({ "ref": "r1", "tab": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(clicks(&one), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2103,14 +2276,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn with_a_share_a_tab_outside_the_scan_navigates_freely() {
+    async fn with_a_share_a_tab_outside_the_scan_does_not_navigate() {
         let (tabs, ctx) = same_page_tabs();
         let share = ctx.state::<ExploreShare>();
         share.start();
         share.add_worker(2);
         share.claim_page(2, &page_key(NEXT).unwrap());
         navigate_tab(&ctx, 1).await;
-        assert!(navigated(&tabs[0]));
+        assert!(!navigated(&tabs[0]));
     }
 
     fn selects(tab: &FakeBrowser) -> usize {
@@ -2203,10 +2376,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_active_tab_path_ignores_a_running_share() {
+    async fn the_active_tab_path_is_closed_while_a_share_runs() {
         let (browser, ctx) = context(FakeBrowser::new());
         ctx.state::<ExploreShare>().start();
         snapshot(&browser, &ctx).await;
+        let text = call(&BrowserClick, &ctx, json!({ "ref": "r1" }))
+            .await
+            .unwrap();
+        assert_eq!(text, SCAN_TAB_ONLY);
+        assert!(presses(&browser).is_empty());
+        // The scan is over: the active tab is anybody's again.
+        ctx.state::<ExploreShare>().stop();
         let text = call(&BrowserClick, &ctx, json!({ "ref": "r1" }))
             .await
             .unwrap();
