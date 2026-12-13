@@ -403,6 +403,7 @@ mod tests {
                 body: None,
                 session_headers: Vec::new(),
                 response_pointers: Vec::new(),
+                headers: Record::default(),
                 extract: None,
             },
             tag: "api".to_owned(),
