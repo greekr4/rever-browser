@@ -865,8 +865,6 @@ impl Browser {
             self.tool_context
                 .state::<rever_tools_browser::explore_share::ExploreShare>()
                 .stop();
-        }
-        if hold.exact_scope() {
             self.public_grace_until = Some(std::time::Instant::now() + PUBLIC_GRACE);
         }
         hold.release(&crate::agent::SCAN_TOOL_ALLOW);
@@ -1303,12 +1301,12 @@ pub(super) fn asks_first(purpose: ScanPurpose, explore: bool, target: &str) -> b
     purpose == ScanPurpose::ApiScan && explore && crate::scan::explore_asks(target)
 }
 
-/// How long agents' page commands keep to scan tabs after a public exploration gave
-/// back its hold. A killed worker's `revb` can still be running, and its next command
+/// How long agents' page commands keep to scan tabs after an exploration gave back
+/// its hold. A killed worker's `revb` can still be running, and its next command
 /// would land on an owner's tab once the scan tabs close.
 pub(super) const PUBLIC_GRACE: Duration = Duration::from_secs(15);
 
-/// Whether agents' page commands keep to scan tabs at `now`: while a public target is
+/// Whether agents' page commands keep to scan tabs at `now`: while a target is
 /// explored (`exploring`), and until `grace_until` after.
 pub(super) fn public_guard(
     exploring: bool,
@@ -1318,7 +1316,14 @@ pub(super) fn public_guard(
     exploring || grace_until.is_some_and(|until| now < until)
 }
 
-/// Why a public exploration refuses an agent's command that acts on `reach`: a page
+/// Whether agents' page commands keep to the tabs of `scan`: while it explores with
+/// model workers, on any host. A loopback or lab host has no fence, and a worker
+/// whose tab index moved would act in the owner's signed in tab there.
+pub(super) fn keeps_to_scan_tabs(scan: &crate::scan::ScanRun) -> bool {
+    scan.running() && scan.explores()
+}
+
+/// Why an exploring scan refuses an agent's command that acts on `reach`: a page
 /// command must name one of the scan's tabs (`scan_tabs`) by its index among `tabs`,
 /// checked when it runs, so a tab that moved is never taken for another.
 pub(super) fn public_refusal(
@@ -1343,8 +1348,8 @@ pub(super) fn public_refusal(
         .map(|index| index.to_string())
         .collect();
     Some(format!(
-        "This scan explores a public site, so a page tool may act only on one of the \
-        scan's own tabs. Pass \"tab\" with the index of your tab from your instructions \
+        "While this scan explores, a page tool may act only on one of the scan's own \
+        tabs. Pass \"tab\" with the index of your tab from your instructions \
         (the scan's tabs are now at {}).",
         own.join(", ")
     ))
@@ -1443,6 +1448,29 @@ mod slot_tests {
             public_refusal(Reach::Index(Some(0)), &moved, 1, &scan),
             None
         );
+    }
+
+    /// A worker is told its tab by index. When the owner closes a tab before the
+    /// scan's, the last worker's index is past the end, which the app would take for
+    /// the owner's active tab: on a loopback or lab host too it is refused.
+    #[test]
+    fn a_loopback_exploration_refuses_an_index_past_the_last_tab() {
+        use bridge::Reach;
+        let mut scan = crate::scan::ScanRun::api_scan("http://127.0.0.1:8205/", 5);
+        scan.set_explore(true, false);
+        assert!(scan.explores() && !scan.holds_fence());
+        assert!(keeps_to_scan_tabs(&scan));
+        // The owner's tab 10 is shown. The scan's tab 11 was at index 2 and is at 1.
+        let (tabs, own) = ([TabId(10), TabId(11)], [TabId(11)]);
+        let error = public_refusal(Reach::Index(Some(2)), &tabs, 0, &own).unwrap_or_default();
+        assert!(error.contains("now at 1"), "{error}");
+        assert!(!error.contains("public"), "{error}");
+        // The worker in its own tab goes on exploring.
+        assert_eq!(public_refusal(Reach::Index(Some(1)), &tabs, 0, &own), None);
+        assert_eq!(public_refusal(Reach::Free, &tabs, 0, &own), None);
+        // A scan with no workers holds nobody.
+        let sweep = crate::scan::ScanRun::api_scan("http://127.0.0.1:8205/", 5);
+        assert!(!keeps_to_scan_tabs(&sweep));
     }
 
     #[test]

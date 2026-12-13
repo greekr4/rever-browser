@@ -2455,18 +2455,15 @@ impl Browser {
     /// The tab a targeted command names by index, or the active tab when the
     /// index is absent or out of range.
     /// A tab a tool reaches behind the shown one is woken and counts as used.
-    /// Whether the running scan explores a public target with model workers.
-    /// Whether the running scan explores a public target with model workers, or did
-    /// so moments ago ([`redteam::public_guard`]).
+    /// Whether the running scan explores with model workers, on a public host or a
+    /// local one ([`redteam::keeps_to_scan_tabs`]), or did so moments ago
+    /// ([`redteam::public_guard`]).
     fn public_exploring(&self) -> bool {
-        let exploring = self
-            .scan
-            .as_ref()
-            .is_some_and(|scan| scan.running() && scan.explores() && scan.holds_fence());
+        let exploring = self.scan.as_ref().is_some_and(redteam::keeps_to_scan_tabs);
         redteam::public_guard(exploring, self.public_grace_until, Instant::now())
     }
 
-    /// Why an agent's command may not run now: during a public exploration it must act
+    /// Why an agent's command may not run now: while a scan explores it must act
     /// on one of the scan's tabs ([`redteam::public_refusal`]).
     fn public_refusal(&self, command: &bridge::Command) -> Option<String> {
         if !self.public_exploring() {
