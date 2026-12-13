@@ -1117,19 +1117,11 @@ impl ScanRun {
     /// A numeric suffix can be part of a screen name. Treat it as a record id
     /// only after two explored siblings fetched their ids from the same collection.
     fn fold_observed_details(&mut self, captured: &[CapturedRequest]) {
-        // In a code like ABC-123 the letters can identify a category in the
-        // same collection. Keep ordinary labels such as tab-1 distinct.
+        // In a code like ABC-123 the letters can name a category of its own, so a
+        // page folds only with explored pages of the same letters.
         fn code_prefix(id: &str) -> Option<&str> {
             let prefix = id.trim_end_matches(|c: char| c.is_ascii_digit());
-            if prefix.is_empty() || prefix == id {
-                return None;
-            }
-            match prefix.strip_suffix('-') {
-                Some(code) if !code.is_empty() && code.bytes().all(|b| b.is_ascii_uppercase()) => {
-                    Some("*-")
-                }
-                _ => Some(prefix),
-            }
+            (!prefix.is_empty() && prefix != id).then_some(prefix)
         }
 
         if self.explored_details.len() < PAGES_PER_TEMPLATE {
@@ -3069,22 +3061,56 @@ mod tests {
     }
 
     #[test]
-    fn matching_collections_can_span_different_uppercase_codes() {
+    fn uppercase_codes_fold_only_within_their_own_letters() {
         let root = "https://example.test/";
         let mut scan = ScanRun::api_scan(root, 10);
         scan.set_explore(true, true);
         for code in ["ABC-1", "DEF-2"] {
             scan.explored_details.insert(format!("/items/{code}"));
         }
-        for id in ["XYZ-3", "tab-3", "V3", "3"] {
+        for id in ["ABC-3", "XYZ-3", "tab-3", "V3", "3"] {
             scan.queue_page(format!("{root}items/{id}"));
         }
-        scan.fold_observed_details(&[
+        let mut calls = vec![
             api_call("a", "GET", "https://example.test/data/ABC-1", Some(200)),
             api_call("b", "GET", "https://example.test/data/DEF-2", Some(200)),
+        ];
+        // One explored page of ABC and one of DEF fold nothing.
+        scan.fold_observed_details(&calls);
+        assert_eq!(scan.queue.len(), 5);
+        scan.explored_details.insert("/items/ABC-2".to_owned());
+        calls.push(api_call(
+            "c",
+            "GET",
+            "https://example.test/data/ABC-2",
+            Some(200),
+        ));
+        scan.fold_observed_details(&calls);
+        assert_eq!(scan.queue.len(), 4);
+        assert!(scan.queue.iter().all(|job| !job.url.ends_with("/ABC-3")));
+    }
+
+    #[test]
+    fn a_page_on_a_tab_or_loading_is_never_folded() {
+        let root = "https://example.test/";
+        let mut scan = ScanRun::api_scan(root, 10);
+        scan.set_explore(true, true);
+        let page = |id: &str| format!("{root}items/{id}");
+        for id in ["ref-1", "ref-2"] {
+            scan.explored_details.insert(format!("/items/{id}"));
+        }
+        for id in ["ref-3", "ref-4", "ref-5", "ref-6"] {
+            scan.queue_page(page(id));
+        }
+        scan.tab_of.insert(page("ref-3"), 0);
+        scan.awaiting_tab.insert(page("ref-4"));
+        scan.loading.insert(1, page("ref-5"));
+        scan.fold_observed_details(&[
+            api_call("a", "GET", "https://example.test/data/ref-1", Some(200)),
+            api_call("b", "GET", "https://example.test/data/ref-2", Some(200)),
         ]);
-        assert_eq!(scan.queue.len(), 3);
-        assert!(scan.queue.iter().all(|job| !job.url.ends_with("/XYZ-3")));
+        let left: Vec<_> = scan.queue.iter().map(|job| job.url.clone()).collect();
+        assert_eq!(left, [page("ref-3"), page("ref-4"), page("ref-5")]);
     }
 
     #[test]
