@@ -1349,8 +1349,9 @@ pub(super) fn public_refusal(
         .collect();
     Some(format!(
         "While this scan explores, a page tool may act only on one of the scan's own \
-        tabs. Pass \"tab\" with the index of your tab from your instructions \
-        (the scan's tabs are now at {}).",
+        tabs. A scan worker passes \"tab\" with the index from its instructions \
+        (the scan's tabs are now at {}). Any other caller waits for the scan to end \
+        and does not retry.",
         own.join(", ")
     ))
 }
@@ -1465,6 +1466,8 @@ mod slot_tests {
         let error = public_refusal(Reach::Index(Some(2)), &tabs, 0, &own).unwrap_or_default();
         assert!(error.contains("now at 1"), "{error}");
         assert!(!error.contains("public"), "{error}");
+        // A caller that is no worker is not sent to a scan tab.
+        assert!(error.contains("waits for the scan to end"), "{error}");
         // The worker in its own tab goes on exploring.
         assert_eq!(public_refusal(Reach::Index(Some(1)), &tabs, 0, &own), None);
         assert_eq!(public_refusal(Reach::Free, &tabs, 0, &own), None);

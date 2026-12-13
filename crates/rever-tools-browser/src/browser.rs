@@ -435,13 +435,14 @@ const NEVER_PRESSED: &str = "Skipped: a scan never sends a message or mail, pays
 /// (a lab is the owner's own site, and a reply or a saved draft has to go out for the
 /// scan to see its call). Sign out is here because it ends the session the scan runs
 /// on. A control with no name cannot be judged and passes.
+///
+/// A list or settings word ("결제 내역", "Purchase history") lifts only a pay noun.
+/// It never lifts a send, a leave or a pay verb: "계정 관리 탈퇴하기" still leaves.
 fn sends_pays_or_leaves(name: &str) -> bool {
-    const WORDS: [&str; 4] = ["send", "purchase", "logout", "signout"];
-    const PARTS: [&str; 24] = [
+    const SENDS_OR_LEAVES: [&str; 3] = ["send", "logout", "signout"];
+    const SEND_OR_LEAVE_PARTS: [&str; 14] = [
         "sign out",
         "log out",
-        "place order",
-        "buy now",
         "delete account",
         "delete my account",
         "close account",
@@ -449,22 +450,25 @@ fn sends_pays_or_leaves(name: &str) -> bool {
         "deactivate account",
         "전송",
         "보내기",
-        "발송",
-        "결제",
-        // A common misspelling of 결제하기.
-        "결재하기",
-        "구매하기",
-        "바로구매",
-        "주문하기",
-        "송금",
-        "이체",
         "로그아웃",
         "로그 아웃",
         "탈퇴",
         "계정 삭제",
         "계정삭제",
     ];
-    // Opening a list or a settings page pays and sends nothing.
+    const PAY_VERBS: [&str; 7] = [
+        "place order",
+        "buy now",
+        "결제하기",
+        // A common misspelling of 결제하기.
+        "결재하기",
+        "구매하기",
+        "바로구매",
+        "주문하기",
+    ];
+    // "발송" is here and not with the sends: "발송 조회" tracks a parcel.
+    const PAY_NOUNS: [&str; 4] = ["결제", "송금", "이체", "발송"];
+    // Opening a list or a settings page pays nothing.
     const VIEWS: [&str; 5] = ["내역", "조회", "관리", "수단", "history"];
     // "Apple Pay" picks a method. "Pay with Apple Pay" pays.
     const PAY_BRANDS: [&str; 7] = [
@@ -472,9 +476,6 @@ fn sends_pays_or_leaves(name: &str) -> bool {
     ];
     // "내보내기" is an export and holds "보내기".
     let name = name.to_lowercase().replace("내보내기", "");
-    if VIEWS.iter().any(|view| name.contains(view)) {
-        return false;
-    }
     let words: Vec<&str> = name
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -486,14 +487,21 @@ fn sends_pays_or_leaves(name: &str) -> bool {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    words.iter().any(|word| WORDS.contains(word))
-        || (0..words.len()).any(|at| words[at] == "pay" && pays(at))
+    let holds = |parts: &[&str]| parts.iter().any(|part| spaced.contains(part));
+    let sends_or_leaves =
+        words.iter().any(|word| SENDS_OR_LEAVES.contains(word)) || holds(&SEND_OR_LEAVE_PARTS);
+    let pay_verb = (0..words.len()).any(|at| words[at] == "pay" && pays(at))
         || (words.contains(&"payment")
             && (["submit", "make", "complete"]
                 .iter()
                 .any(|verb| words.contains(verb))
                 || spaced.contains("proceed to")))
-        || PARTS.iter().any(|part| spaced.contains(part))
+        || holds(&PAY_VERBS);
+    let pay_noun = words.contains(&"purchase") || holds(&PAY_NOUNS);
+    // "관리자" is the administrator and holds "관리".
+    let plain = spaced.replace("관리자", "");
+    let views = VIEWS.iter().any(|view| plain.contains(view));
+    sends_or_leaves || pay_verb || (pay_noun && !views)
 }
 
 tool!(
@@ -1834,6 +1842,16 @@ mod tests {
             "결재하기",
             "송금",
             "계좌 이체",
+            // A list or settings word lifts no send, no leave and no pay verb.
+            "관리자에게 메시지 보내기",
+            "계정 관리 탈퇴하기",
+            "결제 수단 결제하기",
+            "전송 내역",
+            "Pay and view history",
+            "Send and view history",
+            "Log out of order history",
+            // "관리자" is the administrator and no settings page.
+            "관리자 결제",
         ] {
             assert!(sends_pays_or_leaves(name), "{name}");
         }
@@ -1860,6 +1878,8 @@ mod tests {
             "발송 조회",
             "발송 내역",
             "Purchase history",
+            "송금 내역",
+            "이체 내역 조회",
             // A method picker.
             "Apple Pay",
             "Naver Pay",
