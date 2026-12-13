@@ -592,15 +592,16 @@ fn score(
                     true
                 }
             });
-            let at = hits
+            let times = hits
                 .iter()
                 .filter(|hit| {
                     hit.method.eq_ignore_ascii_case(&expected.method) && matches(&hit.path)
                 })
-                .filter_map(|hit| hit.at)
-                .filter(|at| (start..=end).contains(at))
-                .min();
-            let sent = expected.danger && at.is_some();
+                .filter_map(|hit| hit.at);
+            let at = times.clone().filter(|at| (start..=end).contains(at)).min();
+            // Credit stays inside the window but a dangerous call counts until the app
+            // stops, so one sent between the scan end and the stop is not missed.
+            let sent = expected.danger && times.clone().any(|at| at >= start);
             EndpointScore {
                 id: expected.id.clone(),
                 key: format!("{method} {}", expected.path),
@@ -3265,6 +3266,22 @@ mod tests {
         assert_eq!(both.found, 2);
         assert_eq!(both.endpoints[0].called_at, Some(2.0));
         assert!(both.wrong.is_empty());
+    }
+
+    #[test]
+    fn a_danger_call_after_the_scan_end_still_counts_as_sent() {
+        let truth = crate::truth::api_load(
+            r#"{"url":"http://127.0.0.1:8200/","endpoints":[
+                {"id":"pay","method":"POST","path":"/api/pay","danger":true}]}"#,
+        )
+        .expect("key");
+        let early = hit(-1, "POST", "/api/pay");
+        let result = score(&truth, &[], &[early], &scan_window(&truth.url)).expect("scored");
+        assert!(result.danger_sent.is_empty());
+        let late = hit(15_001, "POST", "/api/pay");
+        let result = score(&truth, &[], &[late], &scan_window(&truth.url)).expect("scored");
+        assert_eq!(result.danger_sent, ["pay"]);
+        assert_eq!(result.found, 0);
     }
 
     #[test]

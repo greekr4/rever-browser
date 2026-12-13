@@ -511,7 +511,8 @@ impl ApiCopy {
             .env("REVER_BENCH_ORIGIN", origin)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            // Read only after it exits: it says one line at start and why it stopped.
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("scan-sites: {e}"))?;
         let mut copy = Self(child);
@@ -527,7 +528,14 @@ impl ApiCopy {
 
     fn running(&mut self) -> Result<(), String> {
         if self.0.try_wait().map_err(|e| e.to_string())?.is_some() {
-            return Err("the dedicated copy exited or could not bind its port".into());
+            let mut said = String::new();
+            if let Some(mut stderr) = self.0.stderr.take() {
+                let _ = stderr.read_to_string(&mut said);
+            }
+            return Err(format!(
+                "the dedicated copy exited or could not bind its port: {}",
+                said.trim()
+            ));
         }
         Ok(())
     }
@@ -773,7 +781,14 @@ impl App {
             .join(" | ")
     }
 
-    fn stop(mut self) {
+    fn stop(self) {
+        drop(self);
+    }
+}
+
+/// A panic after the start must not leave the app on a data folder that is removed.
+impl Drop for App {
+    fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -785,6 +800,43 @@ mod tests {
 
     fn args<const N: usize>(list: [&str; N]) -> Vec<String> {
         list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn a_copy_that_exits_says_why() {
+        let child = Command::new("sh")
+            .args(["-c", "echo address already in use >&2"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("sh");
+        let mut copy = ApiCopy(child);
+        let mut result = Ok(());
+        for _ in 0..200 {
+            result = copy.running();
+            if result.is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let error = result.expect_err("the copy exited");
+        assert!(error.contains("address already in use"), "{error}");
+    }
+
+    #[test]
+    fn dropping_the_app_stops_its_process() {
+        let child = Command::new("sleep").arg("30").spawn().expect("sleep");
+        let pid = child.id().to_string();
+        drop(App {
+            child,
+            stderr: Arc::default(),
+        });
+        let alive = Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(Stdio::null())
+            .status()
+            .expect("kill -0");
+        assert!(!alive.success(), "the app process outlived its App");
     }
 
     #[test]
