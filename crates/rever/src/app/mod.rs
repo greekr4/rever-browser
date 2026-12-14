@@ -607,6 +607,13 @@ const AGENT_RECENT: Duration = Duration::from_secs(5);
 
 /// Whether an agent is at work in a tab: a scan worker owns it, the chat turn that
 /// began at `turn` has driven it, or some tool drove it a moment ago.
+/// Whether a scan worker owns `tab`: one at work on its page, or driving its slot. A
+/// page worker is matched by address, so only a scan tab counts: a user's tab at the
+/// same address is not the worker's.
+fn scan_worker_owns(tab: &Tab, worker_at_url: bool, drives_slot: bool) -> bool {
+    (tab.space == SCAN_SPACE && worker_at_url) || drives_slot
+}
+
 fn agent_on_tab(acted: Option<Instant>, turn: Option<Instant>, worker: bool, now: Instant) -> bool {
     worker
         || acted.is_some_and(|at| {
@@ -828,7 +835,6 @@ fn session_json(tabs: &[Tab], active: usize) -> String {
     serialize_tabs(&saved, &shown)
 }
 
-/// Whether the rail pictures may be taken again: twice a second at most.
 /// A rail picture: the GPU's own surface of a page, so a picture read back from the
 /// GPU cannot be kept as one.
 #[cfg(target_os = "macos")]
@@ -847,6 +853,7 @@ fn drop_thumbs<T>(thumbs: &mut Vec<(TabId, T)>, gone: impl Fn(TabId) -> bool) ->
     ids
 }
 
+/// Whether the rail pictures may be taken again: twice a second at most.
 fn thumbs_due(last: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last) >= Duration::from_millis(500)
 }
@@ -2620,7 +2627,9 @@ impl Browser {
     /// frame as [`Engine::settle`] would, and the page keeps no older one for it.
     fn thumb_of(&self, tab: TabId) -> Option<Thumb> {
         #[cfg(target_os = "macos")]
-        return self.engine.frame_surface_keeping(tab, 1);
+        // Two: the picture the rail drew last goes back to the page only when the next
+        // one is taken, so the page never draws into a picture on screen.
+        return self.engine.frame_surface_keeping(tab, 2);
         #[cfg(not(target_os = "macos"))]
         {
             let _ = tab;
@@ -3386,6 +3395,10 @@ impl Browser {
         // The scan stops and writes what it found; the wake brings its pump.
         if stop_scan_with(&tab, self.scan.as_mut()) {
             let _ = self.wake.unbounded_send(());
+            // No rail is drawn any more: its pictures go back to their pages.
+            for id in drop_thumbs(&mut self.scan_thumbs, |_| true) {
+                self.engine.forget_shown(id);
+            }
         }
         self.engine.close(tab.id);
         if is_web_url(&tab.url) {
@@ -5334,6 +5347,19 @@ mod tests {
     fn every_scan_tab_closes_even_with_one_space() {
         let tabs = tabs_with_a_scan();
         assert_eq!(scan_tabs_to_drop(&tabs, &[TabId(3), TabId(4)]), [3, 2]);
+    }
+
+    #[test]
+    fn a_users_tab_at_a_workers_address_is_not_the_workers() {
+        let tabs = tabs_with_a_scan();
+        assert_eq!(
+            [
+                scan_worker_owns(&tabs[0], true, false),
+                scan_worker_owns(&tabs[2], true, false),
+                scan_worker_owns(&tabs[0], false, true),
+            ],
+            [false, true, true]
+        );
     }
 
     #[test]
