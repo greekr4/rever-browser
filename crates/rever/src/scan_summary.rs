@@ -5,9 +5,10 @@
 //! parameter and field names, statuses and the shape of a captured response (keys and
 //! types). No captured value goes in: no cookie, no header value, no body.
 //!
-//! The step is bounded by [`CALLS`], [`TOKENS`] and [`TIME`]. Whatever it ends with,
-//! the report is written: a failed or malformed answer leaves the endpoints it was
-//! for without a summary and says why in one log line.
+//! The app runs the step with [`NO_LIMIT`]: it goes on in batches of [`BATCH`] until
+//! every endpoint has an answer. Each call still ends after [`CALL_TIME`]. Whatever it
+//! ends with, the report is written: a failed or malformed answer ends the step, leaves
+//! the endpoints not answered yet without a summary and says why in one log line.
 
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
@@ -28,12 +29,27 @@ use rever_ui_kit::i18n::Lang;
 /// Endpoints in one model call. With [`LINE_CHARS`] a call holds at most 24,000
 /// characters of endpoint lines, about 6,000 tokens.
 pub(crate) const BATCH: usize = 40;
-/// Model calls of one report. 160 endpoints at most get a summary.
-pub(crate) const CALLS: usize = 4;
-/// Tokens the calls may spend, as the model reports them. No call starts past it.
-pub(crate) const TOKENS: u64 = 120_000;
-/// Time of the whole step. A call gets what is left of it.
-pub(crate) const TIME: Duration = Duration::from_secs(4 * 60);
+/// Time of one model call. A call with no answer by then ends the step.
+pub(crate) const CALL_TIME: Duration = Duration::from_secs(4 * 60);
+
+/// The bounds of a step. `None` is no bound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// Model calls of one report.
+    pub(crate) calls: Option<usize>,
+    /// Tokens the calls may spend, as the model reports them. No call starts past it.
+    pub(crate) tokens: Option<u64>,
+    /// Time of the whole step. A call gets what is left of it.
+    pub(crate) time: Option<Duration>,
+}
+
+/// The app's bounds: none. Only a stop, a failed call or [`CALL_TIME`] ends a step early.
+pub(crate) const NO_LIMIT: Limits = Limits {
+    calls: None,
+    tokens: None,
+    time: None,
+};
+
 /// Characters of one endpoint line. A longer one is cut.
 pub(crate) const LINE_CHARS: usize = 600;
 /// Characters of one sentence of a summary. A longer one is cut.
@@ -206,12 +222,12 @@ pub(crate) trait Model {
     fn ask(&mut self, prompt: &str, within: Duration, stop: &AtomicBool) -> Result<Answer, String>;
 }
 
-/// Which bound stopped the step before every endpoint was sent.
+/// Which bound of [`Limits`] stopped the step before every endpoint was sent, and its value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bound {
-    Calls,
-    Tokens,
-    Time,
+    Calls(usize),
+    Tokens(u64),
+    Time(Duration),
 }
 
 /// What the summary step ended with.
@@ -244,9 +260,9 @@ impl Outcome {
         );
         if let Some(bound) = self.bound {
             let bound = match bound {
-                Bound::Calls => format!("{CALLS} calls"),
-                Bound::Tokens => format!("{} tokens", thousands(TOKENS)),
-                Bound::Time => format!("{} minutes", TIME.as_secs() / 60),
+                Bound::Calls(calls) => format!("{calls} calls"),
+                Bound::Tokens(tokens) => format!("{} tokens", thousands(tokens)),
+                Bound::Time(time) => format!("{} minutes", time.as_secs() / 60),
             };
             line.push_str(&format!(
                 ". {} left out at the bound of {bound}",
@@ -273,9 +289,11 @@ impl Outcome {
     }
 }
 
-/// Summarize `items` in as few calls as the bounds allow, in order.
+/// Summarize `items` in batches of [`BATCH`], in order, until all are sent or a bound
+/// of `limits` is reached.
 pub(crate) fn summarize(
     lang: Lang,
+    limits: Limits,
     items: &[Item],
     model: &mut dyn Model,
     stop: &AtomicBool,
@@ -295,13 +313,18 @@ pub(crate) fn summarize(
             out.failed = Some(STOPPED.to_owned());
             break;
         }
-        let left = TIME.saturating_sub(started.elapsed());
-        out.bound = if out.calls >= CALLS {
-            Some(Bound::Calls)
-        } else if out.tokens + last > TOKENS || out.tokens >= TOKENS {
-            Some(Bound::Tokens)
-        } else if left.is_zero() {
-            Some(Bound::Time)
+        let left = limits
+            .time
+            .map(|time| (time, time.saturating_sub(started.elapsed())));
+        out.bound = if let Some(calls) = limits.calls.filter(|calls| out.calls >= *calls) {
+            Some(Bound::Calls(calls))
+        } else if let Some(tokens) = limits
+            .tokens
+            .filter(|tokens| out.tokens + last > *tokens || out.tokens >= *tokens)
+        {
+            Some(Bound::Tokens(tokens))
+        } else if let Some((time, _)) = left.filter(|(_, left)| left.is_zero()) {
+            Some(Bound::Time(time))
         } else {
             None
         };
@@ -311,7 +334,8 @@ pub(crate) fn summarize(
         }
         out.calls += 1;
         sent += batch.len();
-        let answer = match model.ask(&prompt(batch, lang), left, stop) {
+        let within = left.map_or(CALL_TIME, |(_, left)| left.min(CALL_TIME));
+        let answer = match model.ask(&prompt(batch, lang), within, stop) {
             Ok(answer) => answer,
             Err(why) => {
                 out.failed = Some(sentence(&why));
@@ -518,8 +542,12 @@ pub(crate) struct Job {
     /// What the step has so far: the summaries of the calls that answered.
     progress: Arc<Mutex<Outcome>>,
     result: Arc<Mutex<Option<Outcome>>>,
-    /// How long the step may take before it is ended: [`TIME`] and a grace period.
-    pub(crate) limit: Duration,
+    /// The bounds the step runs with: [`NO_LIMIT`] in the app.
+    pub(crate) limits: Limits,
+    /// How long the step may take before it is ended with what it has, if there is a
+    /// bound: [`Limits::time`] and a grace period. A model call ends on its own after
+    /// [`CALL_TIME`].
+    pub(crate) limit: Option<Duration>,
     /// The language the summaries are written in: the app's.
     pub(crate) lang: Lang,
 }
@@ -533,13 +561,14 @@ impl Default for Job {
             stop: Arc::default(),
             progress: Arc::default(),
             result: Arc::default(),
-            limit: TIME + GRACE,
+            limits: NO_LIMIT,
+            limit: NO_LIMIT.time.map(|time| time + GRACE),
             lang: Lang::En,
         }
     }
 }
 
-/// Time past [`TIME`] after which a step that has not ended is ended.
+/// Time past [`Limits::time`] after which a step that has not ended is ended.
 const GRACE: Duration = Duration::from_secs(30);
 
 impl Job {
@@ -584,15 +613,16 @@ impl Job {
             self.progress.clone(),
             self.result.clone(),
         );
-        let limit = self.limit;
-        let lang = self.lang;
-        let watchdog = wake.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(limit);
-            let why = format!("no answer within {} seconds", limit.as_secs());
-            end(&result, &progress, &stop, &why);
-            watchdog();
-        });
+        let (limits, lang) = (self.limits, self.lang);
+        if let Some(limit) = self.limit {
+            let watchdog = wake.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(limit);
+                let why = format!("no answer within {} seconds", limit.as_secs());
+                end(&result, &progress, &stop, &why);
+                watchdog();
+            });
+        }
         let (stop, progress, result) = (
             self.stop.clone(),
             self.progress.clone(),
@@ -600,7 +630,7 @@ impl Job {
         );
         std::thread::spawn(move || {
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                summarize(lang, &items, &mut model, &stop, &mut |now| {
+                summarize(lang, limits, &items, &mut model, &stop, &mut |now| {
                     *lock(&progress) = now.clone();
                 })
             }))
@@ -840,6 +870,7 @@ mod tests {
         let mut model = fake(answer_all);
         summarize(
             Lang::Ko,
+            NO_LIMIT,
             &items(&rows, &[]),
             &mut model,
             &AtomicBool::new(false),
@@ -953,6 +984,7 @@ mod tests {
         let mut model = fake(answer_all);
         let outcome = summarize(
             Lang::En,
+            NO_LIMIT,
             &items(&rows, &[]),
             &mut model,
             &AtomicBool::new(false),
@@ -966,6 +998,43 @@ mod tests {
         );
     }
 
+    /// The bounds a step ran with before the owner lifted them on 2026-12-14.
+    const OLD_LIMITS: Limits = Limits {
+        calls: Some(4),
+        tokens: Some(120_000),
+        time: Some(Duration::from_secs(4 * 60)),
+    };
+
+    #[test]
+    fn without_a_limit_every_endpoint_gets_a_call() {
+        // 150 of this scan and 50 of an earlier session: five calls of 40.
+        let rows: Vec<EndpointRow> = (0..200)
+            .map(|i| row("GET", &format!("/api/r{i}"), i >= 150))
+            .collect();
+        let mut model = fake(answer_all);
+        model.tokens = 50_000;
+        let outcome = summarize(
+            Lang::En,
+            NO_LIMIT,
+            &items(&rows, &[]),
+            &mut model,
+            &AtomicBool::new(false),
+            &mut |_| (),
+        );
+        assert_eq!((outcome.calls, outcome.summaries.len()), (5, 200));
+        assert_eq!((outcome.bound, outcome.left_out), (None, 0));
+        assert_eq!(
+            outcome.log_line(),
+            "Summarized 200 of 200 endpoint(s) in 5 call(s) and 250,000 tokens"
+        );
+    }
+
+    #[test]
+    fn the_app_runs_the_step_without_a_limit() {
+        let job = Job::default();
+        assert_eq!((job.limits, job.limit), (NO_LIMIT, None));
+    }
+
     #[test]
     fn a_long_list_is_batched_within_the_bound() {
         // 150 of this scan and 50 of an earlier session.
@@ -975,17 +1044,21 @@ mod tests {
         let mut model = fake(answer_all);
         let outcome = summarize(
             Lang::En,
+            OLD_LIMITS,
             &items(&rows, &[]),
             &mut model,
             &AtomicBool::new(false),
             &mut |_| (),
         );
-        assert_eq!(model.prompts.len(), CALLS);
+        assert_eq!(model.prompts.len(), 4);
         for prompt in &model.prompts {
             assert!(numbers(prompt).len() <= BATCH, "{prompt}");
         }
-        assert_eq!(outcome.summaries.len(), CALLS * BATCH);
-        assert_eq!((outcome.bound, outcome.left_out), (Some(Bound::Calls), 40));
+        assert_eq!(outcome.summaries.len(), 4 * BATCH);
+        assert_eq!(
+            (outcome.bound, outcome.left_out),
+            (Some(Bound::Calls(4)), 40)
+        );
         // This scan's endpoints all went in; the earlier session's are the ones left out.
         assert!((0..150).all(|i| {
             outcome
@@ -1005,15 +1078,19 @@ mod tests {
             .map(|i| row("GET", &format!("/api/r{i}"), false))
             .collect();
         let mut model = fake(answer_all);
-        model.tokens = TOKENS;
+        model.tokens = 120_000;
         let outcome = summarize(
             Lang::En,
+            OLD_LIMITS,
             &items(&rows, &[]),
             &mut model,
             &AtomicBool::new(false),
             &mut |_| (),
         );
-        assert_eq!((outcome.calls, outcome.bound), (1, Some(Bound::Tokens)));
+        assert_eq!(
+            (outcome.calls, outcome.bound),
+            (1, Some(Bound::Tokens(120_000)))
+        );
         assert_eq!(outcome.left_out, 60);
     }
 
@@ -1031,6 +1108,7 @@ mod tests {
         let mut model = fake(|_| Err("rate limited (429)".to_owned()));
         let outcome = summarize(
             Lang::En,
+            NO_LIMIT,
             &items(&rows, &[]),
             &mut model,
             &AtomicBool::new(false),
@@ -1050,6 +1128,7 @@ mod tests {
         let mut model = fake(|_| Ok("I cannot help with that.".to_owned()));
         let outcome = summarize(
             Lang::En,
+            NO_LIMIT,
             &items(&rows, &[]),
             &mut model,
             &AtomicBool::new(false),
@@ -1071,6 +1150,7 @@ mod tests {
         });
         let mut outcome = summarize(
             Lang::En,
+            NO_LIMIT,
             &items(&rows, &[]),
             &mut model,
             &AtomicBool::new(false),
@@ -1092,6 +1172,7 @@ mod tests {
         let mut model = fake(|_| Ok("not json".to_owned()));
         let outcome = summarize(
             Lang::En,
+            NO_LIMIT,
             &items(&rows, &[]),
             &mut model,
             &AtomicBool::new(false),
@@ -1287,6 +1368,7 @@ mod tests {
         model.tokens = 50_000;
         let outcome = summarize(
             Lang::En,
+            OLD_LIMITS,
             &items(&rows, &[]),
             &mut model,
             &AtomicBool::new(false),
@@ -1294,7 +1376,10 @@ mod tests {
         );
         // Two calls spend 100,000; a third like them would pass 120,000.
         assert_eq!((outcome.calls, outcome.tokens), (2, 100_000));
-        assert_eq!((outcome.bound, outcome.left_out), (Some(Bound::Tokens), 80));
+        assert_eq!(
+            (outcome.bound, outcome.left_out),
+            (Some(Bound::Tokens(120_000)), 80)
+        );
     }
 
     #[test]
@@ -1405,7 +1490,7 @@ mod tests {
     #[test]
     fn the_time_bound_keeps_the_summaries_that_came_and_ends_the_call() {
         let mut job = Job {
-            limit: Duration::from_millis(100),
+            limit: Some(Duration::from_millis(100)),
             ..Job::default()
         };
         let (_entered, left) = held_job(&mut job);
