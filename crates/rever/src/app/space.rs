@@ -18,6 +18,10 @@ pub(crate) const SPACES_ZOOM: Duration = Duration::from_millis(260);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SpaceId(pub u32);
 
+/// The space that holds a scan's page tabs. It is in no space list, so no tab strip,
+/// grid tile or tab shortcut shows them: the scan view tab does.
+pub(crate) const SCAN_SPACE: SpaceId = SpaceId(u32::MAX);
+
 pub(crate) struct Space {
     pub id: SpaceId,
     pub name: String,

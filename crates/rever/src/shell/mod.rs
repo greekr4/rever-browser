@@ -15,6 +15,7 @@ pub(crate) mod palette;
 pub(crate) mod preedit;
 mod redteam;
 pub(crate) mod report;
+mod scan_view;
 pub(crate) mod scope_editor;
 pub(crate) mod sequencer;
 pub(crate) mod shortcuts;
@@ -278,6 +279,7 @@ impl Render for Browser {
         let page = match self.tabs[self.active].kind {
             TabKind::Web => self.page(&theme, cx),
             TabKind::Client => self.client_page(&theme),
+            TabKind::Scan => self.scan_page(cx),
         };
         let panel = shown_panel.map(|panel| self.panel(panel, &theme, cx).into_any_element());
         let chip_bar = self.chip_bar(&theme, cx).into_any_element();

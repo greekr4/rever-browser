@@ -184,18 +184,3 @@ pub(super) fn short_tag(url: &str) -> String {
     }
     chars.into_iter().collect()
 }
-
-/// A tile label: `host + path` (the TS grid's `loc`), rooted paths kept.
-pub(crate) fn short_loc(url: &str) -> String {
-    match url::Url::parse(url) {
-        Ok(parsed) => {
-            let path = parsed.path();
-            format!(
-                "{}{}",
-                parsed.host_str().unwrap_or_default(),
-                if path == "/" { "" } else { path }
-            )
-        }
-        Err(_) => url.split(['?', '#']).next().unwrap_or(url).to_owned(),
-    }
-}

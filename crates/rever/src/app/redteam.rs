@@ -302,10 +302,6 @@ impl Browser {
         crate::agent::REDTEAM_SCAN.store(true, Ordering::Relaxed);
         // A Red Team scan signs in with an account of its own.
         self.scan_start_tab = None;
-        // The scan's worker spaces open in the grid view as they arrive; the
-        // wake brings the pump, which opens it where a window is at hand.
-        self.scan_spaces_due = true;
-        let _ = self.wake.unbounded_send(());
         self.scan_tabs.clear();
         self.scan_tab_ids.clear();
         self.scan_slot_ids.clear();
@@ -389,8 +385,6 @@ impl Browser {
                     &tool_registry().defs(),
                 ));
             }
-            self.scan_spaces_due = true;
-            let _ = self.wake.unbounded_send(());
         }
         self.scan_tabs.clear();
         self.scan_tab_ids.clear();
@@ -398,7 +392,9 @@ impl Browser {
         self.ws_probed.clear();
         self.scan_mcp = None;
         self.scan_export_notice = None;
-        self.scan_start_tab = self.tabs.get(self.active).map(|tab| tab.id);
+        // The user's page, not the scan view of an earlier scan: its storage is copied.
+        self.scan_start_tab =
+            super::front_web_tab(&self.tabs, self.active).map(|index| self.tabs[index].id);
         self.scan = Some(scan);
         self.run_scan(cx);
     }
@@ -409,6 +405,9 @@ impl Browser {
             Some((id, _)) => format!("{:?} {id}", self.redteam_agent),
             None => format!("{:?} default", self.redteam_agent),
         };
+        // The wake brings the pump, which shows the scan tab where a window is at hand.
+        self.scan_view_due = true;
+        let _ = self.wake.unbounded_send(());
         if let Some(scan) = self.scan.as_mut() {
             // The scan's map counts from here: a page loaded before it is not this scan's.
             {
@@ -1294,7 +1293,7 @@ pub(super) fn scan_picker_props(browser: &WeakEntity<Browser>, cx: &App) -> Mode
 /// The scan's tab at `slot`: the tab the scan was given at that index (`given`), when
 /// it is still there among `tabs`. A tab that closed, or moved because a tab before
 /// it closed, has none, so a page never loads into a tab that is not the scan's.
-fn slot_tab(
+pub(super) fn slot_tab(
     tabs: &[TabId],
     given: &std::collections::HashMap<usize, TabId>,
     slot: usize,
