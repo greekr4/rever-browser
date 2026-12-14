@@ -320,6 +320,11 @@ const CHANGES: &[&str] = &[
     "markread",
     "markseen",
     "increment",
+    // The words the scan's write fence holds back that the list above lacked.
+    "signoff",
+    "withdraw",
+    "deauth",
+    "unauth",
 ];
 
 const SECRET_WORDS: &[&str] = &[
@@ -565,30 +570,28 @@ fn json_scalar_text(raw: &RawValue) -> Option<String> {
 }
 
 pub fn dangerous_intent(value: &str) -> bool {
-    names_word(value, CHANGES)
+    names_change(value, &[])
 }
 
-/// The words a GET link is known to act on: a sign-out link, a delete link, an
-/// unsubscribe link in a mail. Any other word in a GET's path names a page, such as
-/// `/portfolio/create`, which only shows a form.
-const LINK_ACTIONS: &[&str] = &[
-    "logout",
-    "logoff",
-    "signout",
-    "delete",
-    "remove",
-    "destroy",
-    "erase",
-    "purge",
-    "unsubscribe",
+/// The [`CHANGES`] words that, in a GET's path, name a page showing a form, as
+/// `/portfolio/create` does. In a query they still name an action.
+const PAGE_WORDS: &[&str] = &["create", "add", "edit", "update", "save"];
+
+/// Sign-out and mark-as-read spellings that split into more than one word.
+const CHANGE_PHRASES: &[&str] = &[
+    "sign-out",
+    "log-out",
+    "sign-off",
+    "log-off",
+    "mark-as-read",
+    "mark-as-seen",
+    "mark-read",
+    "mark-seen",
 ];
 
-/// A Next.js data route: the props of a page, fetched when the page is opened.
-const NEXT_DATA: &str = "/_next/data/";
-
-/// Whether `value` holds one of `words` as a word, or a sign-out or mark-as-read phrase,
-/// past camel case and percent encoding.
-fn names_word(value: &str, words: &[&str]) -> bool {
+/// Whether `value` holds a [`CHANGES`] word not in `except`, or a [`CHANGE_PHRASES`]
+/// phrase, past camel case, separators and percent encoding.
+fn names_change(value: &str, except: &[&str]) -> bool {
     let decoded =
         decode_uri_component(&value.replace('+', " ")).unwrap_or_else(|| value.to_owned());
     let mut split = String::with_capacity(decoded.len());
@@ -601,12 +604,18 @@ fn names_word(value: &str, words: &[&str]) -> bool {
         previous = c;
     }
     let lower = split.to_lowercase();
-    lower
+    let words: Vec<&str> = lower
         .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
-        .any(|word| words.contains(&word))
-        || ["sign-out", "log-out", "mark-as-read", "mark-as-seen"]
-            .iter()
-            .any(|phrase| lower.contains(phrase))
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words
+        .iter()
+        .any(|word| CHANGES.contains(word) && !except.contains(word))
+    {
+        return true;
+    }
+    let joined = words.join("-");
+    CHANGE_PHRASES.iter().any(|phrase| joined.contains(phrase))
 }
 
 pub fn secret_field(key: &str) -> bool {
@@ -1085,18 +1094,18 @@ fn add_kinds<K: AsRef<str>>(
     }
 }
 
-/// The method decides first. A HEAD or OPTIONS call never acts, and neither does a
-/// Next.js data route. A GET is a write only for a GraphQL mutation or a word of
-/// [`LINK_ACTIONS`]. Any other method is judged on the wider [`CHANGES`] list.
+/// The method decides first. A HEAD or OPTIONS call never acts. A GET is a write for
+/// a GraphQL mutation or a [`CHANGES`] word, except a [`PAGE_WORDS`] word in its path:
+/// a false write only asks before it runs, a false read runs it. Any other method
+/// but POST, PUT, PATCH and DELETE is judged on the words alone.
 fn effect_for(method: &str, template: &str, name: &str, raw: &str) -> CliEffect {
     let upper = method.to_uppercase();
     match upper.as_str() {
         "HEAD" | "OPTIONS" => CliEffect::Read,
-        "GET" if template.contains(NEXT_DATA) => CliEffect::Read,
         "GET" => {
             let acts = MUTATION_RE.is_match(raw)
-                || names_word(template, LINK_ACTIONS)
-                || names_word(raw, LINK_ACTIONS);
+                || names_change(template, PAGE_WORDS)
+                || dangerous_intent(raw);
             if acts {
                 CliEffect::Write
             } else {
@@ -1116,8 +1125,8 @@ fn effect_for(method: &str, template: &str, name: &str, raw: &str) -> CliEffect 
 }
 
 /// The effect of a command an older compiler stored, under [`effect_for`]'s rule. The
-/// older rule made a GET a write for any [`CHANGES`] word in its path; such a write is
-/// a read again unless the word is one of [`LINK_ACTIONS`].
+/// older rule made a GET a write for a [`PAGE_WORDS`] word in its path too; such a
+/// write is a read again when its path holds no other [`CHANGES`] word.
 // shortcut: a stored GET write that a query word also caused reads as a read until the
 // call is seen again; store why a command is a write if that ever matters.
 pub fn stored_effect(method: &str, path: &str, effect: CliEffect) -> CliEffect {
@@ -1125,8 +1134,8 @@ pub fn stored_effect(method: &str, path: &str, effect: CliEffect) -> CliEffect {
         "HEAD" | "OPTIONS" => CliEffect::Read,
         "GET"
             if effect == CliEffect::Write
-                && (path.contains(NEXT_DATA)
-                    || (dangerous_intent(path) && !names_word(path, LINK_ACTIONS))) =>
+                && dangerous_intent(path)
+                && !names_change(path, PAGE_WORDS) =>
         {
             CliEffect::Read
         }
@@ -3261,11 +3270,15 @@ mod tests {
             "markAsRead",
             "MARKREAD",
             "blog-outline",
+            "sign+out",
+            "sign_out",
+            "logOff",
+            "markRead",
         ] {
             assert!(dangerous_intent(risky), "{risky}");
         }
-        // A broken escape leaves the text undecoded, "+" included.
-        for harmless in ["getUsers", "address", "sign+out", "%zzdelete", ""] {
+        // A broken escape leaves the text undecoded.
+        for harmless in ["getUsers", "address", "signature", "%zzdelete", ""] {
             assert!(!dangerous_intent(harmless), "{harmless}");
         }
     }
@@ -4016,9 +4029,11 @@ mod tests {
     fn a_read_method_is_not_a_write_for_a_word_in_its_path() {
         for (method, path) in [
             ("GET", "/_next/data/b1/portfolio/create.json"),
-            ("GET", "/_next/data/b1/account/delete.json?slug=delete-me"),
             ("GET", "/portfolio/create"),
             ("GET", "/api/items/update"),
+            ("GET", "/posts/7/edit"),
+            ("GET", "/cart/add"),
+            ("GET", "/drafts/save"),
             ("HEAD", "/users/delete"),
             ("OPTIONS", "/api/save?query=mutation+x"),
         ] {
@@ -4032,9 +4047,35 @@ mod tests {
             "/users/delete",
             "/logout",
             "/account/signOut",
+            "/account/sign_out",
+            "/account/logOff",
+            "/account/signoff",
             "/mail/markAsRead",
+            "/mail/markRead",
             "/list/unsubscribe",
+            "/subscription/cancel",
+            "/token/revoke",
+            "/account/deactivate",
+            "/funds/withdraw",
+            "/account/confirm",
+            "/account/activate",
+            "/coupon/redeem",
+            "/invite/accept",
+            "/orders/approve",
+            "/flags/toggle",
+            "/cron/trigger",
+            "/pay/complete",
+            "/checkout/success",
+            "/users/7/follow",
+            "/posts/7/like",
+            "/poll/vote",
+            "/_next/data/b1/logout.json",
+            "/_next/data/b1/account/delete.json",
+            "/x?action=cancel",
+            "/x?do=approve",
             "/x?action=remove",
+            // The page words read only in the path: in the query they name an action.
+            "/x?action=create",
             "/x?query=mutation+x",
         ] {
             assert_eq!(judged("GET", path), CliEffect::Write, "{path}");
@@ -4051,6 +4092,11 @@ mod tests {
         assert_eq!(stored_effect("GET", "/portfolio/create", write), read);
         assert_eq!(stored_effect("HEAD", "/x", write), read);
         assert_eq!(stored_effect("GET", "/users/delete", write), write);
+        assert_eq!(stored_effect("GET", "/subscription/cancel", write), write);
+        assert_eq!(
+            stored_effect("GET", "/_next/data/b1/logout.json", write),
+            write
+        );
         // No word in the path: the query made it a write, and a record keeps no query.
         assert_eq!(stored_effect("GET", "/search", write), write);
         assert_eq!(stored_effect("POST", "/portfolio/create", write), write);
