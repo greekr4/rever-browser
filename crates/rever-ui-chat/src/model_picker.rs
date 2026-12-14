@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, Corner, Entity, EventEmitter, Focusable, FontWeight,
+    Anchor, App, ClipboardItem, Context, Entity, EventEmitter, Focusable, FontWeight,
     MouseDownEvent, Rgba, Task, Window, anchored, deferred, div, point, prelude::*, px, rgba, svg,
 };
 use rever_ui_kit::i18n::Lang;
@@ -392,7 +392,7 @@ impl ModelPicker {
     /// Opening puts the cursor in the search field (`autoFocus`), where there is one.
     pub fn set_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open && !self.open && !(self.props)(cx).new_tab {
-            window.focus(&self.query.focus_handle(cx));
+            window.focus(&self.query.focus_handle(cx), cx);
         }
         self.open = open;
         cx.notify();
@@ -932,9 +932,9 @@ impl Render for ModelPicker {
                 anchored()
                     .snap_to_window()
                     .anchor(if place.above {
-                        Corner::BottomLeft
+                        Anchor::BottomLeft
                     } else {
-                        Corner::TopLeft
+                        Anchor::TopLeft
                     })
                     .position(point(px(place.left), px(place.top)))
                     .child(popover),

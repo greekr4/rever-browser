@@ -337,7 +337,7 @@ impl Browser {
             .cursor_pointer()
             .hover(move |tile| tile.bg(hover))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.close_spaces(window);
+                this.close_spaces(window, cx);
                 this.new_space(window, cx);
             }))
             .child(icon("plus", 34.0, dim));

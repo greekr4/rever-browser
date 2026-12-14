@@ -642,8 +642,11 @@ mod view_tests {
         assert_eq!(grab.size.height, pane.size.height);
         assert_eq!(grab.center().x, pane.right());
 
-        cx.simulate_mouse_down(grab.center(), MouseButton::Left, Modifiers::none());
-        move_to(point(grab.center().x + px(40.0), px(10.0)), cx);
+        // The pane ends at the window's right edge. The outer half of the strip lies outside
+        // the window and takes no press.
+        let at = point(grab.center().x - px(1.0), grab.center().y);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        move_to(point(at.x + px(40.0), px(10.0)), cx);
         assert_eq!(width(&resize, cx), 460.0);
     }
 

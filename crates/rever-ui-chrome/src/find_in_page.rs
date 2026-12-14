@@ -183,7 +183,7 @@ impl FindBar {
     /// browser mode, is the host's check.)
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.open_on(self.active_id.as_deref());
-        window.focus(&self.input.focus_handle(cx));
+        window.focus(&self.input.focus_handle(cx), cx);
         self.select_on_render = true;
         cx.notify();
     }

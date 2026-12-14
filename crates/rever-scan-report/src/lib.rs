@@ -55,6 +55,8 @@ pub struct EndpointRow {
     /// The Client shelf structure, when the app could join it.
     pub shelf: Option<ShelfEndpoint>,
     pub summary: Option<Summary>,
+    /// Last seen before the scan started: a call of an earlier session.
+    pub earlier_session: bool,
 }
 
 /// Which scan a report is for. It picks the overview tiles and the last sections. It
@@ -389,6 +391,9 @@ fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge, kind: Report
     ));
     if let Some(status) = last_status.filter(|s| *s > 0) {
         out.push_str(&format!(" Last status {status}."));
+    }
+    if ep.earlier_session {
+        out.push_str(" Seen in an earlier session.");
     }
     out.push_str("</div>\n");
     if let Some(shelf) = &ep.shelf {

@@ -96,6 +96,7 @@ pub(crate) fn shadow(y: f32, blur: f32, color: Rgba) -> BoxShadow {
         offset: point(px(0.0), px(y)),
         blur_radius: px(blur),
         spread_radius: px(0.0),
+        inset: false,
     }
 }
 
@@ -456,16 +457,15 @@ fn blade_path(len: f64) -> String {
 /// The SVG document of an agent's brand mark, or `None` when it has none. `color` fills
 /// the single-color marks (`currentColor` in the component).
 pub(crate) fn brand_svg(agent: AcpAgentId, color: Rgba) -> Option<String> {
-    // GPUI rasterizes an in-memory SVG at its own size and then hands the pixels on as
-    // BGRA without reordering them: the document is 4× the drawn size to stay crisp, and
-    // its fill is written with red and blue exchanged so it comes out as intended.
+    // GPUI rasterizes an in-memory SVG at its own size: the document is 4× the drawn
+    // size to stay crisp.
     let fill = |color: Rgba| {
         let byte = |channel: f32| (channel.clamp(0.0, 1.0) * 255.0).round() as u8;
         format!(
             "#{:02x}{:02x}{:02x}",
-            byte(color.b),
+            byte(color.r),
             byte(color.g),
-            byte(color.r)
+            byte(color.b)
         )
     };
     let document = |fill: String, body: String| {
@@ -771,9 +771,7 @@ pub(crate) mod testing {
         (child, presses, cx)
     }
 
-    /// Where an element was painted. GPUI keeps these bounds after the element is gone,
-    /// so a test reads them only for what is on screen, and asks the view's state
-    /// whether something has disappeared.
+    /// Where an element was painted in the last frame.
     pub fn center(selector: &'static str, cx: &mut VisualTestContext) -> Point<Pixels> {
         cx.debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} is not on screen"))
@@ -862,6 +860,7 @@ mod tests {
         assert_eq!(claude.matches("<path").count(), 12);
         assert!(claude.contains("rotate(30 12 12)"));
         assert!(claude.contains("<circle cx=\"12\" cy=\"12\" r=\"1.7\"/>"));
+        assert!(claude.contains("fill=\"#d97757\""));
         assert_eq!(
             claude,
             brand_svg(AcpAgentId::Anthropic, rgb(0xffffff)).unwrap()
@@ -934,7 +933,7 @@ mod view_tests {
             }
         });
         let focus = |input: Entity<TextInput>, cx: &mut gpui::VisualTestContext| {
-            cx.update(|window, cx| window.focus(&input.focus_handle(cx)));
+            cx.update(|window, cx| window.focus(&input.focus_handle(cx), cx));
             cx.run_until_parked();
         };
         let (plain, secret) = fields.read_with(cx, |fields, _| {

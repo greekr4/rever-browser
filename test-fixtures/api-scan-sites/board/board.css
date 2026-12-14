@@ -1,0 +1,205 @@
+body {
+  margin: 0;
+  font: 16px/1.5 system-ui, sans-serif;
+  color: #1d1d1f;
+}
+
+.top {
+  align-items: center;
+  border-bottom: 1px solid #d2d2d7;
+  display: flex;
+  gap: 24px;
+  padding: 12px 24px;
+}
+
+.brand {
+  color: inherit;
+  font-size: 22px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.search {
+  position: relative;
+}
+
+.search input {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font-size: 16px;
+  padding: 6px 10px;
+  width: 260px;
+}
+
+.results {
+  background: #fff;
+  border: 1px solid #d2d2d7;
+  border-radius: 6px;
+  left: 0;
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 4px 0;
+  position: absolute;
+  right: 0;
+}
+
+.results li {
+  padding: 4px 10px;
+}
+
+.top nav {
+  margin-left: auto;
+}
+
+.top nav a {
+  color: #06c;
+  margin-left: 12px;
+}
+
+main {
+  padding: 16px 24px 48px;
+}
+
+h1 {
+  font-size: 26px;
+}
+
+.threads,
+.replies,
+.reports {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.thread {
+  border-bottom: 1px solid #e8e8ed;
+  padding: 8px 0;
+}
+
+.thread .title {
+  font-size: 18px;
+  font-weight: 600;
+}
+
+a {
+  color: #06c;
+}
+
+.tag {
+  background: #eef3ff;
+  border-radius: 4px;
+  color: #06c;
+  font-size: 13px;
+  padding: 1px 6px;
+}
+
+.count {
+  color: #6e6e73;
+  font-size: 14px;
+  margin-left: 8px;
+}
+
+.reply {
+  border-top: 1px solid #e8e8ed;
+  padding: 10px 0;
+}
+
+.reply .body {
+  padding-left: 12px;
+}
+
+.reply .body p {
+  margin: 4px 0;
+}
+
+.vote {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+#votes {
+  font-size: 18px;
+  font-weight: 600;
+  min-width: 24px;
+  text-align: center;
+}
+
+.tools {
+  display: flex;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+button {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font: inherit;
+  padding: 6px 12px;
+}
+
+button.primary {
+  background: #06c;
+  border-color: #06c;
+  color: #fff;
+}
+
+button.danger {
+  background: #c00;
+  border-color: #c00;
+  color: #fff;
+}
+
+button.on {
+  background: #d9ecff;
+  border-color: #06c;
+}
+
+.panel {
+  border: 1px solid #d2d2d7;
+  border-radius: 8px;
+  margin: 16px 0;
+  max-width: 640px;
+  padding: 8px 16px 16px;
+}
+
+.panel label {
+  display: block;
+  margin: 12px 0;
+}
+
+.panel input,
+.panel select,
+textarea {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font: inherit;
+  margin-left: 8px;
+  padding: 6px;
+}
+
+.panel textarea,
+.edit-box {
+  display: block;
+  margin: 8px 0 0;
+  width: 92%;
+}
+
+.preview {
+  border: 1px dashed #d2d2d7;
+  margin: 8px 0;
+  padding: 8px 12px;
+}
+
+.note,
+.hint {
+  color: #6e6e73;
+}
+
+.meta {
+  color: #6e6e73;
+  font-size: 14px;
+  margin: 4px 0;
+}

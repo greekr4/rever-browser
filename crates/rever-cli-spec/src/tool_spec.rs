@@ -57,11 +57,15 @@ pub fn input_schema(command: &CliCommand) -> Value {
     // The builder sends the JSON body of a command that has both, so its form flags cannot be set.
     let json = json_fields(command).filter(|fields| !fields.is_empty());
     let body = json.or_else(|| form_fields(command).filter(|fields| !fields.is_empty()));
-    let property =
-        |kind: Option<CliParamKind>| json!({ "type": kind.map_or("string", schema_type) });
+    // Some MCP clients refuse an array schema without `items`.
+    let property = |kind: Option<CliParamKind>| match kind {
+        Some(CliParamKind::Array) => json!({ "type": "array", "items": {} }),
+        kind => json!({ "type": kind.map_or("string", schema_type) }),
+    };
     let mut properties: Record<Value> = command
         .params
         .iter()
+        .chain(&command.headers)
         .chain(&command.query)
         .map(|(name, _)| (name.clone(), property(None)))
         .collect();
@@ -71,7 +75,12 @@ pub fn input_schema(command: &CliCommand) -> Value {
             .map(|(name, param)| (name.clone(), property(json.is_some().then_some(param.kind)))),
     );
     let mut required: Vec<String> = command.params.keys().cloned().collect();
-    for (name, param) in command.query.iter().chain(body.into_iter().flatten()) {
+    for (name, param) in command
+        .headers
+        .iter()
+        .chain(&command.query)
+        .chain(body.into_iter().flatten())
+    {
         if param.required && !required.contains(name) {
             required.push(name.clone());
         }
@@ -95,6 +104,8 @@ fn schema_type(kind: CliParamKind) -> &'static str {
         CliParamKind::String => "string",
         CliParamKind::Int => "integer",
         CliParamKind::Bool => "boolean",
+        CliParamKind::Object => "object",
+        CliParamKind::Array => "array",
     }
 }
 
@@ -212,6 +223,26 @@ mod tests {
                 "type": "object",
                 "properties": { "id0": { "type": "string" }, "sig": { "type": "string" } },
                 "required": ["id0"],
+                "additionalProperties": false
+            })
+        );
+    }
+
+    #[test]
+    fn input_schema_has_a_string_per_header_flag() {
+        let commands = compiled(&[CapturedCall {
+            request_headers: Some(
+                [("Idempotency-Key".to_owned(), "k-1".to_owned())]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..call("POST", "https://shop.example/api/checkout")
+        }]);
+        assert_eq!(
+            input_schema(&commands[0]),
+            json!({
+                "type": "object",
+                "properties": { "idempotency-key": { "type": "string" } },
                 "additionalProperties": false
             })
         );

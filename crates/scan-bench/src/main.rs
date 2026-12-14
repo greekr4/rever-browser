@@ -1,10 +1,12 @@
 //! scan-bench: the Red Team workbench. It runs the app's scan against a fixture with
 //! planted weaknesses and scores what the scan found, so a change to the scan gets a
-//! before and an after.
+//! before and an after. `api` does the same for an API scan of a copy with an answer
+//! key ([`apiscan`]).
 //!
 //!   cargo run -p scan-bench -- list
 //!   cargo run -p scan-bench -- run <target> [--intensity redteam|probe|readonly] [--pages N]
 //!                                       [--label NAME] [--fake] [--app PATH]
+//!   cargo run -p scan-bench -- api <site> [--pages N] [--no-explore] [--app PATH]
 //!
 //! The model is whatever the `claude` CLI resolves where the bench is started; the
 //! result records the one the sessions ran on.
@@ -13,14 +15,25 @@
 //! prompt at once: the plumbing only, no tokens. One run writes `target/sb/<label>/`
 //! (`result.json` and the app's log) and reads the session logs the CLI wrote under
 //! `~/.claude/projects`.
+//!
+//! `export` is the step after a scan of a copy: it turns the scan result into the CLI
+//! client and the MCP server and calls every endpoint of the answer key through both.
+//!
+//! The bench is built in the checkout it reads (`bin/revb.mjs`, `truth/`, the
+//! fixtures). One built elsewhere, as the E2E program's is, is told where the
+//! checkout is with `REVER_BENCH_ROOT`.
 
+mod apiscan;
+mod export;
 mod fake;
 mod logs;
+mod mcp_client;
 mod truth;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,7 +43,14 @@ use serde_json::{Value, json};
 use truth::Truth;
 
 const USAGE: &str = "usage: scan-bench list | run <target> [--intensity redteam|probe|readonly] \
-                     [--pages N] [--label NAME] [--fake] [--app PATH] [--timeout SECS]";
+                     [--pages N] [--label NAME] [--fake] [--app PATH] [--timeout SECS] \
+                     | api <site> [flags] | export <run folder> [...] | \
+                     export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL] | \
+                     rescore <run folder> [--key <ground-truth.json>]";
+const USAGE_API: &str = "usage: scan-bench api <site> [--pages N] [--no-explore] [--sign-in | --sign-in-as ROLE] [--price IN,CACHE_READ,OUT] \
+                                        [--model NAME] [--app PATH] [--build SHA] [--timeout SECS]";
+const USAGE_EXPORT: &str =
+    "usage: scan-bench export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]";
 
 struct Options {
     target: String,
@@ -52,6 +72,11 @@ struct Scan {
     findings: Vec<Value>,
     /// Every line the app printed on stderr.
     stderr: String,
+    /// The most the app's footprint was while the scan ran, in kilobytes. An API
+    /// scan samples it; a Red Team run does not.
+    peak_footprint_kb: u64,
+    /// How the test instance signed in before an API scan. A Red Team run does not.
+    session: apiscan::Session,
 }
 
 fn main() {
@@ -65,6 +90,13 @@ fn main() {
             Ok(())
         }
         Some("run") => options(&args[1..]).and_then(|options| run(&options, &root)),
+        Some("api") => apiscan::api_options(&args[1..], &root)
+            .and_then(|options| apiscan::run(&options, &root)),
+        Some("export") => {
+            export::options(&args[1..]).and_then(|options| export::run(&options, &root))
+        }
+        Some("export-score") => apiscan::export_score(&args[1..]),
+        Some("rescore") => apiscan::rescore(&args[1..]),
         _ => Err(USAGE.to_owned()),
     };
     if let Err(error) = result {
@@ -73,12 +105,19 @@ fn main() {
     }
 }
 
+/// The checkout this crate is part of. `REVER_BENCH_ROOT` names it for a binary that
+/// was built in another one.
 fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap_or(Path::new("."))
-        .to_path_buf()
+    std::env::var("REVER_BENCH_ROOT").map_or_else(
+        |_| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .unwrap_or(Path::new("."))
+                .to_path_buf()
+        },
+        PathBuf::from,
+    )
 }
 
 fn options(args: &[String]) -> Result<Options, String> {
@@ -149,7 +188,7 @@ fn run(options: &Options, root: &Path) -> Result<(), String> {
         ));
     }
 
-    let server = Server::start(&truth, root)?;
+    let server = Server::start(&truth.url, truth.server.as_deref(), root, None)?;
     let scanned =
         App::launch(options, &out_dir, root, &truth.url, &user_data).and_then(|mut app| {
             let scanned = scan(options, root, &truth.url, &user_data, &mut app);
@@ -229,6 +268,8 @@ fn scan(
         end_secs,
         findings,
         stderr: app.stderr(),
+        peak_footprint_kb: 0,
+        session: apiscan::Session::Anon,
     })
 }
 
@@ -412,12 +453,20 @@ fn session_stats(logs_dir: &Path) -> Vec<logs::SessionStat> {
 /// Where the CLI logs sessions run from `user_data/agent-scratch`: the working
 /// directory's path under `~/.claude/projects`, with every `/` a `-`.
 fn logs_dir(user_data: &Path) -> PathBuf {
+    logs_dir_under(
+        Path::new(&std::env::var_os("HOME").unwrap_or_default()),
+        user_data,
+    )
+}
+
+/// [`logs_dir`] for a CLI whose home is `home`.
+fn logs_dir_under(home: &Path, user_data: &Path) -> PathBuf {
     let scratch = user_data.join("agent-scratch");
-    // The CLI names the folder after the real path (`/tmp` is `/private/tmp` on macOS).
+    // The CLI names the folder after the real path (`/tmp` is `/private/tmp` on macOS),
+    // with a dash for every slash and every dot.
     let real = std::fs::canonicalize(&scratch).unwrap_or(scratch);
-    PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join(".claude/projects")
-        .join(real.display().to_string().replace('/', "-"))
+    home.join(".claude/projects")
+        .join(real.display().to_string().replace(['/', '.'], "-"))
 }
 
 fn git_head() -> String {
@@ -449,16 +498,89 @@ fn revb(root: &Path, user_data: &Path, tool: &str, args: &Value) -> Result<Strin
     Ok(text)
 }
 
+/// Only the sibling scan-sites executable can own an API bench listener.
+/// It binds before creating its log, so an occupied port never counts as ready.
+struct ApiCopy(Child);
+
+impl ApiCopy {
+    fn start(site: &str, url: &str, hits: &Path) -> Result<Self, String> {
+        let origin = truth::api_origin(site, url)?;
+        if hits.symlink_metadata().is_ok() {
+            return Err("the copy needs a fresh hit log".into());
+        }
+        let program = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("scan-sites");
+        let child = Command::new(program)
+            .arg(site)
+            .arg("--hits")
+            .arg(hits)
+            .env("REVER_BENCH_ORIGIN", origin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            // Read only after it exits: it says one line at start and why it stopped.
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("scan-sites: {e}"))?;
+        let mut copy = Self(child);
+        for _ in 0..100 {
+            copy.running()?;
+            if hits.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                return Ok(copy);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err("scan-sites did not create its own hit log".into())
+    }
+
+    fn running(&mut self) -> Result<(), String> {
+        if self.0.try_wait().map_err(|e| e.to_string())?.is_some() {
+            let mut said = String::new();
+            if let Some(mut stderr) = self.0.stderr.take() {
+                let _ = stderr.read_to_string(&mut said);
+            }
+            return Err(format!(
+                "the dedicated copy exited or could not bind its port: {}",
+                said.trim()
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ApiCopy {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A private directory that was not present before this run.
+fn fresh_dir(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
 /// The fixture's server, started here when nothing listens on the target's port. Its
 /// stderr is kept for the error message when it does not come up.
 struct Server(Option<Child>);
 
 impl Server {
-    fn start(truth: &Truth, root: &Path) -> Result<Self, String> {
-        let Some((command, authority)) = truth.server.as_deref().zip(truth::host_port(&truth.url))
-        else {
+    /// Start `command` in `root` unless something listens on the port of `url`. A
+    /// `{hits}` in the command names the hit log `hits`.
+    fn start(
+        url: &str,
+        command: Option<&str>,
+        root: &Path,
+        hits: Option<&Path>,
+    ) -> Result<Self, String> {
+        let Some((command, authority)) = command.zip(truth::host_port(url)) else {
             return Ok(Self(None));
         };
+        let command = &server_command(command, hits);
         if listening(authority) {
             return Ok(Self(None));
         }
@@ -467,20 +589,32 @@ impl Server {
             .current_dir(root)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
+            // A group of its own: a command such as `cargo run` starts the server as a
+            // child of its own, and stopping the group stops that one too.
+            .process_group(0)
             .spawn()
             .map_err(|error| format!("{command}: {error}"))?;
-        for _ in 0..100 {
+        // `cargo run` may build the server first.
+        let mut reaped = false;
+        for _ in 0..1_200 {
             if listening(authority) {
                 return Ok(Self(Some(child)));
             }
+            if child.try_wait().is_ok_and(|status| status.is_some()) {
+                reaped = true;
+                break;
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let _ = child.kill();
+        let stderr = child.stderr.take();
+        // A reaped leader's id may be another process's by now: its group is not signalled.
+        if !reaped {
+            stop_group(&mut child);
+        }
         let mut said = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
+        if let Some(mut stderr) = stderr {
             let _ = stderr.read_to_string(&mut said);
         }
-        let _ = child.wait();
         Err(format!(
             "{command} did not start listening on {authority}: {}",
             said.trim()
@@ -489,10 +623,30 @@ impl Server {
 
     fn stop(self) {
         if let Some(mut child) = self.0 {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_group(&mut child);
         }
     }
+}
+
+/// `command` with each `{hits}` written as the path `hits`, quoted for `sh`. Without
+/// `hits` the command stays as it is.
+fn server_command(command: &str, hits: Option<&Path>) -> String {
+    match hits {
+        Some(hits) => command.replace(
+            "{hits}",
+            &format!("'{}'", hits.display().to_string().replace('\'', "'\\''")),
+        ),
+        None => command.to_owned(),
+    }
+}
+
+/// Stop the process group `child` leads, and wait for `child`.
+fn stop_group(child: &mut Child) {
+    let _ = Command::new("kill")
+        .args(["-TERM", &format!("-{}", child.id())])
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn listening(authority: &str) -> bool {
@@ -503,6 +657,108 @@ fn listening(authority: &str) -> bool {
         .is_some_and(|address| {
             TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok()
         })
+}
+
+/// What a test instance's agent may be handed from the bench's own environment: paths
+/// only. No key or token is read here.
+struct Outside {
+    /// The user's real home, where the login keychain and `~/.codex` are.
+    home: PathBuf,
+    /// The bench's `PATH`, searched for the Claude CLI.
+    path: Option<std::ffi::OsString>,
+    /// `REVER_CLAUDE_CLI`, a Claude CLI picked by hand.
+    claude_cli: Option<std::ffi::OsString>,
+    /// `CODEX_HOME`, the bench's Codex home.
+    codex_home: Option<std::ffi::OsString>,
+}
+
+impl Outside {
+    fn of_this_process() -> Self {
+        Self {
+            home: PathBuf::from(std::env::var_os("HOME").unwrap_or_default()),
+            path: std::env::var_os("PATH"),
+            claude_cli: std::env::var_os("REVER_CLAUDE_CLI"),
+            codex_home: std::env::var_os("CODEX_HOME"),
+        }
+    }
+}
+
+/// The environment of a test instance whose workers run `model` on `agent`, besides
+/// its data folder and home. GLM gets the path of the user's login keychain, which
+/// the app reads its GLM key from as it does for a user (a bare home has no keychain
+/// list), and the path of the Claude CLI. Codex gets the bench's Codex home and its
+/// adapter. Only paths go in: the key stays in the keychain until the app reads it.
+fn agent_env(
+    agent: apiscan::Agent,
+    model: &str,
+    origin: &str,
+    user_data: &Path,
+    outside: &Outside,
+) -> Result<Vec<(&'static str, std::ffi::OsString)>, String> {
+    let mut env = vec![("REVER_TEST_SCAN_MODEL", model.into())];
+    match agent {
+        apiscan::Agent::Glm => {
+            let keychain = outside.home.join("Library/Keychains/login.keychain-db");
+            if !keychain.is_file() {
+                return Err(format!(
+                    "GLM reads its key from the login keychain and {} is not there",
+                    keychain.display()
+                ));
+            }
+            let claude = claude_cli(outside).ok_or(
+                "GLM runs through the Claude CLI: put claude on PATH or set REVER_CLAUDE_CLI",
+            )?;
+            env.push(("REVER_TEST_KEYCHAIN", keychain.into()));
+            env.push(("REVER_CLAUDE_CLI", claude.into()));
+        }
+        apiscan::Agent::Codex => {
+            let codex_home =
+                apiscan::bench_codex_home(outside.codex_home.as_deref(), &outside.home)?;
+            env.push(("CODEX_HOME", codex_home.into()));
+            env.push(("REVER_BENCH_EFFORT", apiscan::CODEX_EFFORT.into()));
+            env.push(("REVER_BENCH_ORIGIN", origin.into()));
+            env.push(("REVER_CLAUDE_CLI", user_data.join("codex.mjs").into()));
+        }
+    }
+    Ok(env)
+}
+
+/// The Claude CLI a GLM instance runs: the one picked by hand, else `claude` on the
+/// bench's `PATH`. An absolute path, so the instance's bare home does not matter.
+fn claude_cli(outside: &Outside) -> Option<PathBuf> {
+    if let Some(picked) = outside.claude_cli.as_ref().filter(|cli| !cli.is_empty()) {
+        let picked = PathBuf::from(picked);
+        return (picked.is_absolute() && picked.is_file()).then_some(picked);
+    }
+    std::env::split_paths(outside.path.as_deref()?)
+        .map(|dir| dir.join("claude"))
+        .find(|cli| cli.is_absolute() && cli.is_file())
+}
+
+/// The variables among `names` that hold a key or a token, or that point a model CLI
+/// elsewhere (`ANTHROPIC_*`, `OPENAI_*`), and that `agent` does not need. A test
+/// instance gets no paid credential of the user's shell. GLM keeps `GLM_API_KEY`,
+/// which the app reads when the keychain has no GLM key; the app hands its workers
+/// the GLM base URL and token itself. Codex signs in from its `CODEX_HOME`. Only
+/// names are looked at.
+fn key_names(
+    agent: apiscan::Agent,
+    names: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    names
+        .into_iter()
+        .filter(|name| {
+            let name = name.to_string_lossy().to_ascii_uppercase();
+            let key = ["_KEY", "_TOKEN"].iter().any(|end| name.ends_with(end))
+                || ["SECRET", "PASSWORD", "API_KEY", "AUTH_TOKEN"]
+                    .iter()
+                    .any(|part| name.contains(part))
+                || ["ANTHROPIC_", "OPENAI_", "CLAUDE_CODE_"]
+                    .iter()
+                    .any(|start| name.starts_with(start));
+            key && !(agent == apiscan::Agent::Glm && name == "GLM_API_KEY")
+        })
+        .collect()
 }
 
 /// The app, started on its own data directory so the user's own app is never touched.
@@ -544,12 +800,87 @@ impl App {
                 .env("REVER_CLAUDE_CLI", &script)
                 .env("SCAN_BENCH_ORIGIN", origin);
         }
-        let mut child = command.spawn().map_err(|error| {
-            format!(
-                "{}: {error} (build it with: cargo build -p rever)",
-                options.app.display()
-            )
-        })?;
+        Self::spawn(command)
+    }
+
+    /// The app of `app`, on the page `url`, the data folder `user_data` and the home
+    /// `home`, so the user's own app and Downloads folder are never touched. Its
+    /// workers run `model` on `agent`.
+    fn start(
+        app: &Path,
+        root: &Path,
+        url: &str,
+        user_data: &Path,
+        home: &Path,
+        (agent, model): (apiscan::Agent, &str),
+    ) -> Result<Self, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let origin = url::Url::parse(url).map_err(|e| e.to_string())?;
+        if origin.scheme() != "http"
+            || origin.host_str() != Some("127.0.0.1")
+            || !matches!(origin.port(), Some(8200..=8208))
+        {
+            return Err("the test worker needs an approved local copy".into());
+        }
+        let outside = Outside::of_this_process();
+        let env = agent_env(
+            agent,
+            model,
+            &origin.origin().ascii_serialization(),
+            user_data,
+            &outside,
+        )?;
+        // Names only: each value is dropped unread.
+        let keys = key_names(agent, std::env::vars_os().map(|(name, _)| name));
+        let setup = |command: &mut Command| {
+            for name in &keys {
+                command.env_remove(name);
+            }
+            command
+                // Neither agent gets what belongs to the other.
+                .env_remove("CODEX_HOME")
+                .env_remove("REVER_TEST_KEYCHAIN")
+                .envs(env.iter().map(|(name, value)| (name, value)))
+                .env("REVER_USER_DATA_DIR", user_data)
+                .env("HOME", home);
+        };
+        if agent == apiscan::Agent::Codex {
+            let worker = user_data.join("codex.mjs");
+            fs::write(&worker, include_bytes!("codex.mjs"))
+                .and_then(|()| fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)))
+                .map_err(|e| e.to_string())?;
+            // Confirm the actual provider, model and effort without starting a turn.
+            let mut check = Command::new(&worker);
+            setup(&mut check);
+            let proof = check
+                .current_dir(user_data)
+                .arg("--preflight")
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !proof.status.success()
+                || serde_json::from_slice::<Value>(&proof.stdout).ok()
+                    != Some(json!({"model": model, "effort": apiscan::CODEX_EFFORT}))
+            {
+                return Err("Codex did not confirm the required model and effort".into());
+            }
+        }
+        let mut command = Command::new(app);
+        setup(&mut command);
+        command
+            .arg(url)
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        Self::spawn(command)
+    }
+
+    /// The process behind `command`, with its stderr read line by line.
+    fn spawn(mut command: Command) -> Result<Self, String> {
+        let app = command.get_program().to_string_lossy().into_owned();
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("{app}: {error} (build it with: cargo build -p rever)",))?;
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let lines = stderr.clone();
         let pipe = child
@@ -565,6 +896,11 @@ impl App {
             }
         });
         Ok(Self { child, stderr })
+    }
+
+    /// Its process id.
+    fn id(&self) -> u32 {
+        self.child.id()
     }
 
     /// Every stderr line so far, joined.
@@ -605,7 +941,14 @@ impl App {
             .join(" | ")
     }
 
-    fn stop(mut self) {
+    fn stop(self) {
+        drop(self);
+    }
+}
+
+/// A panic after the start must not leave the app on a data folder that is removed.
+impl Drop for App {
+    fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -617,6 +960,152 @@ mod tests {
 
     fn args<const N: usize>(list: [&str; N]) -> Vec<String> {
         list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn a_test_instance_gets_no_key_of_the_shell_but_the_one_its_agent_reads() {
+        use apiscan::Agent;
+        let names = [
+            "PATH",
+            "HOME",
+            "LANG",
+            "TMPDIR",
+            "REVER_TEST_KEYCHAIN",
+            "REVER_CLAUDE_CLI",
+            "CODEX_HOME",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_MODEL",
+            "OPENAI_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "GLM_API_KEY",
+            "gemini_api_key",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+        ];
+        let removed = |agent| -> Vec<String> {
+            key_names(agent, names.map(std::ffi::OsString::from))
+                .into_iter()
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect()
+        };
+        let all_keys = &names[7..];
+        assert_eq!(
+            removed(Agent::Codex),
+            all_keys
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            removed(Agent::Glm),
+            all_keys
+                .iter()
+                .filter(|name| **name != "GLM_API_KEY")
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn each_agent_gets_only_paths_of_its_own() {
+        use apiscan::Agent;
+        let root = scratch_root().join(format!("agent-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (home, bin, data) = (root.join("home"), root.join("bin"), root.join("data"));
+        let keychain = home.join("Library/Keychains/login.keychain-db");
+        fs::create_dir_all(keychain.parent().expect("a folder")).expect("keychains");
+        fs::create_dir_all(&bin).expect("bin");
+        fs::create_dir_all(home.join(".codex")).expect("the user's Codex home");
+        fs::write(bin.join("claude"), "").expect("a CLI");
+        let mut outside = Outside {
+            home: home.clone(),
+            path: Some(std::env::join_paths([root.join("empty"), bin.clone()]).expect("PATH")),
+            claude_cli: None,
+            codex_home: Some(home.join(".codex").into_os_string()),
+        };
+        let origin = "http://127.0.0.1:8200";
+        let env =
+            |agent, model: &str, outside: &Outside| agent_env(agent, model, origin, &data, outside);
+        // GLM without the keychain file refuses, and so does a missing CLI.
+        assert!(
+            env(Agent::Glm, "glm-5.4", &outside)
+                .expect_err("no keychain")
+                .contains("keychain")
+        );
+        fs::write(&keychain, "").expect("a keychain file");
+        let glm = env(Agent::Glm, "glm-5.4", &outside).expect("GLM");
+        assert_eq!(
+            glm,
+            [
+                ("REVER_TEST_SCAN_MODEL", "glm-5.4".into()),
+                ("REVER_TEST_KEYCHAIN", keychain.clone().into_os_string()),
+                ("REVER_CLAUDE_CLI", bin.join("claude").into_os_string()),
+            ]
+        );
+        outside.claude_cli = Some("claude".into());
+        assert!(env(Agent::Glm, "glm", &outside).is_err(), "a relative CLI");
+        outside.claude_cli = None;
+        outside.path = None;
+        assert!(env(Agent::Glm, "glm", &outside).is_err(), "no CLI");
+        // Codex refuses the user's own Codex home and takes one made for the bench.
+        assert!(env(Agent::Codex, "gpt-7", &outside).is_err());
+        let bench = home.join(".rever-e2e/codex");
+        fs::create_dir_all(&bench).expect("the bench's Codex home");
+        outside.codex_home = Some(bench.clone().into_os_string());
+        let codex = env(Agent::Codex, "gpt-7", &outside).expect("Codex");
+        assert_eq!(
+            codex,
+            [
+                ("REVER_TEST_SCAN_MODEL", "gpt-7".into()),
+                (
+                    "CODEX_HOME",
+                    fs::canonicalize(&bench).expect("real").into_os_string()
+                ),
+                ("REVER_BENCH_EFFORT", "low".into()),
+                ("REVER_BENCH_ORIGIN", origin.into()),
+                ("REVER_CLAUDE_CLI", data.join("codex.mjs").into_os_string()),
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_that_exits_says_why() {
+        let child = Command::new("sh")
+            .args(["-c", "echo address already in use >&2"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("sh");
+        let mut copy = ApiCopy(child);
+        let mut result = Ok(());
+        for _ in 0..200 {
+            result = copy.running();
+            if result.is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let error = result.expect_err("the copy exited");
+        assert!(error.contains("address already in use"), "{error}");
+    }
+
+    #[test]
+    fn dropping_the_app_stops_its_process() {
+        let child = Command::new("sleep").arg("30").spawn().expect("sleep");
+        let pid = child.id().to_string();
+        drop(App {
+            child,
+            stderr: Arc::default(),
+        });
+        let alive = Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(Stdio::null())
+            .status()
+            .expect("kill -0");
+        assert!(!alive.success(), "the app process outlived its App");
     }
 
     #[test]
@@ -701,6 +1190,63 @@ mod tests {
             Some(("done findings=2 warnings=1".to_owned(), 91.0))
         );
         drop(ended);
+    }
+
+    #[test]
+    fn the_cli_folder_name_has_a_dash_for_every_slash_and_dot_of_the_scratch_path() {
+        let label = format!("logs.dotted-{}", std::process::id());
+        let run = scratch_root().join(&label).join("ud");
+        fs::create_dir_all(run.join("agent-scratch")).expect("a scratch folder");
+        // The CLI names the folder after the real path: on macOS `/tmp` is `/private/tmp`.
+        let real = fs::canonicalize(run.join("agent-scratch")).expect("the real path");
+        let dir = logs_dir(&run);
+        let _ = fs::remove_dir_all(scratch_root().join(&label));
+        assert_eq!(
+            dir.file_name().unwrap().to_string_lossy(),
+            real.display().to_string().replace(['/', '.'], "-")
+        );
+    }
+
+    #[test]
+    fn stopping_a_server_stops_what_its_command_started() {
+        let label = format!("group-{}", std::process::id());
+        let dir = scratch_root().join(&label);
+        fs::create_dir_all(&dir).expect("a folder");
+        let pid_file = dir.join("grandchild");
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 60 & echo $! > grandchild; wait"])
+            .current_dir(&dir)
+            .process_group(0)
+            .spawn()
+            .expect("sh starts");
+        let mut grandchild = None;
+        for _ in 0..50 {
+            grandchild = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            if grandchild.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let grandchild = grandchild.expect("the command started a process");
+        stop_group(&mut child);
+        let _ = fs::remove_dir_all(&dir);
+        let gone = (0..50).any(|_| {
+            let alive = Command::new("ps")
+                .args(["-p", &grandchild.to_string(), "-o", "stat="])
+                .output()
+                .is_ok_and(|out| {
+                    let stat = String::from_utf8_lossy(&out.stdout);
+                    // A zombie waits for its parent and runs no more.
+                    out.status.success() && !stat.trim().starts_with('Z')
+                });
+            if alive {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            !alive
+        });
+        assert!(gone, "process {grandchild} still runs");
     }
 
     #[test]

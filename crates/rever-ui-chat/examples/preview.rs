@@ -552,7 +552,7 @@ impl Preview {
                         |_| {},
                     );
                 }
-                let _ = prompt.update(cx, |_, cx| cx.notify());
+                prompt.update(cx, |_, cx| cx.notify());
             })
             .detach();
         }

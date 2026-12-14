@@ -20,8 +20,6 @@ rever-ui-websocket = { path = "../rever-ui-websocket" }
 rever-ui-menus = { path = "../rever-ui-menus" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-# Cursor movement by grapheme in the multi-line editor, as the kit's text field does.
-unicode-segmentation = "1"
 
 [dev-dependencies]
 # TestAppContext: clicks, keys and typing are tested against a real window tree.

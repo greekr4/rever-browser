@@ -410,7 +410,7 @@ impl HistoryPanel {
         let store = self.store.clone();
         cx.spawn(async move |_, cx| {
             if answer.await == Ok(0) {
-                let _ = store.update(cx, |store, cx| {
+                store.update(cx, |store, cx| {
                     store.clear();
                     cx.notify();
                 });
@@ -1245,8 +1245,6 @@ mod view_tests {
         (store, panel, cx)
     }
 
-    /// Click where `selector` was last painted. GPUI keeps the bounds of elements that
-    /// are gone, so only a click tells whether a row is still there.
     fn click(selector: &'static str, cx: &mut VisualTestContext) {
         let bounds = cx
             .debug_bounds(selector)
@@ -1285,7 +1283,7 @@ mod view_tests {
         // 37px down: the newest entry (row 1) ends 9px below the pinned header, and the
         // point 12px below the header belongs to the second newest (row 2).
         let below = gpui::point(pinned.center().x, pinned.bottom() + px(12.0));
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position: below,
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-37.0))),
             ..Default::default()
@@ -1371,8 +1369,7 @@ mod view_tests {
 
         cx.simulate_input("zzz");
         cx.run_until_parked();
-        click("history-row-1", cx);
-        assert!(opened.try_recv().is_err(), "no row is left to click");
+        assert!(cx.debug_bounds("history-row-1").is_none(), "no row is left");
     }
 
     #[gpui::test]
@@ -1394,8 +1391,7 @@ mod view_tests {
         cx.simulate_prompt_answer("OK");
         cx.run_until_parked();
         assert!(store.read_with(cx, |store, _| store.entries().is_empty()));
-        // The list was redrawn without rows: where one was, a click opens nothing.
-        click("history-row-1", cx);
+        assert!(cx.debug_bounds("history-row-1").is_none());
         assert!(opened.try_recv().is_err());
     }
 

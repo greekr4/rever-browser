@@ -16,8 +16,8 @@ use std::hash::Hasher as _;
 
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Element, ElementId, FocusHandle, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, SharedString, TextLayout, Window, px,
+    InspectorElementId, LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    SharedString, TextLayout, Window, px,
 };
 
 /// Drags shorter than this stay clicks: links keep working when the pointer
@@ -509,14 +509,6 @@ impl Element for SelectableText {
         cx: &mut App,
     ) {
         self.inner.paint(window, cx);
-    }
-}
-
-impl IntoElement for SelectableText {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

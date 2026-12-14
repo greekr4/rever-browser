@@ -7,7 +7,7 @@
 
 pub mod repeater;
 pub mod repeater_panel;
-pub mod text_area;
+pub use rever_ui_kit::text_area;
 mod ui;
 pub mod ws_repeater_panel;
 

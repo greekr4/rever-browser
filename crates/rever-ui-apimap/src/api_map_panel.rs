@@ -261,6 +261,24 @@ impl EndpointMap {
         arrivals
     }
 
+    /// Start counting from now: the requests the capture holds already are never
+    /// counted, nor the statuses they report later.
+    pub fn skip_present(&mut self, store: &TrafficStore) {
+        let live = store.list(&ListFilter {
+            limit: Some(MAX_ENTRIES),
+            ..ListFilter::default()
+        });
+        self.newest = live.first().map(|request| request.request_id.clone());
+        for request in live {
+            // A key no bucket has: a status the request reports later finds no bucket.
+            let skipped = Counted {
+                key: String::new(),
+                status: request.status,
+            };
+            self.counted.insert(request.request_id.clone(), skipped);
+        }
+    }
+
     /// Count `request` into its bucket and return the bucket's key.
     fn count(&mut self, request: &StoredRequest, summary: EndpointSummary) -> String {
         let key = format!("{} {}{}", summary.method, summary.origin, summary.path);
@@ -431,7 +449,7 @@ pub fn hosts<'a>(endpoints: &'a [ApiEndpoint], domain: &str) -> Vec<HostGroup<'a
 // ── Drawing ─────────────────────────────────────────────────────────────────
 
 enum Op {
-    Path(Path<Pixels>, Background),
+    Path(Path, Background),
     Quad(PaintQuad),
     /// A round blur around the bounds.
     Glow(Bounds<Pixels>, BoxShadow),
@@ -467,7 +485,7 @@ fn layer(build: impl FnOnce(Point<Pixels>) -> Vec<Op> + 'static) -> impl IntoEle
                     Op::Quad(quad) => window.paint_quad(quad),
                     Op::Glow(bounds, shadow) => {
                         let round = Corners::all(bounds.size.width / 2.0);
-                        window.paint_shadows(bounds, round, &[shadow]);
+                        window.paint_drop_shadows(bounds, round, &[shadow]);
                     }
                 }
             }
@@ -547,6 +565,7 @@ fn comet(
         offset: point(px(0.0), px(0.0)),
         blur_radius: px(10.0),
         spread_radius: px(3.0),
+        inset: false,
     };
     let box_ = Bounds::centered_at(head, size(px(radius * 2.0), px(radius * 2.0)));
     ops.push(Op::Glow(box_, glow));
@@ -1068,10 +1087,7 @@ fn hover_of(lay: &FlowLayout, key: &str) -> Option<Hover> {
 }
 
 /// A closed band: top edge across, down the far end, bottom edge back.
-fn ribbon(
-    r: &flow_layout::Ribbon,
-    at: impl Fn((f32, f32)) -> Point<Pixels>,
-) -> Option<Path<Pixels>> {
+fn ribbon(r: &flow_layout::Ribbon, at: impl Fn((f32, f32)) -> Point<Pixels>) -> Option<Path> {
     // a band thinner than a pixel would vanish, so it is drawn a pixel thick
     let band = |(x, top, bottom): (f32, f32, f32)| {
         let grow = (1.0 - (bottom - top)).max(0.0) / 2.0;
@@ -1794,6 +1810,7 @@ impl ApiMapPanel {
                 offset: point(px(0.0), px(4.0)),
                 blur_radius: px(16.0),
                 spread_radius: px(0.0),
+                inset: false,
             }])
             .text_color(t.theme.text)
             // The map under the list must not take its clicks.
@@ -2415,6 +2432,24 @@ mod tests {
         assert_eq!(store.len(), MAX_ENTRIES);
         assert!(store.get("api").is_none());
         assert_eq!(keys(&map.sorted()), ["GET https://a.test/api"]);
+    }
+
+    #[test]
+    fn requests_captured_before_skip_present_are_never_counted() {
+        let mut store = TrafficStore::default();
+        let mut map = EndpointMap::default();
+        store.upsert(fetch("before", "https://a.test/x"), 1);
+        store.upsert(status("before", 200), 1);
+        store.upsert(fetch("pending", "https://a.test/y"), 2);
+        map.skip_present(&store);
+        // The request in flight answers after the scan started: it is still not counted.
+        store.upsert(status("pending", 200), 3);
+        store.upsert(fetch("after", "https://a.test/x"), 4);
+        map.apply(&store);
+        let endpoints = map.sorted();
+        assert_eq!(keys(&endpoints), ["GET https://a.test/x"]);
+        assert_eq!(endpoints[0].count, 1);
+        assert_eq!(endpoints[0].last_request_id, "after");
     }
 
     #[test]

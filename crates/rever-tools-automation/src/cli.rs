@@ -681,7 +681,7 @@ mod tests {
         let script = call(&CliExport, &ctx, json!({ "id": id })).await.unwrap();
         assert_eq!(script, export_curl(&saved_cli(&ctx, &id).unwrap()));
         assert!(script.starts_with("# shop-test https://shop.test\n# writes: off\n"));
-        assert!(script.contains("curl -sS -A \"$UA\" -X GET \"$BASE/api/items/$id0\""));
+        assert!(script.contains("curl -sS -A \"$UA\" -X GET \"$BASE/api/items/$flag_id0\""));
         // Captured values never leave: not the search term, not the token.
         assert!(!script.contains("shoes") && !script.contains("tok1") && !script.contains("tok2"));
         assert_eq!(

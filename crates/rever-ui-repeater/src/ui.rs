@@ -233,6 +233,7 @@ pub(crate) fn select_menu(id: impl Into<ElementId>, t: &Tokens) -> Stateful<Div>
             offset: point(px(0.0), px(4.0)),
             blur_radius: px(16.0),
             spread_radius: px(0.0),
+            inset: false,
         }])
         .text_color(t.theme.text)
         .occlude()

@@ -229,10 +229,10 @@ impl Render for Browser {
         // An overlay that just opened asks for its input to be focused here, where
         // the window is in hand. Taken once.
         if let Some(handle) = self.pending_focus.take() {
-            window.focus(&handle);
+            window.focus(&handle, cx);
         }
         if window.focused(cx).is_none() {
-            window.focus(&self.root_focus);
+            window.focus(&self.root_focus, cx);
         }
         // Pages follow the app (a dark app asks them for their dark scheme) unless the
         // menu's page theme says otherwise.

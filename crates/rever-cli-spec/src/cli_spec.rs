@@ -1,11 +1,12 @@
 //! Port of `src/shared/cli-spec.ts` — captured calls become a site CLI. Algorithms follow
 //! Hybirdss/Hycli (Apache-2.0) src/capture/mod.rs and src/policy.rs: cluster a recording,
-//! template dynamic path segments, drop static assets and secret field names,
+//! template dynamic path segments, drop static assets, and keep the name of a
+//! secret field but never its value,
 //! and classify effect without trusting a caller-supplied label.
 //! The fork greekr4/Hycli matched that upstream at the time of the port.
 //! Values, cookies, and machine paths are not stored.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -45,6 +46,8 @@ pub enum CliParamKind {
     String,
     Int,
     Bool,
+    Object,
+    Array,
 }
 
 impl fmt::Display for CliParamKind {
@@ -53,6 +56,8 @@ impl fmt::Display for CliParamKind {
             Self::String => "string",
             Self::Int => "int",
             Self::Bool => "bool",
+            Self::Object => "object",
+            Self::Array => "array",
         })
     }
 }
@@ -128,6 +133,21 @@ pub struct CliCommand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<CliBody>,
     pub session_headers: Vec<String>,
+    /// Header flags: each goes out as the request header of its name.
+    #[serde(
+        default,
+        deserialize_with = "saved_flags",
+        skip_serializing_if = "Record::is_empty"
+    )]
+    pub headers: Record<CliParam>,
+    /// Headers every call sends with a fixed value. Only `x-requested-with:
+    /// XMLHttpRequest` is ever kept: not a secret, and some servers require it.
+    #[serde(
+        default,
+        deserialize_with = "fixed_headers",
+        skip_serializing_if = "Record::is_empty"
+    )]
+    pub fixed_headers: Record<String>,
     pub response_pointers: Vec<String>,
     /// Saved once. Later runs return these fields instead of the raw page.
     #[serde(
@@ -136,6 +156,27 @@ pub struct CliCommand {
         skip_serializing_if = "Option::is_none"
     )]
     pub extract: Option<CliExtract>,
+}
+
+/// The header a browser library adds to an XHR, and the one value kept for it.
+pub const REQUESTED_WITH: &str = "x-requested-with";
+pub const XHR: &str = "XMLHttpRequest";
+
+/// The captured `value` of a header named `name` is the library's own XHR mark.
+fn xhr_mark(name: &str, value: &str) -> bool {
+    name.eq_ignore_ascii_case(REQUESTED_WITH) && value.trim().eq_ignore_ascii_case(XHR)
+}
+
+/// A saved or edited file keeps only the XHR mark as a fixed header: nothing else
+/// (a cookie, a token) can be made to go out on every call this way.
+fn fixed_headers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Record<String>, D::Error> {
+    let saved = Option::<Record<String>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(saved
+        .iter()
+        .any(|(name, value)| xhr_mark(name, value))
+        .then(|| (REQUESTED_WITH.to_owned(), XHR.to_owned()))
+        .into_iter()
+        .collect())
 }
 
 /// A saved command whose extract is broken still loads, without the extract:
@@ -200,7 +241,13 @@ pub const OUTCOME_UNKNOWN: &str = "action_outcome_unknown";
 
 const STATIC_EXT: &[&str] = &[
     ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".woff2", ".ico", ".map",
+    ".otf", ".ttf", ".eot", ".wasm", ".webp", ".avif", ".mp4",
 ];
+
+/// Next.js build output and dev server tooling a page fetches. `/_next/data/` is not
+/// among them: it is the page data. Matched anywhere in the path, so a `basePath`
+/// before them counts too.
+const STATIC_PATHS: &[&str] = &["/_next/static/", "/__nextjs_", "/_next/webpack-hmr"];
 
 const DROPPED_TYPES: &[&str] = &[
     "script",
@@ -492,11 +539,13 @@ fn json_object(text: &str) -> Option<Record<Box<RawValue>>> {
 }
 
 /// The kind of a JSON body field: the type the capture held, whatever its text reads
-/// as. A quoted `"7"` is a string and every JSON number is an int flag. A null, an
-/// object or an array is a string flag, as its empty text always was.
+/// as. A quoted `"7"` is a string and every JSON number is an int flag. A null
+/// keeps the default string kind.
 fn json_kind(raw: &RawValue) -> CliParamKind {
     match raw.get().as_bytes().first() {
         Some(b't' | b'f') => CliParamKind::Bool,
+        Some(b'{') => CliParamKind::Object,
+        Some(b'[') => CliParamKind::Array,
         Some(b'-' | b'0'..=b'9') => CliParamKind::Int,
         _ => CliParamKind::String,
     }
@@ -544,6 +593,54 @@ pub fn secret_field(key: &str) -> bool {
 pub fn static_asset(path: &str) -> bool {
     let lower = path.to_lowercase();
     STATIC_EXT.iter().any(|ext| lower.ends_with(ext))
+        || STATIC_PATHS.iter().any(|part| lower.contains(part))
+}
+
+/// A JSONP data request looks like a script load. Recognize one callback name
+/// without evaluating any part of the request or response. A captured `body` must
+/// start with that name and `(`, after an optional `/**/` and the
+/// `typeof name === 'function' &&` guard that Express's `res.jsonp` writes.
+pub fn jsonp_script(method: &str, url: &Url, mime: Option<&str>, body: Option<&str>) -> bool {
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| fixed_regex(r"^[$a-zA-Z_][$a-zA-Z_0-9]*(\.[$a-zA-Z_][$a-zA-Z_0-9]*)*$"));
+    let mime = mime
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if !method.eq_ignore_ascii_case("GET")
+        || !(mime.eq_ignore_ascii_case("application/javascript")
+            || mime.eq_ignore_ascii_case("text/javascript"))
+        || static_asset(url.path())
+    {
+        return false;
+    }
+    let mut callbacks = url.query_pairs().filter(|(key, _)| key == "callback");
+    callbacks.next().is_some_and(|(_, name)| {
+        NAME.is_match(&name) && body.is_none_or(|body| jsonp_body(body, &name))
+    }) && callbacks.next().is_none()
+}
+
+/// Whether `body` starts as a call of `name`, read as text only. An empty body is
+/// one the capture did not keep.
+fn jsonp_body(body: &str, name: &str) -> bool {
+    let calls = |text: &str| {
+        text.strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('('))
+    };
+    let start = body.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let start = start.strip_prefix("/**/").unwrap_or(start).trim_start();
+    let guarded = |kind: &str| {
+        start
+            .strip_prefix("typeof ")
+            .and_then(|rest| rest.strip_prefix(name))
+            .and_then(|rest| rest.trim_start().strip_prefix("==="))
+            .and_then(|rest| rest.trim_start().strip_prefix(kind))
+            .and_then(|rest| rest.trim_start().strip_prefix("&&"))
+            .is_some_and(|rest| calls(rest.trim_start()))
+    };
+    body.is_empty() || calls(start) || guarded("'function'") || guarded("\"function\"")
 }
 
 pub fn scrub_secrets(text: &str) -> String {
@@ -601,18 +698,192 @@ fn is_dynamic(seg: &str) -> bool {
     if utf16_len(seg) == 36 && seg.split('-').count() == 5 {
         return true;
     }
-    seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit())
+    if seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    is_letter_digit_id(seg)
 }
 
-fn templify(pathname: &str) -> String {
+/// An id a site makes of a name and a number: `KIT-1` and `ORD-7001`, `ck_7003`, and
+/// `u6` or `p40`. A word with a digit in it is none (`oauth2`, `base64`, `top-10`,
+/// `utf-8`), and a version (`v1`) is none too.
+fn is_letter_digit_id(seg: &str) -> bool {
+    let Some(at) = seg.find(|c: char| c.is_ascii_digit()) else {
+        return false;
+    };
+    let (name, number) = seg.split_at(at);
+    if name.is_empty()
+        || !number.bytes().all(|b| b.is_ascii_digit())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    // One letter and a number, which a version is too.
+    if name.len() == 1 {
+        return name != "v";
+    }
+    let (stem, joiner) = name.split_at(name.len() - 1);
+    match joiner {
+        // `ck_7003`: a name, an underscore and a number.
+        "_" => true,
+        // `KIT-1`: a name with a capital, a hyphen and a number.
+        "-" => stem.bytes().any(|b| b.is_ascii_uppercase()),
+        _ => false,
+    }
+}
+
+fn same_json_shape(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|w| same_json_shape(v, w)))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(v, w)| same_json_shape(v, w))
+        }
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+    }
+}
+
+type JsonReads<'a> = BTreeMap<&'a str, Vec<&'a CapturedCall>>;
+
+fn same_metadata(a: &CapturedCall, b: &CapturedCall) -> bool {
+    a.status == b.status && a.mime_type == b.mime_type
+}
+
+/// Members with bodies must each be the detail of their own ID, all of one shape.
+/// `None` when no member has a body, so only the metadata could be compared.
+fn bodies_agree(reads: &JsonReads<'_>, ids: &[&str]) -> Option<bool> {
+    let first = reads[ids[0]][0];
+    let mut shape = None;
+    for url in ids {
+        for call in &reads[url] {
+            if !same_metadata(call, first)
+                || call.response_body.is_some() != first.response_body.is_some()
+            {
+                return Some(false);
+            }
+            if let Some(body) = &call.response_body {
+                let Ok(item) = serde_json::from_str::<Value>(body) else {
+                    return Some(false);
+                };
+                if item.get("id").and_then(Value::as_str) != url.rsplit('/').next()
+                    || shape
+                        .as_ref()
+                        .is_some_and(|prev| !same_json_shape(prev, &item))
+                {
+                    return Some(false);
+                }
+                shape = Some(item);
+            }
+        }
+    }
+    shape.map(|_| true)
+}
+
+/// A bodyless pair alone might be two API versions: require paging and two shared
+/// child routes.
+fn paired_members(reads: &JsonReads<'_>, parent: &str, a: &str, b: &str) -> bool {
+    let paged = reads[parent].iter().any(|call| {
+        Url::parse(&call.url).is_ok_and(|url| {
+            url.query_pairs()
+                .any(|(k, v)| matches!(k.as_ref(), "cursor" | "page" | "offset") && !v.is_empty())
+        })
+    });
+    if !paged {
+        return false;
+    }
+    let prefix = format!("{a}/");
+    let mut shared = 0;
+    for (url, left) in reads.range(prefix.as_str()..) {
+        let Some(suffix) = url.strip_prefix(&prefix) else {
+            break;
+        };
+        if suffix.is_empty() || suffix.contains('/') {
+            continue;
+        }
+        if let Some(right) = reads.get(format!("{b}/{suffix}").as_str()) {
+            if !left
+                .iter()
+                .chain(right)
+                .all(|call| same_metadata(call, left[0]) && call.response_body.is_none())
+            {
+                return false;
+            }
+            shared += 1;
+        }
+    }
+    shared >= 2
+}
+
+/// Only observed members of a collection count, even on subpaths.
+fn numbered_members(calls: &[CapturedCall]) -> BTreeSet<&str> {
+    let mut reads = JsonReads::new();
+    for call in calls.iter().filter(|call| {
+        call.method.eq_ignore_ascii_case("GET")
+            && !js_trim(&call.request_id).is_empty()
+            && matches!(call.status, Some(200..=299))
+            && looks_json(call)
+    }) {
+        if let Some(url) = call.url.split(['?', '#']).next() {
+            reads.entry(url).or_default().push(call);
+        }
+    }
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for &url in reads.keys() {
+        if let Some((parent, digits)) = url.rsplit_once("/v")
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && reads.contains_key(parent)
+        {
+            groups.entry(parent).or_default().push(url);
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(parent, ids)| {
+            ids.len() >= 2
+                && bodies_agree(&reads, ids).unwrap_or_else(|| {
+                    ids.len() >= 3
+                        || matches!(ids.as_slice(), [a, b] if paired_members(&reads, parent, a, b))
+                })
+        })
+        .flat_map(|(_, ids)| ids)
+        .collect()
+}
+
+fn templify(pathname: &str, origin: &str, members: &BTreeSet<&str>) -> String {
     let mut idx = 0;
+    let mut offset = 0;
     pathname
         .split('/')
         .map(|seg| {
-            if !is_dynamic(seg) {
+            let end = offset + seg.len();
+            offset = end + 1;
+            let member = !members.is_empty()
+                && seg.starts_with('v')
+                && members.contains(format!("{origin}{}", &pathname[..end]).as_str());
+            // A placeholder an earlier compile made: a saved record read again. A
+            // captured path never holds a brace, the URL parser escapes it.
+            let held = seg
+                .strip_prefix('{')
+                .and_then(|rest| rest.split_once('}'))
+                .map(|(_, ext)| ext);
+            let suffix = held.or_else(|| {
+                seg.split_once('.').and_then(|(stem, ext)| {
+                    (is_dynamic(stem)
+                        && ext.starts_with(|c: char| c.is_ascii_alphabetic())
+                        && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    .then(|| &seg[stem.len()..])
+                })
+            });
+            if !member && !is_dynamic(seg) && suffix.is_none() {
                 return seg.to_owned();
             }
-            let name = format!("{{id{idx}}}");
+            let name = format!("{{id{idx}}}{}", suffix.unwrap_or_default());
             idx += 1;
             name
         })
@@ -620,7 +891,31 @@ fn templify(pathname: &str) -> String {
         .join("/")
 }
 
-fn slugify(method: &str, template: &str) -> String {
+/// The template the compiler makes of `path` alone, without the numbered members of a
+/// collection. A template it already made comes back the same.
+pub(crate) fn template_of(path: &str) -> String {
+    templify(path, "", &BTreeSet::new())
+}
+
+/// The path parameter values a query key may copy without being a parameter of its own:
+/// Next.js appends a data route's dynamic segments to its query, and its server reads
+/// them from the path. Elsewhere a key with the path's value may still be read, and a
+/// short or numeric value can match by chance (`/forums/1?page=1`), so none counts.
+fn copied_values<'a>(path: &'a str, template: &str) -> Vec<&'a str> {
+    if !path.contains("/_next/data/") {
+        return Vec::new();
+    }
+    path.split('/')
+        .zip(template.split('/'))
+        .filter_map(|(seg, slot)| {
+            let (_, ext) = slot.strip_prefix('{')?.split_once('}')?;
+            seg.strip_suffix(ext)
+        })
+        .filter(|value| value.len() >= 4 && !value.bytes().all(|b| b.is_ascii_digit()))
+        .collect()
+}
+
+pub(crate) fn slugify(method: &str, template: &str) -> String {
     let mut body = String::with_capacity(template.len());
     for c in template.to_lowercase().chars() {
         if matches!(c, '{' | '}' | '/' | '-') {
@@ -677,6 +972,20 @@ fn header_name(name: &str) -> Option<String> {
     kept.then_some(lower)
 }
 
+/// A request header the site asks for on its own, as the flag it becomes: its name
+/// in lower case. This includes library headers such as `x-requested-with`.
+/// Session and sign-in headers get their values elsewhere.
+fn header_flag(name: &str) -> Option<String> {
+    let lower = name.to_lowercase();
+    let own = lower.starts_with("x-") || lower == "idempotency-key";
+    // The name goes into the curl script and a request line: letters, digits and `-`.
+    let plain = (1..=80).contains(&lower.len())
+        && lower
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    (own && plain && !secret_field(&lower) && header_name(&lower).is_none()).then_some(lower)
+}
+
 fn json_pointers(body: Option<&str>) -> Vec<String> {
     json_object(body.unwrap_or(""))
         .unwrap_or_default()
@@ -712,9 +1021,16 @@ struct Cluster {
     query: Record<CliParamKind>,
     json_body: Record<CliParamKind>,
     form_body: Record<CliParamKind>,
+    header_flags: Record<CliParamKind>,
+    /// A call carried `x-requested-with: XMLHttpRequest`.
+    xhr: bool,
     session_headers: BTreeSet<String>,
     pointers: Vec<String>,
     raw_for_effect: String,
+    /// Query keys seen carrying a path parameter's value, and keys seen with any other
+    /// value. Next.js sends a dynamic route segment as a query key too.
+    path_copies: BTreeSet<String>,
+    own_values: BTreeSet<String>,
 }
 
 fn add_fields<K: AsRef<str>, V: AsRef<str>>(
@@ -730,13 +1046,15 @@ fn add_fields<K: AsRef<str>, V: AsRef<str>>(
 }
 
 /// Adds each field `target` lacks at the kind given. A field it has keeps its kind.
+/// A field with a secret name stays a flag too: a client cannot sign in without a
+/// password. Only the name is kept; no capture ever fills its value.
 fn add_kinds<K: AsRef<str>>(
     target: &mut Record<CliParamKind>,
     fields: impl IntoIterator<Item = (K, CliParamKind)>,
 ) {
     for (key, kind) in fields {
         let key = key.as_ref();
-        if key.is_empty() || secret_field(key) || target.contains_key(key) {
+        if key.is_empty() || target.contains_key(key) {
             continue;
         }
         target.insert(key.to_owned(), kind);
@@ -799,7 +1117,7 @@ fn read_post(post: &str, headers: Option<&Record<String>>) -> PostBody {
     }
 }
 
-fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url) {
+fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url, path_values: &[&str]) {
     cluster.count += 1;
     cluster.last_status = call.status.unwrap_or(cluster.last_status);
     cluster.ids.push(call.request_id.clone());
@@ -807,12 +1125,29 @@ fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url) {
         cluster.is_json = true;
     }
     add_fields(&mut cluster.query, url.query_pairs());
+    for (key, value) in url.query_pairs() {
+        let seen = if path_values.contains(&value.as_ref()) {
+            &mut cluster.path_copies
+        } else {
+            &mut cluster.own_values
+        };
+        seen.insert(key.into_owned());
+    }
     let headers = call.request_headers.as_ref();
     for name in headers.into_iter().flat_map(|headers| headers.keys()) {
         if let Some(kept) = header_name(name) {
             cluster.session_headers.insert(kept);
         }
     }
+    // The XHR mark becomes a fixed header; any other value of it stays a flag.
+    let captured = headers.into_iter().flatten();
+    cluster.xhr |= captured.clone().any(|(name, value)| xhr_mark(name, value));
+    add_fields(
+        &mut cluster.header_flags,
+        captured
+            .filter(|(name, value)| !xhr_mark(name, value))
+            .filter_map(|(name, _)| Some((header_flag(name)?, ""))),
+    );
     let pointers = json_pointers(call.response_body.as_deref());
     if pointers.len() > cluster.pointers.len() {
         cluster.pointers = pointers;
@@ -854,6 +1189,24 @@ fn to_params(fields: &Record<CliParamKind>, required: bool) -> Record<CliParam> 
     )
 }
 
+/// The path flags of `template`: one required string for each placeholder.
+pub(crate) fn path_params(template: &str) -> Record<CliParam> {
+    js_key_order(
+        PLACEHOLDER_RE
+            .captures_iter(template)
+            .filter_map(|found| found.get(1))
+            .filter(|key| !secret_field(key.as_str()))
+            .map(|key| {
+                let param = CliParam {
+                    kind: CliParamKind::String,
+                    required: true,
+                };
+                (key.as_str().to_owned(), param)
+            })
+            .collect(),
+    )
+}
+
 /// Err is the message of the error the TypeScript throws: `baseUrl`, or the
 /// origin the site name would come from, is not a URL.
 pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliData, String> {
@@ -868,6 +1221,7 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
         ),
         None => None,
     };
+    let members = numbered_members(calls);
     let mut groups: IndexMap<String, Cluster> = IndexMap::new();
     for (index, call) in calls.iter().enumerate() {
         if js_trim(&call.request_id).is_empty() {
@@ -882,7 +1236,15 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
         }
         let resource_type = call.resource_type.as_deref().unwrap_or("").to_lowercase();
         let path = pathname(&url);
-        if DROPPED_TYPES.contains(&resource_type.as_str()) || static_asset(&path) {
+        let dropped = DROPPED_TYPES.contains(&resource_type.as_str())
+            && !(resource_type == "script"
+                && jsonp_script(
+                    &call.method,
+                    &url,
+                    call.mime_type.as_deref(),
+                    call.response_body.as_deref(),
+                ));
+        if dropped || static_asset(&path) {
             continue;
         }
         let method = if call.method.is_empty() {
@@ -891,7 +1253,10 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
             &call.method
         }
         .to_uppercase();
-        let template = templify(if path.is_empty() { "/" } else { &path });
+        if !is_http_method(&method) {
+            continue;
+        }
+        let template = templify(if path.is_empty() { "/" } else { &path }, &origin, &members);
         let cluster = groups
             .entry(format!("{method} {origin} {template}"))
             .or_insert_with(|| Cluster {
@@ -902,7 +1267,12 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
                 last_status: call.status.unwrap_or(0),
                 ..Cluster::default()
             });
-        absorb(cluster, call, &url);
+        absorb(
+            cluster,
+            call,
+            &url,
+            &copied_values(&path, &cluster.template),
+        );
     }
 
     let mut clusters: Vec<Cluster> = groups.into_values().collect();
@@ -933,10 +1303,15 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
     });
     let mut used: BTreeSet<String> = BTreeSet::new();
     let mut commands = Vec::new();
-    for cluster in clusters {
+    for mut cluster in clusters {
         if cluster.ids.is_empty() {
             continue;
         }
+        // A key that only ever copied a path parameter adds nothing to the path flag.
+        let (copies, own) = (&cluster.path_copies, &cluster.own_values);
+        cluster
+            .query
+            .retain(|key, _| !copies.contains(key) || own.contains(key));
         // The effect is judged on the derived name, so a friendly name chosen by
         // the caller can never turn a write into a read.
         let derived = slugify(&cluster.method, &cluster.template);
@@ -948,20 +1323,7 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
             name.push_str("-x");
         }
         used.insert(name.clone());
-        let params = js_key_order(
-            PLACEHOLDER_RE
-                .captures_iter(&cluster.template)
-                .filter_map(|found| found.get(1))
-                .filter(|key| !secret_field(key.as_str()))
-                .map(|key| {
-                    let param = CliParam {
-                        kind: CliParamKind::String,
-                        required: true,
-                    };
-                    (key.as_str().to_owned(), param)
-                })
-                .collect(),
-        );
+        let params = path_params(&cluster.template);
         let json = to_params(&cluster.json_body, false);
         let form = to_params(&cluster.form_body, false);
         let body = if !json.is_empty() {
@@ -994,6 +1356,11 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
             evidence_request_ids: cluster.ids,
             params,
             query: to_params(&cluster.query, false),
+            fixed_headers: (cluster.xhr && !cluster.header_flags.contains_key(REQUESTED_WITH))
+                .then(|| (REQUESTED_WITH.to_owned(), XHR.to_owned()))
+                .into_iter()
+                .collect(),
+            headers: to_params(&cluster.header_flags, false),
             body,
             session_headers: cluster.session_headers.into_iter().collect(),
             response_pointers: cluster.pointers,
@@ -1021,6 +1388,7 @@ pub(crate) fn form_fields(command: &CliCommand) -> Option<&Record<CliParam>> {
 fn flag_lines(command: &CliCommand) -> Vec<String> {
     let groups = [
         ("path", Some(&command.params)),
+        ("header", Some(&command.headers)),
         ("query", Some(&command.query)),
         ("json", json_fields(command)),
         ("form", form_fields(command)),
@@ -1039,6 +1407,7 @@ pub fn command_flag_names(command: &CliCommand) -> Vec<&str> {
     command
         .params
         .keys()
+        .chain(command.headers.keys())
         .chain(command.query.keys())
         .chain(
             json_fields(command)
@@ -1074,11 +1443,10 @@ pub struct CapturedFlagSource {
     pub request_headers: Option<Record<String>>,
 }
 
-/// The name in a `{name}` path segment.
-fn placeholder_name(seg: &str) -> Option<&str> {
-    seg.strip_prefix('{')?
-        .strip_suffix('}')
-        .filter(|name| !name.is_empty() && !name.contains('}'))
+/// The name and fixed extension in a `{name}` or `{name}.ext` path segment.
+fn placeholder_name(seg: &str) -> Option<(&str, &str)> {
+    let (name, suffix) = seg.strip_prefix('{')?.split_once('}')?;
+    (!name.is_empty() && (suffix.is_empty() || suffix.starts_with('.'))).then_some((name, suffix))
 }
 
 /// Flag values still visible on the captured call. Used to fill the call example
@@ -1087,7 +1455,13 @@ pub fn captured_flag_values(command: &CliCommand, calls: &[CapturedFlagSource]) 
     let names = command_flag_names(command);
     let mut out: Record<String> = Record::new();
     let mut take = |key: &str, value: &str| {
-        if !names.contains(&key) || out.contains_key(key) || secret_field(key) {
+        // A header flag is never filled: the value of a header is often a key or a
+        // token, and it is the caller's to give.
+        if !names.contains(&key)
+            || command.headers.contains_key(key)
+            || out.contains_key(key)
+            || secret_field(key)
+        {
             return;
         }
         if let Some(safe) = safe_flag_value(value) {
@@ -1103,9 +1477,11 @@ pub fn captured_flag_values(command: &CliCommand, calls: &[CapturedFlagSource]) 
         let path_segs: Vec<&str> = path.split('/').collect();
         if template_segs.len() == path_segs.len() {
             for (template, seg) in template_segs.iter().zip(&path_segs) {
-                if let Some(name) = placeholder_name(template) {
+                if let Some((name, suffix)) = placeholder_name(template)
+                    && let Some(seg) = seg.strip_suffix(suffix)
+                {
                     // A broken escape stays as the raw segment.
-                    let decoded = decode_uri_component(seg).unwrap_or_else(|| (*seg).to_owned());
+                    let decoded = decode_uri_component(seg).unwrap_or_else(|| seg.to_owned());
                     take(name, &decoded);
                 }
             }
@@ -1215,9 +1591,102 @@ pub fn describe_cli(data: &CliData, command_name: Option<&str>) -> String {
     lines.join("\n")
 }
 
+/// Whether `method` is one an API call is made with. Any other text is left out of
+/// a CLI and of its curl lines, where it would be shell words.
+fn is_http_method(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "TRACE"
+    )
+}
+
+/// The `sh` variable that holds the flag `name`: `flag_` and the name with `_` for
+/// any character but a letter or a digit, so `page-size` is `flag_page_size`. The
+/// prefix keeps it off every name the shell or the script sets, as `_`, `PATH`,
+/// `IFS` or `BASE`. A name without a letter or a digit is named by its bytes in
+/// hex, so `-` is `flag_2d`.
+fn shell_variable(name: &str) -> String {
+    let cut: String = if name.chars().any(|c| c.is_ascii_alphanumeric()) {
+        name.chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect()
+    } else {
+        name.bytes().map(|byte| format!("{byte:02x}")).collect()
+    };
+    format!("flag_{cut}")
+}
+
+/// `path` for the inside of the double-quoted URL of a curl line: each `{name}` as
+/// the shell variable of its name (see [`shell_variable`]), in braces when a letter,
+/// a digit or `_` follows, and the rest as text. The variable is made from the name
+/// before anything is escaped, so no text of a capture becomes an expansion.
+fn curl_path(path: &str) -> String {
+    let path = encode_controls(path);
+    let mut quoted = String::with_capacity(path.len());
+    let mut rest = 0;
+    for captures in PLACEHOLDER_RE.captures_iter(&path) {
+        let (Some(whole), Some(name)) = (captures.get(0), captures.get(1)) else {
+            continue;
+        };
+        quoted.push_str(&double_quote_safe(&path[rest..whole.start()]));
+        let variable = shell_variable(name.as_str());
+        let joined =
+            path[whole.end()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        match joined {
+            true => quoted.push_str(&format!("${{{variable}}}")),
+            false => quoted.push_str(&format!("${variable}")),
+        }
+        rest = whole.end();
+    }
+    quoted.push_str(&double_quote_safe(&path[rest..]));
+    quoted
+}
+
+/// `path` with each control character percent-encoded, as a URL holds it: a line
+/// break stays inside the quoted URL of its curl line.
+fn encode_controls(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for c in path.chars() {
+        if c.is_control() {
+            let mut bytes = [0u8; 4];
+            for byte in c.encode_utf8(&mut bytes).bytes() {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            encoded.push(c);
+        }
+    }
+    encoded
+}
+
+/// `text` for a `#` line: a line break in it would start a line of its own.
+fn comment_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// `text` as one `sh` word in single quotes: a quote in it cannot close the word.
+pub fn single_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// `text` for the inside of a double-quoted `sh` word: `$`, a backtick, `"` and `\`
+/// stay text.
+fn double_quote_safe(text: &str) -> String {
+    let mut safe = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '$' | '`' | '"' | '\\') {
+            safe.push('\\');
+        }
+        safe.push(c);
+    }
+    safe
+}
+
 pub fn export_curl(data: &CliData) -> String {
     let mut lines = vec![
-        format!("# {} {}", data.site, data.base_url),
+        comment_safe(&format!("# {} {}", data.site, data.base_url)),
         format!("# writes: {}", on_off(data.writes)),
         "# BASE is the site origin. Flags are placeholders. Captured secrets are not included."
             .to_owned(),
@@ -1228,13 +1697,16 @@ pub fn export_curl(data: &CliData) -> String {
     let form_pairs = |fields: &Record<CliParam>| {
         fields
             .keys()
-            .map(|name| format!("{}=${name}", encode_uri_component(name)))
+            .map(|name| format!("{}=${}", encode_uri_component(name), shell_variable(name)))
             .collect::<Vec<_>>()
             .join("&")
     };
-    for command in &data.commands {
-        // "$$" is a literal dollar sign in the replacement syntax.
-        let path = PLACEHOLDER_RE.replace_all(&command.path, "$$${1}");
+    for command in data
+        .commands
+        .iter()
+        .filter(|command| is_http_method(&command.method))
+    {
+        let path = curl_path(&command.path);
         let query = form_pairs(&command.query);
         let question = if query.is_empty() { "" } else { "?" };
         let url = format!("$BASE{path}{question}{query}");
@@ -1244,31 +1716,51 @@ pub fn export_curl(data: &CliData) -> String {
             let pairs: Vec<String> = json
                 .iter()
                 .map(|(name, param)| match param.kind {
-                    // Without quotes the flag has to hold a number or a bool.
-                    CliParamKind::Int | CliParamKind::Bool => format!("\"{name}\":${name}"),
+                    // Non-string fields take a complete JSON value.
+                    CliParamKind::Int
+                    | CliParamKind::Bool
+                    | CliParamKind::Array
+                    | CliParamKind::Object => format!("\"{name}\":${name}"),
                     CliParamKind::String => format!("\"{name}\":\"${name}\""),
                 })
                 .collect();
             format!(
-                " -H 'content-type: application/json' --data '{{{}}}'",
-                pairs.join(",")
+                " -H 'content-type: application/json' --data {}",
+                single_quoted(&format!("{{{}}}", pairs.join(",")))
             )
         } else if let Some(form) = form {
-            format!(" --data '{}'", form_pairs(form))
+            format!(" --data {}", single_quoted(&form_pairs(form)))
         } else {
             String::new()
         };
-        lines.push(format!(
+        // A fixed header goes out as it is, a header flag as the header of its name.
+        let headers: String = command
+            .fixed_headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .chain(
+                command
+                    .headers
+                    .keys()
+                    .map(|name| format!("{name}: ${name}")),
+            )
+            .map(|line| format!(" -H {}", single_quoted(&line)))
+            .collect();
+        lines.push(comment_safe(&format!(
             "# {}  {} {}  {}",
             command.name, command.method, command.path, command.effect
-        ));
+        )));
         if let Some(extract) = &command.extract {
             let names: Vec<&str> = extract.fields.iter().map(|f| f.name.as_str()).collect();
-            lines.push(format!("# reads {}: {}", extract.limit, names.join(", ")));
-            lines.push(format!("# selector: {}", extract.selector));
+            lines.push(comment_safe(&format!(
+                "# reads {}: {}",
+                extract.limit,
+                names.join(", ")
+            )));
+            lines.push(comment_safe(&format!("# selector: {}", extract.selector)));
         }
         lines.push(format!(
-            "curl -sS -A \"$UA\" -X {} \"{url}\"{extra}",
+            "curl -sS -A \"$UA\" -X {} \"{url}\"{headers}{extra}",
             command.method
         ));
         lines.push(String::new());
@@ -1282,6 +1774,9 @@ pub struct BuiltCliRequest {
     pub method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// The header flags that have a value, by header name.
+    #[serde(default, skip_serializing_if = "Record::is_empty")]
+    pub headers: Record<String>,
 }
 
 /// `URLSearchParams.set`: the first pair of that name takes the value and the
@@ -1313,6 +1808,14 @@ fn set_pair(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
 fn json_field(kind: CliParamKind, text: &str) -> Value {
     match kind {
         CliParamKind::String => Value::String(text.to_owned()),
+        CliParamKind::Object | CliParamKind::Array => serde_json::from_str(text)
+            .ok()
+            .filter(if kind == CliParamKind::Object {
+                Value::is_object
+            } else {
+                Value::is_array
+            })
+            .unwrap_or_else(|| Value::String(text.to_owned())),
         CliParamKind::Bool => match text {
             "true" => Value::Bool(true),
             "false" => Value::Bool(false),
@@ -1327,8 +1830,7 @@ fn json_field(kind: CliParamKind, text: &str) -> Value {
 }
 
 /// Err is `missing <flag>`, or the message of the error the TypeScript throws
-/// when the base URL does not parse. A JSON body holds an int or bool flag as
-/// a number or a bool, and every other flag as a string.
+/// when the base URL does not parse. JSON fields follow their captured types.
 pub fn build_cli_request(
     base_url: &str,
     command: &CliCommand,
@@ -1400,6 +1902,17 @@ pub fn build_cli_request(
             );
         }
     }
+    // A header flag goes out as the request header of its name. A line break in its
+    // value would start a header of its own.
+    let mut headers = command.fixed_headers.clone();
+    for name in command.headers.keys() {
+        if let Some(value) = input(name) {
+            if value.chars().any(|c| c.is_control() && c != '\t') {
+                return Err(format!("{name} holds a line break or a control character"));
+            }
+            headers.insert(name.clone(), value.clone());
+        }
+    }
     if url.path().contains('^') && !url.cannot_be_a_base() {
         url.set_path(&pathname(&url));
     }
@@ -1407,6 +1920,7 @@ pub fn build_cli_request(
         url: url.into(),
         method: command.method.clone(),
         body: body.filter(|body| !body.is_empty()),
+        headers,
     })
 }
 
@@ -1775,6 +2289,7 @@ mod tests {
 
     fn command(name: &str, method: &str, path: &str) -> CliCommand {
         CliCommand {
+            fixed_headers: Default::default(),
             name: name.to_owned(),
             desc: "d".to_owned(),
             method: method.to_owned(),
@@ -1790,6 +2305,7 @@ mod tests {
             body: None,
             session_headers: Vec::new(),
             response_pointers: Vec::new(),
+            headers: Record::new(),
             extract: None,
         }
     }
@@ -1899,7 +2415,7 @@ mod tests {
     }
 
     #[test]
-    fn q_and_json_title_become_flags_and_csrf_token_and_authorization_drop() {
+    fn q_and_json_title_become_flags_and_secret_body_fields_keep_their_name_without_a_value() {
         let data = compile(&[CapturedCall {
             resource_type: Some("Fetch".to_owned()),
             status: Some(201),
@@ -1921,18 +2437,450 @@ mod tests {
         let json = json_fields(command).expect("json body");
         assert_eq!(json.get("title"), flag);
         assert_eq!(json.get("pass"), flag);
-        assert_eq!(json.get("csrf_token"), None);
-        assert_eq!(json.get("authorization"), None);
+        // The names stay, or a client could not send the call. The values never do.
+        assert_eq!(json.get("csrf_token"), flag);
+        assert_eq!(json.get("authorization"), flag);
         assert_eq!(command.session_headers, ["x-csrf-token"]);
         let exported = export_curl(&data);
         assert!(exported.contains("$title"));
         assert!(exported.contains("$pass"));
+        assert!(exported.contains("$csrf_token"));
         assert!(!exported.contains("hunter2"));
         assert!(!exported.contains("secret-value"));
         assert!(!exported.contains("Cookie"));
         let saved = serde_json::to_string(&data).expect("serializes");
         assert!(!saved.contains("hunter2"));
         assert!(!saved.contains("secret-value"));
+    }
+
+    #[test]
+    fn a_login_body_keeps_its_password_as_a_flag_that_no_capture_fills() {
+        let body = r#"{"email":"ada@example.test","password":"hunter2"}"#;
+        let data = compile(&[post("post", "https://shop.example/api/login", body)]);
+        let command = &data.commands[0];
+        // Without the field a client cannot sign in, so its name stays a flag.
+        assert_eq!(
+            json_fields(command).expect("json body").get("password"),
+            Some(&optional(CliParamKind::String))
+        );
+        let filled = captured_flag_values(
+            command,
+            &[CapturedFlagSource {
+                url: "https://shop.example/api/login".to_owned(),
+                request_post_data: Some(body.to_owned()),
+                request_headers: None,
+            }],
+        );
+        assert_eq!(
+            filled
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+            [("email", "ada@example.test")]
+        );
+        assert!(
+            !serde_json::to_string(&data)
+                .expect("serializes")
+                .contains("hunter2")
+        );
+    }
+
+    /// The names of the header flags of `command`.
+    fn headers(command: &CliCommand) -> Vec<&str> {
+        command.headers.keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn a_header_the_site_asks_for_becomes_a_flag_that_no_capture_fills() {
+        let data = compile(&[CapturedCall {
+            resource_type: Some("Fetch".to_owned()),
+            status: Some(201),
+            request_headers: Some(strings([
+                ("Idempotency-Key", "k-1"),
+                ("X-Tenant", "acme"),
+                ("X-Requested-With", "XMLHttpRequest"),
+                ("Accept", "application/json"),
+                ("X-Api-Key", "SECRET-KEY"),
+                ("X-Csrf-Token", "t1"),
+            ])),
+            ..post(
+                "post",
+                "https://shop.example/api/checkout",
+                r#"{"email":"a@b.test"}"#,
+            )
+        }]);
+        let command = &data.commands[0];
+        // The library's XHR mark is sent on its own, so it is no flag.
+        assert_eq!(
+            (headers(command), command_flag_names(command)),
+            (
+                vec!["idempotency-key", "x-tenant"],
+                vec!["idempotency-key", "x-tenant", "email"]
+            )
+        );
+        assert!(command.headers.values().all(|param| !param.required));
+        let filled = captured_flag_values(
+            command,
+            &[CapturedFlagSource {
+                url: "https://shop.example/api/checkout".to_owned(),
+                request_post_data: Some(r#"{"email":"a@b.test"}"#.to_owned()),
+                request_headers: Some(strings([
+                    ("Idempotency-Key", "k-1"),
+                    ("X-Tenant", "acme"),
+                    ("X-Requested-With", "XMLHttpRequest"),
+                ])),
+            }],
+        );
+        assert_eq!(filled, strings([("email", "a@b.test")]));
+        let saved = serde_json::to_string(&data).expect("serializes");
+        for value in ["k-1", "SECRET-KEY", "acme"] {
+            assert!(!saved.contains(value), "{value} reached the spec");
+        }
+    }
+
+    #[test]
+    fn the_xhr_mark_goes_out_by_default_and_any_other_value_stays_a_flag() {
+        let fetch = |id: &str, value: Option<&str>| CapturedCall {
+            resource_type: Some("Fetch".to_owned()),
+            status: Some(200),
+            request_headers: value.map(|value| strings([("X-Requested-With", value)])),
+            ..call(id, &format!("https://shop.example/api/{id}"))
+        };
+        let data = compile(&[
+            fetch("mark", Some(" xmlhttprequest")),
+            fetch("other", Some("com.example.app")),
+            fetch("none", None),
+        ]);
+        let command = |id: &str| {
+            data.commands
+                .iter()
+                .find(|command| command.path == format!("/api/{id}"))
+                .expect("a command")
+        };
+        let fixed = strings([(REQUESTED_WITH, XHR)]);
+        assert_eq!(command("mark").fixed_headers, fixed);
+        assert!(headers(command("mark")).is_empty());
+        assert!(command("other").fixed_headers.is_empty());
+        assert_eq!(headers(command("other")), [REQUESTED_WITH]);
+        assert!(command("none").fixed_headers.is_empty() && command("none").headers.is_empty());
+        let sent = |id: &str| {
+            build_cli_request("https://shop.example", command(id), &Record::new())
+                .expect("builds")
+                .headers
+        };
+        assert_eq!(sent("mark"), fixed);
+        assert!(sent("other").is_empty() && sent("none").is_empty());
+        let curl = export_curl(&data);
+        assert!(
+            curl.contains(" -H 'x-requested-with: XMLHttpRequest'"),
+            "{curl}"
+        );
+        assert!(
+            curl.contains(" -H 'x-requested-with: $x-requested-with'"),
+            "{curl}"
+        );
+        assert!(
+            !serde_json::to_string(&data)
+                .expect("saved")
+                .contains("com.example.app")
+        );
+        // A saved file keeps the mark and nothing else as a fixed header.
+        let mut saved = serde_json::to_value(command("mark")).expect("saved");
+        saved["fixedHeaders"] = json!({ "cookie": "sid=1", "X-Requested-With": "XMLHttpRequest" });
+        let loaded: CliCommand = serde_json::from_value(saved.clone()).expect("loads");
+        assert_eq!(loaded.fixed_headers, fixed);
+        saved["fixedHeaders"] = json!({ "x-requested-with": "other" });
+        let loaded: CliCommand = serde_json::from_value(saved).expect("loads");
+        assert!(loaded.fixed_headers.is_empty());
+    }
+
+    #[test]
+    fn a_command_without_a_header_flag_writes_none() {
+        let data = compile(&[post("post", "https://shop.example/api/items", "{}")]);
+        assert!(data.commands[0].headers.is_empty());
+        assert!(
+            !serde_json::to_string(&data.commands[0])
+                .expect("serializes")
+                .contains("headers")
+        );
+    }
+
+    #[test]
+    fn a_header_name_with_a_quote_a_line_break_or_a_shell_word_is_no_flag() {
+        let data = compile(&[CapturedCall {
+            resource_type: Some("Fetch".to_owned()),
+            status: Some(201),
+            request_headers: Some(strings([
+                ("X-Tenant", "acme"),
+                ("x-a'b", "1"),
+                ("x-a\nb", "1"),
+                ("x-$(id)", "1"),
+                ("x-`id`", "1"),
+            ])),
+            ..post(
+                "post",
+                "https://shop.example/api/checkout",
+                r#"{"email":"a@b.test"}"#,
+            )
+        }]);
+        assert_eq!(headers(&data.commands[0]), vec!["x-tenant"]);
+        let script = export_curl(&data);
+        for word in ["x-a'b", "x-a\nb", "$(id)", "`id`"] {
+            assert!(!script.contains(word), "{word} reached:\n{script}");
+        }
+    }
+
+    #[test]
+    fn a_header_flag_value_goes_out_as_it_is_and_a_line_break_is_refused() {
+        let command = CliCommand {
+            headers: record([("x-tenant", optional(CliParamKind::String))]),
+            ..command("post-checkout", "POST", "/api/checkout")
+        };
+        let built = build_cli_request(
+            "https://shop.example",
+            &command,
+            &strings([("x-tenant", "a'b $(id) `id`")]),
+        )
+        .expect("builds");
+        assert_eq!(built.headers, strings([("x-tenant", "a'b $(id) `id`")]));
+        for value in ["a\nb", "a\rb", "a\u{0}b"] {
+            assert_eq!(
+                build_cli_request(
+                    "https://shop.example",
+                    &command,
+                    &strings([("x-tenant", value)]),
+                ),
+                Err("x-tenant holds a line break or a control character".to_owned()),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn curl_quotes_a_field_name_and_a_path_that_hold_shell_characters() {
+        let command = CliCommand {
+            body: Some(CliBody {
+                json: Some(record([("a'b $(id)", optional(CliParamKind::String))])),
+                form: None,
+            }),
+            ..command("post-items", "POST", "/api/$(id)/`id`/\"x\"")
+        };
+        let data = CliData {
+            commands: vec![command],
+            ..shop()
+        };
+        let script = export_curl(&data);
+        assert!(
+            script.contains(r#""$BASE/api/\$(id)/\`id\`/\"x\"""#),
+            "{script}"
+        );
+        assert!(
+            script.contains(r#"--data '{"a'\''b $(id)":"$a'\''b $(id)"}'"#),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn curl_puts_a_query_name_in_a_shell_variable_of_its_own() {
+        let command = CliCommand {
+            query: record([
+                ("a$(id)`id`", optional(CliParamKind::String)),
+                ("page-size", optional(CliParamKind::Int)),
+            ]),
+            ..command("get-items", "GET", "/api/items")
+        };
+        let data = CliData {
+            commands: vec![command],
+            ..shop()
+        };
+        let script = export_curl(&data);
+        assert!(
+            script.contains(
+                r#""$BASE/api/items?a%24(id)%60id%60=$flag_a__id__id_&page-size=$flag_page_size""#
+            ),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn a_method_that_is_no_http_method_is_neither_compiled_nor_exported() {
+        let calls = [
+            CapturedCall {
+                method: "GET;id".to_owned(),
+                ..call("1", "https://shop.example/api/items")
+            },
+            call("2", "https://shop.example/api/other"),
+        ];
+        let data = compile_cli(&calls, &CompileOptions::default()).expect("compiles");
+        let methods: Vec<&str> = data.commands.iter().map(|c| c.method.as_str()).collect();
+        assert_eq!(methods, ["GET"]);
+
+        let data = CliData {
+            commands: vec![
+                command("post-x", "POST;id", "/api/x"),
+                command("get-y", "GET", "/api/y"),
+            ],
+            ..shop()
+        };
+        let script = export_curl(&data);
+        assert!(!script.contains(";id"), "{script}");
+        assert!(script.contains(r#"-X GET "$BASE/api/y""#), "{script}");
+    }
+
+    #[test]
+    fn curl_names_a_path_flag_by_a_shell_variable_and_runs_nothing_of_its_name() {
+        let data = CliData {
+            commands: vec![
+                command("get-a", "GET", "/a/{(touch pwned-paren)}/x"),
+                command("get-b", "GET", "/b/{`touch pwned-tick`}"),
+                command("get-c", "GET", "/c/{a;touch pwned-semi}"),
+                command("get-d", "GET", "/d/{(id)}"),
+                command("get-e", "GET", "/e/{id}x/{id0}"),
+            ],
+            ..shop()
+        };
+        let script = export_curl(&data);
+        for url in [
+            r#""$BASE/a/$flag__touch_pwned_paren_/x""#,
+            r#""$BASE/b/$flag__touch_pwned_tick_""#,
+            r#""$BASE/c/$flag_a_touch_pwned_semi""#,
+            r#""$BASE/d/$flag__id_""#,
+            r#""$BASE/e/${flag_id}x/$flag_id0""#,
+        ] {
+            assert!(script.contains(url), "{url} is missing in:\n{script}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("rever-cli-spec-curl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("makes the folder");
+        std::fs::write(dir.join("api.curl.sh"), &script).expect("writes");
+        // A `curl` of the shell's own stands in for the real one: nothing is sent.
+        let ran = std::process::Command::new("sh")
+            .args(["-c", "curl() { :; }; . ./api.curl.sh"])
+            .current_dir(&dir)
+            .status()
+            .expect("sh runs");
+        let made: Vec<String> = std::fs::read_dir(&dir)
+            .expect("reads the folder")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ran.success(), "{script}");
+        assert_eq!(made, ["api.curl.sh"], "{script}");
+    }
+
+    #[test]
+    fn a_flag_variable_is_never_one_the_shell_or_the_script_sets() {
+        let names = ["-", "_", "1", "PATH", "HOME", "IFS", "BASE"];
+        let command = CliCommand {
+            query: record(names.map(|name| (name, optional(CliParamKind::String)))),
+            ..command("get-items", "GET", "/api/items")
+        };
+        let data = CliData {
+            commands: vec![command],
+            ..shop()
+        };
+        let script = export_curl(&data);
+        assert!(
+            script.contains(
+                r#""$BASE/api/items?-=$flag_2d&_=$flag_5f&1=$flag_1&PATH=$flag_PATH&HOME=$flag_HOME&IFS=$flag_IFS&BASE=$flag_BASE""#
+            ),
+            "{script}"
+        );
+
+        let dir = std::env::temp_dir().join(format!("rever-cli-spec-vars-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("makes the folder");
+        std::fs::write(dir.join("api.curl.sh"), &script).expect("writes");
+        // `curl` writes its arguments down instead of sending them, and the command
+        // before the script leaves a last argument in `$_`.
+        let ran = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"curl() { printf '%s\n' "$@" > args; }; BASE=https://shop.example; : left-behind; . ./api.curl.sh"#,
+            ])
+            .env("HOME", "/home/someone")
+            .current_dir(&dir)
+            .status()
+            .expect("sh runs");
+        let args = std::fs::read_to_string(dir.join("args")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ran.success(), "{script}");
+        assert!(
+            args.lines().any(
+                |line| line == "https://shop.example/api/items?-=&_=&1=&PATH=&HOME=&IFS=&BASE="
+            ),
+            "{args}"
+        );
+    }
+
+    #[test]
+    fn a_line_break_in_a_listed_path_stays_in_its_comment() {
+        let data = CliData {
+            commands: vec![command("get-x", "GET", "/api/x\ntouch pwned\r\nid")],
+            ..shop()
+        };
+        let script = export_curl(&data);
+        assert!(
+            script
+                .lines()
+                .all(|line| line.is_empty() || line.starts_with('#') || line.starts_with("curl ")),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn a_header_flag_is_listed_and_exported_as_a_header() {
+        let listed = CliCommand {
+            headers: record([("idempotency-key", optional(CliParamKind::String))]),
+            ..command("post-checkout", "POST", "/api/checkout")
+        };
+        let data = CliData {
+            site: "shop".to_owned(),
+            title: "shop.example".to_owned(),
+            base_url: "https://shop.example".to_owned(),
+            commands: vec![listed],
+            writes: false,
+        };
+        assert_eq!(
+            describe_cli(&data, None).lines().nth(6),
+            Some("  --idempotency-key string header")
+        );
+        assert!(export_curl(&data).contains("-H 'idempotency-key: $idempotency-key'"));
+        let example: Value =
+            serde_json::from_str(&cli_run_example("r1", &data.commands[0], &Record::new()))
+                .expect("JSON");
+        assert_eq!(example["inputs"], json!({ "idempotency-key": "" }));
+    }
+
+    #[test]
+    fn a_query_field_with_a_secret_name_stays_a_flag() {
+        let data = compile(&[call(
+            "get",
+            "https://shop.example/api/verify?email=ada@example.test&token=t0ken-value",
+        )]);
+        let command = &data.commands[0];
+        let flag = Some(&optional(CliParamKind::String));
+        assert_eq!(
+            (command.query.get("email"), command.query.get("token")),
+            (flag, flag)
+        );
+        let filled = captured_flag_values(
+            command,
+            &[CapturedFlagSource {
+                url: "https://shop.example/api/verify?email=ada@example.test&token=t0ken-value"
+                    .to_owned(),
+                request_post_data: None,
+                request_headers: None,
+            }],
+        );
+        assert_eq!(filled.get("token"), None);
     }
 
     #[test]
@@ -2285,6 +3233,117 @@ mod tests {
         assert!(!static_asset("/x.jsx"));
     }
 
+    #[rstest]
+    #[case("/font/pdf/a.otf")]
+    #[case("/f/a.TTF")]
+    #[case("/f/a.eot")]
+    #[case("/m/a.wasm")]
+    #[case("/i/a.webp")]
+    #[case("/i/a.avif")]
+    #[case("/v/a.mp4")]
+    #[case("/_next/static/development/_devPagesManifest.json")]
+    #[case("/_next/static/chunks/app.txt")]
+    #[case("/__nextjs_original-stack-frames")]
+    #[case("/_next/webpack-hmr")]
+    fn fonts_binaries_and_next_dev_tooling_are_static(#[case] path: &str) {
+        assert!(static_asset(path), "{path}");
+    }
+
+    #[rstest]
+    #[case("/_next/data/build/posts.json")]
+    #[case("/_next/data/build/posts/12.json")]
+    #[case("/api/next/static")]
+    fn next_data_and_api_paths_are_not_static(#[case] path: &str) {
+        assert!(!static_asset(path), "{path}");
+    }
+
+    #[test]
+    fn a_fetched_font_or_dev_manifest_makes_no_command() {
+        let data = compile(&[
+            call("a", "https://t.example/font/pdf/a.otf"),
+            call(
+                "b",
+                "https://t.example/_next/static/development/_devPagesManifest.json",
+            ),
+            post(
+                "c",
+                "https://t.example/__nextjs_original-stack-frames",
+                "{}",
+            ),
+            call("d", "https://t.example/_next/data/build/posts.json"),
+        ]);
+        assert_eq!(paths(&data), ["/_next/data/build/posts.json"]);
+    }
+
+    #[test]
+    fn any_id_shape_with_an_extension_folds_into_one_route() {
+        let data = compile(&[
+            call(
+                "a",
+                &format!("https://t.example/_next/data/b/posts/{UUID}.json"),
+            ),
+            call(
+                "b",
+                &format!("https://t.example/_next/data/b/posts/{UUID_2}.json"),
+            ),
+            call("c", "https://t.example/kits/KIT-1.json"),
+            call("d", "https://t.example/kits/KIT-2.json"),
+            call("e", "https://t.example/blobs/0123456789abcdef0123.json"),
+        ]);
+        assert_eq!(
+            paths(&data),
+            [
+                "/_next/data/b/posts/{id0}.json",
+                "/kits/{id0}.json",
+                "/blobs/{id0}.json"
+            ]
+        );
+        assert_eq!(data.commands[0].evidence_request_ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_query_key_that_copies_a_path_parameter_is_no_flag() {
+        let data = compile(&[
+            call(
+                "a",
+                &format!("https://t.example/_next/data/b/posts/{UUID}.json?id={UUID}&tab=info"),
+            ),
+            call(
+                "b",
+                &format!("https://t.example/_next/data/b/posts/{UUID_2}.json?id={UUID_2}"),
+            ),
+        ]);
+        assert_eq!(data.commands.len(), 1);
+        let query: Vec<&str> = data.commands[0].query.keys().map(String::as_str).collect();
+        assert_eq!(query, ["tab"]);
+    }
+
+    #[test]
+    fn a_query_key_that_differs_from_the_path_once_stays_a_flag() {
+        let data = compile(&[
+            call("a", "https://t.example/users/12?ref=12"),
+            call("b", "https://t.example/users/13?ref=home"),
+            call("c", "https://t.example/plain?ref=plain"),
+        ]);
+        assert!(data.commands[0].query.contains_key("ref"));
+        assert!(data.commands[1].query.contains_key("ref"));
+    }
+
+    /// One call is all a compile may see. A key equal to the path value by chance, or
+    /// one an API outside a Next.js data route may read, stays a flag.
+    #[rstest]
+    #[case("https://t.example/forums/1/threads?page=1&limit=20", "page")]
+    #[case("https://t.example/items/20?limit=20", "limit")]
+    #[case("https://t.example/_next/data/b/forums/1.json?page=1", "page")]
+    #[case(
+        "https://t.example/orgs/550e8400-e29b-41d4-a716-446655440000/members?org=550e8400-e29b-41d4-a716-446655440000",
+        "org"
+    )]
+    fn a_single_call_keeps_a_query_key_that_equals_the_path(#[case] url: &str, #[case] key: &str) {
+        let data = compile(&[call("a", url)]);
+        assert!(data.commands[0].query.contains_key(key), "{url}");
+    }
+
     #[test]
     fn masks_bearer_and_jwt_with_javascript_word_boundary_and_space_rules() {
         assert_eq!(scrub_secrets("Bearer abcdefgh12== x"), "Bearer **** x");
@@ -2313,21 +3372,25 @@ mod tests {
             compile_cli(calls, &opts).expect("compiles")
         };
         let mixed = [
-            call("1", "https://t.example/p1"),
-            call("2", "https://t.example/p2"),
+            // Words with a number: `p1` alone would be one id and so one command.
+            call("1", "https://t.example/page1"),
+            call("2", "https://t.example/page2"),
             CapturedCall {
                 mime_type: Some("Application/JSON".to_owned()),
-                ..call("3", "https://t.example/p3")
+                ..call("3", "https://t.example/page3")
             },
             CapturedCall {
                 response_body: Some("\u{feff} [1]".to_owned()),
-                ..call("4", "https://t.example/p4")
+                ..call("4", "https://t.example/page4")
             },
         ];
-        assert_eq!(paths(&limited(&mixed, 2)), ["/p3", "/p4"]);
-        assert_eq!(paths(&limited(&mixed, 4)), ["/p1", "/p2", "/p3", "/p4"]);
+        assert_eq!(paths(&limited(&mixed, 2)), ["/page3", "/page4"]);
+        assert_eq!(
+            paths(&limited(&mixed, 4)),
+            ["/page1", "/page2", "/page3", "/page4"]
+        );
         let many: Vec<CapturedCall> = (0..25)
-            .map(|i| call(&format!("r{i}"), &format!("https://t.example/p{i}")))
+            .map(|i| call(&format!("r{i}"), &format!("https://t.example/page{i}")))
             .collect();
         assert_eq!(compile(&many).commands.len(), 20);
         assert_eq!(limited(&many, 0).commands.len(), 20);
@@ -2403,7 +3466,7 @@ mod tests {
     }
 
     #[test]
-    fn only_numeric_uuid_and_long_hex_segments_become_id_slots() {
+    fn numeric_uuid_and_long_hex_segments_become_id_slots() {
         let calls: Vec<CapturedCall> = [
             "/u/123",
             "/u/123abc",
@@ -2446,6 +3509,248 @@ mod tests {
     }
 
     #[test]
+    fn an_id_of_letters_and_digits_in_a_path_becomes_a_flag() {
+        let calls: Vec<CapturedCall> = [
+            "/api/products/KIT-1",
+            "/api/checkout/ck_7003/address",
+            "/api/users/u6/follow",
+            "/api/posts/p40/like",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, path)| call(&format!("p{i}"), &format!("https://t.example{path}")))
+        .collect();
+        let data = compile(&calls);
+        assert_eq!(
+            paths(&data),
+            [
+                "/api/products/{id0}",
+                "/api/checkout/{id0}/address",
+                "/api/users/{id0}/follow",
+                "/api/posts/{id0}/like",
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_that_differ_in_such_an_id_are_one_command() {
+        let data = compile(&[
+            call("a", "https://t.example/api/products/KIT-1"),
+            call("b", "https://t.example/api/products/KIT-2"),
+            call("c", "https://t.example/api/products/KIT-1/reviews"),
+            call("d", "https://t.example/api/products/KIT-2/reviews"),
+        ]);
+        assert_eq!(
+            names(&data),
+            ["get-api-products-id0", "get-api-products-id0-reviews"]
+        );
+        assert_eq!(data.commands[0].evidence_request_ids, ["a", "b"]);
+        assert_eq!(data.commands[1].evidence_request_ids, ["c", "d"]);
+    }
+
+    #[test]
+    fn numeric_file_stems_share_a_parameter_but_keep_the_extension() {
+        let calls = [
+            call("a", "https://t.example/frames/12.bin"),
+            call("b", "https://t.example/frames/24.bin"),
+            call("c", "https://t.example/frames/12.csv"),
+            call("d", "https://t.example/frames/3.14"),
+            call("e", "https://t.example/frames/index.bin"),
+        ];
+        let data = compile(&calls);
+        assert_eq!(
+            paths(&data),
+            [
+                "/frames/{id0}.bin",
+                "/frames/{id0}.csv",
+                "/frames/3.14",
+                "/frames/index.bin"
+            ]
+        );
+        let values = captured_flag_values(
+            &data.commands[0],
+            &[CapturedFlagSource {
+                url: calls[0].url.clone(),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(values["id0"], "12");
+    }
+
+    #[test]
+    fn version_like_members_need_a_collection_and_distinct_successful_reads() {
+        let read = |id, url| CapturedCall {
+            mime_type: Some("application/json".into()),
+            status: Some(200),
+            ..call(id, url)
+        };
+        let mut calls = vec![
+            read("a", "https://t.example/api/records/v4"),
+            read("b", "https://t.example/api/records/v6"),
+            read("c", "https://t.example/api/records/v8"),
+        ];
+        assert_eq!(compile(&calls).commands.len(), 3);
+        calls.push(read("index", "https://t.example/api/records?limit=3"));
+        calls.push(read("d", "https://t.example/api/records/v4/notes"));
+        calls.push(read("e", "https://t.example/api/records/v6/notes"));
+        let data = compile(&calls);
+        assert_eq!(
+            paths(&data),
+            [
+                "/api/records/{id0}",
+                "/api/records",
+                "/api/records/{id0}/notes"
+            ]
+        );
+        assert_eq!(data.commands[0].evidence_request_ids, ["a", "b", "c"]);
+        calls[2].status = Some(404);
+        calls.push(read("f", "https://t.example/api/records/v4"));
+        calls.push(read("g", "https://other.example/api/records/v9"));
+        assert_eq!(paths(&compile(&calls))[0], "/api/records/v4");
+    }
+
+    #[test]
+    fn two_numbered_members_need_matching_detail_shapes_and_ids() {
+        let mut calls: Vec<_> = [
+            ("https://t.example/items", "[]"),
+            (
+                "https://t.example/items/v1",
+                r#"{"id":"v1","data":{"n":3}}"#,
+            ),
+            (
+                "https://t.example/items/v2",
+                r#"{"data":{"n":5},"id":"v2"}"#,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (url, body))| CapturedCall {
+            status: Some(200),
+            response_body: Some(body.into()),
+            ..call(&i.to_string(), url)
+        })
+        .collect();
+        assert_eq!(paths(&compile(&calls)), ["/items", "/items/{id0}"]);
+        for different in [
+            r#"{"data":{"n":"5"},"id":"v2"}"#,
+            r#"{"data":{"n":5},"id":"other"}"#,
+            r#"{"other":5,"id":"v2"}"#,
+        ] {
+            calls[2].response_body = Some(different.into());
+            assert_eq!(compile(&calls).commands.len(), 3);
+        }
+    }
+
+    #[test]
+    fn three_numbered_members_with_bodies_need_matching_ids_and_shapes() {
+        let mut calls: Vec<_> = [
+            ("https://t.example/items", "[]"),
+            ("https://t.example/items/v1", r#"{"id":"v1","n":1}"#),
+            ("https://t.example/items/v2", r#"{"id":"v2","n":2}"#),
+            ("https://t.example/items/v3", r#"{"id":"v3","n":3}"#),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (url, body))| CapturedCall {
+            status: Some(200),
+            response_body: Some(body.into()),
+            ..call(&i.to_string(), url)
+        })
+        .collect();
+        assert_eq!(paths(&compile(&calls)), ["/items", "/items/{id0}"]);
+        for different in [r#"{"id":"v3","n":"3"}"#, r#"{"id":"other","n":3}"#] {
+            calls[3].response_body = Some(different.into());
+            assert_eq!(compile(&calls).commands.len(), 4);
+        }
+    }
+
+    #[test]
+    fn a_jsonp_body_may_start_with_a_comment_or_the_express_guard() {
+        let url = Url::parse("https://a.test/data?callback=app.cb").expect("a URL");
+        let jsonp = |body| jsonp_script("GET", &url, Some("text/javascript"), Some(body));
+        for body in [
+            "app.cb({})",
+            " /**/app.cb({})",
+            "/**/ typeof app.cb === 'function' && app.cb({\"a\":1});",
+            "typeof app.cb === \"function\" && app.cb([])",
+            "\u{feff}app.cb(1)",
+            "",
+        ] {
+            assert!(jsonp(body), "{body}");
+        }
+        for body in [
+            "var app = {};",
+            "(function () { app.cb({}) })()",
+            "/**/ typeof app.cb === 'function' && other({})",
+            "typeof app.cb === 'function' || app.cb({})",
+            "app.cbx({})",
+            "/**/",
+        ] {
+            assert!(!jsonp(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn two_bodyless_members_require_paging_and_matching_child_reads() {
+        let mut calls: Vec<_> = [
+            "items?cursor=next",
+            "items/v1",
+            "items/v2",
+            "items/v1/notes",
+            "items/v2/notes",
+            "items/v1/tags",
+            "items/v2/tags",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, path)| CapturedCall {
+            status: Some(200),
+            mime_type: Some("application/json".into()),
+            ..call(&i.to_string(), &format!("https://t.example/{path}"))
+        })
+        .collect();
+        assert_eq!(compile(&calls).commands.len(), 4);
+        calls[0].url = "https://t.example/items".into();
+        assert_eq!(compile(&calls).commands.len(), 7);
+        calls[0].url.push_str("?page=2");
+        calls[2].status = Some(201);
+        assert_eq!(compile(&calls).commands.len(), 7);
+        calls[2].status = Some(200);
+        calls[6].url = "https://t.example/items/v2/events".into();
+        assert_eq!(compile(&calls).commands.len(), 7);
+    }
+
+    #[test]
+    fn a_word_with_a_digit_in_it_stays_as_it_is() {
+        let calls: Vec<CapturedCall> = [
+            "/oauth2/token",
+            "/api/v1/orders",
+            "/api/v2beta/items",
+            "/api/files/base64",
+            "/api/digests/sha256",
+            "/api/lists/top-10",
+            "/api/encodings/utf-8",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, path)| call(&format!("p{i}"), &format!("https://t.example{path}")))
+        .collect();
+        let data = compile(&calls);
+        assert_eq!(
+            names(&data),
+            [
+                "get-oauth2-token",
+                "get-api-v1-orders",
+                "get-api-v2beta-items",
+                "get-api-files-base64",
+                "get-api-digests-sha256",
+                "get-api-lists-top-10",
+                "get-api-encodings-utf-8",
+            ]
+        );
+    }
+
+    #[test]
     fn flag_kinds_come_from_query_and_body_values_with_numeric_keys_first() {
         let data = compile(&[post(
             "k",
@@ -2476,7 +3781,7 @@ mod tests {
         assert_eq!(kind(json, "t"), Some(CliParamKind::Bool));
         assert_eq!(kind(json, "st"), Some(CliParamKind::String));
         assert_eq!(kind(json, "nul"), Some(CliParamKind::String));
-        assert_eq!(kind(json, "o"), Some(CliParamKind::String));
+        assert_eq!(kind(json, "o"), Some(CliParamKind::Object));
         assert!(json.values().all(|param| !param.required));
     }
 
@@ -2829,13 +4134,13 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
             "# UA is your client's User-Agent, e.g. \"my-tool/1.0 (you@example.com)\". Some APIs require one.",
             "",
             "# get-orders-id0  GET /orders/{id0}  read",
-            "curl -sS -A \"$UA\" -X GET \"$BASE/orders/$id0?page=$page&a%20b=$a b\"",
+            "curl -sS -A \"$UA\" -X GET \"$BASE/orders/$flag_id0?page=$flag_page&a%20b=$flag_a_b\"",
             "",
             "# post-items  POST /items  write",
             "curl -sS -A \"$UA\" -X POST \"$BASE/items\" -H 'content-type: application/json' --data '{\"title\":\"$title\",\"n\":$n}'",
             "",
             "# post-login  POST /login  write",
-            "curl -sS -A \"$UA\" -X POST \"$BASE/login\" --data 'user%20name=$user name&ok=$ok'",
+            "curl -sS -A \"$UA\" -X POST \"$BASE/login\" --data 'user%20name=$flag_user_name&ok=$flag_ok'",
             "",
             "# get-search  GET /search  read",
             "# reads 3: title, link",
@@ -2874,6 +4179,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
             url: url.to_owned(),
             method: method.to_owned(),
             body: body.map(str::to_owned),
+            headers: Record::new(),
         })
     }
 
@@ -3126,8 +4432,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
     }
 
     #[test]
-    fn nested_values_of_a_captured_json_body_are_string_flags() {
-        // The compiler keeps a scalar only, so an array or an object goes out as text.
+    fn nested_json_flags_keep_their_captured_shape() {
         let data = compile(&[post(
             "p",
             "https://shop.example/api/items",
@@ -3145,7 +4450,7 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
         .expect("builds");
         assert_eq!(
             built.body.as_deref(),
-            Some(r#"{"tags":"[\"a\",\"b\"]","meta":"{\"x\":1}","qty":3}"#)
+            Some(r#"{"tags":["a","b"],"meta":{"x":1},"qty":3}"#)
         );
     }
 

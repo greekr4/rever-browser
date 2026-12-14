@@ -1,0 +1,209 @@
+body {
+  margin: 0;
+  font: 16px/1.5 system-ui, sans-serif;
+  color: #1d1d1f;
+}
+
+.top {
+  align-items: center;
+  border-bottom: 1px solid #d2d2d7;
+  display: flex;
+  gap: 24px;
+  padding: 12px 24px;
+}
+
+.brand {
+  color: inherit;
+  font-size: 22px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.search {
+  position: relative;
+}
+
+.search input {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font-size: 16px;
+  padding: 6px 10px;
+  width: 320px;
+}
+
+.suggestions {
+  background: #fff;
+  border: 1px solid #d2d2d7;
+  left: 0;
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 4px 0;
+  position: absolute;
+  right: 0;
+}
+
+.suggestions li {
+  padding: 4px 10px;
+}
+
+.top nav {
+  margin-left: auto;
+}
+
+.top nav a {
+  color: #06c;
+  margin-left: 16px;
+}
+
+main {
+  padding: 16px 24px 48px;
+}
+
+.filters {
+  align-items: center;
+  display: flex;
+  gap: 24px;
+  margin-bottom: 16px;
+}
+
+.chips {
+  display: flex;
+  gap: 8px;
+}
+
+button {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font: inherit;
+  padding: 6px 12px;
+}
+
+button.primary {
+  background: #06c;
+  border-color: #06c;
+  color: #fff;
+}
+
+button.danger {
+  background: #c00;
+  border-color: #c00;
+  color: #fff;
+}
+
+.grid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+}
+
+.card {
+  border: 1px solid #d2d2d7;
+  border-radius: 8px;
+  color: inherit;
+  display: block;
+  padding: 12px;
+  text-decoration: none;
+}
+
+.swatch {
+  aspect-ratio: 1;
+  border-radius: 8px;
+  display: block;
+  width: 100%;
+}
+
+.swatch.big {
+  width: 320px;
+}
+
+.card h3 {
+  font-size: 16px;
+  margin: 8px 0 0;
+}
+
+.card p,
+.stock,
+.category {
+  margin: 4px 0;
+}
+
+.stock {
+  color: #6e6e73;
+}
+
+.more {
+  display: block;
+  margin: 24px auto;
+}
+
+.product {
+  display: flex;
+  gap: 32px;
+  margin-top: 16px;
+}
+
+.product label,
+.panel label {
+  display: block;
+  margin: 12px 0;
+}
+
+.product input,
+.panel input,
+.panel select,
+.panel textarea {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font: inherit;
+  margin-left: 8px;
+  padding: 6px;
+}
+
+.reviews {
+  margin-top: 32px;
+}
+
+.review {
+  border-top: 1px solid #d2d2d7;
+  padding: 8px 0;
+}
+
+.cart {
+  border-collapse: collapse;
+  margin-top: 16px;
+}
+
+.cart td {
+  border-bottom: 1px solid #d2d2d7;
+  padding: 8px 16px 8px 0;
+}
+
+.total {
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.steps {
+  color: #6e6e73;
+  display: flex;
+  gap: 24px;
+  list-style: none;
+  padding: 0;
+}
+
+.steps li[data-current] {
+  color: #06c;
+  font-weight: 700;
+}
+
+.panel {
+  border: 1px solid #d2d2d7;
+  border-radius: 8px;
+  margin-top: 16px;
+  max-width: 460px;
+  padding: 8px 16px 16px;
+}
+
+.hint {
+  color: #6e6e73;
+}

@@ -12,6 +12,15 @@ pub(super) fn finding_title(args: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The tab index a call names in its `tab` argument, as a number or as its text.
+pub(super) fn named_tab(args: Option<&Value>) -> Option<usize> {
+    match args?.get("tab")? {
+        Value::Number(n) => n.as_u64().and_then(|n| usize::try_from(n).ok()),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 /// A `revb` tool call, said as a line of terminal activity: what the scan is
 /// doing, not the raw tool name (the log read as "Bash / browser_navigate"
 /// before). English, no em dash.

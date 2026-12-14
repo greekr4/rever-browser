@@ -550,14 +550,6 @@ struct PrepaintState {
     selection: Vec<PaintQuad>,
 }
 
-impl IntoElement for LinesElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for LinesElement {
     type RequestLayoutState = ();
     type PrepaintState = PrepaintState;
@@ -746,7 +738,7 @@ impl Element for LinesElement {
                 bounds.top() + line_height * row as f32,
             );
             // A line that cannot be painted is skipped, not a reason to take the app down.
-            let _ = line.paint(origin, line_height, window, cx);
+            let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
         }
         if focus_handle.is_focused(window)
             && let Some(cursor) = prepaint.cursor.take()

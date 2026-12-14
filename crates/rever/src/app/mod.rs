@@ -689,7 +689,7 @@ pub(crate) enum PageFrame {
     Image(Arc<RenderImage>),
     /// The GPU's own picture, drawn without a copy.
     #[cfg(target_os = "macos")]
-    Surface(core_video::pixel_buffer::CVPixelBuffer),
+    Surface(objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>),
 }
 
 impl PageFrame {
@@ -1268,8 +1268,17 @@ pub(crate) struct Browser {
     pub redteam_purpose: crate::scan::ScanPurpose,
     /// What an API scan holds while it runs. Given back at its end.
     pub scan_fence: Option<crate::app::redteam::ScanHold>,
-    /// The API scan explores its pages with model workers: the dialog's Explore box.
+    /// Until when agents' page commands still keep to scan tabs after a public
+    /// exploration gave back its hold ([`redteam::PUBLIC_GRACE`]).
+    pub public_grace_until: Option<Instant>,
+    /// The next API scan explores its pages with model workers. Always on: only an
+    /// agent's `explore: false` turns it off, for one scan.
     pub scan_explore: bool,
+    /// The public target the dialog asks about before its API scan starts, while
+    /// the user has not answered.
+    pub scan_public_ask: Option<String>,
+    /// Takes y, n and Enter while the dialog asks.
+    pub scan_ask_focus: FocusHandle,
     /// The API scan's export carries the user's sign-in (`secrets.json`).
     pub scan_sign_in: bool,
     /// What the last export of the API scan did, shown under its buttons.
@@ -1281,11 +1290,18 @@ pub(crate) struct Browser {
     pub scan_model_picker: Entity<ModelPicker>,
     /// The running (or just-finished) scan orchestrator, when there is one.
     pub scan: Option<crate::scan::ScanRun>,
-    /// URLs of the tabs the scan opened; closed when it finishes.
+    /// URLs of the tabs the scan asked for since its tabs were last closed. A tab
+    /// that opens after the close is closed when it opens.
     pub scan_tabs: Vec<String>,
     /// The same tabs by id and the windows its explore workers opened. A tab whose
     /// page moved on is closed by its id.
     pub scan_tab_ids: Vec<TabId>,
+    /// The tab an API scan was started from. A tab the scan opens starts with a copy
+    /// of its session storage, where a site may keep its sign in.
+    scan_start_tab: Option<TabId>,
+    /// The tab the scan was told it has at each index, so a page an explore worker's
+    /// tab takes next is loaded only while that tab is still at that index.
+    pub scan_slot_ids: std::collections::HashMap<usize, TabId>,
     /// Dialog width; the bottom-right corner drags it. The height follows the content.
     pub redteam_w: f32,
     /// While the corner is dragged: (pointer x, width) at start.
@@ -2380,6 +2396,8 @@ impl Browser {
             scan: None,
             scan_tabs: Vec::new(),
             scan_tab_ids: Vec::new(),
+            scan_start_tab: None,
+            scan_slot_ids: std::collections::HashMap::new(),
             redteam_w: 720.0,
             redteam_size_drag: None,
             select: None,
@@ -2402,13 +2420,18 @@ impl Browser {
             },
             model_picker,
             scan_model_picker,
-            redteam_model: None,
-            redteam_agent: AcpAgentId::ClaudeCode,
+            redteam_model: crate::scan::test_scan_model_from_env()
+                .map(|(_, model)| (model.clone(), model)),
+            redteam_agent: crate::scan::test_scan_model_from_env()
+                .map_or(AcpAgentId::ClaudeCode, |(agent, _)| agent),
             redteam_cli_env: Vec::new(),
             redteam_notice: None,
             redteam_purpose: crate::scan::ScanPurpose::default(),
             scan_fence: None,
-            scan_explore: false,
+            public_grace_until: None,
+            scan_explore: true,
+            scan_public_ask: None,
+            scan_ask_focus: cx.focus_handle(),
             scan_sign_in: false,
             scan_export_notice: None,
             scan_mcp: None,
@@ -2470,6 +2493,24 @@ impl Browser {
     /// The tab a targeted command names by index, or the active tab when the
     /// index is absent or out of range.
     /// A tab a tool reaches behind the shown one is woken and counts as used.
+    /// Whether the running scan explores with model workers, on a public host or a
+    /// local one ([`redteam::keeps_to_scan_tabs`]), or did so moments ago
+    /// ([`redteam::public_guard`]).
+    fn public_exploring(&self) -> bool {
+        let exploring = self.scan.as_ref().is_some_and(redteam::keeps_to_scan_tabs);
+        redteam::public_guard(exploring, self.public_grace_until, Instant::now())
+    }
+
+    /// Why an agent's command may not run now: while a scan explores it must act
+    /// on one of the scan's tabs ([`redteam::public_refusal`]).
+    fn public_refusal(&self, command: &bridge::Command) -> Option<String> {
+        if !self.public_exploring() {
+            return None;
+        }
+        let tabs: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
+        redteam::public_refusal(command.reach(), &tabs, self.active, &self.scan_tab_ids)
+    }
+
     fn resolve_tab(&mut self, target: Option<usize>) -> TabId {
         let index = target
             .filter(|index| *index < self.tabs.len())
@@ -2625,15 +2666,17 @@ impl Browser {
                     }
                 }
                 EngineEvent::Closed(id) => closed.push(id),
-                EngineEvent::Opened(id) => {
+                // Any event redraws the page below, and the redraw reads the cursor. A
+                // box that only sets `cursor` paints no frame when the pointer enters it.
+                EngineEvent::Cursor => {}
+                EngineEvent::Opened { id, opener } => {
                     // A window an explore worker's click opened closes with the scan.
-                    // shortcut: a window the user opens meanwhile closes too. Tell
-                    // them apart by the opener when that shows up.
-                    if self
+                    // One the user opens from a tab of theirs is never the scan's.
+                    let exploring = self
                         .scan
                         .as_ref()
-                        .is_some_and(|scan| scan.running() && scan.explores())
-                    {
+                        .is_some_and(|scan| scan.running() && scan.explores());
+                    if redteam::opened_by_scan(exploring, &self.scan_tab_ids, opener) {
                         self.scan_tab_ids.push(id);
                     }
                     self.tabs
@@ -2826,13 +2869,14 @@ impl Browser {
         self.pump_scan(cx);
         if self.close_scan_tabs {
             self.close_scan_tabs = false;
-            let urls = std::mem::take(&mut self.scan_tabs);
+            // By id only: a tab of the user's at a scan page's URL stays open.
+            self.scan_tabs.clear();
             let ids = std::mem::take(&mut self.scan_tab_ids);
             let mut index = self.tabs.len();
             while index > 0 {
                 index -= 1;
                 let tab = &self.tabs[index];
-                if self.tabs.len() > 1 && (urls.contains(&tab.url) || ids.contains(&tab.id)) {
+                if self.tabs.len() > 1 && ids.contains(&tab.id) {
                     self.close_tab(index, window, cx);
                 }
             }
@@ -3007,6 +3051,11 @@ impl Browser {
         // none: `active` still names its place, which may be past the end.
         if let Some(left) = self.tabs.get_mut(self.active) {
             left.used = Instant::now();
+            // Its picture holds a surface of the page. The tab is painted again when
+            // it is picked, before the window draws it.
+            if let Some(frame) = left.frame.take() {
+                frame.release(window);
+            }
         }
         self.active = index;
         // The preedit drawn over the tab being left belongs to that page.
@@ -3020,7 +3069,7 @@ impl Browser {
         self.wake_tab(index);
         if self.tabs[index].kind != TabKind::Web {
             // Keys go to the tab the app draws, not to the page that was shown.
-            window.focus(&self.root_focus);
+            window.focus(&self.root_focus, cx);
         }
         let url = self.tabs[index].url.clone();
         self.views
@@ -3109,13 +3158,13 @@ impl Browser {
     /// command, then shown.
     pub(crate) fn open_tab_from_menu(&mut self, url: &str, cx: &mut Context<Self>) {
         let (answer, opened) = oneshot::channel();
-        let _ = self
-            .tool_tx
-            .unbounded_send(bridge::Command::OpenTab(url.to_owned(), answer));
+        let _ =
+            self.tool_tx
+                .unbounded_send(bridge::Command::OpenTab(url.to_owned(), false, answer));
         let _ = self.wake.unbounded_send(());
         let (commands, wake) = (self.tool_tx.clone(), self.wake.clone());
         cx.spawn(async move |_, _| {
-            if let Ok(Ok(index)) = opened.await {
+            if let Ok(Ok((index, _))) = opened.await {
                 let (answer, _) = oneshot::channel();
                 let _ = commands.unbounded_send(bridge::Command::SelectTab(index, answer));
                 let _ = wake.unbounded_send(());
@@ -3789,9 +3838,14 @@ impl Browser {
         let mut ran = false;
         while let Ok(command) = self.tool_commands.try_recv() {
             ran = true;
+            let by_agent = matches!(command, Command::ByAgent(_));
             // The app's own panels send commands too; only an agent's leave a mark.
             let command = match command {
                 Command::ByAgent(command) => {
+                    if let Some(error) = self.public_refusal(&command) {
+                        command.refuse(error);
+                        continue;
+                    }
                     self.tool_acted = Some(Instant::now());
                     let driven = match &*command {
                         Command::Navigate(target, ..)
@@ -3832,6 +3886,17 @@ impl Browser {
                         .map_err(|error| format!("invalid URL: {error}"));
                     let _ = answer.send(loaded);
                 }
+                Command::NavigateTab(id, url, answer) => {
+                    let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
+                    let loaded = redteam::tab_position(&ids, id).and_then(|index| {
+                        let url = Url::parse(&normalize_address(&url))
+                            .map_err(|error| format!("invalid URL: {error}"))?;
+                        self.wake_tab(index);
+                        self.engine.load(id, url);
+                        Ok(())
+                    });
+                    let _ = answer.send(loaded);
+                }
                 Command::Back(answer) => {
                     self.engine.back(tab);
                     let _ = answer.send(Ok(()));
@@ -3849,6 +3914,20 @@ impl Browser {
                     self.engine.evaluate(tab, script, move |result| {
                         let _ = answer.send(result.map(|value| bridge::js_to_json(&value)));
                     })
+                }
+                Command::EvaluateTab(id, script, answer) => {
+                    let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
+                    match redteam::tab_position(&ids, id) {
+                        Ok(index) => {
+                            self.wake_tab(index);
+                            self.engine.evaluate(id, script, move |result| {
+                                let _ = answer.send(result.map(|value| bridge::js_to_json(&value)));
+                            });
+                        }
+                        Err(error) => {
+                            let _ = answer.send(Err(error));
+                        }
+                    }
                 }
                 Command::Screenshot(target, answer) => {
                     let tab = self.resolve_tab(target);
@@ -3884,11 +3963,24 @@ impl Browser {
                     let _ = answer.send(size.ok_or_else(|| "the tab is closed".to_owned()));
                 }
                 Command::Tabs(answer) => {
-                    let tabs = self.tabs.iter().enumerate().map(|(index, tab)| TabInfo {
-                        url: tab.url.clone(),
-                        title: tab.title.to_string(),
-                        active: index == self.active,
-                        id: self.engine.webview_u64(tab.id).unwrap_or(0),
+                    // A public exploration's agents see the owner's tabs as blanks: the
+                    // indexes stay, and a tool given one finds nothing captured in it.
+                    let blank = by_agent && self.public_exploring();
+                    let tabs = self.tabs.iter().enumerate().map(|(index, tab)| {
+                        if blank && !self.scan_tab_ids.contains(&tab.id) {
+                            return TabInfo {
+                                url: String::new(),
+                                title: String::new(),
+                                active: index == self.active,
+                                id: 0,
+                            };
+                        }
+                        TabInfo {
+                            url: tab.url.clone(),
+                            title: tab.title.to_string(),
+                            active: index == self.active,
+                            id: self.engine.webview_u64(tab.id).unwrap_or(0),
+                        }
                     });
                     let _ = answer.send(Ok(tabs.collect()));
                 }
@@ -3901,13 +3993,24 @@ impl Browser {
                     };
                     let _ = answer.send(selected);
                 }
-                Command::OpenTab(url, answer) => {
+                Command::OpenTab(url, scan_tab, answer) => {
                     let size = self.engine.size(tab).unwrap_or(PhysicalSize::new(800, 600));
                     let opened = Url::parse(&normalize_address(&url))
                         .map_err(|error| format!("invalid URL: {error}"))
                         .and_then(|url| {
                             let address = url.to_string();
-                            let id = self.engine.open(url, size)?;
+                            let id = match redteam::session_source(scan_tab, self.scan_start_tab) {
+                                Some(start) => {
+                                    if self.engine.webview_u64(start).is_none() {
+                                        eprintln!(
+                                            "[scan] the tab the scan was started from is closed or asleep: \
+                                            this scan tab opens without its session storage"
+                                        );
+                                    }
+                                    self.engine.open_with_session_of(url, size, start)
+                                }
+                                None => self.engine.open(url, size),
+                            }?;
                             // A scan worker's tab gets a space of its own (the
                             // ego-Lite shape: one live tile per worker in the
                             // grid, which dies with the tab when the scan ends).
@@ -3925,7 +4028,15 @@ impl Browser {
                             };
                             // Not selected: the agent reads it by index while it loads.
                             self.tabs.push(Tab::new(id, space, address, "".into()));
-                            Ok(self.tabs.len() - 1)
+                            // Enrolled before Servo runs again: a window it opens and
+                            // its first request already count as the scan's.
+                            if scan_tab {
+                                self.scan_tab_ids.push(id);
+                                if let Some(key) = self.engine.webview_u64(id) {
+                                    rever_scope::fence::add_scan_tab(key);
+                                }
+                            }
+                            Ok((self.tabs.len() - 1, id))
                         });
                     let _ = answer.send(opened);
                     cx.notify();

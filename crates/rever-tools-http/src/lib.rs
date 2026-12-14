@@ -19,7 +19,7 @@ pub use raw_http::{
 pub use request_spec::{
     Mods, RequestSpec, build_request_spec, client_owned, replay_spec, restore_marker,
 };
-pub use send::{SendOutcome, send, send_verified, sent_on_this_thread};
+pub use send::{SendOutcome, send, send_verified, send_verified_same_origin, sent_on_this_thread};
 
 /// Registers every tool of this crate, in the order `buildMcpServer` does.
 pub fn register(registry: &mut ToolRegistry) {

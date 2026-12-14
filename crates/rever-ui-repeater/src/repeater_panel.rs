@@ -29,8 +29,8 @@ use crate::ui::{
 };
 
 /// A body longer than this stays in the viewer that draws only what is in view: a
-/// text field shapes its whole text.
-const TEXT_FIELD_MAX_BYTES: usize = 100_000;
+/// text field shapes its whole text. The viewer's raw text has the same limit.
+const TEXT_FIELD_MAX_BYTES: usize = rever_ui_traffic::json_view::FIELD_MAX_BYTES;
 
 pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
@@ -1105,7 +1105,7 @@ impl Render for RepeaterPanel {
                             // still shrink, so in a row that got narrower the response
                             // keeps its least width.
                             .when_some(request_width, |pane, width| {
-                                pane.flex_none().flex_shrink().flex_basis(px(width))
+                                pane.flex_none().flex_shrink_1().flex_basis(px(width))
                             })
                             .child(handle),
                     )
@@ -1730,6 +1730,19 @@ mod tests {
     }
 
     #[gpui::test]
+    fn body_of_500kb_is_in_the_text_field_like_a_smaller_one(cx: &mut TestAppContext) {
+        let response = RepeaterResponse {
+            headers: headers(&[("content-type", "text/plain")]),
+            body: "x".repeat(500_000),
+            ..ok_response()
+        };
+        let mut stage = open(cx, Ok(response), true);
+        stage.click("repeater-send");
+        assert!(stage.shown("repeater-response-body"));
+        assert!(!stage.shown("json-raw"));
+    }
+
+    #[gpui::test]
     fn body_too_long_for_a_text_field_keeps_the_viewer(cx: &mut TestAppContext) {
         let response = RepeaterResponse {
             headers: headers(&[("content-type", "text/plain")]),
@@ -1769,7 +1782,7 @@ mod tests {
         // The whole label is laid out, not cut to the room it has.
         assert!(text.size.width > room.size.width, "{text:?} in {room:?}");
         // The line has one way to go, so a plain wheel moves it too.
-        stage.cx.simulate_event(gpui::ScrollWheelEvent {
+        stage.cx.simulate_event(gpui::ScrollEvent {
             position: room.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-20.0))),
             ..Default::default()

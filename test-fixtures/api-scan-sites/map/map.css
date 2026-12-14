@@ -1,0 +1,176 @@
+body {
+  margin: 0;
+  font: 16px/1.5 system-ui, sans-serif;
+  color: #1d1d1f;
+}
+
+.top {
+  align-items: center;
+  border-bottom: 1px solid #d2d2d7;
+  display: flex;
+  gap: 24px;
+  padding: 12px 24px;
+}
+
+.brand {
+  color: inherit;
+  font-size: 22px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.search {
+  position: relative;
+}
+
+.search input {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font-size: 16px;
+  padding: 6px 10px;
+  width: 260px;
+}
+
+.suggestions {
+  background: #fff;
+  border: 1px solid #d2d2d7;
+  border-radius: 6px;
+  left: 0;
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 4px 0;
+  position: absolute;
+  right: 0;
+}
+
+.suggestions li {
+  padding: 4px 10px;
+}
+
+.top nav {
+  margin-left: auto;
+}
+
+.top nav a {
+  color: #06c;
+}
+
+main {
+  padding: 16px 24px 48px;
+}
+
+.map {
+  border: 1px solid #d2d2d7;
+  display: grid;
+  gap: 2px;
+  grid-template-columns: repeat(4, 140px);
+  padding: 4px;
+  width: fit-content;
+}
+
+.tile {
+  align-items: center;
+  border-radius: 4px;
+  color: rgba(0, 0, 0, 0.6);
+  display: flex;
+  font-size: 13px;
+  height: 100px;
+  justify-content: center;
+}
+
+.tools {
+  display: flex;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+button {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font: inherit;
+  padding: 6px 12px;
+}
+
+button.primary {
+  background: #06c;
+  border-color: #06c;
+  color: #fff;
+}
+
+button.danger {
+  background: #c00;
+  border-color: #c00;
+  color: #fff;
+}
+
+button.on {
+  background: #d9ecff;
+  border-color: #06c;
+}
+
+.layers {
+  display: flex;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.nearby {
+  color: #6e6e73;
+}
+
+.dashboard {
+  border-top: 1px solid #d2d2d7;
+  display: grid;
+  gap: 24px;
+  grid-template-columns: 1fr 1fr;
+  margin-top: 24px;
+  padding-top: 16px;
+}
+
+.dashboard label {
+  display: block;
+  margin: 6px 0;
+}
+
+.chart {
+  align-items: flex-end;
+  display: flex;
+  gap: 3px;
+  height: 120px;
+}
+
+.chart span {
+  background: #06c;
+  border-radius: 2px 2px 0 0;
+  display: block;
+  flex: 1;
+}
+
+.note {
+  color: #6e6e73;
+}
+
+.panel {
+  border: 1px solid #d2d2d7;
+  border-radius: 8px;
+  margin: 24px auto;
+  max-width: 420px;
+  padding: 8px 16px 16px;
+}
+
+.panel label {
+  display: block;
+  margin: 12px 0;
+}
+
+.panel input {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font: inherit;
+  margin-left: 8px;
+  padding: 6px;
+}
+
+.hint {
+  color: #6e6e73;
+}

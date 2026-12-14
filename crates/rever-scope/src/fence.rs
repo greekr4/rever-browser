@@ -32,6 +32,12 @@ pub enum FenceReason {
     /// The host the scope admitted resolves only to addresses no outbound
     /// request may reach (private ranges, cloud metadata, ...).
     ForbiddenIp,
+    /// A path that reads like it deletes or cancels something, held at any method
+    /// while the strict fence is held ([`DESTRUCTIVE_PATH`]).
+    DestructivePath,
+    /// A WebSocket handshake while the strict fence is held: frames never pass the
+    /// request hook, so the socket is not opened at all.
+    WebSocket,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -50,6 +56,9 @@ struct State {
     /// Holders of the strict fence. It holds writes to any host and not only to the
     /// scope. An API scan takes it while model workers click through pages.
     strict: usize,
+    /// The request keys of the tabs a scan opened, while the strict fence is held:
+    /// its rules of [`strict_hold_reason`] apply to them and not to the owner's tabs.
+    scan_tabs: Vec<u64>,
     blocks: VecDeque<FenceBlock>,
     // Extra lab targets — non-loopback hosts the user owns and has explicitly
     // marked safe to mutate (e.g. an authorized staging domain), via the
@@ -61,6 +70,7 @@ struct State {
 static STATE: Mutex<State> = Mutex::new(State {
     holders: 0,
     strict: 0,
+    scan_tabs: Vec::new(),
     blocks: VecDeque::new(),
     lab_hosts: Vec::new(),
 });
@@ -117,14 +127,26 @@ pub fn is_lab_host(url: &str) -> bool {
 }
 
 const MUTATION_METHODS: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
+/// The only methods the strict fence lets through: any other one may write.
+const READ_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
 
-// Session-ending paths, blocked at any method. ASCII-only case folding, as in
-// JavaScript's /i without the u flag.
+// Session-ending paths or queries (`?action=logout`), blocked at any method.
+// ASCII-only case folding, as in JavaScript's /i without the u flag.
 static AUTH_INVALIDATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i-u)(?:^|[/._-])(?:logout|log-?off|sign-?out|signoff|revoke|deauth|unauth)(?:[/._?&=-]|$)",
+        r"(?i-u)(?:^|[/._?&=-])(?:logout|log-?off|sign-?out|signoff|revoke|deauth|unauth)(?:[/._?&=-]|$)",
     )
     .expect("built-in pattern compiles")
+});
+
+// Paths or queries that read like they delete or cancel something. The strict fence
+// holds them at any method, so a GET with a side effect (`/subscription/cancel?id=`
+// or `/email?action=unsubscribe`) is not sent. A substring in any case, so
+// `deleteItem` and `cancelled` count too: a read held by mistake only loses its
+// response shape.
+static DESTRUCTIVE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i-u)delete|remove|destroy|unsubscribe|cancel|withdraw|deactivate|purge")
+        .expect("built-in pattern compiles")
 });
 
 pub fn acquire_fence() {
@@ -158,6 +180,23 @@ pub fn acquire_strict_fence() {
 pub fn release_strict_fence() {
     let mut state = lock(&STATE);
     state.strict = state.strict.saturating_sub(1);
+    if state.strict == 0 {
+        state.scan_tabs.clear();
+    }
+}
+
+/// Count the tab whose requests carry `key` as a scan's own until the strict fence is
+/// released. Without the strict fence there is nothing to count it for.
+pub fn add_scan_tab(key: u64) {
+    let mut state = lock(&STATE);
+    if state.strict > 0 && !state.scan_tabs.contains(&key) {
+        state.scan_tabs.push(key);
+    }
+}
+
+/// Whether requests carrying `key` come from a tab a scan opened ([`add_scan_tab`]).
+pub fn is_scan_tab(key: u64) -> bool {
+    lock(&STATE).scan_tabs.contains(&key)
 }
 
 pub fn is_strict_fence_active() -> bool {
@@ -166,15 +205,62 @@ pub fn is_strict_fence_active() -> bool {
 
 /// Why the request hook answers this request with a 204 instead of sending it.
 /// The plain fence holds writes inside an active scope. The strict fence holds
-/// them anywhere. Loopback and lab hosts pass either way ([`fence_reason`]).
+/// them anywhere, and there every method but GET, HEAD and OPTIONS is a write.
+/// Loopback and lab hosts pass either way ([`fence_reason`]).
 pub fn hold_reason(method: &str, url: &str) -> Option<FenceReason> {
     use crate::scope::{get_scope, scope_block_for_url};
     let scoped =
         is_fence_active() && get_scope().enabled && scope_block_for_url(Some(url)).is_none();
-    if !scoped && !is_strict_fence_active() {
+    let strict = is_strict_fence_active();
+    if !scoped && !strict {
         return None;
     }
-    fence_reason(method, url)
+    fence_reason(method, url).or_else(|| {
+        let read = READ_METHODS.contains(&method.to_ascii_uppercase().as_str());
+        (strict && !read && !is_loopback_host(url) && !is_lab_host(url))
+            .then_some(FenceReason::Mutation)
+    })
+}
+
+/// Who sent a request, for the strict fence's rules of [`strict_hold_reason`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sender {
+    /// A tab a scan opened ([`is_scan_tab`]), or no tab at all (a beacon): a request
+    /// nobody can tell apart from the scan's is treated as the scan's.
+    pub scan: bool,
+    /// A document, XHR, fetch or other request, and not a script, style or image.
+    pub page_request: bool,
+    /// A WebSocket opening handshake.
+    pub websocket: bool,
+}
+
+/// Why the request hook answers a scan's request with a 204 while the strict fence
+/// is held: a WebSocket handshake, whose frames would never pass the hook, or a
+/// page request to a destructive path ([`DESTRUCTIVE_PATH`]) at any method. The
+/// owner's own tabs, loopback and lab hosts pass.
+pub fn strict_hold_reason(url: &str, sender: Sender) -> Option<FenceReason> {
+    if !sender.scan || !is_strict_fence_active() || is_loopback_host(url) || is_lab_host(url) {
+        return None;
+    }
+    if sender.websocket {
+        return Some(FenceReason::WebSocket);
+    }
+    (sender.page_request && DESTRUCTIVE_PATH.is_match(&path_and_query(url)))
+        .then_some(FenceReason::DestructivePath)
+}
+
+/// The path and the query of `url` percent-decoded, as the server reads them.
+fn path_and_query(url: &str) -> String {
+    let raw = Url::parse(url).map_or_else(
+        |_| url.to_owned(),
+        |url| match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_owned(),
+        },
+    );
+    percent_encoding::percent_decode_str(&raw)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 /// Whether this request mutates server state (so the fence must hold it).
@@ -184,9 +270,7 @@ pub fn fence_reason(method: &str, url: &str) -> Option<FenceReason> {
     if is_loopback_host(url) || is_lab_host(url) {
         return None;
     }
-    let parsed = Url::parse(url).ok();
-    let path = parsed.as_ref().map_or(url, |u| u.path());
-    if AUTH_INVALIDATION.is_match(path) {
+    if AUTH_INVALIDATION.is_match(&path_and_query(url)) {
         return Some(FenceReason::AuthInvalidation);
     }
     if MUTATION_METHODS.contains(&method.to_uppercase().as_str()) {
@@ -435,6 +519,199 @@ mod tests {
         assert_eq!(hold_reason("GET", "https://pay.example.com/status"), None);
         release_strict_fence();
         assert_eq!(hold_reason("POST", "https://pay.example.com/charge"), None);
+    }
+
+    /// A page request a scan tab sent.
+    const SCAN_PAGE: Sender = Sender {
+        scan: true,
+        page_request: true,
+        websocket: false,
+    };
+
+    #[test]
+    fn the_strict_fence_holds_a_destructive_path_at_any_method() {
+        let _clean = isolated(reset);
+        acquire_strict_fence();
+        for url in [
+            "https://shop.example.com/subscription/cancel?id=3",
+            "https://shop.example.com/api/deleteItem",
+            "https://shop.example.com/cart/REMOVE/9",
+            "https://shop.example.com/newsletter/unsubscribe",
+            "https://shop.example.com/account/deactivate",
+            "https://shop.example.com/points/withdraw",
+            "https://shop.example.com/cache/purge",
+            "https://shop.example.com/session/destroy",
+        ] {
+            assert_eq!(
+                strict_hold_reason(url, SCAN_PAGE),
+                Some(FenceReason::DestructivePath),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_destructive_path_passes_without_the_strict_fence() {
+        let _clean = isolated(reset);
+        crate::scope::set_scope(&["shop.example.com"]);
+        acquire_fence();
+        assert_eq!(
+            strict_hold_reason("https://shop.example.com/subscription/cancel", SCAN_PAGE),
+            None
+        );
+    }
+
+    #[test]
+    fn a_destructive_path_on_loopback_or_lab_passes_the_strict_fence() {
+        let _clean = isolated(reset);
+        set_lab_hosts(&["lab.example.com"]);
+        acquire_strict_fence();
+        assert_eq!(
+            strict_hold_reason("http://127.0.0.1:8099/x/cancel", SCAN_PAGE),
+            None
+        );
+        assert_eq!(
+            strict_hold_reason("https://lab.example.com/x/delete", SCAN_PAGE),
+            None
+        );
+    }
+
+    #[test]
+    fn the_strict_fence_lets_a_plain_read_through() {
+        let _clean = isolated(reset);
+        acquire_strict_fence();
+        let url = "https://shop.example.com/products/list?q=shoes";
+        assert_eq!(hold_reason("GET", url), None);
+        assert_eq!(strict_hold_reason(url, SCAN_PAGE), None);
+    }
+
+    #[test]
+    fn the_strict_fence_holds_a_websocket_handshake_off_loopback_and_lab() {
+        let _clean = isolated(reset);
+        set_lab_hosts(&["lab.example.com"]);
+        acquire_strict_fence();
+        let socket = Sender {
+            websocket: true,
+            ..SCAN_PAGE
+        };
+        assert_eq!(
+            strict_hold_reason("https://chat.shop.test/socket", socket),
+            Some(FenceReason::WebSocket)
+        );
+        assert_eq!(strict_hold_reason("http://127.0.0.1:8099/ws", socket), None);
+        assert_eq!(
+            strict_hold_reason("https://lab.example.com/ws", socket),
+            None
+        );
+    }
+
+    #[test]
+    fn a_websocket_handshake_passes_without_the_strict_fence() {
+        let _clean = isolated(reset);
+        crate::scope::set_scope(&["chat.example.com"]);
+        acquire_fence();
+        let socket = Sender {
+            websocket: true,
+            ..SCAN_PAGE
+        };
+        assert_eq!(
+            strict_hold_reason("https://chat.example.com/socket", socket),
+            None
+        );
+    }
+
+    #[test]
+    fn the_strict_fence_counts_every_method_but_a_read_as_a_write() {
+        let _clean = isolated(reset);
+        acquire_strict_fence();
+        for method in ["MERGE", "PROPPATCH", "PURGE", "report"] {
+            assert_eq!(
+                hold_reason(method, "https://shop.example.com/api/items"),
+                Some(FenceReason::Mutation),
+                "{method}"
+            );
+        }
+        assert_eq!(
+            hold_reason("OPTIONS", "https://shop.example.com/api/items"),
+            None
+        );
+        assert_eq!(hold_reason("MERGE", "http://127.0.0.1:8099/api"), None);
+    }
+
+    #[test]
+    fn a_destructive_query_or_an_encoded_path_is_held() {
+        let _clean = isolated(reset);
+        acquire_strict_fence();
+        for url in [
+            "https://shop.example.com/email?action=unsubscribe",
+            "https://shop.example.com/api?op=delete",
+            "https://shop.example.com/%64elete/3",
+        ] {
+            assert_eq!(
+                strict_hold_reason(url, SCAN_PAGE),
+                Some(FenceReason::DestructivePath),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            hold_reason("GET", "https://shop.example.com/account?action=logout"),
+            Some(FenceReason::AuthInvalidation)
+        );
+        assert_eq!(
+            hold_reason("GET", "https://shop.example.com/%6cogout"),
+            Some(FenceReason::AuthInvalidation)
+        );
+    }
+
+    #[test]
+    fn the_strict_rules_spare_the_owner_tabs() {
+        let _clean = isolated(reset);
+        acquire_strict_fence();
+        let owner = Sender {
+            scan: false,
+            ..SCAN_PAGE
+        };
+        assert_eq!(
+            strict_hold_reason("https://shop.example.com/order/cancel", owner),
+            None
+        );
+        let owner_socket = Sender {
+            websocket: true,
+            ..owner
+        };
+        assert_eq!(
+            strict_hold_reason("https://chat.example.com/socket", owner_socket),
+            None
+        );
+    }
+
+    #[test]
+    fn a_destructive_path_holds_page_requests_and_not_scripts_or_images() {
+        let _clean = isolated(reset);
+        acquire_strict_fence();
+        let asset = Sender {
+            page_request: false,
+            ..SCAN_PAGE
+        };
+        assert_eq!(
+            strict_hold_reason(
+                "https://shop.example.com/static/DeleteAccountModal.chunk.js",
+                asset
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_scan_tab_counts_only_while_the_strict_fence_is_held() {
+        let _clean = isolated(reset);
+        add_scan_tab(7);
+        assert!(!is_scan_tab(7));
+        acquire_strict_fence();
+        add_scan_tab(7);
+        assert!(is_scan_tab(7));
+        release_strict_fence();
+        assert!(!is_scan_tab(7));
     }
 
     #[test]

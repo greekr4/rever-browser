@@ -10,7 +10,7 @@
 
 use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, DragMoveEvent, FontWeight, Hsla,
-    MouseButton, MouseDownEvent, ScrollWheelEvent, div, prelude::*, px, relative, rgb,
+    KeyDownEvent, MouseButton, MouseDownEvent, ScrollEvent, div, prelude::*, px, relative, rgb,
 };
 use std::time::Duration;
 
@@ -141,6 +141,43 @@ fn banner(visible: usize, api: bool) -> Div {
     col
 }
 
+/// The dialog's place in the window area. It does not grow with its content: it is
+/// 560px tall, or only as tall as the space under its top when that is shorter, so
+/// its bottom rows never run past the window. The log takes the height under the
+/// config rows and scrolls there.
+fn dialog_frame(rx: f32, ry: f32, w: f32) -> Div {
+    div()
+        .absolute()
+        .left(px(rx))
+        .top(px(ry))
+        .w(px(w))
+        .bottom(px(8.0))
+        .max_h(px(560.0))
+        .min_h(px(200.0))
+}
+
+/// The intensity an API scan of `target` works at, for its Risk row. Model workers
+/// click and type on a loopback target, or on a public or lab one the user said yes
+/// to for the scan on screen (`yes`) ("probe"). Any other target is only opened and
+/// watched ("readonly").
+fn api_scan_intensity(target: &str, yes: bool) -> &'static str {
+    if crate::scan::may_explore(target, yes) {
+        "probe"
+    } else {
+        "readonly"
+    }
+}
+
+/// The locale keys of the two lines that ask before exploring `target`: what the host
+/// is, and what a yes does to it.
+fn ask_keys(target: &str) -> (&'static str, &'static str) {
+    if crate::scan::holds_write_fence(target) {
+        ("scan.ask.public", "scan.ask.explore")
+    } else {
+        ("scan.ask.lab", "scan.ask.exploreLab")
+    }
+}
+
 impl Browser {
     /// The risk colour + label key for a scan intensity.
     fn risk(&self, intensity: &str, _theme: &Theme) -> (Hsla, &'static str) {
@@ -174,7 +211,18 @@ impl Browser {
             None => self.redteam_purpose == ScanPurpose::ApiScan,
         };
 
-        let (risk_color, risk_key) = self.risk(self.redteam_intensity, theme);
+        // An API scan's risk is the level of what it does to the target it would scan.
+        let intensity = if api {
+            let target = self.views.redteam_target.read(cx).text().trim().to_owned();
+            // The scan on screen explored this public target: the user said yes to it.
+            let yes = scan.is_some_and(|scan| {
+                scan.purpose() == ScanPurpose::ApiScan && scan.explores() && scan.target() == target
+            });
+            api_scan_intensity(&target, yes)
+        } else {
+            self.redteam_intensity
+        };
+        let (risk_color, risk_key) = self.risk(intensity, theme);
 
         // A small bordered action button (Copy, Save, Send to chat).
         let action_btn = |id: &'static str, label: &str| {
@@ -320,40 +368,45 @@ impl Browser {
                 )
                 .into_any_element()
         } else {
-            let target_row = div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .text_color(rgb(CRT_DIM))
-                        .child(lang.t("scan.panel.target")),
-                )
-                .child(div().flex_1().child(self.views.redteam_target.clone()))
-                .child(
-                    div()
-                        .text_color(rgb(CRT_DIM))
-                        .child(lang.t("scan.bar.pages")),
-                )
-                .child(div().w(px(54.0)).child(self.views.redteam_pages.clone()))
-                .child(
-                    div()
-                        .id("redteam-start")
-                        .px(px(14.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(rgb(CRT_GREEN))
-                        .text_color(rgb(CRT_BG))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .hover(move |s| s.opacity(0.9))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_redteam(cx)))
-                        .child(format!("▶ {}", lang.t("scan.panel.start"))),
-                );
+            let target_row =
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_color(rgb(CRT_DIM))
+                            .child(lang.t("scan.panel.target")),
+                    )
+                    .child(div().flex_1().child(self.views.redteam_target.clone()))
+                    .child(
+                        div()
+                            .text_color(rgb(CRT_DIM))
+                            .child(lang.t("scan.bar.pages")),
+                    )
+                    .child(div().w(px(54.0)).child(self.views.redteam_pages.clone()))
+                    .child(
+                        div()
+                            .id("redteam-start")
+                            .px(px(14.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(CRT_GREEN))
+                            .text_color(rgb(CRT_BG))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(move |s| s.opacity(0.9))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.ask_or_start_redteam(cx)
+                            }))
+                            .child(format!("▶ {}", lang.t("scan.panel.start"))),
+                    );
 
             // No mode/intensity picker: the panel always runs the full scan (all
             // probes, all permissions). The intensity is shown read-only; the
             // safety fence still keeps aggressive probes to loopback/lab hosts.
+            // An API scan has the same row with its own name. Its model workers explore
+            // a local or lab target on the chip's model.
             let intensity_row = div()
                 .flex()
                 .items_center()
@@ -367,62 +420,14 @@ impl Browser {
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(CRT_FG))
-                        .child(lang.t("scan.panel.intensity.redteam")),
+                        .child(if api {
+                            "API Scan"
+                        } else {
+                            lang.t("scan.panel.intensity.redteam")
+                        }),
                 )
                 // The scan's model chip; the sessions spawn on this model.
                 .child(self.scan_model_picker.clone());
-
-            // An API scan reads only. Whether the page's own writes are held depends on
-            // the target, so the row says which while the target is typed.
-            let (risk_color, risk_key) = if api {
-                (rgb(0x5f_d0_7a).into(), "scan.risk.readOnly")
-            } else {
-                (risk_color, risk_key)
-            };
-            let fence_key = api.then(|| {
-                let target = self.views.redteam_target.read(cx).text();
-                if crate::scan::holds_write_fence(target.trim()) {
-                    "scan.log.writesHeld"
-                } else {
-                    "scan.log.writesLocal"
-                }
-            });
-            // The Explore box. Model workers press through the first pages and the
-            // scan stops being free of tokens. Off by default and only for local targets.
-            let explorable =
-                api && crate::scan::can_explore(self.views.redteam_target.read(cx).text().trim());
-            let explore_on = self.scan_explore && explorable;
-            let explore_row = div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .id("apiscan-explore")
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_color(rgb(if explore_on { CRT_FG } else { CRT_DIM }))
-                        .when(explorable, |toggle| {
-                            toggle.cursor_pointer().on_click(cx.listener(
-                                |this, _: &ClickEvent, _, cx| {
-                                    this.scan_explore = !this.scan_explore;
-                                    cx.notify();
-                                },
-                            ))
-                        })
-                        .child(if explore_on { "[x]" } else { "[ ]" })
-                        .child(lang.t("scan.panel.explore")),
-                )
-                // The workers spawn on the scan's model.
-                .when(explore_on, |row| row.child(self.scan_model_picker.clone()))
-                .when(!explorable, |row| {
-                    row.child(
-                        div()
-                            .text_color(rgb(CRT_DIM))
-                            .child(lang.t("scan.panel.exploreLocal")),
-                    )
-                });
             let risk_row = div()
                 .flex()
                 .items_center()
@@ -438,8 +443,7 @@ impl Browser {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(risk_color)
                         .child(lang.t(risk_key)),
-                )
-                .children(fence_key.map(|key| div().text_color(rgb(CRT_DIM)).child(lang.t(key))));
+                );
 
             // Two buttons side by side, one per purpose. The labels are names and stay
             // in English in every language.
@@ -489,9 +493,7 @@ impl Browser {
                 .gap(px(10.0))
                 .child(purpose_row)
                 .child(target_row)
-                // An API scan runs no model, so it has no level and no model to pick.
-                .when(!api, |rows| rows.child(intensity_row))
-                .when(api, |rows| rows.child(explore_row))
+                .child(intensity_row)
                 .child(risk_row)
                 .children(
                     self.redteam_notice
@@ -711,11 +713,11 @@ impl Browser {
                     // move) or back on (reaching the bottom). The scan pump then
                     // only pins while that latch is set, so it never fights a
                     // reader who scrolled up.
-                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, _| {
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, window, _| {
                         let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
                         this.redteam_log_stick = crate::app::stick_after_scroll(
                             this.redteam_log_scroll.offset().y.into(),
-                            this.redteam_log_scroll.max_offset().height.into(),
+                            this.redteam_log_scroll.max_offset().y.into(),
                             dy,
                             this.redteam_log_stick,
                         );
@@ -764,6 +766,108 @@ impl Browser {
                     .when(log_open, |section| section.child(body))
             });
 
+        // A public or lab target off loopback asks once before its API scan, as prompt
+        // lines in the log box: y explores, n or Enter keeps the watch only scan.
+        let ask_section: Option<AnyElement> = self
+            .scan_public_ask
+            .as_deref()
+            .filter(|_| api && !running)
+            .map(|asked| {
+                let host = url::Url::parse(&rever_core::address::normalize_address(asked))
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| asked.to_owned());
+                let (host_key, explore_key) = ask_keys(asked);
+                let line = |glyph: &'static str| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().flex_none().text_color(rgb(CRT_DIM)).child(mmss(0)))
+                        .child(div().flex_none().text_color(rgb(CRT_GREEN)).child(glyph))
+                };
+                let key = |id: &'static str, label: &'static str, yes: bool| {
+                    div()
+                        .id(id)
+                        .flex_none()
+                        .px(px(5.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(rgb(if yes { CRT_GREEN } else { CRT_EDGE }))
+                        .text_color(rgb(if yes { CRT_GREEN } else { CRT_FG }))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.answer_public_ask(yes, cx)
+                        }))
+                        .child(label)
+                };
+                let caret = div()
+                    .flex_none()
+                    .text_color(rgb(CRT_GREEN))
+                    .child("█")
+                    .with_animation(
+                        "scan-ask-cursor",
+                        Animation::new(Duration::from_millis(1060)).repeat(),
+                        |el, delta| el.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
+                    );
+                div()
+                    .id("scan-ask")
+                    .track_focus(&self.scan_ask_focus)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.modifiers.modified() {
+                            return;
+                        }
+                        match event.keystroke.key.as_str() {
+                            "y" => this.answer_public_ask(true, cx),
+                            "n" | "enter" => this.answer_public_ask(false, cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(CRT_PANEL))
+                    .text_size(px(11.0))
+                    .child(
+                        line("»").child(
+                            div()
+                                .text_color(rgb(CRT_FG))
+                                .child(lang.t(host_key).replace("{host}", &host)),
+                        ),
+                    )
+                    .child(
+                        line("$").items_start().child(
+                            div()
+                                .flex_1()
+                                .text_color(rgb(CRT_FG))
+                                .line_height(relative(1.4))
+                                .child(lang.t(explore_key).replace(
+                                    "{tokens}",
+                                    &crate::scan::grouped(crate::scan::EXPLORE_SCAN_TOKENS),
+                                )),
+                        ),
+                    )
+                    .child(
+                        line("$")
+                            .child(key("scan-ask-yes", "y", true))
+                            .child(lang.t("scan.ask.yes"))
+                            .child(key("scan-ask-no", "n", false))
+                            .child(lang.t("scan.ask.no"))
+                            .child(caret),
+                    )
+                    .into_any_element()
+            });
+        // The question stands where the log would.
+        let log_section = if ask_section.is_some() {
+            ask_section
+        } else {
+            log_section.map(IntoElement::into_any_element)
+        };
+
         // The banner heads the terminal screen and types in line by line on
         // open (a one-shot ~1.6s reveal, self-driven by the animation frame
         // request). The animation state is keyed by the element id, so it plays
@@ -806,16 +910,7 @@ impl Browser {
                     .into_any_element()
             });
 
-        let dialog = div()
-            .absolute()
-            .left(px(rx))
-            .top(px(ry))
-            .w(px(self.redteam_w))
-            // Fixed height: the dialog does not grow with its content. The log
-            // region takes the space under the config rows and scrolls there.
-            // On a short window it still gives way to 85% of the height.
-            .h(px(560.0))
-            .max_h(relative(0.85))
+        let dialog = dialog_frame(rx, ry, self.redteam_w)
             .occlude()
             .flex()
             .flex_col()
@@ -851,11 +946,14 @@ impl Browser {
                     .flex_col()
                     .gap(px(10.0))
                     .p(px(12.0))
-                    // Fixed header: the banner and the config rows keep their
-                    // size and never scroll; only the activity log below scrolls.
+                    // The banner and the config rows keep their size and the
+                    // activity log below scrolls. Only a dialog too short for them
+                    // scrolls them too, so the last row is never cut off.
                     .child(
                         div()
-                            .flex_none()
+                            .id("redteam-head")
+                            .min_h_0()
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
                             .gap(px(10.0))
@@ -969,5 +1067,105 @@ impl Browser {
                     .child(notice)
             }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::{Bounds, Pixels, TestAppContext, Window, canvas};
+
+    use super::*;
+
+    /// A window area of a given height with the dialog frame at (40, 90).
+    struct Area {
+        height: f32,
+        dialog: Rc<Cell<Bounds<Pixels>>>,
+    }
+
+    impl Render for Area {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let cell = self.dialog.clone();
+            div().relative().w(px(1000.0)).h(px(self.height)).child(
+                dialog_frame(40.0, 90.0, 720.0).child(
+                    canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| {})
+                        .absolute()
+                        .size_full(),
+                ),
+            )
+        }
+    }
+
+    fn dialog_bounds(cx: &mut TestAppContext, height: f32) -> Bounds<Pixels> {
+        let dialog = Rc::new(Cell::new(Bounds::default()));
+        let (_, cx) = cx.add_window_view({
+            let dialog = dialog.clone();
+            move |_, _| Area { height, dialog }
+        });
+        cx.run_until_parked();
+        dialog.get()
+    }
+
+    #[test]
+    fn api_scan_risk_is_caution_where_it_explores_and_safe_elsewhere() {
+        assert_eq!(api_scan_intensity("http://127.0.0.1:8120/", false), "probe");
+        assert_eq!(api_scan_intensity("localhost:3000", false), "probe");
+        assert_eq!(
+            api_scan_intensity("https://example.com/", false),
+            "readonly"
+        );
+        assert_eq!(api_scan_intensity("", false), "readonly");
+    }
+
+    #[test]
+    fn a_public_api_scan_answered_yes_is_caution() {
+        assert_eq!(api_scan_intensity("https://example.com/", true), "probe");
+    }
+
+    #[test]
+    fn a_lab_host_off_loopback_is_safe_until_a_yes() {
+        let lab = crate::scan::LAB_OFF_LOOPBACK;
+        let _lab = crate::scan::lab_hosts_for_test(&[lab]);
+        assert_eq!(
+            (
+                api_scan_intensity(lab, false),
+                api_scan_intensity(lab, true)
+            ),
+            ("readonly", "probe")
+        );
+    }
+
+    #[test]
+    fn the_question_about_a_lab_host_does_not_say_public_or_held() {
+        let lab = crate::scan::LAB_OFF_LOOPBACK;
+        let _lab = crate::scan::lab_hosts_for_test(&[lab]);
+        assert_eq!(
+            (ask_keys(lab), ask_keys("https://shop.example.com/")),
+            (
+                ("scan.ask.lab", "scan.ask.exploreLab"),
+                ("scan.ask.public", "scan.ask.explore")
+            )
+        );
+    }
+
+    #[test]
+    fn a_yes_does_not_raise_a_private_target_to_caution() {
+        assert_eq!(api_scan_intensity("http://192.168.0.10/", true), "readonly");
+    }
+
+    #[gpui::test]
+    fn dialog_is_560_tall_in_a_tall_area(cx: &mut TestAppContext) {
+        let bounds = dialog_bounds(cx, 900.0);
+        assert_eq!(f32::from(bounds.origin.y), 90.0);
+        assert_eq!(f32::from(bounds.size.height), 560.0);
+    }
+
+    #[gpui::test]
+    fn dialog_ends_inside_a_short_area(cx: &mut TestAppContext) {
+        let bounds = dialog_bounds(cx, 500.0);
+        assert_eq!(f32::from(bounds.origin.y), 90.0);
+        assert_eq!(f32::from(bounds.bottom()), 492.0);
     }
 }

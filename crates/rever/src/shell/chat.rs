@@ -143,7 +143,7 @@ impl Browser {
         let busy = self.agent_busy;
         let at_end = shows_end(
             self.chat_scroll.offset().y.into(),
-            self.chat_scroll.max_offset().height.into(),
+            self.chat_scroll.max_offset().y.into(),
         );
         let this = cx.weak_entity();
         // Shown while the pointer is over its message: puts the message's text on the

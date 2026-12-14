@@ -173,7 +173,7 @@ impl Browser {
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusAddress, window, cx| {
-                window.focus(&this.views.address.focus_handle(cx));
+                window.focus(&this.views.address.focus_handle(cx), cx);
                 window.dispatch_action(Box::new(SelectAll), cx);
             }))
             .on_action(cx.listener(|this, _: &Reload, _, _| this.engine.reload(this.active_id())))
@@ -242,7 +242,7 @@ mod binding_tests {
         cx.update(bind_keys);
         let (probe, cx) = cx.add_window_view(|window, cx| {
             let focus = cx.focus_handle();
-            window.focus(&focus);
+            window.focus(&focus, cx);
             Probe {
                 focus,
                 memory: false,
@@ -274,7 +274,7 @@ mod binding_tests {
     impl Render for Shell {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             if window.focused(cx).is_none() {
-                window.focus(&self.root_focus);
+                window.focus(&self.root_focus, cx);
             }
             let page = div()
                 .track_focus(&self.page_focus)
@@ -299,9 +299,9 @@ mod binding_tests {
             let (root_focus, page_focus, address_focus) =
                 (cx.focus_handle(), cx.focus_handle(), cx.focus_handle());
             match where_focus {
-                "page" => window.focus(&page_focus),
-                "address" => window.focus(&address_focus),
-                _ => window.blur(),
+                "page" => window.focus(&page_focus, cx),
+                "address" => window.focus(&address_focus, cx),
+                _ => window.blur(cx),
             }
             Shell {
                 root_focus,

@@ -49,14 +49,15 @@ pub struct Triggered<'a> {
 /// Pure filter for the requests an action set off: XHR/Fetch only, the acting
 /// tab only (other tabs share the store), minus endpoints that were already
 /// recurring before the action. Hidden ones are counted, never dropped silently.
+/// A request no tab sent (a beacon) belongs to no acting tab: another tab's beacon
+/// carries that tab's page address.
 pub fn filter_triggered<'a, 'b>(
     candidates: impl IntoIterator<Item = &'a StoredRequest>,
     background: impl IntoIterator<Item = &'b StoredRequest>,
     tab_id: Option<u64>,
 ) -> Triggered<'a> {
     let relevant = |r: &StoredRequest| {
-        is_api_type(&r.resource_type)
-            && (tab_id.is_none() || r.tab_id.is_none() || r.tab_id == tab_id)
+        is_api_type(&r.resource_type) && (tab_id.is_none() || r.tab_id == tab_id)
     };
     let mut hits: HashMap<String, usize> = HashMap::new();
     for r in background {
@@ -174,6 +175,7 @@ mod tests {
             method: "GET".into(),
             resource_type: "XHR".into(),
             started_at: 0,
+            tab_id: Some(1),
             ..StoredRequest::default()
         }
     }
@@ -233,6 +235,19 @@ mod tests {
             ..req(id)
         };
         let candidates = [tab("1", 1), tab("2", 2)];
+        let t = filter_triggered(&candidates, &NONE, Some(1));
+        assert_eq!(ids(&t.shown), ["1"]);
+    }
+
+    #[test]
+    fn a_tab_does_not_take_a_request_no_tab_sent() {
+        let beacon = StoredRequest {
+            tab_id: None,
+            url: "https://www.google-analytics.com/g/collect?dl=https%3A%2F%2Fmail.example.com"
+                .into(),
+            ..req("beacon")
+        };
+        let candidates = [req("1"), beacon];
         let t = filter_triggered(&candidates, &NONE, Some(1));
         assert_eq!(ids(&t.shown), ["1"]);
     }

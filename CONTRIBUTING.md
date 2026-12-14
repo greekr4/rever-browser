@@ -9,6 +9,8 @@ Thanks for taking the time to contribute.
 cargo run -p rever -- <url>       # build and launch the app
 ```
 
+`rust-toolchain.toml` pins Rust 1.100.0. Run `rustup toolchain install` in the repo once to install it.
+
 See `CLAUDE.md` for the architecture overview (crates, engine tap, MCP server layout) before touching `crates/rever/` or the `crates/rever-tools-*` crates.
 
 ### Faster local builds (optional)

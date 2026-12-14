@@ -12,3 +12,5 @@ serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
 # WHATWG URL parsing, standing in for JavaScript's `new URL()`.
 url = "2"
+# Decodes a path and query the way the server reads them.
+percent-encoding = "2"

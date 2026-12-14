@@ -1,5 +1,6 @@
 use std::sync::LazyLock;
 
+use rever_analysis::endpoint_template::is_id;
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
 use serde_json::Value;
@@ -55,12 +56,32 @@ fn json_array(text: &str) -> Option<Vec<Value>> {
     Some(array)
 }
 
-/// Same-site absolute page URLs from the discovery turn's JSON array.
+/// `url` without a plain in-page anchor: `/#archive` is the page `/` scrolled. A hash
+/// route (`#/cart`, `#!/cart`) names another screen of a single-page app and stays.
+pub(super) fn without_anchor(url: &str) -> &str {
+    match url.split_once('#') {
+        Some((page, fragment)) if !fragment.starts_with('/') && !fragment.starts_with('!') => page,
+        _ => url,
+    }
+}
+
+/// What makes two addresses the same page: the parsed URL without a plain anchor, so
+/// `127.0.0.1:8120`, `http://127.0.0.1:8120` and `http://127.0.0.1:8120/#top` match.
+pub(super) fn page_key(address: &str) -> String {
+    let address = rever_core::address::normalize_address(address);
+    let page = without_anchor(&address);
+    url::Url::parse(page).map_or_else(|_| page.to_owned(), String::from)
+}
+
+/// Same-site absolute page URLs from the discovery turn's JSON array, each without a
+/// plain anchor ([`without_anchor`]).
 pub fn parse_links(text: &str, site: &str, cap: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for item in json_array(text).unwrap_or_default() {
-        let Some(url) = item.as_str() else { continue };
+        let Some(url) = item.as_str().map(without_anchor) else {
+            continue;
+        };
         if !url.starts_with("http://") && !url.starts_with("https://") {
             continue;
         }
@@ -252,6 +273,64 @@ fn same_origin_ws(target: &str) -> Option<String> {
         Some(port) => Some(format!("{scheme}://{host}:{port}/ws")),
         None => Some(format!("{scheme}://{host}/ws")),
     }
+}
+
+/// Siblings it takes for pages under one parent to be one template.
+const TEMPLATE_SIBLINGS: usize = 3;
+
+/// The page template of each of `pages`, keyed by page: pages under one parent
+/// that differ in one id segment, three or more of them, are one template
+/// (`/product/101` and `/product/202`). Pages that differ in a name
+/// (`/settings/profile` and `/settings/billing`) are different screens and never one
+/// template. The key is `<segment>:<mask>`, with a `*` where the siblings differ. A
+/// page without two such siblings is a template of its own.
+pub fn page_templates<'a>(pages: &'a [&'a str]) -> std::collections::HashMap<&'a str, String> {
+    let paths: Vec<(&'a str, String)> = pages.iter().map(|page| (*page, path_of(page))).collect();
+    let mut counts: std::collections::HashMap<String, usize> = Default::default();
+    for (_, path) in &paths {
+        for (key, _) in template_masks(path) {
+            *counts.entry(key).or_default() += 1;
+        }
+    }
+    paths
+        .into_iter()
+        .map(|(page, path)| {
+            // The largest family wins. Of two as large, the one whose segment
+            // comes first.
+            let family = template_masks(&path)
+                .into_iter()
+                .filter(|(key, _)| counts[key] >= TEMPLATE_SIBLINGS)
+                .max_by_key(|(key, at)| (counts[key], std::cmp::Reverse(*at)));
+            let template = family.map_or_else(|| format!("-:{path}"), |(key, _)| key);
+            (page, template)
+        })
+        .collect()
+}
+
+/// The template keys a page can belong to, each with the position of its varying
+/// segment: one for each id segment ([`is_id`], the rule the explore ledger keys pages by:
+/// digits, a long hex run, a UUID) that follows a non-empty one. A name with a digit
+/// in it (`q1`, `s3`) is not an id, so its page is explored.
+/// Top level routes (`/cart`, `/42`) share no parent, so they are never one template.
+pub(super) fn template_masks(path: &str) -> Vec<(String, usize)> {
+    let segments: Vec<&str> = path.split('/').collect();
+    let mut parent = false;
+    (0..segments.len())
+        .filter(|at| {
+            let under_parent = parent && !segments[*at].is_empty();
+            parent |= !segments[*at].is_empty();
+            under_parent && is_id(segments[*at])
+        })
+        .map(|at| {
+            let mask = segments
+                .iter()
+                .enumerate()
+                .map(|(n, segment)| if n == at { "*" } else { segment })
+                .collect::<Vec<_>>()
+                .join("/");
+            (format!("{at}:{mask}"), at)
+        })
+        .collect()
 }
 
 pub(super) fn path_of(url: &str) -> String {

@@ -11,7 +11,7 @@ use url::{Url, form_urlencoded};
 
 use crate::cli_spec::{
     CapturedCall, CliBody, CliCommand, CliEffect, CliParam, CliParamKind, CompileOptions, Record,
-    compile_cli,
+    compile_cli, path_params, slugify, static_asset, template_of,
 };
 
 pub const SHELF_VERSION: u32 = 1;
@@ -97,6 +97,8 @@ impl ShelfEndpoint {
                         CliParamKind::String => Value::from(""),
                         CliParamKind::Int => Value::from(0),
                         CliParamKind::Bool => Value::from(false),
+                        CliParamKind::Object => Value::Object(Map::new()),
+                        CliParamKind::Array => Value::Array(Vec::new()),
                     };
                     (name.clone(), empty)
                 })
@@ -134,9 +136,24 @@ impl ShelfEndpoint {
             .all(|word| text.contains(word))
     }
 
+    fn describe(&mut self) {
+        self.command.desc = format!(
+            "Observed {} {} time(s), last status {}.",
+            self.command.method, self.calls, self.last_status
+        );
+    }
+
     fn merge(&mut self, newer: CliCommand) {
         let command = &mut self.command;
         union(&mut command.query, newer.query);
+        union(&mut command.headers, newer.headers);
+        for (name, value) in newer.fixed_headers {
+            command.fixed_headers.entry(name).or_insert(value);
+        }
+        // Another value of the header seen on any capture keeps it a flag only.
+        command
+            .fixed_headers
+            .retain(|name, _| !command.headers.contains_key(name));
         if let Some(body) = newer.body {
             let known = command.body.get_or_insert_with(CliBody::default);
             union_optional(&mut known.json, body.json);
@@ -300,10 +317,80 @@ impl ShelfSite {
         };
         endpoint.last_seen = now;
         endpoint.last_status = last_status.unwrap_or(endpoint.last_status);
-        endpoint.command.desc = format!(
-            "Observed {} {} time(s), last status {}.",
-            endpoint.command.method, endpoint.calls, endpoint.last_status
-        );
+        endpoint.describe();
+    }
+
+    /// A site as this compiler would have made it: a record an older one wrote can
+    /// hold a static file, or an id as a literal path (`/posts/<uuid>.json`). Such a
+    /// route joins the one it belongs to, and a saved request follows it.
+    pub fn tidy(&mut self) {
+        let mut moved: Vec<(String, String, String)> = Vec::new();
+        for mut endpoint in std::mem::take(&mut self.endpoints) {
+            let original = endpoint.command.name.clone();
+            let command = &mut endpoint.command;
+            if static_asset(&command.path) {
+                continue;
+            }
+            let path = template_of(&command.path);
+            if path != command.path {
+                command.name = slugify(&command.method, &path);
+                command.params = path_params(&path);
+                command.path = path;
+                endpoint.tag = tag_of(&endpoint.command.path);
+            }
+            let (method, path) = (&endpoint.command.method, &endpoint.command.path);
+            moved.push((original, method.clone(), path.clone()));
+            match self
+                .endpoints
+                .iter_mut()
+                .find(|e| (&e.command.method, &e.command.path) == (method, path))
+            {
+                Some(known) => {
+                    known.calls = known.calls.saturating_add(endpoint.calls);
+                    if endpoint.last_seen >= known.last_seen {
+                        known.last_seen = endpoint.last_seen;
+                        known.last_status = endpoint.last_status;
+                    }
+                    known.merge(endpoint.command);
+                    known.describe();
+                }
+                None => {
+                    while self
+                        .endpoints
+                        .iter()
+                        .any(|e| e.command.name == endpoint.command.name)
+                    {
+                        endpoint.command.name.push_str("-x");
+                    }
+                    self.endpoints.push(endpoint);
+                }
+            }
+        }
+        for name in self
+            .saved
+            .iter_mut()
+            .filter_map(|saved| saved.endpoint.as_mut())
+        {
+            if let Some((_, method, path)) = moved.iter().find(|(old, ..)| old == name)
+                && let Some(known) = self
+                    .endpoints
+                    .iter()
+                    .find(|e| (&e.command.method, &e.command.path) == (method, path))
+            {
+                name.clone_from(&known.command.name);
+            }
+        }
+        // A saved request of a dropped record keeps its request, not the dead name.
+        let endpoints = &self.endpoints;
+        for saved in &mut self.saved {
+            if saved
+                .endpoint
+                .as_ref()
+                .is_some_and(|name| endpoints.iter().all(|e| e.command.name != *name))
+            {
+                saved.endpoint = None;
+            }
+        }
     }
 
     fn trim(&mut self) {
@@ -334,9 +421,14 @@ pub struct Shelf {
 }
 
 impl Shelf {
-    /// A shelf read back from disk. A request id belongs to the session that captured
-    /// it, so the ids of an earlier session are dropped.
+    /// A shelf read back from disk, each site [tidied](ShelfSite::tidy). A request id
+    /// belongs to the session that captured it, so the ids of an earlier session are
+    /// dropped.
     pub fn from_saved(mut sites: Vec<ShelfSite>) -> Self {
+        for site in &mut sites {
+            site.tidy();
+        }
+        sites.retain(|site| !site.endpoints.is_empty() || !site.saved.is_empty());
         for endpoint in sites.iter_mut().flat_map(|site| &mut site.endpoints) {
             endpoint.command.evidence_request_ids.clear();
         }
@@ -590,6 +682,27 @@ mod tests {
             [("page", CliParamKind::Int), ("size", CliParamKind::Int)]
         );
         assert_eq!(command.response_pointers, ["/items", "/total"]);
+    }
+
+    #[test]
+    fn another_value_of_the_xhr_header_on_a_later_capture_makes_it_a_flag() {
+        let mut shelf = Shelf::default();
+        let with = |id: &str, value: &str| CapturedCall {
+            request_headers: Some(
+                [("X-Requested-With".to_owned(), value.to_owned())]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..call(id, "GET", "https://a.test/items")
+        };
+        shelf.ingest(&[with("1", "XMLHttpRequest")], 1_000);
+        let command = |shelf: &Shelf| shelf.sites()[0].endpoints[0].command.clone();
+        assert_eq!(command(&shelf).fixed_headers.len(), 1);
+        shelf.ingest(&[with("2", "XMLHttpRequest")], 2_000);
+        assert_eq!(command(&shelf).fixed_headers.len(), 1);
+        shelf.ingest(&[with("3", "other")], 3_000);
+        assert!(command(&shelf).fixed_headers.is_empty());
+        assert!(command(&shelf).headers.contains_key("x-requested-with"));
     }
 
     #[test]
@@ -892,7 +1005,7 @@ mod tests {
     fn endpoints_past_the_cap_drop_the_least_recently_seen() {
         let mut shelf = Shelf::default();
         let first: Vec<CapturedCall> = (0..MAX_ENDPOINTS)
-            .map(|n| call(&format!("a{n}"), "GET", &format!("https://a.test/r{n}")))
+            .map(|n| call(&format!("a{n}"), "GET", &format!("https://a.test/row{n}")))
             .collect();
         // The compiler returns at most 100 commands for one compile.
         for (round, batch) in first.chunks(100).enumerate() {
@@ -901,7 +1014,7 @@ mod tests {
         shelf.ingest(&[call("b", "GET", "https://a.test/newest")], 9_000);
         let site = &shelf.sites()[0];
         assert_eq!(site.endpoints.len(), MAX_ENDPOINTS);
-        assert!(!paths(site).contains(&"GET /r0".to_owned()));
+        assert!(!paths(site).contains(&"GET /row0".to_owned()));
         assert!(paths(site).contains(&"GET /newest".to_owned()));
     }
 
@@ -995,5 +1108,108 @@ mod tests {
             .evidence_request_ids
             .clear();
         assert_eq!(reloaded, expected);
+    }
+
+    #[test]
+    fn a_saved_shelf_drops_static_files_and_folds_literal_id_routes() {
+        const ID_1: &str = "550e8400-e29b-41d4-a716-446655440000";
+        const ID_2: &str = "550e8400-e29b-41d4-a716-446655440001";
+        let mut shelf = Shelf::default();
+        shelf.ingest(
+            &[
+                call("1", "GET", "https://a.test/posts/1.json"),
+                call("2", "GET", "https://a.test/list"),
+            ],
+            1_000,
+        );
+        let mut site = shelf.sites()[0].clone();
+        let (folded, list) = (site.endpoints[0].clone(), site.endpoints[1].clone());
+        // A record an older compiler wrote: the id is part of the path.
+        let literal = |id: &str, calls: u32, last_status: u16, last_seen: u64| {
+            let mut endpoint = folded.clone();
+            endpoint.command.path = format!("/posts/{id}.json");
+            endpoint.command.name = format!("get-posts-{id}-json");
+            endpoint.command.params.clear();
+            ShelfEndpoint {
+                calls,
+                last_status,
+                last_seen,
+                ..endpoint
+            }
+        };
+        let mut font = list.clone();
+        font.command.path = "/font/pdf/a.otf".to_owned();
+        font.command.name = "get-font-pdf-a-otf".to_owned();
+        site.endpoints = vec![
+            literal(ID_1, 1, 200, 10),
+            list,
+            font,
+            literal(ID_2, 2, 404, 20),
+            folded,
+        ];
+        site.saved = vec![SavedRequest {
+            id: "s1".to_owned(),
+            name: "GET /posts".to_owned(),
+            endpoint: Some(format!("get-posts-{ID_2}-json")),
+            request: ShelfRequest::default(),
+            created_at: 0,
+            updated_at: 0,
+        }];
+
+        let reloaded = Shelf::from_saved(vec![site]);
+        let site = &reloaded.sites()[0];
+        assert_eq!(paths(site), ["GET /posts/{id0}.json", "GET /list"]);
+        let posts = &site.endpoints[0];
+        assert_eq!(
+            (
+                posts.command.name.as_str(),
+                posts.calls,
+                posts.last_seen,
+                posts.last_status
+            ),
+            ("get-posts-id0-json", 4, 1_000, 200)
+        );
+        assert!(posts.command.params["id0"].required);
+        assert_eq!(
+            posts.command.desc,
+            "Observed GET 4 time(s), last status 200."
+        );
+        assert_eq!(
+            site.saved[0].endpoint.as_deref(),
+            Some("get-posts-id0-json")
+        );
+        let mut twice = site.clone();
+        twice.tidy();
+        assert_eq!(&twice, site);
+    }
+
+    #[test]
+    fn a_saved_request_of_a_dropped_static_record_points_nowhere() {
+        let mut shelf = Shelf::default();
+        shelf.ingest(&[call("1", "GET", "https://a.test/list")], 1_000);
+        let mut site = shelf.sites()[0].clone();
+        let mut font = site.endpoints[0].clone();
+        font.command.path = "/font/pdf/a.otf".to_owned();
+        font.command.name = "get-font-pdf-a-otf".to_owned();
+        site.endpoints.push(font);
+        site.saved = ["get-font-pdf-a-otf", "get-list"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| SavedRequest {
+                id: format!("s{i}"),
+                name: "GET /a".to_owned(),
+                endpoint: Some(name.to_owned()),
+                request: ShelfRequest::default(),
+                created_at: 0,
+                updated_at: 0,
+            })
+            .collect();
+        let reloaded = Shelf::from_saved(vec![site]);
+        let saved: Vec<Option<&str>> = reloaded.sites()[0]
+            .saved
+            .iter()
+            .map(|saved| saved.endpoint.as_deref())
+            .collect();
+        assert_eq!(saved, [None, Some("get-list")]);
     }
 }

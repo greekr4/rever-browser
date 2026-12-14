@@ -219,7 +219,7 @@ impl Browser {
         // end. Someone who scrolled up to read keeps their place.
         let follow = shows_end(
             self.chat_scroll.offset().y.into(),
-            self.chat_scroll.max_offset().height.into(),
+            self.chat_scroll.max_offset().y.into(),
         );
         let mut turn_ended = false;
         for event in agent.drain() {
@@ -231,7 +231,10 @@ impl Browser {
                 }
             }
             match event {
-                AgentEvent::Text(_) | AgentEvent::ToolCall(..) | AgentEvent::ToolResult(..) => {}
+                AgentEvent::Text(_)
+                | AgentEvent::ToolCall(..)
+                | AgentEvent::ToolResult(..)
+                | AgentEvent::Usage(_) => {}
                 AgentEvent::Permission(ask) => {
                     let waiting = self.permissions.borrow_mut().request_permission_from_user(
                         ask.request,

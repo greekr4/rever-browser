@@ -17,12 +17,21 @@ use servo_base::id::BrowsingContextId;
 
 type Answer<T> = oneshot::Sender<Result<T, String>>;
 
+/// What [`Command::NavigateTab`] answers when its tab is closed.
+pub const TAB_GONE: &str = "the tab is closed";
+
 /// One request from a tool, answered on the main thread.
 pub enum Command {
     // The leading `Option<usize>` is a target tab index (None = the active tab);
     // `for_tab` sets it so a tool can act on a background tab.
     Page(Option<usize>, Answer<PageInfo>),
     Navigate(Option<usize>, String, Answer<()>),
+    /// Load a URL in the tab with this id, and only there: a tab that closed
+    /// answers [`TAB_GONE`].
+    NavigateTab(crate::engine::TabId, String, Answer<()>),
+    /// Evaluate in the tab with this id, and only there: a tab that closed answers
+    /// [`TAB_GONE`].
+    EvaluateTab(crate::engine::TabId, String, Answer<Value>),
     Back(Answer<()>),
     Forward(Answer<()>),
     Reload(Answer<()>),
@@ -39,8 +48,9 @@ pub enum Command {
     SetViewport(bool, Answer<()>),
     Tabs(Answer<Vec<TabInfo>>),
     SelectTab(usize, Answer<()>),
-    /// Open a URL in a tab without selecting it; answers the new tab's index.
-    OpenTab(String, Answer<usize>),
+    /// Open a URL in a tab without selecting it; answers the new tab's index and id.
+    /// `true` marks the scan's own tab: it is enrolled before it sends a request.
+    OpenTab(String, bool, Answer<(usize, crate::engine::TabId)>),
     ArmDialog(bool, Option<String>, Answer<()>),
     DialogHistory(usize, Answer<(bool, Vec<DialogRecord>)>),
     ClearDialogs(Answer<()>),
@@ -68,6 +78,57 @@ pub enum Command {
     ),
     /// A command an MCP client's tool call sent: the agent's, not the app's own.
     ByAgent(Box<Command>),
+}
+
+/// Which tab a command acts on, for a public exploration's rule on agents' commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// The tab at this index, or the active tab when `None`.
+    Index(Option<usize>),
+    /// The active tab, which no argument can change.
+    Active,
+    /// It selects another tab, so the owner's view changes.
+    Switch,
+    /// No page in particular.
+    Free,
+}
+
+impl Command {
+    /// The tab this command acts on.
+    pub fn reach(&self) -> Reach {
+        match self {
+            Command::Page(target, _)
+            | Command::Navigate(target, ..)
+            | Command::Evaluate(target, ..)
+            | Command::Screenshot(target, _)
+            | Command::EvaluateIn(target, ..)
+            | Command::FrameOf(target, ..) => Reach::Index(*target),
+            Command::Back(_) | Command::Forward(_) | Command::Reload(_) | Command::Input(..) => {
+                Reach::Active
+            }
+            Command::SelectTab(..) => Reach::Switch,
+            _ => Reach::Free,
+        }
+    }
+
+    /// Answer the command with `error` instead of running it. A command that acts on
+    /// no page is dropped, which answers that the window is closed.
+    pub fn refuse(self, error: String) {
+        match self {
+            Command::Page(_, answer) => drop(answer.send(Err(error))),
+            Command::Evaluate(_, _, answer) => drop(answer.send(Err(error))),
+            Command::Screenshot(_, answer) => drop(answer.send(Err(error))),
+            Command::EvaluateIn(_, _, _, answer) => drop(answer.send(Err(error))),
+            Command::FrameOf(_, _, _, answer) => drop(answer.send(Err(error))),
+            Command::Navigate(_, _, answer)
+            | Command::Back(answer)
+            | Command::Forward(answer)
+            | Command::Reload(answer)
+            | Command::Input(_, answer)
+            | Command::SelectTab(_, answer) => drop(answer.send(Err(error))),
+            _ => {}
+        }
+    }
 }
 
 pub struct AppBrowser {
@@ -209,7 +270,8 @@ impl Browser for AppBrowser {
     }
 
     fn open_tab<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<usize, String>> {
-        self.ask(|answer| Command::OpenTab(url.to_owned(), answer))
+        let opened = self.ask(|answer| Command::OpenTab(url.to_owned(), false, answer));
+        Box::pin(async move { opened.await.map(|(index, _)| index) })
     }
 
     fn cookies<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<Cookie>, String>> {
@@ -474,6 +536,8 @@ pub fn input_events(input: &Input, scale: f64) -> Vec<InputEvent> {
                 mode: WheelMode::DeltaPixel,
             },
             at(*x, *y),
+            // No held key: a tool names both axes itself, so Shift must not swap them.
+            Modifiers::empty(),
         ))],
         Input::Key { key: name } => match Key::from_str(name) {
             Ok(parsed) => vec![

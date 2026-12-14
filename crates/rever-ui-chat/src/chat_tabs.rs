@@ -338,7 +338,7 @@ impl Render for ChatTabs {
                 .min_w_0()
                 .max_w(px(180.0))
                 .flex()
-                .flex_shrink()
+                .flex_shrink_1()
                 .items_center()
                 .gap(px(6.0))
                 .pl(px(10.0))
@@ -369,7 +369,7 @@ impl Render for ChatTabs {
                     ellipsis(title, 14.0)
                         .w(px(title_width))
                         .min_w_0()
-                        .flex_shrink(),
+                        .flex_shrink_1(),
                 )
                 .when(meta.is_some_and(|meta| meta.busy), |tab| {
                     tab.child(
@@ -770,8 +770,8 @@ mod view_tests {
         let (fixture, cx) = tabs(cx);
         pick_codex(cx);
         let focus_first = |cx: &mut VisualTestContext| {
-            fixture.tabs.update_in(cx, |tabs, window, _| {
-                window.focus(&tabs.open["chat-1"].focus);
+            fixture.tabs.update_in(cx, |tabs, window, cx| {
+                window.focus(&tabs.open["chat-1"].focus, cx);
             });
         };
         focus_first(cx);

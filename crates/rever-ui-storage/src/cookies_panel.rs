@@ -1058,7 +1058,7 @@ impl CookiesPanel {
             input
         });
         // autoFocus
-        window.focus(&input.focus_handle(cx));
+        window.focus(&input.focus_handle(cx), cx);
         let submit = cx.subscribe(&input, |this, _, _: &Submitted, cx| this.commit_editing(cx));
         // A field also blurs when its window stops being the active one.
         let deactivated = cx.observe_window_activation(window, |this, window, cx| {
@@ -1239,7 +1239,7 @@ fn input_box(id: &'static str, pad: f32, input: &Entity<TextInput>, t: &Tokens) 
     let focus = input.clone();
     field_box(id, pad, t)
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            window.focus(&focus.focus_handle(cx))
+            window.focus(&focus.focus_handle(cx), cx)
         })
         .child(input.clone())
 }
@@ -1587,6 +1587,7 @@ impl CookiesPanel {
                 offset: point(px(0.0), px(4.0)),
                 blur_radius: px(16.0),
                 spread_radius: px(0.0),
+                inset: false,
             }])
             .text_color(theme.text)
             .whitespace_nowrap()
@@ -2725,8 +2726,7 @@ mod view_tests {
     use super::*;
     use crate::memory_host::{MemoryState, MemoryStorageHost};
     use gpui::{
-        Modifiers, MouseUpEvent, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
-        size,
+        Modifiers, MouseUpEvent, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, size,
     };
 
     fn cookie(name: &str, domain: &str) -> CookieRow {
@@ -2860,10 +2860,10 @@ mod view_tests {
         let body = cx.debug_bounds("storage-body").unwrap();
         assert!(cx.debug_bounds("cookie-add").unwrap().bottom() > body.bottom());
 
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: body.center(),
             delta: ScrollDelta::Pixels(point(px(0.0), px(-4000.0))),
-            ..ScrollWheelEvent::default()
+            ..ScrollEvent::default()
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("cookie-delete-39").unwrap().bottom() <= body.bottom());
@@ -3500,22 +3500,23 @@ mod view_tests {
         });
     }
 
-    /// Click where `selector` was painted before it went away. The window keeps the
-    /// bounds of what it no longer draws, so "gone" is checked by the click doing nothing.
-    fn click_where_it_was(selector: &'static str, cx: &mut VisualTestContext) {
-        click(selector, cx);
+    fn assert_gone(selector: &'static str, cx: &mut VisualTestContext) {
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "{selector} is on screen"
+        );
     }
 
     #[gpui::test]
     fn settings_row_exists_only_in_cookies_section(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         click("storage-tab-local", cx);
-        click_where_it_was("sticky-toggle", cx);
-        click_where_it_was("download-ask-toggle", cx);
-        click_where_it_was("dialog-auto-toggle", cx);
-        click_where_it_was("dialog-clear", cx);
-        click_where_it_was("import-run", cx);
-        click_where_it_was("cookie-add", cx);
+        assert_gone("sticky-toggle", cx);
+        assert_gone("download-ask-toggle", cx);
+        assert_gone("dialog-auto-toggle", cx);
+        assert_gone("dialog-clear", cx);
+        assert_gone("import-run", cx);
+        assert_gone("cookie-add", cx);
         let state = host.state.borrow();
         assert!(!state.persistence.enabled);
         assert!(state.ask_where_to_save);
@@ -3555,7 +3556,7 @@ mod view_tests {
                 .clone()),
             "firefox"
         );
-        click_where_it_was("import-profile", cx);
+        assert_gone("import-profile", cx);
         assert_eq!(panel.read_with(cx, |panel, _| panel.open_select), None);
     }
 

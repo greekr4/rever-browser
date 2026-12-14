@@ -196,7 +196,7 @@ impl Views {
         .detach();
         let redteam_target = cx.new(|cx| TextInput::new(lang.t("scan.bar.placeholder"), cx));
         cx.subscribe(&redteam_target, |this, _, _: &Submitted, cx| {
-            this.start_redteam(cx)
+            this.ask_or_start_redteam(cx)
         })
         .detach();
         let redteam_pages = cx.new(|cx| TextInput::new("8", cx));
@@ -470,7 +470,7 @@ impl WorkflowHost for WorkflowTools {
         cx.spawn(async move |cx| {
             while let Some(step) = seen.next().await {
                 if let Ok(step) = recast(&step) {
-                    let _ = cx.update(|cx| on_progress(step, cx));
+                    cx.update(|cx| on_progress(step, cx));
                 }
             }
             let steps = finished.await.map_err(|_| RUN_STOPPED.to_owned())??;
@@ -501,7 +501,7 @@ impl WorkflowHost for WorkflowTools {
         cx.spawn(async move |cx| {
             while let Some(node) = seen.next().await {
                 if let Ok(node) = recast(&node) {
-                    let _ = cx.update(|cx| on_progress(node, cx));
+                    cx.update(|cx| on_progress(node, cx));
                 }
             }
             finished.await.map_err(|_| RUN_STOPPED.to_owned())??;

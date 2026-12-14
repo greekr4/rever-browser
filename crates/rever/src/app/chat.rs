@@ -287,7 +287,7 @@ pub(super) fn apply_agent_event(chat: &mut Vec<ChatLine>, event: &AgentEvent) {
         }
         AgentEvent::Done | AgentEvent::Failed(_) => finish_tools(chat),
         // Shown as a prompt over the window, not as a line of the conversation.
-        AgentEvent::Permission(_) => {}
+        AgentEvent::Permission(_) | AgentEvent::Usage(_) => {}
     }
 }
 
@@ -366,7 +366,7 @@ impl Browser {
     ) {
         // Enter the space: drop the grid overlay back to the active space.
         if self.spaces_open {
-            self.close_spaces(window);
+            self.close_spaces(window, cx);
         }
         // Open a folded chat panel, or the draft is hidden.
         if self.chat_collapsed {

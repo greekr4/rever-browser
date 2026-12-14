@@ -100,6 +100,7 @@ pub(crate) fn shadow(y: f32, blur: f32, color: Rgba) -> BoxShadow {
         offset: point(px(0.0), px(y)),
         blur_radius: px(blur),
         spread_radius: px(0.0),
+        inset: false,
     }
 }
 

@@ -1,0 +1,13 @@
+[package]
+name = "scan-sites"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Local copies of well-known kinds of sites for API Scan: each serves a pattern copy on a fixed loopback port with a hit log and an answer key"
+
+[dependencies]
+base64 = "0.22"
+hmac = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"

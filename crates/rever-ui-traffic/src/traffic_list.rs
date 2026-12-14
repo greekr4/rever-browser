@@ -577,6 +577,7 @@ impl TrafficList {
                 offset: point(px(0.0), px(2.0)),
                 blur_radius: px(12.0),
                 spread_radius: px(0.0),
+                inset: false,
             }])
             // The rows under the bar must not take its clicks.
             .occlude()
@@ -1188,9 +1189,8 @@ mod tests {
             )]
         );
         assert!(t.selected().is_empty());
-        // The bar went away with the selection: pressing where it was sends nothing more.
-        t.click("traffic-ask");
-        assert_eq!(t.events.borrow().len(), 1);
+        // The bar went away with the selection.
+        assert!(t.cx.debug_bounds("traffic-ask").is_none());
     }
 
     #[gpui::test]

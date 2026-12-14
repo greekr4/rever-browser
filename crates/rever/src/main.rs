@@ -39,6 +39,7 @@ mod storage_host;
 mod workflow_agents;
 
 use std::ffi::OsString;
+use std::rc::Rc;
 
 use app::{Browser, Launch};
 use gpui::{
@@ -121,7 +122,7 @@ fn main() {
         ui_shot,
     };
 
-    Application::new()
+    Application::with_platform(Rc::new(gpui_platform_macos::MacPlatform::new(false)))
         .with_assets(shell::Assets)
         .run(move |cx: &mut App| {
             text_input::bind_keys(cx);
@@ -138,6 +139,7 @@ fn main() {
                         MenuItem::action("Hide Rever", shell::shortcuts::Hide),
                         MenuItem::action("Quit Rever", shell::shortcuts::Quit),
                     ],
+                    disabled: false,
                 },
                 Menu {
                     name: "View".into(),
@@ -145,11 +147,12 @@ fn main() {
                         MenuItem::action("Show Bookmarks Bar", shell::shortcuts::ToggleBookmarks),
                         MenuItem::action("Show Memory and FPS", shell::shortcuts::ToggleMemory),
                     ],
+                    disabled: false,
                 },
             ]);
             // There is one window: closing it (the red button) ends the app, and Cmd+Q
             // ends it wherever the focus is, even when nothing has it.
-            cx.on_window_closed(|cx| {
+            cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
                 }
@@ -171,7 +174,7 @@ fn main() {
             } else {
                 Bounds::centered(None, size(px(1440.0), px(900.0)), cx)
             };
-            cx.open_window(
+            let window = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     // Chrome's look: no title bar, the traffic lights sit in the tab strip.
@@ -186,9 +189,13 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| cx.new(|cx| Browser::new(launch, window, cx)),
-            )
-            .expect("could not open the main window");
-            cx.activate(true);
+            );
+            // Since GPUI 0.3 the window opens on the next turn of the run loop.
+            cx.spawn(async move |cx| {
+                window.await.expect("could not open the main window");
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
 }
 

@@ -19,6 +19,7 @@ fn shelf(method: &str, path: &str, desc: &str) -> ShelfEndpoint {
     .collect();
     ShelfEndpoint {
         command: CliCommand {
+            fixed_headers: Default::default(),
             name: format!("{method} {path}"),
             desc: desc.to_owned(),
             method: method.to_owned(),
@@ -34,6 +35,7 @@ fn shelf(method: &str, path: &str, desc: &str) -> ShelfEndpoint {
             body: None,
             session_headers: Vec::new(),
             response_pointers: vec!["id".to_owned()],
+            headers: Record::default(),
             extract: None,
         },
         tag: "api".to_owned(),
@@ -56,6 +58,7 @@ fn row(method: &str, path: &str) -> EndpointRow {
             &format!("Observed {method} 3 time(s)."),
         )),
         summary: None,
+        earlier_session: false,
     }
 }
 
@@ -582,7 +585,9 @@ fn api_report_escapes_names_flags_headers_and_the_attach_command() {
         )
     );
     assert!(
-        html.contains("curl -sS -A &quot;$UA&quot; -X GET &quot;$BASE/api/&lt;b&gt;&amp;&quot;x?")
+        html.contains(
+            "curl -sS -A &quot;$UA&quot; -X GET &quot;$BASE/api/&lt;b&gt;&amp;\\&quot;x?"
+        )
     );
 }
 

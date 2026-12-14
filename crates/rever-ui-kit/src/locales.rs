@@ -645,6 +645,28 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("repeater.restore", "Restore", "복원"),
     ("repeater.send", "Send", "보내기"),
     ("repeater.sending", "Sending…", "보내는 중…"),
+    (
+        "scan.ask.explore",
+        "Explore it with the model? Page content goes to the model and writes are held. Token cap {tokens}.",
+        "Explore it with the model? Page content goes to the model and writes are held. Token cap {tokens}.",
+    ),
+    (
+        "scan.ask.exploreLab",
+        "Explore it with the model? Page content goes to the model and writes go through. Token cap {tokens}.",
+        "Explore it with the model? Page content goes to the model and writes go through. Token cap {tokens}.",
+    ),
+    (
+        "scan.ask.lab",
+        "{host} is marked as a lab target.",
+        "{host} is marked as a lab target.",
+    ),
+    ("scan.ask.no", "watch only", "watch only"),
+    (
+        "scan.ask.public",
+        "{host} is a public site.",
+        "{host} is a public site.",
+    ),
+    ("scan.ask.yes", "explore", "explore"),
     ("scan.bar.label", "Scan", "스캔"),
     ("scan.bar.pages", "pages", "pages"),
     (
@@ -763,12 +785,6 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("scan.panel.copy", "Copy", "복사"),
     ("scan.panel.copyMap", "Copy map", "Copy map"),
     ("scan.panel.endpoints", "endpoints", "엔드포인트"),
-    ("scan.panel.explore", "Explore", "Explore"),
-    (
-        "scan.panel.exploreLocal",
-        "Explore runs on local and lab targets only.",
-        "Explore는 로컬과 lab 대상에서만 켤 수 있습니다.",
-    ),
     ("scan.panel.exportCli", "Export CLI", "Export CLI"),
     ("scan.panel.exportMcp", "Export MCP", "Export MCP"),
     (
@@ -843,7 +859,6 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("scan.risk.caution", "Caution", "Caution"),
     ("scan.risk.danger", "Danger", "Danger"),
-    ("scan.risk.readOnly", "Read only", "Read only"),
     ("scan.risk.safe", "Safe", "Safe"),
     (
         "scan.status.collecting",

@@ -1,0 +1,17 @@
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/device/servo.rs b/device/servo.rs
+--- a/device/servo.rs	2006-07-24 10:21:28
++++ b/device/servo.rs	2026-12-11 10:32:15
+@@ -433,6 +433,13 @@
+             return supports_dark_mode;
+         }
+ 
++        // rever patch: a page that declares no color scheme (`normal`) is drawn light, as
++        // Chrome and Firefox draw it. Given the dark system colors, its text turned light
++        // grey while nothing made its background dark.
++        if !supports_dark_mode {
++            return false;
++        }
++
+         // If either both or none are supported, then use the preferred color scheme
+         // to determine whether the user wants dark mode.
+         return self.color_scheme() == PrefersColorScheme::Dark;

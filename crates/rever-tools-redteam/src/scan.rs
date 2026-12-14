@@ -136,7 +136,7 @@ impl Tool for RedteamStart {
                         "enum": ["redteam", "api"]
                     },
                     "explore": {
-                        "description": "API Scan only: let model workers click, type and submit on each page to reach APIs that fire only on interaction. Honoured only for loopback and lab targets.",
+                        "description": "API Scan only: model workers click, type and submit on each page to reach APIs that fire only on interaction. On by default for loopback and lab targets; false skips it for this scan.",
                         "type": "boolean"
                     }
                 }),

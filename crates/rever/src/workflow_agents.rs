@@ -78,7 +78,7 @@ async fn run_prompt(
         for event in session.agent.drain() {
             match event {
                 AgentEvent::Text(text) => on_update(&answer_chunk(&text)),
-                AgentEvent::ToolCall(..) | AgentEvent::ToolResult(..) => {}
+                AgentEvent::ToolCall(..) | AgentEvent::ToolResult(..) | AgentEvent::Usage(_) => {}
                 AgentEvent::Done => return Ok(()),
                 AgentEvent::Failed(error) => return Err(error),
                 // A workflow runs unattended: there is nobody to ask.

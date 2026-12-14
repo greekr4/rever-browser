@@ -13,7 +13,7 @@ use servo::{
     PermissionFeature, PermissionRequest, PrefValue, RenderingContext, Servo, ServoBuilder,
     ServoDelegate, SoftwareRenderingContext, Theme, UserContentManager, UserScript,
     WebDriverCommandMsg, WebDriverFrameId, WebDriverScriptCommand, WebResourceLoad, WebView,
-    WebViewBuilder, WebViewDelegate,
+    WebViewBuilder, WebViewDelegate, WebViewId,
 };
 use servo_base::generic_channel;
 use servo_base::id::BrowsingContextId;
@@ -80,6 +80,8 @@ fn enable_web_features(prefs: &mut servo::Preferences) {
     // Container queries and multi-column layout, common in modern CSS.
     prefs.layout_css_container_queries_enabled = true;
     prefs.layout_css_columns_enabled = true;
+    // `aspect-ratio` on boxes that are not images: Servo 0.9 ignores it without this.
+    prefs.layout_css_aspect_ratio_enabled = true;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,14 +90,20 @@ pub struct TabId(pub u32);
 /// What happened inside the engine since the last [`Engine::pump`].
 pub enum EngineEvent {
     FrameReady(TabId),
-    /// The page opened a window (`target="_blank"`, `window.open`): it is a new tab.
-    Opened(TabId),
+    /// The page `opener` opened a window (`target="_blank"`, `window.open`): it is a
+    /// new tab.
+    Opened {
+        id: TabId,
+        opener: TabId,
+    },
     /// The page closed itself with `window.close()`.
     Closed(TabId),
     Title(TabId, String),
     /// The page's icon, as RGBA.
     Favicon(TabId, RgbaImage),
     Url(TabId, String),
+    /// The pointer is over something that asks for another cursor ([`Engine::cursor`]).
+    Cursor,
     /// The answer to [`Engine::measure_memory`].
     Memory(MemoryReport),
     Console {
@@ -114,7 +122,7 @@ const MOBILE_USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Ma
 
 /// A desktop identity for the engine's user agent.
 ///
-/// Servo's own UA string names `Servo/0.8.0`, which antibot pages reject on
+/// Servo's own UA string names `Servo/0.9.0`, which antibot pages reject on
 /// sight. A scan can present one of these Chrome UAs instead. Each entry is a
 /// paired set: the UA's platform tokens and `platform` (what real Chrome
 /// reports for `navigator.platform` with that UA) agree with each other, so
@@ -187,7 +195,18 @@ type Controls = Rc<RefCell<Vec<(TabId, EmbedderControl)>>>;
 /// cannot (a contenteditable editing host), and preedit text must not be inserted.
 type ImeControl = Rc<Cell<Option<EmbedderControlId>>>;
 /// Decides each HTTP request before it is sent; dropping the load sends it.
-type LoadHook = Rc<RefCell<Option<Box<dyn FnMut(WebResourceLoad)>>>>;
+/// The app's request hook: the requesting tab's [`webview_key`] (`None` for a load
+/// no tab sent, such as a beacon) and the load.
+type LoadHook = Rc<RefCell<Option<Box<dyn FnMut(Option<u64>, WebResourceLoad)>>>>;
+
+/// A WebView id hashed to a u64: the same fixed-seed hash the network tap stamps
+/// onto captured requests, so a request the app answers itself names its tab too.
+fn webview_key(id: WebViewId) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
+}
 
 struct Delegate {
     tab: TabId,
@@ -212,6 +231,10 @@ impl Delegate {
 impl WebViewDelegate for Delegate {
     fn notify_new_frame_ready(&self, _: WebView) {
         self.push(EngineEvent::FrameReady(self.tab));
+    }
+
+    fn notify_cursor_changed(&self, _: WebView, _: servo::Cursor) {
+        self.push(EngineEvent::Cursor);
     }
 
     fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
@@ -242,6 +265,11 @@ impl WebViewDelegate for Delegate {
                 ime_control: self.ime_control.clone(),
             }))
             .build();
+        // A scan tab's window is the scan's from its first request on: the app hears of
+        // the window only after Servo may have sent that request.
+        if rever_scope::fence::is_scan_tab(webview_key(parent.id())) {
+            rever_scope::fence::add_scan_tab(webview_key(webview.id()));
+        }
         self.opened.borrow_mut().push(Page {
             id,
             webview,
@@ -251,12 +279,15 @@ impl WebViewDelegate for Delegate {
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
-        self.push(EngineEvent::Opened(id));
+        self.push(EngineEvent::Opened {
+            id,
+            opener: self.tab,
+        });
     }
 
-    fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
+    fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
         if let Some(hook) = self.loads.borrow_mut().as_mut() {
-            hook(load);
+            hook(Some(webview_key(webview.id())), load);
         }
     }
 
@@ -329,11 +360,22 @@ impl WebViewDelegate for Delegate {
 /// the app is its only client, anyone else is refused by default.
 type Devtools = Rc<RefCell<Option<(u16, String)>>>;
 
-struct AppDelegate(Devtools);
+struct AppDelegate {
+    devtools: Devtools,
+    loads: LoadHook,
+}
 
 impl ServoDelegate for AppDelegate {
     fn notify_devtools_server_started(&self, port: u16, token: String) {
-        *self.0.borrow_mut() = Some((port, token));
+        *self.devtools.borrow_mut() = Some((port, token));
+    }
+
+    // A load no tab sent (`navigator.sendBeacon`) comes here and not to a tab's
+    // delegate. Unhandled it would go out past every fence.
+    fn load_web_resource(&self, load: WebResourceLoad) {
+        if let Some(hook) = self.loads.borrow_mut().as_mut() {
+            hook(None, load);
+        }
     }
 }
 
@@ -479,7 +521,11 @@ impl Engine {
             .event_loop_waker(Box::new(Waker(wake.clone())))
             .build();
         let devtools = Devtools::default();
-        servo.set_delegate(Rc::new(AppDelegate(devtools.clone())));
+        let loads = LoadHook::default();
+        servo.set_delegate(Rc::new(AppDelegate {
+            devtools: devtools.clone(),
+            loads: loads.clone(),
+        }));
         Self {
             devtools,
             servo,
@@ -489,7 +535,7 @@ impl Engine {
             next_id: Rc::new(Cell::new(1)),
             opened: Rc::default(),
             controls: Rc::default(),
-            loads: Rc::default(),
+            loads,
             notifications: Rc::default(),
             ime_control: Rc::default(),
             desktop_user_agent: servo::prefs::get().user_agent.clone(),
@@ -508,6 +554,21 @@ impl Engine {
         Ok(id)
     }
 
+    /// Open a tab that starts with a copy of the session storage of the tab `source`:
+    /// the whole-tab copy a window that `source` opens gets, made before the page's
+    /// first script runs. Each origin still reads its own area only. Without a page
+    /// in `source` the tab opens as any other.
+    pub fn open_with_session_of(
+        &mut self,
+        url: Url,
+        size: PhysicalSize<u32>,
+        source: TabId,
+    ) -> Result<TabId, String> {
+        let id = self.reserve();
+        self.open_page(id, url, size, Some(source))?;
+        Ok(id)
+    }
+
     /// An id for a tab whose page is opened later with [`Engine::open_as`].
     pub fn reserve(&self) -> TabId {
         let id = TabId(self.next_id.get());
@@ -517,6 +578,16 @@ impl Engine {
 
     /// Open the page of the tab `id`: one that was reserved, or closed to sleep.
     pub fn open_as(&mut self, id: TabId, url: Url, size: PhysicalSize<u32>) -> Result<(), String> {
+        self.open_page(id, url, size, None)
+    }
+
+    fn open_page(
+        &mut self,
+        id: TabId,
+        url: Url,
+        size: PhysicalSize<u32>,
+        session_of: Option<TabId>,
+    ) -> Result<(), String> {
         let context = Rc::new(
             SoftwareRenderingContext::new(size)
                 .map_err(|error| format!("could not create a rendering surface: {error:?}"))?,
@@ -528,7 +599,12 @@ impl Engine {
             rever_inject::visualizer::VISUALIZER_INIT_SCRIPT.to_owned(),
             None,
         )));
-        let webview = WebViewBuilder::new(&self.servo, context.clone())
+        let mut builder = WebViewBuilder::new(&self.servo, context.clone());
+        // Asked of Servo before the page: no script of it runs ahead of the copy.
+        if let Some(source) = session_of.and_then(|tab| self.page(tab)) {
+            builder = builder.clone_session_storage_from(&source.webview);
+        }
+        let webview = builder
             .user_content_manager(scripts.clone())
             .url(url)
             .hidpi_scale_factor(euclid::Scale::new(self.scale))
@@ -562,8 +638,10 @@ impl Engine {
         self.page(id).is_some_and(|page| !page.hidden.get())
     }
 
-    /// Paint the tab, or stop: a page nobody looks at keeps no animations running and
-    /// lets WebRender drop what it drew. Its last frame stays readable.
+    /// Paint the tab, or stop: a page nobody looks at keeps no animations running,
+    /// lets WebRender drop what it drew and gives its surfaces back (54MB measured for
+    /// a tab of 2040x1492 pixels). The page itself stays as it is, at the size it had.
+    /// No frame can be read from it until it is painted again.
     pub fn set_painting(&self, id: TabId, paint: bool) {
         let Some(page) = self.page(id) else {
             return;
@@ -573,9 +651,16 @@ impl Engine {
         }
         page.hidden.set(!paint);
         if paint {
+            page.context.unpark();
             page.webview.show();
         } else {
             page.webview.hide();
+            // The frames the window was given are surfaces too.
+            #[cfg(target_os = "macos")]
+            for surface in page.shown.borrow_mut().drain(..) {
+                page.context.recycle_presented(surface);
+            }
+            page.context.park();
         }
     }
 
@@ -587,11 +672,7 @@ impl Engine {
     /// stamps onto captured requests (same fixed-seed hash of the same
     /// WebViewId), so a tab index resolves to its captured requests.
     pub fn webview_u64(&self, id: TabId) -> Option<u64> {
-        use std::hash::{Hash, Hasher};
-        let wid = self.page(id)?.webview.id();
-        let mut hasher = std::hash::DefaultHasher::new();
-        wid.hash(&mut hasher);
-        Some(hasher.finish())
+        Some(webview_key(self.page(id)?.webview.id()))
     }
 
     fn page(&self, id: TabId) -> Option<&Page> {
@@ -646,8 +727,9 @@ impl Engine {
     }
 
     /// Paint the tab's page and read it back as RGBA.
-    /// Have `hook` decide every HTTP request of every tab before it is sent.
-    pub fn on_resource_load(&self, hook: impl FnMut(WebResourceLoad) + 'static) {
+    /// Have `hook` decide every HTTP request of every tab before it is sent. It gets
+    /// the requesting tab's webview key with each load.
+    pub fn on_resource_load(&self, hook: impl FnMut(Option<u64>, WebResourceLoad) + 'static) {
         *self.loads.borrow_mut() = Some(Box::new(hook));
     }
 
@@ -676,8 +758,13 @@ impl Engine {
         }
     }
 
+    /// The page of a tab that is painted: one that is not has no surface to read.
+    fn painted_page(&self, id: TabId) -> Option<&Page> {
+        self.page(id).filter(|page| !page.hidden.get())
+    }
+
     pub fn frame(&self, id: TabId) -> Option<RgbaImage> {
-        let page = self.page(id)?;
+        let page = self.painted_page(id)?;
         page.webview.paint();
         let size = page.context.size();
         let area =
@@ -692,7 +779,7 @@ impl Engine {
     /// driver convert every pixel and the app convert it back. Those two were the top of
     /// a profile taken while scrolling.
     pub fn frame_bgra(&self, id: TabId) -> Option<RgbaImage> {
-        let page = self.page(id)?;
+        let page = self.painted_page(id)?;
         page.webview.paint();
         let size = page.context.size();
         page.context.make_current().ok()?;
@@ -718,9 +805,11 @@ impl Engine {
     /// reading it back and uploading it again took a third of the main thread on a page
     /// that animates.
     #[cfg(target_os = "macos")]
-    pub fn frame_surface(&self, id: TabId) -> Option<core_video::pixel_buffer::CVPixelBuffer> {
-        use core_foundation::base::TCFType as _;
-        let page = self.page(id)?;
+    pub fn frame_surface(
+        &self,
+        id: TabId,
+    ) -> Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>> {
+        let page = self.painted_page(id)?;
         page.webview.paint();
         page.context.present();
         let surface = page.context.take_presented()?;
@@ -729,11 +818,11 @@ impl Engine {
         // SAFETY: the IOSurface is retained by `native` for the call; the pixel buffer
         // retains it from then on.
         let status = unsafe {
-            core_video::pixel_buffer_io_surface::CVPixelBufferCreateWithIOSurface(
-                std::ptr::null(),
-                objc2_core_foundation::CFRetained::as_ptr(&native.0).as_ptr() as _,
-                std::ptr::null(),
-                &mut buffer,
+            objc2_core_video::CVPixelBufferCreateWithIOSurface(
+                None,
+                &native.0,
+                None,
+                std::ptr::NonNull::from(&mut buffer),
             )
         };
         let mut shown = page.shown.borrow_mut();
@@ -743,11 +832,10 @@ impl Engine {
                 page.context.recycle_presented(old);
             }
         }
-        (status == core_video::r#return::kCVReturnSuccess)
-            // SAFETY: a pixel buffer the call created, owned from here on.
-            .then(|| unsafe {
-                core_video::pixel_buffer::CVPixelBuffer::wrap_under_create_rule(buffer)
-            })
+        let buffer = std::ptr::NonNull::new(buffer)
+            .filter(|_| status == objc2_core_video::kCVReturnSuccess)?;
+        // SAFETY: the call created this pixel buffer. It is owned from here on.
+        Some(unsafe { objc2_core_foundation::CFRetained::from_raw(buffer) })
     }
 
     /// The cookies sent to `url`, HTTP-only ones included.
@@ -1075,6 +1163,443 @@ mod tests {
         assert_eq!(even, [1, 2, 3, 4]);
     }
 
+    /// Pages as the app runs them, but without a window: Servo is pumped and every
+    /// frame it reports is painted. Servo starts once in a process, so one test owns this.
+    struct Headless {
+        engine: Engine,
+        /// The page the frames and the scripts are of: the one opened last.
+        tab: TabId,
+        /// The last frame Servo reported, which is what the window would show.
+        shown: Option<RgbaImage>,
+        cursor_events: usize,
+        // Dropped after the engine, which writes its profile while it shuts down.
+        dir: TempDir,
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Headless {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("rever-engine-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self {
+                engine: Engine::new(|| {}, 1.0, dir.join("profile")),
+                tab: TabId(0),
+                shown: None,
+                cursor_events: 0,
+                dir: TempDir(dir),
+            }
+        }
+
+        fn open(&mut self, html: &str) {
+            let file = self.dir.0.join(format!("page{}.html", self.tab.0));
+            std::fs::write(&file, html).unwrap();
+            let url = Url::from_file_path(&file).unwrap();
+            self.tab = self.engine.open(url, PhysicalSize::new(400, 300)).unwrap();
+            self.shown = None;
+        }
+
+        /// Pump until `done`, for ten seconds at most. True when `done`.
+        fn spin(&mut self, mut done: impl FnMut(&Self) -> bool) -> bool {
+            let started = std::time::Instant::now();
+            while !done(self) {
+                if started.elapsed() > std::time::Duration::from_secs(10) {
+                    return false;
+                }
+                for event in self.engine.pump() {
+                    match event {
+                        EngineEvent::FrameReady(tab) if tab == self.tab => {
+                            self.shown = self.engine.frame(tab);
+                        }
+                        EngineEvent::Cursor => self.cursor_events += 1,
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            true
+        }
+
+        fn evaluate(&mut self, script: &str) -> String {
+            let answer = Rc::new(RefCell::new(None));
+            let slot = answer.clone();
+            self.engine
+                .evaluate(self.tab, script.to_owned(), move |result| {
+                    *slot.borrow_mut() = Some(format!("{result:?}"));
+                });
+            self.spin(|_| answer.borrow().is_some());
+            answer.borrow_mut().take().unwrap_or_default()
+        }
+
+        fn shown_pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+            self.shown.as_ref().map(|image| image.get_pixel(x, y).0)
+        }
+    }
+
+    /// A stylesheet that takes `delay` to arrive, as one from a font service does.
+    fn slow_stylesheet(delay: std::time::Duration) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.read(&mut [0; 4096]);
+                std::thread::sleep(delay);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 7\r\nConnection: close\r\n\r\nbody {}",
+                );
+            }
+        });
+        format!("http://{address}/slow.css")
+    }
+
+    /// One test for every check that needs a running Servo: it starts once in a process.
+    #[test]
+    fn page_cursor_and_entry_animation_reach_the_window() {
+        let mut page = Headless::new();
+        a_tab_opened_with_the_session_of_another_starts_with_its_entries(&mut page);
+        a_tab_that_is_not_painted_keeps_its_page_and_paints_again(&mut page);
+        cursor_none_is_reported(&mut page);
+        animation_behind_a_slow_stylesheet_starts_at_its_first_keyframe(&mut page);
+        a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
+    }
+
+    /// A site on an origin of its own (its port): `/set` and `/set-other` write the
+    /// session storage, and any other path keeps what its first script read there in
+    /// `window.first`.
+    fn session_site() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let body = if request[..read].starts_with(b"GET /set ") {
+                    "<!doctype html><script>sessionStorage.setItem('signin', 'start tab');\
+                    sessionStorage.setItem('blob', 'x'.repeat(400000));\
+                    window.first = 'set';</script>"
+                } else if request[..read].starts_with(b"GET /set-other ") {
+                    "<!doctype html><script>sessionStorage.setItem('signin', 'other origin');\
+                    window.first = 'set other';</script>"
+                } else {
+                    "<!doctype html><script>\
+                    window.first = String(sessionStorage.getItem('signin'));</script>"
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                        Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        format!("http://{address}")
+    }
+
+    /// What the page's first script left in `window.first`.
+    fn first_read(page: &mut Headless) -> String {
+        let mut read = String::new();
+        for _ in 0..200 {
+            read = page.evaluate("window.first");
+            if read.starts_with("Ok(String(") {
+                break;
+            }
+        }
+        read
+    }
+
+    /// The bytes Servo holds as session storage, for all tabs together.
+    fn session_storage_bytes(page: &mut Headless) -> usize {
+        use servo::profile_traits::mem::MemoryReportResult;
+        let answer = Arc::new(Mutex::new(None));
+        let slot = answer.clone();
+        let answered = servo_base::generic_channel::GenericCallback::new(
+            move |result: Result<MemoryReportResult, _>| {
+                let Ok(result) = result else { return };
+                let bytes = result
+                    .results
+                    .into_iter()
+                    .flat_map(|process| process.reports)
+                    .filter(|report| report.path == ["storage", "session"])
+                    .map(|report| report.size)
+                    .sum();
+                *slot.lock().unwrap() = Some(bytes);
+            },
+        )
+        .unwrap();
+        page.engine.servo.create_memory_report(answered);
+        assert!(
+            page.spin(|_| answer.lock().unwrap().is_some()),
+            "no memory report"
+        );
+        answer.lock().unwrap().take().unwrap()
+    }
+
+    /// How often the session check opens two tabs and closes them at once.
+    const SESSION_ROUNDS: usize = 20;
+
+    /// The tab a scan opens: it has the entries of the tab it was given when its first
+    /// script runs, and they are let go when it closes. A tab opened as any other has
+    /// none of them.
+    fn a_tab_opened_with_the_session_of_another_starts_with_its_entries(page: &mut Headless) {
+        const BLOB: usize = 400_000;
+        let site = session_site();
+        let size = PhysicalSize::new(400, 300);
+        let url = |path: &str| Url::parse(&format!("{site}{path}")).unwrap();
+        let start = page.engine.open(url("/set"), size).unwrap();
+        page.tab = start;
+        assert_eq!(first_read(page), r#"Ok(String("set"))"#);
+        // The start tab goes on to another origin and writes the same key there.
+        let other = session_site();
+        let other_url = |path: &str| Url::parse(&format!("{other}{path}")).unwrap();
+        page.engine.load(start, other_url("/set-other"));
+        let moved = (0..200).any(|_| page.evaluate("window.first") == r#"Ok(String("set other"))"#);
+        assert!(moved, "the start tab did not reach the other origin");
+        let alone = session_storage_bytes(page);
+        assert!(alone >= BLOB, "the start tab holds {alone} bytes");
+
+        page.tab = page.engine.open(url("/read"), size).unwrap();
+        assert_eq!(first_read(page), r#"Ok(String("null"))"#, "an ordinary tab");
+        page.engine.close(page.tab);
+
+        page.tab = page
+            .engine
+            .open_with_session_of(url("/read"), size, start)
+            .unwrap();
+        assert_eq!(
+            first_read(page),
+            r#"Ok(String("start tab"))"#,
+            "a tab opened with the start tab's session storage"
+        );
+        let copied = session_storage_bytes(page);
+        assert!(
+            copied >= alone + BLOB,
+            "the copy holds {copied} bytes, the start tab alone {alone}"
+        );
+        page.engine.close(page.tab);
+        // The whole tab was copied, and each origin reads its own area only.
+        page.tab = page
+            .engine
+            .open_with_session_of(other_url("/read"), size, start)
+            .unwrap();
+        assert_eq!(first_read(page), r#"Ok(String("other origin"))"#);
+        // The start tab keeps its own: the copy is not a move.
+        page.engine.close(page.tab);
+        page.tab = start;
+        assert_eq!(
+            page.evaluate("sessionStorage.getItem('signin')"),
+            r#"Ok(String("other origin"))"#
+        );
+        // Opened and closed at once, many times: a close that overtakes the page's load,
+        // a copy taken from a tab that closes the same moment, and a close with no
+        // turn of Servo in between.
+        for round in 0..SESSION_ROUNDS {
+            let tab = page
+                .engine
+                .open_with_session_of(url("/read"), size, start)
+                .unwrap();
+            let child = page
+                .engine
+                .open_with_session_of(url("/read"), size, tab)
+                .unwrap();
+            if round % 2 == 0 {
+                page.engine.pump();
+            }
+            page.engine.close(tab);
+            page.engine.close(child);
+        }
+        let mut left = copied;
+        for _ in 0..50 {
+            left = session_storage_bytes(page);
+            if left < alone + BLOB / 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            left < alone + BLOB / 2,
+            "a closed tab's copy is still held: {left} bytes, the start tab alone {alone}"
+        );
+        page.engine.close(start);
+    }
+
+    /// A scan tab's beacon (sent with no tab), a `MERGE`, a form POST and a WebSocket
+    /// to a public host: the strict fence answers each with a 204 and records it.
+    fn a_beacon_and_a_custom_method_are_held_under_the_strict_fence(page: &mut Headless) {
+        use rever_scope::fence;
+        let _serial = crate::intercept::fence_serial();
+        let notes = Rc::new(RefCell::new(Vec::new()));
+        let noted = notes.clone();
+        page.engine.on_resource_load(crate::intercept::on_load(
+            Arc::default(),
+            crate::intercept::Held::default(),
+            move |patch| noted.borrow_mut().push(patch),
+        ));
+        fence::acquire_strict_fence();
+        // `.test` never resolves: a request the fence let through goes nowhere.
+        page.open(
+            "<!doctype html><form id=f method=post action='http://fence.test/form'>\
+            <input name=a value=1></form><script>\
+            navigator.sendBeacon('http://fence.test/beacon', 'x');\
+            fetch('http://fence.test/merge', { method: 'MERGE' }).catch(function () {});\
+            new WebSocket('ws://fence.test/socket');\
+            document.getElementById('f').submit();</script>",
+        );
+        // Enrolled before Servo runs again, as the app enrols a scan's tab.
+        fence::add_scan_tab(page.engine.webview_u64(page.tab).unwrap());
+        let wanted = [
+            ("http://fence.test/beacon", fence::FenceReason::Mutation),
+            ("http://fence.test/merge", fence::FenceReason::Mutation),
+            ("http://fence.test/form", fence::FenceReason::Mutation),
+            ("http://fence.test/socket", fence::FenceReason::WebSocket),
+        ];
+        let held = |_: &Headless| {
+            let blocks = fence::get_fence_blocks();
+            wanted.iter().all(|(url, reason)| {
+                blocks
+                    .iter()
+                    .any(|block| block.url == *url && block.reason == *reason)
+            })
+        };
+        let all_held = page.spin(held);
+        let blocks = fence::get_fence_blocks();
+        fence::release_strict_fence();
+        page.engine.on_resource_load(|_, _| {});
+        assert!(all_held, "held: {blocks:?}");
+        let beacon_tab = notes
+            .borrow()
+            .iter()
+            .find(|patch| patch.url.as_deref() == Some("http://fence.test/beacon"))
+            .map(|patch| patch.tab_id);
+        assert_eq!(beacon_tab, Some(None), "the beacon is no tab's request");
+    }
+
+    fn cursor_none_is_reported(page: &mut Headless) {
+        page.open(
+            "<!doctype html><body style='margin:0'>\
+            <div style='width:320px;height:120px;background:#3d2f5c;cursor:none'></div>",
+        );
+        // Laid out and painted: a pointer that moves earlier is over nothing yet.
+        let painted = |page: &Headless| page.shown_pixel(100, 30) == Some([61, 47, 92, 255]);
+        assert!(page.spin(painted), "the box was never shown");
+        let point = servo::WebViewPoint::Device(euclid::Point2D::new(100.0, 30.0));
+        let moved = InputEvent::MouseMove(servo::MouseMoveEvent::new(point));
+        page.engine.input(page.tab, moved);
+        assert!(
+            page.spin(|page| page.engine.cursor(page.tab) == servo::Cursor::None),
+            "the page's `cursor: none` did not arrive"
+        );
+        // The box paints nothing new under the pointer: this event is what redraws the
+        // window with the new cursor.
+        assert!(page.cursor_events > 0);
+    }
+
+    fn animation_behind_a_slow_stylesheet_starts_at_its_first_keyframe(page: &mut Headless) {
+        const WHITE: [u8; 4] = [255; 4];
+        const GREEN: [u8; 4] = [31, 111, 58, 255];
+        // Shorter than the animation: without the servo-script patch the first color
+        // shown is the one 0.7s into the animation, which is nearly green.
+        let sheet = slow_stylesheet(std::time::Duration::from_millis(700));
+        page.open(&format!(
+            "<!doctype html><link rel=stylesheet href='{sheet}'><style>\
+            @keyframes to-green {{ from {{ background-color: #9b2c2c; }} to {{ background-color: #1f6f3a; }} }}\
+            #anim {{ width: 320px; height: 60px; background-color: #9b2c2c; animation: to-green 1s forwards; }}\
+            </style><div id=anim></div><script>window.ev = [];\
+            ['animationstart', 'animationend'].forEach(function (name) {{\
+              document.getElementById('anim').addEventListener(name, function () {{ window.ev.push(name); }});\
+            }});</script>"
+        ));
+        let painted = |page: &Headless| page.shown_pixel(100, 30).filter(|color| *color != WHITE);
+        assert!(
+            page.spin(|page| painted(page).is_some()),
+            "the box was never shown"
+        );
+        let [red, green, ..] = painted(page).unwrap();
+        assert!(
+            red > green,
+            "the box was first shown as {:?}: the animation ran before the page was shown",
+            painted(page)
+        );
+        assert!(
+            page.spin(|page| painted(page) == Some(GREEN)),
+            "no last keyframe"
+        );
+        // `forwards`: the last keyframe stays once the animation has ended.
+        let later = std::time::Instant::now();
+        page.spin(|_| later.elapsed().as_millis() > 300);
+        assert_eq!(painted(page), Some(GREEN));
+        assert_eq!(
+            page.evaluate(
+                "getComputedStyle(document.getElementById('anim')).backgroundColor + ' ' + window.ev"
+            ),
+            r#"Ok(String("rgb(31, 111, 58) animationstart,animationend"))"#
+        );
+    }
+
+    fn a_tab_that_is_not_painted_keeps_its_page_and_paints_again(page: &mut Headless) {
+        const PURPLE: [u8; 4] = [61, 47, 92, 255];
+        let viewport = |page: &mut Headless| page.evaluate("innerWidth + 'x' + innerHeight");
+        page.open(
+            "<!doctype html><body style='margin:0'>\
+            <div style='width:100vw;height:100vh;background:#3d2f5c'></div>",
+        );
+        let painted = |page: &Headless| page.shown_pixel(390, 290) == Some(PURPLE);
+        assert!(page.spin(painted), "the box was never shown");
+
+        let parked = |page: &Headless| page.engine.page(page.tab).unwrap().context.parked();
+        page.engine.set_painting(page.tab, false);
+        assert!(parked(page), "the surfaces were not given back");
+        // Nothing to read: the surfaces went back, and reading would make them again.
+        assert!(page.engine.frame(page.tab).is_none());
+        assert!(page.engine.frame_bgra(page.tab).is_none());
+        #[cfg(target_os = "macos")]
+        assert!(page.engine.frame_surface(page.tab).is_none());
+        // The page is alive and as large as it was: only the surfaces shrank.
+        assert_eq!(viewport(page), r#"Ok(String("400x300"))"#);
+
+        // The window is resized while the tab is behind another.
+        page.engine.resize(page.tab, PhysicalSize::new(500, 200));
+        assert_eq!(
+            page.engine.size(page.tab),
+            Some(PhysicalSize::new(500, 200))
+        );
+        let resized = (0..100).any(|_| viewport(page) == r#"Ok(String("500x200"))"#);
+        assert!(
+            resized,
+            "the page did not follow the resize: {}",
+            viewport(page)
+        );
+
+        assert!(
+            parked(page),
+            "a resize made surfaces for a tab nobody looks at"
+        );
+
+        page.shown = None;
+        page.engine.set_painting(page.tab, true);
+        assert!(!parked(page));
+        let painted_again = |page: &Headless| {
+            page.shown.as_ref().is_some_and(|image| {
+                image.dimensions() == (500, 200) && image.get_pixel(490, 190).0 == PURPLE
+            })
+        };
+        assert!(
+            page.spin(painted_again),
+            "no frame of the new size after painting again: {:?}",
+            page.shown.as_ref().map(|image| image.dimensions())
+        );
+    }
+
     #[test]
     fn web_features_are_enabled() {
         let mut p = servo::Preferences::default();
@@ -1095,6 +1620,7 @@ mod tests {
         assert!(p.dom_notification_enabled);
         assert!(p.layout_css_container_queries_enabled);
         assert!(p.layout_css_columns_enabled);
+        assert!(p.layout_css_aspect_ratio_enabled);
     }
 
     #[test]
