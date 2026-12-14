@@ -467,7 +467,7 @@ impl Browser {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.redteam_purpose = purpose;
+                        this.set_scan_purpose(purpose, cx);
                         cx.notify();
                     }))
                     .child(label)

@@ -199,7 +199,12 @@ impl Views {
             this.ask_or_start_redteam(cx)
         })
         .detach();
-        let redteam_pages = cx.new(|cx| TextInput::new("8", cx));
+        let redteam_pages = cx.new(|cx| {
+            TextInput::new(
+                crate::scan::default_pages(crate::scan::ScanPurpose::default()).to_string(),
+                cx,
+            )
+        });
 
         let (store, state) = (stores.traffic.clone(), stores.traffic_state.clone());
         let traffic =

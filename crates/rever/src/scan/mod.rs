@@ -61,12 +61,13 @@ use prompts::{
 /// 2026-11-30 (180 retries in one scan, 11 probe sessions that never got a turn), so it
 /// starts at 4 and gets narrower while that happens, down to [`MIN_PARALLEL`].
 /// `REVER_SCAN_PARALLEL` sets the starting size, to measure one against another.
-static MAX_PARALLEL: LazyLock<usize> = LazyLock::new(|| {
+static MAX_PARALLEL: LazyLock<usize> = LazyLock::new(|| PARALLEL_SET.unwrap_or(4));
+/// The pool size `REVER_SCAN_PARALLEL` sets, when it does.
+static PARALLEL_SET: LazyLock<Option<usize>> = LazyLock::new(|| {
     std::env::var("REVER_SCAN_PARALLEL")
         .ok()
         .and_then(|size| size.parse().ok())
         .filter(|size| (MIN_PARALLEL..=64).contains(size))
-        .unwrap_or(4)
 });
 const MIN_PARALLEL: usize = 2;
 /// How long the pool waits before starting the next worker after the model's API
@@ -105,10 +106,10 @@ const QUIET_CAP: Duration = Duration::from_secs(30);
 const FRONTIER_LINKS: usize = 200;
 /// How long one explore worker may act on its page.
 const EXPLORE_DEADLINE: Duration = Duration::from_secs(3 * 60);
-/// Explore workers at once. Each one paints its tab (about 120MB of GPU memory)
-/// and runs a CLI child next to it. Four passed the API limit in 2026-11-30 but
-/// five pages take two rounds at three or four alike. So three keeps the memory down.
-const EXPLORE_PARALLEL: usize = 3;
+/// Explore workers at once, one per agent tab. Each one paints its tab (about 120MB
+/// of GPU memory) and runs a CLI child next to it. Five is the owner's choice of
+/// 2026-12-14, for the page budget of 16: four rounds at most.
+const EXPLORE_PARALLEL: usize = 5;
 /// Page actions one explore worker may take. Its session ends on the result of the last.
 const EXPLORE_ACTION_CAP: u8 = 12;
 /// Pages of one template an exploring scan starts at most. The rest of the
@@ -123,8 +124,22 @@ const EXPLORE_PAGE_TOKENS: u64 = 600_000;
 const EXPLORE_PAGE_OUTPUT: u64 = 30_000;
 /// Tokens all explore workers of one scan may spend. Past it the scan goes to its report.
 pub(crate) const EXPLORE_SCAN_TOKENS: u64 = 6_000_000;
-/// How long one scan may explore, counted from its first queued page.
-const EXPLORE_SCAN_TIME: Duration = Duration::from_secs(10 * 60);
+/// How long one scan may explore, counted from its first queued page: the four rounds
+/// of [`EXPLORE_DEADLINE`] that 16 pages take at five workers, and a minute for the
+/// start read and the gaps between workers.
+const EXPLORE_SCAN_TIME: Duration = Duration::from_secs(13 * 60);
+/// The page budget a scan starts with when the dialog's field is empty: a Red Team
+/// scan probes each page with a model, an API Scan only explores it.
+const RED_TEAM_PAGES: u32 = 8;
+const API_SCAN_PAGES: u32 = 16;
+
+/// The page budget of a `purpose` scan when the user gives none.
+pub fn default_pages(purpose: ScanPurpose) -> u32 {
+    match purpose {
+        ScanPurpose::RedTeam => RED_TEAM_PAGES,
+        ScanPurpose::ApiScan => API_SCAN_PAGES,
+    }
+}
 /// The longest an API scan reads the target's links before it starts, counted from
 /// when the target's tab opened; also how long the app waits for one read's answer.
 pub(crate) const SCAN_LINKS_WAIT: Duration = Duration::from_secs(10);
@@ -1026,6 +1041,14 @@ impl ScanRun {
     pub fn set_explore(&mut self, on: bool, confirmed: bool) {
         self.explore =
             on && self.purpose == ScanPurpose::ApiScan && may_explore(&self.target, confirmed);
+        // An exploring scan starts with one worker per agent tab, any other at the
+        // probe workers' size, unless `REVER_SCAN_PARALLEL` set one. A rate limit
+        // halves it from there.
+        self.parallel = match *PARALLEL_SET {
+            Some(size) => size,
+            None if self.explore => EXPLORE_PARALLEL,
+            None => *MAX_PARALLEL,
+        };
     }
 
     /// The tools an explore worker of this scan may call: six on a public target,
@@ -2223,6 +2246,19 @@ impl ScanRun {
             ));
         }
         if self.stop && self.phase != Phase::Report {
+            // A scan cut short says how much it left.
+            let unstarted = self
+                .queue
+                .iter()
+                .filter(|job| job.attempts == 0 && job.tokens == 0)
+                .count();
+            if self.explore && unstarted > 0 {
+                self.log(
+                    LineKind::Phase,
+                    format!("{unstarted} page(s) were not started"),
+                    None,
+                );
+            }
             self.end_why = Some(
                 self.stop_why
                     .clone()
@@ -2803,7 +2839,7 @@ impl ScanRun {
         // The target has its tab. The next pages get one each up to the pool's size:
         // a page of a template nobody started on before the sibling of one that has.
         let target = self.target.clone();
-        for _ in 0..EXPLORE_PARALLEL - 1 {
+        for _ in 1..self.agent_slots() {
             let awaiting: Vec<String> = self.awaiting_tab.iter().cloned().collect();
             let other = |job: &Job| job.url != target && !awaiting.contains(&job.url);
             let Some(at) = self.next_page(other) else {
@@ -6236,10 +6272,9 @@ mod api_scan_tests {
             let mut spawned = 0;
             assert_eq!(
                 pump(&mut scan, &mut spawned),
-                vec![
-                    ScanAction::OpenTab(lab_page(1)),
-                    ScanAction::OpenTab(lab_page(2))
-                ]
+                (1..5)
+                    .map(|n| ScanAction::OpenTab(lab_page(n)))
+                    .collect::<Vec<_>>()
             );
         }
 
@@ -6477,12 +6512,14 @@ mod api_scan_tests {
 
         #[test]
         fn tabs_still_opening_count_toward_the_cap() {
-            let mut scan = found_late(&["orders", "users", "billing", "reports", "team"]);
+            let mut scan = found_late(&[
+                "orders", "users", "billing", "reports", "team", "admin", "audit",
+            ]);
             let mut spawned = 0;
-            let opened: Vec<String> = (0..5)
+            let opened: Vec<String> = (0..7)
                 .flat_map(|_| opened(&pump(&mut scan, &mut spawned)))
                 .collect();
-            assert_eq!(opened, [named("users"), named("billing")]);
+            assert_eq!(opened, ["users", "billing", "reports", "team"].map(named));
         }
 
         #[test]
@@ -6533,10 +6570,12 @@ mod api_scan_tests {
         fn a_scan_tab_the_user_closed_is_not_replaced() {
             let mut scan = found_late(&["orders", "users", "billing", "reports", "team", "admin"]);
             let mut spawned = 0;
-            pump(&mut scan, &mut spawned);
-            pump(&mut scan, &mut spawned);
-            scan.tab_opened(&named("users"), Some(1));
-            scan.tab_opened(&named("billing"), Some(2));
+            for _ in 0..4 {
+                pump(&mut scan, &mut spawned);
+            }
+            for (tab, name) in ["users", "billing", "reports", "team"].iter().enumerate() {
+                scan.tab_opened(&named(name), Some(tab + 1));
+            }
             // The user closed tab 0 while it loaded `orders`.
             scan.tab_lost(&named("orders"));
             let after = pump(&mut scan, &mut spawned);
@@ -6579,6 +6618,8 @@ mod api_scan_tests {
         #[test]
         fn a_scan_tab_that_is_gone_takes_no_more_pages() {
             let mut scan = loading_page_two();
+            // A pool of three is full here: no new tab may take the page instead.
+            scan.parallel = 3;
             scan.tab_lost(&lab_page(2));
             let mut spawned = 0;
             let next = pump(&mut scan, &mut spawned);
@@ -6904,6 +6945,8 @@ mod api_scan_tests {
         #[test]
         fn a_page_of_its_own_template_gets_a_tab_before_the_sibling_of_a_started_one() {
             let mut scan = exploring(20);
+            // Three tabs: the target's and two more.
+            scan.parallel = 3;
             let product = |n: usize| format!("{LAB}product/{n}");
             let mut pages: Vec<String> = (1..=5).map(product).collect();
             pages.extend([lab_page(1), lab_page(2), lab_page(3)]);
@@ -6942,6 +6985,8 @@ mod api_scan_tests {
         #[test]
         fn a_template_is_explored_twice_and_its_other_pages_are_folded() {
             let mut scan = exploring(20);
+            // Three tabs: the target's and two more.
+            scan.parallel = 3;
             let product = |n: usize| format!("{LAB}product/{n}");
             let mut pages: Vec<String> = (1..=6).map(product).collect();
             pages.push(lab_page(1));
@@ -7062,13 +7107,13 @@ mod api_scan_tests {
         }
 
         #[test]
-        fn the_pool_holds_three_explore_workers_at_most() {
+        fn the_pool_holds_five_explore_workers_at_most() {
             let mut scan = exploring(8);
             scan.set_links(&serde_json::to_string(&[lab_page(1)]).unwrap());
             let mut spawned = 0;
             pump(&mut scan, &mut spawned);
             scan.queue.clear();
-            for n in 2..5 {
+            for n in 2..7 {
                 scan.pool.push(live_turn(&lab_page(n)));
             }
             scan.queue.push_back(Job::new(lab_page(1)));
@@ -7265,7 +7310,7 @@ mod api_scan_tests {
                 (
                     &json!("apiscan"),
                     &json!("ClaudeCode test-model"),
-                    &json!(3)
+                    &json!(5)
                 )
             );
             assert_eq!(start["budget"]["page_tokens"], EXPLORE_PAGE_TOKENS);
@@ -7524,7 +7569,7 @@ mod api_scan_tests {
         }
 
         #[test]
-        fn the_scan_goes_to_its_report_after_ten_minutes_of_exploring() {
+        fn the_scan_goes_to_its_report_after_its_explore_time() {
             let mut scan = exploring(8);
             scan.set_links(&serde_json::to_string(&[lab_page(1)]).unwrap());
             let mut spawned = 0;
@@ -7533,7 +7578,47 @@ mod api_scan_tests {
             scan.explore_since = Instant::now().checked_sub(EXPLORE_SCAN_TIME);
             pump(&mut scan, &mut spawned);
             assert_eq!((started, &scan.phase), (true, &Phase::Report));
-            assert!(logged(&scan, "Explored for 10 minutes. The scan stopped"));
+            assert!(logged(&scan, "Explored for 13 minutes. The scan stopped"));
+        }
+
+        #[test]
+        fn a_scan_its_explore_time_ends_says_how_many_pages_were_not_started() {
+            let mut scan = exploring(16);
+            scan.set_links(&links(&(1..9).map(lab_page).collect::<Vec<_>>()));
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            let unstarted = scan
+                .queue
+                .iter()
+                .filter(|job| job.attempts == 0 && job.tokens == 0)
+                .count();
+            scan.explore_since = Instant::now().checked_sub(EXPLORE_SCAN_TIME);
+            pump(&mut scan, &mut spawned);
+            assert!(unstarted >= 4, "{unstarted}");
+            assert!(logged(
+                &scan,
+                &format!("{unstarted} page(s) were not started")
+            ));
+        }
+
+        #[test]
+        fn a_scan_that_cannot_explore_goes_back_to_the_probe_pool() {
+            let mut scan = ScanRun::api_scan(LAB, 16);
+            scan.set_explore(true, false);
+            let exploring = scan.agent_slots();
+            scan.set_explore(false, false);
+            assert_eq!((exploring, scan.parallel), (5, *MAX_PARALLEL));
+        }
+
+        #[test]
+        fn an_api_scan_defaults_to_16_pages_and_a_red_team_scan_to_8() {
+            assert_eq!(
+                (
+                    default_pages(ScanPurpose::ApiScan),
+                    default_pages(ScanPurpose::RedTeam)
+                ),
+                (16, 8)
+            );
         }
 
         #[test]
@@ -7606,7 +7691,7 @@ mod api_scan_tests {
         }
 
         #[test]
-        fn a_first_read_of_no_links_then_three_starts_three_tabs_and_workers_together() {
+        fn a_first_read_of_no_links_then_three_starts_four_tabs_and_workers_together() {
             let mut scan = sharing(8);
             let mut spawned = 0;
             scan.start_page_loaded();
@@ -7625,6 +7710,7 @@ mod api_scan_tests {
             pump(&mut scan, &mut spawned);
             let one_tab_open = spawned;
             scan.tab_opened(&named("users"), Some(2));
+            scan.tab_opened(&named("billing"), Some(3));
             pump(&mut scan, &mut spawned);
             assert_eq!(
                 (
@@ -7641,9 +7727,9 @@ mod api_scan_tests {
                     Vec::new(),
                     vec![ScanAction::CollectLinks(0)],
                     0,
-                    vec![named("orders"), named("users")],
+                    vec![named("orders"), named("users"), named("billing")],
                     0,
-                    3
+                    4
                 )
             );
         }
@@ -7886,6 +7972,11 @@ mod api_scan_tests {
             scan.links_collected(0, &links(&[named("orders"), named("users")]));
             pump(&mut scan, &mut spawned);
             assert_eq!(scan.pages_found(), None);
+        }
+
+        #[test]
+        fn an_exploring_scan_starts_with_five_agents() {
+            assert_eq!(sharing(16).agent_slots(), 5);
         }
 
         #[test]
