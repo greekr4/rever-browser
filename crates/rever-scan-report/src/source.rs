@@ -10,7 +10,7 @@ use crate::esc;
 pub(crate) const CSS: &str = r#"
 .src { display:inline-block; padding:0 6px; border-radius:4px; font-size:11.5px; white-space:nowrap; }
 .src.seen { background:#e8f5ec; color:#1d7a3e; }
-.src.static { background:#eef3fd; color:var(--accent); }
+.src.unsent { background:#f1f1f4; color:#5b5b66; border:1px dashed #b9b9c4; }
 .src.commented { background:#fdf3e4; color:#9a5b00; }
 #source h3 { font-size:14px; margin:16px 0 6px; }
 #source { overflow-x:auto; }
@@ -63,8 +63,9 @@ pub(crate) fn section(out: &mut String, found: &SourceFindings) {
     out.push_str(
         "<section id=\"source\">\n<h2>Found in source</h2>\n<p class=\"note\">Read from the \
          page's scripts and its inline scripts without running them. No model was used. \
-         <span class=\"src static\">static</span> marks a call the scan did not see in traffic. \
-         Secrets are masked.</p>\n",
+         These rows are not captured calls and are not in the API map. \
+         <span class=\"src unsent\">not sent</span> marks a call the scan did not send in this \
+         session. Secrets are masked.</p>\n",
     );
     if found.is_empty() {
         out.push_str("<p class=\"note\">The scripts name nothing more.</p>\n</section>\n");
@@ -74,7 +75,7 @@ pub(crate) fn section(out: &mut String, found: &SourceFindings) {
         let (class, label) = match (e.commented, e.seen) {
             (true, _) => ("commented", "commented out"),
             (false, true) => ("seen", "in traffic"),
-            (false, false) => ("static", "static"),
+            (false, false) => ("unsent", "not sent"),
         };
         vec![
             mono(&e.method),
@@ -161,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn section_marks_static_rows_and_escapes_text() {
+    fn section_marks_unsent_rows_and_escapes_text() {
         let found = SourceFindings {
             endpoints: vec![SourceEndpoint {
                 method: "PUT".to_owned(),
@@ -179,7 +180,8 @@ mod tests {
         };
         let mut out = String::new();
         section(&mut out, &found);
-        assert!(out.contains("<span class=\"src static\">static</span></td>"));
+        assert!(out.contains("<span class=\"src unsent\">not sent</span></td>"));
+        assert!(!out.contains(">static<"));
         assert!(out.contains("/api/&lt;profile&gt;"));
         assert!(out.contains("Bear…1a2b (35 chars)"));
         assert!(!out.contains("WebSocket URLs"));

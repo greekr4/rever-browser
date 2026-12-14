@@ -305,9 +305,15 @@ pub(crate) fn api_source(
         .filter_map(|row| Some((row.url.as_str(), row.response_body.as_deref()?)))
         .collect();
     let mut found = scan_sources(&bodies);
-    found
-        .endpoints
-        .retain(|e| e.url.starts_with('/') || on_site(&e.url));
+    // The API map's static rule (#217) holds here too: a font, a bundle or a Next.js
+    // build path named in a script is no API call.
+    found.endpoints.retain(|e| {
+        let path = url_path(&e.url);
+        (e.url.starts_with('/') || on_site(&e.url))
+            && !rever_cli_spec::cli_spec::static_asset(
+                path.split(['?', '#']).next().unwrap_or(path),
+            )
+    });
     for e in &mut found.endpoints {
         e.seen = seen_in(seen, &e.method, &e.url);
         e.url = redact(&e.url);
@@ -515,7 +521,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn api_source_marks_static_calls_and_masks_secrets() {
+    fn api_source_marks_unsent_calls_drops_static_files_and_masks_secrets() {
         use rever_core::traffic::RequestPatch;
         let mut store = TrafficStore::default();
         let script = |id: &str, url: &str, body: &str| RequestPatch {
@@ -540,7 +546,8 @@ mod tests {
             script(
                 "2",
                 "http://127.0.0.1:8120/static/api.js",
-                "fetch('/api/users');\nconst LIVE = 'ws://127.0.0.1:8120/ws/live';",
+                "fetch('/api/users');\nconst LIVE = 'ws://127.0.0.1:8120/ws/live';\n\
+                 fetch('/fonts/a.woff2?v=2');\nfetch('/_next/static/chunks/app.js');",
             ),
             2,
         );
