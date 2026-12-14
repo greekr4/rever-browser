@@ -166,7 +166,7 @@ impl Browser {
             .redteam_pages
             .update(cx, |input, cx| input.set_text(pages.to_string(), cx));
         self.redteam_intensity = intensity;
-        self.redteam_purpose = purpose;
+        self.set_scan_purpose(purpose, cx);
         // start_redteam still explores only a loopback target, or a public or lab one
         // the user said yes to for that scan.
         if let Some(explore) = payload.get("explore").and_then(serde_json::Value::as_bool) {
@@ -251,6 +251,16 @@ impl Browser {
     /// discovery → per-tab workers → probes → report), streaming into the
     /// dialog. Worker turns are their own CLI sessions. A public target is only
     /// watched: exploring it needs the user's answer ([`Self::answer_public_ask`]).
+    /// Pick what the dialog's scan is for. An empty page field shows the page budget
+    /// that kind of scan starts with.
+    pub(crate) fn set_scan_purpose(&mut self, purpose: ScanPurpose, cx: &mut Context<Self>) {
+        self.redteam_purpose = purpose;
+        let pages = crate::scan::default_pages(purpose).to_string();
+        self.views
+            .redteam_pages
+            .update(cx, |input, cx| input.set_placeholder(pages, cx));
+    }
+
     pub fn start_redteam(&mut self, cx: &mut Context<Self>) {
         self.start_scan(false, cx);
     }
@@ -271,7 +281,7 @@ impl Browser {
             .text()
             .trim()
             .parse()
-            .unwrap_or(self.redteam_pages)
+            .unwrap_or(crate::scan::default_pages(self.redteam_purpose))
             .clamp(1, 200);
         self.redteam_pages = pages;
         self.redteam_notice = None;

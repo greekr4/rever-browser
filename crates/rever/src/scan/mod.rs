@@ -61,12 +61,13 @@ use prompts::{
 /// 2026-11-30 (180 retries in one scan, 11 probe sessions that never got a turn), so it
 /// starts at 4 and gets narrower while that happens, down to [`MIN_PARALLEL`].
 /// `REVER_SCAN_PARALLEL` sets the starting size, to measure one against another.
-static MAX_PARALLEL: LazyLock<usize> = LazyLock::new(|| {
+static MAX_PARALLEL: LazyLock<usize> = LazyLock::new(|| PARALLEL_SET.unwrap_or(4));
+/// The pool size `REVER_SCAN_PARALLEL` sets, when it does.
+static PARALLEL_SET: LazyLock<Option<usize>> = LazyLock::new(|| {
     std::env::var("REVER_SCAN_PARALLEL")
         .ok()
         .and_then(|size| size.parse().ok())
         .filter(|size| (MIN_PARALLEL..=64).contains(size))
-        .unwrap_or(4)
 });
 const MIN_PARALLEL: usize = 2;
 /// How long the pool waits before starting the next worker after the model's API
@@ -124,8 +125,21 @@ const EXPLORE_PAGE_OUTPUT: u64 = 30_000;
 /// Tokens all explore workers of one scan may spend. Past it the scan goes to its report.
 pub(crate) const EXPLORE_SCAN_TOKENS: u64 = 6_000_000;
 /// How long one scan may explore, counted from its first queued page: the four rounds
-/// of [`EXPLORE_DEADLINE`] that 16 pages take at five workers.
-const EXPLORE_SCAN_TIME: Duration = Duration::from_secs(12 * 60);
+/// of [`EXPLORE_DEADLINE`] that 16 pages take at five workers, and a minute for the
+/// start read and the gaps between workers.
+const EXPLORE_SCAN_TIME: Duration = Duration::from_secs(13 * 60);
+/// The page budget a scan starts with when the dialog's field is empty: a Red Team
+/// scan probes each page with a model, an API Scan only explores it.
+const RED_TEAM_PAGES: u32 = 8;
+const API_SCAN_PAGES: u32 = 16;
+
+/// The page budget of a `purpose` scan when the user gives none.
+pub fn default_pages(purpose: ScanPurpose) -> u32 {
+    match purpose {
+        ScanPurpose::RedTeam => RED_TEAM_PAGES,
+        ScanPurpose::ApiScan => API_SCAN_PAGES,
+    }
+}
 /// The longest an API scan reads the target's links before it starts, counted from
 /// when the target's tab opened; also how long the app waits for one read's answer.
 pub(crate) const SCAN_LINKS_WAIT: Duration = Duration::from_secs(10);
@@ -1027,11 +1041,14 @@ impl ScanRun {
     pub fn set_explore(&mut self, on: bool, confirmed: bool) {
         self.explore =
             on && self.purpose == ScanPurpose::ApiScan && may_explore(&self.target, confirmed);
-        // The pool starts at the probe workers' size. An exploring scan starts with one
-        // worker per agent tab, and a rate limit halves it from there.
-        if self.explore {
-            self.parallel = self.parallel.max(EXPLORE_PARALLEL);
-        }
+        // An exploring scan starts with one worker per agent tab, any other at the
+        // probe workers' size, unless `REVER_SCAN_PARALLEL` set one. A rate limit
+        // halves it from there.
+        self.parallel = match *PARALLEL_SET {
+            Some(size) => size,
+            None if self.explore => EXPLORE_PARALLEL,
+            None => *MAX_PARALLEL,
+        };
     }
 
     /// The tools an explore worker of this scan may call: six on a public target,
@@ -2229,6 +2246,19 @@ impl ScanRun {
             ));
         }
         if self.stop && self.phase != Phase::Report {
+            // A scan cut short says how much it left.
+            let unstarted = self
+                .queue
+                .iter()
+                .filter(|job| job.attempts == 0 && job.tokens == 0)
+                .count();
+            if self.explore && unstarted > 0 {
+                self.log(
+                    LineKind::Phase,
+                    format!("{unstarted} page(s) were not started"),
+                    None,
+                );
+            }
             self.end_why = Some(
                 self.stop_why
                     .clone()
@@ -7539,7 +7569,7 @@ mod api_scan_tests {
         }
 
         #[test]
-        fn the_scan_goes_to_its_report_after_ten_minutes_of_exploring() {
+        fn the_scan_goes_to_its_report_after_its_explore_time() {
             let mut scan = exploring(8);
             scan.set_links(&serde_json::to_string(&[lab_page(1)]).unwrap());
             let mut spawned = 0;
@@ -7548,7 +7578,47 @@ mod api_scan_tests {
             scan.explore_since = Instant::now().checked_sub(EXPLORE_SCAN_TIME);
             pump(&mut scan, &mut spawned);
             assert_eq!((started, &scan.phase), (true, &Phase::Report));
-            assert!(logged(&scan, "Explored for 12 minutes. The scan stopped"));
+            assert!(logged(&scan, "Explored for 13 minutes. The scan stopped"));
+        }
+
+        #[test]
+        fn a_scan_its_explore_time_ends_says_how_many_pages_were_not_started() {
+            let mut scan = exploring(16);
+            scan.set_links(&links(&(1..9).map(lab_page).collect::<Vec<_>>()));
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            let unstarted = scan
+                .queue
+                .iter()
+                .filter(|job| job.attempts == 0 && job.tokens == 0)
+                .count();
+            scan.explore_since = Instant::now().checked_sub(EXPLORE_SCAN_TIME);
+            pump(&mut scan, &mut spawned);
+            assert!(unstarted >= 4, "{unstarted}");
+            assert!(logged(
+                &scan,
+                &format!("{unstarted} page(s) were not started")
+            ));
+        }
+
+        #[test]
+        fn a_scan_that_cannot_explore_goes_back_to_the_probe_pool() {
+            let mut scan = ScanRun::api_scan(LAB, 16);
+            scan.set_explore(true, false);
+            let exploring = scan.agent_slots();
+            scan.set_explore(false, false);
+            assert_eq!((exploring, scan.parallel), (5, *MAX_PARALLEL));
+        }
+
+        #[test]
+        fn an_api_scan_defaults_to_16_pages_and_a_red_team_scan_to_8() {
+            assert_eq!(
+                (
+                    default_pages(ScanPurpose::ApiScan),
+                    default_pages(ScanPurpose::RedTeam)
+                ),
+                (16, 8)
+            );
         }
 
         #[test]
