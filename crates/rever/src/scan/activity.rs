@@ -380,7 +380,19 @@ fn short_page(page: &str) -> String {
         },
         None => page,
     };
-    TOKEN_SEGMENT.replace_all(path, "/{token}").into_owned()
+    // A readable slug (`/how-to-build-a-rust-engine`) stays: a token mixes digits in.
+    TOKEN_SEGMENT
+        .replace_all(path, |found: &regex::Captures| {
+            let segment = &found[0];
+            let mixed = segment.chars().any(|c| c.is_ascii_digit())
+                && segment.chars().any(|c| c.is_ascii_alphabetic());
+            if mixed {
+                "/{token}".to_owned()
+            } else {
+                segment.to_owned()
+            }
+        })
+        .into_owned()
 }
 
 /// Words that name a secret field in a Korean label. The ASCII split of
@@ -671,6 +683,10 @@ mod tests {
             "/reset/{token}?x=1"
         );
         assert_eq!(short_page("https://b.test/product/12"), "/product/12");
+        assert_eq!(
+            short_page("https://b.test/blog/how-to-build-a-rust-engine"),
+            "/blog/how-to-build-a-rust-engine"
+        );
     }
 
     #[test]
