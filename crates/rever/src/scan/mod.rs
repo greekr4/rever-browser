@@ -3036,7 +3036,10 @@ impl ScanRun {
                 let done = match self.purpose {
                     ScanPurpose::RedTeam => format!("Done: {} finding(s){warnings}", self.findings),
                     ScanPurpose::ApiScan => {
-                        format!("Done: {} endpoint(s){warnings}", self.site_endpoints())
+                        format!(
+                            "Done: {} endpoint(s) seen in this scan{warnings}",
+                            self.site_endpoints()
+                        )
                     }
                 };
                 self.log(LineKind::Phase, done, None);
@@ -5576,6 +5579,17 @@ mod tests {
         assert_eq!(
             finding.and_then(|(_, args)| finding_title(args.as_ref())),
             None
+        );
+    }
+
+    #[test]
+    fn an_api_scan_says_its_count_is_of_this_scan() {
+        let mut scan = ScanRun::api_scan("http://a.test/", 4);
+        scan.phase = Phase::Report;
+        scan.set_report(Ok("# report".to_owned()));
+        assert_eq!(
+            scan.log.last().unwrap().text,
+            "Done: 0 endpoint(s) seen in this scan"
         );
     }
 

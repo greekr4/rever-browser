@@ -58,6 +58,8 @@ pub(crate) struct Item {
     pub(crate) key: Key,
     /// Masked. Names, statuses and the response shape: never a captured value.
     pub(crate) line: String,
+    /// Last seen in an earlier session: the scan did not call it.
+    pub(crate) earlier: bool,
 }
 
 /// The endpoints to summarize, one item each: the endpoints of this scan in report
@@ -73,8 +75,25 @@ pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Ite
         .map(|row| Item {
             key: key(&row.method, &row.path),
             line: line(row, captured),
+            earlier: row.earlier_session,
         })
         .collect()
+}
+
+/// The log line that starts the step. It names how many endpoints are of this scan,
+/// the count its closing line gives, and how many are of an earlier session.
+pub(crate) fn start_line(items: &[Item]) -> String {
+    let earlier = items.iter().filter(|item| item.earlier).count();
+    let now = items.len() - earlier;
+    if earlier == 0 {
+        format!("Summarizing {now} endpoint(s) seen in this scan")
+    } else {
+        format!(
+            "Summarizing {} endpoint(s). {now} were seen in this scan and {earlier} in an \
+             earlier session",
+            items.len()
+        )
+    }
 }
 
 /// `POST /api/cart/{id0} | path: id0 | json body: qty | effect: write | status: 200 |
@@ -721,6 +740,23 @@ mod tests {
                 key("POST", "/api/cart"),
                 key("GET", "/api/me"),
             ]
+        );
+    }
+
+    #[test]
+    fn the_start_line_splits_this_scan_from_an_earlier_session() {
+        let rows = [
+            row("GET", "/api/me", true),
+            row("GET", "/api/cart", false),
+            row("POST", "/api/cart", false),
+        ];
+        assert_eq!(
+            start_line(&items(&rows, &[])),
+            "Summarizing 3 endpoint(s). 2 were seen in this scan and 1 in an earlier session"
+        );
+        assert_eq!(
+            start_line(&items(&rows[1..], &[])),
+            "Summarizing 2 endpoint(s) seen in this scan"
         );
     }
 

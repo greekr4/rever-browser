@@ -11,7 +11,7 @@ use url::{Url, form_urlencoded};
 
 use crate::cli_spec::{
     CapturedCall, CliBody, CliCommand, CliEffect, CliParam, CliParamKind, CompileOptions, Record,
-    compile_cli, path_params, slugify, static_asset, template_of,
+    compile_cli, path_params, slugify, static_asset, stored_effect, template_of,
 };
 
 pub const SHELF_VERSION: u32 = 1;
@@ -331,6 +331,7 @@ impl ShelfSite {
             if static_asset(&command.path) {
                 continue;
             }
+            command.effect = stored_effect(&command.method, &command.path, command.effect);
             let path = template_of(&command.path);
             if path != command.path {
                 command.name = slugify(&command.method, &path);
@@ -1211,5 +1212,28 @@ mod tests {
             .map(|saved| saved.endpoint.as_deref())
             .collect();
         assert_eq!(saved, [None, Some("get-list")]);
+    }
+
+    #[test]
+    fn a_reloaded_get_marked_write_by_a_page_word_is_a_read_again() {
+        let mut shelf = Shelf::default();
+        shelf.ingest(
+            &[
+                call("1", "GET", "https://a.test/portfolio/create"),
+                call("2", "GET", "https://a.test/users/delete"),
+            ],
+            1_000,
+        );
+        let mut site = shelf.sites()[0].clone();
+        for endpoint in &mut site.endpoints {
+            endpoint.command.effect = CliEffect::Write;
+        }
+        let reloaded = Shelf::from_saved(vec![site]);
+        let effects: Vec<CliEffect> = reloaded.sites()[0]
+            .endpoints
+            .iter()
+            .map(|e| e.command.effect)
+            .collect();
+        assert_eq!(effects, [CliEffect::Read, CliEffect::Write]);
     }
 }
