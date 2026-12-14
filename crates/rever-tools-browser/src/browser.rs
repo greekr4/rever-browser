@@ -1801,6 +1801,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_scan_workers_click_and_typing_are_marked_for_the_scan_view() {
+        use crate::action_marks::{ActionMarks, MarkKind};
+        let (_, [one, _], ctx) = background_tabs();
+        let tab = Tab {
+            index: 1,
+            browser: one.clone(),
+        };
+        call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+            .await
+            .unwrap();
+        // No scan shares its pages: nothing is marked.
+        click_ref_in(&ctx, &tab, "r1").await.unwrap();
+        assert!(ctx.state::<ActionMarks>().take().is_empty());
+        start_share(&ctx);
+        click_ref_in(&ctx, &tab, "r1").await.unwrap();
+        type_ref_in(&ctx, &tab, "r1", "hello", false).await.unwrap();
+        let marks = ctx.state::<ActionMarks>().take();
+        let seen: Vec<_> = marks
+            .iter()
+            .map(|mark| {
+                (
+                    mark.tab,
+                    mark.kind,
+                    mark.point.x,
+                    mark.label.as_str(),
+                    mark.typed.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (1, MarkKind::Click, 100.0, "button \"Save\"", None),
+                (1, MarkKind::Type, 100.0, "button \"Save\"", Some("hello")),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_scan_worker_cannot_send_by_enter_or_by_click() {
         for (name, role) in [
             ("Write a message", "textbox"),

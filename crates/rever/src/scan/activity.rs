@@ -219,13 +219,7 @@ impl ActivityLog {
             "browser_click" => on("Click"),
             "browser_type" | "browser_fill" => {
                 let typed = arg("text").and_then(Value::as_str).unwrap_or_default();
-                // A field of no known label may be a password: its text is not shown.
-                let secret = label.as_deref().is_none_or(names_a_secret);
-                let shown = if secret || typed.contains(super::run_log::MASK) {
-                    "•".repeat(typed.chars().count().clamp(4, 12))
-                } else {
-                    typed.to_owned()
-                };
+                let shown = shown_typed(label.as_deref(), typed);
                 let into = target
                     .map(|target| format!(" into {target}"))
                     .unwrap_or_default();
@@ -386,7 +380,19 @@ fn short_page(page: &str) -> String {
         },
         None => page,
     };
-    TOKEN_SEGMENT.replace_all(path, "/{token}").into_owned()
+    // A readable slug (`/how-to-build-a-rust-engine`) stays: a token mixes digits in.
+    TOKEN_SEGMENT
+        .replace_all(path, |found: &regex::Captures| {
+            let segment = &found[0];
+            let mixed = segment.chars().any(|c| c.is_ascii_digit())
+                && segment.chars().any(|c| c.is_ascii_alphabetic());
+            if mixed {
+                "/{token}".to_owned()
+            } else {
+                segment.to_owned()
+            }
+        })
+        .into_owned()
 }
 
 /// Words that name a secret field in a Korean label. The ASCII split of
@@ -451,9 +457,19 @@ fn capitalized(text: &str) -> String {
     }
 }
 
+/// Typed `text` as the scan view may show it: dots when the field's `label` names a
+/// secret, and when it is not known, since the field may be a password.
+pub fn shown_typed(label: Option<&str>, typed: &str) -> String {
+    if label.is_none_or(names_a_secret) || typed.contains(super::run_log::MASK) {
+        "•".repeat(typed.chars().count().clamp(4, 12))
+    } else {
+        typed.to_owned()
+    }
+}
+
 /// `text` as a line may show it: secrets masked as in the log file and the report,
 /// on one line, and cut to [`LINE_CHARS`].
-fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     let scrubbed = crate::scan_report::scrub(&super::run_log::scrub(text));
     let one: String = scrubbed
         .split_whitespace()
@@ -667,6 +683,10 @@ mod tests {
             "/reset/{token}?x=1"
         );
         assert_eq!(short_page("https://b.test/product/12"), "/product/12");
+        assert_eq!(
+            short_page("https://b.test/blog/how-to-build-a-rust-engine"),
+            "/blog/how-to-build-a-rust-engine"
+        );
     }
 
     #[test]

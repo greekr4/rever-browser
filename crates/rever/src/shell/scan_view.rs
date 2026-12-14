@@ -3,18 +3,211 @@
 //! the scan log under it. The page is shown only: no input reaches it from here.
 
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, DragMoveEvent, FontWeight, Pixels, ScrollEvent,
-    canvas, div, point, prelude::*, px, relative, rgb, size, uniform_list,
+    AnyElement, BorderStyle, Bounds, ClickEvent, Context, DragMoveEvent, FontWeight, Hsla, Pixels,
+    ScrollEvent, TextAlign, TextRun, canvas, div, point, prelude::*, px, quad, relative, rgb, size,
+    transparent_black, uniform_list,
 };
+use rever_tools_browser::action_marks::{ActionMark, MarkKind};
 
 use super::redteam::{
     CRT_BG, CRT_DIM, CRT_EDGE, CRT_FG, CRT_GREEN, CRT_HOVER, CRT_INFO, CRT_PANEL, CRT_PANEL_2,
     CRT_VULN, MONO, mmss,
 };
 use crate::app::{Browser, PageFrame};
-use crate::scan::{Activity, ActivityTag, ScanAgent, ScanPurpose, TabStatus, shown_agent};
+use crate::scan::{
+    Activity, ActivityTag, ScanAgent, ScanPurpose, TabStatus, clean_line, shown_agent, shown_typed,
+};
+
+/// How long a mark shows over the live view. The cursor glides to its point first.
+const MARK_LIFE: Duration = Duration::from_millis(1600);
+const GLIDE: Duration = Duration::from_millis(250);
+/// Marks the view keeps at most.
+const MARK_CAP: usize = 16;
+
+/// Where a scan worker acted on its tab, as the scan view marks it over the page.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ScanMark {
+    /// The tab's `browser_tabs` index.
+    pub tab: usize,
+    pub kind: MarkKind,
+    /// The element's box in the page's CSS pixels: left, top, width and height.
+    pub rect: (f32, f32, f32, f32),
+    /// The point acted on, in the page's CSS pixels.
+    pub point: (f32, f32),
+    /// Where the agent's cursor was before, for its glide.
+    pub from: Option<(f32, f32)>,
+    /// The action in plain words, masked and scrubbed.
+    pub caption: String,
+    pub at: Instant,
+}
+
+/// Add the marks the tools `taken` to the `kept` ones: those past their life go, and
+/// the newest [`MARK_CAP`] stay. Typed text shows as dots unless the field has a
+/// name that is no secret.
+pub(crate) fn keep_marks(kept: &mut Vec<ScanMark>, taken: Vec<ActionMark>, now: Instant) {
+    kept.retain(|mark| now.saturating_duration_since(mark.at) < MARK_LIFE);
+    for mark in taken {
+        let from = kept
+            .iter()
+            .rev()
+            .find(|old| old.tab == mark.tab)
+            .map(|old| old.point);
+        let caption = match mark.kind {
+            MarkKind::Click => format!("Click {}", mark.label),
+            MarkKind::Type => {
+                let named = mark.label.contains('"').then_some(mark.label.as_str());
+                let typed = mark.typed.as_deref().unwrap_or_default();
+                format!("Type \"{}\"", shown_typed(named, typed))
+            }
+        };
+        let p = mark.point;
+        kept.push(ScanMark {
+            tab: mark.tab,
+            kind: mark.kind,
+            rect: (p.left as f32, p.top as f32, p.width as f32, p.height as f32),
+            point: (p.x as f32, p.y as f32),
+            from,
+            caption: clean_line(&caption),
+            at: now,
+        });
+    }
+    let over = kept.len().saturating_sub(MARK_CAP);
+    kept.drain(..over);
+}
+
+/// The box `rect` of a page `page` CSS pixels wide and high takes in `area`, the box
+/// the page's picture fills.
+fn page_box(area: Bounds<Pixels>, page: (f32, f32), rect: (f32, f32, f32, f32)) -> Bounds<Pixels> {
+    let sx = f32::from(area.size.width) / page.0.max(1.0);
+    let sy = f32::from(area.size.height) / page.1.max(1.0);
+    Bounds::new(
+        point(
+            area.origin.x + px(rect.0 * sx),
+            area.origin.y + px(rect.1 * sy),
+        ),
+        size(px(rect.2 * sx), px(rect.3 * sy)),
+    )
+}
+
+/// The `marks` of the shown agent over its page of `shape` device pixels at `scale`,
+/// in its `color`: the element's outline, a ring that widens and fades where it
+/// clicked, and for the newest one its cursor, gliding from the last point, with
+/// the action beside the element. Nothing reaches the page.
+fn marks_over(marks: Vec<ScanMark>, shape: (u32, u32), scale: f32, color: u32) -> gpui::Canvas<()> {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            let area = fit_inside(bounds, shape.0, shape.1);
+            let page = (shape.0 as f32 / scale, shape.1 as f32 / scale);
+            let now = Instant::now();
+            let tint = |alpha: f32| Hsla {
+                a: alpha,
+                ..Hsla::from(rgb(color))
+            };
+            let newest = marks.len().saturating_sub(1);
+            let mut alive = false;
+            for (index, mark) in marks.iter().enumerate() {
+                let age = now.saturating_duration_since(mark.at);
+                if age >= MARK_LIFE {
+                    continue;
+                }
+                alive = true;
+                let fade = 1.0 - age.as_secs_f32() / MARK_LIFE.as_secs_f32();
+                let element = page_box(area, page, mark.rect);
+                window.paint_quad(quad(
+                    element,
+                    px(3.0),
+                    transparent_black(),
+                    px(2.0),
+                    tint(fade),
+                    BorderStyle::Solid,
+                ));
+                let at = page_box(area, page, (mark.point.0, mark.point.1, 0.0, 0.0)).origin;
+                if mark.kind == MarkKind::Click {
+                    let r = 6.0 + 16.0 * (1.0 - fade);
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(at.x - px(r), at.y - px(r)),
+                            size(px(2.0 * r), px(2.0 * r)),
+                        ),
+                        px(r),
+                        transparent_black(),
+                        px(2.0),
+                        tint(fade),
+                        BorderStyle::Solid,
+                    ));
+                }
+                if index != newest {
+                    continue;
+                }
+                let glide = (age.as_secs_f32() / GLIDE.as_secs_f32()).min(1.0);
+                let from = mark.from.map_or(at, |from| {
+                    page_box(area, page, (from.0, from.1, 0.0, 0.0)).origin
+                });
+                let cursor = point(
+                    from.x + (at.x - from.x) * glide,
+                    from.y + (at.y - from.y) * glide,
+                );
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(cursor.x - px(6.0), cursor.y - px(6.0)),
+                        size(px(12.0), px(12.0)),
+                    ),
+                    px(6.0),
+                    tint(fade.max(0.4)),
+                    px(2.0),
+                    Hsla::white(),
+                    BorderStyle::Solid,
+                ));
+                let run = TextRun {
+                    len: mark.caption.len(),
+                    font: window.text_style().font(),
+                    color: Hsla::from(rgb(CRT_BG)),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(
+                    mark.caption.clone().into(),
+                    px(11.0),
+                    &[run],
+                    None,
+                );
+                let width = line.width + px(10.0);
+                // Beside the element, or under it when the page has no room on its right.
+                let origin = if element.right() + px(6.0) + width <= area.right() {
+                    point(element.right() + px(6.0), element.origin.y)
+                } else {
+                    point(element.origin.x, element.bottom() + px(4.0))
+                };
+                window.paint_quad(quad(
+                    Bounds::new(origin, size(width, px(16.0))),
+                    px(3.0),
+                    tint(fade.max(0.4)),
+                    px(0.0),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
+                let _ = line.paint(
+                    point(origin.x + px(5.0), origin.y + px(1.0)),
+                    px(14.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            // The marks fade on their own: the view draws again until they are gone.
+            if alive {
+                window.request_animation_frame();
+            }
+        },
+    )
+    .size_full()
+}
 
 /// The activity log's share of the centre's height when the scan view opens.
 pub(crate) const SCAN_LOG_SHARE: f32 = 0.45;
@@ -284,6 +477,19 @@ impl Browser {
             .and_then(|id| self.engine.size(id))
             .map_or((0, 0), |size| (size.width, size.height));
         let live = picture(frame, shape);
+        let marks = agent.map_or_else(Vec::new, |agent| {
+            self.scan_marks
+                .iter()
+                .filter(|mark| mark.tab == agent.tab)
+                .cloned()
+                .collect()
+        });
+        let overlay = marks_over(
+            marks,
+            shape,
+            self.engine.scale(),
+            agent.map_or(CRT_EDGE, |agent| agent_color(agent.number)),
+        );
         let label = match agent {
             Some(agent) if found.is_some() => div()
                 .flex()
@@ -378,7 +584,9 @@ impl Browser {
                     .rounded(px(4.0))
                     .bg(rgb(CRT_PANEL))
                     .overflow_hidden()
-                    .child(live),
+                    .relative()
+                    .child(live)
+                    .child(div().absolute().inset_0().child(overlay)),
             )
             .children(action);
 
@@ -853,6 +1061,88 @@ mod tests {
     fn a_page_of_no_size_takes_the_whole_box() {
         let whole = area(0.0, 0.0, 50.0, 50.0);
         assert_eq!(fit_inside(whole, 0, 0), whole);
+    }
+
+    fn action(tab: usize, kind: MarkKind, label: &str, typed: Option<&str>) -> ActionMark {
+        ActionMark {
+            tab,
+            kind,
+            point: rever_tools_browser::action_marks::RefPoint {
+                x: 100.0,
+                y: 50.0,
+                left: 80.0,
+                top: 40.0,
+                width: 40.0,
+                height: 20.0,
+            },
+            label: label.to_owned(),
+            typed: typed.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_mark_lands_on_its_element_in_the_letterboxed_picture() {
+        // A 1280 by 800 page at scale 2, in a box twice as wide as it is high: the
+        // picture is 800 by 500, 100 from the left.
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1000.0), px(500.0)));
+        let area = fit_inside(bounds, 2560, 1600);
+        let placed = page_box(area, (1280.0, 800.0), (640.0, 400.0, 100.0, 50.0));
+        assert_eq!(
+            placed,
+            Bounds::new(point(px(500.0), px(250.0)), size(px(62.5), px(31.25)))
+        );
+    }
+
+    #[test]
+    fn typed_text_shows_only_into_a_named_field_that_is_no_secret() {
+        let now = Instant::now();
+        let mut marks = Vec::new();
+        keep_marks(
+            &mut marks,
+            vec![
+                action(1, MarkKind::Type, "searchbox \"Search\"", Some("red shoes")),
+                action(1, MarkKind::Type, "textbox \"Password\"", Some("hunter22")),
+                action(1, MarkKind::Type, "textbox \"비밀번호\"", Some("hunter22")),
+                action(1, MarkKind::Type, "textbox", Some("hunter22")),
+                action(1, MarkKind::Click, "button \"Save draft\"", None),
+            ],
+            now,
+        );
+        let captions: Vec<&str> = marks.iter().map(|mark| mark.caption.as_str()).collect();
+        assert_eq!(
+            captions,
+            [
+                "Type \"red shoes\"",
+                "Type \"••••••••\"",
+                "Type \"••••••••\"",
+                "Type \"••••••••\"",
+                "Click button \"Save draft\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn marks_expire_on_their_own_and_the_cursor_glides_from_the_last_point() {
+        let start = Instant::now();
+        let mut marks = Vec::new();
+        keep_marks(
+            &mut marks,
+            vec![action(1, MarkKind::Click, "button", None)],
+            start,
+        );
+        keep_marks(
+            &mut marks,
+            vec![action(1, MarkKind::Click, "link", None)],
+            start,
+        );
+        assert_eq!(marks[1].from, Some((100.0, 50.0)));
+        keep_marks(&mut marks, Vec::new(), start + MARK_LIFE);
+        assert!(marks.is_empty());
+        let many = (0..MARK_CAP + 4)
+            .map(|tab| action(tab, MarkKind::Click, "button", None))
+            .collect();
+        keep_marks(&mut marks, many, start);
+        assert_eq!((marks.len(), marks[0].tab), (MARK_CAP, 4));
     }
 
     #[test]
