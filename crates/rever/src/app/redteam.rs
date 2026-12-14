@@ -300,6 +300,8 @@ impl Browser {
             eprintln!("[scan] dropped {cleared} old finding(s) for this site");
         }
         crate::agent::REDTEAM_SCAN.store(true, Ordering::Relaxed);
+        // A Red Team scan signs in with an account of its own.
+        self.scan_start_tab = None;
         // The scan's worker spaces open in the grid view as they arrive; the
         // wake brings the pump, which opens it where a window is at hand.
         self.scan_spaces_due = true;
@@ -378,6 +380,8 @@ impl Browser {
             self.tool_context
                 .state::<rever_tools_browser::explore_share::ExploreShare>()
                 .start();
+            // GLM reports a response's usage after its tool call.
+            scan.set_usage_after_call(self.redteam_agent == AcpAgentId::Glm);
             // Each worker gets its tools up front. GLM goes without as in Red Team.
             if self.redteam_agent != AcpAgentId::Glm {
                 scan.set_tool_cards(crate::scan::explore_tool_cards(
@@ -394,6 +398,7 @@ impl Browser {
         self.ws_probed.clear();
         self.scan_mcp = None;
         self.scan_export_notice = None;
+        self.scan_start_tab = self.tabs.get(self.active).map(|tab| tab.id);
         self.scan = Some(scan);
         self.run_scan(cx);
     }
@@ -828,6 +833,9 @@ impl Browser {
         // A finished scan lands its report in the report window — after the
         // scan is back in place (open_report_window reads self.scan).
         let finished = was_running && !scan.running();
+        if finished {
+            self.scan_start_tab = None;
+        }
         let finished_with_report = finished && !scan.report.is_empty();
         let finished_with_html = finished && !scan.html.is_empty();
         if !scan.running() {
@@ -857,8 +865,6 @@ impl Browser {
             self.tool_context
                 .state::<rever_tools_browser::explore_share::ExploreShare>()
                 .stop();
-        }
-        if hold.exact_scope() {
             self.public_grace_until = Some(std::time::Instant::now() + PUBLIC_GRACE);
         }
         hold.release(&crate::agent::SCAN_TOOL_ALLOW);
@@ -1295,12 +1301,12 @@ pub(super) fn asks_first(purpose: ScanPurpose, explore: bool, target: &str) -> b
     purpose == ScanPurpose::ApiScan && explore && crate::scan::explore_asks(target)
 }
 
-/// How long agents' page commands keep to scan tabs after a public exploration gave
-/// back its hold. A killed worker's `revb` can still be running, and its next command
+/// How long agents' page commands keep to scan tabs after an exploration gave back
+/// its hold. A killed worker's `revb` can still be running, and its next command
 /// would land on an owner's tab once the scan tabs close.
 pub(super) const PUBLIC_GRACE: Duration = Duration::from_secs(15);
 
-/// Whether agents' page commands keep to scan tabs at `now`: while a public target is
+/// Whether agents' page commands keep to scan tabs at `now`: while a target is
 /// explored (`exploring`), and until `grace_until` after.
 pub(super) fn public_guard(
     exploring: bool,
@@ -1310,7 +1316,14 @@ pub(super) fn public_guard(
     exploring || grace_until.is_some_and(|until| now < until)
 }
 
-/// Why a public exploration refuses an agent's command that acts on `reach`: a page
+/// Whether agents' page commands keep to the tabs of `scan`: while it explores with
+/// model workers, on any host. A loopback or lab host has no fence, and a worker
+/// whose tab index moved would act in the owner's signed in tab there.
+pub(super) fn keeps_to_scan_tabs(scan: &crate::scan::ScanRun) -> bool {
+    scan.running() && scan.explores()
+}
+
+/// Why an exploring scan refuses an agent's command that acts on `reach`: a page
 /// command must name one of the scan's tabs (`scan_tabs`) by its index among `tabs`,
 /// checked when it runs, so a tab that moved is never taken for another.
 pub(super) fn public_refusal(
@@ -1335,9 +1348,10 @@ pub(super) fn public_refusal(
         .map(|index| index.to_string())
         .collect();
     Some(format!(
-        "This scan explores a public site, so a page tool may act only on one of the \
-        scan's own tabs. Pass \"tab\" with the index of your tab from your instructions \
-        (the scan's tabs are now at {}).",
+        "While this scan explores, a page tool may act only on one of the scan's own \
+        tabs. A scan worker passes \"tab\" with the index from its instructions \
+        (the scan's tabs are now at {}). Any other caller waits for the scan to end \
+        and does not retry.",
         own.join(", ")
     ))
 }
@@ -1388,9 +1402,25 @@ fn load_outcome(
     }
 }
 
+/// The tab whose session storage a tab opened by [`bridge::Command::OpenTab`] starts
+/// with: the tab the scan was started from (`start`) for the scan's own tab
+/// (`scan_tab`), and none for a tab anybody else opens.
+pub(super) fn session_source(scan_tab: bool, start: Option<TabId>) -> Option<TabId> {
+    start.filter(|_| scan_tab)
+}
+
 #[cfg(test)]
 mod slot_tests {
     use super::*;
+
+    #[test]
+    fn only_a_scan_tab_starts_with_the_start_tabs_session_storage() {
+        assert_eq!(session_source(true, Some(TabId(3))), Some(TabId(3)));
+        // A tab a tool, a menu or the owner opens while the scan runs.
+        assert_eq!(session_source(false, Some(TabId(3))), None);
+        // A Red Team scan has no start tab.
+        assert_eq!(session_source(true, None), None);
+    }
 
     #[test]
     fn a_public_worker_command_acts_only_on_a_scan_tab() {
@@ -1419,6 +1449,31 @@ mod slot_tests {
             public_refusal(Reach::Index(Some(0)), &moved, 1, &scan),
             None
         );
+    }
+
+    /// A worker is told its tab by index. When the owner closes a tab before the
+    /// scan's, the last worker's index is past the end, which the app would take for
+    /// the owner's active tab: on a loopback or lab host too it is refused.
+    #[test]
+    fn a_loopback_exploration_refuses_an_index_past_the_last_tab() {
+        use bridge::Reach;
+        let mut scan = crate::scan::ScanRun::api_scan("http://127.0.0.1:8205/", 5);
+        scan.set_explore(true, false);
+        assert!(scan.explores() && !scan.holds_fence());
+        assert!(keeps_to_scan_tabs(&scan));
+        // The owner's tab 10 is shown. The scan's tab 11 was at index 2 and is at 1.
+        let (tabs, own) = ([TabId(10), TabId(11)], [TabId(11)]);
+        let error = public_refusal(Reach::Index(Some(2)), &tabs, 0, &own).unwrap_or_default();
+        assert!(error.contains("now at 1"), "{error}");
+        assert!(!error.contains("public"), "{error}");
+        // A caller that is no worker is not sent to a scan tab.
+        assert!(error.contains("waits for the scan to end"), "{error}");
+        // The worker in its own tab goes on exploring.
+        assert_eq!(public_refusal(Reach::Index(Some(1)), &tabs, 0, &own), None);
+        assert_eq!(public_refusal(Reach::Free, &tabs, 0, &own), None);
+        // A scan with no workers holds nobody.
+        let sweep = crate::scan::ScanRun::api_scan("http://127.0.0.1:8205/", 5);
+        assert!(!keeps_to_scan_tabs(&sweep));
     }
 
     #[test]

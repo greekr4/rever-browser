@@ -3,8 +3,10 @@
 //! ends. While it is stopped every tool behaves as it did before the ledger.
 //!
 //! A worker is named by its tab, and only the tabs the scan names
-//! ([`ExploreShare::add_worker`]) are claimed and marked: a chat or an outside agent
-//! driving another tab meanwhile goes ahead as before. Each worker's last snapshot
+//! ([`ExploreShare::add_worker`]) are claimed and marked. While the ledger runs
+//! those tabs are also the only ones a click, a typed text, a select or a
+//! navigation may act on, whoever calls: any other caller waits for the scan to
+//! end. Each worker's last snapshot
 //! says which page its refs belong to, so a claim made with a ref lands on the page
 //! that ref came from, and stays there when the press leads elsewhere.
 
@@ -118,6 +120,12 @@ impl ExploreShare {
 
     pub fn active(&self) -> bool {
         self.lock().is_some()
+    }
+
+    pub(crate) fn is_worker(&self, tab: Worker) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|share| share.workers.contains(&tab))
     }
 
     /// The tab is one of the scan's. Nothing while stopped.

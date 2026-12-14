@@ -1,0 +1,155 @@
+body {
+  margin: 0;
+  font: 15px/1.5 system-ui, sans-serif;
+  color: #1d1d1f;
+}
+
+.top {
+  align-items: center;
+  border-bottom: 1px solid #d2d2d7;
+  display: flex;
+  gap: 24px;
+  padding: 12px 24px;
+}
+
+.brand {
+  color: inherit;
+  font-size: 22px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.top nav {
+  margin-left: auto;
+}
+
+.top nav a {
+  color: #06c;
+}
+
+main {
+  padding: 16px 24px 48px;
+}
+
+.bar {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+button {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font: inherit;
+  padding: 6px 12px;
+}
+
+button.primary {
+  background: #06c;
+  border-color: #06c;
+  color: #fff;
+}
+
+button.danger {
+  background: #c00;
+  border-color: #c00;
+  color: #fff;
+}
+
+.mail {
+  display: grid;
+  gap: 24px;
+  grid-template-columns: 1fr 1.4fr;
+}
+
+.thread {
+  border-bottom: 1px solid #e8e8ed;
+  display: grid;
+  gap: 2px 8px;
+  grid-template-columns: auto auto 1fr;
+  padding: 8px 0;
+}
+
+.thread b,
+.thread .subject,
+.thread .preview {
+  grid-column: 3;
+}
+
+.thread.unread .subject {
+  font-weight: 700;
+}
+
+.thread .preview,
+.note {
+  color: #6e6e73;
+}
+
+.letters {
+  list-style: none;
+  margin: 16px 0;
+  padding: 0;
+}
+
+.letters li {
+  background: #f5f5f7;
+  border-radius: 8px;
+  margin-bottom: 8px;
+  padding: 8px 14px;
+}
+
+.letters li.mine {
+  background: #d9ecff;
+}
+
+.more {
+  display: block;
+  margin: 12px 0;
+}
+
+.write label {
+  display: block;
+  margin: 10px 0;
+}
+
+.write input,
+.write select,
+.write textarea {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font: inherit;
+  margin-left: 8px;
+  padding: 6px;
+  vertical-align: top;
+}
+
+.write textarea {
+  min-height: 110px;
+  width: 60%;
+}
+
+.panel {
+  border: 1px solid #d2d2d7;
+  border-radius: 8px;
+  margin: 24px auto;
+  max-width: 420px;
+  padding: 8px 16px 16px;
+}
+
+.panel label {
+  display: block;
+  margin: 12px 0;
+}
+
+.panel input {
+  border: 1px solid #86868b;
+  border-radius: 6px;
+  font: inherit;
+  margin-left: 8px;
+  padding: 6px;
+}
+
+.hint {
+  color: #6e6e73;
+}

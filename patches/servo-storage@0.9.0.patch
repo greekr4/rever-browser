@@ -1,0 +1,15 @@
+diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/webstorage/mod.rs b/webstorage/mod.rs
+--- a/webstorage/mod.rs	2026-12-13 05:34:20
++++ b/webstorage/mod.rs	2026-12-13 05:34:20
+@@ -278,6 +278,11 @@
+                     self.clone(src_webview_id, dest_webview_id);
+                     let _ = sender.send(());
+                 },
++                // rever patch: Servo 0.9 keeps the session storage of a closed webview
++                // until it exits.
++                WebStorageThreadMsg::CloseWebView(webview_id) => {
++                    self.session_data.remove(&webview_id);
++                },
+                 WebStorageThreadMsg::ListOrigins(sender, storage_type) => {
+                     let _ = sender.send(self.origin_descriptors(storage_type));
+                 },
