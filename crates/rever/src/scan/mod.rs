@@ -208,10 +208,10 @@ pub(crate) const LAB_OFF_LOOPBACK: &str = "https://shop.lab-asks-first.test/";
 
 /// A test hook: the agent and model a scan's sessions run on when `value` names
 /// them, as `REVER_TEST_SCAN_MODEL` does for a test instance that a harness starts
-/// and no one clicks (`scan-bench api`). A `glm` model is GLM through the Claude CLI
-/// and anything else is that model of the Claude CLI, as the dialog's model chip picks
-/// them. `None`, for nothing named, leaves the app's default: a user's app never sets
-/// the variable.
+/// and no one clicks (`scan-bench api`). A `glm` model is GLM through the Claude CLI.
+/// A `gpt-` or `codex` model is Codex, for which the bench supplies a Codex adapter
+/// as the CLI. Other names stay with the Claude CLI. Nothing named leaves the app's
+/// default.
 pub fn test_scan_model_named(
     value: Option<&str>,
 ) -> Option<(rever_ui_state::constants::AcpAgentId, String)> {
@@ -219,6 +219,9 @@ pub fn test_scan_model_named(
     let model = value?.trim();
     if model.is_empty() {
         return None;
+    }
+    if model.starts_with("gpt-") || model.starts_with("codex") {
+        return Some((AcpAgentId::Codex, model.to_owned()));
     }
     // `glm` alone is GLM at its own default, which the picker calls `default`.
     let glm = model.starts_with("glm");
@@ -237,7 +240,7 @@ pub fn test_scan_model_named(
 
 /// Whether this build reads test hooks: a debug build, or one built with
 /// `--features test-hooks` for a harness. A release build a user runs reads none.
-const TEST_HOOKS: bool = cfg!(any(debug_assertions, feature = "test-hooks"));
+pub(crate) const TEST_HOOKS: bool = cfg!(any(debug_assertions, feature = "test-hooks"));
 
 /// [`test_scan_model_named`] when the build reads test hooks (`hooks`), else `None`.
 fn test_scan_model_gated(
@@ -256,10 +259,35 @@ fn test_scan_model_gated(
 /// It names the default agent and model of the scan dialog and nothing else: no
 /// fence and no cap reads it.
 pub fn test_scan_model_from_env() -> Option<(rever_ui_state::constants::AcpAgentId, String)> {
-    test_scan_model_gated(
+    let selected = test_scan_model_gated(
         TEST_HOOKS,
         std::env::var("REVER_TEST_SCAN_MODEL").ok().as_deref(),
-    )
+    );
+    if std::env::var_os("REVER_CLAUDE_CLI").is_some()
+        && let Some(line) = test_hook_line(
+            selected.as_ref(),
+            std::env::var("REVER_TEST_SCAN_MODEL").ok().as_deref(),
+        )
+    {
+        eprintln!("{line}");
+    }
+    selected
+}
+
+/// The line a harness waits for on stderr before it starts a scan: the hook is on,
+/// and the scan's workers run the model `asked` on GLM or Codex. `None` for another
+/// agent or no hook, so a harness that sees no line starts no scan.
+fn test_hook_line(
+    selected: Option<&(rever_ui_state::constants::AcpAgentId, String)>,
+    asked: Option<&str>,
+) -> Option<String> {
+    use rever_ui_state::constants::AcpAgentId;
+    let agent = match selected? {
+        (AcpAgentId::Glm, _) => "Glm",
+        (AcpAgentId::Codex, _) => "Codex",
+        _ => return None,
+    };
+    Some(format!("[scan-bench] {agent} {}", asked?.trim()))
 }
 
 /// What a scan is for. Both share the dialog, the phase machine and the tabs.
@@ -2991,6 +3019,9 @@ mod tests {
             named("claude-sonnet-5-5"),
             Some((AcpAgentId::ClaudeCode, "claude-sonnet-5-5".to_owned()))
         );
+        for codex in ["gpt-6.3-astra", "gpt-7", "codex-mini"] {
+            assert_eq!(named(codex), Some((AcpAgentId::Codex, codex.to_owned())));
+        }
         // `glm` alone is GLM at its own default, as the picker's `default` is.
         assert_eq!(
             named("  glm  "),
@@ -3000,6 +3031,31 @@ mod tests {
         for value in [None, Some(""), Some("  ")] {
             assert_eq!(test_scan_model_named(value), None, "{value:?}");
         }
+    }
+
+    #[test]
+    fn the_hook_line_names_glm_and_codex_with_the_model_asked_for() {
+        let line = |value: &str| {
+            test_hook_line(
+                test_scan_model_gated(true, Some(value)).as_ref(),
+                Some(value),
+            )
+        };
+        assert_eq!(line(" glm ").as_deref(), Some("[scan-bench] Glm glm"));
+        assert_eq!(
+            line("glm-5.4[1m]").as_deref(),
+            Some("[scan-bench] Glm glm-5.4[1m]")
+        );
+        assert_eq!(line("gpt-7").as_deref(), Some("[scan-bench] Codex gpt-7"));
+        // The Claude CLI default and a build without hooks confirm nothing.
+        assert_eq!(line("claude-sonnet-5-5"), None);
+        assert_eq!(
+            test_hook_line(
+                test_scan_model_gated(false, Some("glm")).as_ref(),
+                Some("glm")
+            ),
+            None
+        );
     }
 
     #[test]
