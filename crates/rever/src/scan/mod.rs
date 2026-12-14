@@ -126,10 +126,15 @@ const EXPLORE_PAGE_OUTPUT: u64 = 30_000;
 pub(crate) const EXPLORE_SCAN_TOKENS: u64 = 6_000_000;
 /// How long one scan may explore, counted from its first queued page.
 const EXPLORE_SCAN_TIME: Duration = Duration::from_secs(10 * 60);
-/// No new explore worker starts and no new scan tab opens while the app's memory
-/// footprint is above this.
-/// Measured on one tab of a debug build; tunable (the owner may change it).
-const EXPLORE_MEMORY_FOOTPRINT_CAP_MB: u64 = 2_500;
+/// The longest an API scan reads the target's links before it starts, counted from
+/// when the target's tab opened; also how long the app waits for one read's answer.
+pub(crate) const SCAN_LINKS_WAIT: Duration = Duration::from_secs(10);
+/// Same-site pages besides the target that end the start reads at once.
+const START_PAGES: usize = 2;
+/// The start reads end when the page's links stayed the same this long.
+const START_SETTLE: Duration = Duration::from_secs(3);
+/// The wait between two start reads.
+const START_READ_AGAIN: Duration = Duration::from_millis(500);
 /// The only tools an explore worker may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
 pub const EXPLORE_TOOLS: &[&str] = &[
     "browser_snapshot",
@@ -654,7 +659,7 @@ impl Turn {
         }
         let secs = self.limit.map_or(0, |limit| limit.as_secs());
         self.session = None;
-        self.failed = Some(format!("{secs}초 시간 상한 — 워커를 중단했다"));
+        self.failed = Some(format!("The worker was stopped at its {secs}s time cap"));
         self.stopped = true;
         self.done = true;
         Some(secs)
@@ -706,6 +711,38 @@ pub enum ScanAction {
     /// and report it with [`ScanRun::tab_opened`]. An exploring scan reuses its tabs
     /// instead of opening one per page.
     LoadInTab(usize, String),
+}
+
+/// The API scan's reads of the target's links before any worker starts.
+#[derive(Debug)]
+struct StartReads {
+    /// When the target's tab opened: [`SCAN_LINKS_WAIT`] counts from here.
+    opened: Instant,
+    /// The app said the target page finished loading.
+    loaded: bool,
+    /// Reads answered so far.
+    count: u32,
+    /// No read is asked for before this.
+    next: Instant,
+    /// The most pages one read gave.
+    best: Vec<String>,
+    /// The pages of the last read, and since when the reads gave them.
+    last: Option<Vec<String>>,
+    same_since: Instant,
+}
+
+impl StartReads {
+    fn new(at: Instant) -> Self {
+        Self {
+            opened: at,
+            loaded: false,
+            count: 0,
+            next: at,
+            best: Vec::new(),
+            last: None,
+            same_since: at,
+        }
+    }
 }
 
 pub struct ScanRun {
@@ -777,6 +814,11 @@ pub struct ScanRun {
     links_asked: bool,
     /// The API scan has its pages: the next pump opens their tabs.
     links_set: bool,
+    /// The reads of the target's links before the pages are known.
+    start_reads: Option<StartReads>,
+    /// When an exploring scan opened the tabs of its first workers: the pool waits
+    /// for them, up to [`SCAN_LINKS_WAIT`].
+    start_together: Option<Instant>,
     /// When the API scan's tabs count as done.
     quiet: Option<Quiet>,
     /// The API scan explores its first pages with model workers ([`can_explore`]).
@@ -789,10 +831,6 @@ pub struct ScanRun {
     stop_why: Option<String>,
     /// A lab scan logged once that the model gives no token count.
     uncounted_noted: bool,
-    /// The app's memory footprint in bytes ([`crate::memory::footprint`]; a test sets its own).
-    footprint: fn() -> Option<u64>,
-    /// The pool is holding new explore workers back for memory, logged once per stretch.
-    memory_held: bool,
     /// The scan's JSONL log under `scan-logs/`, once the app opened it.
     run_log: Option<run_log::RunLog>,
     /// Workers and phase turns started so far: the last one's number in the log.
@@ -887,14 +925,14 @@ impl ScanRun {
             stop: false,
             links_asked: false,
             links_set: false,
+            start_reads: None,
+            start_together: None,
             quiet: None,
             explore: false,
             explore_tokens: 0,
             explore_since: None,
             stop_why: None,
             uncounted_noted: false,
-            footprint: crate::memory::footprint,
-            memory_held: false,
             run_log: None,
             workers_started: 0,
             tokens_total: 0,
@@ -981,21 +1019,114 @@ impl ScanRun {
     /// The API scan's pages, as the app read the target's links: a JSON array of URLs
     /// somewhere in `text`. The target comes first and keeps its tab. Pages of other
     /// sites and files are left out, and at most `pages` are kept. Text with no
-    /// array leaves the target alone.
-    pub fn set_links(&mut self, text: &str) {
+    /// array leaves the target alone. Tests set the pages with it in one go; the app's
+    /// reads go through [`ScanRun::links_collected`].
+    #[cfg(test)]
+    fn set_links(&mut self, text: &str) {
         if self.phase != Phase::ApiDiscover || self.links_set {
             return;
         }
+        let pages = self.start_pages(text);
+        self.take_start_pages(pages);
+    }
+
+    /// The same-site pages besides the target in one read of the target's links.
+    fn start_pages(&self, text: &str) -> Vec<String> {
         let site = scope_key(&self.target).unwrap_or_default();
+        parse_links(text, &site, self.pages as usize + 1)
+            .into_iter()
+            .filter(|link| page_key(link) != page_key(&self.target))
+            .collect()
+    }
+
+    /// The scan's pages are the target and `pages`, cut to the page budget.
+    fn take_start_pages(&mut self, pages: Vec<String>) {
         let mut links = vec![self.target.clone()];
-        links.extend(
-            parse_links(text, &site, self.pages as usize + 1)
-                .into_iter()
-                .filter(|link| page_key(link) != page_key(&self.target)),
-        );
+        links.extend(pages);
         links.truncate((self.pages as usize).max(1));
         self.links = links;
         self.links_set = true;
+    }
+
+    /// One read of the target's links before any worker starts. A page that shows
+    /// fewer than [`START_PAGES`] other pages is read again after a short wait, until
+    /// its links stayed the same for [`START_SETTLE`] or [`SCAN_LINKS_WAIT`] passed
+    /// since its tab opened. Then the read that gave the most pages is taken.
+    fn start_read(&mut self, text: &str) {
+        if self.links_set {
+            return;
+        }
+        self.links_asked = false;
+        let pages = self.start_pages(text);
+        let now = Instant::now();
+        let reads = self.start_reads.get_or_insert_with(|| StartReads::new(now));
+        reads.count += 1;
+        if reads.last.as_ref() != Some(&pages) {
+            reads.last = Some(pages.clone());
+            reads.same_since = now;
+        }
+        if pages.len() > reads.best.len() {
+            reads.best = pages.clone();
+        }
+        let waited = now.saturating_duration_since(reads.opened);
+        let done = pages.len() >= START_PAGES
+            || waited >= SCAN_LINKS_WAIT
+            || now.saturating_duration_since(reads.same_since) >= START_SETTLE;
+        reads.next = now + START_READ_AGAIN;
+        let (count, loaded) = (reads.count, reads.loaded);
+        let best = done.then(|| std::mem::take(&mut reads.best));
+        self.record(
+            "start_links",
+            json!({
+                "read": count,
+                "links": pages.len(),
+                "loaded": loaded,
+                "secs": waited.as_secs_f64(),
+                "done": done,
+            }),
+        );
+        self.trace(format!("start read {count}: {} link(s)", pages.len()));
+        if let Some(best) = best {
+            self.take_start_pages(best);
+        }
+    }
+
+    /// The app saw the target page finish loading: the start reads may begin.
+    pub fn start_page_loaded(&mut self) {
+        if let Some(reads) = self.start_reads.as_mut() {
+            reads.loaded = true;
+        }
+    }
+
+    /// The target's tab while the scan waits for its page to load, so the app can
+    /// tell it when the page did ([`ScanRun::start_page_loaded`]).
+    pub fn start_tab_unloaded(&self) -> Option<usize> {
+        if self.phase != Phase::ApiDiscover || self.links_set {
+            return None;
+        }
+        self.start_reads.as_ref().filter(|reads| !reads.loaded)?;
+        self.tab_of.get(&self.target).copied()
+    }
+
+    /// Whether the scan drives its tab at `slot` even with no worker on it: the
+    /// target's tab while its links are read, and an exploring scan's tabs between two
+    /// workers and while their links are read. The app paints them, so Servo does not
+    /// throttle their timers. A Red Team scan's page tabs are not counted: it opens
+    /// one per page.
+    pub fn drives_slot(&self, slot: usize) -> bool {
+        if !self.running() {
+            return false;
+        }
+        if self.phase == Phase::ApiDiscover {
+            return self.tab_of.get(&self.target) == Some(&slot);
+        }
+        self.explore && self.slots.contains(&slot)
+    }
+
+    /// Whether the app reads the target's links before any worker starts: each read
+    /// goes at once, with no wait for the page to settle.
+    pub fn reads_start_links(&self) -> bool {
+        self.phase == Phase::ApiDiscover
     }
 
     /// The links the app read from the page in `tab` ([`ScanAction::CollectLinks`]).
@@ -1004,7 +1135,7 @@ impl ScanRun {
     /// page shape once ([`shape_of`]), up to `pages` in all. The tab is free then.
     pub fn links_collected(&mut self, tab: usize, text: &str) {
         if self.phase == Phase::ApiDiscover {
-            self.set_links(text);
+            self.start_read(text);
             return;
         }
         if !self.collecting.remove(&tab) || self.stop {
@@ -1261,12 +1392,12 @@ impl ScanRun {
     /// Open one more scan tab for the next waiting page while the scan holds fewer
     /// than it may: pages found after the first link read otherwise wait for the
     /// tabs it opened at the start. Tabs still opening and tabs the user closed
-    /// count, a rate limit lowers the cap, and a full memory holds it. After one
-    /// tab failed to open, no more are grown.
+    /// count, and a rate limit lowers the cap. After one tab failed to open, no more
+    /// are grown.
     fn grow_slots(&mut self) {
         let cap = self.parallel.min(EXPLORE_PARALLEL);
         let held = self.slots.len() + self.awaiting_tab.len() + self.retired_slots;
-        if self.stop || self.open_failed || held >= cap || self.memory_full() {
+        if self.stop || self.open_failed || held >= cap {
             return;
         }
         let Some(at) = self.next_page(self.without_a_tab()) else {
@@ -1371,7 +1502,7 @@ impl ScanRun {
         );
         let turn = &mut self.pool[at];
         turn.session = None;
-        turn.failed = Some("사용자가 워커를 중단했다".to_owned());
+        turn.failed = Some("The user stopped the worker".to_owned());
         turn.stopped = true;
         turn.done = true;
         true
@@ -1385,6 +1516,9 @@ impl ScanRun {
             Some(tab) => {
                 self.tab_of.insert(url.to_owned(), tab);
                 self.loading.remove(&tab);
+                if self.phase == Phase::ApiDiscover && url == self.target {
+                    self.start_reads = Some(StartReads::new(Instant::now()));
+                }
                 if self.explore && !self.slots.contains(&tab) && self.slots.len() < EXPLORE_PARALLEL
                 {
                     self.slots.push(tab);
@@ -1566,10 +1700,7 @@ impl ScanRun {
         );
         self.log(
             LineKind::Error,
-            format!(
-                "{}: {detail}",
-                Lang::detect().t("scan.log.toolsUnavailable")
-            ),
+            format!("{}: {detail}", Lang::En.t("scan.log.toolsUnavailable")),
             tab,
         );
     }
@@ -1847,26 +1978,6 @@ impl ScanRun {
         }
     }
 
-    /// Whether the app's footprint is above [`EXPLORE_MEMORY_FOOTPRINT_CAP_MB`]. The
-    /// workers already running go on. An unknown footprint does not hold anything.
-    fn memory_full(&mut self) -> bool {
-        let full = (self.footprint)()
-            .is_some_and(|bytes| bytes > EXPLORE_MEMORY_FOOTPRINT_CAP_MB * 1024 * 1024);
-        if full && !self.memory_held {
-            self.record("cut", json!({ "worker": null, "reason": "memory_gate" }));
-            self.log(
-                LineKind::Phase,
-                format!(
-                    "Memory above {}MB. No new explore worker or tab until it drops",
-                    grouped(EXPLORE_MEMORY_FOOTPRINT_CAP_MB)
-                ),
-                None,
-            );
-        }
-        self.memory_held = full;
-        full
-    }
-
     /// Stop the scan on its own account: `why` is logged and the next pump writes the report.
     fn stop_for(&mut self, why: impl Into<String>) {
         if self.stop {
@@ -2028,7 +2139,7 @@ impl ScanRun {
         // 3. The very first pump starts the auth bootstrap.
         if self.phase == Phase::Auth && self.turn.is_none() && self.pool.is_empty() {
             if self.fenced() {
-                self.log(LineKind::Phase, Lang::detect().t("scan.log.fenced"), None);
+                self.log(LineKind::Phase, Lang::En.t("scan.log.fenced"), None);
             }
             self.log(LineKind::Phase, "Auth bootstrap", None);
             self.trace("phase auth");
@@ -2333,15 +2444,19 @@ impl ScanRun {
         if self.pause_until.is_some_and(|until| Instant::now() < until) {
             return;
         }
+        // The first workers wait for the tabs opened for them, so none runs alone first.
+        if let Some(since) = self.start_together {
+            if !self.awaiting_tab.is_empty() && since.elapsed() < SCAN_LINKS_WAIT {
+                return;
+            }
+            self.start_together = None;
+        }
         let parallel = if self.explore {
             self.parallel.min(EXPLORE_PARALLEL)
         } else {
             self.parallel
         };
         while self.pool.len() < parallel {
-            if self.explore && self.memory_full() {
-                break;
-            }
             // A page worker starts once the app opened its tab, so it can be told the index.
             let ready =
                 |job: &Job| self.phase != Phase::Workers || self.tab_of.contains_key(&job.url);
@@ -2473,10 +2588,10 @@ impl ScanRun {
     /// is open, then open the other pages and watch them.
     fn pump_api_discover(&mut self, actions: &mut Vec<ScanAction>) {
         if self.opened.is_empty() {
-            let lang = Lang::detect();
+            // The scan panel and its log are English whatever the app's language.
             self.log(
                 LineKind::Phase,
-                lang.t(if self.holds_fence() {
+                Lang::En.t(if self.holds_fence() {
                     "scan.log.writesHeld"
                 } else {
                     "scan.log.writesLocal"
@@ -2503,9 +2618,17 @@ impl ScanRun {
             self.enter_api_workers(actions);
             return;
         }
-        if !self.links_asked
-            && let Some(&tab) = self.tab_of.get(&self.target)
-        {
+        let (Some(&tab), Some(reads)) = (self.tab_of.get(&self.target), &self.start_reads) else {
+            return;
+        };
+        // A page that never says it loaded is read once the bound is used up.
+        let now = Instant::now();
+        let due = if reads.loaded {
+            now >= reads.next
+        } else {
+            now.saturating_duration_since(reads.opened) >= SCAN_LINKS_WAIT
+        };
+        if !self.links_asked && due {
             self.links_asked = true;
             actions.push(ScanAction::CollectLinks(tab));
         }
@@ -2566,6 +2689,10 @@ impl ScanRun {
             actions.push(ScanAction::OpenTab(url));
         }
         self.explore_since = Some(Instant::now());
+        // The workers start together once these tabs opened, the target's included.
+        if !self.awaiting_tab.is_empty() {
+            self.start_together = Some(Instant::now());
+        }
         self.log(
             LineKind::Phase,
             format!(
@@ -2905,7 +3032,6 @@ impl ScanRun {
                 "scan_secs": EXPLORE_SCAN_TIME.as_secs(),
                 "worker_secs": worker_secs.as_secs(),
                 "actions": EXPLORE_ACTION_CAP,
-                "memory_mb": EXPLORE_MEMORY_FOOTPRINT_CAP_MB,
             })
         } else {
             json!({
@@ -5230,7 +5356,7 @@ mod tests {
         assert!(run.pool[0].done);
         assert_eq!(
             run.pool[0].failed.as_deref(),
-            Some("사용자가 워커를 중단했다")
+            Some("The user stopped the worker")
         );
         assert!(!run.pool[1].done);
         // 이미 끝난 워커와 없는 주소는 건드리지 않는다.
@@ -5277,7 +5403,7 @@ mod tests {
         assert!(turn.session.is_none());
         assert_eq!(
             turn.failed.as_deref(),
-            Some("60초 시간 상한 — 워커를 중단했다")
+            Some("The worker was stopped at its 60s time cap")
         );
     }
 
@@ -5444,7 +5570,11 @@ mod tests {
             status: TabStatus::Inspecting,
             findings: 0,
         }];
-        let mut stopped = failed_turn("http://a.test/one", 0, "360초 시간 상한 — 워커를 중단했다");
+        let mut stopped = failed_turn(
+            "http://a.test/one",
+            0,
+            "The worker was stopped at its 360s time cap",
+        );
         stopped.stopped = true;
         scan.pool = vec![stopped];
         scan.reap_pool();
@@ -5655,11 +5785,41 @@ mod api_scan_tests {
         pump(&mut scan, &mut spawned);
         let before = pump(&mut scan, &mut spawned);
         scan.tab_opened(TARGET, Some(3));
+        scan.start_page_loaded();
         let asked = pump(&mut scan, &mut spawned);
         let again = pump(&mut scan, &mut spawned);
         assert_eq!(
             (before, asked, again),
             (vec![], vec![ScanAction::CollectLinks(3)], vec![])
+        );
+    }
+
+    fn hangul(text: &str) -> bool {
+        text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+    }
+
+    #[rstest]
+    #[case::public("https://shop.example.test/", "Writes are held while the scan runs.")]
+    #[case::local("http://127.0.0.1:8120/", "Local target. Writes go through.")]
+    fn the_fence_line_of_an_api_scan_is_english(#[case] target: &str, #[case] line: &str) {
+        let mut scan = ScanRun::api_scan(target, 3);
+        let mut spawned = 0;
+        pump(&mut scan, &mut spawned);
+        assert_eq!(
+            scan.log.first().map(|first| first.text.as_str()),
+            Some(line)
+        );
+    }
+
+    #[test]
+    fn the_fence_line_of_a_red_team_scan_is_english() {
+        let mut scan = ScanRun::new(TARGET, 3, "probe");
+        let mut spawned = 0;
+        pump(&mut scan, &mut spawned);
+        let lines: Vec<&str> = scan.log.iter().map(|line| line.text.as_str()).collect();
+        assert!(
+            scan.fenced() && !lines.is_empty() && !lines.iter().any(|line| hangul(line)),
+            "{lines:?}"
         );
     }
 
@@ -6209,19 +6369,6 @@ mod api_scan_tests {
                 .flat_map(|_| opened(&pump(&mut scan, &mut spawned)))
                 .collect();
             assert_eq!(opened, [named("users"), named("billing")]);
-        }
-
-        #[test]
-        fn no_new_tab_opens_above_the_memory_cap() {
-            let mut scan = found_late(&["orders", "users", "billing"]);
-            scan.footprint = || Some((EXPLORE_MEMORY_FOOTPRINT_CAP_MB + 1) * 1024 * 1024);
-            let mut spawned = 0;
-            let first = pump(&mut scan, &mut spawned);
-            let second = pump(&mut scan, &mut spawned);
-            assert_eq!(
-                (first, second),
-                (vec![ScanAction::LoadInTab(0, named("orders"))], Vec::new())
-            );
         }
 
         #[test]
@@ -6936,7 +7083,6 @@ mod api_scan_tests {
             let dir = Scratch::new("run");
             let mut scan = ScanRun::api_scan(LAB, 8);
             scan.set_explore(true, false);
-            scan.footprint = || None;
             scan.open_run_log(dir.path(), "ClaudeCode test-model");
             let mut spawned = 0;
             pump(&mut scan, &mut spawned);
@@ -7288,22 +7434,6 @@ mod api_scan_tests {
         }
 
         #[test]
-        fn no_new_explore_worker_starts_above_the_memory_cap() {
-            let starts = |footprint: fn() -> Option<u64>| {
-                let mut scan = exploring(8);
-                scan.footprint = footprint;
-                scan.set_links("");
-                let mut spawned = 0;
-                pump(&mut scan, &mut spawned);
-                pump(&mut scan, &mut spawned);
-                spawned
-            };
-            let above = || Some((EXPLORE_MEMORY_FOOTPRINT_CAP_MB + 1) * 1024 * 1024);
-            let below = || Some((EXPLORE_MEMORY_FOOTPRINT_CAP_MB - 1) * 1024 * 1024);
-            assert_eq!((starts(above), starts(below)), (0, 1));
-        }
-
-        #[test]
         fn token_counts_are_grouped_by_thousands() {
             assert_eq!(
                 [0, 999, 1_000, 600_000, 3_000_000].map(grouped),
@@ -7337,6 +7467,172 @@ mod api_scan_tests {
             ] {
                 assert!(!EXPLORE_TOOLS.contains(&attack));
             }
+        }
+
+        /// Lets the next start read of `scan` go now instead of after its short wait.
+        fn read_again_now(scan: &mut ScanRun) {
+            if let Some(reads) = scan.start_reads.as_mut() {
+                reads.next = Instant::now();
+            }
+        }
+
+        #[test]
+        fn the_start_read_waits_for_the_target_page_to_load() {
+            let mut scan = sharing(8);
+            let mut spawned = 0;
+            let unloaded: Vec<ScanAction> =
+                (0..3).flat_map(|_| pump(&mut scan, &mut spawned)).collect();
+            let tab = scan.start_tab_unloaded();
+            scan.start_page_loaded();
+            let loaded = pump(&mut scan, &mut spawned);
+            assert_eq!(
+                (unloaded, tab, loaded),
+                (Vec::new(), Some(0), vec![ScanAction::CollectLinks(0)])
+            );
+        }
+
+        #[test]
+        fn a_first_read_of_no_links_then_three_starts_three_tabs_and_workers_together() {
+            let mut scan = sharing(8);
+            let mut spawned = 0;
+            scan.start_page_loaded();
+            let first = pump(&mut scan, &mut spawned);
+            scan.links_collected(0, "[]");
+            let waiting = pump(&mut scan, &mut spawned);
+            read_again_now(&mut scan);
+            let second = pump(&mut scan, &mut spawned);
+            let before_second_answer = spawned;
+            scan.links_collected(
+                0,
+                &links(&[named("orders"), named("users"), named("billing")]),
+            );
+            let tabs = opened(&pump(&mut scan, &mut spawned));
+            scan.tab_opened(&named("orders"), Some(1));
+            pump(&mut scan, &mut spawned);
+            let one_tab_open = spawned;
+            scan.tab_opened(&named("users"), Some(2));
+            pump(&mut scan, &mut spawned);
+            assert_eq!(
+                (
+                    first,
+                    waiting,
+                    second,
+                    before_second_answer,
+                    tabs,
+                    one_tab_open,
+                    spawned
+                ),
+                (
+                    vec![ScanAction::CollectLinks(0)],
+                    Vec::new(),
+                    vec![ScanAction::CollectLinks(0)],
+                    0,
+                    vec![named("orders"), named("users")],
+                    0,
+                    3
+                )
+            );
+        }
+
+        #[test]
+        fn a_site_with_no_links_starts_its_one_worker_within_the_bound() {
+            let mut scan = sharing(8);
+            let mut spawned = 0;
+            // The page never says it loaded: the bound alone lets the read go.
+            if let Some(reads) = scan.start_reads.as_mut() {
+                reads.opened = Instant::now() - SCAN_LINKS_WAIT;
+            }
+            let read = pump(&mut scan, &mut spawned);
+            scan.links_collected(0, "[]");
+            pump(&mut scan, &mut spawned);
+            pump(&mut scan, &mut spawned);
+            assert_eq!((read, spawned), (vec![ScanAction::CollectLinks(0)], 1));
+        }
+
+        #[test]
+        fn links_that_stay_the_same_start_the_scan_before_the_bound() {
+            let mut scan = sharing(8);
+            let mut spawned = 0;
+            scan.start_page_loaded();
+            pump(&mut scan, &mut spawned);
+            scan.links_collected(0, &links(&[named("orders")]));
+            if let Some(reads) = scan.start_reads.as_mut() {
+                reads.same_since = Instant::now() - START_SETTLE;
+            }
+            read_again_now(&mut scan);
+            let read = pump(&mut scan, &mut spawned);
+            scan.links_collected(0, &links(&[named("orders")]));
+            let tabs = opened(&pump(&mut scan, &mut spawned));
+            assert_eq!(
+                (read, tabs),
+                (vec![ScanAction::CollectLinks(0)], vec![named("orders")])
+            );
+        }
+
+        #[test]
+        fn the_target_tab_is_driven_while_the_scan_reads_its_links() {
+            let scan = sharing(8);
+            assert_eq!((scan.drives_slot(0), scan.drives_slot(1)), (true, false));
+        }
+
+        #[test]
+        fn an_exploring_scan_drives_its_tabs_between_workers() {
+            let mut scan = sharing(8);
+            scan.set_links(&links(&[named("orders")]));
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(&named("orders"), Some(1));
+            let driven = (
+                scan.drives_slot(0),
+                scan.drives_slot(1),
+                scan.drives_slot(2),
+            );
+            assert_eq!(driven, (true, true, false));
+        }
+
+        #[test]
+        fn a_red_team_scan_does_not_drive_its_page_tabs() {
+            let mut scan = ScanRun::new(LAB, 3, "probe");
+            scan.tab_opened(&named("orders"), Some(1));
+            assert!(!scan.drives_slot(1));
+        }
+
+        #[test]
+        fn each_start_read_writes_its_link_count_to_the_scan_log() {
+            let dir = Scratch::new("start-reads");
+            let mut scan = ScanRun::api_scan(LAB, 8);
+            scan.set_explore(true, false);
+            scan.open_run_log(dir.path(), "ClaudeCode test-model");
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(LAB, Some(0));
+            scan.start_page_loaded();
+            pump(&mut scan, &mut spawned);
+            scan.links_collected(0, "[]");
+            read_again_now(&mut scan);
+            pump(&mut scan, &mut spawned);
+            scan.links_collected(0, &links(&[named("orders"), named("users")]));
+            let path = scan.close_run_log(0).expect("the scan had a log");
+            let counts: Vec<Value> = events(&path)
+                .iter()
+                .filter(|event| event["event"] == "start_links")
+                .map(|event| event["links"].clone())
+                .collect();
+            assert_eq!(counts, [json!(0), json!(2)]);
+        }
+
+        #[test]
+        fn the_scan_start_names_no_memory_cap() {
+            let dir = Scratch::new("no-memory-cap");
+            let mut scan = ScanRun::api_scan(LAB, 8);
+            scan.set_explore(true, false);
+            scan.open_run_log(dir.path(), "ClaudeCode test-model");
+            let path = scan.close_run_log(0).expect("the scan had a log");
+            let start = events(&path)
+                .into_iter()
+                .find(|event| event["event"] == "scan_start")
+                .expect("a scan_start event");
+            assert_eq!(start["budget"].get("memory_mb"), None);
         }
     }
 }

@@ -20,10 +20,13 @@ impl Browser {
     /// Whether an agent is at work in `tab`: the badge on its tab and its space.
     pub(crate) fn agent_on(&self, tab: &Tab) -> bool {
         let turn = self.turn_started.filter(|_| self.agent_busy);
-        let worker = self
-            .scan
-            .as_ref()
-            .is_some_and(|scan| scan.worker_on(&tab.url));
+        let slot = self
+            .scan_slot_ids
+            .iter()
+            .find_map(|(&slot, &id)| (id == tab.id).then_some(slot));
+        let worker = self.scan.as_ref().is_some_and(|scan| {
+            scan.worker_on(&tab.url) || slot.is_some_and(|slot| scan.drives_slot(slot))
+        });
         agent_on_tab(tab.agent_acted, turn, worker, Instant::now())
     }
 
