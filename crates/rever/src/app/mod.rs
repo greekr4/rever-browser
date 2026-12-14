@@ -1432,6 +1432,8 @@ pub(crate) struct Browser {
     pub scan_log_share: f32,
     pub scan_log_full: bool,
     pub scan_log_agent: Option<u32>,
+    /// Where the scan's workers acted lately, for the marks over the live view.
+    pub scan_marks: Vec<crate::shell::ScanMark>,
     /// What the running scan did to the chat panel.
     pub chat_fold: ChatFold,
     /// The scan's agents as of the last pump, read by the view and the paint rules.
@@ -2584,6 +2586,7 @@ impl Browser {
             scan_log_share: crate::shell::SCAN_LOG_SHARE,
             scan_log_full: false,
             scan_log_agent: None,
+            scan_marks: Vec::new(),
             chat_fold: ChatFold::Untouched,
             scan_agents: Vec::new(),
             scan_thumbs: Vec::new(),

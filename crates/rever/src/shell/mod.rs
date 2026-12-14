@@ -22,7 +22,7 @@ pub(crate) mod shortcuts;
 mod spaces;
 mod tab_strip;
 
-pub(crate) use scan_view::SCAN_LOG_SHARE;
+pub(crate) use scan_view::{SCAN_LOG_SHARE, ScanMark, keep_marks};
 pub(crate) use tab_strip::STRIP_HEIGHT;
 mod toolbar;
 

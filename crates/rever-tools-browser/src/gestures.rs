@@ -18,6 +18,7 @@ use rever_tools_api::tool::ToolContext;
 use serde_json::Value;
 use tokio::time::Instant;
 
+use crate::action_marks::{ActionMark, ActionMarks, MarkKind};
 use crate::cdp_eval::fire;
 use crate::human_input::{HumanInput, Mouse, Point};
 use crate::{Tab, js_str, lock, now_ms, sleep_ms, utf16_len, utf16_prefix};
@@ -81,6 +82,7 @@ fn described(entry: &RefEntry) -> String {
 pub(crate) async fn click_ref_in(ctx: &ToolContext, tab: &Tab, r: &str) -> Result<String, String> {
     let snapshotter = snapshotter_for(ctx, Some(tab.index));
     let entry = entry_of(&snapshotter, r)?;
+    mark(ctx, tab, &snapshotter, r, MarkKind::Click, &entry, None).await;
     snapshotter
         .act_on_ref(tab.browser.as_ref(), r, RefAction::Click)
         .await?;
@@ -98,6 +100,16 @@ pub(crate) async fn type_ref_in(
 ) -> Result<String, String> {
     let snapshotter = snapshotter_for(ctx, Some(tab.index));
     let entry = entry_of(&snapshotter, r)?;
+    mark(
+        ctx,
+        tab,
+        &snapshotter,
+        r,
+        MarkKind::Type,
+        &entry,
+        Some(text),
+    )
+    .await;
     let browser = tab.browser.as_ref();
     snapshotter
         .act_on_ref(browser, r, RefAction::SetValue(text.to_owned()))
@@ -112,6 +124,31 @@ pub(crate) async fn type_ref_in(
             .await?;
     }
     Ok(described(&entry))
+}
+
+/// Note where a scan worker acts on its tab, for the scan view to mark. Only while a
+/// scan shares its pages: the element's box costs one more call into the page.
+async fn mark(
+    ctx: &ToolContext,
+    tab: &Tab,
+    snapshotter: &Snapshotter,
+    r: &str,
+    kind: MarkKind,
+    entry: &RefEntry,
+    typed: Option<&str>,
+) {
+    if !ctx.state::<crate::explore_share::ExploreShare>().active() {
+        return;
+    }
+    if let Ok(point) = snapshotter.point_for_ref(tab.browser.as_ref(), r).await {
+        ctx.state::<ActionMarks>().push(ActionMark {
+            tab: tab.index,
+            kind,
+            point,
+            label: described(entry),
+            typed: typed.map(str::to_owned),
+        });
+    }
 }
 
 /// `AI click "Save"`: the action and the start of the element's name.

@@ -765,6 +765,11 @@ impl Browser {
                 .state::<rever_tools_browser::explore_share::ExploreShare>()
                 .take_events(),
         );
+        let taken = self
+            .tool_context
+            .state::<rever_tools_browser::action_marks::ActionMarks>()
+            .take();
+        crate::shell::keep_marks(&mut self.scan_marks, taken, std::time::Instant::now());
         let mut actions = scan.pump(&mut spawn, &captured);
         // The report is the app's to write (it holds the findings), and writing it
         // ends the scan: what the scan asks for after that is asked for right here.

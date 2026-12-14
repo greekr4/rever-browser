@@ -219,13 +219,7 @@ impl ActivityLog {
             "browser_click" => on("Click"),
             "browser_type" | "browser_fill" => {
                 let typed = arg("text").and_then(Value::as_str).unwrap_or_default();
-                // A field of no known label may be a password: its text is not shown.
-                let secret = label.as_deref().is_none_or(names_a_secret);
-                let shown = if secret || typed.contains(super::run_log::MASK) {
-                    "•".repeat(typed.chars().count().clamp(4, 12))
-                } else {
-                    typed.to_owned()
-                };
+                let shown = shown_typed(label.as_deref(), typed);
                 let into = target
                     .map(|target| format!(" into {target}"))
                     .unwrap_or_default();
@@ -451,9 +445,19 @@ fn capitalized(text: &str) -> String {
     }
 }
 
+/// Typed `text` as the scan view may show it: dots when the field's `label` names a
+/// secret, and when it is not known, since the field may be a password.
+pub fn shown_typed(label: Option<&str>, typed: &str) -> String {
+    if label.is_none_or(names_a_secret) || typed.contains(super::run_log::MASK) {
+        "•".repeat(typed.chars().count().clamp(4, 12))
+    } else {
+        typed.to_owned()
+    }
+}
+
 /// `text` as a line may show it: secrets masked as in the log file and the report,
 /// on one line, and cut to [`LINE_CHARS`].
-fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     let scrubbed = crate::scan_report::scrub(&super::run_log::scrub(text));
     let one: String = scrubbed
         .split_whitespace()
