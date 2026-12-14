@@ -1218,13 +1218,14 @@ fn scan(
     }
     // The first page is still loading when the endpoint appears.
     std::thread::sleep(Duration::from_secs(3));
-    if Agent::of(&options.model)? == Agent::Codex
-        && !app
-            .stderr()
-            .lines()
-            .any(|line| line == format!("[scan-bench] Codex {}", options.model))
-    {
-        return Err("the test build did not confirm its Codex scan hook".into());
+    // Without the line the build ignored the model and its workers would run on the
+    // app's default model, which costs paid tokens: no scan starts.
+    let agent = Agent::of(&options.model)?;
+    if !hook_confirmed(&app.stderr(), agent, &options.model) {
+        return Err(format!(
+            "the test build did not confirm its {agent:?} scan hook for {}: is it a build with test hooks?",
+            options.model
+        ));
     }
     let session = match &options.account {
         Some(account) => sign_in(root, user_data, account),
@@ -1813,6 +1814,14 @@ impl Agent {
             ))
         }
     }
+}
+
+/// Whether the app's stderr holds the line its test hook prints when the scan's
+/// workers run `model` on `agent` (`[scan-bench] Glm glm-5.4`). A build without
+/// test hooks prints none.
+fn hook_confirmed(stderr: &str, agent: Agent, model: &str) -> bool {
+    let line = format!("[scan-bench] {agent:?} {}", model.trim());
+    stderr.lines().any(|said| said == line)
 }
 
 /// Whether the scan's log names the GLM agent and a `glm` model answered. A scan
@@ -2745,6 +2754,28 @@ mod tests {
         for other in ["", "claude-opus-5-5", "gpt5", "o3"] {
             assert!(Agent::of(other).is_err(), "{other}");
         }
+    }
+
+    #[test]
+    fn a_scan_starts_only_after_the_hook_confirms_its_agent_and_model() {
+        let stderr = "booting\n[scan-bench] Glm glm-5.4\n";
+        assert!(hook_confirmed(stderr, Agent::Glm, "glm-5.4"));
+        assert!(hook_confirmed(stderr, Agent::Glm, " glm-5.4 "));
+        // A build without hooks prints nothing, and a line for another agent or
+        // model confirms nothing.
+        assert!(!hook_confirmed("booting\n", Agent::Glm, "glm-5.4"));
+        assert!(!hook_confirmed(stderr, Agent::Glm, "glm-5.2"));
+        assert!(!hook_confirmed(stderr, Agent::Codex, "glm-5.4"));
+        assert!(hook_confirmed(
+            "[scan-bench] Codex gpt-7\n",
+            Agent::Codex,
+            "gpt-7"
+        ));
+        assert!(!hook_confirmed(
+            "[scan-bench] Codex gpt-7\n",
+            Agent::Glm,
+            "gpt-7"
+        ));
     }
 
     #[test]

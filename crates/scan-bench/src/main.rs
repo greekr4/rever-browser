@@ -735,6 +735,32 @@ fn claude_cli(outside: &Outside) -> Option<PathBuf> {
         .find(|cli| cli.is_absolute() && cli.is_file())
 }
 
+/// The variables among `names` that hold a key or a token, or that point a model CLI
+/// elsewhere (`ANTHROPIC_*`, `OPENAI_*`), and that `agent` does not need. A test
+/// instance gets no paid credential of the user's shell. GLM keeps `GLM_API_KEY`,
+/// which the app reads when the keychain has no GLM key; the app hands its workers
+/// the GLM base URL and token itself. Codex signs in from its `CODEX_HOME`. Only
+/// names are looked at.
+fn key_names(
+    agent: apiscan::Agent,
+    names: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    names
+        .into_iter()
+        .filter(|name| {
+            let name = name.to_string_lossy().to_ascii_uppercase();
+            let key = ["_KEY", "_TOKEN"].iter().any(|end| name.ends_with(end))
+                || ["SECRET", "PASSWORD", "API_KEY", "AUTH_TOKEN"]
+                    .iter()
+                    .any(|part| name.contains(part))
+                || ["ANTHROPIC_", "OPENAI_", "CLAUDE_CODE_"]
+                    .iter()
+                    .any(|start| name.starts_with(start));
+            key && !(agent == apiscan::Agent::Glm && name == "GLM_API_KEY")
+        })
+        .collect()
+}
+
 /// The app, started on its own data directory so the user's own app is never touched.
 struct App {
     child: Child,
@@ -804,7 +830,12 @@ impl App {
             user_data,
             &outside,
         )?;
+        // Names only: each value is dropped unread.
+        let keys = key_names(agent, std::env::vars_os().map(|(name, _)| name));
         let setup = |command: &mut Command| {
+            for name in &keys {
+                command.env_remove(name);
+            }
             command
                 // Neither agent gets what belongs to the other.
                 .env_remove("CODEX_HOME")
@@ -929,6 +960,52 @@ mod tests {
 
     fn args<const N: usize>(list: [&str; N]) -> Vec<String> {
         list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn a_test_instance_gets_no_key_of_the_shell_but_the_one_its_agent_reads() {
+        use apiscan::Agent;
+        let names = [
+            "PATH",
+            "HOME",
+            "LANG",
+            "TMPDIR",
+            "REVER_TEST_KEYCHAIN",
+            "REVER_CLAUDE_CLI",
+            "CODEX_HOME",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_MODEL",
+            "OPENAI_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "GLM_API_KEY",
+            "gemini_api_key",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+        ];
+        let removed = |agent| -> Vec<String> {
+            key_names(agent, names.map(std::ffi::OsString::from))
+                .into_iter()
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect()
+        };
+        let all_keys = &names[7..];
+        assert_eq!(
+            removed(Agent::Codex),
+            all_keys
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            removed(Agent::Glm),
+            all_keys
+                .iter()
+                .filter(|name| **name != "GLM_API_KEY")
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

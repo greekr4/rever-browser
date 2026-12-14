@@ -263,13 +263,31 @@ pub fn test_scan_model_from_env() -> Option<(rever_ui_state::constants::AcpAgent
         TEST_HOOKS,
         std::env::var("REVER_TEST_SCAN_MODEL").ok().as_deref(),
     );
-    if let Some((rever_ui_state::constants::AcpAgentId::Codex, model)) = &selected
-        && std::env::var_os("REVER_BENCH_ORIGIN").is_some()
-        && std::env::var_os("REVER_CLAUDE_CLI").is_some()
+    if std::env::var_os("REVER_CLAUDE_CLI").is_some()
+        && let Some(line) = test_hook_line(
+            selected.as_ref(),
+            std::env::var("REVER_TEST_SCAN_MODEL").ok().as_deref(),
+        )
     {
-        eprintln!("[scan-bench] Codex {model}");
+        eprintln!("{line}");
     }
     selected
+}
+
+/// The line a harness waits for on stderr before it starts a scan: the hook is on,
+/// and the scan's workers run the model `asked` on GLM or Codex. `None` for another
+/// agent or no hook, so a harness that sees no line starts no scan.
+fn test_hook_line(
+    selected: Option<&(rever_ui_state::constants::AcpAgentId, String)>,
+    asked: Option<&str>,
+) -> Option<String> {
+    use rever_ui_state::constants::AcpAgentId;
+    let agent = match selected? {
+        (AcpAgentId::Glm, _) => "Glm",
+        (AcpAgentId::Codex, _) => "Codex",
+        _ => return None,
+    };
+    Some(format!("[scan-bench] {agent} {}", asked?.trim()))
 }
 
 /// What a scan is for. Both share the dialog, the phase machine and the tabs.
@@ -2921,6 +2939,31 @@ mod tests {
         for value in [None, Some(""), Some("  ")] {
             assert_eq!(test_scan_model_named(value), None, "{value:?}");
         }
+    }
+
+    #[test]
+    fn the_hook_line_names_glm_and_codex_with_the_model_asked_for() {
+        let line = |value: &str| {
+            test_hook_line(
+                test_scan_model_gated(true, Some(value)).as_ref(),
+                Some(value),
+            )
+        };
+        assert_eq!(line(" glm ").as_deref(), Some("[scan-bench] Glm glm"));
+        assert_eq!(
+            line("glm-5.4[1m]").as_deref(),
+            Some("[scan-bench] Glm glm-5.4[1m]")
+        );
+        assert_eq!(line("gpt-7").as_deref(), Some("[scan-bench] Codex gpt-7"));
+        // The Claude CLI default and a build without hooks confirm nothing.
+        assert_eq!(line("claude-sonnet-5-5"), None);
+        assert_eq!(
+            test_hook_line(
+                test_scan_model_gated(false, Some("glm")).as_ref(),
+                Some("glm")
+            ),
+            None
+        );
     }
 
     #[test]
