@@ -19,6 +19,7 @@ fn shelf(method: &str, path: &str, desc: &str) -> ShelfEndpoint {
     .collect();
     ShelfEndpoint {
         command: CliCommand {
+            fixed_headers: Default::default(),
             name: format!("{method} {path}"),
             desc: desc.to_owned(),
             method: method.to_owned(),
