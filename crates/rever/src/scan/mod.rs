@@ -126,7 +126,8 @@ const EXPLORE_PAGE_OUTPUT: u64 = 30_000;
 pub(crate) const EXPLORE_SCAN_TOKENS: u64 = 6_000_000;
 /// How long one scan may explore, counted from its first queued page.
 const EXPLORE_SCAN_TIME: Duration = Duration::from_secs(10 * 60);
-/// No new explore worker starts while the app's memory footprint is above this.
+/// No new explore worker starts and no new scan tab opens while the app's memory
+/// footprint is above this.
 /// Measured on one tab of a debug build; tunable (the owner may change it).
 const EXPLORE_MEMORY_FOOTPRINT_CAP_MB: u64 = 2_500;
 /// The only tools an explore worker may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
@@ -808,6 +809,9 @@ pub struct ScanRun {
     /// Scan tabs that went away (the user closed them). They still count toward the
     /// tabs a scan may hold, so a closed tab is not replaced.
     retired_slots: usize,
+    /// The app failed to open a scan tab once: no more tabs are grown, so a scan that
+    /// cannot open tabs does not drop its waiting pages one per pump.
+    open_failed: bool,
     /// Slots the app is loading a page into, with the page.
     loading: std::collections::HashMap<usize, String>,
     /// Pages whose new tab the app is opening: no slot loads them meanwhile.
@@ -900,6 +904,7 @@ impl ScanRun {
             loading: std::collections::HashMap::new(),
             awaiting_tab: std::collections::HashSet::new(),
             retired_slots: 0,
+            open_failed: false,
             started_templates: std::collections::HashSet::new(),
             started_count: std::collections::HashMap::new(),
             explored_details: Default::default(),
@@ -1256,11 +1261,12 @@ impl ScanRun {
     /// Open one more scan tab for the next waiting page while the scan holds fewer
     /// than it may: pages found after the first link read otherwise wait for the
     /// tabs it opened at the start. Tabs still opening and tabs the user closed
-    /// count, a rate limit lowers the cap, and a full memory holds it.
+    /// count, a rate limit lowers the cap, and a full memory holds it. After one
+    /// tab failed to open, no more are grown.
     fn grow_slots(&mut self) {
         let cap = self.parallel.min(EXPLORE_PARALLEL);
         let held = self.slots.len() + self.awaiting_tab.len() + self.retired_slots;
-        if self.stop || held >= cap || self.memory_full() {
+        if self.stop || self.open_failed || held >= cap || self.memory_full() {
             return;
         }
         let Some(at) = self.next_page(self.without_a_tab()) else {
@@ -1403,6 +1409,7 @@ impl ScanRun {
                 self.loading.retain(|_, loading| loading != url);
                 self.mark_tile(url, TabStatus::Failed, 0);
                 self.unanswered("open tab", Some(format!("{url}: the tab was not opened")));
+                self.open_failed = true;
                 self.drop_pages_without_a_tab();
                 // Without the target's tab an API scan has no page to read links from.
                 if self.phase == Phase::ApiDiscover {
@@ -1850,7 +1857,7 @@ impl ScanRun {
             self.log(
                 LineKind::Phase,
                 format!(
-                    "Memory above {}MB. No new explore worker until it drops",
+                    "Memory above {}MB. No new explore worker or tab until it drops",
                     grouped(EXPLORE_MEMORY_FOOTPRINT_CAP_MB)
                 ),
                 None,
@@ -6230,14 +6237,34 @@ mod api_scan_tests {
 
         #[test]
         fn a_stopped_scan_opens_no_new_tab() {
-            let mut scan = found_late(&["orders", "users", "billing"]);
-            scan.stop();
+            let mut scan = found_late(&["orders", "users", "billing", "reports"]);
             let mut spawned = 0;
-            let stopped = pump(&mut scan, &mut spawned);
+            pump(&mut scan, &mut spawned);
+            // The pump goes to the report on a stop before it fills any slot, so the
+            // growth step is asked directly, with room left for one more tab.
+            scan.stop();
+            scan.grow_slots();
+            assert_eq!(opened(&scan.explore_actions), Vec::<String>::new());
             let report = pump(&mut scan, &mut spawned);
+            assert_eq!(opened(&report), Vec::<String>::new());
+        }
+
+        #[test]
+        fn after_a_tab_fails_to_open_the_scan_opens_no_more_but_keeps_loading() {
+            let mut scan = found_late(&["orders", "users", "billing", "reports", "team"]);
+            let mut spawned = 0;
+            let first = pump(&mut scan, &mut spawned);
+            assert_eq!(opened(&first), [named("users")]);
+            scan.tab_opened(&named("users"), None);
+            // Tab 0 could not load `orders` either, so it is free for the next page.
+            scan.tab_opened(&named("orders"), None);
+            let next = pump(&mut scan, &mut spawned);
+            let later: Vec<String> = (0..3)
+                .flat_map(|_| opened(&pump(&mut scan, &mut spawned)))
+                .collect();
             assert_eq!(
-                (opened(&stopped), report),
-                (Vec::new(), vec![ScanAction::ExportReport])
+                (next, later),
+                (vec![ScanAction::LoadInTab(0, named("billing"))], Vec::new())
             );
         }
 
