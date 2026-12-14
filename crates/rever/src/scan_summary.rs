@@ -61,12 +61,17 @@ pub(crate) const KEY_CHARS: usize = 40;
 /// Why a step ended when its scan was stopped.
 pub(crate) const STOPPED: &str = "the scan was stopped";
 
-/// An endpoint as the report and the map key it: upper case method and path template.
-pub(crate) type Key = (String, String);
+/// An endpoint as the report and the map key it: its host (`host[:port]`), upper case
+/// method and path template. Two hosts can serve the same path.
+pub(crate) type Key = (String, String, String);
 pub(crate) type Summaries = HashMap<Key, Summary>;
 
-pub(crate) fn key(method: &str, path: &str) -> Key {
-    (method.to_ascii_uppercase(), path.to_owned())
+pub(crate) fn key(host: &str, method: &str, path: &str) -> Key {
+    (
+        host.to_owned(),
+        method.to_ascii_uppercase(),
+        path.to_owned(),
+    )
 }
 
 /// One endpoint as the model reads it.
@@ -88,9 +93,9 @@ pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Ite
     let mut keys = HashSet::new();
     now.into_iter()
         .chain(earlier)
-        .filter(|row| keys.insert(key(&row.method, &row.path)))
+        .filter(|row| keys.insert(key(&row.host, &row.method, &row.path)))
         .map(|row| Item {
-            key: key(&row.method, &row.path),
+            key: key(&row.host, &row.method, &row.path),
             line: line(row, captured),
             earlier: row.earlier_session,
         })
@@ -447,7 +452,10 @@ fn thousands(n: u64) -> String {
 /// Put the summaries on the report's rows. A report left with none says why.
 pub(crate) fn apply(input: &mut ReportInput, outcome: &Outcome) {
     for row in &mut input.endpoints {
-        row.summary = outcome.summaries.get(&key(&row.method, &row.path)).cloned();
+        row.summary = outcome
+            .summaries
+            .get(&key(&row.host, &row.method, &row.path))
+            .cloned();
     }
     if input.endpoints.iter().any(|row| row.summary.is_some()) {
         input.meta.summary_model = outcome.model.clone();
@@ -465,7 +473,7 @@ pub(crate) fn by_name(
         .iter()
         .filter_map(|endpoint| {
             let command = &endpoint.command;
-            let summary = summaries.get(&key(&command.method, &command.path))?;
+            let summary = summaries.get(&key(&site.title, &command.method, &command.path))?;
             Some((
                 command.name.clone(),
                 rever_api_export::bundle::Summary {
@@ -778,11 +786,20 @@ mod tests {
         assert_eq!(
             keys,
             [
-                key("GET", "/api/cart"),
-                key("POST", "/api/cart"),
-                key("GET", "/api/me"),
+                key("127.0.0.1:8780", "GET", "/api/cart"),
+                key("127.0.0.1:8780", "POST", "/api/cart"),
+                key("127.0.0.1:8780", "GET", "/api/me"),
             ]
         );
+    }
+
+    #[test]
+    fn the_same_path_on_two_hosts_is_two_endpoints() {
+        let mut other = row("GET", "/api/me", false);
+        other.host = "api.shop.test".to_owned();
+        let rows = [row("GET", "/api/me", false), other];
+        let hosts: Vec<String> = items(&rows, &[]).into_iter().map(|i| i.key.0).collect();
+        assert_eq!(hosts, ["127.0.0.1:8780", "api.shop.test"]);
     }
 
     #[test]
@@ -1063,7 +1080,7 @@ mod tests {
         assert!((0..150).all(|i| {
             outcome
                 .summaries
-                .contains_key(&key("GET", &format!("/api/r{i}")))
+                .contains_key(&key("127.0.0.1:8780", "GET", &format!("/api/r{i}")))
         }));
         assert!(
             outcome.log_line().contains("40 left out"),
@@ -1196,7 +1213,7 @@ mod tests {
             vec![structure("GET", "/api/cart"), structure("GET", "/api/me")],
         );
         let summaries: Summaries = [(
-            key("GET", "/api/cart"),
+            key("127.0.0.1:8780", "GET", "/api/cart"),
             Summary {
                 purpose: "Reads the cart.".to_owned(),
                 detail: String::new(),

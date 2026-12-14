@@ -20,14 +20,29 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "스캔 중에 엔드포인트 {n}개를 호출했습니다.",
     ),
     (
+        "apiScan.map.calledAsApi",
+        "Another site. The scanned pages called it as an API.",
+        "다른 사이트입니다. 스캔한 페이지가 이 호스트를 API로 호출했습니다.",
+    ),
+    (
+        "apiScan.map.count",
+        "{n} endpoint(s) on {hosts} host(s).",
+        "호스트 {hosts}곳에서 엔드포인트 {n}개를 찾았습니다.",
+    ),
+    (
         "apiScan.map.earlier",
-        "## Seen in an earlier session",
-        "## 이전 세션에서 본 엔드포인트",
+        "### Seen in an earlier session",
+        "### 이전 세션에서 본 엔드포인트",
     ),
     (
         "apiScan.map.hidden",
         "{n} framework file(s) of this site are hidden. Turn off Hide static in the API Map to list them in the next report.",
         "이 사이트의 프레임워크 파일 {n}개를 숨겼습니다. 다음 보고서에 넣으려면 API Map에서 정적 숨기기를 끄세요.",
+    ),
+    (
+        "apiScan.map.hostCount",
+        "{n} endpoint(s)",
+        "엔드포인트 {n}개",
     ),
     (
         "apiScan.map.lastStatus",
@@ -49,6 +64,16 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "apiScan.map.notCalled",
         "{n} endpoint(s). The scan did not call these.",
         "엔드포인트 {n}개입니다. 이번 스캔은 이 엔드포인트를 호출하지 않았습니다.",
+    ),
+    (
+        "apiScan.map.others",
+        "## Other hosts\n\nThe pages also called these hosts. They are not mapped:",
+        "## 다른 호스트\n\n페이지가 이 호스트도 호출했습니다. 지도에는 넣지 않았습니다:",
+    ),
+    (
+        "apiScan.map.sameSite",
+        "Same site as the scan target.",
+        "스캔 대상과 같은 사이트입니다.",
     ),
     (
         "apiScan.map.summarized",

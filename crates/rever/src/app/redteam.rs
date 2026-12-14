@@ -579,7 +579,7 @@ impl Browser {
                 meta,
                 target,
                 &seen,
-                &self.api_shelf(scan, scan.hide_static, cx),
+                &self.api_hosts(scan, scan.hide_static, cx),
                 self.scan_mcp.clone(),
                 scan.since_ms,
             );
@@ -804,14 +804,8 @@ impl Browser {
                     false,
                 ),
                 // An API scan's Markdown report is its map.
-                ScanPurpose::ApiScan => Ok(crate::scan_report::api_map_markdown(
-                    crate::scan_report::api_site(
-                        &self.api_shelf(&scan, scan.hide_static, cx),
-                        scan.target(),
-                    ),
-                    scan.since_ms,
-                    &self.scan_summaries(&scan),
-                    if scan.hide_static {
+                ScanPurpose::ApiScan => {
+                    let hidden = if scan.hide_static {
                         crate::scan_report::api_hidden(
                             self.stores.client.read(cx).shelf().sites(),
                             scan.target(),
@@ -819,9 +813,16 @@ impl Browser {
                         )
                     } else {
                         0
-                    },
-                    self.lang,
-                )),
+                    };
+                    Ok(crate::scan_report::api_map_markdown(
+                        &self.api_hosts(&scan, scan.hide_static, cx),
+                        scan.target(),
+                        scan.since_ms,
+                        &self.scan_summaries(&scan),
+                        hidden,
+                        self.lang,
+                    ))
+                }
             };
             actions.extend(scan.set_report(report));
             // Built at every scan end, findings or not: the owner reads this one.
@@ -1084,7 +1085,7 @@ impl Browser {
                 rever_scan_report::ReportMeta::default(),
                 scan.target(),
                 &seen,
-                &self.api_shelf(scan, scan.hide_static, cx),
+                &self.api_hosts(scan, scan.hide_static, cx),
                 None,
                 since,
             )
@@ -1173,6 +1174,40 @@ impl Browser {
         )
     }
 
+    /// The hosts of the API scan `scan` ([`crate::scan_report::api_hosts`]), judged by
+    /// the calls the capture still holds of each shelf endpoint.
+    fn api_hosts(
+        &self,
+        scan: &crate::scan::ScanRun,
+        hide: bool,
+        cx: &Context<Self>,
+    ) -> crate::scan_report::ApiHosts {
+        let shelf = self.api_shelf(scan, hide, cx);
+        let seen = crate::scan_report::api_seen(scan.endpoints.sorted(), scan.since_ms, hide);
+        // Only what the rule reads is copied out of the store: no body.
+        let captured: Vec<rever_core::traffic::StoredRequest> = {
+            let store = self
+                .stores
+                .traffic
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shelf
+                .iter()
+                .flat_map(|site| &site.endpoints)
+                .flat_map(|endpoint| &endpoint.command.evidence_request_ids)
+                .filter_map(|id| store.get(id))
+                .map(|row| rever_core::traffic::StoredRequest {
+                    request_id: row.request_id.clone(),
+                    resource_type: row.resource_type.clone(),
+                    mime_type: row.mime_type.clone(),
+                    request_headers: row.request_headers.clone(),
+                    ..rever_core::traffic::StoredRequest::default()
+                })
+                .collect()
+        };
+        crate::scan_report::api_hosts(&shelf, &seen, &captured, scan.target())
+    }
+
     /// The API Map's "Hide static" switch as it is now.
     fn hides_static(&self) -> bool {
         crate::panels::hides_static(self.stores.storage.as_ref())
@@ -1190,19 +1225,16 @@ impl Browser {
         }
     }
 
-    /// `Export CLI` or `Export MCP`: write the API scan's bundle folder to
-    /// `~/Downloads/rever-api-<site>-<date>/`, copy the line that uses it and show it
-    /// in Finder. With Include my sign-in the folder carries `secrets.json`, which
-    /// needs the tab's cookies first.
+    /// `Export CLI` or `Export MCP`: write a bundle folder per host of the API scan
+    /// with a section to `~/Downloads/rever-api-<host>-<date>/`, copy the lines that use
+    /// them and show the first in Finder. With Include my sign-in each folder carries
+    /// `secrets.json`, which needs the tab's cookies of its host first.
     pub fn export_api_scan(&mut self, cli: bool, cx: &mut Context<Self>) {
         let Some(scan) = self.scan.as_ref() else {
             return;
         };
-        let target = scan.target().to_owned();
-        let Some(site) =
-            crate::scan_report::api_site(&self.api_shelf(scan, scan.hide_static, cx), &target)
-                .cloned()
-        else {
+        let hosts = self.api_hosts(scan, scan.hide_static, cx).full;
+        if hosts.is_empty() {
             self.scan_export_notice = Some(
                 self.lang
                     .t("scan.panel.notExported")
@@ -1210,7 +1242,7 @@ impl Browser {
             );
             cx.notify();
             return;
-        };
+        }
         let captured: Vec<rever_core::traffic::StoredRequest> = self
             .stores
             .traffic
@@ -1224,42 +1256,67 @@ impl Browser {
             .cloned()
             .collect();
         let generator = format!("rever {}", env!("CARGO_PKG_VERSION"));
-        let summaries = crate::scan_summary::by_name(&site, &self.scan_summaries(scan));
-        let bundle = crate::scan_report::api_bundle(&site, &captured, &generator, &summaries);
+        let all = self.scan_summaries(scan);
+        let bundles: Vec<(
+            rever_cli_spec::shelf::ShelfSite,
+            rever_api_export::bundle::ApiBundle,
+        )> = hosts
+            .into_iter()
+            .map(|host| {
+                let summaries = crate::scan_summary::by_name(&host.site, &all);
+                let bundle =
+                    crate::scan_report::api_bundle(&host.site, &captured, &generator, &summaries);
+                (host.site, bundle)
+            })
+            .collect();
         if !self.scan_sign_in {
-            self.finish_api_export(bundle, None, cli, cx);
+            let bundles = bundles
+                .into_iter()
+                .map(|(_, bundle)| (bundle, None))
+                .collect();
+            self.finish_api_export(bundles, cli, cx);
             return;
         }
-        let mut session: Vec<String> = site
-            .endpoints
-            .iter()
-            .flat_map(|endpoint| endpoint.command.session_headers.iter().cloned())
+        let asked: Vec<_> = bundles
+            .into_iter()
+            .map(|(site, bundle)| {
+                let (answer, cookies) = oneshot::channel();
+                let _ = self
+                    .tool_tx
+                    .unbounded_send(bridge::Command::Cookies(site.base_url.clone(), answer));
+                (site, bundle, cookies)
+            })
             .collect();
-        session.sort();
-        session.dedup();
-        let (answer, cookies) = oneshot::channel();
-        let _ = self
-            .tool_tx
-            .unbounded_send(bridge::Command::Cookies(site.base_url.clone(), answer));
         let _ = self.wake.unbounded_send(());
         cx.spawn(async move |this, cx| {
-            let cookie = cookies.await.ok().and_then(Result::ok).map(|jar| {
-                jar.iter()
-                    .map(|cookie| format!("{}={}", cookie.name, cookie.value))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            });
-            let sign_in = rever_api_export::folder::SignIn {
-                headers: crate::scan_report::sign_in_headers(
-                    &captured,
-                    &site.base_url,
-                    &session,
-                    cookie,
-                ),
-                captured_at: now_ms(),
-            };
+            let mut signed = Vec::new();
+            for (site, bundle, cookies) in asked {
+                let cookie = cookies.await.ok().and_then(Result::ok).map(|jar| {
+                    jar.iter()
+                        .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                });
+                let mut session: Vec<String> = site
+                    .endpoints
+                    .iter()
+                    .flat_map(|endpoint| endpoint.command.session_headers.iter().cloned())
+                    .collect();
+                session.sort();
+                session.dedup();
+                let sign_in = rever_api_export::folder::SignIn {
+                    headers: crate::scan_report::sign_in_headers(
+                        &captured,
+                        &site.base_url,
+                        &session,
+                        cookie,
+                    ),
+                    captured_at: now_ms(),
+                };
+                signed.push((bundle, Some(sign_in)));
+            }
             let _ = this.update(cx, |this, cx| {
-                this.finish_api_export(bundle, Some(sign_in), cli, cx);
+                this.finish_api_export(signed, cli, cx);
             });
         })
         .detach();
@@ -1267,57 +1324,69 @@ impl Browser {
 
     fn finish_api_export(
         &mut self,
-        bundle: rever_api_export::bundle::ApiBundle,
-        sign_in: Option<rever_api_export::folder::SignIn>,
+        bundles: Vec<(
+            rever_api_export::bundle::ApiBundle,
+            Option<rever_api_export::folder::SignIn>,
+        )>,
         cli: bool,
         cx: &mut Context<Self>,
     ) {
-        let tools = bundle.tools().len();
         let rever = std::env::current_exe().unwrap_or_else(|_| "rever".into());
         let downloads =
             std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
-        let export = rever_api_export::folder::Export::of_bundle(
-            bundle,
-            now_ms(),
-            &downloads,
-            &rever,
-            sign_in,
-        );
-        if let Err(error) = export.write() {
-            self.scan_export_notice = Some(
-                self.lang
-                    .t("scan.panel.notExported")
-                    .replace("{error}", &error.to_string()),
+        let (mut tools, mut lines, mut attach, mut dirs, mut shown) =
+            (0, Vec::new(), Vec::new(), Vec::new(), None);
+        for (bundle, sign_in) in bundles {
+            tools += bundle.tools().len();
+            let export = rever_api_export::folder::Export::of_bundle(
+                bundle,
+                now_ms(),
+                &downloads,
+                &rever,
+                sign_in,
             );
-            cx.notify();
-            return;
+            if let Err(error) = export.write() {
+                self.scan_export_notice = Some(
+                    self.lang
+                        .t("scan.panel.notExported")
+                        .replace("{error}", &error.to_string()),
+                );
+                cx.notify();
+                return;
+            }
+            let (line, file) = if cli {
+                (
+                    export.files.call_command.clone(),
+                    export.dir.join(rever_api_export::folder::API_CURL_SH),
+                )
+            } else {
+                (export.files.attach_command.clone(), export.api_json())
+            };
+            lines.push(line);
+            shown.get_or_insert(file);
+            attach.push(export.files.attach_command.clone());
+            dirs.push(export.dir.display().to_string());
         }
-        let (line, shown) = if cli {
-            (
-                export.files.call_command.clone(),
-                export.dir.join(rever_api_export::folder::API_CURL_SH),
-            )
-        } else {
-            (export.files.attach_command.clone(), export.api_json())
-        };
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(line));
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(lines.join("\n")));
         #[cfg(target_os = "macos")]
-        std::process::Command::new("open")
-            .arg("-R")
-            .arg(&shown)
-            .spawn()
-            .ok();
+        if let Some(shown) = &shown {
+            std::process::Command::new("open")
+                .arg("-R")
+                .arg(shown)
+                .spawn()
+                .ok();
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = shown;
         self.scan_export_notice = Some(
             self.lang
                 .t("scan.panel.exported")
-                .replace("{path}", &export.dir.display().to_string()),
+                .replace("{path}", &dirs.join("\n")),
         );
-        // The report shows the attach command once there is a folder it points at.
+        // The report shows the attach commands once there are folders they point at.
         self.scan_mcp = Some(rever_scan_report::McpInfo {
             tools,
-            attach: export.files.attach_command.clone(),
+            attach: attach.join("\n"),
             writes: false,
         });
         if let Some(mut scan) = self.scan.take() {
