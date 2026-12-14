@@ -656,12 +656,22 @@ impl Engine {
         } else {
             page.webview.hide();
             // The frames the window was given are surfaces too.
-            #[cfg(target_os = "macos")]
+            self.forget_shown(id);
+            page.context.park();
+        }
+    }
+
+    /// Give the frames the window was given of `id` back to its page: none of them is
+    /// drawn any more.
+    pub fn forget_shown(&self, id: TabId) {
+        #[cfg(target_os = "macos")]
+        if let Some(page) = self.page(id) {
             for surface in page.shown.borrow_mut().drain(..) {
                 page.context.recycle_presented(surface);
             }
-            page.context.park();
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = id;
     }
 
     pub fn close(&mut self, id: TabId) {
@@ -820,6 +830,18 @@ impl Engine {
         &self,
         id: TabId,
     ) -> Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>> {
+        self.frame_surface_keeping(id, SHOWN_FRAMES)
+    }
+
+    /// [`Engine::frame_surface`], with the page keeping only its `keep` newest frames
+    /// out of its swap chain. A picture that changes twice a second keeps one: the
+    /// one it shows.
+    #[cfg(target_os = "macos")]
+    pub fn frame_surface_keeping(
+        &self,
+        id: TabId,
+        keep: usize,
+    ) -> Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>> {
         let page = self.painted_page(id)?;
         page.webview.paint();
         page.context.present();
@@ -838,7 +860,7 @@ impl Engine {
         };
         let mut shown = page.shown.borrow_mut();
         shown.push_back(surface);
-        while shown.len() > SHOWN_FRAMES {
+        while shown.len() > keep.max(1) {
             if let Some(old) = shown.pop_front() {
                 page.context.recycle_presented(old);
             }
