@@ -605,8 +605,6 @@ fn sleeps(shown: bool, asleep: bool, idle: Duration, working: bool, after: Durat
 /// How long after a tool drove a tab it still counts as the agent's.
 const AGENT_RECENT: Duration = Duration::from_secs(5);
 
-/// Whether an agent is at work in a tab: a scan worker owns it, the chat turn that
-/// began at `turn` has driven it, or some tool drove it a moment ago.
 /// Whether a scan worker owns `tab`: one at work on its page, or driving its slot. A
 /// page worker is matched by address, so only a scan tab counts: a user's tab at the
 /// same address is not the worker's.
@@ -614,6 +612,8 @@ fn scan_worker_owns(tab: &Tab, worker_at_url: bool, drives_slot: bool) -> bool {
     (tab.space == SCAN_SPACE && worker_at_url) || drives_slot
 }
 
+/// Whether an agent is at work in a tab: a scan worker owns it, the chat turn that
+/// began at `turn` has driven it, or some tool drove it a moment ago.
 fn agent_on_tab(acted: Option<Instant>, turn: Option<Instant>, worker: bool, now: Instant) -> bool {
     worker
         || acted.is_some_and(|at| {
@@ -851,6 +851,47 @@ fn drop_thumbs<T>(thumbs: &mut Vec<(TabId, T)>, gone: impl Fn(TabId) -> bool) ->
         .collect();
     thumbs.retain(|(id, _)| !gone(*id));
     ids
+}
+
+/// What a scan did to the chat panel, so the panel can be put back as it was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ChatFold {
+    /// The scan has not touched the panel.
+    #[default]
+    Untouched,
+    /// The scan folded the open panel to give its view the width.
+    Folded,
+    /// The user opened the panel again during the scan: it is left open.
+    KeptOpen,
+}
+
+impl ChatFold {
+    /// The running scan's view is shown: an open panel is folded, once. Whether to
+    /// fold it now.
+    fn enter(&mut self, collapsed: bool) -> bool {
+        let fold = *self == ChatFold::Untouched && !collapsed;
+        if fold {
+            *self = ChatFold::Folded;
+        }
+        fold
+    }
+
+    /// The scan view is left, or the scan `ended`: whether to open the panel again.
+    /// A panel the user opened stays theirs until the scan ends.
+    fn leave(&mut self, collapsed: bool, ended: bool) -> bool {
+        let open = *self == ChatFold::Folded && collapsed;
+        if *self == ChatFold::Folded || ended {
+            *self = ChatFold::Untouched;
+        }
+        open
+    }
+
+    /// The user folded or opened the panel (`collapsed` is its state now).
+    fn user_toggled(&mut self, collapsed: bool) {
+        if *self == ChatFold::Folded && !collapsed {
+            *self = ChatFold::KeptOpen;
+        }
+    }
 }
 
 /// Whether the rail pictures may be taken again: twice a second at most.
@@ -1373,6 +1414,8 @@ pub(crate) struct Browser {
     pub scan_view_due: bool,
     /// The agent the scan view shows large, as the user picked it.
     pub scan_view_agent: Option<u32>,
+    /// What the running scan did to the chat panel.
+    pub chat_fold: ChatFold,
     /// The scan's agents as of the last pump, read by the view and the paint rules.
     pub scan_agents: Vec<crate::scan::ScanAgent>,
     /// The rail cards' pictures of the agents' pages: the GPU's own, never read back.
@@ -2518,6 +2561,7 @@ impl Browser {
             redteam_report_win: None,
             scan_view_due: false,
             scan_view_agent: None,
+            chat_fold: ChatFold::Untouched,
             scan_agents: Vec::new(),
             scan_thumbs: Vec::new(),
             scan_thumbs_at: Instant::now(),
@@ -2626,10 +2670,10 @@ impl Browser {
     /// The page of `tab` as the GPU drew it, for a rail picture. Taking it settles the
     /// frame as [`Engine::settle`] would, and the page keeps no older one for it.
     fn thumb_of(&self, tab: TabId) -> Option<Thumb> {
+        // One: GPUI copies the surface into its own drawable every frame, so the page
+        // may draw into it again as soon as the next picture is taken.
         #[cfg(target_os = "macos")]
-        // Two: the picture the rail drew last goes back to the page only when the next
-        // one is taken, so the page never draws into a picture on screen.
-        return self.engine.frame_surface_keeping(tab, 2);
+        return self.engine.frame_surface_keeping(tab, 1);
         #[cfg(not(target_os = "macos"))]
         {
             let _ = tab;
@@ -2656,6 +2700,8 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         self.scan_view_agent = Some(number);
+        let shown = self.shown_page();
+        drop_thumbs(&mut self.scan_thumbs, |id| id == shown);
         self.update_painting();
         self.capture(window);
         cx.notify();
@@ -2845,6 +2891,9 @@ impl Browser {
     fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_scan_agents();
         let active = self.shown_page();
+        // The view takes the shown agent's frames and the page soon draws into older
+        // ones again: a card picture from before would show a page half drawn.
+        drop_thumbs(&mut self.scan_thumbs, |id| id == active);
         let mut frame_ready = false;
         let mut console_changed = false;
         let mut opened = None;
@@ -3260,13 +3309,20 @@ impl Browser {
         };
         // The tab being left is idle from now on. When it was just closed there is
         // none: `active` still names its place, which may be past the end.
-        if self
+        let leaving_scan = self
             .tabs
             .get(self.active)
-            .is_some_and(|left| left.kind == TabKind::Scan)
-            && self.tabs[index].kind != TabKind::Scan
-        {
+            .is_some_and(|left| left.kind == TabKind::Scan);
+        let to_scan = self.tabs[index].kind == TabKind::Scan;
+        if leaving_scan && !to_scan {
             self.release_thumbs();
+            if self.chat_fold.leave(self.chat_collapsed, false) {
+                self.set_chat_folded(false);
+            }
+        }
+        // The scan view takes the chat panel's width while the scan runs.
+        if to_scan && self.redteam_running && self.chat_fold.enter(self.chat_collapsed) {
+            self.set_chat_folded(true);
         }
         if let Some(left) = self.tabs.get_mut(self.active) {
             left.used = Instant::now();
@@ -5360,6 +5416,41 @@ mod tests {
             ],
             [false, true, true]
         );
+    }
+
+    #[test]
+    fn the_scan_folds_an_open_chat_and_opens_it_again_when_its_view_is_left() {
+        let mut fold = ChatFold::default();
+        let folded = fold.enter(false);
+        let opened = fold.leave(true, false);
+        assert_eq!((folded, opened, fold), (true, true, ChatFold::Untouched));
+    }
+
+    #[test]
+    fn a_chat_the_user_had_folded_is_left_folded() {
+        let mut fold = ChatFold::default();
+        assert_eq!((fold.enter(true), fold.leave(true, true)), (false, false));
+    }
+
+    #[test]
+    fn a_chat_the_user_opens_during_the_scan_stays_open_until_it_ends() {
+        let mut fold = ChatFold::default();
+        fold.enter(false);
+        fold.user_toggled(false);
+        let left = fold.leave(false, false);
+        let again = fold.enter(false);
+        let ended = fold.leave(false, true);
+        assert_eq!(
+            (left, again, ended, fold),
+            (false, false, false, ChatFold::Untouched)
+        );
+    }
+
+    #[test]
+    fn the_scan_end_opens_a_chat_it_folded() {
+        let mut fold = ChatFold::default();
+        fold.enter(false);
+        assert_eq!((fold.leave(true, true), fold), (true, ChatFold::Untouched));
     }
 
     #[test]

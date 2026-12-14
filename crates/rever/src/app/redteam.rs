@@ -861,6 +861,9 @@ impl Browser {
         let finished = was_running && !scan.running();
         if finished {
             self.scan_start_tab = None;
+            if self.chat_fold.leave(self.chat_collapsed, true) {
+                self.set_chat_folded(false);
+            }
         }
         let finished_with_report = finished && !scan.report.is_empty();
         let finished_with_html = finished && !scan.html.is_empty();
