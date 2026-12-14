@@ -1424,6 +1424,14 @@ pub(crate) struct Browser {
     pub scan_view_due: bool,
     /// The agent the scan view shows large, as the user picked it.
     pub scan_view_agent: Option<u32>,
+    /// The scan view's activity log: its scroll, whether it follows the newest line,
+    /// its share of the centre's height, whether it takes the whole centre, and the
+    /// agent it shows alone.
+    pub scan_activity_scroll: gpui::UniformListScrollHandle,
+    pub scan_activity_stick: bool,
+    pub scan_log_share: f32,
+    pub scan_log_full: bool,
+    pub scan_log_agent: Option<u32>,
     /// What the running scan did to the chat panel.
     pub chat_fold: ChatFold,
     /// The scan's agents as of the last pump, read by the view and the paint rules.
@@ -2571,6 +2579,11 @@ impl Browser {
             redteam_report_win: None,
             scan_view_due: false,
             scan_view_agent: None,
+            scan_activity_scroll: gpui::UniformListScrollHandle::new(),
+            scan_activity_stick: true,
+            scan_log_share: crate::shell::SCAN_LOG_SHARE,
+            scan_log_full: false,
+            scan_log_agent: None,
             chat_fold: ChatFold::Untouched,
             scan_agents: Vec::new(),
             scan_thumbs: Vec::new(),

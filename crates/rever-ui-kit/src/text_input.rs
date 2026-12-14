@@ -72,13 +72,13 @@ impl TextInput {
         &self.content
     }
 
-    /// Replace the text and put the cursor at the end.
     /// What the empty field shows.
     pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.placeholder = text.into();
         cx.notify();
     }
 
+    /// Replace the text and put the cursor at the end.
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.content = text.into();
         self.selected_range = self.content.len()..self.content.len();
