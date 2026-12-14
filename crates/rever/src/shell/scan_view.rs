@@ -2,17 +2,56 @@
 //! header with the target and the counts, the page of one agent large and live, and
 //! the scan log under it. The page is shown only: no input reaches it from here.
 
+use std::ops::Range;
+
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, FontWeight, Pixels, ScrollEvent, canvas, div, point,
-    prelude::*, px, relative, rgb, size,
+    AnyElement, Bounds, ClickEvent, Context, DragMoveEvent, FontWeight, Pixels, ScrollEvent,
+    canvas, div, point, prelude::*, px, relative, rgb, size, uniform_list,
 };
 
 use super::redteam::{
     CRT_BG, CRT_DIM, CRT_EDGE, CRT_FG, CRT_GREEN, CRT_HOVER, CRT_INFO, CRT_PANEL, CRT_PANEL_2,
-    CRT_VULN, MONO, log_rows, mmss,
+    CRT_VULN, MONO, mmss,
 };
 use crate::app::{Browser, PageFrame};
-use crate::scan::{ScanAgent, ScanPurpose, TabStatus, shown_agent};
+use crate::scan::{Activity, ActivityTag, ScanAgent, ScanPurpose, TabStatus, shown_agent};
+
+/// The activity log's share of the centre's height when the scan view opens.
+pub(crate) const SCAN_LOG_SHARE: f32 = 0.45;
+
+/// Marker for the drag of the handle between the live view and the activity log.
+struct SplitDrag;
+
+/// The log's share of a centre of `bounds` with the handle dragged to `y`: what lies
+/// under the pointer, kept between 15% and 85% so neither part disappears.
+fn log_share(y: f32, top: f32, height: f32) -> f32 {
+    if height <= 0.0 {
+        return SCAN_LOG_SHARE;
+    }
+    ((top + height - y) / height).clamp(0.15, 0.85)
+}
+
+/// The indices of the `lines` the log shows: all of them, or those of the `agent`.
+fn shown_lines(lines: &std::collections::VecDeque<Activity>, agent: Option<u32>) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| agent.is_none() || line.agent == agent)
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The colour of a line's tag.
+fn tag_color(tag: ActivityTag) -> u32 {
+    match tag {
+        ActivityTag::Phase | ActivityTag::Found => CRT_GREEN,
+        ActivityTag::Agent | ActivityTag::Api => CRT_INFO,
+        ActivityTag::Tool => CRT_FG,
+        ActivityTag::Llm => 0xa7_8b_fa,
+        ActivityTag::Claim => 0xe0_a3_3e,
+        ActivityTag::Error => CRT_VULN,
+    }
+}
 
 /// Agent colours in turn: green, blue, amber, violet, rose, teal, then again. Each
 /// reads on the dark skin.
@@ -343,37 +382,16 @@ impl Browser {
             )
             .children(action);
 
-        let log = div()
-            .id("scan-view-log")
-            .h(px(150.0))
+        let log = self.activity_log(scan, cx);
+        let (full, share) = (self.scan_log_full, self.scan_log_share);
+        let handle = div()
+            .id("scan-log-handle")
+            .h(px(5.0))
             .flex_none()
-            .overflow_y_scroll()
-            .track_scroll(&self.redteam_log_scroll)
-            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, _| {
-                let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
-                this.redteam_log_stick = crate::app::stick_after_scroll(
-                    this.redteam_log_scroll.offset().y.into(),
-                    this.redteam_log_scroll.max_offset().y.into(),
-                    dy,
-                    this.redteam_log_stick,
-                );
-            }))
-            .px(px(12.0))
-            .py(px(8.0))
-            .border_t_1()
-            .border_color(rgb(CRT_EDGE))
-            .bg(rgb(CRT_PANEL))
-            .text_size(px(11.0))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .text_color(rgb(CRT_DIM))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("LOG"),
-            )
-            .children(log_rows(scan));
+            .bg(rgb(CRT_EDGE))
+            .cursor_ns_resize()
+            .hover(|style| style.bg(rgb(CRT_GREEN)))
+            .on_drag(SplitDrag, |_, _, _, cx| cx.new(|_| gpui::Empty));
 
         div()
             .id("scan-page")
@@ -393,12 +411,27 @@ impl Browser {
                     .min_h_0()
                     .child(
                         div()
+                            .id("scan-split")
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .child(centre)
-                            .child(log),
+                            .on_drag_move(cx.listener(
+                                |this, event: &DragMoveEvent<SplitDrag>, _, cx| {
+                                    this.scan_log_share = log_share(
+                                        f32::from(event.event.position.y),
+                                        f32::from(event.bounds.origin.y),
+                                        f32::from(event.bounds.size.height),
+                                    );
+                                    cx.notify();
+                                },
+                            ))
+                            .when(!full, |split| split.child(centre).child(handle))
+                            .child(if full {
+                                log.flex_1()
+                            } else {
+                                log.flex_none().h(relative(share))
+                            }),
                     )
                     .child(match found {
                         Some(found) => start_rail(
@@ -410,6 +443,172 @@ impl Browser {
             )
             .into_any_element()
     }
+}
+
+impl Browser {
+    /// The activity log under the live view: a header with its agent filter and its
+    /// size toggle, then one line per event with the newest at the bottom. Only the
+    /// lines in view are built.
+    fn activity_log(
+        &self,
+        scan: &crate::scan::ScanRun,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let shown = shown_lines(scan.activity.lines(), self.scan_log_agent);
+        let count = shown.len();
+        let hover = rgb(CRT_HOVER);
+        let filter = self.scan_log_agent.map(|agent| {
+            div()
+                .id("scan-log-filter")
+                .px(px(6.0))
+                .rounded(px(3.0))
+                .bg(rgb(agent_color(agent)))
+                .text_color(rgb(CRT_BG))
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .child(format!("A{agent} only (show all)"))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.scan_log_agent = None;
+                    cx.notify();
+                }))
+        });
+        let toggle = div()
+            .id("scan-log-size")
+            .px(px(8.0))
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(rgb(CRT_EDGE))
+            .text_color(rgb(CRT_DIM))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover))
+            .child(if self.scan_log_full {
+                "Show live view"
+            } else {
+                "Full log"
+            })
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.scan_log_full = !this.scan_log_full;
+                cx.notify();
+            }));
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(4.0))
+            .child(
+                div()
+                    .text_color(rgb(CRT_DIM))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("ACTIVITY"),
+            )
+            .children(filter)
+            .child(div().flex_1())
+            .child(toggle);
+        let rows = uniform_list(
+            "scan-activity",
+            count,
+            cx.processor(move |this, range: Range<usize>, _, cx| {
+                let Some(scan) = this.scan.as_ref() else {
+                    return Vec::new();
+                };
+                let lines = scan.activity.lines();
+                range
+                    .filter_map(|row| {
+                        let index = *shown.get(row)?;
+                        Some(activity_row(index, lines.get(index)?, cx))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .track_scroll(&self.scan_activity_scroll)
+        // The user's own scroll latches following off (any upward move) or back on
+        // (reaching the bottom): the pump only pins while it is on.
+        .on_scroll(cx.listener(|this, event: &ScrollEvent, window, _| {
+            let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
+            let base = this.scan_activity_scroll.0.borrow().base_handle.clone();
+            this.scan_activity_stick = crate::app::stick_after_scroll(
+                base.offset().y.into(),
+                base.max_offset().y.into(),
+                dy,
+                this.scan_activity_stick,
+            );
+        }));
+        div()
+            .id("scan-view-log")
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .py(px(4.0))
+            .bg(rgb(CRT_PANEL))
+            .text_size(px(11.0))
+            .child(header)
+            .when(count == 0, |log| {
+                log.child(
+                    div()
+                        .px(px(12.0))
+                        .text_color(rgb(CRT_DIM))
+                        .child("No activity yet"),
+                )
+            })
+            .child(rows)
+    }
+}
+
+/// One line of the activity log, on one row: time, tag, agent and text. The text
+/// is the scan's own, already scrubbed, shown as plain text. A click on the agent
+/// shows that agent's lines alone.
+fn activity_row(index: usize, line: &Activity, cx: &mut Context<Browser>) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(17.0))
+        .px(px(12.0))
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .child(
+            div()
+                .flex_none()
+                .text_color(rgb(CRT_DIM))
+                .child(mmss(line.at)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(px(56.0))
+                .text_color(rgb(tag_color(line.tag)))
+                .child(line.tag.label()),
+        )
+        .when_some(line.agent, |row, agent| {
+            row.child(
+                div()
+                    .id(("scan-log-agent", index))
+                    .flex_none()
+                    .w(px(24.0))
+                    .text_color(rgb(agent_color(agent)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .child(format!("A{agent}"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.scan_log_agent = Some(agent);
+                        cx.notify();
+                    })),
+            )
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(rgb(CRT_FG))
+                .child(line.text.clone()),
+        )
+        .into_any_element()
 }
 
 /// How many pages of the `found` ones get a tab when the scan starts: an exploring
@@ -654,6 +853,30 @@ mod tests {
     fn a_page_of_no_size_takes_the_whole_box() {
         let whole = area(0.0, 0.0, 50.0, 50.0);
         assert_eq!(fit_inside(whole, 0, 0), whole);
+    }
+
+    #[test]
+    fn the_log_takes_what_lies_under_the_dragged_handle_within_bounds() {
+        assert_eq!(log_share(550.0, 100.0, 1000.0), 0.55);
+        assert_eq!(log_share(1090.0, 100.0, 1000.0), 0.15);
+        assert_eq!(log_share(0.0, 100.0, 1000.0), 0.85);
+        assert_eq!(log_share(10.0, 0.0, 0.0), SCAN_LOG_SHARE);
+    }
+
+    #[test]
+    fn an_agent_filter_shows_that_agents_lines_alone() {
+        let line = |agent: Option<u32>| Activity {
+            at: 0,
+            tag: ActivityTag::Tool,
+            agent,
+            text: String::new(),
+        };
+        let lines: std::collections::VecDeque<Activity> =
+            [line(Some(1)), line(None), line(Some(2)), line(Some(1))].into();
+        assert_eq!(
+            (shown_lines(&lines, None), shown_lines(&lines, Some(1))),
+            (vec![0, 1, 2, 3], vec![0, 3])
+        );
     }
 
     #[test]

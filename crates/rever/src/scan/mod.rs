@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{AgentEvent, AgentSession};
 
+mod activity;
 mod checks;
 mod endpoints;
 /// Measures the machine probes against the loopback vuln lab.
@@ -37,6 +38,7 @@ mod probes;
 mod prompts;
 mod run_log;
 
+pub use activity::{Activity, ActivityLog, Tag as ActivityTag};
 pub(crate) use endpoints::{CapturedRequest, ws_candidates};
 pub(crate) use probes::{ProbeOutcomes, run_probes};
 #[cfg(test)]
@@ -76,6 +78,8 @@ const API_BACKOFF: Duration = Duration::from_secs(20);
 /// Workers a page or an endpoint gets when the model's API cuts one off.
 const WORKER_TRIES: u8 = 2;
 const LOG_CAP: usize = 500;
+/// Characters of the model's text one `text` event keeps.
+const TEXT_CHARS: usize = 400;
 /// How long a tab worker may run before the scan stops it. The Electron app
 /// capped these at 6 minutes; the 2026-11-11 measurement (see
 /// docs/redteam-scan-perf-design.md) cut the tail without losing findings at 6
@@ -653,6 +657,8 @@ struct Turn {
     tokens: u64,
     /// `tool_call` events waiting for their result's `url:` line.
     pending_calls: Vec<Value>,
+    /// How much of the model's text the activity log has.
+    text_seen: usize,
 }
 
 impl Turn {
@@ -687,6 +693,7 @@ impl Turn {
             id,
             tokens: 0,
             pending_calls: Vec::new(),
+            text_seen: 0,
         });
         Ok(())
     }
@@ -861,6 +868,8 @@ pub struct ScanRun {
     /// be a Red Team sweep's (`scan_report::api_shelf`). 0 for a Red Team scan.
     pub since_ms: u64,
     pub log: Vec<ScanLine>,
+    /// The scan view's activity log, written from the same events as the log file.
+    pub activity: ActivityLog,
     /// One tile per opened tab: what its worker is doing (the tab grid).
     pub tabs: Vec<ScanTab>,
     started: std::time::Instant,
@@ -979,6 +988,7 @@ impl ScanRun {
             endpoints: Default::default(),
             since_ms: 0,
             log: Vec::new(),
+            activity: ActivityLog::default(),
             tabs: Vec::new(),
             started: std::time::Instant::now(),
             stop: false,
@@ -1931,6 +1941,7 @@ impl ScanRun {
             match event {
                 AgentEvent::Text(text) => turn.outcome.final_text.push_str(&text),
                 AgentEvent::ToolCall(name, input) => {
+                    self.flush_text(turn);
                     // The tools are a CLI: every call arrives as a Bash command, so
                     // the log and the count read the command.
                     let calls = input
@@ -2078,8 +2089,12 @@ impl ScanRun {
                         self.spend(turn, usage);
                     }
                 }
-                AgentEvent::Done => turn.done = true,
+                AgentEvent::Done => {
+                    self.flush_text(turn);
+                    turn.done = true;
+                }
                 AgentEvent::Failed(error) => {
+                    self.flush_text(turn);
                     self.record(
                         "error",
                         json!({ "worker": worker_name(turn.id), "message": error }),
@@ -3121,6 +3136,7 @@ impl ScanRun {
                     id,
                     tokens: 0,
                     pending_calls: Vec::new(),
+                    text_seen: 0,
                 };
                 if let Some(session) = turn.session.as_mut() {
                     let _ = session.send(&prompt);
@@ -3274,11 +3290,63 @@ impl ScanRun {
         }
     }
 
-    /// Append one event to the scan's log, when it has one.
+    /// Append one event to the scan's log, when it has one, and its line to the
+    /// activity log.
     fn record(&mut self, event: &str, fields: Value) {
         let at = self.started.elapsed().as_secs_f64();
+        let agents = &self.agent_tabs;
+        let agent_of_tab = |tab: usize| {
+            agents
+                .iter()
+                .find(|agent| agent.tab == tab)
+                .map(|agent| agent.number)
+        };
+        let page_agent = fields
+            .get("page")
+            .and_then(Value::as_str)
+            .and_then(|page| self.tab_of.get(page))
+            .and_then(|tab| agent_of_tab(*tab));
+        let scene = activity::Scene {
+            at: at as u32,
+            tokens: self.tokens_total,
+            action_cap: self.explore.then_some(EXPLORE_ACTION_CAP),
+            agent_of_tab: &agent_of_tab,
+            page_agent,
+        };
+        self.activity.note(event, &fields, &scene);
         if let Some(log) = self.run_log.as_mut() {
             log.write(crate::app::now_ms(), at, event, fields);
+        }
+    }
+
+    /// Write the model's text since its last tool call as a `text` event.
+    fn flush_text(&mut self, turn: &mut Turn) {
+        let text = turn
+            .outcome
+            .final_text
+            .get(turn.text_seen..)
+            .unwrap_or_default()
+            .trim();
+        if !text.is_empty() {
+            let text: String = text.chars().take(TEXT_CHARS).collect();
+            self.record(
+                "text",
+                json!({ "worker": worker_name(turn.id), "text": text }),
+            );
+        }
+        turn.text_seen = turn.outcome.final_text.len();
+    }
+
+    /// Name the endpoints the pages called for the first time since the last call:
+    /// `api` events, a few at a time and a count of the rest. `keys` are
+    /// [`rever_ui_apimap::api_map_panel::Arrival::key`]s.
+    pub fn note_endpoints<'k>(&mut self, keys: impl IntoIterator<Item = &'k str>) {
+        let (named, more) = self.activity.new_endpoints(keys);
+        for key in named {
+            self.record("api", json!({ "key": key }));
+        }
+        if more > 0 {
+            self.record("api", json!({ "more": more }));
         }
     }
 
@@ -5456,6 +5524,7 @@ mod tests {
             id: 0,
             tokens: 0,
             pending_calls: Vec::new(),
+            text_seen: 0,
         }
     }
 
@@ -6194,6 +6263,7 @@ mod api_scan_tests {
                 id: 1,
                 tokens: 0,
                 pending_calls: Vec::new(),
+                text_seen: 0,
             };
             turn.label = Some(short_tag(url));
             turn

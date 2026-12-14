@@ -17,7 +17,7 @@ pub(crate) const KEEP: usize = 20;
 /// The longest string a tool argument keeps in the log.
 const ARG_CHARS: usize = 200;
 
-const MASK: &str = "‹redacted›";
+pub(super) const MASK: &str = "‹redacted›";
 
 /// Header names whose values are credentials: the report's sign-in headers
 /// ([`crate::scan_report::CREDENTIALS`]) and the two that carry them back or onward.

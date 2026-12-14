@@ -441,6 +441,8 @@ impl Browser {
         // A new scan starts pinned to the newest line.
         self.redteam_log_stick = true;
         self.redteam_log_scroll.scroll_to_bottom();
+        self.scan_activity_stick = true;
+        self.scan_log_agent = None;
         // A 1s tick. It moves the stats row's clock between scan events, and it is what
         // keeps the scan going when every session is silent: a worker's time cap and
         // the pause after the model's API refused one are only kept by a pump.
@@ -710,7 +712,8 @@ impl Browser {
         // takes the calls in here too: the frame handler that feeds it stops while the
         // window is covered, and the capture's ring moves on.
         if scan.running() {
-            scan.endpoints.apply(&self.stores.traffic.lock().unwrap());
+            let arrivals = scan.endpoints.apply(&self.stores.traffic.lock().unwrap());
+            scan.note_endpoints(arrivals.iter().map(|arrival| arrival.key.as_str()));
             let traffic = self.stores.traffic.clone();
             self.stores
                 .client
@@ -865,6 +868,9 @@ impl Browser {
         // never let the user detach. Once detached, we never pin.
         if self.redteam_running && self.redteam_log_stick {
             self.redteam_log_scroll.scroll_to_bottom();
+        }
+        if self.redteam_running && self.scan_activity_stick {
+            self.scan_activity_scroll.scroll_to_bottom();
         }
         // A finished scan lands its report in the report window — after the
         // scan is back in place (open_report_window reads self.scan).
