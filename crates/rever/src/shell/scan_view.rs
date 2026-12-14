@@ -144,7 +144,11 @@ impl Browser {
                 }))
                 .child("Results")
         };
-        let pill = if running && working > 0 {
+        // The start: the target tab is read for pages before any agent starts.
+        let found = scan.pages_found().filter(|_| running);
+        let pill = if found.is_some() {
+            "Finding pages".to_owned()
+        } else if running && working > 0 {
             format!("{working} working")
         } else if running {
             "Starting".to_owned()
@@ -186,7 +190,10 @@ impl Browser {
             .child(div().flex_1())
             .child(stat(
                 "Pages",
-                format!("{} / {}", scan.pages_seen(), scan.pages()),
+                match &found {
+                    Some(found) => format!("{} found", found.len()),
+                    None => format!("{} / {}", scan.pages_seen(), scan.pages()),
+                },
             ))
             .child(stat(count_label, count.to_string()))
             .child(
@@ -226,6 +233,28 @@ impl Browser {
         )
         .size_full();
         let label = match agent {
+            Some(agent) if found.is_some() => div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_color(color)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("TARGET TAB"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(rgb(CRT_FG))
+                        .child(path_of(&agent.page)),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(CRT_DIM))
+                        .child("Reading links. No clicks."),
+                ),
             Some(agent) => div()
                 .flex()
                 .items_center()
@@ -261,7 +290,7 @@ impl Browser {
                 .text_color(rgb(CRT_DIM))
                 .child("No agent has a page yet"),
         };
-        let action = agent.map(|agent| {
+        let action = agent.filter(|_| found.is_none()).map(|agent| {
             let bar = agent
                 .cap
                 .map(|cap| progress(agent.actions, cap, color, 120.0));
@@ -358,10 +387,94 @@ impl Browser {
                             .child(centre)
                             .child(log),
                     )
-                    .child(self.scan_rail(scan, agents, agent.map(|agent| agent.number), cx)),
+                    .child(match found {
+                        Some(found) => start_rail(
+                            &found,
+                            starting(found.len(), scan.agent_slots(), scan.explores()),
+                        ),
+                        None => self.scan_rail(scan, agents, agent.map(|agent| agent.number), cx),
+                    }),
             )
             .into_any_element()
     }
+}
+
+/// How many pages of the `found` ones get a tab when the scan starts: an exploring
+/// scan runs one worker per tab up to its `slots`, a watching one opens every page.
+/// The rail shows that many cards to come and no more.
+fn starting(found: usize, slots: usize, explores: bool) -> usize {
+    if explores { found.min(slots) } else { found }
+}
+
+/// A rail heading.
+fn heading(text: &'static str) -> gpui::Div {
+    div()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(CRT_DIM))
+        .child(text)
+}
+
+/// The rail's frame: a fixed column right of the view that scrolls on its own.
+fn rail() -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("scan-rail")
+        .w(px(280.0))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .border_l_1()
+        .border_color(rgb(CRT_EDGE))
+        .overflow_y_scroll()
+}
+
+/// The rail while the target is read: an empty card per agent to come, then the
+/// pages found so far with the agent each goes to.
+fn start_rail(found: &[String], starts: usize) -> gpui::Stateful<gpui::Div> {
+    // Numbers are given in the order the tabs answer, so none is promised here.
+    let empty = (0..starts).map(|_| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .p(px(8.0))
+            .rounded(px(5.0))
+            .border_1()
+            .border_dashed()
+            .border_color(rgb(CRT_EDGE))
+            .child(div().text_color(rgb(CRT_DIM)).child("Waiting for pages"))
+    });
+    let rows = found.iter().enumerate().map(|(index, page)| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .text_color(rgb(CRT_FG))
+                    .child(path_of(page)),
+            )
+            .child(if index < starts {
+                div().text_color(rgb(CRT_GREEN)).child("starts")
+            } else {
+                div().text_color(rgb(CRT_DIM)).child("waiting")
+            })
+    });
+    rail()
+        .child(heading("AGENTS"))
+        .children(empty)
+        .child(heading("PAGES FOUND"))
+        .children(rows)
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(CRT_DIM))
+                .child("The first pages start together. The rest wait in the queue."),
+        )
 }
 
 impl Browser {
@@ -375,13 +488,6 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let hover = rgb(CRT_HOVER);
-        let heading = |text: &'static str| {
-            div()
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(CRT_DIM))
-                .child(text)
-        };
         let cards = agents.iter().map(|agent| {
             let number = agent.number;
             let color = rgb(agent_color(number));
@@ -470,17 +576,7 @@ impl Browser {
                         .child(path_of(&page.url)),
                 )
         });
-        div()
-            .id("scan-rail")
-            .w(px(280.0))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .border_l_1()
-            .border_color(rgb(CRT_EDGE))
-            .overflow_y_scroll()
+        rail()
             .child(heading("AGENTS"))
             .children(cards)
             .child(heading("PAGES"))
@@ -552,5 +648,20 @@ mod tests {
                 (String::new(), CRT_DIM, true),
             ]
         );
+    }
+
+    #[test]
+    fn an_exploring_scan_starts_one_tab_per_worker_at_most() {
+        assert_eq!((starting(6, 3, true), starting(2, 3, true)), (3, 2));
+    }
+
+    #[test]
+    fn a_site_with_no_links_starts_one_tab_only() {
+        assert_eq!(starting(1, 3, true), 1);
+    }
+
+    #[test]
+    fn a_watching_scan_opens_a_tab_for_every_page_found() {
+        assert_eq!(starting(5, 3, false), 5);
     }
 }
