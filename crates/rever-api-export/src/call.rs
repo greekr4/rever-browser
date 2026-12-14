@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rever_cli_spec::cli_spec::{
     CliCommand, CliEffect, OUTCOME_UNKNOWN, Record, WRITES_DISABLED, build_cli_request,
@@ -127,9 +127,72 @@ pub struct KeptSignIn {
 struct Kept {
     /// What the token of the sign-in call fills, when it answered.
     headers: Option<Record<String>>,
-    /// Every cookie the site set, by name, in the order it set them. A client
-    /// has no cookie jar, so the runner is one.
-    cookies: Record<String>,
+    /// Every cookie the site set, in the order it set them. A client has no
+    /// cookie jar, so the runner is one.
+    cookies: Vec<Cookie>,
+}
+
+/// A cookie the site set, with what limits where it goes and how long.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Cookie {
+    name: String,
+    value: String,
+    /// The path it goes to, and every path below it.
+    path: String,
+    /// Sent over HTTPS only. A loopback host counts as secure, as browsers do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    secure: bool,
+    /// When it ends, in seconds since 1970. `None` keeps it until the site
+    /// takes it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires: Option<u64>,
+}
+
+impl Cookie {
+    /// Whether the cookie goes with a request to `url` at `now` (seconds since 1970).
+    fn goes_to(&self, url: &Url, now: u64) -> bool {
+        let secure = url.scheme() == "https"
+            || match url.host() {
+                Some(url::Host::Domain(host)) => host == "localhost",
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+        !self.ended(now) && (!self.secure || secure) && path_matches(&self.path, url.path())
+    }
+
+    fn ended(&self, now: u64) -> bool {
+        self.expires.is_some_and(|expires| expires <= now)
+    }
+}
+
+/// Whether a cookie of `path` goes to a request for `request` (RFC 6265 5.1.4):
+/// the same path, or one below it.
+fn path_matches(path: &str, request: &str) -> bool {
+    request == path
+        || request.starts_with(path)
+            && (path.ends_with('/') || request[path.len()..].starts_with('/'))
+}
+
+/// Now, in seconds since 1970.
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// The cookies of `cookies` that go with a request to `url` at `now`, the longest
+/// path first, as a browser orders them.
+fn cookies_for<'a>(cookies: &'a [Cookie], url: &str, now: u64) -> Vec<&'a Cookie> {
+    let Ok(url) = Url::parse(url) else {
+        return Vec::new();
+    };
+    let mut going: Vec<&Cookie> = cookies
+        .iter()
+        .filter(|cookie| cookie.goes_to(&url, now))
+        .collect();
+    going.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
+    going
 }
 
 impl KeptSignIn {
@@ -175,24 +238,22 @@ impl KeptSignIn {
         self.change(|kept| kept.headers = Some(headers));
     }
 
-    /// Keeps what the site set in `reply`: a cookie it set, or one it took back.
-    fn keep_cookies(&self, reply: &Reply) {
-        if reply.set_cookies.is_empty() {
+    /// Keeps what the site set in `reply` to a request for `url`: a cookie it set,
+    /// or one it took back. A cookie that has ended is dropped.
+    fn keep_cookies(&self, reply: &Reply, url: &str) {
+        let (Ok(url), false) = (Url::parse(url), reply.set_cookies.is_empty()) else {
             return;
-        }
+        };
+        let now = now();
         self.change(|kept| {
             for header in &reply.set_cookies {
-                if let Some((name, value)) = set_cookie(header) {
-                    match value {
-                        Some(value) => {
-                            kept.cookies.insert(name.to_owned(), value.to_owned());
-                        }
-                        None => {
-                            kept.cookies.shift_remove(name);
-                        }
-                    }
+                if let Some(cookie) = set_cookie(header, &url, now) {
+                    kept.cookies
+                        .retain(|old| (&old.name, &old.path) != (&cookie.name, &cookie.path));
+                    kept.cookies.push(cookie);
                 }
             }
+            kept.cookies.retain(|cookie| !cookie.ended(now));
         });
     }
 
@@ -221,43 +282,89 @@ impl KeptSignIn {
     }
 }
 
-/// The cookie a `Set-Cookie` header sets: its name, and its value or `None`
-/// when it ends the cookie at once (an empty value or `Max-Age=0`). `None`
-/// altogether for a header that sets none.
-fn set_cookie(header: &str) -> Option<(&str, Option<&str>)> {
-    let (pair, rest) = header.split_once(';').unwrap_or((header, ""));
-    let (name, value) = pair.split_once('=')?;
-    // shortcut: `Expires` in the past is not read, since few sites end a cookie that way; add an HTTP date reader if one does.
-    let ends = value.is_empty()
-        || rest.split(';').any(|attribute| {
-            attribute
-                .trim()
-                .strip_prefix("Max-Age=")
-                .and_then(|seconds| seconds.trim().parse::<i64>().ok())
-                .is_some_and(|seconds| seconds <= 0)
-        });
-    Some((name.trim(), (!ends).then(|| value.trim())))
+/// The cookie a `Set-Cookie` header of an answer to `url` sets at `now`, with its
+/// `Path`, `Secure` and end (`Max-Age` before `Expires`). A cookie that ends at
+/// once (an empty value, `Max-Age=0` or an `Expires` in the past) comes back
+/// ended, so keeping it drops the cookie of its name and path. `None` for a
+/// header that sets none.
+fn set_cookie(header: &str, url: &Url, now: u64) -> Option<Cookie> {
+    let mut parts = header.split(';');
+    let (name, value) = parts.next()?.split_once('=')?;
+    let mut cookie = Cookie {
+        name: name.trim().to_owned(),
+        value: value.trim().to_owned(),
+        path: default_path(url.path()).to_owned(),
+        secure: false,
+        expires: None,
+    };
+    let mut max_age = None;
+    for attribute in parts {
+        let (key, text) = attribute.split_once('=').unwrap_or((attribute, ""));
+        let text = text.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "path" if text.starts_with('/') => text.clone_into(&mut cookie.path),
+            "secure" => cookie.secure = true,
+            "max-age" => max_age = text.parse::<i64>().ok().or(max_age),
+            "expires" => cookie.expires = http_date(text).or(cookie.expires),
+            _ => {}
+        }
+    }
+    if let Some(seconds) = max_age {
+        // `Max-Age=0` or less ends it at once.
+        cookie.expires = Some(
+            u64::try_from(seconds)
+                .ok()
+                .filter(|seconds| *seconds > 0)
+                .map_or(0, |seconds| now.saturating_add(seconds)),
+        );
+    }
+    if cookie.name.is_empty() {
+        return None;
+    }
+    if cookie.value.is_empty() {
+        cookie.expires = Some(0);
+    }
+    Some(cookie)
+}
+
+/// The path a cookie set without a `Path` goes to (RFC 6265 5.1.4): the request
+/// path up to its last `/`, or `/`.
+fn default_path(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(last) => &path[..last],
+    }
+}
+
+/// An HTTP date in seconds since 1970, also in the dashed form `Wed, 21-Oct-2026
+/// 07:28:00 GMT` that many sites send. `None` for a date that does not read.
+fn http_date(text: &str) -> Option<u64> {
+    httpdate::parse_http_date(text)
+        .or_else(|_| httpdate::parse_http_date(&text.replace('-', " ")))
+        .ok()?
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|since| since.as_secs())
 }
 
 /// The value a csrf or xsrf session header repeats: the cookie named after what
 /// is left of the header without its `x-` and its `-token`, as `x-csrf-token`
 /// and the cookie `csrf`, `csrftoken` or `csrf-8202`. Another header repeats none.
-fn repeats(cookies: &Record<String>, header: &str) -> Option<String> {
+fn repeats(cookies: &[&Cookie], header: &str) -> Option<String> {
     let stem = header.strip_prefix("x-").unwrap_or(header);
     let stem = stem.strip_suffix("-token").unwrap_or(stem);
     if stem != "csrf" && stem != "xsrf" {
         return None;
     }
-    cookies
-        .get(stem)
-        .or_else(|| cookies.get(&format!("{stem}token")))
-        .or_else(|| {
-            cookies
-                .iter()
-                .find(|(name, _)| name.starts_with(&format!("{stem}-")))
-                .map(|(_, value)| value)
-        })
-        .cloned()
+    let named = |test: &dyn Fn(&str) -> bool| {
+        cookies
+            .iter()
+            .find(|cookie| test(&cookie.name))
+            .map(|cookie| cookie.value.clone())
+    };
+    named(&|name| name == stem)
+        .or_else(|| named(&|name| name == format!("{stem}token")))
+        .or_else(|| named(&|name| name.starts_with(&format!("{stem}-"))))
 }
 
 impl Runner {
@@ -358,7 +465,7 @@ impl Runner {
         }
         // A header flag goes out as the request header of its name.
         headers.extend(built.headers);
-        headers.extend(self.sign_in(command));
+        headers.extend(self.sign_in(command, &built.url));
         Ok(Request {
             url: built.url,
             method: built.method,
@@ -379,7 +486,9 @@ impl Runner {
         self.fetch_csrf(endpoint).await;
         let request = self.plan(endpoint, flags)?;
         let reply = self.transport.send(&request).await;
-        self.kept.as_ref().inspect(|kept| kept.keep_cookies(&reply));
+        self.kept
+            .as_ref()
+            .inspect(|kept| kept.keep_cookies(&reply, &request.url));
         self.keep_sign_in(endpoint, &reply);
         let reply = match self.bundle.is_sign_in(&endpoint.command) {
             true => Reply {
@@ -423,8 +532,12 @@ impl Runner {
     /// none yet, a call behind none needs none, and the site answers the others
     /// with a 401 that names what to set. Half a sign-in is none, so a variable
     /// that is not set keeps the others home too.
-    fn sign_in(&self, command: &CliCommand) -> Vec<(String, String)> {
+    fn sign_in(&self, command: &CliCommand, url: &str) -> Vec<(String, String)> {
         let kept = self.kept.as_deref().map(KeptSignIn::kept);
+        let cookies = kept
+            .as_ref()
+            .map(|kept| cookies_for(&kept.cookies, url, now()))
+            .unwrap_or_default();
         let credentials = |found: &Record<String>| {
             found
                 .iter()
@@ -442,13 +555,10 @@ impl Runner {
                 .unwrap_or_default(),
         };
         // The cookies the site set go along, unless the sign-in of the bundle brings its own.
-        if !headers.iter().any(|(name, _)| name == "cookie")
-            && let Some(cookies) = kept.as_ref().map(|kept| &kept.cookies)
-            && !cookies.is_empty()
-        {
+        if !headers.iter().any(|(name, _)| name == "cookie") && !cookies.is_empty() {
             let cookie = cookies
                 .iter()
-                .map(|(name, value)| format!("{name}={value}"))
+                .map(|cookie| format!("{}={}", cookie.name, cookie.value))
                 .collect::<Vec<_>>()
                 .join("; ");
             headers.push(("cookie".to_owned(), cookie));
@@ -457,7 +567,7 @@ impl Runner {
             if headers.iter().any(|(sent, _)| sent == name) {
                 continue;
             }
-            if let Some(value) = kept.as_ref().and_then(|kept| repeats(&kept.cookies, name)) {
+            if let Some(value) = repeats(&cookies, name) {
                 headers.push((name.clone(), value));
             }
         }
@@ -472,11 +582,13 @@ impl Runner {
             return;
         };
         let held = kept.kept();
+        let now = now();
+        let live: Vec<&Cookie> = held.cookies.iter().filter(|c| !c.ended(now)).collect();
         let lacks = endpoint
             .command
             .session_headers
             .iter()
-            .any(|name| session_header(name) && repeats(&held.cookies, name).is_none());
+            .any(|name| session_header(name) && repeats(&live, name).is_none());
         if !lacks {
             return;
         }
@@ -489,7 +601,7 @@ impl Runner {
             return;
         };
         let reply = self.transport.send(&request).await;
-        kept.keep_cookies(&reply);
+        kept.keep_cookies(&reply, &request.url);
     }
 }
 
@@ -579,7 +691,7 @@ struct SignInFile {
     #[serde(default)]
     headers: Record<String>,
     #[serde(default)]
-    cookies: Record<String>,
+    cookies: Vec<Cookie>,
 }
 
 /// The answer of the sign-in as it is shown: its JSON with every text value as
@@ -1264,7 +1376,7 @@ mod tests {
             let file = scratch.file(
                 "sign-in.json",
                 r#"{ "origin": "http://api.shop.test", "headers": { "authorization": "Bearer old" },
-                     "cookies": { "sid": "old" } }"#,
+                     "cookies": [{ "name": "sid", "value": "old", "path": "/" }] }"#,
                 0o600,
             );
             let (next, site) = signed_in(signing_in(BY_NAME), LOGIN_ANSWER);
@@ -1317,6 +1429,82 @@ mod tests {
                 .map(|request| header(request, "cookie"))
                 .collect();
             assert_eq!(cookies, [None, Some("sid=abc".to_owned())]);
+        }
+
+        #[tokio::test]
+        async fn a_cookie_goes_only_where_its_path_secure_and_expires_let_it() {
+            let mut site = Site::new(200, LOGIN_ANSWER);
+            Arc::get_mut(&mut site)
+                .expect("one owner")
+                .login
+                .set_cookies = sets(&[
+                "sid=abc; Path=/; Secure; HttpOnly",
+                "admin=1; Path=/admin",
+                "old=1; Path=/; Expires=Wed, 21 Oct 2015 07:28:00 GMT",
+                "late=1; path=/api; expires=Fri, 01-Jan-2100 00:00:00 GMT",
+            ]);
+            let runner = keeping(signing_in(BY_NAME), Credentials::None, site.clone());
+            sign_in_then_read(&runner).await;
+            // The read goes to /api/product/7 over https: the longest path first.
+            assert_eq!(
+                header(&requests(&site)[1], "cookie").as_deref(),
+                Some("late=1; sid=abc")
+            );
+        }
+
+        #[test]
+        fn a_set_cookie_header_keeps_its_path_secure_flag_and_end() {
+            let url = Url::parse("http://127.0.0.1:8202/api/auth/login").expect("a URL");
+            let now = 1_000;
+            let cookie = |header| set_cookie(header, &url, now).expect("a cookie");
+            let plain = cookie("sid=abc");
+            assert_eq!(
+                (plain.path.as_str(), plain.secure, plain.expires),
+                ("/api/auth", false, None)
+            );
+            let set = cookie(
+                "sid=abc; Secure; Path=/api; Max-Age=60; Expires=Wed, 21 Oct 2015 07:28:00 GMT",
+            );
+            assert_eq!(
+                (set.path.as_str(), set.secure, set.expires),
+                ("/api", true, Some(1_060))
+            );
+            for ended in [
+                "sid=; Path=/",
+                "sid=abc; Max-Age=0",
+                "sid=abc; Max-Age=-5",
+                "sid=abc; Expires=Wed, 21 Oct 2015 07:28:00 GMT",
+            ] {
+                assert!(cookie(ended).ended(now), "{ended}");
+            }
+            assert_eq!(
+                cookie("sid=abc; Expires=Fri, 01-Jan-2100 00:00:00 GMT").expires,
+                Some(4_102_444_800)
+            );
+            assert!(set_cookie("no pair here", &url, now).is_none());
+        }
+
+        #[test]
+        fn a_cookie_goes_below_its_path_to_a_secure_origin_before_it_ends() {
+            let cookie = Cookie {
+                name: "sid".to_owned(),
+                value: "abc".to_owned(),
+                path: "/api".to_owned(),
+                secure: true,
+                expires: Some(2_000),
+            };
+            let goes = |url: &str, now| cookie.goes_to(&Url::parse(url).expect("a URL"), now);
+            assert!(goes("https://a.test/api", 1_000));
+            assert!(goes("https://a.test/api/items", 1_000));
+            assert!(!goes("https://a.test/apis", 1_000), "not a path below");
+            assert!(!goes("https://a.test/", 1_000));
+            assert!(!goes("http://a.test/api", 1_000), "secure over http");
+            assert!(
+                goes("http://127.0.0.1:8202/api", 1_000),
+                "loopback counts as secure"
+            );
+            assert!(goes("http://localhost:8202/api", 1_000));
+            assert!(!goes("https://a.test/api", 2_000), "ended");
         }
 
         #[tokio::test]

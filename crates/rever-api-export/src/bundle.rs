@@ -140,13 +140,14 @@ pub struct SignInCall {
 }
 
 impl SignInCall {
-    /// The call of `site` that signs in: the first write command whose path says so.
-    /// A login comes before a call to a token, a session or an auth. `None` when no
-    /// write command of the site does.
+    /// The call of `site` that signs in: the first write command whose last path
+    /// segment says so. A login comes before a call to a token, a session or an
+    /// auth. `None` when no write command of the site does.
     fn of(site: &ShelfSite) -> Option<Self> {
         /// 0 for a login, 1 for a token, a session or an auth, and `None` for the
-        /// rest. Only a method that sends takes a sign-in. A path segment reads the
-        /// same without its `-` and `_`.
+        /// rest. Only a method that sends takes a sign-in, and only the last path
+        /// segment counts, so `/login/otp/resend` and `/auth/login/forgot` are no
+        /// sign-in. A path segment reads the same without its `-` and `_`.
         fn rank(endpoint: &ShelfEndpoint) -> Option<u8> {
             if !matches!(
                 endpoint.command.method.to_ascii_uppercase().as_str(),
@@ -154,20 +155,12 @@ impl SignInCall {
             ) {
                 return None;
             }
-            let words = path_words(&endpoint.command.path);
-            let last = words.last()?;
-            if words
-                .iter()
-                .any(|word| matches!(word.as_str(), "login" | "signin" | "logon"))
-            {
-                Some(0)
-            } else if matches!(
-                last.as_str(),
-                "token" | "session" | "sessions" | "auth" | "authenticate"
-            ) {
-                Some(1)
-            } else {
-                None
+            let path = &endpoint.command.path;
+            let words = path_words(path.strip_suffix('/').unwrap_or(path));
+            match words.last()?.as_str() {
+                "login" | "signin" | "logon" => Some(0),
+                "token" | "session" | "sessions" | "auth" | "authenticate" => Some(1),
+                _ => None,
             }
         }
         site.endpoints
@@ -812,6 +805,22 @@ mod tests {
         fn a_login_call_comes_before_a_token_call() {
             let bundle = site_bundle(&[("POST", "/oauth/token"), ("POST", "/api/auth/login")]);
             assert_eq!(sign_in(&bundle).as_deref(), Some("post-api-auth-login"));
+        }
+
+        #[test]
+        fn only_a_login_at_the_end_of_the_path_is_the_sign_in() {
+            let bundle = site_bundle(&[
+                ("POST", "/api/auth/login/forgot"),
+                ("POST", "/login/otp/resend"),
+                ("POST", "/api/login/delete"),
+                ("POST", "/api/auth/login"),
+            ]);
+            assert_eq!(sign_in(&bundle).as_deref(), Some("post-api-auth-login"));
+            let behind = site_bundle(&[
+                ("POST", "/api/auth/login/forgot"),
+                ("POST", "/login/otp/resend"),
+            ]);
+            assert_eq!(sign_in(&behind), None);
         }
 
         #[test]

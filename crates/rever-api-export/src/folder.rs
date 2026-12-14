@@ -167,7 +167,7 @@ impl Export {
         fs::create_dir_all(&self.dir).map_err(|error| failed(&self.dir, error))?;
         for (name, text) in self.files.entries() {
             let path = self.dir.join(name);
-            fs::write(&path, text).map_err(|error| failed(&path, error))?;
+            write_public(&path, text).map_err(|error| failed(&path, error))?;
         }
         // Without a sign-in a `secrets.json` already in the folder is the user's and stays.
         if let Some(SecretText(text)) = &self.secrets {
@@ -189,7 +189,7 @@ impl Export {
         }
         if !ignored.is_empty() {
             let ignore = self.dir.join(GITIGNORE);
-            fs::write(&ignore, ignored).map_err(|error| failed(&ignore, error))?;
+            write_public(&ignore, &ignored).map_err(|error| failed(&ignore, error))?;
         }
         Ok(())
     }
@@ -212,11 +212,22 @@ impl ExportFiles {
     }
 }
 
-/// Writes `text` to a file only its owner can read. The text goes into a new file
-/// of mode 600 beside `path`, which then takes the place of `path`: a link at
-/// `path` is replaced, and the file it points to is never written.
-#[cfg(unix)]
+/// Writes `text` to a file only its owner can read, as [`write_new`] does.
 pub(crate) fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    write_new(path, text, 0o600)
+}
+
+/// Writes `text` to a file of the folder that others may read, as [`write_new`]
+/// does. A folder someone else handed over may hold a link at the file's name.
+fn write_public(path: &Path, text: &str) -> io::Result<()> {
+    write_new(path, text, 0o644)
+}
+
+/// Writes `text` into a new file of `mode` beside `path`, which then takes the
+/// place of `path`: a link at `path` is replaced, and the file it points to is
+/// never written.
+#[cfg(unix)]
+fn write_new(path: &Path, text: &str, mode: u32) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -225,7 +236,7 @@ pub(crate) fn write_private(path: &Path, text: &str) -> io::Result<()> {
     let written = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(mode)
         .open(&fresh)
         .and_then(|mut file| file.write_all(text.as_bytes()))
         .and_then(|()| fs::rename(&fresh, path));
@@ -236,7 +247,7 @@ pub(crate) fn write_private(path: &Path, text: &str) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn write_private(path: &Path, text: &str) -> io::Result<()> {
+fn write_new(path: &Path, text: &str, _mode: u32) -> io::Result<()> {
     fs::write(path, text)
 }
 
@@ -1135,6 +1146,32 @@ mod tests {
                 fs::read_to_string(scratch.path().join(FOLDER).join(GITIGNORE)).expect("reads"),
                 "secrets.json\nsign-in.json\n"
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn no_file_of_the_folder_is_written_through_a_link() {
+            let scratch = Scratch::new("folder-links");
+            let dir = scratch.path().join(FOLDER);
+            fs::create_dir_all(&dir).expect("makes the folder");
+            let elsewhere = scratch.path().join("elsewhere.txt");
+            fs::write(&elsewhere, "kept").expect("writes");
+            let names = [API_JSON, API_CURL_SH, MCP_JSON, README_MD, GITIGNORE];
+            for name in names {
+                std::os::unix::fs::symlink(&elsewhere, dir.join(name)).expect("links");
+            }
+            // A sign-in file is there, so the export writes the `.gitignore` too.
+            fs::write(dir.join(SIGN_IN_JSON), "{}").expect("writes");
+
+            export(&shelf_site(), scratch.path())
+                .write()
+                .expect("writes");
+
+            assert_eq!(fs::read_to_string(&elsewhere).expect("reads"), "kept");
+            for name in names {
+                let meta = fs::symlink_metadata(dir.join(name)).expect("is there");
+                assert!(meta.file_type().is_file(), "{name}");
+            }
         }
 
         #[cfg(unix)]
