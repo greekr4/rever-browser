@@ -368,6 +368,13 @@ impl Browser {
     ) {
         let mut scan = crate::scan::ScanRun::api_scan(target, pages);
         scan.set_explore(explore, confirmed);
+        // A scan without model workers takes a limit of its own: the field shows it.
+        let taken = scan
+            .pages()
+            .map_or_else(|| "all".to_owned(), |pages| pages.to_string());
+        self.views
+            .redteam_pages
+            .update(cx, |input, cx| input.set_placeholder(taken, cx));
         scan.set_share(
             self.tool_context
                 .state::<rever_tools_browser::explore_share::ExploreShare>(),

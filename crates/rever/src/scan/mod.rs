@@ -19,7 +19,7 @@ use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
 use rever_tool_profile::risky_tools::own_cli_calls;
 use rever_tools_api::tool::ToolDef;
-use rever_tools_browser::explore_ledger::{PageClaim, PageState, page_key as shape_of};
+use rever_tools_browser::explore_ledger::{PAGE_CAP, PageClaim, PageState, page_key as shape_of};
 use rever_tools_browser::explore_share::ExploreShare;
 use rever_tools_redteam::findings::MachineFinding;
 use rever_ui_kit::i18n::Lang;
@@ -77,10 +77,10 @@ const MIN_PARALLEL: usize = 2;
 const API_BACKOFF: Duration = Duration::from_secs(20);
 /// Workers a page or an endpoint gets when the model's API cuts one off.
 const WORKER_TRIES: u8 = 2;
-/// Pages in a row whose workers failed with their tries spent, with none done in
-/// between, after which an exploring scan stops: the model's usage limit or a lost
-/// sign in fails every worker, and without a page or time limit nothing else would
-/// end the scan.
+/// Pages in a row whose workers failed with their tries spent or ended without a
+/// tool call, with none done in between, after which an exploring scan stops: the
+/// model's usage limit or a lost sign in fails every worker, and without a page or
+/// time limit nothing else would end the scan.
 const FAILED_IN_A_ROW: u8 = 3;
 const LOG_CAP: usize = 500;
 /// Characters of the model's text one `text` event keeps.
@@ -159,10 +159,20 @@ pub fn pages_label(seen: u32, limit: Option<u32>) -> String {
     }
 }
 
+/// Whether a path segment names an item rather than a screen: it has a hyphen, an
+/// underscore or a digit, is long, or is a folded id. `/admin/users` is a screen,
+/// `/article/how-to` an item.
+fn names_an_item(segment: &str) -> bool {
+    segment.starts_with(':')
+        || segment.len() > 20
+        || segment.contains(['-', '_'])
+        || segment.contains(|c: char| c.is_ascii_digit())
+}
+
 /// The parent of a page's shape ([`shape_of`]) that [`PAGES_PER_PARENT`] counts
 /// under: its path, or its hash route when it has one, without the last segment
-/// (`/article/*` for `/article/how-to`). `None` for a top level page, which is a
-/// screen of the site's own.
+/// (`/article/*` for `/article/how-to`). `None` for a top level page and for a last
+/// segment that names a screen ([`names_an_item`]): those always queue.
 fn parent_shape(url: &str) -> Option<String> {
     let key = shape_of(url)?;
     let rest = key.split_once("://")?.1;
@@ -179,8 +189,8 @@ fn parent_shape(url: &str) -> Option<String> {
             route.split('?').next().unwrap_or(route),
         )
     };
-    let (parent, _) = tail.rsplit_once('/')?;
-    (!parent.is_empty()).then(|| format!("{head}{parent}/*"))
+    let (parent, last) = tail.rsplit_once('/')?;
+    (!parent.is_empty() && names_an_item(last)).then(|| format!("{head}{parent}/*"))
 }
 /// The longest an API scan reads the target's links before it starts, counted from
 /// when the target's tab opened; also how long the app waits for one read's answer.
@@ -681,6 +691,8 @@ struct Turn {
     limit: Option<Duration>,
     /// Page actions an explore worker took ([`EXPLORE_ACTIONS`]).
     actions: u8,
+    /// Tool calls the worker made.
+    calls: u8,
     /// The worker's number in the scan's log (`w1`, `w2` and on).
     id: u32,
     /// Tokens the worker spent, for the log.
@@ -718,6 +730,7 @@ impl Turn {
             started: Instant::now(),
             limit,
             actions: 0,
+            calls: 0,
             id,
             tokens: 0,
             pending_calls: Vec::new(),
@@ -918,9 +931,16 @@ pub struct ScanRun {
     explore: bool,
     /// Tokens all explore workers spent so far.
     explore_tokens: u64,
-    /// Pages queued under each parent path ([`parent_shape`]), and the ones left out
-    /// past [`PAGES_PER_PARENT`].
+    /// Pages queued under each parent path ([`parent_shape`]).
     parents: std::collections::HashMap<String, usize>,
+    /// Page shapes left out of the queue, each counted once.
+    left_out: std::collections::HashSet<String>,
+    /// Pages left out under each parent that had its [`PAGES_PER_PARENT`].
+    cut_parents: std::collections::BTreeMap<String, usize>,
+    /// Pages left out because the ledger held [`PAGE_CAP`] pages.
+    ledger_left_out: usize,
+    /// The scan logged that its model gives no token count.
+    uncounted_noted: bool,
     /// Pages in a row whose workers failed ([`FAILED_IN_A_ROW`]).
     failed_in_a_row: u8,
     /// Why the scan stopped itself. `None` is the user's stop.
@@ -1010,7 +1030,8 @@ impl ScanRun {
             pending_machine_findings: Vec::new(),
             report: String::new(),
             html: String::new(),
-            endpoints: Default::default(),
+            // Every endpoint the scan saw stays until its report and export are written.
+            endpoints: rever_ui_apimap::api_map_panel::EndpointMap::uncapped(),
             since_ms: 0,
             log: Vec::new(),
             activity: ActivityLog::default(),
@@ -1027,6 +1048,10 @@ impl ScanRun {
             explore: false,
             explore_tokens: 0,
             parents: Default::default(),
+            left_out: Default::default(),
+            cut_parents: Default::default(),
+            ledger_left_out: 0,
+            uncounted_noted: false,
             failed_in_a_row: 0,
             stop_why: None,
             run_log: None,
@@ -1160,14 +1185,26 @@ impl ScanRun {
     fn take_start_pages(&mut self, pages: Vec<String>) {
         let mut links = vec![self.target.clone()];
         links.extend(pages);
-        let mut per_parent = std::collections::HashMap::<String, usize>::new();
-        links.retain(|url| {
-            parent_shape(url).is_none_or(|parent| {
-                let count = per_parent.entry(parent).or_default();
+        // Only an exploring scan gives each page a worker. One without opens them all.
+        if self.explore {
+            let mut per_parent = std::collections::HashMap::<String, usize>::new();
+            let mut cut = Vec::new();
+            links.retain(|url| {
+                let Some(parent) = parent_shape(url) else {
+                    return true;
+                };
+                let count = per_parent.entry(parent.clone()).or_default();
                 *count += 1;
-                *count <= PAGES_PER_PARENT
-            })
-        });
+                let keep = *count <= PAGES_PER_PARENT;
+                if !keep {
+                    cut.push((parent, url.clone()));
+                }
+                keep
+            });
+            for (parent, url) in cut {
+                self.cut_page(parent, &url);
+            }
+        }
         if let Some(max) = self.pages {
             links.truncate((max as usize).max(1));
         }
@@ -1360,10 +1397,17 @@ impl ScanRun {
             let Some(shape) = shape_of(&link) else {
                 continue;
             };
-            if self.share.with(|ledger| ledger.page(&shape).is_none()) != Some(true)
-                || self.parent_full(&link)
-                || self.share.with(|ledger| ledger.add_page(&shape)) != Some(true)
+            if self.left_out.contains(&shape)
+                || self.share.with(|ledger| ledger.page(&shape).is_none()) != Some(true)
             {
+                continue;
+            }
+            if self.parent_full(&link) {
+                continue;
+            }
+            // The ledger did not know the page, so a refusal means it is full.
+            if self.share.with(|ledger| ledger.add_page(&shape)) != Some(true) {
+                self.ledger_full(shape);
                 continue;
             }
             self.queue_page(link);
@@ -1384,12 +1428,25 @@ impl ScanRun {
         let Some(parent) = parent_shape(url) else {
             return false;
         };
-        let count = self.parents.entry(parent.clone()).or_default();
-        if *count < PAGES_PER_PARENT {
+        if self.parents.get(&parent).copied().unwrap_or(0) < PAGES_PER_PARENT {
             return false;
         }
-        *count += 1;
-        if *count == PAGES_PER_PARENT + 1 {
+        self.cut_page(parent, url);
+        true
+    }
+
+    /// Leave `url` out past the [`PAGES_PER_PARENT`] of its `parent`: counted once per
+    /// page shape, the parent's first logged.
+    fn cut_page(&mut self, parent: String, url: &str) {
+        let Some(shape) = shape_of(url) else {
+            return;
+        };
+        if !self.left_out.insert(shape) {
+            return;
+        }
+        let cut = self.cut_parents.entry(parent.clone()).or_default();
+        *cut += 1;
+        if *cut == 1 {
             self.log(
                 LineKind::Phase,
                 format!(
@@ -1402,7 +1459,23 @@ impl ScanRun {
                 json!({ "parent": parent, "pages": PAGES_PER_PARENT }),
             );
         }
-        true
+    }
+
+    /// The ledger refused the new page `shape`: it holds [`PAGE_CAP`] pages. The
+    /// first page it leaves out is logged.
+    fn ledger_full(&mut self, shape: String) {
+        if !self.left_out.insert(shape) {
+            return;
+        }
+        self.ledger_left_out += 1;
+        if self.ledger_left_out == 1 {
+            self.log(
+                LineKind::Phase,
+                format!("The page ledger holds {PAGE_CAP} pages. New pages are left out"),
+                None,
+            );
+            self.record("ledger_full", json!({ "pages": PAGE_CAP }));
+        }
     }
 
     /// Queue `url` for an explore worker. Its tile waits for a tab.
@@ -2071,6 +2144,7 @@ impl ScanRun {
                     // cut off at its deadline, or refused by the dedup/noise gate,
                     // persisted nothing yet still bumped the count.
                     turn.outcome.pending_cli = !calls.is_empty();
+                    turn.calls = turn.calls.saturating_add(1);
                     // A worker acts on its own tab only: a browser call naming another
                     // tab, or none (the shown tab), ends it before it acts again.
                     // shortcut: the call that names it already ran; refusing it needs
@@ -2563,10 +2637,23 @@ impl ScanRun {
                 "failed"
             };
             if self.explore {
-                match result {
-                    "failed" => self.failed_in_a_row += 1,
-                    "retry" => {}
-                    _ => self.failed_in_a_row = 0,
+                // A model that answers its usage limit as plain text ends done
+                // without a call: that page did no work either.
+                let idle = result == "done" && turn.actions == 0 && turn.calls == 0;
+                if idle || result == "failed" {
+                    self.failed_in_a_row = self.failed_in_a_row.saturating_add(1);
+                } else if result != "retry" {
+                    self.failed_in_a_row = 0;
+                }
+                // Judged when the worker ended: a model that reports usage after its
+                // call (GLM) has a count by then.
+                if turn.calls > 0 && turn.tokens == 0 && !self.uncounted_noted {
+                    self.uncounted_noted = true;
+                    self.turn_log(
+                        &turn,
+                        LineKind::Phase,
+                        "No token count from the model. The scan cannot say what it spent",
+                    );
                 }
                 if self.failed_in_a_row >= FAILED_IN_A_ROW {
                     self.stop_for(format!(
@@ -3090,6 +3177,21 @@ impl ScanRun {
             let used = format!("Explore used {} tokens", grouped(self.explore_tokens));
             self.log(LineKind::Phase, used, None);
         }
+        // What the scan skipped, for the owner to see.
+        let mut skipped: Vec<String> = self
+            .cut_parents
+            .iter()
+            .map(|(parent, count)| format!("{count} page(s) under {parent} were left out"))
+            .collect();
+        if self.ledger_left_out > 0 {
+            skipped.push(format!(
+                "{} page(s) were left out: the page ledger was full",
+                self.ledger_left_out
+            ));
+        }
+        for line in skipped {
+            self.log(LineKind::Phase, line, None);
+        }
         self.log(LineKind::Phase, "Writing report", None);
         self.trace("phase report");
         self.phase = Phase::Report;
@@ -3164,6 +3266,7 @@ impl ScanRun {
                     job: None,
                     stopped: false,
                     actions: 0,
+                    calls: 0,
                     id,
                     tokens: 0,
                     pending_calls: Vec::new(),
@@ -3291,6 +3394,10 @@ impl ScanRun {
                 "pages_done": pages_done,
                 "pages_skipped": pages_skipped,
                 "endpoints": self.site_endpoints(),
+                "pages_left_out": {
+                    "parents": self.cut_parents,
+                    "ledger_full": self.ledger_left_out,
+                },
                 "summaries": summaries,
                 "findings": self.findings,
                 "warnings": self.warnings,
@@ -5563,6 +5670,7 @@ mod tests {
             job: None,
             stopped: false,
             actions: 0,
+            calls: 0,
             id: 0,
             tokens: 0,
             pending_calls: Vec::new(),
@@ -6300,6 +6408,7 @@ mod api_scan_tests {
                 started: Instant::now(),
                 limit: Some(EXPLORE_DEADLINE),
                 actions: 0,
+                calls: 0,
                 id: 1,
                 tokens: 0,
                 pending_calls: Vec::new(),
@@ -7649,6 +7758,49 @@ mod api_scan_tests {
         }
 
         #[test]
+        fn pages_done_without_a_tool_call_count_as_failed() {
+            let mut scan = exploring(None);
+            scan.set_links("");
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.pool.extend((1..=3).map(|n| {
+                let mut turn = live_turn(&lab_page(n));
+                turn.done = true;
+                turn
+            }));
+            scan.reap_pool();
+            assert!(scan.stop);
+        }
+
+        #[test]
+        fn a_worker_that_called_tools_without_a_token_count_is_said_once() {
+            let mut scan = exploring(None);
+            scan.set_links("");
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            let counted = {
+                let mut turn = live_turn(&lab_page(1));
+                (turn.calls, turn.tokens, turn.done) = (2, 900, true);
+                turn
+            };
+            scan.pool.push(counted);
+            scan.reap_pool();
+            let before = logged(&scan, "No token count from the model");
+            scan.pool.extend((2..=3).map(|n| {
+                let mut turn = live_turn(&lab_page(n));
+                (turn.calls, turn.done) = (2, true);
+                turn
+            }));
+            scan.reap_pool();
+            let notes = scan
+                .log
+                .iter()
+                .filter(|line| line.text.contains("No token count from the model"))
+                .count();
+            assert_eq!((before, notes), (false, 1));
+        }
+
+        #[test]
         fn a_page_done_between_failures_keeps_the_scan_going() {
             let mut scan = exploring(None);
             scan.set_links("");
@@ -7656,6 +7808,7 @@ mod api_scan_tests {
             pump(&mut scan, &mut spawned);
             let mut done = live_turn(&lab_page(3));
             done.done = true;
+            done.calls = 1;
             scan.pool.extend([
                 failed_turn(&lab_page(1)),
                 failed_turn(&lab_page(2)),
@@ -7715,13 +7868,53 @@ mod api_scan_tests {
             scan.links_collected(0, &links(&posts));
             scan.collecting.insert(0);
             scan.links_collected(0, &links(&[format!("{LAB}article/post-30"), lab_page(1)]));
+            scan.collecting.insert(0);
+            scan.links_collected(0, &links(&[format!("{LAB}article/post-30")]));
             assert_eq!(scan.queue.len(), 1 + PAGES_PER_PARENT + 1);
             let notes = scan
                 .log
                 .iter()
                 .filter(|line| line.text.contains("/article/*"))
                 .count();
-            assert_eq!(notes, 1);
+            // Posts 9 to 20 and 30, each once.
+            assert_eq!((notes, scan.cut_parents.get("/article/*")), (1, Some(&13)));
+            scan.start_report();
+            assert!(logged(&scan, "13 page(s) under /article/* were left out"));
+        }
+
+        #[test]
+        fn a_full_ledger_is_said_once_and_its_pages_counted() {
+            let mut scan = sharing(None);
+            scan.set_links("");
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            // Three reads of 200 new pages each, the last read twice. The target is
+            // the ledger's first page.
+            for batch in [0, 1, 2, 2] {
+                let pages: Vec<String> = (batch * 200..(batch + 1) * 200).map(lab_page).collect();
+                scan.collecting.insert(0);
+                scan.links_collected(0, &links(&pages));
+            }
+            let notes = scan
+                .log
+                .iter()
+                .filter(|line| line.text.contains("The page ledger holds 500 pages"))
+                .count();
+            assert_eq!(
+                (scan.queue.len(), scan.ledger_left_out, notes),
+                (PAGE_CAP, 600 - (PAGE_CAP - 1), 1)
+            );
+            scan.start_report();
+            assert!(logged(
+                &scan,
+                "101 page(s) were left out: the page ledger was full"
+            ));
+        }
+
+        #[test]
+        fn a_scan_s_endpoint_map_has_no_cap() {
+            let scan = ScanRun::api_scan(LAB, None);
+            assert!(scan.endpoints.is_uncapped());
         }
 
         #[test]
@@ -7729,7 +7922,36 @@ mod api_scan_tests {
             let mut scan = exploring(None);
             let posts: Vec<String> = (1..21).map(|n| format!("{LAB}article/post-{n}")).collect();
             scan.set_links(&links(&posts));
-            assert_eq!(scan.links.len(), 1 + PAGES_PER_PARENT);
+            assert_eq!(
+                (scan.links.len(), scan.cut_parents.get("/article/*")),
+                (1 + PAGES_PER_PARENT, Some(&12))
+            );
+            assert!(logged(&scan, "More pages under /article/* are left out"));
+        }
+
+        #[test]
+        fn screens_under_one_parent_are_never_cut() {
+            let mut scan = sharing(None);
+            scan.set_links("");
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.collecting.insert(0);
+            let screens = [
+                "users", "orders", "billing", "team", "audit", "settings", "keys", "hooks", "logs",
+                "plans",
+            ]
+            .map(|name| format!("{LAB}admin/{name}"));
+            scan.links_collected(0, &links(&screens));
+            assert_eq!((scan.queue.len(), scan.cut_parents.len()), (11, 0));
+        }
+
+        #[test]
+        fn a_scan_without_workers_cuts_no_start_page() {
+            let mut scan = ScanRun::api_scan(LAB, None);
+            scan.set_explore(false, false);
+            let items: Vec<String> = (1..21).map(|n| format!("{LAB}item/post-{n}")).collect();
+            scan.set_links(&links(&items));
+            assert_eq!((scan.links.len(), scan.cut_parents.len()), (16, 0));
         }
 
         #[test]
@@ -7737,10 +7959,12 @@ mod api_scan_tests {
             assert_eq!(
                 [
                     format!("{LAB}article/how-to"),
-                    format!("{LAB}user/12/posts/a?page=2"),
+                    format!("{LAB}user/12/posts/a_b?page=2"),
                     format!("{LAB}about"),
-                    format!("{LAB}app#/item/x"),
+                    format!("{LAB}app#/item/x2"),
                     format!("{LAB}#!/orders"),
+                    format!("{LAB}admin/users"),
+                    format!("{LAB}product/12"),
                 ]
                 .map(|url| parent_shape(&url)),
                 [
@@ -7749,6 +7973,8 @@ mod api_scan_tests {
                     None,
                     Some("/app#/item/*".to_owned()),
                     None,
+                    None,
+                    Some("/product/*".to_owned()),
                 ]
             );
         }
