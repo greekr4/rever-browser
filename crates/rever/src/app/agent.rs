@@ -14,7 +14,7 @@ use super::chat::{
     ChatLine, MODEL_NAME_STORAGE_KEY, MODEL_STORAGE_KEY, Reveal, apply_agent_event, shows_end,
 };
 use super::space::SpaceId;
-use super::{Browser, Tab, agent_on_tab, data_dir};
+use super::{Browser, Tab, agent_on_tab, data_dir, scan_worker_owns};
 
 impl Browser {
     /// Whether an agent is at work in `tab`: the badge on its tab and its space.
@@ -25,7 +25,11 @@ impl Browser {
             .iter()
             .find_map(|(&slot, &id)| (id == tab.id).then_some(slot));
         let worker = self.scan.as_ref().is_some_and(|scan| {
-            scan.worker_on(&tab.url) || slot.is_some_and(|slot| scan.drives_slot(slot))
+            scan_worker_owns(
+                tab,
+                scan.worker_on(&tab.url),
+                slot.is_some_and(|slot| scan.drives_slot(slot)),
+            )
         });
         agent_on_tab(tab.agent_acted, turn, worker, Instant::now())
     }
