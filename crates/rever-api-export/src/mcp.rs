@@ -40,7 +40,12 @@ pub struct ApiServer {
 impl ApiServer {
     /// A server of the endpoints selected by [`ApiBundle::tools`].
     pub fn new(bundle: ApiBundle, credentials: Credentials, transport: Arc<dyn Transport>) -> Self {
-        let runner = Arc::new(Runner::new(bundle, credentials, transport));
+        Self::with_runner(Runner::new(bundle, credentials, transport))
+    }
+
+    /// A server of one runner, made as its caller needs it.
+    pub fn with_runner(runner: Runner) -> Self {
+        let runner = Arc::new(runner);
         let tools = runner.bundle().tools();
         Self {
             runner,
