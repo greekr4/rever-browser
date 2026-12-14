@@ -11,7 +11,7 @@ use url::{Url, form_urlencoded};
 
 use crate::cli_spec::{
     CapturedCall, CliBody, CliCommand, CliEffect, CliParam, CliParamKind, CompileOptions, Record,
-    compile_cli,
+    compile_cli, path_params, slugify, static_asset, template_of,
 };
 
 pub const SHELF_VERSION: u32 = 1;
@@ -134,6 +134,13 @@ impl ShelfEndpoint {
             .to_lowercase()
             .split_whitespace()
             .all(|word| text.contains(word))
+    }
+
+    fn describe(&mut self) {
+        self.command.desc = format!(
+            "Observed {} {} time(s), last status {}.",
+            self.command.method, self.calls, self.last_status
+        );
     }
 
     fn merge(&mut self, newer: CliCommand) {
@@ -310,10 +317,69 @@ impl ShelfSite {
         };
         endpoint.last_seen = now;
         endpoint.last_status = last_status.unwrap_or(endpoint.last_status);
-        endpoint.command.desc = format!(
-            "Observed {} {} time(s), last status {}.",
-            endpoint.command.method, endpoint.calls, endpoint.last_status
-        );
+        endpoint.describe();
+    }
+
+    /// A site as this compiler would have made it: a record an older one wrote can
+    /// hold a static file, or an id as a literal path (`/posts/<uuid>.json`). Such a
+    /// route joins the one it belongs to, and a saved request follows it.
+    pub fn tidy(&mut self) {
+        let mut moved: Vec<(String, String, String)> = Vec::new();
+        for mut endpoint in std::mem::take(&mut self.endpoints) {
+            let original = endpoint.command.name.clone();
+            let command = &mut endpoint.command;
+            if static_asset(&command.path) {
+                continue;
+            }
+            let path = template_of(&command.path);
+            if path != command.path {
+                command.name = slugify(&command.method, &path);
+                command.params = path_params(&path);
+                command.path = path;
+                endpoint.tag = tag_of(&endpoint.command.path);
+            }
+            let (method, path) = (&endpoint.command.method, &endpoint.command.path);
+            moved.push((original, method.clone(), path.clone()));
+            match self
+                .endpoints
+                .iter_mut()
+                .find(|e| (&e.command.method, &e.command.path) == (method, path))
+            {
+                Some(known) => {
+                    known.calls = known.calls.saturating_add(endpoint.calls);
+                    if endpoint.last_seen >= known.last_seen {
+                        known.last_seen = endpoint.last_seen;
+                        known.last_status = endpoint.last_status;
+                    }
+                    known.merge(endpoint.command);
+                    known.describe();
+                }
+                None => {
+                    while self
+                        .endpoints
+                        .iter()
+                        .any(|e| e.command.name == endpoint.command.name)
+                    {
+                        endpoint.command.name.push_str("-x");
+                    }
+                    self.endpoints.push(endpoint);
+                }
+            }
+        }
+        for name in self
+            .saved
+            .iter_mut()
+            .filter_map(|saved| saved.endpoint.as_mut())
+        {
+            if let Some((_, method, path)) = moved.iter().find(|(old, ..)| old == name)
+                && let Some(known) = self
+                    .endpoints
+                    .iter()
+                    .find(|e| (&e.command.method, &e.command.path) == (method, path))
+            {
+                name.clone_from(&known.command.name);
+            }
+        }
     }
 
     fn trim(&mut self) {
@@ -344,9 +410,14 @@ pub struct Shelf {
 }
 
 impl Shelf {
-    /// A shelf read back from disk. A request id belongs to the session that captured
-    /// it, so the ids of an earlier session are dropped.
+    /// A shelf read back from disk, each site [tidied](ShelfSite::tidy). A request id
+    /// belongs to the session that captured it, so the ids of an earlier session are
+    /// dropped.
     pub fn from_saved(mut sites: Vec<ShelfSite>) -> Self {
+        for site in &mut sites {
+            site.tidy();
+        }
+        sites.retain(|site| !site.endpoints.is_empty() || !site.saved.is_empty());
         for endpoint in sites.iter_mut().flat_map(|site| &mut site.endpoints) {
             endpoint.command.evidence_request_ids.clear();
         }
@@ -1088,7 +1159,13 @@ mod tests {
             ("get-posts-id0-json", 4, 1_000, 200)
         );
         assert!(posts.command.params["id0"].required);
-        assert_eq!(posts.command.desc, "Observed GET 4 time(s), last status 200.");
-        assert_eq!(site.saved[0].endpoint.as_deref(), Some("get-posts-id0-json"));
+        assert_eq!(
+            posts.command.desc,
+            "Observed GET 4 time(s), last status 200."
+        );
+        assert_eq!(
+            site.saved[0].endpoint.as_deref(),
+            Some("get-posts-id0-json")
+        );
     }
 }

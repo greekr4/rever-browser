@@ -219,7 +219,6 @@ pub(crate) fn api_report_input(
     mcp: Option<McpInfo>,
     since: u64,
 ) -> ReportInput {
-    let _ = since;
     let site = api_site(shelf, target);
     let mut endpoints: Vec<EndpointRow> = site
         .into_iter()
@@ -239,7 +238,7 @@ pub(crate) fn api_report_input(
                     ),
                     shelf: Some(e.clone()),
                     summary: None,
-                    earlier_session: false,
+                    earlier_session: saw.is_none() && e.last_seen < since,
                 }
             })
         })
@@ -274,25 +273,49 @@ pub(crate) fn api_report_input(
 }
 
 /// What `Copy map` copies and what the scan's Markdown report holds: every command of
-/// the API site with its request, effect and flags.
+/// the API site with its request, effect and flags. The endpoints last seen before the
+/// scan started at `since` follow in their own group, each with its last status.
 pub(crate) fn api_map_markdown(site: Option<&ShelfSite>, since: u64) -> String {
-    let _ = since;
     let Some(site) = site.filter(|site| !site.endpoints.is_empty()) else {
         return "# API map\n\nNo API endpoint was seen during the scan.\n".to_owned();
     };
-    let data = CliData {
-        site: rever_cli_spec::cli_spec::slug_site(&site.title),
-        title: site.title.clone(),
-        base_url: site.base_url.clone(),
-        commands: site.endpoints.iter().map(|e| e.command.clone()).collect(),
-        writes: false,
+    let block = |endpoints: &[&ShelfEndpoint]| {
+        let data = CliData {
+            site: rever_cli_spec::cli_spec::slug_site(&site.title),
+            title: site.title.clone(),
+            base_url: site.base_url.clone(),
+            commands: endpoints.iter().map(|e| e.command.clone()).collect(),
+            writes: false,
+        };
+        format!("```\n{}\n```\n", describe_cli(&data, None))
     };
-    format!(
-        "# API map of {}\n\n{} endpoint(s).\n\n```\n{}\n```\n",
-        site.title,
-        site.endpoints.len(),
-        describe_cli(&data, None)
-    )
+    let (now, earlier): (Vec<&ShelfEndpoint>, Vec<&ShelfEndpoint>) =
+        site.endpoints.iter().partition(|e| e.last_seen >= since);
+    let mut out = format!("# API map of {}\n\n", site.title);
+    if now.is_empty() {
+        out.push_str("No API endpoint was called during the scan.\n");
+    } else {
+        out.push_str(&format!("{} endpoint(s).\n\n{}", now.len(), block(&now)));
+    }
+    if !earlier.is_empty() {
+        out.push_str(&format!(
+            "\n## Seen in an earlier session\n\n{} endpoint(s). The scan did not call these.\n\n",
+            earlier.len()
+        ));
+        for e in &earlier {
+            let status = match e.last_status {
+                0 => "no status".to_owned(),
+                status => format!("last status {status}"),
+            };
+            out.push_str(&format!(
+                "- `{} {}` {status}\n",
+                e.command.method, e.command.path
+            ));
+        }
+        out.push('\n');
+        out.push_str(&block(&earlier));
+    }
+    out
 }
 
 /// The bundle an API scan exports: the site's endpoints, writes off, and the sign-in

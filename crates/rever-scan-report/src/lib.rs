@@ -371,6 +371,9 @@ fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge, kind: Report
     if let Some(status) = last_status.filter(|s| *s > 0) {
         out.push_str(&format!(" Last status {status}."));
     }
+    if ep.earlier_session {
+        out.push_str(" Seen in an earlier session.");
+    }
     out.push_str("</div>\n");
     if let Some(shelf) = &ep.shelf {
         // Only an API scan's report has an export that names the command.
