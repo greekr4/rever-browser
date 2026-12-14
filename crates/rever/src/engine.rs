@@ -675,6 +675,17 @@ impl Engine {
         Some(webview_key(self.page(id)?.webview.id()))
     }
 
+    /// Whether the tab's page finished loading, or its load was stopped. A tab that is
+    /// gone has not.
+    pub fn loaded(&self, id: TabId) -> bool {
+        self.page(id).is_some_and(|page| {
+            matches!(
+                page.webview.load_status(),
+                servo::LoadStatus::Complete | servo::LoadStatus::Stopped
+            )
+        })
+    }
+
     fn page(&self, id: TabId) -> Option<&Page> {
         self.pages.iter().find(|page| page.id == id)
     }

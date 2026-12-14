@@ -683,6 +683,13 @@ impl Browser {
         let Some(mut scan) = self.scan.take() else {
             return;
         };
+        // The target's links are read once its page loaded, not at a fixed time.
+        if let Some(slot) = scan.start_tab_unloaded() {
+            let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
+            if slot_tab(&ids, &self.scan_slot_ids, slot).is_some_and(|id| self.engine.loaded(id)) {
+                scan.start_page_loaded();
+            }
+        }
         // The HTML report's map: what the pages called while the scan ran. The shelf
         // takes the calls in here too: the frame handler that feeds it stops while the
         // window is covered, and the capture's ring moves on.
@@ -937,6 +944,8 @@ impl Browser {
     /// Read the links of the page in the scan's tab once it had a moment to settle, and
     /// hand them to the scan. A page that answers nothing leaves the scan its target.
     /// The tab is named by its id: one that closed or moved meanwhile gives no links.
+    /// A read of the target before the scan starts goes at once: the scan waited for
+    /// the page to load and reads it again until its links settle.
     fn collect_scan_links(&mut self, tab: usize, cx: &mut Context<Self>) {
         let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
         let Some(id) = slot_tab(&ids, &self.scan_slot_ids, tab) else {
@@ -946,12 +955,19 @@ impl Browser {
             self.pump_scan(cx);
             return;
         };
+        let settle = if self
+            .scan
+            .as_ref()
+            .is_some_and(crate::scan::ScanRun::reads_start_links)
+        {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(2500)
+        };
         let commands = self.tool_tx.clone();
         let wake = self.wake.clone();
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2500))
-                .await;
+            cx.background_executor().timer(settle).await;
             let (answer, answered) = oneshot::channel();
             let sent = commands.unbounded_send(bridge::Command::EvaluateTab(
                 id,
@@ -961,7 +977,7 @@ impl Browser {
             ));
             let _ = wake.unbounded_send(());
             // A page that never answers must not hold the scan until its time cap.
-            let timer = Box::pin(cx.background_executor().timer(SCAN_LINKS_WAIT));
+            let timer = Box::pin(cx.background_executor().timer(crate::scan::SCAN_LINKS_WAIT));
             let reply = match futures::future::select(answered, timer).await {
                 futures::future::Either::Left((reply, _)) => reply.ok().and_then(Result::ok),
                 futures::future::Either::Right(_) => None,
@@ -1274,9 +1290,6 @@ pub(super) fn scan_picker_props(browser: &WeakEntity<Browser>, cx: &App) -> Mode
         column: None,
     }
 }
-
-/// How long the links of a scan tab are waited for.
-const SCAN_LINKS_WAIT: Duration = Duration::from_secs(10);
 
 /// The scan's tab at `slot`: the tab the scan was given at that index (`given`), when
 /// it is still there among `tabs`. A tab that closed, or moved because a tab before
