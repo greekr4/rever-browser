@@ -807,7 +807,7 @@ impl Browser {
                     } else {
                         0
                     },
-                    rever_ui_kit::i18n::Lang::En,
+                    self.lang,
                 )),
             };
             actions.extend(scan.set_report(report));
@@ -1124,6 +1124,7 @@ impl Browser {
                 },
             };
             let wake = self.wake.clone();
+            self.scan_summary.lang = self.lang;
             self.scan_summary
                 .start(since, label, items, agent, move || {
                     let _ = wake.unbounded_send(());

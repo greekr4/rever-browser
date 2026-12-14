@@ -1158,6 +1158,38 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn the_map_speaks_korean_for_a_korean_user() {
+            let shelf = site(
+                ORIGIN,
+                vec![seen_at("/api/me", 50), seen_at("/api/cart", 100)],
+            );
+            let summaries: Summaries = [(
+                crate::scan_summary::key("GET", "/api/cart"),
+                rever_scan_report::Summary {
+                    purpose: "장바구니를 읽습니다.".to_owned(),
+                    detail: String::new(),
+                },
+            )]
+            .into_iter()
+            .collect();
+            let map = api_map_markdown(Some(&shelf), 100, &summaries, 3, Lang::Ko);
+            for line in [
+                format!("# {} API 지도", shelf.title),
+                format!("{}의 엔드포인트 2개 중 1개를 요약했습니다.", shelf.title),
+                "스캔 중에 엔드포인트 1개를 호출했습니다.".to_owned(),
+                "## 이전 세션에서 본 엔드포인트".to_owned(),
+                "엔드포인트 1개입니다. 이번 스캔은 이 엔드포인트를 호출하지 않았습니다.".to_owned(),
+                "마지막 상태 201".to_owned(),
+                "이 사이트의 정적 파일과 데이터 파일 3개를 숨겼습니다.".to_owned(),
+                "- `GET /api/cart`: 장바구니를 읽습니다.".to_owned(),
+            ] {
+                assert!(map.contains(&line), "{line}\n{map}");
+            }
+            // The CLI block stays English.
+            assert!(map.contains("effect: read"), "{map}");
+        }
+
+        #[test]
         fn an_api_scan_leaves_out_the_sweep_absent_baseline_even_when_new() {
             assert!(kept(vec![seen_at("/__rever_absent_z1a2b3z", 200)]).is_empty());
         }
