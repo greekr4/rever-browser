@@ -171,6 +171,8 @@ impl Runner {
             .iter()
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
+        // The fixed XHR mark and the header flags given.
+        headers.extend(built.headers);
         let is_json = json.is_some();
         let body = json.or(built.body);
         if body.is_some() {

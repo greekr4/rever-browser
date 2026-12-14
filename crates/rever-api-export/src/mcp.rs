@@ -438,6 +438,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_captured_xhr_mark_goes_out_on_the_call_without_an_argument() {
+        use rever_cli_spec::cli_spec::{CapturedCall, Record};
+        use rever_cli_spec::shelf::Shelf;
+        let mut shelf = Shelf::default();
+        let read = |id: &str, value: Option<&str>| CapturedCall {
+            request_id: id.to_owned(),
+            method: "GET".to_owned(),
+            url: format!("https://a.test/{id}"),
+            resource_type: Some("Fetch".to_owned()),
+            status: Some(200),
+            request_headers: value
+                .map(|value| [("X-Requested-With".to_owned(), value.to_owned())].into()),
+            ..CapturedCall::default()
+        };
+        shelf.ingest(
+            &[read("mark", Some("XMLHttpRequest")), read("plain", None)],
+            1000,
+        );
+        let bundle = ApiBundle::from_site(&shelf.sites()[0], &Record::new());
+        let names: Vec<String> = bundle
+            .endpoints
+            .iter()
+            .map(|endpoint| endpoint.command.name.clone())
+            .collect();
+        // Through the bundle file, as `rever mcp serve` reads it.
+        let encoded = serde_json::to_string(&bundle).expect("bundle");
+        let bundle = ApiBundle::from_json(&encoded).expect("loads");
+        let (client_side, server, fake) = serving(bundle, ok("x"));
+        let client = ().serve(client_side).await.expect("the client starts");
+        for name in &names {
+            let result = client
+                .call_tool(CallToolRequestParams::new(name.clone()))
+                .await
+                .expect("the call is answered");
+            assert_eq!(result.is_error, Some(false), "{}", text(&result));
+        }
+        let sent = fake.sent();
+        let mark = |url: &str| {
+            sent.iter()
+                .find(|request| request.url == url)
+                .expect("sent")
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("x-requested-with"))
+                .map(|(_, value)| value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(mark("https://a.test/mark"), ["XMLHttpRequest"]);
+        assert!(mark("https://a.test/plain").is_empty());
+        finish(client, server).await;
+    }
+
+    #[tokio::test]
     async fn a_write_tool_answers_that_writes_are_off() {
         let (client, server, fake) = connected(ok("")).await;
         let result = client

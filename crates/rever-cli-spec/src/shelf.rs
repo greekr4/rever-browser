@@ -140,6 +140,13 @@ impl ShelfEndpoint {
         let command = &mut self.command;
         union(&mut command.query, newer.query);
         union(&mut command.headers, newer.headers);
+        for (name, value) in newer.fixed_headers {
+            command.fixed_headers.entry(name).or_insert(value);
+        }
+        // Another value of the header seen on any capture keeps it a flag only.
+        command
+            .fixed_headers
+            .retain(|name, _| !command.headers.contains_key(name));
         if let Some(body) = newer.body {
             let known = command.body.get_or_insert_with(CliBody::default);
             union_optional(&mut known.json, body.json);
@@ -593,6 +600,27 @@ mod tests {
             [("page", CliParamKind::Int), ("size", CliParamKind::Int)]
         );
         assert_eq!(command.response_pointers, ["/items", "/total"]);
+    }
+
+    #[test]
+    fn another_value_of_the_xhr_header_on_a_later_capture_makes_it_a_flag() {
+        let mut shelf = Shelf::default();
+        let with = |id: &str, value: &str| CapturedCall {
+            request_headers: Some(
+                [("X-Requested-With".to_owned(), value.to_owned())]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..call(id, "GET", "https://a.test/items")
+        };
+        shelf.ingest(&[with("1", "XMLHttpRequest")], 1_000);
+        let command = |shelf: &Shelf| shelf.sites()[0].endpoints[0].command.clone();
+        assert_eq!(command(&shelf).fixed_headers.len(), 1);
+        shelf.ingest(&[with("2", "XMLHttpRequest")], 2_000);
+        assert_eq!(command(&shelf).fixed_headers.len(), 1);
+        shelf.ingest(&[with("3", "other")], 3_000);
+        assert!(command(&shelf).fixed_headers.is_empty());
+        assert!(command(&shelf).headers.contains_key("x-requested-with"));
     }
 
     #[test]

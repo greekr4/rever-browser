@@ -140,6 +140,14 @@ pub struct CliCommand {
         skip_serializing_if = "Record::is_empty"
     )]
     pub headers: Record<CliParam>,
+    /// Headers every call sends with a fixed value. Only `x-requested-with:
+    /// XMLHttpRequest` is ever kept: not a secret, and some servers require it.
+    #[serde(
+        default,
+        deserialize_with = "fixed_headers",
+        skip_serializing_if = "Record::is_empty"
+    )]
+    pub fixed_headers: Record<String>,
     pub response_pointers: Vec<String>,
     /// Saved once. Later runs return these fields instead of the raw page.
     #[serde(
@@ -148,6 +156,27 @@ pub struct CliCommand {
         skip_serializing_if = "Option::is_none"
     )]
     pub extract: Option<CliExtract>,
+}
+
+/// The header a browser library adds to an XHR, and the one value kept for it.
+pub const REQUESTED_WITH: &str = "x-requested-with";
+pub const XHR: &str = "XMLHttpRequest";
+
+/// The captured `value` of a header named `name` is the library's own XHR mark.
+fn xhr_mark(name: &str, value: &str) -> bool {
+    name.eq_ignore_ascii_case(REQUESTED_WITH) && value.trim().eq_ignore_ascii_case(XHR)
+}
+
+/// A saved or edited file keeps only the XHR mark as a fixed header: nothing else
+/// (a cookie, a token) can be made to go out on every call this way.
+fn fixed_headers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Record<String>, D::Error> {
+    let saved = Option::<Record<String>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(saved
+        .iter()
+        .any(|(name, value)| xhr_mark(name, value))
+        .then(|| (REQUESTED_WITH.to_owned(), XHR.to_owned()))
+        .into_iter()
+        .collect())
 }
 
 /// A saved command whose extract is broken still loads, without the extract:
@@ -955,6 +984,8 @@ struct Cluster {
     json_body: Record<CliParamKind>,
     form_body: Record<CliParamKind>,
     header_flags: Record<CliParamKind>,
+    /// A call carried `x-requested-with: XMLHttpRequest`.
+    xhr: bool,
     session_headers: BTreeSet<String>,
     pointers: Vec<String>,
     raw_for_effect: String,
@@ -1058,12 +1089,14 @@ fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url) {
             cluster.session_headers.insert(kept);
         }
     }
+    // The XHR mark becomes a fixed header; any other value of it stays a flag.
+    let captured = headers.into_iter().flatten();
+    cluster.xhr |= captured.clone().any(|(name, value)| xhr_mark(name, value));
     add_fields(
         &mut cluster.header_flags,
-        headers
-            .into_iter()
-            .flat_map(|headers| headers.keys())
-            .filter_map(|name| Some((header_flag(name)?, ""))),
+        captured
+            .filter(|(name, value)| !xhr_mark(name, value))
+            .filter_map(|(name, _)| Some((header_flag(name)?, ""))),
     );
     let pointers = json_pointers(call.response_body.as_deref());
     if pointers.len() > cluster.pointers.len() {
@@ -1258,6 +1291,10 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
             evidence_request_ids: cluster.ids,
             params,
             query: to_params(&cluster.query, false),
+            fixed_headers: (cluster.xhr && !cluster.header_flags.contains_key(REQUESTED_WITH))
+                .then(|| (REQUESTED_WITH.to_owned(), XHR.to_owned()))
+                .into_iter()
+                .collect(),
             headers: to_params(&cluster.header_flags, false),
             body,
             session_headers: cluster.session_headers.into_iter().collect(),
@@ -1631,11 +1668,18 @@ pub fn export_curl(data: &CliData) -> String {
         } else {
             String::new()
         };
-        // A header flag goes out as the request header of its name.
+        // A fixed header goes out as it is, a header flag as the header of its name.
         let headers: String = command
-            .headers
-            .keys()
-            .map(|name| format!(" -H {}", single_quoted(&format!("{name}: ${name}"))))
+            .fixed_headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .chain(
+                command
+                    .headers
+                    .keys()
+                    .map(|name| format!("{name}: ${name}")),
+            )
+            .map(|line| format!(" -H {}", single_quoted(&line)))
             .collect();
         lines.push(comment_safe(&format!(
             "# {}  {} {}  {}",
@@ -1795,7 +1839,7 @@ pub fn build_cli_request(
     }
     // A header flag goes out as the request header of its name. A line break in its
     // value would start a header of its own.
-    let mut headers = Record::new();
+    let mut headers = command.fixed_headers.clone();
     for name in command.headers.keys() {
         if let Some(value) = input(name) {
             if value.chars().any(|c| c.is_control() && c != '\t') {
@@ -2180,6 +2224,7 @@ mod tests {
 
     fn command(name: &str, method: &str, path: &str) -> CliCommand {
         CliCommand {
+            fixed_headers: Default::default(),
             name: name.to_owned(),
             desc: "d".to_owned(),
             method: method.to_owned(),
@@ -2400,12 +2445,12 @@ mod tests {
             )
         }]);
         let command = &data.commands[0];
-        // A library's request marker can be required by the server too.
+        // The library's XHR mark is sent on its own, so it is no flag.
         assert_eq!(
             (headers(command), command_flag_names(command)),
             (
-                vec!["idempotency-key", "x-tenant", "x-requested-with"],
-                vec!["idempotency-key", "x-tenant", "x-requested-with", "email"]
+                vec!["idempotency-key", "x-tenant"],
+                vec!["idempotency-key", "x-tenant", "email"]
             )
         );
         assert!(command.headers.values().all(|param| !param.required));
@@ -2423,9 +2468,65 @@ mod tests {
         );
         assert_eq!(filled, strings([("email", "a@b.test")]));
         let saved = serde_json::to_string(&data).expect("serializes");
-        for value in ["k-1", "SECRET-KEY", "acme", "XMLHttpRequest"] {
+        for value in ["k-1", "SECRET-KEY", "acme"] {
             assert!(!saved.contains(value), "{value} reached the spec");
         }
+    }
+
+    #[test]
+    fn the_xhr_mark_goes_out_by_default_and_any_other_value_stays_a_flag() {
+        let fetch = |id: &str, value: Option<&str>| CapturedCall {
+            resource_type: Some("Fetch".to_owned()),
+            status: Some(200),
+            request_headers: value.map(|value| strings([("X-Requested-With", value)])),
+            ..call(id, &format!("https://shop.example/api/{id}"))
+        };
+        let data = compile(&[
+            fetch("mark", Some(" xmlhttprequest")),
+            fetch("other", Some("com.example.app")),
+            fetch("none", None),
+        ]);
+        let command = |id: &str| {
+            data.commands
+                .iter()
+                .find(|command| command.path == format!("/api/{id}"))
+                .expect("a command")
+        };
+        let fixed = strings([(REQUESTED_WITH, XHR)]);
+        assert_eq!(command("mark").fixed_headers, fixed);
+        assert!(headers(command("mark")).is_empty());
+        assert!(command("other").fixed_headers.is_empty());
+        assert_eq!(headers(command("other")), [REQUESTED_WITH]);
+        assert!(command("none").fixed_headers.is_empty() && command("none").headers.is_empty());
+        let sent = |id: &str| {
+            build_cli_request("https://shop.example", command(id), &Record::new())
+                .expect("builds")
+                .headers
+        };
+        assert_eq!(sent("mark"), fixed);
+        assert!(sent("other").is_empty() && sent("none").is_empty());
+        let curl = export_curl(&data);
+        assert!(
+            curl.contains(" -H 'x-requested-with: XMLHttpRequest'"),
+            "{curl}"
+        );
+        assert!(
+            curl.contains(" -H 'x-requested-with: $x-requested-with'"),
+            "{curl}"
+        );
+        assert!(
+            !serde_json::to_string(&data)
+                .expect("saved")
+                .contains("com.example.app")
+        );
+        // A saved file keeps the mark and nothing else as a fixed header.
+        let mut saved = serde_json::to_value(command("mark")).expect("saved");
+        saved["fixedHeaders"] = json!({ "cookie": "sid=1", "X-Requested-With": "XMLHttpRequest" });
+        let loaded: CliCommand = serde_json::from_value(saved.clone()).expect("loads");
+        assert_eq!(loaded.fixed_headers, fixed);
+        saved["fixedHeaders"] = json!({ "x-requested-with": "other" });
+        let loaded: CliCommand = serde_json::from_value(saved).expect("loads");
+        assert!(loaded.fixed_headers.is_empty());
     }
 
     #[test]
