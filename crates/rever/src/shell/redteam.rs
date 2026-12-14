@@ -964,6 +964,16 @@ impl Browser {
     }
 }
 
+/// The tag a log line wears and its colour: its agent as `A2` in the agent's colour,
+/// else the tab or worker it came from.
+fn line_tag(agent: Option<u32>, tab: Option<&str>) -> (String, u32) {
+    match (agent, tab) {
+        (Some(number), _) => (format!("A{number}"), super::scan_view::agent_color(number)),
+        (None, Some(tab)) => (format!("[{tab}]"), 0x6a_8f_6a),
+        (None, None) => (String::new(), 0x6a_8f_6a),
+    }
+}
+
 /// The scan log as terminal lines: every line but the newest whole, then the newest
 /// typing in at the `$` prompt with a blinking caret.
 pub(super) fn log_rows(scan: &crate::scan::ScanRun) -> Vec<AnyElement> {
@@ -987,11 +997,7 @@ pub(super) fn log_rows(scan: &crate::scan::ScanRun) -> Vec<AnyElement> {
         } else {
             line.text.clone()
         };
-        let tag = line
-            .tab
-            .as_ref()
-            .map(|tab| format!("[{tab}]"))
-            .unwrap_or_default();
+        let (tag, tag_color) = line_tag(line.agent, line.tab.as_deref());
         lines.push(
             div()
                 .flex()
@@ -1010,7 +1016,7 @@ pub(super) fn log_rows(scan: &crate::scan::ScanRun) -> Vec<AnyElement> {
                             .flex_none()
                             .max_w(px(110.0))
                             .truncate()
-                            .text_color(rgb(0x6a_8f_6a))
+                            .text_color(rgb(tag_color))
                             .child(tag),
                     )
                 })
@@ -1172,5 +1178,21 @@ mod tests {
         let bounds = dialog_bounds(cx, 500.0);
         assert_eq!(f32::from(bounds.origin.y), 90.0);
         assert_eq!(f32::from(bounds.bottom()), 492.0);
+    }
+
+    #[test]
+    fn a_log_line_of_an_agent_wears_its_number_in_its_colour() {
+        assert_eq!(
+            [
+                line_tag(Some(2), Some("users")),
+                line_tag(None, Some("users")),
+                line_tag(None, None)
+            ],
+            [
+                ("A2".to_owned(), CRT_INFO),
+                ("[users]".to_owned(), 0x6a_8f_6a),
+                (String::new(), 0x6a_8f_6a)
+            ]
+        );
     }
 }

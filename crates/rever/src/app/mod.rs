@@ -2587,6 +2587,19 @@ impl Browser {
             .unwrap_or_default();
     }
 
+    /// Show the agent `number` large in the scan view, from its last frame on.
+    pub(crate) fn pick_scan_agent(
+        &mut self,
+        number: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scan_view_agent = Some(number);
+        self.update_painting();
+        self.capture(window);
+        cx.notify();
+    }
+
     /// The page tab of the agent the scan view shows, while the scan has it.
     pub(crate) fn scan_view_tab(&self) -> Option<TabId> {
         let agent = crate::scan::shown_agent(&self.scan_agents, self.scan_view_agent)?;
