@@ -491,13 +491,18 @@ fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: Network
     }
 }
 
+/// Inline scripts of one page kept as entries: each takes a slot of the store's ring.
+const MAX_INLINE_SCRIPTS: usize = 32;
+
 /// Each inline `<script>` of a page as a Script entry, so the script tools and the
 /// API scan's static pass read it like a fetched bundle. Its URL is the page's with
-/// `#inline-script-<n>-L<line>`, the line of the page its text starts on.
+/// `#inline-script-<n>-L<line>`, the line of the page its text starts on. Only the
+/// first [`MAX_INLINE_SCRIPTS`] are kept.
 fn inline_script_patches(id: &str, page: &str, status: u16, html: &str) -> Vec<RequestPatch> {
     let page = page.split('#').next().unwrap_or(page);
     rever_analysis::source_scan::inline_scripts(html)
         .into_iter()
+        .take(MAX_INLINE_SCRIPTS)
         .enumerate()
         .map(|(n, (line, body))| RequestPatch {
             request_id: format!("{id}.inline-{}", n + 1),
@@ -4618,6 +4623,13 @@ mod tests {
         );
         assert_eq!(script.resource_type.as_deref(), Some("Script"));
         assert_eq!(script.response_body.as_deref(), Some("const A = 1;"));
+    }
+
+    #[test]
+    fn a_page_keeps_at_most_its_first_inline_scripts() {
+        let html = "<script>a()</script>\n".repeat(MAX_INLINE_SCRIPTS + 5);
+        let patches = inline_script_patches("7", "http://h.test/", 200, &html);
+        assert_eq!(patches.len(), MAX_INLINE_SCRIPTS);
     }
 
     #[test]

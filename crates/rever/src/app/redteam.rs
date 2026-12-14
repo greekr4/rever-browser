@@ -555,11 +555,11 @@ impl Browser {
                 scan.since_ms,
             );
             // The static pass runs at every API scan end, Explore or not. No model.
-            input.source = Some(crate::scan_report::api_source(
-                target,
-                &self.stores.traffic.lock().unwrap(),
-                &seen,
-            ));
+            // The rows are copied out first, so the network tap does not wait on the
+            // traffic lock while the pass scans.
+            let rows =
+                crate::scan_report::source_rows(target, &self.stores.traffic.lock().unwrap());
+            input.source = Some(crate::scan_report::api_source(target, &rows, &seen));
             return input;
         }
         let scope = resolve_export_scope(Some(target), None, false).scope;

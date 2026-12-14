@@ -17,22 +17,30 @@ pub(crate) const CSS: &str = r#"
 "#;
 
 /// `http://h:1/static/api.js` as `/static/api.js`. An inline script, whose URL ends
-/// in `#inline-script-<n>-L<start>`, as the page line of `line`.
+/// in `#inline-script-<n>-L<start>`, as the page line of `line`. The query is left
+/// out: it can carry a token.
 fn location(script: &str, line: usize) -> String {
     let path = script
         .split_once("://")
         .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
         .unwrap_or(script);
-    let inline = path.split_once("#inline-script-").and_then(|(page, tag)| {
+    let (path, tag) = path
+        .split_once("#inline-script-")
+        .map_or((path, None), |(path, tag)| (path, Some(tag)));
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let inline = tag.and_then(|tag| {
         let (n, start) = tag.split_once("-L")?;
         let start: usize = start.parse().ok()?;
         Some(format!(
-            "{page} line {} (inline script {n})",
+            "{path} line {} (inline script {n})",
             start + line.saturating_sub(1)
         ))
     });
     inline.unwrap_or_else(|| format!("{path} line {line}"))
 }
+
+/// Rows one table shows. A generated client can name thousands of paths.
+const MAX_ROWS: usize = 300;
 
 fn table(out: &mut String, heading: &str, columns: &[&str], rows: Vec<Vec<String>>) {
     if rows.is_empty() {
@@ -45,7 +53,8 @@ fn table(out: &mut String, heading: &str, columns: &[&str], rows: Vec<Vec<String
         out.push_str(&format!("<th>{column}</th>"));
     }
     out.push_str("</tr></thead><tbody>\n");
-    for row in rows {
+    let more = rows.len().saturating_sub(MAX_ROWS);
+    for row in rows.into_iter().take(MAX_ROWS) {
         out.push_str("<tr>");
         for cell in row {
             out.push_str(&cell);
@@ -53,6 +62,9 @@ fn table(out: &mut String, heading: &str, columns: &[&str], rows: Vec<Vec<String
         out.push_str("</tr>\n");
     }
     out.push_str("</tbody></table>\n");
+    if more > 0 {
+        out.push_str(&format!("<p class=\"note\">{more} more not shown.</p>\n"));
+    }
 }
 
 fn mono(text: &str) -> String {
@@ -159,6 +171,43 @@ mod tests {
             location("http://127.0.0.1:8120/static/api.js", 25),
             "/static/api.js line 25"
         );
+    }
+
+    #[test]
+    fn location_leaves_the_query_out() {
+        assert_eq!(
+            location("http://h.test/static/api.js?sig=made-up-sig-0011", 3),
+            "/static/api.js line 3"
+        );
+        assert_eq!(
+            location(
+                "http://h.test/page?token=made-up-tok#inline-script-2-L10",
+                2
+            ),
+            "/page line 11 (inline script 2)"
+        );
+    }
+
+    #[test]
+    fn a_long_table_stops_at_its_cap_and_says_how_many_are_left() {
+        let found = SourceFindings {
+            endpoints: (0..MAX_ROWS + 7)
+                .map(|n| SourceEndpoint {
+                    method: "GET".to_owned(),
+                    url: format!("/api/item{n}"),
+                    script: "/a.js".to_owned(),
+                    line: 1,
+                    ..SourceEndpoint::default()
+                })
+                .collect(),
+            ..SourceFindings::default()
+        };
+        let mut out = String::new();
+        section(&mut out, &found);
+        assert_eq!(out.matches("<tr><td").count(), MAX_ROWS);
+        assert!(out.contains(&format!("/api/item{}<", MAX_ROWS - 1)));
+        assert!(!out.contains(&format!("/api/item{}<", MAX_ROWS)));
+        assert!(out.contains("<p class=\"note\">7 more not shown.</p>"));
     }
 
     #[test]

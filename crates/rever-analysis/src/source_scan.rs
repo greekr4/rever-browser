@@ -151,15 +151,13 @@ struct Source<'a> {
     body: &'a str,
     /// Per byte of `body`: inside a comment.
     comment: Vec<bool>,
+    /// The offset of every `\n` of `body`, so a line costs a search, not a count.
+    newlines: Vec<usize>,
 }
 
 impl Source<'_> {
     fn line(&self, at: usize) -> usize {
-        self.body.as_bytes()[..at]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count()
-            + 1
+        self.newlines.partition_point(|&n| n < at) + 1
     }
 
     fn commented(&self, at: usize) -> bool {
@@ -247,22 +245,23 @@ pub fn scan_sources(scripts: &[(&str, &str)]) -> SourceFindings {
             url,
             body,
             comment: comment_mask(body),
+            newlines: body.match_indices('\n').map(|(at, _)| at).collect(),
         })
         .collect();
     let mut found = SourceFindings::default();
 
     // Constants first: a call in one script can use a constant of another.
     let mut constants = HashMap::new();
+    let mut named = HashSet::new();
     for src in &sources {
         for caps in p.constant.captures_iter(src.body) {
             let whole = caps.get(0).expect("group 0");
             let value = unquote(&caps["lit"]);
-            let known = found
-                .constants
-                .iter()
-                .any(|c| c.name == caps["name"] && c.value == value);
             // A script fetched twice names its constants twice.
-            if src.commented(whole.start()) || !is_url_value(value) || known {
+            if src.commented(whole.start())
+                || !is_url_value(value)
+                || !named.insert((caps["name"].to_owned(), value.to_owned()))
+            {
                 continue;
             }
             constants
@@ -278,26 +277,27 @@ pub fn scan_sources(scripts: &[(&str, &str)]) -> SourceFindings {
     }
 
     let mut endpoints: Vec<SourceEndpoint> = Vec::new();
+    let mut index: HashMap<(String, String), usize> = HashMap::new();
     let mut add = |src: &Source, at: usize, verb: &str, url: Option<String>| {
         let Some(url) = url.filter(|url| is_endpoint(url)) else {
             return;
         };
         let method = verb.to_ascii_uppercase();
         let commented = src.commented(at);
-        match endpoints
-            .iter_mut()
-            .find(|e| e.method == method && e.url == url)
-        {
+        match index.get(&(method.clone(), url.clone())) {
             // One mention in code is enough to call it live code.
-            Some(known) => known.commented &= commented,
-            None => endpoints.push(SourceEndpoint {
-                method,
-                url,
-                script: src.url.to_owned(),
-                line: src.line(at),
-                commented,
-                seen: false,
-            }),
+            Some(&known) => endpoints[known].commented &= commented,
+            None => {
+                index.insert((method.clone(), url.clone()), endpoints.len());
+                endpoints.push(SourceEndpoint {
+                    method,
+                    url,
+                    script: src.url.to_owned(),
+                    line: src.line(at),
+                    commented,
+                    seen: false,
+                });
+            }
         }
     };
     for src in &sources {
@@ -334,11 +334,12 @@ pub fn scan_sources(scripts: &[(&str, &str)]) -> SourceFindings {
     }
     found.endpoints = endpoints;
 
+    let mut sockets = HashSet::new();
     for src in &sources {
         for caps in p.socket.captures_iter(src.body) {
             let at = caps.get(0).expect("group 0").start();
             let url = caps["url"].to_owned();
-            if found.sockets.iter().all(|s| s.url != url) {
+            if sockets.insert(url.clone()) {
                 found.sockets.push(SourceSocket {
                     url,
                     script: src.url.to_owned(),
@@ -402,15 +403,27 @@ fn comment_spans<'a>(src: &'a Source) -> Vec<(usize, &'a str)> {
     spans
 }
 
-/// The inline `<script>` blocks of an HTML document: no `src`, not empty. Each with
-/// the 1-based line of the document its text starts on.
+/// The inline `<script>` blocks of an HTML document: no `src`, not empty, and
+/// JavaScript (no `type`, a JavaScript type or `module`; JSON and templates are not).
+/// Each with the 1-based line of the document its text starts on.
 pub fn inline_scripts(html: &str) -> Vec<(usize, &str)> {
     static SCRIPT: LazyLock<Regex> =
         LazyLock::new(|| re(r"(?is)<script\b(?P<attrs>[^>]*)>(?P<body>.*?)</script\s*>"));
     static SRC: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bsrc\s*="));
+    static TYPE: LazyLock<Regex> =
+        LazyLock::new(|| re(r#"(?i)\btype\s*=\s*["']?(?P<type>[^"'\s>]*)"#));
+    let javascript = |attrs: &str| {
+        TYPE.captures(attrs).is_none_or(|caps| {
+            let kind = caps["type"].to_ascii_lowercase();
+            kind.is_empty()
+                || kind == "module"
+                || kind.ends_with("javascript")
+                || kind.ends_with("ecmascript")
+        })
+    };
     SCRIPT
         .captures_iter(html)
-        .filter(|caps| !SRC.is_match(&caps["attrs"]))
+        .filter(|caps| !SRC.is_match(&caps["attrs"]) && javascript(&caps["attrs"]))
         .filter_map(|caps| {
             let body = caps.name("body")?;
             (!body.as_str().trim().is_empty()).then(|| {
@@ -545,5 +558,14 @@ fetch('/api/items', { method: 'DELETE' });
         let html = "<html>\n<script>\nconst A = 1;\n</script>\n<script src=\"/a.js\"></script>\n<SCRIPT type=\"module\">x()</SCRIPT>\n<script> </script>";
         let found = inline_scripts(html);
         assert_eq!(found, [(2, "\nconst A = 1;\n"), (6, "x()")]);
+    }
+
+    #[test]
+    fn inline_scripts_skip_json_and_templates() {
+        let html = "<script type=\"application/ld+json\">{\"a\":1}</script>\n\
+                    <script type='application/json' id=__NEXT_DATA__>{}</script>\n\
+                    <script type=\"text/template\"><b></b></script>\n\
+                    <script type=\"text/javascript\">y()</script>";
+        assert_eq!(inline_scripts(html), [(4, "y()")]);
     }
 }
