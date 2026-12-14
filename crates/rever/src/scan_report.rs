@@ -238,7 +238,7 @@ pub(crate) fn api_report_input(
                     ),
                     shelf: Some(e.clone()),
                     summary: None,
-                    earlier_session: saw.is_none() && e.last_seen < since,
+                    earlier_session: earlier_session(e, since),
                 }
             })
         })
@@ -272,6 +272,13 @@ pub(crate) fn api_report_input(
     }
 }
 
+/// Whether the shelf last saw `e` before the scan that started at `since`: the one rule
+/// of the map and the report cards. A scan's pump takes the capture into the shelf as
+/// it records it, so what the scan saw is never older than `since` here.
+fn earlier_session(e: &ShelfEndpoint, since: u64) -> bool {
+    e.last_seen < since
+}
+
 /// What `Copy map` copies and what the scan's Markdown report holds: every command of
 /// the API site with its request, effect and flags. The endpoints last seen before the
 /// scan started at `since` follow in their own group, each with its last status.
@@ -289,8 +296,10 @@ pub(crate) fn api_map_markdown(site: Option<&ShelfSite>, since: u64) -> String {
         };
         format!("```\n{}\n```\n", describe_cli(&data, None))
     };
-    let (now, earlier): (Vec<&ShelfEndpoint>, Vec<&ShelfEndpoint>) =
-        site.endpoints.iter().partition(|e| e.last_seen >= since);
+    let (now, earlier): (Vec<&ShelfEndpoint>, Vec<&ShelfEndpoint>) = site
+        .endpoints
+        .iter()
+        .partition(|e| !earlier_session(e, since));
     let mut out = format!("# API map of {}\n\n", site.title);
     if now.is_empty() {
         out.push_str("No API endpoint was called during the scan.\n");
@@ -810,6 +819,18 @@ mod tests {
             assert_eq!(earlier, [("/api/me", true), ("/api/cart", false)]);
             let html = rever_scan_report::render(&input);
             assert_eq!(html.matches("Seen in an earlier session.").count(), 1);
+        }
+
+        #[test]
+        fn the_card_and_the_map_tell_an_earlier_session_by_one_rule() {
+            let shelf = [site(ORIGIN, vec![seen_at("/api/me", 50)])];
+            let seen = [seen(ORIGIN, "GET", "/api/me")];
+            let input = api_report_input(ReportMeta::default(), ORIGIN, &seen, &shelf, None, 100);
+            let map = api_map_markdown(Some(&shelf[0]), 100);
+            assert_eq!(
+                input.endpoints[0].earlier_session,
+                map.contains("## Seen in an earlier session")
+            );
         }
 
         #[test]

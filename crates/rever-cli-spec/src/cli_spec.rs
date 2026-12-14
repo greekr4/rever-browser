@@ -897,14 +897,21 @@ pub(crate) fn template_of(path: &str) -> String {
     templify(path, "", &BTreeSet::new())
 }
 
-/// The value each placeholder of `template` holds in `path`, the path it was made of.
-fn placeholder_values<'a>(path: &'a str, template: &str) -> Vec<&'a str> {
+/// The path parameter values a query key may copy without being a parameter of its own:
+/// Next.js appends a data route's dynamic segments to its query, and its server reads
+/// them from the path. Elsewhere a key with the path's value may still be read, and a
+/// short or numeric value can match by chance (`/forums/1?page=1`), so none counts.
+fn copied_values<'a>(path: &'a str, template: &str) -> Vec<&'a str> {
+    if !path.contains("/_next/data/") {
+        return Vec::new();
+    }
     path.split('/')
         .zip(template.split('/'))
         .filter_map(|(seg, slot)| {
             let (_, ext) = slot.strip_prefix('{')?.split_once('}')?;
             seg.strip_suffix(ext)
         })
+        .filter(|value| value.len() >= 4 && !value.bytes().all(|b| b.is_ascii_digit()))
         .collect()
 }
 
@@ -1264,7 +1271,7 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
             cluster,
             call,
             &url,
-            &placeholder_values(&path, &cluster.template),
+            &copied_values(&path, &cluster.template),
         );
     }
 
@@ -3320,6 +3327,21 @@ mod tests {
         ]);
         assert!(data.commands[0].query.contains_key("ref"));
         assert!(data.commands[1].query.contains_key("ref"));
+    }
+
+    /// One call is all a compile may see. A key equal to the path value by chance, or
+    /// one an API outside a Next.js data route may read, stays a flag.
+    #[rstest]
+    #[case("https://t.example/forums/1/threads?page=1&limit=20", "page")]
+    #[case("https://t.example/items/20?limit=20", "limit")]
+    #[case("https://t.example/_next/data/b/forums/1.json?page=1", "page")]
+    #[case(
+        "https://t.example/orgs/550e8400-e29b-41d4-a716-446655440000/members?org=550e8400-e29b-41d4-a716-446655440000",
+        "org"
+    )]
+    fn a_single_call_keeps_a_query_key_that_equals_the_path(#[case] url: &str, #[case] key: &str) {
+        let data = compile(&[call("a", url)]);
+        assert!(data.commands[0].query.contains_key(key), "{url}");
     }
 
     #[test]

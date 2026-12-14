@@ -380,6 +380,17 @@ impl ShelfSite {
                 name.clone_from(&known.command.name);
             }
         }
+        // A saved request of a dropped record keeps its request, not the dead name.
+        let endpoints = &self.endpoints;
+        for saved in &mut self.saved {
+            if saved
+                .endpoint
+                .as_ref()
+                .is_some_and(|name| endpoints.iter().all(|e| e.command.name != *name))
+            {
+                saved.endpoint = None;
+            }
+        }
     }
 
     fn trim(&mut self) {
@@ -1167,5 +1178,38 @@ mod tests {
             site.saved[0].endpoint.as_deref(),
             Some("get-posts-id0-json")
         );
+        let mut twice = site.clone();
+        twice.tidy();
+        assert_eq!(&twice, site);
+    }
+
+    #[test]
+    fn a_saved_request_of_a_dropped_static_record_points_nowhere() {
+        let mut shelf = Shelf::default();
+        shelf.ingest(&[call("1", "GET", "https://a.test/list")], 1_000);
+        let mut site = shelf.sites()[0].clone();
+        let mut font = site.endpoints[0].clone();
+        font.command.path = "/font/pdf/a.otf".to_owned();
+        font.command.name = "get-font-pdf-a-otf".to_owned();
+        site.endpoints.push(font);
+        site.saved = ["get-font-pdf-a-otf", "get-list"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| SavedRequest {
+                id: format!("s{i}"),
+                name: "GET /a".to_owned(),
+                endpoint: Some(name.to_owned()),
+                request: ShelfRequest::default(),
+                created_at: 0,
+                updated_at: 0,
+            })
+            .collect();
+        let reloaded = Shelf::from_saved(vec![site]);
+        let saved: Vec<Option<&str>> = reloaded.sites()[0]
+            .saved
+            .iter()
+            .map(|saved| saved.endpoint.as_deref())
+            .collect();
+        assert_eq!(saved, [None, Some("get-list")]);
     }
 }
