@@ -590,6 +590,7 @@ impl Browser {
     /// Fold the chat panel away, or bring it back at its own width.
     pub fn toggle_chat(&mut self, cx: &mut Context<Self>) {
         self.chat_collapsed = !self.chat_collapsed;
+        self.chat_fold.user_toggled(self.chat_collapsed);
         self.chat_expanded = false;
         self.chat_slide = Some((Instant::now(), self.chat_drawn));
         // A folded panel is drawn with no width and loses its place in the
@@ -607,11 +608,23 @@ impl Browser {
         cx.notify();
     }
 
+    /// Fold or open the chat panel for the scan view. Not saved: the user's own
+    /// choice is what the next start opens with.
+    pub(super) fn set_chat_folded(&mut self, collapsed: bool) {
+        self.chat_collapsed = collapsed;
+        self.chat_expanded = false;
+        self.chat_slide = Some((Instant::now(), self.chat_drawn));
+        if !collapsed {
+            self.chat_scroll.scroll_to_bottom();
+        }
+    }
+
     /// Let the chat panel cover the page, or give the page its room back.
     pub fn toggle_chat_expanded(&mut self, cx: &mut Context<Self>) {
         self.chat_expanded = !self.chat_expanded;
         self.chat_slide = Some((Instant::now(), self.chat_drawn));
         if std::mem::take(&mut self.chat_collapsed) {
+            self.chat_fold.user_toggled(false);
             let _ = self
                 .chat_collapsed_store
                 .set_collapsed(self.stores.storage.as_ref(), false);
