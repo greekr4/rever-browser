@@ -3,7 +3,9 @@
 //! untrusted: it is scrubbed, kept to one line and cut short, and shown as plain text.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::Value;
 
 use super::grouped;
@@ -245,7 +247,7 @@ impl ActivityLog {
                     .unwrap_or_default();
                 format!("Pick \"{values}\"{target}")
             }
-            other => super::log::tool_action(other, args),
+            other => capitalized(&super::log::tool_action(other, args)),
         };
         // The outcome: the page the call left the worker on, when it moved.
         if let (Some(worker), Some(url)) = (str_of(fields, "worker"), str_of(fields, "result_url"))
@@ -305,7 +307,7 @@ fn plain(event: &str, fields: &Value, tokens: u64) -> Option<(Tag, String)> {
             ),
         )),
         "error" => Some((Tag::Error, str_of(fields, "message")?.to_owned())),
-        "text" => Some((Tag::Llm, str_of(fields, "text")?.to_owned())),
+        "text" => Some((Tag::Llm, scrub_free(str_of(fields, "text")?))),
         "api" => match fields.get("more").and_then(Value::as_u64) {
             Some(more) => Some((Tag::Api, format!("{more} more new endpoints"))),
             None => Some((Tag::Api, endpoint(str_of(fields, "key")?))),
@@ -372,23 +374,81 @@ fn endpoint(key: &str) -> String {
     }
 }
 
-/// A page by its path and query, or the text as it is when it is no URL.
+/// A page by its path and query, or the text as it is when it is no URL. A path
+/// segment long enough to be a token (a reset or a magic link) is masked.
 fn short_page(page: &str) -> String {
-    match page.split_once("://") {
+    static TOKEN_SEGMENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"/[A-Za-z0-9_-]{24,}").expect("a constant pattern"));
+    let path = match page.split_once("://") {
         Some((_, rest)) => match rest.find('/') {
-            Some(at) => rest[at..].to_owned(),
-            None => "/".to_owned(),
+            Some(at) => &rest[at..],
+            None => "/",
         },
-        None => page.to_owned(),
-    }
+        None => page,
+    };
+    TOKEN_SEGMENT.replace_all(path, "/{token}").into_owned()
 }
 
+/// Words that name a secret field in a Korean label. The ASCII split of
+/// [`names_a_secret`] sees no word in Hangul.
+const SECRET_WORDS_KO: [&str; 10] = [
+    "비밀번호",
+    "비번",
+    "암호",
+    "패스워드",
+    "인증번호",
+    "인증 번호",
+    "보안코드",
+    "보안 코드",
+    "주민등록번호",
+    "카드번호",
+];
+
 /// Whether an element label names a field whose value is a secret.
-fn names_a_secret(label: &str) -> bool {
+pub(super) fn names_a_secret(label: &str) -> bool {
     label
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(rever_core::secret_scan::is_sensitive_field)
         || label.to_ascii_lowercase().contains("password")
+        || SECRET_WORDS_KO.iter().any(|word| label.contains(word))
+}
+
+/// The model's own words with what may be a secret masked: the word after one that
+/// names a secret (`password: hunter2`, `session cookie is a1b2`, `token abc`), and
+/// any long run of letters and digits mixed.
+fn scrub_free(text: &str) -> String {
+    static AFTER_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)((?:(?:cookie|session|token|password|passwd|secret|api[ _-]?key|sid|otp)\b|비밀번호|비번|토큰|암호|패스워드|인증번호)(?:는|은|가|이|를|을|도)?(?:\s+(?:cookie|id|value|is|was|of|for)\b)*\s*[:=]?\s*)([^\s,;'"()]+)"#,
+        )
+        .expect("a constant pattern")
+    });
+    static LONG_RUN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[A-Za-z0-9_+=-]{16,}").expect("a constant pattern"));
+    let named = AFTER_NAME.replace_all(text, |found: &regex::Captures| {
+        format!("{}{}", &found[1], super::run_log::MASK)
+    });
+    LONG_RUN
+        .replace_all(&named, |found: &regex::Captures| {
+            let run = &found[0];
+            let mixed = run.chars().any(|c| c.is_ascii_digit())
+                && run.chars().any(|c| c.is_ascii_alphabetic());
+            if mixed {
+                super::run_log::MASK.to_owned()
+            } else {
+                run.to_owned()
+            }
+        })
+        .into_owned()
+}
+
+/// `text` with its first letter upper case.
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 /// `text` as a line may show it: secrets masked as in the log file and the report,
@@ -556,6 +616,57 @@ mod tests {
         );
         let text = last(&log).2;
         assert!(!text.contains("abcdefghijklmnop1234"), "{text}");
+    }
+
+    #[test]
+    fn typing_into_a_korean_password_field_shows_dots() {
+        let mut log = ActivityLog::default();
+        log.note(
+            "claim",
+            &json!({ "tab": 1, "kind": "action", "key": "https://b.test:443/ textbox \"비밀번호\"", "result": "won" }),
+            &scene(1),
+        );
+        log.note(
+            "tool_call",
+            &json!({ "worker": "w2", "tool": "browser_type", "tab": 1, "args": { "ref": "e3", "text": "hunter22" } }),
+            &scene(2),
+        );
+        assert_eq!(last(&log).2, "Type \"••••••••\" into textbox \"비밀번호\"");
+    }
+
+    #[test]
+    fn the_models_words_lose_what_may_be_a_secret() {
+        for (said, secret) in [
+            ("the session cookie is a1b2c3d4e5 for now", "a1b2c3d4e5"),
+            ("admin password: hunter2", "hunter2"),
+            ("token abc123def works on /api/admin", "abc123def"),
+            ("비밀번호는 qwerty1 입니다", "qwerty1"),
+            (
+                "the id 9f86d081884c7d659a2feaa0 came back",
+                "9f86d081884c7d659a2feaa0",
+            ),
+        ] {
+            let mut log = ActivityLog::default();
+            log.note("text", &json!({ "worker": "w1", "text": said }), &scene(1));
+            let text = last(&log).2;
+            assert!(!text.contains(secret), "{text}");
+        }
+        let mut log = ActivityLog::default();
+        log.note(
+            "text",
+            &json!({ "worker": "w1", "text": "I will open the settings page next" }),
+            &scene(1),
+        );
+        assert_eq!(last(&log).2, "I will open the settings page next");
+    }
+
+    #[test]
+    fn a_token_in_a_path_is_masked() {
+        assert_eq!(
+            short_page("https://b.test/reset/Zk3qP9xLm2Vn8RtY5wQa7cBd?x=1"),
+            "/reset/{token}?x=1"
+        );
+        assert_eq!(short_page("https://b.test/product/12"), "/product/12");
     }
 
     #[test]

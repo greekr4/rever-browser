@@ -3314,6 +3314,22 @@ impl ScanRun {
             page_agent,
         };
         self.activity.note(event, &fields, &scene);
+        // The model's words are for the view only: free text may hold a secret the
+        // file's patterns miss.
+        if event == "text" {
+            return;
+        }
+        let mut fields = fields;
+        // What a worker typed stays out of the file: the field may be a password.
+        if event == "tool_call"
+            && matches!(
+                fields.get("tool").and_then(Value::as_str),
+                Some("browser_type" | "browser_fill")
+            )
+            && let Some(text) = fields.pointer_mut("/args/text")
+        {
+            *text = json!(run_log::MASK);
+        }
         if let Some(log) = self.run_log.as_mut() {
             log.write(crate::app::now_ms(), at, event, fields);
         }
@@ -7269,6 +7285,54 @@ mod api_scan_tests {
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect()
+        }
+
+        #[test]
+        fn the_activity_log_reads_the_recorded_events_and_the_file_keeps_no_model_words() {
+            let dir = Scratch::new("activity");
+            let mut scan = ScanRun::api_scan(LAB, 8);
+            scan.open_run_log(dir.path(), "ClaudeCode test-model");
+            let mut turn = live_turn(LAB);
+            scan.apply_events(
+                &mut turn,
+                vec![
+                    AgentEvent::Text("Looking at the cart".to_owned()),
+                    AgentEvent::Done,
+                ],
+            );
+            let path = scan.close_run_log(0).expect("the scan had a log");
+            let read = |tag: ActivityTag, text: &str| {
+                scan.activity
+                    .lines()
+                    .iter()
+                    .any(|line| line.tag == tag && line.text.starts_with(text))
+            };
+            let in_file = events(&path).iter().any(|line| line["event"] == "text");
+            assert_eq!(
+                (
+                    read(ActivityTag::Llm, "Looking at the cart"),
+                    read(ActivityTag::Phase, "Scan log saved to"),
+                    in_file
+                ),
+                (true, true, false)
+            );
+        }
+
+        #[test]
+        fn typed_text_stays_out_of_the_file() {
+            let dir = Scratch::new("typed");
+            let mut scan = ScanRun::api_scan(LAB, 8);
+            scan.open_run_log(dir.path(), "ClaudeCode test-model");
+            scan.record(
+                "tool_call",
+                json!({ "worker": "w1", "tool": "browser_type", "tab": 0, "args": { "ref": "e1", "text": "hunter22" } }),
+            );
+            let path = scan.close_run_log(0).expect("the scan had a log");
+            let call = events(&path)
+                .into_iter()
+                .find(|line| line["event"] == "tool_call")
+                .expect("a tool call");
+            assert_eq!(call["args"]["text"], json!(run_log::MASK));
         }
 
         #[test]
