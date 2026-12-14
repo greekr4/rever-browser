@@ -1198,6 +1198,8 @@ pub(crate) struct Browser {
     /// The outcomes of the probes the scan asked the app to run, once the thread
     /// that ran them is done; taken by the next scan pump.
     probe_outcomes: Arc<Mutex<Option<crate::scan::ProbeOutcomes>>>,
+    /// The API scan's endpoint summaries, written by the model before the report.
+    scan_summary: crate::scan_summary::Job,
     /// Serves the tools to the agent CLI and to outside clients (control-endpoint.json);
     /// `None` when it could not start. Dropping it stops the server.
     mcp: Option<ToolServer>,
@@ -2365,6 +2367,7 @@ impl Browser {
             close_scan_tabs: false,
             ws_probed: Default::default(),
             probe_outcomes: Default::default(),
+            scan_summary: Default::default(),
             mcp,
             tool_context,
             page_focus,

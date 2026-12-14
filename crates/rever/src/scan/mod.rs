@@ -1347,6 +1347,11 @@ impl ScanRun {
         self.stop = true;
     }
 
+    /// A phase line from the app, e.g. how the report's summaries went.
+    pub fn note(&mut self, text: impl Into<String>) {
+        self.log(LineKind::Phase, text, None);
+    }
+
     /// Whether a page worker that has not finished owns the tab at `url`.
     pub fn worker_on(&self, url: &str) -> bool {
         self.pool

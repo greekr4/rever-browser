@@ -1,6 +1,7 @@
 //! The scan's HTML report: the endpoints the scan saw, joined with the Client shelf's
-//! structure and handed to `rever_scan_report`. There is no summary yet, so each card
-//! shows the compiler's description in its place.
+//! structure and handed to `rever_scan_report`. An API scan's endpoints carry the
+//! summaries of [`crate::scan_summary`]; a card without one shows the compiler's
+//! description in its place.
 //!
 //! An API scan's report and its export come from one shelf site, [`api_site`], so the
 //! report's tool names are the ones the exported server serves.
@@ -21,6 +22,8 @@ use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore};
 use rever_scan_report::{EndpointRow, McpInfo, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
+
+use crate::scan_summary::Summaries;
 
 /// The credential headers a sign-in carries, each with the environment variable a
 /// runner reads it from when the export does not carry it.
@@ -426,7 +429,7 @@ fn report_mask(value: &str) -> String {
 /// A URL, a constant or a comment's `name=value` as the report may show it: every
 /// secret pattern masked with [`report_mask`], and the value of a query parameter
 /// masked when its name can hold a credential or the value is long enough to be one.
-fn scrub(text: &str) -> String {
+pub(crate) fn scrub(text: &str) -> String {
     static QUERY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?P<lead>^|[?&;#])(?P<name>[A-Za-z_][\w.-]*)=(?P<value>[^&#\s'"]+)"#)
             .expect("constant pattern")
@@ -519,8 +522,13 @@ fn earlier_session(e: &ShelfEndpoint, since: u64) -> bool {
 
 /// What `Copy map` copies and what the scan's Markdown report holds: every command of
 /// the API site with its request, effect and flags. The endpoints last seen before the
-/// scan started at `since` follow in their own group, each with its last status.
-pub(crate) fn api_map_markdown(site: Option<&ShelfSite>, since: u64) -> String {
+/// scan started at `since` follow in their own group, each with its last status. An
+/// endpoint with a summary is listed with it.
+pub(crate) fn api_map_markdown(
+    site: Option<&ShelfSite>,
+    since: u64,
+    summaries: &Summaries,
+) -> String {
     let Some(site) = site.filter(|site| !site.endpoints.is_empty()) else {
         return "# API map\n\nNo API endpoint was seen during the scan.\n".to_owned();
     };
@@ -538,11 +546,45 @@ pub(crate) fn api_map_markdown(site: Option<&ShelfSite>, since: u64) -> String {
         .endpoints
         .iter()
         .partition(|e| !earlier_session(e, since));
+    let summary = |e: &ShelfEndpoint| {
+        let summary = summaries.get(&crate::scan_summary::key(
+            &e.command.method,
+            &e.command.path,
+        ))?;
+        Some(
+            format!("{} {}", summary.purpose, summary.detail)
+                .trim_end()
+                .to_owned(),
+        )
+    };
     let mut out = format!("# API map of {}\n\n", site.title);
+    let summarized = site.endpoints.iter().filter_map(summary).count();
+    if summarized > 0 {
+        out.push_str(&format!(
+            "{summarized} of {} endpoint(s) summarized. A summary is what the model read from \
+             the path and the field names: an inference, not a fact read from the site.\n\n",
+            site.endpoints.len()
+        ));
+    }
     if now.is_empty() {
         out.push_str("No API endpoint was called during the scan.\n");
     } else {
-        out.push_str(&format!("{} endpoint(s).\n\n{}", now.len(), block(&now)));
+        out.push_str(&format!("{} endpoint(s).\n\n", now.len()));
+        let lines: Vec<String> = now
+            .iter()
+            .filter_map(|e| {
+                let text = summary(e)?;
+                Some(format!(
+                    "- `{} {}`: {text}\n",
+                    e.command.method, e.command.path
+                ))
+            })
+            .collect();
+        if !lines.is_empty() {
+            out.push_str(&lines.concat());
+            out.push('\n');
+        }
+        out.push_str(&block(&now));
     }
     if !earlier.is_empty() {
         out.push_str(&format!(
@@ -554,8 +596,9 @@ pub(crate) fn api_map_markdown(site: Option<&ShelfSite>, since: u64) -> String {
                 0 => "no status".to_owned(),
                 status => format!("last status {status}"),
             };
+            let summary = summary(e).map_or_else(String::new, |text| format!(": {text}"));
             out.push_str(&format!(
-                "- `{} {}` {status}\n",
+                "- `{} {}` {status}{summary}\n",
                 e.command.method, e.command.path
             ));
         }
@@ -572,8 +615,9 @@ pub(crate) fn api_bundle(
     site: &ShelfSite,
     captured: &[StoredRequest],
     generator: &str,
+    summaries: &Record<rever_api_export::bundle::Summary>,
 ) -> ApiBundle {
-    let mut bundle = ApiBundle::from_site(site, &Record::new());
+    let mut bundle = ApiBundle::from_site(site, summaries);
     bundle.generator = generator.to_owned();
     let sent = credentials_sent(captured, &site.base_url);
     if !sent.is_empty() {
@@ -649,7 +693,7 @@ fn header<'a>(row: &'a StoredRequest, name: &str) -> Option<&'a str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rever_cli_spec::cli_spec::{CliCommand, CliEffect, Record};
 
     use super::*;
@@ -813,7 +857,7 @@ mod tests {
         let mut input = api_report_input(meta, target, &[], &[], None, 0);
         input.source = Some(found);
         let html = rever_scan_report::render(&input);
-        let markdown = api_map_markdown(None, 0);
+        let markdown = api_map_markdown(None, 0, &Summaries::new());
         let leaked: Vec<&str> = raw
             .into_iter()
             .filter(|value| html.contains(value) || markdown.contains(value))
@@ -857,7 +901,7 @@ mod tests {
         }
     }
 
-    fn structure(method: &str, path: &str) -> ShelfEndpoint {
+    pub(crate) fn structure(method: &str, path: &str) -> ShelfEndpoint {
         ShelfEndpoint {
             command: CliCommand {
                 fixed_headers: Default::default(),
@@ -882,7 +926,7 @@ mod tests {
         }
     }
 
-    fn site(base_url: &str, endpoints: Vec<ShelfEndpoint>) -> ShelfSite {
+    pub(crate) fn site(base_url: &str, endpoints: Vec<ShelfEndpoint>) -> ShelfSite {
         ShelfSite {
             version: 1,
             base_url: base_url.to_owned(),
@@ -1188,7 +1232,7 @@ mod tests {
                 0,
             ))
             .replace("<wbr>", "");
-            let bundle = api_bundle(&shelf[0], &[], "rever test");
+            let bundle = api_bundle(&shelf[0], &[], "rever test", &Record::new());
             for tool in bundle.tools() {
                 assert!(html.contains(&tool.name), "{} is missing", tool.name);
             }
@@ -1197,7 +1241,7 @@ mod tests {
         #[test]
         fn the_map_lists_every_command_of_the_site() {
             let shelf = site(ORIGIN, vec![structure("GET", "/api/cart")]);
-            let map = api_map_markdown(Some(&shelf), 0);
+            let map = api_map_markdown(Some(&shelf), 0, &Summaries::new());
             assert!(
                 map.starts_with("# API map of 127.0.0.1:8780") && map.contains("GET /api/cart"),
                 "{map}"
@@ -1205,8 +1249,50 @@ mod tests {
         }
 
         #[test]
+        fn the_map_lists_each_summary_and_the_count() {
+            let shelf = site(
+                ORIGIN,
+                vec![
+                    seen_at("/api/me", 50),
+                    seen_at("/api/cart", 100),
+                    seen_at("/api/list", 100),
+                ],
+            );
+            let summary = |purpose: &str| rever_scan_report::Summary {
+                purpose: purpose.to_owned(),
+                detail: "Takes nothing.".to_owned(),
+            };
+            let summaries: Summaries = [
+                (
+                    crate::scan_summary::key("GET", "/api/cart"),
+                    summary("Reads the cart."),
+                ),
+                (
+                    crate::scan_summary::key("GET", "/api/me"),
+                    summary("Reads the user."),
+                ),
+            ]
+            .into_iter()
+            .collect();
+            let map = api_map_markdown(Some(&shelf), 100, &summaries);
+            assert!(map.contains("2 of 3 endpoint(s) summarized."), "{map}");
+            assert!(
+                map.contains("- `GET /api/cart`: Reads the cart. Takes nothing."),
+                "{map}"
+            );
+            let heading = map.find("## Seen in an earlier session").expect("group");
+            assert!(
+                map[heading..].contains("- `GET /api/me` last status 201: Reads the user."),
+                "{map}"
+            );
+            assert!(!map.contains("`GET /api/list`:"), "{map}");
+        }
+
+        #[test]
         fn the_map_of_nothing_says_so() {
-            assert!(api_map_markdown(None, 0).contains("No API endpoint was seen"));
+            assert!(
+                api_map_markdown(None, 0, &Summaries::new()).contains("No API endpoint was seen")
+            );
         }
 
         #[test]
@@ -1216,7 +1302,7 @@ mod tests {
                 ..seen_at("/api/me", 50)
             };
             let shelf = site(ORIGIN, vec![missing, seen_at("/api/cart", 100)]);
-            let map = api_map_markdown(Some(&shelf), 100);
+            let map = api_map_markdown(Some(&shelf), 100, &Summaries::new());
             let cart = map.find("GET /api/cart").expect("cart is listed");
             let heading = map
                 .find("## Seen in an earlier session")
@@ -1230,7 +1316,9 @@ mod tests {
         #[test]
         fn a_map_of_this_scan_only_has_no_earlier_group() {
             let shelf = site(ORIGIN, vec![seen_at("/api/cart", 100)]);
-            assert!(!api_map_markdown(Some(&shelf), 100).contains("earlier session"));
+            assert!(
+                !api_map_markdown(Some(&shelf), 100, &Summaries::new()).contains("earlier session")
+            );
         }
 
         #[test]
@@ -1255,7 +1343,7 @@ mod tests {
             let shelf = [site(ORIGIN, vec![seen_at("/api/me", 50)])];
             let seen = [seen(ORIGIN, "GET", "/api/me")];
             let input = api_report_input(ReportMeta::default(), ORIGIN, &seen, &shelf, None, 100);
-            let map = api_map_markdown(Some(&shelf[0]), 100);
+            let map = api_map_markdown(Some(&shelf[0]), 100, &Summaries::new());
             assert_eq!(
                 input.endpoints[0].earlier_session,
                 map.contains("## Seen in an earlier session")
@@ -1269,6 +1357,7 @@ mod tests {
                 &shelf,
                 &[request(&format!("{ORIGIN}/api/cart"), &[])],
                 "rever 1.0",
+                &Record::new(),
             );
             assert_eq!(
                 (bundle.auth.mode, bundle.generator.as_str()),
@@ -1286,7 +1375,7 @@ mod tests {
                 ),
                 request(&format!("{API}/x"), &[("Cookie", "sid=1")]),
             ];
-            let env = api_bundle(&shelf, &captured, "")
+            let env = api_bundle(&shelf, &captured, "", &Record::new())
                 .auth
                 .env
                 .unwrap_or_default();

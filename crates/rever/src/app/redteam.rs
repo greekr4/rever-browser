@@ -522,7 +522,8 @@ impl Browser {
     }
 
     /// The finished scan's HTML report: the endpoints it saw joined with the Client
-    /// shelf, and the findings of its site. No model call.
+    /// shelf, and the findings of its site. No model call here: an API scan's
+    /// summaries were written before ([`Self::scan_summaries_ready`]).
     fn scan_html(&self, scan: &crate::scan::ScanRun, cx: &Context<Self>) -> String {
         rever_scan_report::render(&self.scan_report_input(scan, cx))
     }
@@ -560,6 +561,9 @@ impl Browser {
             let rows =
                 crate::scan_report::source_rows(target, &self.stores.traffic.lock().unwrap());
             input.source = Some(crate::scan_report::api_source(target, &rows, &seen));
+            if let Some(outcome) = self.scan_summary.outcome(scan.since_ms) {
+                crate::scan_summary::apply(&mut input, &outcome);
+            }
             return input;
         }
         let scope = resolve_export_scope(Some(target), None, false).scope;
@@ -742,9 +746,11 @@ impl Browser {
         let mut actions = scan.pump(&mut spawn, &captured);
         // The report is the app's to write (it holds the findings), and writing it
         // ends the scan: what the scan asks for after that is asked for right here.
+        // An API scan's report waits for its endpoint summaries.
         if actions
             .iter()
             .any(|action| matches!(action, crate::scan::ScanAction::ExportReport))
+            && self.scan_summaries_ready(&mut scan, cx)
         {
             let report = match scan.purpose() {
                 ScanPurpose::RedTeam => rever_tools_redteam::findings::export_findings(
@@ -757,6 +763,7 @@ impl Browser {
                 ScanPurpose::ApiScan => Ok(crate::scan_report::api_map_markdown(
                     crate::scan_report::api_site(&self.api_shelf(&scan, cx), scan.target()),
                     scan.since_ms,
+                    &self.scan_summaries(&scan),
                 )),
             };
             actions.extend(scan.set_report(report));
@@ -985,6 +992,98 @@ impl Browser {
         .detach();
     }
 
+    /// Whether the scan's report can be written: always for a Red Team scan. An API
+    /// scan first has its endpoints summarized by the scan's model, on a thread. The
+    /// step is started the first time the scan asks for its report and is ready once
+    /// the model answered, failed or ran out of its bound (see [`crate::scan_summary`]).
+    fn scan_summaries_ready(
+        &mut self,
+        scan: &mut crate::scan::ScanRun,
+        cx: &Context<Self>,
+    ) -> bool {
+        if scan.purpose() != ScanPurpose::ApiScan {
+            return true;
+        }
+        let since = scan.since_ms;
+        if !self.scan_summary.started(since) {
+            let seen = crate::scan_report::api_seen(scan.endpoints.sorted(), since);
+            let rows = crate::scan_report::api_report_input(
+                rever_scan_report::ReportMeta::default(),
+                scan.target(),
+                &seen,
+                &self.api_shelf(scan, cx),
+                None,
+                since,
+            )
+            .endpoints;
+            // Only the calls the response shapes are read from, copied out of the store.
+            let captured: Vec<rever_core::traffic::StoredRequest> = {
+                let store = self
+                    .stores
+                    .traffic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                rows.iter()
+                    .filter_map(|row| row.shelf.as_ref()?.example_request_id())
+                    .filter_map(|id| store.get(id).cloned())
+                    .collect()
+            };
+            let items = crate::scan_summary::items(&rows, &captured);
+            if !items.is_empty() {
+                scan.note(format!("Summarizing {} endpoint(s)", items.len()));
+            }
+            // The scan's own model, through the same CLI its workers ran on.
+            let scratch = data_dir().join("agent-scratch");
+            let model = self
+                .redteam_model
+                .as_ref()
+                .map(|(id, _)| id.clone())
+                .filter(|model| model != "default");
+            let label = Some(
+                self.redteam_model
+                    .as_ref()
+                    .filter(|(id, _)| id != "default")
+                    .map_or_else(
+                        || "the CLI's default model".to_owned(),
+                        |(_, name)| name.clone(),
+                    ),
+            );
+            let env = self.redteam_cli_env.clone();
+            let agent = crate::scan_summary::AgentModel {
+                spawn: move |wake: crate::scan_summary::Wake| {
+                    crate::agent::AgentSession::spawn_with_env(
+                        &scratch,
+                        None,
+                        model.as_deref(),
+                        &env,
+                        move || wake(),
+                    )
+                    .map(|session| Box::new(session) as Box<dyn crate::agent::ChatAgent>)
+                },
+            };
+            let wake = self.wake.clone();
+            self.scan_summary
+                .start(since, label, items, agent, move || {
+                    let _ = wake.unbounded_send(());
+                });
+        }
+        let Some(outcome) = self.scan_summary.outcome(since) else {
+            return false;
+        };
+        if outcome.asked > 0 {
+            scan.note(outcome.log_line());
+        }
+        true
+    }
+
+    /// The summaries the API scan `scan` ended with. None before its step ended.
+    fn scan_summaries(&self, scan: &crate::scan::ScanRun) -> crate::scan_summary::Summaries {
+        self.scan_summary
+            .outcome(scan.since_ms)
+            .map(|outcome| outcome.summaries)
+            .unwrap_or_default()
+    }
+
     /// The Client shelf as the API scan `scan` reads it: what the pages called, without
     /// what a Red Team sweep of the site left there.
     fn api_shelf(
@@ -1039,7 +1138,8 @@ impl Browser {
             .cloned()
             .collect();
         let generator = format!("rever {}", env!("CARGO_PKG_VERSION"));
-        let bundle = crate::scan_report::api_bundle(&site, &captured, &generator);
+        let summaries = crate::scan_summary::by_name(&site, &self.scan_summaries(scan));
+        let bundle = crate::scan_report::api_bundle(&site, &captured, &generator, &summaries);
         if !self.scan_sign_in {
             self.finish_api_export(bundle, None, cli, cx);
             return;
