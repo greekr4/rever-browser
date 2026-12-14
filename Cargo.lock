@@ -8035,8 +8035,6 @@ dependencies = [
 [[package]]
 name = "servo"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5de0c1cc3153484a47e50d950e9e03c2b9137e38bb18914005bdb0b141973e4f"
 dependencies = [
  "accesskit",
  "arboard",
@@ -9392,8 +9390,6 @@ dependencies = [
 [[package]]
 name = "servo-storage"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fc6c232d334f194f9f0bfbea355182a8c0b38348feee0ffdf6f526aeb8982df"
 dependencies = [
  "libc",
  "log",
@@ -9418,8 +9414,6 @@ dependencies = [
 [[package]]
 name = "servo-storage-traits"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97f4e7f57e434f65c07a0f284614501f76faa070c4e3c903a7e8c6213ccd3a17"
 dependencies = [
  "malloc_size_of_derive",
  "serde",

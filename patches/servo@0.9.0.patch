@@ -1,0 +1,104 @@
+diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/site_data_manager.rs b/site_data_manager.rs
+--- a/site_data_manager.rs	2026-12-13 05:34:20
++++ b/site_data_manager.rs	2026-12-13 05:34:20
+@@ -10,9 +10,11 @@
+ use net_traits::pub_domains::registered_domain_name;
+ use net_traits::{CookieOperationId, ResourceThreads, SiteDescriptor};
+ use rustc_hash::FxHashMap;
++use servo_base::generic_channel::{self, GenericSend};
++use servo_base::id::WebViewId;
+ use servo_url::ServoUrl;
+ use storage_traits::StorageThreads;
+-use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageType};
++use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, WebStorageType};
+ use url::Url;
+ 
+ use crate::CookieSource;
+@@ -201,6 +203,32 @@
+         result.sort_by_key(SiteData::name);
+ 
+         result
++    }
++
++    /// rever patch: copy the whole session storage of the webview `source` to the
++    /// webview `destination` and return when the copy is made: what script asks for
++    /// the window that `window.open` opens. A webview uses the public threads.
++    pub(crate) fn clone_session_storage(&self, source: WebViewId, destination: WebViewId) {
++        let Some((sender, receiver)) = generic_channel::channel() else {
++            return;
++        };
++        let message = WebStorageThreadMsg::Clone {
++            sender,
++            src: source,
++            dest: destination,
++        };
++        if GenericSend::send(&self.public_storage_threads, message).is_ok() {
++            let _ = receiver.recv();
++        }
++    }
++
++    /// rever patch: let go of the session storage of the webview `webview`, which has
++    /// closed. A page of it that writes while it unloads gets an area again.
++    pub(crate) fn close_session_storage(&self, webview: WebViewId) {
++        let _ = GenericSend::send(
++            &self.public_storage_threads,
++            WebStorageThreadMsg::CloseWebView(webview),
++        );
+     }
+ 
+     /// Clear site data for the given sites.
+diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/webview.rs b/webview.rs
+--- a/webview.rs	2026-12-13 05:34:20
++++ b/webview.rs	2026-12-13 05:34:20
+@@ -153,6 +153,10 @@
+         self.servo
+             .constellation_proxy()
+             .send(EmbedderToConstellationMessage::CloseWebView(self.id));
++        // rever patch: nothing else frees it.
++        self.servo
++            .site_data_manager()
++            .close_session_storage(self.id);
+         self.servo.paint_mut().remove_webview(self.id);
+     }
+ }
+@@ -237,6 +241,13 @@
+                         .expect("Should always be able to parse 'about:blank'."),
+                 );
+ 
++                // rever patch: before `NewWebView`, so before any script of the page.
++                if let Some(source) = builder.session_storage_source {
++                    servo
++                        .site_data_manager()
++                        .clone_session_storage(source, id);
++                }
++
+                 servo
+                     .constellation_proxy()
+                     .send(EmbedderToConstellationMessage::NewWebView(
+@@ -1141,6 +1152,8 @@
+     #[cfg(feature = "gamepad")]
+     gamepad_delegate: Option<Rc<dyn GamepadDelegate>>,
+     geolocation_delegate: Option<Rc<dyn GeolocationDelegate>>,
++    /// rever patch: see [`WebViewBuilder::clone_session_storage_from`].
++    session_storage_source: Option<WebViewId>,
+ }
+ 
+ impl WebViewBuilder {
+@@ -1161,7 +1174,17 @@
+             #[cfg(feature = "gamepad")]
+             gamepad_delegate: None,
+             geolocation_delegate: None,
++            session_storage_source: None,
+         }
++    }
++
++    /// rever patch: start the [`WebView`] being created with a copy of the session
++    /// storage of `source`, the copy a window that `source` opens gets. It is made
++    /// before the first page is asked for. A builder of a create request ignores
++    /// this: script makes that copy itself.
++    pub fn clone_session_storage_from(mut self, source: &WebView) -> Self {
++        self.session_storage_source = Some(source.id());
++        self
+     }
+ 
+     pub(crate) fn new_for_create_request(

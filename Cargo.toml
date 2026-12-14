@@ -35,6 +35,11 @@ servo-devtools = { path = "vendor/servo-devtools" }
 servo-paint-api = { path = "vendor/servo-paint-api" }
 # A wheel event scrolls after 33ms even when the page has not answered it.
 servo-paint = { path = "vendor/servo-paint" }
+# A tab can start with a copy of another tab's session storage, as a window it opens does.
+servo = { path = "vendor/servo" }
+# The session storage of a closed tab is freed: Servo 0.9 keeps it until it exits.
+servo-storage = { path = "vendor/servo-storage" }
+servo-storage-traits = { path = "vendor/servo-storage-traits" }
 # One freetype-sys version for both GPUI and Servo.
 zed-font-kit = { path = "vendor/zed-font-kit" }
 # A press that moves before it is released is a drag and not a click on interactive text.
