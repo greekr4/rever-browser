@@ -428,10 +428,18 @@ fn report_mask(value: &str) -> String {
 /// masked when its name can hold a credential or the value is long enough to be one.
 fn scrub(text: &str) -> String {
     static QUERY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?P<lead>^|[?&;])(?P<name>[A-Za-z_][\w.-]*)=(?P<value>[^&#\s'"]+)"#)
+        Regex::new(r#"(?P<lead>^|[?&;#])(?P<name>[A-Za-z_][\w.-]*)=(?P<value>[^&#\s'"]+)"#)
             .expect("constant pattern")
     });
-    let mut out = text.to_owned();
+    // A password in a URL's userinfo, whatever the host: the email pattern sees only
+    // a domain host.
+    static USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)(?P<user>[^/@\s:]*):[^/@\s]*@")
+            .expect("constant pattern")
+    });
+    let mut out = USERINFO
+        .replace_all(text, "${scheme}${user}:****@")
+        .into_owned();
     for pattern in SECRET_PATTERNS.iter().chain(PII_PATTERNS.iter()) {
         out = pattern
             .re
@@ -472,7 +480,11 @@ fn url_path(url: &str) -> &str {
 fn page_path(url: &str) -> String {
     let path = url_path(url);
     let tag = path.find("#inline-script-").map_or("", |at| &path[at..]);
-    format!("{}{tag}", path.split(['?', '#']).next().unwrap_or(path))
+    // A path segment can be a token too, e.g. a magic link's JWT.
+    scrub(&format!(
+        "{}{tag}",
+        path.split(['?', '#']).next().unwrap_or(path)
+    ))
 }
 
 /// Whether the scan saw `method url` in traffic. The query is ignored, and an `:id`
@@ -721,6 +733,9 @@ mod tests {
         const SCRIPT_URL: &str = "rvbscriptsig0011aabb";
         const REQUEST_QUERY: &str = "rvbquerytok7f6e5d4c3b2a1";
         const REQUEST_BODY: &str = "rvbpostpass44556677";
+        const USERINFO: &str = "rvbuserpass3344";
+        const PATH_JWT: &str = "eyJhbGciOiJub25lIn0yy.eyJzdWIiOiJtYWdpYyJ9yy.bWFnaWNzaWduYXR1cmUy";
+        const FRAGMENT: &str = "rvbfragkey5566zz";
         let raw = [
             CODE,
             COMMENT_JWT,
@@ -731,6 +746,9 @@ mod tests {
             SCRIPT_URL,
             REQUEST_QUERY,
             REQUEST_BODY,
+            USERINFO,
+            PATH_JWT,
+            FRAGMENT,
         ];
         let mut store = TrafficStore::default();
         let row = |id: &str, url: String, kind: &str| RequestPatch {
@@ -748,7 +766,9 @@ mod tests {
              /* old: /api/admin?secret={COMMENT_PLAIN} */\n\
              fetch('/api/x?api_key={CALL_QUERY}');\n\
              const API_BASE = 'http://127.0.0.1:8120/api?api_key={CONSTANT}';\n\
-             const LIVE = 'wss://127.0.0.1:8120/live?access_key={SOCKET}';\n"
+             const LIVE = 'wss://127.0.0.1:8120/live?access_key={SOCKET}';\n\
+             const PUSH = 'wss://admin:{USERINFO}@127.0.0.1:8120/push';\n\
+             fetch('/cb#access_key={FRAGMENT}&state=1');\n"
         );
         store.upsert(
             RequestPatch {
@@ -772,6 +792,19 @@ mod tests {
                 )
             },
             2,
+        );
+        // A magic link: the token is a path segment of a request that carries a secret.
+        store.upsert(
+            RequestPatch {
+                method: Some("POST".to_owned()),
+                request_post_data: Some(format!("{{\"password\":\"{PATH_JWT}-body\"}}")),
+                ..row(
+                    "3",
+                    format!("http://127.0.0.1:8120/auth/magic/{PATH_JWT}"),
+                    "Fetch",
+                )
+            },
+            3,
         );
         let target = "http://127.0.0.1:8120/";
         let found = api_source(target, &source_rows(target, &store), &[]);
