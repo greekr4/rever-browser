@@ -2561,7 +2561,7 @@ impl Browser {
             redteam_open: false,
             // The panel always runs the full scan; there is no mode picker.
             redteam_intensity: "redteam",
-            redteam_pages: 8,
+            redteam_pages: 16,
             redteam_pos: (0.0, 0.0),
             redteam_drag: None,
             redteam_running: false,

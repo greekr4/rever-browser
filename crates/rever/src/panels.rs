@@ -199,7 +199,7 @@ impl Views {
             this.ask_or_start_redteam(cx)
         })
         .detach();
-        let redteam_pages = cx.new(|cx| TextInput::new("8", cx));
+        let redteam_pages = cx.new(|cx| TextInput::new("16", cx));
 
         let (store, state) = (stores.traffic.clone(), stores.traffic_state.clone());
         let traffic =
