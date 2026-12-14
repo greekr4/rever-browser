@@ -123,7 +123,7 @@ const EXPLORE_PAGE_TOKENS: u64 = 600_000;
 /// The output share of [`EXPLORE_PAGE_TOKENS`].
 const EXPLORE_PAGE_OUTPUT: u64 = 30_000;
 /// Tokens all explore workers of one scan may spend. Past it the scan goes to its report.
-pub(crate) const EXPLORE_SCAN_TOKENS: u64 = 3_000_000;
+pub(crate) const EXPLORE_SCAN_TOKENS: u64 = 6_000_000;
 /// How long one scan may explore, counted from its first queued page.
 const EXPLORE_SCAN_TIME: Duration = Duration::from_secs(10 * 60);
 /// No new explore worker starts while the app's memory footprint is above this.
@@ -803,8 +803,11 @@ pub struct ScanRun {
     /// What the explore workers share: the app's own once it calls [`ScanRun::set_share`].
     share: Arc<ExploreShare>,
     /// The tabs an exploring scan drives, at most [`EXPLORE_PARALLEL`]. A page waits
-    /// for one of them to be free.
+    /// for one of them to be free, or gets a new one while the scan holds fewer.
     slots: Vec<usize>,
+    /// Scan tabs that went away (the user closed them). They still count toward the
+    /// tabs a scan may hold, so a closed tab is not replaced.
+    retired_slots: usize,
     /// Slots the app is loading a page into, with the page.
     loading: std::collections::HashMap<usize, String>,
     /// Pages whose new tab the app is opening: no slot loads them meanwhile.
@@ -896,6 +899,7 @@ impl ScanRun {
             slots: Vec::new(),
             loading: std::collections::HashMap::new(),
             awaiting_tab: std::collections::HashSet::new(),
+            retired_slots: 0,
             started_templates: std::collections::HashSet::new(),
             started_count: std::collections::HashMap::new(),
             explored_details: Default::default(),
@@ -1238,15 +1242,7 @@ impl ScanRun {
                 self.fold_observed_details(captured);
                 checked = true;
             }
-            let on_a_tab: Vec<String> = self.tab_of.keys().cloned().collect();
-            let loading: Vec<String> = self.loading.values().cloned().collect();
-            let awaiting: Vec<String> = self.awaiting_tab.iter().cloned().collect();
-            let waiting = |job: &Job| {
-                !on_a_tab.contains(&job.url)
-                    && !loading.contains(&job.url)
-                    && !awaiting.contains(&job.url)
-            };
-            let Some(at) = self.next_page(waiting) else {
+            let Some(at) = self.next_page(self.without_a_tab()) else {
                 return;
             };
             let url = self.queue[at].url.clone();
@@ -1254,6 +1250,38 @@ impl ScanRun {
             self.loading.insert(slot, url.clone());
             self.explore_actions.push(ScanAction::LoadInTab(slot, url));
         }
+        self.grow_slots();
+    }
+
+    /// Open one more scan tab for the next waiting page while the scan holds fewer
+    /// than it may: pages found after the first link read otherwise wait for the
+    /// tabs it opened at the start. Tabs still opening and tabs the user closed
+    /// count, a rate limit lowers the cap, and a full memory holds it.
+    fn grow_slots(&mut self) {
+        let cap = self.parallel.min(EXPLORE_PARALLEL);
+        let held = self.slots.len() + self.awaiting_tab.len() + self.retired_slots;
+        if self.stop || held >= cap || self.memory_full() {
+            return;
+        }
+        let Some(at) = self.next_page(self.without_a_tab()) else {
+            return;
+        };
+        let url = self.queue[at].url.clone();
+        self.start_page(&url);
+        self.awaiting_tab.insert(url.clone());
+        self.explore_actions.push(ScanAction::OpenTab(url));
+    }
+
+    /// Whether a queued page has no tab yet: none holds it, loads it or is opening for it.
+    fn without_a_tab(&self) -> impl Fn(&Job) -> bool + use<> {
+        let taken: std::collections::HashSet<String> = self
+            .tab_of
+            .keys()
+            .chain(self.loading.values())
+            .chain(self.awaiting_tab.iter())
+            .cloned()
+            .collect();
+        move |job: &Job| !taken.contains(&job.url)
     }
 
     /// Put back in the queue the pages skipped for a worker that only passed
@@ -1396,7 +1424,9 @@ impl ScanRun {
             .map(|(&slot, _)| slot)
             .collect();
         self.loading.retain(|_, loading| loading != url);
+        let before = self.slots.len();
         self.slots.retain(|slot| !lost.contains(slot));
+        self.retired_slots += before - self.slots.len();
         self.unanswered("load tab", Some(format!("{url}: the scan tab is gone")));
         self.drop_pages_without_a_tab();
     }
@@ -6114,8 +6144,135 @@ mod api_scan_tests {
             );
         }
 
+        /// A page of the lab by name: names, not numbers, so no two share a template.
+        fn named(name: &str) -> String {
+            format!("{LAB}{name}")
+        }
+
+        /// A sharing scan whose first link read found no page, whose target worker
+        /// ended and whose tab 0 then found `found`. The next pump places them.
+        fn found_late(found: &[&str]) -> ScanRun {
+            let mut scan = sharing(8);
+            scan.set_links("");
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.queue.retain(|job| job.url != LAB);
+            let mut turn = live_turn(LAB);
+            turn.done = true;
+            scan.pool.push(turn);
+            pump(&mut scan, &mut spawned);
+            let found: Vec<String> = found.iter().map(|name| named(name)).collect();
+            scan.links_collected(0, &links(&found));
+            scan
+        }
+
+        fn opened(actions: &[ScanAction]) -> Vec<String> {
+            actions
+                .iter()
+                .filter_map(|action| match action {
+                    ScanAction::OpenTab(url) => Some(url.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn pages_found_after_the_first_read_get_new_tabs_up_to_three() {
+            let mut scan = found_late(&["orders", "users", "billing"]);
+            let mut spawned = 0;
+            let first = pump(&mut scan, &mut spawned);
+            let second = pump(&mut scan, &mut spawned);
+            assert_eq!(
+                (first, second),
+                (
+                    vec![
+                        ScanAction::LoadInTab(0, named("orders")),
+                        ScanAction::OpenTab(named("users"))
+                    ],
+                    vec![ScanAction::OpenTab(named("billing"))]
+                )
+            );
+        }
+
+        #[test]
+        fn tabs_still_opening_count_toward_the_cap() {
+            let mut scan = found_late(&["orders", "users", "billing", "reports", "team"]);
+            let mut spawned = 0;
+            let opened: Vec<String> = (0..5)
+                .flat_map(|_| opened(&pump(&mut scan, &mut spawned)))
+                .collect();
+            assert_eq!(opened, [named("users"), named("billing")]);
+        }
+
+        #[test]
+        fn no_new_tab_opens_above_the_memory_cap() {
+            let mut scan = found_late(&["orders", "users", "billing"]);
+            scan.footprint = || Some((EXPLORE_MEMORY_FOOTPRINT_CAP_MB + 1) * 1024 * 1024);
+            let mut spawned = 0;
+            let first = pump(&mut scan, &mut spawned);
+            let second = pump(&mut scan, &mut spawned);
+            assert_eq!(
+                (first, second),
+                (vec![ScanAction::LoadInTab(0, named("orders"))], Vec::new())
+            );
+        }
+
+        #[test]
+        fn a_rate_limit_halving_lowers_the_tab_cap() {
+            let mut scan = found_late(&["orders", "users", "billing", "reports"]);
+            scan.parallel = 2;
+            let mut spawned = 0;
+            let opened: Vec<String> = (0..4)
+                .flat_map(|_| opened(&pump(&mut scan, &mut spawned)))
+                .collect();
+            assert_eq!(opened, [named("users")]);
+        }
+
+        #[test]
+        fn a_stopped_scan_opens_no_new_tab() {
+            let mut scan = found_late(&["orders", "users", "billing"]);
+            scan.stop();
+            let mut spawned = 0;
+            let stopped = pump(&mut scan, &mut spawned);
+            let report = pump(&mut scan, &mut spawned);
+            assert_eq!(
+                (opened(&stopped), report),
+                (Vec::new(), vec![ScanAction::ExportReport])
+            );
+        }
+
+        #[test]
+        fn a_scan_tab_the_user_closed_is_not_replaced() {
+            let mut scan = found_late(&["orders", "users", "billing", "reports", "team", "admin"]);
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(&named("users"), Some(1));
+            scan.tab_opened(&named("billing"), Some(2));
+            // The user closed tab 0 while it loaded `orders`.
+            scan.tab_lost(&named("orders"));
+            let after = pump(&mut scan, &mut spawned);
+            assert_eq!(opened(&after), Vec::<String>::new());
+            assert!(queued(&scan).contains(&named("admin")));
+        }
+
+        #[test]
+        fn a_late_tab_gets_a_worker_that_claims_its_page() {
+            let mut scan = found_late(&["orders", "users"]);
+            let mut spawned = 0;
+            let first = pump(&mut scan, &mut spawned);
+            assert_eq!(opened(&first), [named("users")]);
+            scan.tab_opened(&named("users"), Some(1));
+            pump(&mut scan, &mut spawned);
+            let claim = scan
+                .share
+                .with(|ledger| ledger.claim_page(&shape(&named("users")), 9));
+            assert_eq!(spawned, 1);
+            assert!(matches!(claim, Some(PageClaim::Taken(_))), "{claim:?}");
+        }
+
         /// A sharing scan whose target worker ended and whose tab 0 is loading page 2,
-        /// with page 3 behind it and page 1's tab still opening.
+        /// with the tabs of page 1 and page 3 still opening (three tabs in all).
         fn loading_page_two() -> ScanRun {
             let mut scan = sharing(8);
             scan.set_links(&links(&[lab_page(1)]));
@@ -6147,6 +6304,7 @@ mod api_scan_tests {
         fn when_every_scan_tab_is_gone_the_pages_left_are_dropped() {
             let mut scan = loading_page_two();
             scan.tab_opened(&lab_page(1), None);
+            scan.tab_opened(&lab_page(3), None);
             scan.tab_lost(&lab_page(2));
             assert_eq!(queued(&scan), Vec::<String>::new());
         }
@@ -6154,14 +6312,16 @@ mod api_scan_tests {
         #[test]
         fn a_page_that_did_not_load_leaves_its_tab_to_the_next_page() {
             let mut scan = loading_page_two();
+            // Pages 1 and 3 have tabs opening; this one waits for a free tab.
+            scan.queue_page(named("archive"));
             scan.tab_opened(&lab_page(2), None);
             let mut spawned = 0;
             let next = pump(&mut scan, &mut spawned);
             assert_eq!(
                 (next, queued(&scan)),
                 (
-                    vec![ScanAction::LoadInTab(0, lab_page(3))],
-                    vec![lab_page(1), lab_page(3)]
+                    vec![ScanAction::LoadInTab(0, named("archive"))],
+                    vec![lab_page(1), lab_page(3), named("archive")]
                 )
             );
         }
@@ -7042,26 +7202,38 @@ mod api_scan_tests {
         #[test]
         fn the_scan_goes_to_its_report_at_the_scan_budget() {
             let mut scan = exploring(8);
-            let mut pages = (0..6).map(|n| live_turn(&lab_page(n)));
-            for _ in 0..5 {
+            // Pages just under their own budget, until one token short of the scan's.
+            let full = (EXPLORE_SCAN_TOKENS / EXPLORE_PAGE_TOKENS) as usize;
+            let mut pages = (0..=full).map(|n| live_turn(&lab_page(n)));
+            for _ in 0..full {
                 let mut turn = pages.next().unwrap();
                 scan.apply_events(&mut turn, vec![usage(EXPLORE_PAGE_TOKENS - 1, 0)]);
             }
             let under = scan.stop;
             let mut last = pages.next().unwrap();
-            scan.apply_events(&mut last, vec![usage(5, 0)]);
+            scan.apply_events(&mut last, vec![usage(full as u64, 0)]);
             assert_eq!((under, scan.stop, last.done), (false, true, true));
             let mut spawned = 0;
             pump(&mut scan, &mut spawned);
             assert!(logged(
                 &scan,
-                "3,000,000 explore tokens used. The scan stopped"
+                "6,000,000 explore tokens used. The scan stopped"
             ));
-            assert!(logged(&scan, "Explore used 3,000,000 tokens"));
+            assert!(logged(&scan, "Explore used 6,000,000 tokens"));
             assert_eq!(
                 pump(&mut scan, &mut spawned),
                 vec![ScanAction::ExportReport]
             );
+        }
+
+        #[test]
+        fn the_scan_goes_on_past_the_old_cap_of_three_million_tokens() {
+            let mut scan = exploring(8);
+            for n in 0..5 {
+                let mut turn = live_turn(&lab_page(n));
+                scan.apply_events(&mut turn, vec![usage(EXPLORE_PAGE_TOKENS, 0)]);
+            }
+            assert_eq!((scan.explore_tokens, scan.stop), (3_000_000, false));
         }
 
         #[test]
