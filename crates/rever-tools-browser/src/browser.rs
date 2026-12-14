@@ -498,8 +498,8 @@ fn sends_pays_or_leaves(name: &str) -> bool {
                 || spaced.contains("proceed to")))
         || holds(&PAY_VERBS);
     let pay_noun = words.contains(&"purchase") || holds(&PAY_NOUNS);
-    // "관리자" is the administrator and holds "관리".
-    let plain = spaced.replace("관리자", "");
+    // "관리자" is the administrator, "관리비" a maintenance fee: both hold "관리".
+    let plain = spaced.replace("관리자", "").replace("관리비", "");
     let views = VIEWS.iter().any(|view| plain.contains(view));
     sends_or_leaves || pay_verb || (pay_noun && !views)
 }
@@ -1852,6 +1852,8 @@ mod tests {
             "Log out of order history",
             // "관리자" is the administrator and no settings page.
             "관리자 결제",
+            // "관리비" is a maintenance fee and no settings page.
+            "관리비 결제",
         ] {
             assert!(sends_pays_or_leaves(name), "{name}");
         }
