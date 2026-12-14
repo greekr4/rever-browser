@@ -9,7 +9,7 @@ use gpui::{
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 
-/// Write the report to `~/Downloads/redteam-<host>-<date>.md` and return the
+/// Write the report to `~/Downloads/redteam-<host>-<date>-<time>.md` and return the
 /// path (the Electron app "saved" via a browser download; this is the desktop
 /// equivalent). Shared by the report window and the Red Team dialog.
 pub(crate) fn save_report_markdown(
@@ -19,7 +19,7 @@ pub(crate) fn save_report_markdown(
     save_report("redteam", target, "md", report)
 }
 
-/// A scan's HTML report, as `~/Downloads/<prefix>-<host>-<date>.html` beside the `.md`.
+/// A scan's HTML report, as `~/Downloads/<prefix>-<host>-<date>-<time>.html`.
 /// The prefix names the scan: `redteam` or `apiscan`.
 pub(crate) fn save_report_html(
     prefix: &str,
@@ -29,7 +29,7 @@ pub(crate) fn save_report_html(
     save_report(prefix, target, "html", html)
 }
 
-/// An API scan's map, as `~/Downloads/apiscan-<host>-<date>.md`.
+/// An API scan's map, as `~/Downloads/apiscan-<host>-<date>-<time>.md`.
 pub(crate) fn save_api_map(target: &str, map: &str) -> std::io::Result<std::path::PathBuf> {
     save_report("apiscan", target, "md", map)
 }
@@ -44,14 +44,54 @@ fn save_report(
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
         .unwrap_or_else(|| "site".to_owned());
-    let date = rever_core::time::to_iso_string(crate::app::now_ms())
-        .and_then(|iso| iso.split('T').next().map(str::to_owned))
+    // `2026-12-11T09:54:03.000Z` as `2026-12-11-095403` (UTC).
+    let stamp = rever_core::time::to_iso_string(crate::app::now_ms())
+        .and_then(|iso| {
+            Some(format!(
+                "{}-{}",
+                iso.get(..10)?,
+                iso.get(11..19)?.replace(':', "")
+            ))
+        })
         .unwrap_or_else(|| "report".to_owned());
-    let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("Downloads")
-        .join(format!("{prefix}-{host}-{date}.{extension}"));
-    std::fs::write(&path, content)?;
-    Ok(path)
+    let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+    write_new(
+        &dir,
+        &format!("{prefix}-{host}-{stamp}"),
+        extension,
+        content,
+    )
+}
+
+/// Write `content` to `<dir>/<stem>.<extension>`, or to `<stem>-2`, `-3`… when that
+/// file exists: an earlier report is never overwritten.
+fn write_new(
+    dir: &std::path::Path,
+    stem: &str,
+    extension: &str,
+    content: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write as _;
+    for n in 1.. {
+        let name = match n {
+            1 => format!("{stem}.{extension}"),
+            n => format!("{stem}-{n}.{extension}"),
+        };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes())?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("an unbounded range ends only by returning")
 }
 
 pub struct ReportWindow {
@@ -227,5 +267,22 @@ impl Render for ReportWindow {
                             .lang(lang),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_new_never_overwrites_an_earlier_report() {
+        let dir = std::env::temp_dir().join(format!("rever-report-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = write_new(&dir, "apiscan-h-2026-12-11-095403", "html", "one").unwrap();
+        let second = write_new(&dir, "apiscan-h-2026-12-11-095403", "html", "two").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "one");
+        assert!(second.ends_with("apiscan-h-2026-12-11-095403-2.html"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

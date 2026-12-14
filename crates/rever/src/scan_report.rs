@@ -5,13 +5,19 @@
 //! An API scan's report and its export come from one shelf site, [`api_site`], so the
 //! report's tool names are the ones the exported server serves.
 
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+use regex::{Captures, Regex};
 use rever_analysis::endpoints::site_of;
+use rever_analysis::source_scan::{SourceFindings, SourceSecret, scan_sources};
 use rever_api_export::bundle::{ApiBundle, Auth, AuthMode, swept};
 use rever_cli_spec::cli_spec::{CliData, Record, describe_cli};
 use rever_cli_spec::shelf::{ShelfEndpoint, ShelfSite};
 use rever_core::address::normalize_address;
+use rever_core::secret_scan::{PII_PATTERNS, SECRET_PATTERNS, is_sensitive_field, scan_request};
 use rever_core::sweep::{ABSENT_MARKER, is_sweep_path};
-use rever_core::traffic::StoredRequest;
+use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore};
 use rever_scan_report::{EndpointRow, McpInfo, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
@@ -101,6 +107,7 @@ pub(crate) fn report_input(
         summary_missing: None,
         kind: ReportKind::RedTeam,
         mcp: None,
+        source: None,
     }
 }
 
@@ -269,7 +276,238 @@ pub(crate) fn api_report_input(
         summary_missing: None,
         kind: ReportKind::ApiScan,
         mcp,
+        source: None,
     }
+}
+
+/// Bytes of one body the static pass reads. A larger bundle is read up to here.
+const SOURCE_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Bytes of all bodies the static pass reads, so a report stays quick to build.
+const SOURCE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// The target site's captured rows the static pass reads, copied out of `store` with
+/// each body cut to [`SOURCE_BODY_BYTES`] and all of them to [`SOURCE_TOTAL_BYTES`], so
+/// the traffic lock is not held while the pass scans.
+pub(crate) fn source_rows(target: &str, store: &TrafficStore) -> Vec<StoredRequest> {
+    let site = site_of(&normalize_address(target)).filter(|site| !site.is_empty());
+    let mut budget = SOURCE_TOTAL_BYTES;
+    let mut cut = |text: &Option<String>| {
+        let text = text.as_deref()?;
+        let mut end = text.len().min(SOURCE_BODY_BYTES).min(budget);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        budget -= end;
+        Some(text[..end].to_owned())
+    };
+    store
+        .list(&ListFilter {
+            limit: Some(500),
+            ..ListFilter::default()
+        })
+        .into_iter()
+        .filter(|row| site.is_some() && site_of(&row.url) == site)
+        .map(|row| StoredRequest {
+            url: row.url.clone(),
+            resource_type: row.resource_type.clone(),
+            started_at: row.started_at,
+            request_headers: row.request_headers.clone(),
+            request_post_data: cut(&row.request_post_data),
+            response_body: cut(&row.response_body),
+            response_body_base64: row.response_body_base64,
+            ..StoredRequest::default()
+        })
+        .collect()
+}
+
+/// The static pass of an API scan over [`source_rows`]: what the target site's
+/// scripts (fetched and inline) name, and the masked secrets its captured requests
+/// carry in scripts, bodies and credential headers. No model. A row is `seen` when
+/// the scan saw the call in traffic. Nothing of another site is listed, and no text
+/// leaves here with a secret whole: see [`scrub`] and [`report_mask`].
+pub(crate) fn api_source(
+    target: &str,
+    rows: &[StoredRequest],
+    seen: &[ApiEndpoint],
+) -> SourceFindings {
+    let target = normalize_address(target);
+    let site = site_of(&target).filter(|site| !site.is_empty());
+    let on_site = |url: &str| {
+        // `site_of` knows http(s) only; a socket's host is read the same way.
+        let url = url.replacen("ws", "http", usize::from(url.starts_with("ws")));
+        site.is_some() && site_of(&url) == site
+    };
+    let mut scripts: Vec<&StoredRequest> = rows
+        .iter()
+        .filter(|row| row.resource_type == "Script" && row.response_body_base64 != Some(true))
+        .collect();
+    // Page order, so the report lists what comes first in the page first.
+    scripts.sort_by(|a, b| (a.started_at, &a.url).cmp(&(b.started_at, &b.url)));
+    let bodies: Vec<(&str, &str)> = scripts
+        .iter()
+        .filter_map(|row| Some((row.url.as_str(), row.response_body.as_deref()?)))
+        .collect();
+    let mut found = scan_sources(&bodies);
+    // The API map's static rule (#217) holds here too: a font, a bundle or a Next.js
+    // build path named in a script is no API call.
+    found.endpoints.retain(|e| {
+        let path = url_path(&e.url);
+        (e.url.starts_with('/') || on_site(&e.url))
+            && !rever_cli_spec::cli_spec::static_asset(
+                path.split(['?', '#']).next().unwrap_or(path),
+            )
+    });
+    found
+        .constants
+        .retain(|c| c.value.starts_with('/') || on_site(&c.value));
+    found.sockets.retain(|s| on_site(&s.url));
+    for e in &mut found.endpoints {
+        e.seen = seen_in(seen, &e.method, &e.url);
+        e.url = scrub(&e.url);
+    }
+    for c in &mut found.constants {
+        c.value = scrub(&c.value);
+    }
+    for s in &mut found.sockets {
+        s.url = scrub(&s.url);
+    }
+    for p in &mut found.comment_params {
+        p.param = scrub(&p.param);
+        p.path = p.path.as_deref().map(scrub);
+    }
+    let mut rows: Vec<&StoredRequest> = rows.iter().collect();
+    // Oldest first: a secret is listed where the page first carries it.
+    rows.sort_by_key(|row| row.started_at);
+    let mut known = HashSet::new();
+    for row in rows {
+        for hit in scan_request(row) {
+            // One value found in a script and again in the header it is sent in.
+            if known.insert(hit.masked.clone()) {
+                found.secrets.push(SourceSecret {
+                    kind: hit.kind,
+                    location: format!("{} {}", page_path(&row.url), hit.location),
+                    masked: tighten(&hit.masked),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// The shared mask (`rever_core::secret_scan::mask`) made stricter for a report that
+/// is meant to be passed on: a value of 16 characters or fewer shows none of them,
+/// one under 32 shows 2 at each end, a longer one 4 at each end.
+fn tighten(masked: &str) -> String {
+    let Some((ends, length)) = masked.rsplit_once(" (") else {
+        return masked.to_owned();
+    };
+    let Some((head, tail)) = ends.split_once('…') else {
+        return masked.to_owned();
+    };
+    let chars: usize = length.trim_end_matches(" chars)").parse().unwrap_or(0);
+    let keep = match chars {
+        0..=16 => return format!("**** ({length}"),
+        17..=31 => 2,
+        _ => 4,
+    };
+    let head: String = head.chars().take(keep).collect();
+    let tail: String = tail
+        .chars()
+        .skip(tail.chars().count().saturating_sub(keep))
+        .collect();
+    format!("{head}…{tail} ({length}")
+}
+
+/// [`tighten`] over the shared mask of a whole value.
+fn report_mask(value: &str) -> String {
+    tighten(&rever_core::secret_scan::mask(value))
+}
+
+/// A URL, a constant or a comment's `name=value` as the report may show it: every
+/// secret pattern masked with [`report_mask`], and the value of a query parameter
+/// masked when its name can hold a credential or the value is long enough to be one.
+fn scrub(text: &str) -> String {
+    static QUERY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?P<lead>^|[?&;#])(?P<name>[A-Za-z_][\w.-]*)=(?P<value>[^&#\s'"]+)"#)
+            .expect("constant pattern")
+    });
+    // A password in a URL's userinfo, whatever the host: the email pattern sees only
+    // a domain host.
+    static USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)(?P<user>[^/@\s:]*):[^/@\s]*@")
+            .expect("constant pattern")
+    });
+    let mut out = USERINFO
+        .replace_all(text, "${scheme}${user}:****@")
+        .into_owned();
+    for pattern in SECRET_PATTERNS.iter().chain(PII_PATTERNS.iter()) {
+        out = pattern
+            .re
+            .replace_all(&out, |found: &Captures| {
+                format!("‹{}:{}›", pattern.kind, report_mask(&found[0]))
+            })
+            .into_owned();
+    }
+    QUERY_VALUE
+        .replace_all(&out, |caps: &Captures| {
+            let (lead, name, value) = (&caps["lead"], &caps["name"], &caps["value"]);
+            let lower = name.to_ascii_lowercase();
+            let credential = is_sensitive_field(name)
+                || [
+                    "key", "auth", "jwt", "sig", "session", "sid", "code", "cred",
+                ]
+                .iter()
+                .any(|word| lower.contains(word));
+            // A value already masked above starts with `‹`.
+            if value.starts_with('‹') || !(credential || value.len() >= 16) {
+                caps[0].to_owned()
+            } else {
+                format!("{lead}{name}={}", report_mask(value))
+            }
+        })
+        .into_owned()
+}
+
+/// `http://h:1/a?b` as `/a?b`.
+fn url_path(url: &str) -> &str {
+    url.split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
+        .unwrap_or(url)
+}
+
+/// `http://h:1/a?token=x#inline-script-1-L8` as `/a#inline-script-1-L8`: the query
+/// can carry a token, so only the path and an inline script's tag are shown.
+fn page_path(url: &str) -> String {
+    let path = url_path(url);
+    let tag = path.find("#inline-script-").map_or("", |at| &path[at..]);
+    // A path segment can be a token too, e.g. a magic link's JWT.
+    scrub(&format!(
+        "{}{tag}",
+        path.split(['?', '#']).next().unwrap_or(path)
+    ))
+}
+
+/// Whether the scan saw `method url` in traffic. The query is ignored, and an `:id`
+/// segment of the map matches any segment.
+fn seen_in(seen: &[ApiEndpoint], method: &str, url: &str) -> bool {
+    let path = url_path(url);
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let segs: Vec<&str> = path.split('/').collect();
+    seen.iter().any(|ep| {
+        let theirs: Vec<&str> = ep
+            .path
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .split('/')
+            .collect();
+        ep.method.eq_ignore_ascii_case(method)
+            && theirs.len() == segs.len()
+            && theirs
+                .iter()
+                .zip(&segs)
+                .all(|(t, s)| t == s || t.starts_with(':'))
+    })
 }
 
 /// Whether the shelf last saw `e` before the scan that started at `since`: the one rule
@@ -415,6 +653,197 @@ mod tests {
     use rever_cli_spec::cli_spec::{CliCommand, CliEffect, Record};
 
     use super::*;
+
+    #[test]
+    fn api_source_marks_unsent_calls_drops_static_files_and_masks_secrets() {
+        use rever_core::traffic::RequestPatch;
+        let mut store = TrafficStore::default();
+        let script = |id: &str, url: &str, body: &str| RequestPatch {
+            request_id: id.to_owned(),
+            url: Some(url.to_owned()),
+            method: Some("GET".to_owned()),
+            resource_type: Some("Script".to_owned()),
+            status: Some(200),
+            response_body: Some(body.to_owned()),
+            response_body_base64: Some(false),
+            ..RequestPatch::default()
+        };
+        store.upsert(
+            script(
+                "1.inline-1",
+                "http://127.0.0.1:8120/#inline-script-1-L8",
+                "const API_KEY = 'rvb_test_key_9f8e7d6c5b4a3210';\nhttp.post('/api/login', {});",
+            ),
+            1,
+        );
+        store.upsert(
+            script(
+                "2",
+                "http://127.0.0.1:8120/static/api.js",
+                "fetch('/api/users');\nconst LIVE = 'ws://127.0.0.1:8120/ws/live';\n\
+                 fetch('/fonts/a.woff2?v=2');\nfetch('/_next/static/chunks/app.js');\n\
+                 const SENTRY = 'https://o1.ingest.sentry.test/api/1';\n\
+                 const FEED = 'wss://push.other.test/live';",
+            ),
+            2,
+        );
+        // Another site's script is not the target's API.
+        store.upsert(
+            script("3", "https://cdn.other.test/x.js", "http.get('/track');"),
+            3,
+        );
+        let target = "http://127.0.0.1:8120/";
+        let found = api_source(
+            target,
+            &source_rows(target, &store),
+            &[seen("http://127.0.0.1:8120", "GET", "/api/users")],
+        );
+        let rows: Vec<(&str, &str, bool)> = found
+            .endpoints
+            .iter()
+            .map(|e| (e.method.as_str(), e.url.as_str(), e.seen))
+            .collect();
+        assert_eq!(
+            rows,
+            [("POST", "/api/login", false), ("GET", "/api/users", true)]
+        );
+        // Constants and sockets of another site are left out, as endpoints are.
+        let names: Vec<&str> = found.constants.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["LIVE"]);
+        let sockets: Vec<&str> = found.sockets.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(sockets, ["ws://127.0.0.1:8120/ws/live"]);
+        assert!(!found.secrets.is_empty());
+        for secret in &found.secrets {
+            assert!(!secret.masked.contains("9f8e7d6c5b4a"), "{secret:?}");
+        }
+    }
+
+    /// Made-up secrets in every place the static pass reads: code, a comment, a URL
+    /// query of a call, a constant, a socket, a script URL and a captured request.
+    /// None may reach the rendered report whole.
+    #[test]
+    fn rendered_report_never_holds_a_raw_secret() {
+        use rever_core::traffic::RequestPatch;
+        const CODE: &str = "rvbcodekey0a1b2c3d4e5f6a7b";
+        const COMMENT_JWT: &str = "eyJhbGciOiJub25lIn0xx.eyJzdWIiOiJ0ZXN0In0xx.c2lnbmF0dXJlZmFrZTE";
+        const COMMENT_PLAIN: &str = "rvbcommentsecret7788";
+        const CALL_QUERY: &str = "rvbendpointkey1234abcd";
+        const CONSTANT: &str = "rvbconstkey9a8b7c6d5e4f";
+        const SOCKET: &str = "rvbsocketkey5678efgh";
+        const SCRIPT_URL: &str = "rvbscriptsig0011aabb";
+        const REQUEST_QUERY: &str = "rvbquerytok7f6e5d4c3b2a1";
+        const REQUEST_BODY: &str = "rvbpostpass44556677";
+        const USERINFO: &str = "rvbuserpass3344";
+        const PATH_JWT: &str = "eyJhbGciOiJub25lIn0yy.eyJzdWIiOiJtYWdpYyJ9yy.bWFnaWNzaWduYXR1cmUy";
+        const FRAGMENT: &str = "rvbfragkey5566zz";
+        let raw = [
+            CODE,
+            COMMENT_JWT,
+            COMMENT_PLAIN,
+            CALL_QUERY,
+            CONSTANT,
+            SOCKET,
+            SCRIPT_URL,
+            REQUEST_QUERY,
+            REQUEST_BODY,
+            USERINFO,
+            PATH_JWT,
+            FRAGMENT,
+        ];
+        let mut store = TrafficStore::default();
+        let row = |id: &str, url: String, kind: &str| RequestPatch {
+            request_id: id.to_owned(),
+            url: Some(url),
+            method: Some("GET".to_owned()),
+            resource_type: Some(kind.to_owned()),
+            status: Some(200),
+            response_body_base64: Some(false),
+            ..RequestPatch::default()
+        };
+        let body = format!(
+            "const API_KEY = '{CODE}';\n\
+             // try /api/feed?token={COMMENT_JWT}\n\
+             /* old: /api/admin?secret={COMMENT_PLAIN} */\n\
+             fetch('/api/x?api_key={CALL_QUERY}');\n\
+             const API_BASE = 'http://127.0.0.1:8120/api?api_key={CONSTANT}';\n\
+             const LIVE = 'wss://127.0.0.1:8120/live?access_key={SOCKET}';\n\
+             const PUSH = 'wss://admin:{USERINFO}@127.0.0.1:8120/push';\n\
+             fetch('/cb#access_key={FRAGMENT}&state=1');\n"
+        );
+        store.upsert(
+            RequestPatch {
+                response_body: Some(body),
+                ..row(
+                    "1",
+                    format!("http://127.0.0.1:8120/static/api.js?sig={SCRIPT_URL}"),
+                    "Script",
+                )
+            },
+            1,
+        );
+        store.upsert(
+            RequestPatch {
+                method: Some("POST".to_owned()),
+                request_post_data: Some(format!("{{\"password\":\"{REQUEST_BODY}\"}}")),
+                ..row(
+                    "2",
+                    format!("http://127.0.0.1:8120/api/session?token={REQUEST_QUERY}"),
+                    "Fetch",
+                )
+            },
+            2,
+        );
+        // A magic link: the token is a path segment of a request that carries a secret.
+        store.upsert(
+            RequestPatch {
+                method: Some("POST".to_owned()),
+                request_post_data: Some(format!("{{\"password\":\"{PATH_JWT}-body\"}}")),
+                ..row(
+                    "3",
+                    format!("http://127.0.0.1:8120/auth/magic/{PATH_JWT}"),
+                    "Fetch",
+                )
+            },
+            3,
+        );
+        let target = "http://127.0.0.1:8120/";
+        let found = api_source(target, &source_rows(target, &store), &[]);
+        assert!(!found.secrets.is_empty() && !found.comment_params.is_empty());
+        let meta = report_meta(target, "full", 1, 60, false, 0);
+        let mut input = api_report_input(meta, target, &[], &[], None, 0);
+        input.source = Some(found);
+        let html = rever_scan_report::render(&input);
+        let markdown = api_map_markdown(None, 0);
+        let leaked: Vec<&str> = raw
+            .into_iter()
+            .filter(|value| html.contains(value) || markdown.contains(value))
+            .collect();
+        assert!(leaked.is_empty(), "is in the report: {leaked:?}");
+    }
+
+    #[test]
+    fn report_mask_shows_no_more_than_a_quarter_of_a_value() {
+        assert_eq!(report_mask("made-up-1"), "****");
+        assert_eq!(report_mask("made-up-12345678"), "**** (16 chars)");
+        assert_eq!(report_mask("made-up-1234567890ab"), "ma…ab (20 chars)");
+        assert_eq!(
+            report_mask("made-up-0123456789abcdef0123456789"),
+            "made…6789 (34 chars)"
+        );
+    }
+
+    #[test]
+    fn scrub_masks_credential_and_long_query_values_only() {
+        assert_eq!(
+            scrub("/api/items?page=2&debug=1"),
+            "/api/items?page=2&debug=1"
+        );
+        assert_eq!(
+            scrub("/api/items?page=2&api_key=made-up-k1"),
+            "/api/items?page=2&api_key=****"
+        );
+        assert_eq!(scrub("next=made-up-long-value-01"), "next=ma…01 (21 chars)");
+    }
 
     fn seen(origin: &str, method: &str, path: &str) -> ApiEndpoint {
         ApiEndpoint {

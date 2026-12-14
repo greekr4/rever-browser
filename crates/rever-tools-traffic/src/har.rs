@@ -217,7 +217,12 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     // entry is skipped.
     let mut cursors: Vec<(u64, &str)> = Vec::new();
     let mut skipped_entries = 0_u64;
-    for full in entries {
+    // An inline script of a page is a store entry of its own for the script tools, but
+    // it never went over the network, so a HAR file does not carry it.
+    for full in entries
+        .into_iter()
+        .filter(|full| !full.url.contains("#inline-script-"))
+    {
         match har_entry(full, include_bodies)? {
             Some(entry) => {
                 har_entries.push(entry);
@@ -483,6 +488,24 @@ mod tests {
   }
 }"#
         );
+    }
+
+    #[tokio::test]
+    async fn leaves_the_inline_scripts_of_a_page_out() {
+        let ctx = ToolContext::for_tests();
+        put(&ctx, request("1", "https://a.test/", "GET", "Document"), 0);
+        put(
+            &ctx,
+            request(
+                "1.inline-1",
+                "https://a.test/#inline-script-1-L3",
+                "GET",
+                "Script",
+            ),
+            0,
+        );
+        let har = call_json(&HarExport, &ctx, json!({})).await;
+        assert_eq!(urls(&har), ["https://a.test/"]);
     }
 
     #[tokio::test]

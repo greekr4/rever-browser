@@ -7,6 +7,8 @@ description = "The HTML report a scan writes in one file: overview and API map a
 
 [dependencies]
 rever-cli-spec = { path = "../rever-cli-spec" }
+# source_scan: the types of the static pass the API scan report lists.
+rever-analysis = { path = "../rever-analysis" }
 # Only tree_layout: the map's coordinates. Nothing here draws with gpui.
 rever-ui-apimap = { path = "../rever-ui-apimap" }
 # is_scan_noise: the overview counts the findings the Markdown report keeps.
