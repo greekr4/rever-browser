@@ -1455,7 +1455,8 @@ mod tests {
         #[test]
         fn a_set_cookie_header_keeps_its_path_secure_flag_and_end() {
             let url = Url::parse("http://127.0.0.1:8202/api/auth/login").expect("a URL");
-            let now = 1_000;
+            // 2023-11-14, after the 2015 date below.
+            let now = 1_700_000_000;
             let cookie = |header| set_cookie(header, &url, now).expect("a cookie");
             let plain = cookie("sid=abc");
             assert_eq!(
@@ -1467,7 +1468,7 @@ mod tests {
             );
             assert_eq!(
                 (set.path.as_str(), set.secure, set.expires),
-                ("/api", true, Some(1_060))
+                ("/api", true, Some(1_700_000_060))
             );
             for ended in [
                 "sid=; Path=/",

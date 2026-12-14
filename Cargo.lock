@@ -6798,6 +6798,7 @@ dependencies = [
 name = "rever-api-export"
 version = "0.0.0"
 dependencies = [
+ "httpdate",
  "rever-cli-spec",
  "rever-core",
  "rever-tools-http",
