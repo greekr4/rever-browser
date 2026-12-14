@@ -569,12 +569,8 @@ fn json_scalar_text(raw: &RawValue) -> Option<String> {
     }
 }
 
-pub fn dangerous_intent(value: &str) -> bool {
-    names_change(value, &[])
-}
-
-/// The [`CHANGES`] words that, in a GET's path, name a page showing a form, as
-/// `/portfolio/create` does. In a query they still name an action.
+/// The [`CHANGES`] words that can name a page showing a form, as `/portfolio/create`
+/// does. See [`page_path`].
 const PAGE_WORDS: &[&str] = &["create", "add", "edit", "update", "save"];
 
 /// Sign-out and mark-as-read spellings that split into more than one word.
@@ -589,9 +585,9 @@ const CHANGE_PHRASES: &[&str] = &[
     "mark-seen",
 ];
 
-/// Whether `value` holds a [`CHANGES`] word not in `except`, or a [`CHANGE_PHRASES`]
-/// phrase, past camel case, separators and percent encoding.
-fn names_change(value: &str, except: &[&str]) -> bool {
+/// Whether `value` holds a [`CHANGES`] word or a [`CHANGE_PHRASES`] phrase, past camel
+/// case, separators and percent encoding.
+pub fn dangerous_intent(value: &str) -> bool {
     let decoded =
         decode_uri_component(&value.replace('+', " ")).unwrap_or_else(|| value.to_owned());
     let mut split = String::with_capacity(decoded.len());
@@ -608,10 +604,7 @@ fn names_change(value: &str, except: &[&str]) -> bool {
         .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
         .filter(|word| !word.is_empty())
         .collect();
-    if words
-        .iter()
-        .any(|word| CHANGES.contains(word) && !except.contains(word))
-    {
+    if words.iter().any(|word| CHANGES.contains(word)) {
         return true;
     }
     let joined = words.join("-");
@@ -1094,18 +1087,27 @@ fn add_kinds<K: AsRef<str>>(
     }
 }
 
+/// Whether a GET's path names a page that shows a form: its last segment is a
+/// [`PAGE_WORDS`] word (`create`, `create.json`), no other segment holds a [`CHANGES`]
+/// word, and the call has no query. `/cart/add/{id0}` and `/wishlist/add?id=1` act.
+fn page_path(path: &str, has_query: bool) -> bool {
+    let (head, last) = path.rsplit_once('/').unwrap_or(("", path));
+    let stem = last.split('.').next().unwrap_or(last).to_ascii_lowercase();
+    !has_query && PAGE_WORDS.contains(&stem.as_str()) && !dangerous_intent(head)
+}
+
 /// The method decides first. A HEAD or OPTIONS call never acts. A GET is a write for
-/// a GraphQL mutation or a [`CHANGES`] word, except a [`PAGE_WORDS`] word in its path:
-/// a false write only asks before it runs, a false read runs it. Any other method
-/// but POST, PUT, PATCH and DELETE is judged on the words alone.
-fn effect_for(method: &str, template: &str, name: &str, raw: &str) -> CliEffect {
+/// a GraphQL mutation or a [`CHANGES`] word, unless its path is a [`page_path`]: a
+/// false write only asks before it runs, a false read runs it. Any other method but
+/// POST, PUT, PATCH and DELETE is judged on the words alone.
+fn effect_for(method: &str, template: &str, name: &str, raw: &str, has_query: bool) -> CliEffect {
     let upper = method.to_uppercase();
     match upper.as_str() {
         "HEAD" | "OPTIONS" => CliEffect::Read,
         "GET" => {
             let acts = MUTATION_RE.is_match(raw)
-                || names_change(template, PAGE_WORDS)
-                || dangerous_intent(raw);
+                || dangerous_intent(raw)
+                || (dangerous_intent(template) && !page_path(template, has_query));
             if acts {
                 CliEffect::Write
             } else {
@@ -1125,20 +1127,13 @@ fn effect_for(method: &str, template: &str, name: &str, raw: &str) -> CliEffect 
 }
 
 /// The effect of a command an older compiler stored, under [`effect_for`]'s rule. The
-/// older rule made a GET a write for a [`PAGE_WORDS`] word in its path too; such a
-/// write is a read again when its path holds no other [`CHANGES`] word.
-// shortcut: a stored GET write that a query word also caused reads as a read until the
-// call is seen again; store why a command is a write if that ever matters.
-pub fn stored_effect(method: &str, path: &str, effect: CliEffect) -> CliEffect {
+/// older rule made a GET a write for a [`page_path`] too; such a write is a read again.
+/// `has_query` is whether the record keeps a query name: a call with a query is never
+/// a page path, so a write a query value caused stays a write.
+pub fn stored_effect(method: &str, path: &str, has_query: bool, effect: CliEffect) -> CliEffect {
     match method.to_uppercase().as_str() {
         "HEAD" | "OPTIONS" => CliEffect::Read,
-        "GET"
-            if effect == CliEffect::Write
-                && dangerous_intent(path)
-                && !names_change(path, PAGE_WORDS) =>
-        {
-            CliEffect::Read
-        }
+        "GET" if effect == CliEffect::Write && page_path(path, has_query) => CliEffect::Read,
         _ => effect,
     }
 }
@@ -1417,6 +1412,7 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
                 &cluster.template,
                 &derived,
                 &cluster.raw_for_effect,
+                !cluster.query.is_empty(),
             ),
             method: cluster.method,
             path: cluster.template,
@@ -4034,6 +4030,7 @@ mod tests {
             ("GET", "/posts/7/edit"),
             ("GET", "/cart/add"),
             ("GET", "/drafts/save"),
+            ("GET", "/forms/create.html"),
             ("HEAD", "/users/delete"),
             ("OPTIONS", "/api/save?query=mutation+x"),
         ] {
@@ -4071,6 +4068,12 @@ mod tests {
             "/poll/vote",
             "/_next/data/b1/logout.json",
             "/_next/data/b1/account/delete.json",
+            // A page word reads only as the last segment of a call without a query.
+            "/cart/add/123",
+            "/favorites/add/9",
+            "/wishlist/add?id=1",
+            "/bookmarks/save?id=1",
+            "/profile/update?email=x",
             "/x?action=cancel",
             "/x?do=approve",
             "/x?action=remove",
@@ -4088,19 +4091,33 @@ mod tests {
     fn a_stored_read_method_write_is_judged_again_by_the_method() {
         let (read, write) = (CliEffect::Read, CliEffect::Write);
         let page = "/_next/data/b1/portfolio/create.json";
-        assert_eq!(stored_effect("GET", page, write), read);
-        assert_eq!(stored_effect("GET", "/portfolio/create", write), read);
-        assert_eq!(stored_effect("HEAD", "/x", write), read);
-        assert_eq!(stored_effect("GET", "/users/delete", write), write);
-        assert_eq!(stored_effect("GET", "/subscription/cancel", write), write);
+        assert_eq!(stored_effect("GET", page, false, write), read);
         assert_eq!(
-            stored_effect("GET", "/_next/data/b1/logout.json", write),
+            stored_effect("GET", "/portfolio/create", false, write),
+            read
+        );
+        assert_eq!(stored_effect("HEAD", "/x", false, write), read);
+        assert_eq!(stored_effect("GET", "/users/delete", false, write), write);
+        assert_eq!(
+            stored_effect("GET", "/subscription/cancel", false, write),
             write
         );
-        // No word in the path: the query made it a write, and a record keeps no query.
-        assert_eq!(stored_effect("GET", "/search", write), write);
-        assert_eq!(stored_effect("POST", "/portfolio/create", write), write);
-        assert_eq!(stored_effect("GET", "/x", read), read);
+        assert_eq!(
+            stored_effect("GET", "/_next/data/b1/logout.json", false, write),
+            write
+        );
+        // No word in the path: a query value or a mutation made it a write.
+        assert_eq!(stored_effect("GET", "/search", false, write), write);
+        assert_eq!(
+            stored_effect("POST", "/portfolio/create", false, write),
+            write
+        );
+        assert_eq!(stored_effect("GET", "/x", false, read), read);
+        // A query name kept on the record: the write may have come from the query.
+        assert_eq!(stored_effect("GET", "/profile/update", true, write), write);
+        assert_eq!(stored_effect("GET", "/profile/update", false, write), read);
+        // A page word reads only as the last segment.
+        assert_eq!(stored_effect("GET", "/cart/add/{id0}", false, write), write);
     }
 
     #[test]

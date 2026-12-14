@@ -331,7 +331,12 @@ impl ShelfSite {
             if static_asset(&command.path) {
                 continue;
             }
-            command.effect = stored_effect(&command.method, &command.path, command.effect);
+            command.effect = stored_effect(
+                &command.method,
+                &command.path,
+                !command.query.is_empty(),
+                command.effect,
+            );
             let path = template_of(&command.path);
             if path != command.path {
                 command.name = slugify(&command.method, &path);
