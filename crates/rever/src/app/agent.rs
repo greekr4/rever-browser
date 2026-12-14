@@ -30,20 +30,16 @@ impl Browser {
         agent_on_tab(tab.agent_acted, turn, worker, Instant::now())
     }
 
-    /// Stop the agent at work in a space's tabs: its scan workers, or the chat turn.
-    /// A client outside the app (the CLI) cannot be stopped from here; its mark goes.
+    /// Stop the chat agent at work in a space's tabs. A scan's tabs are in no space
+    /// the grid shows: the Scan tab stops a scan. A client outside the app (the CLI)
+    /// cannot be stopped from here; its mark goes.
     pub fn stop_agent_in(&mut self, space: SpaceId, cx: &mut Context<Self>) {
         let mut chat = false;
         for index in 0..self.tabs.len() {
             if self.tabs[index].space != space || !self.agent_on(&self.tabs[index]) {
                 continue;
             }
-            let url = self.tabs[index].url.clone();
-            let worker = self
-                .scan
-                .as_mut()
-                .is_some_and(|scan| scan.stop_worker(&url));
-            chat |= !worker;
+            chat = true;
             self.tabs[index].agent_acted = None;
         }
         if chat {

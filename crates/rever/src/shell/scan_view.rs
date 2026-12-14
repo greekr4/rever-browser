@@ -12,11 +12,75 @@ use super::redteam::{
     CRT_VULN, MONO, log_rows, mmss,
 };
 use crate::app::{Browser, PageFrame};
-use crate::scan::{ScanPurpose, shown_agent};
+use crate::scan::{ScanAgent, ScanPurpose, TabStatus, shown_agent};
 
 /// Agent 1, 2 and 3 in green, blue and amber, then the same again.
 pub(super) fn agent_color(number: u32) -> u32 {
     [CRT_GREEN, CRT_INFO, 0xe0_a3_3e][(number.max(1) as usize - 1) % 3]
+}
+
+/// How a page chip reads: its mark and colour, and whether it still waits (dashed).
+/// A page an agent is on wears that agent's number and colour.
+fn chip_look(status: TabStatus, agent: Option<u32>) -> (String, u32, bool) {
+    match (status, agent) {
+        (TabStatus::Done, _) => ("✓".to_owned(), CRT_GREEN, false),
+        (TabStatus::Failed, _) => ("✕".to_owned(), CRT_VULN, false),
+        (TabStatus::Inspecting, Some(number)) => (format!("A{number}"), agent_color(number), false),
+        (TabStatus::Skipped, _) => ("skipped".to_owned(), CRT_DIM, false),
+        (TabStatus::Inspecting | TabStatus::Opening, _) => (String::new(), CRT_DIM, true),
+    }
+}
+
+/// A bar of `actions` out of `cap` in `color`, with the count beside it.
+fn progress(actions: u8, cap: u8, color: gpui::Rgba, width: f32) -> gpui::Div {
+    let done = (f32::from(actions) / f32::from(cap.max(1))).min(1.0);
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .w(px(width))
+                .h(px(4.0))
+                .rounded(px(2.0))
+                .bg(rgb(CRT_EDGE))
+                .child(div().h_full().w(relative(done)).rounded(px(2.0)).bg(color)),
+        )
+        .child(
+            div()
+                .text_color(rgb(CRT_DIM))
+                .child(format!("{actions} / {cap}")),
+        )
+}
+
+/// A rail picture as a frame to draw.
+#[cfg(target_os = "macos")]
+fn thumb_frame(thumb: &crate::app::Thumb) -> PageFrame {
+    PageFrame::Surface(thumb.clone())
+}
+#[cfg(not(target_os = "macos"))]
+fn thumb_frame(thumb: &crate::app::Thumb) -> PageFrame {
+    match *thumb {}
+}
+
+/// A page's frame drawn as it is, fit to its shape (`width`, `height`) in the box.
+fn picture(frame: Option<PageFrame>, shape: (u32, u32)) -> gpui::Canvas<()> {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let area = fit_inside(bounds, shape.0, shape.1);
+            match frame {
+                Some(PageFrame::Image(image)) => {
+                    let _ =
+                        window.paint_image(area, area, gpui::Corners::default(), image, 0, false);
+                }
+                #[cfg(target_os = "macos")]
+                Some(PageFrame::Surface(surface)) => window.paint_surface(area, surface),
+                None => {}
+            }
+        },
+    )
+    .size_full()
 }
 
 /// The largest box of the page's shape that fits in `bounds`, centred.
@@ -110,7 +174,11 @@ impl Browser {
                 }))
                 .child("Results")
         };
-        let pill = if running && working > 0 {
+        // The start: the target tab is read for pages before any agent starts.
+        let found = scan.pages_found().filter(|_| running);
+        let pill = if found.is_some() {
+            "Finding pages".to_owned()
+        } else if running && working > 0 {
             format!("{working} working")
         } else if running {
             "Starting".to_owned()
@@ -152,7 +220,10 @@ impl Browser {
             .child(div().flex_1())
             .child(stat(
                 "Pages",
-                format!("{} / {}", scan.pages_seen(), scan.pages()),
+                match &found {
+                    Some(found) => format!("{} found", found.len()),
+                    None => format!("{} / {}", scan.pages_seen(), scan.pages()),
+                },
             ))
             .child(stat(count_label, count.to_string()))
             .child(
@@ -169,29 +240,30 @@ impl Browser {
             .scan_view_tab()
             .and_then(|id| self.engine.size(id))
             .map_or((0, 0), |size| (size.width, size.height));
-        let live = canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                let area = fit_inside(bounds, shape.0, shape.1);
-                match frame {
-                    Some(PageFrame::Image(image)) => {
-                        let _ = window.paint_image(
-                            area,
-                            area,
-                            gpui::Corners::default(),
-                            image,
-                            0,
-                            false,
-                        );
-                    }
-                    #[cfg(target_os = "macos")]
-                    Some(PageFrame::Surface(surface)) => window.paint_surface(area, surface),
-                    None => {}
-                }
-            },
-        )
-        .size_full();
+        let live = picture(frame, shape);
         let label = match agent {
+            Some(agent) if found.is_some() => div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_color(color)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("TARGET TAB"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(rgb(CRT_FG))
+                        .child(path_of(&agent.page)),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(CRT_DIM))
+                        .child("Reading links. No clicks."),
+                ),
             Some(agent) => div()
                 .flex()
                 .items_center()
@@ -227,27 +299,10 @@ impl Browser {
                 .text_color(rgb(CRT_DIM))
                 .child("No agent has a page yet"),
         };
-        let action = agent.map(|agent| {
-            let bar = agent.cap.map(|cap| {
-                let done = (f32::from(agent.actions) / f32::from(cap.max(1))).min(1.0);
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .w(px(120.0))
-                            .h(px(4.0))
-                            .rounded(px(2.0))
-                            .bg(rgb(CRT_EDGE))
-                            .child(div().h_full().w(relative(done)).rounded(px(2.0)).bg(color)),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(CRT_DIM))
-                            .child(format!("{} / {cap}", agent.actions)),
-                    )
-            });
+        let action = agent.filter(|_| found.is_none()).map(|agent| {
+            let bar = agent
+                .cap
+                .map(|cap| progress(agent.actions, cap, color, 120.0));
             div()
                 .flex()
                 .items_center()
@@ -327,9 +382,243 @@ impl Browser {
             .font_family(MONO)
             .text_size(px(12.0))
             .child(header)
-            .child(centre)
-            .child(log)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(centre)
+                            .child(log),
+                    )
+                    .child(match found {
+                        Some(found) => start_rail(
+                            &found,
+                            starting(found.len(), scan.agent_slots(), scan.explores()),
+                        ),
+                        None => self.scan_rail(scan, agents, agent.map(|agent| agent.number), cx),
+                    }),
+            )
             .into_any_element()
+    }
+}
+
+/// How many pages of the `found` ones get a tab when the scan starts: an exploring
+/// scan runs one worker per tab up to its `slots`, a watching one opens every page.
+/// The rail shows that many cards to come and no more.
+fn starting(found: usize, slots: usize, explores: bool) -> usize {
+    if explores { found.min(slots) } else { found }
+}
+
+/// A rail heading.
+fn heading(text: &'static str) -> gpui::Div {
+    div()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(CRT_DIM))
+        .child(text)
+}
+
+/// The rail's frame: a fixed column right of the view that scrolls on its own.
+fn rail() -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("scan-rail")
+        .w(px(280.0))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .border_l_1()
+        .border_color(rgb(CRT_EDGE))
+        .overflow_y_scroll()
+}
+
+/// The rail while the target is read: an empty card per agent to come, then the
+/// pages found so far with the agent each goes to.
+fn start_rail(found: &[String], starts: usize) -> gpui::Stateful<gpui::Div> {
+    // Numbers are given in the order the tabs answer, so none is promised here.
+    let empty = (0..starts).map(|_| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .p(px(8.0))
+            .rounded(px(5.0))
+            .border_1()
+            .border_dashed()
+            .border_color(rgb(CRT_EDGE))
+            .child(div().text_color(rgb(CRT_DIM)).child("Waiting for pages"))
+    });
+    let rows = found.iter().enumerate().map(|(index, page)| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .text_color(rgb(CRT_FG))
+                    .child(path_of(page)),
+            )
+            .child(if index < starts {
+                div().text_color(rgb(CRT_GREEN)).child("starts")
+            } else {
+                div().text_color(rgb(CRT_DIM)).child("waiting")
+            })
+    });
+    rail()
+        .child(heading("AGENTS"))
+        .children(empty)
+        .child(heading("PAGES FOUND"))
+        .children(rows)
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(CRT_DIM))
+                .child("The first pages start together. The rest wait in the queue."),
+        )
+}
+
+impl Browser {
+    /// The right rail: a card per agent, the picked one ringed in its colour, then
+    /// the scan's pages as chips.
+    fn scan_rail(
+        &self,
+        scan: &crate::scan::ScanRun,
+        agents: &[ScanAgent],
+        shown: Option<u32>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let hover = rgb(CRT_HOVER);
+        let cards = agents.iter().map(|agent| {
+            let number = agent.number;
+            let color = rgb(agent_color(number));
+            // The shown agent's picture is the view's own frame: no second one is taken.
+            let tab = self.scan_agent_tab(agent.tab);
+            let frame = if shown == Some(number) {
+                self.tabs[self.active].frame.clone()
+            } else {
+                self.scan_thumbs
+                    .iter()
+                    .find(|(id, _)| Some(*id) == tab)
+                    .map(|(_, thumb)| thumb_frame(thumb))
+            };
+            let shape = tab
+                .and_then(|id| self.engine.size(id))
+                .map_or((0, 0), |size| (size.width, size.height));
+            let thumb = div()
+                .w(px(84.0))
+                .h(px(52.0))
+                .flex_none()
+                .rounded(px(3.0))
+                .bg(rgb(CRT_BG))
+                .overflow_hidden()
+                .child(picture(frame, shape));
+            div()
+                .id(("scan-agent", number as usize))
+                .flex()
+                .gap(px(8.0))
+                .p(px(8.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(if shown == Some(number) {
+                    color
+                } else {
+                    rgb(CRT_EDGE)
+                })
+                .bg(rgb(CRT_PANEL))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.pick_scan_agent(number, window, cx);
+                }))
+                .child(thumb)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .px(px(4.0))
+                                        .rounded(px(3.0))
+                                        .bg(color)
+                                        .text_color(rgb(CRT_BG))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("A{number}")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(rgb(CRT_FG))
+                                        .child(path_of(&agent.page)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_color(rgb(if agent.working { CRT_FG } else { CRT_DIM }))
+                                .child(match &agent.action {
+                                    Some(action) => format!("❯ {action}"),
+                                    None if agent.working => "❯ Starting".to_owned(),
+                                    None => "Waiting".to_owned(),
+                                }),
+                        )
+                        .children(
+                            agent
+                                .cap
+                                .map(|cap| progress(agent.actions, cap, color, 80.0)),
+                        ),
+                )
+        });
+        let chips = scan.tabs.iter().map(|page| {
+            let on = agents
+                .iter()
+                .find(|agent| agent.working && agent.page == page.url)
+                .map(|agent| agent.number);
+            let (mark, color, waiting) = chip_look(page.status, on);
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .max_w(px(200.0))
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(rgb(if waiting { CRT_DIM } else { color }))
+                .when(waiting, |chip| chip.border_dashed())
+                .text_size(px(11.0))
+                .when(!mark.is_empty(), |chip| {
+                    chip.child(div().flex_none().text_color(rgb(color)).child(mark))
+                })
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(rgb(if waiting { CRT_DIM } else { CRT_FG }))
+                        .child(path_of(&page.url)),
+                )
+        });
+        rail()
+            .child(heading("AGENTS"))
+            .children(cards)
+            .child(heading("PAGES"))
+            .child(div().flex().flex_wrap().gap(px(4.0)).children(chips))
     }
 }
 
@@ -377,5 +666,40 @@ mod tests {
             (path_of("https://a.test/my/pool?q=1"), path_of("not a url")),
             ("/my/pool?q=1".to_owned(), "not a url".to_owned())
         );
+    }
+
+    #[test]
+    fn a_page_chip_reads_as_done_failed_skipped_waiting_or_its_agent() {
+        assert_eq!(
+            [
+                chip_look(TabStatus::Done, None),
+                chip_look(TabStatus::Failed, None),
+                chip_look(TabStatus::Inspecting, Some(3)),
+                chip_look(TabStatus::Skipped, None),
+                chip_look(TabStatus::Opening, None),
+            ],
+            [
+                ("✓".to_owned(), CRT_GREEN, false),
+                ("✕".to_owned(), CRT_VULN, false),
+                ("A3".to_owned(), 0xe0_a3_3e, false),
+                ("skipped".to_owned(), CRT_DIM, false),
+                (String::new(), CRT_DIM, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_exploring_scan_starts_one_tab_per_worker_at_most() {
+        assert_eq!((starting(6, 3, true), starting(2, 3, true)), (3, 2));
+    }
+
+    #[test]
+    fn a_site_with_no_links_starts_one_tab_only() {
+        assert_eq!(starting(1, 3, true), 1);
+    }
+
+    #[test]
+    fn a_watching_scan_opens_a_tab_for_every_page_found() {
+        assert_eq!(starting(5, 3, false), 5);
     }
 }

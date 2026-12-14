@@ -828,6 +828,29 @@ fn session_json(tabs: &[Tab], active: usize) -> String {
     serialize_tabs(&saved, &shown)
 }
 
+/// Whether the rail pictures may be taken again: twice a second at most.
+/// A rail picture: the GPU's own surface of a page, so a picture read back from the
+/// GPU cannot be kept as one.
+#[cfg(target_os = "macos")]
+pub(crate) type Thumb = objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>;
+#[cfg(not(target_os = "macos"))]
+pub(crate) type Thumb = std::convert::Infallible;
+
+/// Take the pictures of the tabs `gone` names out of `thumbs`, and say whose they were.
+fn drop_thumbs<T>(thumbs: &mut Vec<(TabId, T)>, gone: impl Fn(TabId) -> bool) -> Vec<TabId> {
+    let ids = thumbs
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| gone(*id))
+        .collect();
+    thumbs.retain(|(id, _)| !gone(*id));
+    ids
+}
+
+fn thumbs_due(last: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last) >= Duration::from_millis(500)
+}
+
 /// Where a window a page opened goes, and whether it is shown: one a scan tab opened
 /// stays with the scan tabs and is not shown, so a worker's click never takes the
 /// user into the scan's tabs.
@@ -1345,6 +1368,10 @@ pub(crate) struct Browser {
     pub scan_view_agent: Option<u32>,
     /// The scan's agents as of the last pump, read by the view and the paint rules.
     pub scan_agents: Vec<crate::scan::ScanAgent>,
+    /// The rail cards' pictures of the agents' pages: the GPU's own, never read back.
+    pub scan_thumbs: Vec<(TabId, Thumb)>,
+    /// When the rail pictures were last taken.
+    scan_thumbs_at: Instant,
     /// The model the scan's CLI sessions run on (None = the CLI's own default).
     pub redteam_model: Option<(String, String)>,
     /// Whose model `redteam_model` is: Claude Code, or GLM run through the same CLI.
@@ -2485,6 +2512,8 @@ impl Browser {
             scan_view_due: false,
             scan_view_agent: None,
             scan_agents: Vec::new(),
+            scan_thumbs: Vec::new(),
+            scan_thumbs_at: Instant::now(),
             scan: None,
             scan_tabs: Vec::new(),
             scan_tab_ids: Vec::new(),
@@ -2587,11 +2616,52 @@ impl Browser {
             .unwrap_or_default();
     }
 
+    /// The page of `tab` as the GPU drew it, for a rail picture. Taking it settles the
+    /// frame as [`Engine::settle`] would, and the page keeps no older one for it.
+    fn thumb_of(&self, tab: TabId) -> Option<Thumb> {
+        #[cfg(target_os = "macos")]
+        return self.engine.frame_surface_keeping(tab, 1);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = tab;
+            None
+        }
+    }
+
+    /// Let go of the rail pictures, and give their surfaces back to the pages: the
+    /// Scan tab is left. The page the view shows keeps its own.
+    fn release_thumbs(&mut self) {
+        let shown = self.scan_view_tab();
+        for id in drop_thumbs(&mut self.scan_thumbs, |_| true) {
+            if Some(id) != shown {
+                self.engine.forget_shown(id);
+            }
+        }
+    }
+
+    /// Show the agent `number` large in the scan view, from its last frame on.
+    pub(crate) fn pick_scan_agent(
+        &mut self,
+        number: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scan_view_agent = Some(number);
+        self.update_painting();
+        self.capture(window);
+        cx.notify();
+    }
+
     /// The page tab of the agent the scan view shows, while the scan has it.
     pub(crate) fn scan_view_tab(&self) -> Option<TabId> {
         let agent = crate::scan::shown_agent(&self.scan_agents, self.scan_view_agent)?;
+        self.scan_agent_tab(agent.tab)
+    }
+
+    /// The page tab at the scan's `slot`, while it is still the scan's.
+    pub(crate) fn scan_agent_tab(&self, slot: usize) -> Option<TabId> {
         let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
-        redteam::slot_tab(&ids, &self.scan_slot_ids, agent.tab)
+        redteam::slot_tab(&ids, &self.scan_slot_ids, slot)
     }
 
     /// Load a captured request into the repeater panel's store and open the
@@ -2899,8 +2969,25 @@ impl Browser {
             }
         }
         let painted = frame_ready || !behind.is_empty();
+        // The rail's pictures follow the agents' pages, twice a second at most.
+        let thumbs_due = self.tabs[self.active].kind == TabKind::Scan
+            && thumbs_due(self.scan_thumbs_at, Instant::now());
+        if thumbs_due {
+            self.scan_thumbs_at = Instant::now();
+        }
         for tab in behind {
-            self.engine.settle(tab);
+            let thumb = if thumbs_due && self.scan_slot_ids.values().any(|id| *id == tab) {
+                self.thumb_of(tab)
+            } else {
+                None
+            };
+            match thumb {
+                Some(frame) => match self.scan_thumbs.iter_mut().find(|(id, _)| *id == tab) {
+                    Some((_, old)) => *old = frame,
+                    None => self.scan_thumbs.push((tab, frame)),
+                },
+                None => self.engine.settle(tab),
+            }
         }
         // The grid view's pictures follow their pages, twice a second at most.
         if self.spaces_open && painted && self.space_shots_at.elapsed() > Duration::from_millis(500)
@@ -3164,6 +3251,14 @@ impl Browser {
         };
         // The tab being left is idle from now on. When it was just closed there is
         // none: `active` still names its place, which may be past the end.
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|left| left.kind == TabKind::Scan)
+            && self.tabs[index].kind != TabKind::Scan
+        {
+            self.release_thumbs();
+        }
         if let Some(left) = self.tabs.get_mut(self.active) {
             left.used = Instant::now();
             // Its picture holds a surface of the page. The tab is painted again when
@@ -3287,6 +3382,7 @@ impl Browser {
     /// Take the tab at `index` out of the list and end its page.
     fn drop_tab(&mut self, index: usize, window: &mut Window) {
         let tab = self.tabs.remove(index);
+        drop_thumbs(&mut self.scan_thumbs, |id| id == tab.id);
         // The scan stops and writes what it found; the wake brings its pump.
         if stop_scan_with(&tab, self.scan.as_mut()) {
             let _ = self.wake.unbounded_send(());
@@ -5238,6 +5334,30 @@ mod tests {
     fn every_scan_tab_closes_even_with_one_space() {
         let tabs = tabs_with_a_scan();
         assert_eq!(scan_tabs_to_drop(&tabs, &[TabId(3), TabId(4)]), [3, 2]);
+    }
+
+    #[test]
+    fn a_closed_tab_drops_its_rail_picture_and_no_other() {
+        let mut thumbs = vec![(TabId(3), 'a'), (TabId(4), 'b')];
+        let gone = drop_thumbs(&mut thumbs, |id| id == TabId(3));
+        assert_eq!((gone, thumbs), (vec![TabId(3)], vec![(TabId(4), 'b')]));
+    }
+
+    #[test]
+    fn leaving_the_scan_tab_drops_every_rail_picture() {
+        let mut thumbs = vec![(TabId(3), 'a'), (TabId(4), 'b')];
+        let gone = drop_thumbs(&mut thumbs, |_| true);
+        assert_eq!((gone, thumbs.is_empty()), (vec![TabId(3), TabId(4)], true));
+    }
+
+    #[test]
+    fn rail_pictures_are_taken_twice_a_second_at_most() {
+        let last = Instant::now();
+        let at = |ms| last + Duration::from_millis(ms);
+        assert_eq!(
+            [0, 499, 500, 900].map(|ms| thumbs_due(last, at(ms))),
+            [false, false, true, true]
+        );
     }
 
     #[test]
