@@ -42,8 +42,11 @@ export const CODEX_ARGS = ["app-server", "--stdio", "--disable", "shell_tool",
   "--disable", "hooks", "--disable", "multi_agent", "-c", 'web_search="disabled"',
   "-c", "mcp_servers={}"];
 
-export function verified(result) {
-  return result?.modelProvider === "openai" && result.model === "gpt-6.3-astra" &&
+// The model comes from REVER_TEST_SCAN_MODEL, which scan-bench sets from --model.
+export const codexModel = model => typeof model === "string" && /^(gpt-|codex)\S*$/.test(model);
+
+export function verified(result, model) {
+  return codexModel(model) && result?.modelProvider === "openai" && result.model === model &&
     result.reasoningEffort === "low";
 }
 
@@ -54,7 +57,7 @@ async function worker(preflight) {
   const model = env.REVER_TEST_SCAN_MODEL;
   const origin = env.REVER_BENCH_ORIGIN;
   const match = /^탭 (\d+) .*?\(URL (\S+)\)\./u.exec(prompt);
-  if (!env.CODEX_HOME?.startsWith("/") || model !== "gpt-6.3-astra" ||
+  if (!env.CODEX_HOME?.startsWith("/") || !codexModel(model) ||
       env.REVER_BENCH_EFFORT !== "low" || !/^http:\/\/127\.0\.0\.1:820[0-8]$/.test(origin) ||
       (!preflight && (!match || process.argv.at(-1) !== model || new URL(match[2]).origin !== origin)))
     throw Error("expected a local API scan");
@@ -84,7 +87,7 @@ async function worker(preflight) {
               required: ["tool", "args"], additionalProperties: false}}]
         }});
       } else if (!method && id === 2) {
-        if (!verified(result)) throw Error("wrong Codex provider, model or effort");
+        if (!verified(result, model)) throw Error("wrong Codex provider, model or effort");
         if (preflight) {
           send({model: result.model, effort: result.reasoningEffort});
           return;

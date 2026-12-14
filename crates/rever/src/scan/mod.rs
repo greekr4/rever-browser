@@ -208,9 +208,10 @@ pub(crate) const LAB_OFF_LOOPBACK: &str = "https://shop.lab-asks-first.test/";
 
 /// A test hook: the agent and model a scan's sessions run on when `value` names
 /// them, as `REVER_TEST_SCAN_MODEL` does for a test instance that a harness starts
-/// and no one clicks (`scan-bench api`). A `glm` model is GLM through the Claude CLI
-/// and the bench supplies a Codex CLI adapter for Astra. Other names stay with the
-/// Claude CLI. Nothing named leaves the app's default.
+/// and no one clicks (`scan-bench api`). A `glm` model is GLM through the Claude CLI.
+/// A `gpt-` or `codex` model is Codex, for which the bench supplies a Codex adapter
+/// as the CLI. Other names stay with the Claude CLI. Nothing named leaves the app's
+/// default.
 pub fn test_scan_model_named(
     value: Option<&str>,
 ) -> Option<(rever_ui_state::constants::AcpAgentId, String)> {
@@ -219,7 +220,7 @@ pub fn test_scan_model_named(
     if model.is_empty() {
         return None;
     }
-    if model == "gpt-6.3-astra" {
+    if model.starts_with("gpt-") || model.starts_with("codex") {
         return Some((AcpAgentId::Codex, model.to_owned()));
     }
     // `glm` alone is GLM at its own default, which the picker calls `default`.
@@ -239,7 +240,7 @@ pub fn test_scan_model_named(
 
 /// Whether this build reads test hooks: a debug build, or one built with
 /// `--features test-hooks` for a harness. A release build a user runs reads none.
-const TEST_HOOKS: bool = cfg!(any(debug_assertions, feature = "test-hooks"));
+pub(crate) const TEST_HOOKS: bool = cfg!(any(debug_assertions, feature = "test-hooks"));
 
 /// [`test_scan_model_named`] when the build reads test hooks (`hooks`), else `None`.
 fn test_scan_model_gated(
@@ -2908,10 +2909,9 @@ mod tests {
             named("claude-sonnet-5-5"),
             Some((AcpAgentId::ClaudeCode, "claude-sonnet-5-5".to_owned()))
         );
-        assert_eq!(
-            named("gpt-6.3-astra"),
-            Some((AcpAgentId::Codex, "gpt-6.3-astra".to_owned()))
-        );
+        for codex in ["gpt-6.3-astra", "gpt-7", "codex-mini"] {
+            assert_eq!(named(codex), Some((AcpAgentId::Codex, codex.to_owned())));
+        }
         // `glm` alone is GLM at its own default, as the picker's `default` is.
         assert_eq!(
             named("  glm  "),

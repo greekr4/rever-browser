@@ -48,7 +48,7 @@ const USAGE: &str = "usage: scan-bench list | run <target> [--intensity redteam|
                      export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL] | \
                      rescore <run folder> [--key <ground-truth.json>]";
 const USAGE_API: &str = "usage: scan-bench api <site> [--pages N] [--no-explore] [--sign-in | --sign-in-as ROLE] [--price IN,CACHE_READ,OUT] \
-                                        [--app PATH] [--build SHA] [--timeout SECS]";
+                                        [--model NAME] [--app PATH] [--build SHA] [--timeout SECS]";
 const USAGE_EXPORT: &str =
     "usage: scan-bench export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]";
 
@@ -453,12 +453,19 @@ fn session_stats(logs_dir: &Path) -> Vec<logs::SessionStat> {
 /// Where the CLI logs sessions run from `user_data/agent-scratch`: the working
 /// directory's path under `~/.claude/projects`, with every `/` a `-`.
 fn logs_dir(user_data: &Path) -> PathBuf {
+    logs_dir_under(
+        Path::new(&std::env::var_os("HOME").unwrap_or_default()),
+        user_data,
+    )
+}
+
+/// [`logs_dir`] for a CLI whose home is `home`.
+fn logs_dir_under(home: &Path, user_data: &Path) -> PathBuf {
     let scratch = user_data.join("agent-scratch");
     // The CLI names the folder after the real path (`/tmp` is `/private/tmp` on macOS),
     // with a dash for every slash and every dot.
     let real = std::fs::canonicalize(&scratch).unwrap_or(scratch);
-    PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join(".claude/projects")
+    home.join(".claude/projects")
         .join(real.display().to_string().replace(['/', '.'], "-"))
 }
 
@@ -652,6 +659,82 @@ fn listening(authority: &str) -> bool {
         })
 }
 
+/// What a test instance's agent may be handed from the bench's own environment: paths
+/// only. No key or token is read here.
+struct Outside {
+    /// The user's real home, where the login keychain and `~/.codex` are.
+    home: PathBuf,
+    /// The bench's `PATH`, searched for the Claude CLI.
+    path: Option<std::ffi::OsString>,
+    /// `REVER_CLAUDE_CLI`, a Claude CLI picked by hand.
+    claude_cli: Option<std::ffi::OsString>,
+    /// `CODEX_HOME`, the bench's Codex home.
+    codex_home: Option<std::ffi::OsString>,
+}
+
+impl Outside {
+    fn of_this_process() -> Self {
+        Self {
+            home: PathBuf::from(std::env::var_os("HOME").unwrap_or_default()),
+            path: std::env::var_os("PATH"),
+            claude_cli: std::env::var_os("REVER_CLAUDE_CLI"),
+            codex_home: std::env::var_os("CODEX_HOME"),
+        }
+    }
+}
+
+/// The environment of a test instance whose workers run `model` on `agent`, besides
+/// its data folder and home. GLM gets the path of the user's login keychain, which
+/// the app reads its GLM key from as it does for a user (a bare home has no keychain
+/// list), and the path of the Claude CLI. Codex gets the bench's Codex home and its
+/// adapter. Only paths go in: the key stays in the keychain until the app reads it.
+fn agent_env(
+    agent: apiscan::Agent,
+    model: &str,
+    origin: &str,
+    user_data: &Path,
+    outside: &Outside,
+) -> Result<Vec<(&'static str, std::ffi::OsString)>, String> {
+    let mut env = vec![("REVER_TEST_SCAN_MODEL", model.into())];
+    match agent {
+        apiscan::Agent::Glm => {
+            let keychain = outside.home.join("Library/Keychains/login.keychain-db");
+            if !keychain.is_file() {
+                return Err(format!(
+                    "GLM reads its key from the login keychain and {} is not there",
+                    keychain.display()
+                ));
+            }
+            let claude = claude_cli(outside).ok_or(
+                "GLM runs through the Claude CLI: put claude on PATH or set REVER_CLAUDE_CLI",
+            )?;
+            env.push(("REVER_TEST_KEYCHAIN", keychain.into()));
+            env.push(("REVER_CLAUDE_CLI", claude.into()));
+        }
+        apiscan::Agent::Codex => {
+            let codex_home =
+                apiscan::bench_codex_home(outside.codex_home.as_deref(), &outside.home)?;
+            env.push(("CODEX_HOME", codex_home.into()));
+            env.push(("REVER_BENCH_EFFORT", apiscan::CODEX_EFFORT.into()));
+            env.push(("REVER_BENCH_ORIGIN", origin.into()));
+            env.push(("REVER_CLAUDE_CLI", user_data.join("codex.mjs").into()));
+        }
+    }
+    Ok(env)
+}
+
+/// The Claude CLI a GLM instance runs: the one picked by hand, else `claude` on the
+/// bench's `PATH`. An absolute path, so the instance's bare home does not matter.
+fn claude_cli(outside: &Outside) -> Option<PathBuf> {
+    if let Some(picked) = outside.claude_cli.as_ref().filter(|cli| !cli.is_empty()) {
+        let picked = PathBuf::from(picked);
+        return (picked.is_absolute() && picked.is_file()).then_some(picked);
+    }
+    std::env::split_paths(outside.path.as_deref()?)
+        .map(|dir| dir.join("claude"))
+        .find(|cli| cli.is_absolute() && cli.is_file())
+}
+
 /// The app, started on its own data directory so the user's own app is never touched.
 struct App {
     child: Child,
@@ -695,13 +778,15 @@ impl App {
     }
 
     /// The app of `app`, on the page `url`, the data folder `user_data` and the home
-    /// `home`, so the user's own app and Downloads folder are never touched.
+    /// `home`, so the user's own app and Downloads folder are never touched. Its
+    /// workers run `model` on `agent`.
     fn start(
         app: &Path,
         root: &Path,
         url: &str,
         user_data: &Path,
         home: &Path,
+        (agent, model): (apiscan::Agent, &str),
     ) -> Result<Self, String> {
         use std::os::unix::fs::PermissionsExt;
         let origin = url::Url::parse(url).map_err(|e| e.to_string())?;
@@ -709,39 +794,44 @@ impl App {
             || origin.host_str() != Some("127.0.0.1")
             || !matches!(origin.port(), Some(8200..=8208))
         {
-            return Err("the Codex test worker needs an approved local copy".into());
+            return Err("the test worker needs an approved local copy".into());
         }
-        let codex_home = apiscan::bench_codex_home(
-            std::env::var_os("CODEX_HOME").as_deref(),
-            Path::new(&std::env::var_os("HOME").unwrap_or_default()),
+        let outside = Outside::of_this_process();
+        let env = agent_env(
+            agent,
+            model,
+            &origin.origin().ascii_serialization(),
+            user_data,
+            &outside,
         )?;
-        let worker = user_data.join("codex.mjs");
-        fs::write(&worker, include_bytes!("codex.mjs"))
-            .and_then(|()| fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)))
-            .map_err(|e| e.to_string())?;
         let setup = |command: &mut Command| {
             command
-                .env("CODEX_HOME", &codex_home)
-                .env("REVER_TEST_SCAN_MODEL", apiscan::CODEX_MODEL)
-                .env("REVER_BENCH_EFFORT", apiscan::CODEX_EFFORT)
-                .env("REVER_BENCH_ORIGIN", origin.origin().ascii_serialization())
-                .env("REVER_CLAUDE_CLI", &worker)
+                // Neither agent gets what belongs to the other.
+                .env_remove("CODEX_HOME")
+                .env_remove("REVER_TEST_KEYCHAIN")
+                .envs(env.iter().map(|(name, value)| (name, value)))
                 .env("REVER_USER_DATA_DIR", user_data)
                 .env("HOME", home);
         };
-        // Confirm the actual provider, model and effort without starting a turn.
-        let mut check = Command::new(&worker);
-        setup(&mut check);
-        let proof = check
-            .current_dir(user_data)
-            .arg("--preflight")
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !proof.status.success()
-            || serde_json::from_slice::<Value>(&proof.stdout).ok()
-                != Some(json!({"model": apiscan::CODEX_MODEL, "effort": apiscan::CODEX_EFFORT}))
-        {
-            return Err("Codex did not confirm the required model and effort".into());
+        if agent == apiscan::Agent::Codex {
+            let worker = user_data.join("codex.mjs");
+            fs::write(&worker, include_bytes!("codex.mjs"))
+                .and_then(|()| fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)))
+                .map_err(|e| e.to_string())?;
+            // Confirm the actual provider, model and effort without starting a turn.
+            let mut check = Command::new(&worker);
+            setup(&mut check);
+            let proof = check
+                .current_dir(user_data)
+                .arg("--preflight")
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !proof.status.success()
+                || serde_json::from_slice::<Value>(&proof.stdout).ok()
+                    != Some(json!({"model": model, "effort": apiscan::CODEX_EFFORT}))
+            {
+                return Err("Codex did not confirm the required model and effort".into());
+            }
         }
         let mut command = Command::new(app);
         setup(&mut command);
@@ -839,6 +929,69 @@ mod tests {
 
     fn args<const N: usize>(list: [&str; N]) -> Vec<String> {
         list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn each_agent_gets_only_paths_of_its_own() {
+        use apiscan::Agent;
+        let root = scratch_root().join(format!("agent-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (home, bin, data) = (root.join("home"), root.join("bin"), root.join("data"));
+        let keychain = home.join("Library/Keychains/login.keychain-db");
+        fs::create_dir_all(keychain.parent().expect("a folder")).expect("keychains");
+        fs::create_dir_all(&bin).expect("bin");
+        fs::create_dir_all(home.join(".codex")).expect("the user's Codex home");
+        fs::write(bin.join("claude"), "").expect("a CLI");
+        let mut outside = Outside {
+            home: home.clone(),
+            path: Some(std::env::join_paths([root.join("empty"), bin.clone()]).expect("PATH")),
+            claude_cli: None,
+            codex_home: Some(home.join(".codex").into_os_string()),
+        };
+        let origin = "http://127.0.0.1:8200";
+        let env =
+            |agent, model: &str, outside: &Outside| agent_env(agent, model, origin, &data, outside);
+        // GLM without the keychain file refuses, and so does a missing CLI.
+        assert!(
+            env(Agent::Glm, "glm-5.4", &outside)
+                .expect_err("no keychain")
+                .contains("keychain")
+        );
+        fs::write(&keychain, "").expect("a keychain file");
+        let glm = env(Agent::Glm, "glm-5.4", &outside).expect("GLM");
+        assert_eq!(
+            glm,
+            [
+                ("REVER_TEST_SCAN_MODEL", "glm-5.4".into()),
+                ("REVER_TEST_KEYCHAIN", keychain.clone().into_os_string()),
+                ("REVER_CLAUDE_CLI", bin.join("claude").into_os_string()),
+            ]
+        );
+        outside.claude_cli = Some("claude".into());
+        assert!(env(Agent::Glm, "glm", &outside).is_err(), "a relative CLI");
+        outside.claude_cli = None;
+        outside.path = None;
+        assert!(env(Agent::Glm, "glm", &outside).is_err(), "no CLI");
+        // Codex refuses the user's own Codex home and takes one made for the bench.
+        assert!(env(Agent::Codex, "gpt-7", &outside).is_err());
+        let bench = home.join(".rever-e2e/codex");
+        fs::create_dir_all(&bench).expect("the bench's Codex home");
+        outside.codex_home = Some(bench.clone().into_os_string());
+        let codex = env(Agent::Codex, "gpt-7", &outside).expect("Codex");
+        assert_eq!(
+            codex,
+            [
+                ("REVER_TEST_SCAN_MODEL", "gpt-7".into()),
+                (
+                    "CODEX_HOME",
+                    fs::canonicalize(&bench).expect("real").into_os_string()
+                ),
+                ("REVER_BENCH_EFFORT", "low".into()),
+                ("REVER_BENCH_ORIGIN", origin.into()),
+                ("REVER_CLAUDE_CLI", data.join("codex.mjs").into_os_string()),
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

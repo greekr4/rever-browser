@@ -42,17 +42,35 @@ impl ApiProvider {
     }
 }
 
+/// A test hook: the keychain file to read keys from (`REVER_TEST_KEYCHAIN`), for a
+/// test instance whose home is a bare folder and so has no keychain list. The bench
+/// passes the path of the user's login keychain; the key never passes through it.
+/// Only a build with test hooks reads it, and only an absolute path.
+fn test_keychain(hooks: bool, value: Option<&str>) -> Option<&str> {
+    value.filter(|path| hooks && std::path::Path::new(path).is_absolute())
+}
+
+/// The `security` arguments that print the provider's saved key, from `keychain`
+/// when one is named and else from the user's keychain list.
+fn find_args(provider: ApiProvider, keychain: Option<&str>) -> Vec<&str> {
+    let mut args = vec![
+        "find-generic-password",
+        "-s",
+        SERVICE,
+        "-a",
+        provider.account(),
+        "-w",
+    ];
+    args.extend(keychain);
+    args
+}
+
 /// The provider's key: the saved one first, then the environment variable.
 pub fn api_key(provider: ApiProvider) -> Option<String> {
+    let hook = std::env::var("REVER_TEST_KEYCHAIN").ok();
+    let keychain = test_keychain(crate::scan::TEST_HOOKS, hook.as_deref());
     let saved = Command::new("security")
-        .args([
-            "find-generic-password",
-            "-s",
-            SERVICE,
-            "-a",
-            provider.account(),
-            "-w",
-        ])
+        .args(find_args(provider, keychain))
         .output()
         .ok()
         .filter(|out| out.status.success())
@@ -144,6 +162,28 @@ mod tests {
             )
         );
         assert_eq!(ApiProvider::Deepseek.env_var(), "DEEPSEEK_API_KEY");
+    }
+
+    #[test]
+    fn a_test_keychain_is_read_only_by_a_test_build_and_only_as_an_absolute_path() {
+        let path = "/Users/me/Library/Keychains/login.keychain-db";
+        assert_eq!(test_keychain(true, Some(path)), Some(path));
+        assert_eq!(test_keychain(false, Some(path)), None);
+        assert_eq!(test_keychain(true, Some("login.keychain-db")), None);
+        assert_eq!(test_keychain(true, None), None);
+        assert_eq!(
+            find_args(ApiProvider::Glm, Some(path)),
+            [
+                "find-generic-password",
+                "-s",
+                SERVICE,
+                "-a",
+                "glm",
+                "-w",
+                path
+            ]
+        );
+        assert_eq!(find_args(ApiProvider::Glm, None).last(), Some(&"-w"));
     }
 
     #[test]

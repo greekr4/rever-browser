@@ -9,9 +9,17 @@ test("codex_starts_with_no_shell_web_search_or_mcp_server", () => {
 });
 
 test("only_the_requested_codex_provider_model_and_effort_can_start", () => {
-  const good = {modelProvider: "openai", model: "gpt-6.3-astra", reasoningEffort: "low"};
-  assert.equal(verified(good), true);
-  for (const field of Object.keys(good)) assert.equal(verified({...good, [field]: "other"}), false);
+  for (const model of ["gpt-6.3-astra", "gpt-7", "codex-mini"]) {
+    const good = {modelProvider: "openai", model, reasoningEffort: "low"};
+    assert.equal(verified(good, model), true);
+    for (const field of Object.keys(good)) assert.equal(verified({...good, [field]: "other"}, model), false);
+  }
+  // The model asked for is the one that must answer, and it must be a Codex model.
+  const astra = {modelProvider: "openai", model: "gpt-6.3-astra", reasoningEffort: "low"};
+  assert.equal(verified(astra, "gpt-7"), false);
+  for (const model of [undefined, "", "glm-5.4", "gpt-7 x"]) {
+    assert.equal(verified({...astra, model}, model), false);
+  }
 });
 
 const origin = "http://127.0.0.1:1234";

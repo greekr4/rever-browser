@@ -15,9 +15,12 @@
 //! `score.json` into `~/.rever-e2e/runs/<time>-<site>/` and one line into
 //! `~/.rever-e2e/scoreboard.jsonl`, and removes the data folder and the home.
 //!
-//! The model is whatever `REVER_TEST_SCAN_MODEL` names. A run counts only when the
-//! scan's log and the CLI's session logs agree on the agent that answered.
-//! Codex reads `CODEX_HOME`, which must be a folder made for the bench under
+//! The model is what `--model` or `REVER_TEST_SCAN_MODEL` names, and it picks the
+//! agent: `glm…` runs GLM through the Claude CLI, `gpt-…` and `codex…` run Codex
+//! through the bench's adapter. A run counts only when the scan's log and the
+//! sessions agree on that agent and model, by the check of that agent.
+//! GLM gets the path of the login keychain, so the app reads its key as it does for a
+//! user. Codex reads `CODEX_HOME`, which must be a folder made for the bench under
 //! `~/.rever-e2e` with no MCP server in its `config.toml`, never `~/.codex`.
 
 use std::fs;
@@ -875,6 +878,10 @@ pub fn api_options(args: &[String], root: &Path) -> Result<ApiOptions, String> {
     };
     let mut options = ApiOptions {
         truth,
+        model: std::env::var("REVER_TEST_SCAN_MODEL")
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
         pages: 20,
         explore: true,
         price: None,
@@ -928,6 +935,7 @@ pub fn api_options(args: &[String], root: &Path) -> Result<ApiOptions, String> {
                 })?;
                 options.account = Some(account);
             }
+            "--model" => options.model = value()?.trim().to_owned(),
             "--app" => options.app = PathBuf::from(value()?),
             "--build" => options.build = value()?.clone(),
             "--timeout" => options.timeout = Duration::from_secs(number(flag, value()?)?),
@@ -941,6 +949,8 @@ pub fn api_options(args: &[String], root: &Path) -> Result<ApiOptions, String> {
 pub struct ApiOptions {
     /// The copy's answer key.
     pub truth: PathBuf,
+    /// The model of the workers (`--model`, else `REVER_TEST_SCAN_MODEL`).
+    pub model: String,
     pub pages: u32,
     /// Whether model workers act on the pages, as the dialog's Explore does.
     pub explore: bool,
@@ -1208,10 +1218,11 @@ fn scan(
     }
     // The first page is still loading when the endpoint appears.
     std::thread::sleep(Duration::from_secs(3));
-    if !app
-        .stderr()
-        .lines()
-        .any(|line| line == format!("[scan-bench] Codex {CODEX_MODEL}"))
+    if Agent::of(&options.model)? == Agent::Codex
+        && !app
+            .stderr()
+            .lines()
+            .any(|line| line == format!("[scan-bench] Codex {}", options.model))
     {
         return Err("the test build did not confirm its Codex scan hook".into());
     }
@@ -1567,15 +1578,24 @@ fn score_run(
         log_text.as_deref().unwrap_or_default(),
     )?;
     let model = log.start["model"].as_str().unwrap_or_default().to_owned();
+    let agent = Agent::of(&options.model)?;
     // The Codex worker writes only metering data in this instance's scratch folder.
-    let codex = model.starts_with("Codex ");
-    let sessions = session_stats(&run.data.join("agent-scratch"));
+    // The Claude CLI of GLM logs its sessions under the instance's own home.
+    let sessions = session_stats(&match agent {
+        Agent::Codex => run.data.join("agent-scratch"),
+        Agent::Glm => crate::logs_dir_under(run.home, run.data),
+    });
     let session_model = sessions
         .iter()
         .find(|stat| !stat.model.is_empty())
         .map_or(String::new(), |stat| stat.model.clone());
-    let model_verified =
-        log.opened.len() == log.explored && verified_codex(&model, log.explored, &sessions);
+    let model_verified = match agent {
+        Agent::Codex => {
+            log.opened.len() == log.explored
+                && verified_codex(&options.model, &model, log.explored, &sessions)
+        }
+        Agent::Glm => is_glm(&model, &session_model),
+    };
     let of_end = |name: &str| {
         log.end
             .as_ref()
@@ -1625,7 +1645,7 @@ fn score_run(
             model: model.clone(),
             session_model: session_model.clone(),
             model_verified,
-            effort: codex.then_some(CODEX_EFFORT),
+            effort: (agent == Agent::Codex).then_some(CODEX_EFFORT),
             expected,
             found,
             missed: missed.clone(),
@@ -1768,8 +1788,38 @@ fn score_run(
     Ok(())
 }
 
-pub const CODEX_MODEL: &str = "gpt-6.3-astra";
 pub const CODEX_EFFORT: &str = "low";
+
+/// The agent of a run's workers, picked from the model's name the way the app's test
+/// hook picks it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Agent {
+    /// GLM through the Claude CLI.
+    Glm,
+    /// Codex through the bench's adapter, `codex.mjs`.
+    Codex,
+}
+
+impl Agent {
+    pub fn of(model: &str) -> Result<Self, String> {
+        if model.starts_with("glm") {
+            Ok(Self::Glm)
+        } else if model.starts_with("gpt-") || model.starts_with("codex") {
+            Ok(Self::Codex)
+        } else {
+            Err(format!(
+                "{USAGE_API}: --model or REVER_TEST_SCAN_MODEL names the workers' model: \
+                 glm... for GLM, gpt-... or codex... for Codex (got {model:?})"
+            ))
+        }
+    }
+}
+
+/// Whether the scan's log names the GLM agent and a `glm` model answered. A scan
+/// without model workers names no agent and is not on GLM either.
+fn is_glm(model: &str, session_model: &str) -> bool {
+    model.starts_with("Glm") && session_model.starts_with("glm")
+}
 
 /// The Codex home of a run: a folder made for the bench under `~/.rever-e2e` of
 /// `home`, never the user's own `~/.codex`, with no MCP server in its config. Only
@@ -1808,12 +1858,20 @@ pub fn bench_codex_home(
     }
 }
 
-fn verified_codex(model: &str, workers: usize, sessions: &[logs::SessionStat]) -> bool {
-    model.strip_prefix("Codex ") == Some(CODEX_MODEL)
+/// Whether the scan's log names Codex on `expected` and every worker's session
+/// answered on it, with tokens both ways.
+fn verified_codex(
+    expected: &str,
+    model: &str,
+    workers: usize,
+    sessions: &[logs::SessionStat],
+) -> bool {
+    !expected.is_empty()
+        && model.strip_prefix("Codex ") == Some(expected)
         && workers > 0
         && sessions.len() == workers
         && sessions.iter().all(|s| {
-            s.model == CODEX_MODEL
+            s.model == expected
                 && s.turns > 0
                 && s.output_tokens > 0
                 && (s.fresh_input_tokens > 0 || s.cache_read_tokens > 0)
@@ -1830,11 +1888,7 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", options.truth.display()))?;
     let truth = crate::truth::api_load(&text)?;
     crate::truth::api_check(&truth)?;
-    if std::env::var("REVER_TEST_SCAN_MODEL").as_deref() != Ok(CODEX_MODEL) {
-        return Err(format!(
-            "API scans require REVER_TEST_SCAN_MODEL={CODEX_MODEL}"
-        ));
-    }
+    let agent = Agent::of(&options.model)?;
     let site = site_name(&options.truth);
     crate::truth::api_origin(&site, &truth.url)?;
     let e2e = e2e_root();
@@ -1868,7 +1922,14 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
         options.app.clone()
     };
     let launched = SystemTime::now();
-    let mut app = App::start(&binary, root, &truth.url, &data, &home)?;
+    let mut app = App::start(
+        &binary,
+        root,
+        &truth.url,
+        &data,
+        &home,
+        (agent, &options.model),
+    )?;
     let hidden = hide_window(app.id());
     if let Err(error) = server.running() {
         app.stop();
@@ -2508,6 +2569,21 @@ mod tests {
     }
 
     #[test]
+    fn the_model_flag_names_the_workers_model() {
+        let root = Path::new("/repo");
+        let parsed = api_options(
+            &[
+                "shop".to_owned(),
+                "--model".to_owned(),
+                " gpt-7 ".to_owned(),
+            ],
+            root,
+        )
+        .expect("options");
+        assert_eq!(parsed.model, "gpt-7");
+    }
+
+    #[test]
     fn api_options_name_the_copy_and_default_to_twenty_pages_with_explore() {
         let scratch = Scratch::new("options");
         let root = scratch.0.clone();
@@ -2660,6 +2736,27 @@ mod tests {
     }
 
     #[test]
+    fn the_model_picks_the_agent_and_other_names_are_refused() {
+        assert_eq!(Agent::of("glm-5.4[1m]"), Ok(Agent::Glm));
+        assert_eq!(Agent::of("glm"), Ok(Agent::Glm));
+        assert_eq!(Agent::of("gpt-6.3-astra"), Ok(Agent::Codex));
+        assert_eq!(Agent::of("gpt-7"), Ok(Agent::Codex));
+        assert_eq!(Agent::of("codex-mini"), Ok(Agent::Codex));
+        for other in ["", "claude-opus-5-5", "gpt5", "o3"] {
+            assert!(Agent::of(other).is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_run_counts_as_glm_only_when_the_log_and_the_sessions_say_so() {
+        assert!(is_glm("Glm glm-5.4[1m]", "glm-5.4"));
+        assert!(!is_glm("Glm glm-5.4[1m]", "claude-opus-5-5"));
+        assert!(!is_glm("ClaudeCode default", "glm-5.4"));
+        assert!(!is_glm("Codex gpt-6.3-astra", "gpt-6.3-astra"));
+        assert!(!is_glm("none", ""));
+    }
+
+    #[test]
     fn codex_requires_a_matching_response_for_every_worker() {
         let model = "Codex gpt-6.3-astra";
         let stat = logs::SessionStat {
@@ -2670,13 +2767,19 @@ mod tests {
             ..Default::default()
         };
         let sessions = std::slice::from_ref(&stat);
-        assert!(verified_codex(model, 1, sessions));
-        assert!(!verified_codex(model, 2, sessions));
-        assert!(!verified_codex(model, 0, &[]));
-        assert!(!verified_codex("ClaudeCode gpt-6.3-astra", 1, sessions));
-        assert!(!verified_codex("Codex gpt-other", 1, sessions));
-        assert!(!verified_codex(model, 1, &[logs::SessionStat::default()]));
-        assert!(!verified_codex(
+        let codex = |model: &str, workers, sessions: &[logs::SessionStat]| {
+            verified_codex("gpt-6.3-astra", model, workers, sessions)
+        };
+        // The expected model is the run's own, not one fixed name.
+        assert!(!verified_codex("gpt-7", model, 1, sessions));
+        assert!(!verified_codex("", "Codex ", 1, &[]));
+        assert!(codex(model, 1, sessions));
+        assert!(!codex(model, 2, sessions));
+        assert!(!codex(model, 0, &[]));
+        assert!(!codex("ClaudeCode gpt-6.3-astra", 1, sessions));
+        assert!(!codex("Codex gpt-other", 1, sessions));
+        assert!(!codex(model, 1, &[logs::SessionStat::default()]));
+        assert!(!codex(
             model,
             1,
             &[logs::SessionStat {
@@ -2684,7 +2787,7 @@ mod tests {
                 ..stat.clone()
             }]
         ));
-        assert!(!verified_codex(
+        assert!(!codex(
             model,
             2,
             &[
