@@ -53,6 +53,36 @@ fn progress(actions: u8, cap: u8, color: gpui::Rgba, width: f32) -> gpui::Div {
         )
 }
 
+/// A rail picture as a frame to draw.
+#[cfg(target_os = "macos")]
+fn thumb_frame(thumb: &crate::app::Thumb) -> PageFrame {
+    PageFrame::Surface(thumb.clone())
+}
+#[cfg(not(target_os = "macos"))]
+fn thumb_frame(thumb: &crate::app::Thumb) -> PageFrame {
+    match *thumb {}
+}
+
+/// A page's frame drawn as it is, fit to its shape (`width`, `height`) in the box.
+fn picture(frame: Option<PageFrame>, shape: (u32, u32)) -> gpui::Canvas<()> {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let area = fit_inside(bounds, shape.0, shape.1);
+            match frame {
+                Some(PageFrame::Image(image)) => {
+                    let _ =
+                        window.paint_image(area, area, gpui::Corners::default(), image, 0, false);
+                }
+                #[cfg(target_os = "macos")]
+                Some(PageFrame::Surface(surface)) => window.paint_surface(area, surface),
+                None => {}
+            }
+        },
+    )
+    .size_full()
+}
+
 /// The largest box of the page's shape that fits in `bounds`, centred.
 fn fit_inside(bounds: Bounds<Pixels>, width: u32, height: u32) -> Bounds<Pixels> {
     if width == 0 || height == 0 {
@@ -210,28 +240,7 @@ impl Browser {
             .scan_view_tab()
             .and_then(|id| self.engine.size(id))
             .map_or((0, 0), |size| (size.width, size.height));
-        let live = canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                let area = fit_inside(bounds, shape.0, shape.1);
-                match frame {
-                    Some(PageFrame::Image(image)) => {
-                        let _ = window.paint_image(
-                            area,
-                            area,
-                            gpui::Corners::default(),
-                            image,
-                            0,
-                            false,
-                        );
-                    }
-                    #[cfg(target_os = "macos")]
-                    Some(PageFrame::Surface(surface)) => window.paint_surface(area, surface),
-                    None => {}
-                }
-            },
-        )
-        .size_full();
+        let live = picture(frame, shape);
         let label = match agent {
             Some(agent) if found.is_some() => div()
                 .flex()
@@ -491,11 +500,31 @@ impl Browser {
         let cards = agents.iter().map(|agent| {
             let number = agent.number;
             let color = rgb(agent_color(number));
+            // The shown agent's picture is the view's own frame: no second one is taken.
+            let tab = self.scan_agent_tab(agent.tab);
+            let frame = if shown == Some(number) {
+                self.tabs[self.active].frame.clone()
+            } else {
+                self.scan_thumbs
+                    .iter()
+                    .find(|(id, _)| Some(*id) == tab)
+                    .map(|(_, thumb)| thumb_frame(thumb))
+            };
+            let shape = tab
+                .and_then(|id| self.engine.size(id))
+                .map_or((0, 0), |size| (size.width, size.height));
+            let thumb = div()
+                .w(px(84.0))
+                .h(px(52.0))
+                .flex_none()
+                .rounded(px(3.0))
+                .bg(rgb(CRT_BG))
+                .overflow_hidden()
+                .child(picture(frame, shape));
             div()
                 .id(("scan-agent", number as usize))
                 .flex()
-                .flex_col()
-                .gap(px(4.0))
+                .gap(px(8.0))
                 .p(px(8.0))
                 .rounded(px(5.0))
                 .border_1()
@@ -510,42 +539,51 @@ impl Browser {
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.pick_scan_agent(number, window, cx);
                 }))
+                .child(thumb)
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(px(6.0))
+                        .flex_col()
+                        .gap(px(4.0))
+                        .flex_1()
+                        .min_w_0()
                         .child(
                             div()
-                                .px(px(4.0))
-                                .rounded(px(3.0))
-                                .bg(color)
-                                .text_color(rgb(CRT_BG))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("A{number}")),
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .px(px(4.0))
+                                        .rounded(px(3.0))
+                                        .bg(color)
+                                        .text_color(rgb(CRT_BG))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("A{number}")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(rgb(CRT_FG))
+                                        .child(path_of(&agent.page)),
+                                ),
                         )
                         .child(
                             div()
-                                .flex_1()
                                 .truncate()
-                                .text_color(rgb(CRT_FG))
-                                .child(path_of(&agent.page)),
+                                .text_color(rgb(if agent.working { CRT_FG } else { CRT_DIM }))
+                                .child(match &agent.action {
+                                    Some(action) => format!("❯ {action}"),
+                                    None if agent.working => "❯ Starting".to_owned(),
+                                    None => "Waiting".to_owned(),
+                                }),
+                        )
+                        .children(
+                            agent
+                                .cap
+                                .map(|cap| progress(agent.actions, cap, color, 80.0)),
                         ),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_color(rgb(if agent.working { CRT_FG } else { CRT_DIM }))
-                        .child(match &agent.action {
-                            Some(action) => format!("❯ {action}"),
-                            None if agent.working => "❯ Starting".to_owned(),
-                            None => "Waiting".to_owned(),
-                        }),
-                )
-                .children(
-                    agent
-                        .cap
-                        .map(|cap| progress(agent.actions, cap, color, 160.0)),
                 )
         });
         let chips = scan.tabs.iter().map(|page| {

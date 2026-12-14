@@ -1619,29 +1619,6 @@ impl ScanRun {
             .any(|turn| !turn.done && turn.url.as_deref() == Some(url))
     }
 
-    /// Stop the page worker at `url`, as its deadline would: the scan moves on
-    /// with what the worker already found.
-    pub fn stop_worker(&mut self, url: &str) -> bool {
-        let Some(at) = self
-            .pool
-            .iter()
-            .position(|turn| !turn.done && turn.url.as_deref() == Some(url))
-        else {
-            return false;
-        };
-        let id = self.pool[at].id;
-        self.record(
-            "cut",
-            json!({ "worker": worker_name(id), "reason": "user_stop" }),
-        );
-        let turn = &mut self.pool[at];
-        turn.session = None;
-        turn.failed = Some("The user stopped the worker".to_owned());
-        turn.stopped = true;
-        turn.done = true;
-        true
-    }
-
     /// The app opened the page's tab: its index in `browser_tabs`. `None` when the tab
     /// could not be opened, which drops the page from the scan.
     pub fn tab_opened(&mut self, url: &str, tab: Option<usize>) {
@@ -5485,21 +5462,6 @@ mod tests {
         assert!(run.worker_on("http://a.test/one"));
         assert!(!run.worker_on("http://a.test/two"));
         assert!(!run.worker_on("http://a.test/other"));
-    }
-
-    #[test]
-    fn stop_worker_ends_only_that_url_worker_and_records_reason() {
-        let mut run = run_with_workers(&["http://a.test/one", "http://a.test/two"]);
-        assert!(run.stop_worker("http://a.test/one"));
-        assert!(run.pool[0].done);
-        assert_eq!(
-            run.pool[0].failed.as_deref(),
-            Some("The user stopped the worker")
-        );
-        assert!(!run.pool[1].done);
-        // 이미 끝난 워커와 없는 주소는 건드리지 않는다.
-        assert!(!run.stop_worker("http://a.test/one"));
-        assert!(!run.stop_worker("http://a.test/other"));
     }
 
     #[test]
