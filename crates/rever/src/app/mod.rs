@@ -886,6 +886,16 @@ impl ChatFold {
         open
     }
 
+    /// A chat question waits for the user: a panel the scan folded opens and stays
+    /// open, so the question is not refused unseen. Whether to open it now.
+    fn ask(&mut self, collapsed: bool) -> bool {
+        let open = *self == ChatFold::Folded && collapsed;
+        if open {
+            *self = ChatFold::KeptOpen;
+        }
+        open
+    }
+
     /// The user folded or opened the panel (`collapsed` is its state now).
     fn user_toggled(&mut self, collapsed: bool) {
         if *self == ChatFold::Folded && !collapsed {
@@ -2699,9 +2709,19 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let before = self.shown_page();
         self.scan_view_agent = Some(number);
         let shown = self.shown_page();
         drop_thumbs(&mut self.scan_thumbs, |id| id == shown);
+        // The agent shown until now gets its rail picture at once, not when its page
+        // paints again.
+        if before != shown
+            && self.scan_slot_ids.values().any(|id| *id == before)
+            && let Some(frame) = self.thumb_of(before)
+        {
+            self.scan_thumbs.retain(|(id, _)| *id != before);
+            self.scan_thumbs.push((before, frame));
+        }
         self.update_painting();
         self.capture(window);
         cx.notify();
@@ -3448,6 +3468,11 @@ impl Browser {
     fn drop_tab(&mut self, index: usize, window: &mut Window) {
         let tab = self.tabs.remove(index);
         drop_thumbs(&mut self.scan_thumbs, |id| id == tab.id);
+        // Closing the Scan tab leaves its view: a panel it folded opens again now, not
+        // when the scan has written its report.
+        if tab.kind == TabKind::Scan && self.chat_fold.leave(self.chat_collapsed, false) {
+            self.set_chat_folded(false);
+        }
         // The scan stops and writes what it found; the wake brings its pump.
         if stop_scan_with(&tab, self.scan.as_mut()) {
             let _ = self.wake.unbounded_send(());
@@ -5444,6 +5469,22 @@ mod tests {
             (left, again, ended, fold),
             (false, false, false, ChatFold::Untouched)
         );
+    }
+
+    #[test]
+    fn a_chat_question_opens_a_chat_the_scan_folded_and_keeps_it_open() {
+        let mut fold = ChatFold::default();
+        fold.enter(false);
+        let opened = fold.ask(true);
+        let left = fold.leave(false, false);
+        assert_eq!((opened, left, fold), (true, false, ChatFold::KeptOpen));
+    }
+
+    #[test]
+    fn a_chat_question_leaves_a_chat_the_user_folded_alone() {
+        let mut fold = ChatFold::default();
+        fold.enter(true);
+        assert_eq!((fold.ask(true), fold), (false, ChatFold::Untouched));
     }
 
     #[test]

@@ -247,6 +247,9 @@ impl Browser {
                     self.permission_prompt.update(cx, |_, cx| cx.notify());
                     // Unanswered for a minute, it is refused: the agent is not left hanging.
                     if let Some(id) = waiting {
+                        if self.chat_fold.ask(self.chat_collapsed) {
+                            self.set_chat_folded(false);
+                        }
                         cx.spawn(async move |this, cx| {
                             let wait = Duration::from_millis(ACP_PERMISSION_TIMEOUT_MS);
                             cx.background_executor().timer(wait).await;
