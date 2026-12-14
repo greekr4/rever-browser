@@ -786,6 +786,8 @@ pub struct ScanRun {
     started_templates: std::collections::HashSet<String>,
     /// Pages started so far, per template key.
     started_count: std::collections::HashMap<String, usize>,
+    /// Pages where an explore worker finished with at least one action.
+    explored_details: std::collections::HashSet<String>,
     /// Slots whose links the app is reading. Such a slot keeps its page until then.
     collecting: std::collections::HashSet<usize>,
     /// Pages an exploring scan queued so far. It stops at `pages`.
@@ -868,6 +870,7 @@ impl ScanRun {
             awaiting_tab: std::collections::HashSet::new(),
             started_templates: std::collections::HashSet::new(),
             started_count: std::collections::HashMap::new(),
+            explored_details: Default::default(),
             collecting: std::collections::HashSet::new(),
             explore_queued: 0,
             passed: Vec::new(),
@@ -1111,10 +1114,86 @@ impl ScanRun {
         }
     }
 
+    /// A numeric suffix can be part of a screen name. Treat it as a record id
+    /// only after two explored siblings fetched their ids from the same collection.
+    fn fold_observed_details(&mut self, captured: &[CapturedRequest]) {
+        // In a code like ABC-123 the letters can name a category of its own, so a
+        // page folds only with explored pages of the same letters.
+        fn code_prefix(id: &str) -> Option<&str> {
+            let prefix = id.trim_end_matches(|c: char| c.is_ascii_digit());
+            (!prefix.is_empty() && prefix != id).then_some(prefix)
+        }
+
+        if self.explored_details.len() < PAGES_PER_TEMPLATE {
+            return;
+        }
+        let Ok(target) = url::Url::parse(&self.target) else {
+            return;
+        };
+        let mut collections = std::collections::HashMap::<_, std::collections::HashSet<_>>::new();
+        for request in captured {
+            if request.method != "GET"
+                || !matches!(request.status, Some(200..=299))
+                || !matches!(request.resource_type.as_str(), "XHR" | "Fetch")
+            {
+                continue;
+            }
+            if let Ok(url) = url::Url::parse(&request.url)
+                && url.origin() == target.origin()
+                && let Some((base, id)) = url.path().rsplit_once('/')
+                && id.ends_with(|c: char| c.is_ascii_digit())
+            {
+                collections
+                    .entry(base.to_owned())
+                    .or_default()
+                    .insert(id.to_owned());
+            }
+        }
+        let mut folded = Vec::new();
+        for job in &self.queue {
+            let Ok(page) = url::Url::parse(&job.url) else {
+                continue;
+            };
+            let Some((parent, id)) = page.path().rsplit_once('/') else {
+                continue;
+            };
+            let Some(prefix) = code_prefix(id) else {
+                continue;
+            };
+            if parent.is_empty()
+                || page.origin() != target.origin()
+                || page.query().is_some()
+                || page.fragment().is_some()
+                || self.tab_of.contains_key(&job.url)
+                || self.awaiting_tab.contains(&job.url)
+                || self.loading.values().any(|url| url == &job.url)
+            {
+                continue;
+            }
+            for ids in collections.values() {
+                let started = ids
+                    .iter()
+                    .filter(|other| {
+                        code_prefix(other) == Some(prefix)
+                            && self.explored_details.contains(&format!("{parent}/{other}"))
+                    })
+                    .count();
+                if started >= PAGES_PER_TEMPLATE {
+                    folded.push((job.url.clone(), format!("code:{parent}/{prefix}*"), started));
+                    break;
+                }
+            }
+        }
+        if !folded.is_empty() {
+            self.fold(folded);
+        }
+    }
+
     /// Load the next waiting page into each scan tab no worker needs. A tab is
     /// needed while a page in the pool or the queue is on it, while it loads and
     /// while its links are read.
-    fn fill_slots(&mut self) {
+    fn fill_slots(&mut self, captured: &[CapturedRequest]) {
+        let mut checked = false;
         for slot in self.slots.clone() {
             let on_slot = |url: &String| self.tab_of.get(url) == Some(&slot);
             let busy = self.loading.contains_key(&slot)
@@ -1126,6 +1205,10 @@ impl ScanRun {
                     .any(|turn| turn.url.as_ref().is_some_and(&on_slot));
             if busy {
                 continue;
+            }
+            if !checked && !self.queue.is_empty() {
+                self.fold_observed_details(captured);
+                checked = true;
             }
             let on_a_tab: Vec<String> = self.tab_of.keys().cloned().collect();
             let loading: Vec<String> = self.loading.values().cloned().collect();
@@ -1995,7 +2078,7 @@ impl ScanRun {
             Phase::Workers if self.purpose == ScanPurpose::ApiScan => {
                 self.pump_pool(spawn, captured);
                 if self.explore {
-                    self.fill_slots();
+                    self.fill_slots(captured);
                     actions.append(&mut self.explore_actions);
                 }
                 let calls = self.endpoints.sorted().iter().map(|ep| ep.count).sum();
@@ -2144,6 +2227,9 @@ impl ScanRun {
                     TabStatus::Failed
                 };
                 self.mark_tile(url, status, turn.outcome.finding_adds);
+                if self.explore && failed.is_none() && turn.actions > 0 {
+                    self.explored_details.insert(path_of(url));
+                }
                 if self.explore
                     && again.is_none()
                     && let Some(&tab) = self.tab_of.get(url)
@@ -2257,7 +2343,13 @@ impl ScanRun {
             } else if self.explore {
                 let site = scope_key(&self.target).unwrap_or_default();
                 (
-                    explore_prompt(tab.unwrap_or_default(), url, &site, self.explore_tools()),
+                    explore_prompt(
+                        tab.unwrap_or_default(),
+                        url,
+                        &site,
+                        self.explore_tools(),
+                        url == &self.target,
+                    ),
                     Some(short_tag(url)),
                 )
             } else {
@@ -2966,6 +3058,107 @@ mod tests {
             response_proxy: false,
             initiator: None,
         }
+    }
+
+    #[test]
+    fn uppercase_codes_fold_only_within_their_own_letters() {
+        let root = "https://example.test/";
+        let mut scan = ScanRun::api_scan(root, 10);
+        scan.set_explore(true, true);
+        for code in ["ABC-1", "DEF-2"] {
+            scan.explored_details.insert(format!("/items/{code}"));
+        }
+        for id in ["ABC-3", "XYZ-3", "tab-3", "V3", "3"] {
+            scan.queue_page(format!("{root}items/{id}"));
+        }
+        let mut calls = vec![
+            api_call("a", "GET", "https://example.test/data/ABC-1", Some(200)),
+            api_call("b", "GET", "https://example.test/data/DEF-2", Some(200)),
+        ];
+        // One explored page of ABC and one of DEF fold nothing.
+        scan.fold_observed_details(&calls);
+        assert_eq!(scan.queue.len(), 5);
+        scan.explored_details.insert("/items/ABC-2".to_owned());
+        calls.push(api_call(
+            "c",
+            "GET",
+            "https://example.test/data/ABC-2",
+            Some(200),
+        ));
+        scan.fold_observed_details(&calls);
+        assert_eq!(scan.queue.len(), 4);
+        assert!(scan.queue.iter().all(|job| !job.url.ends_with("/ABC-3")));
+    }
+
+    #[test]
+    fn a_page_on_a_tab_or_loading_is_never_folded() {
+        let root = "https://example.test/";
+        let mut scan = ScanRun::api_scan(root, 10);
+        scan.set_explore(true, true);
+        let page = |id: &str| format!("{root}items/{id}");
+        for id in ["ref-1", "ref-2"] {
+            scan.explored_details.insert(format!("/items/{id}"));
+        }
+        for id in ["ref-3", "ref-4", "ref-5", "ref-6"] {
+            scan.queue_page(page(id));
+        }
+        scan.tab_of.insert(page("ref-3"), 0);
+        scan.awaiting_tab.insert(page("ref-4"));
+        scan.loading.insert(1, page("ref-5"));
+        scan.fold_observed_details(&[
+            api_call("a", "GET", "https://example.test/data/ref-1", Some(200)),
+            api_call("b", "GET", "https://example.test/data/ref-2", Some(200)),
+        ]);
+        let left: Vec<_> = scan.queue.iter().map(|job| job.url.clone()).collect();
+        assert_eq!(left, [page("ref-3"), page("ref-4"), page("ref-5")]);
+    }
+
+    #[test]
+    fn coded_siblings_need_matching_data_calls_from_two_explored_pages() {
+        let root = "https://example.test/";
+        let mut scan = ScanRun::api_scan(root, 10);
+        scan.set_explore(true, true);
+        assert!(scan.explore);
+        let page = |id: &str| format!("{root}items/{id}");
+        for id in ["ref-11", "ref-12", "ref-13", "other-14", "details"] {
+            scan.queue_page(page(id));
+        }
+        for id in ["ref-11", "ref-12"] {
+            scan.start_page(&page(id));
+            scan.queue.pop_front();
+        }
+        let first = api_call("a", "GET", "https://example.test/data/ref-11", Some(200));
+        let second = api_call("b", "GET", "https://example.test/data/ref-12", Some(200));
+        // A tab can load and then be skipped when another worker claims it.
+        scan.fold_observed_details(&[first.clone(), second.clone()]);
+        assert_eq!(scan.queue.len(), 3);
+        for id in ["ref-11", "ref-12"] {
+            let mut turn = turn_with(None, Instant::now());
+            turn.url = Some(page(id));
+            turn.actions = 1;
+            turn.done = true;
+            scan.pool.push(turn);
+        }
+        scan.reap_pool();
+        for other in [
+            first.clone(),
+            api_call("c", "GET", "https://other.test/data/ref-12", Some(200)),
+            api_call("d", "GET", "https://example.test/b/ref-12", Some(200)),
+            CapturedRequest {
+                status: Some(404),
+                ..second.clone()
+            },
+            CapturedRequest {
+                resource_type: "Document".into(),
+                ..second.clone()
+            },
+        ] {
+            scan.fold_observed_details(&[first.clone(), other]);
+            assert!(scan.queue.iter().any(|job| job.url == page("ref-13")));
+        }
+        scan.fold_observed_details(&[first, second]);
+        assert_eq!(scan.queue.len(), 2);
+        assert!(scan.queue.iter().all(|job| job.url != page("ref-13")));
     }
 
     #[test]
@@ -6121,19 +6314,37 @@ mod api_scan_tests {
             assert_eq!(asked.len(), 1);
             assert!(asked[0].starts_with("탭 0 이 이 페이지다(URL http://127.0.0.1:8099/)"));
             assert!(asked[0].contains("DONE <"));
+            assert!(asked[0].contains("첫 화면의 검색"));
+            assert!(!asked[0].contains("공통 메뉴만 남았으면"));
             assert!(!asked[0].contains("finding_add 로 기록"));
         }
 
         #[test]
         fn the_explore_prompt_says_to_pass_over_what_another_worker_pressed() {
-            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS);
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
             assert!(prompt.contains("(worker N pressed"), "{prompt}");
             assert!(prompt.contains("Skipped:"), "{prompt}");
         }
 
         #[test]
+        fn the_explore_prompt_prioritizes_controls_unique_to_the_page() {
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
+            assert!(prompt.contains("이 페이지에만 있는 동작을 먼저"));
+            assert!(prompt.contains("공통 메뉴"));
+            assert!(prompt.contains("다른 워커"));
+        }
+
+        #[test]
+        fn the_explore_prompt_checks_pagination_before_repeating_rows() {
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
+            assert!(prompt.contains("목록과 검색 결과"), "{prompt}");
+            assert!(prompt.contains("다음 페이지"), "{prompt}");
+            assert!(prompt.contains("반복만 남으면"), "{prompt}");
+        }
+
+        #[test]
         fn the_explore_prompt_lets_a_worker_press_what_was_pressed_on_another_page() {
-            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS);
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
             let line = prompt
                 .lines()
                 .find(|line| line.contains("누르지 말고"))
