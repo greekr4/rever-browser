@@ -390,6 +390,38 @@ pub struct ScanLine {
     pub at: u32,
     /// The tab (or worker) the line came from, shown as `[N]`.
     pub tab: Option<String>,
+    /// The agent whose worker wrote the line ([`ScanAgent::number`]).
+    pub agent: Option<u32>,
+}
+
+/// What the scan keeps of one agent's tab between its workers.
+#[derive(Debug)]
+struct AgentTab {
+    number: u32,
+    tab: usize,
+    page: String,
+    actions: u8,
+    action: Option<String>,
+}
+
+/// One scan tab an agent works in, as the scan view shows it.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the scan view reads it"))]
+pub struct ScanAgent {
+    /// A1, A2 and on: given when the tab joined the scan and never given again.
+    pub number: u32,
+    /// The tab's index in `browser_tabs`.
+    pub tab: usize,
+    /// The page the tab was given last.
+    pub page: String,
+    /// A worker runs in the tab now.
+    pub working: bool,
+    /// Page actions the tab's worker took.
+    pub actions: u8,
+    /// The most page actions one worker may take: exploring scans only.
+    pub cap: Option<u8>,
+    /// The last thing a worker did in the tab, as the log says it.
+    pub action: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -816,6 +848,10 @@ pub struct ScanRun {
     links_set: bool,
     /// The reads of the target's links before the pages are known.
     start_reads: Option<StartReads>,
+    /// The scan's tabs as agents, in the order they joined ([`ScanRun::agents`]).
+    agent_tabs: Vec<AgentTab>,
+    /// The number the last agent was given.
+    last_agent: u32,
     /// When an exploring scan opened the tabs of its first workers: the pool waits
     /// for them, up to [`SCAN_LINKS_WAIT`].
     start_together: Option<Instant>,
@@ -926,6 +962,8 @@ impl ScanRun {
             links_asked: false,
             links_set: false,
             start_reads: None,
+            agent_tabs: Vec::new(),
+            last_agent: 0,
             start_together: None,
             quiet: None,
             explore: false,
@@ -1106,6 +1144,62 @@ impl ScanRun {
         }
         self.start_reads.as_ref().filter(|reads| !reads.loaded)?;
         self.tab_of.get(&self.target).copied()
+    }
+
+    /// The scan's agents in the order their tabs joined it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the scan view reads it"))]
+    pub fn agents(&self) -> Vec<ScanAgent> {
+        self.agent_tabs
+            .iter()
+            .map(|agent| ScanAgent {
+                number: agent.number,
+                tab: agent.tab,
+                page: agent.page.clone(),
+                working: self
+                    .pool
+                    .iter()
+                    .any(|turn| !turn.done && self.tab_of_turn(turn) == Some(agent.tab)),
+                actions: agent.actions,
+                cap: self.explore.then_some(EXPLORE_ACTION_CAP),
+                action: agent.action.clone(),
+            })
+            .collect()
+    }
+
+    /// The most pages the scan takes.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the scan view reads it"))]
+    pub fn pages(&self) -> u32 {
+        self.pages
+    }
+
+    /// The tab `turn` works in, when it has one.
+    fn tab_of_turn(&self, turn: &Turn) -> Option<usize> {
+        self.tab_of.get(turn.url.as_deref()?).copied()
+    }
+
+    /// The agent of the tab `turn` works in.
+    fn agent_of_turn(&mut self, turn: &Turn) -> Option<&mut AgentTab> {
+        let tab = self.tab_of_turn(turn)?;
+        self.agent_tabs.iter_mut().find(|agent| agent.tab == tab)
+    }
+
+    /// The tab `tab` was given `url`: a tab new to the scan becomes the next agent,
+    /// and a tab that had a page before keeps its agent.
+    fn place_agent(&mut self, tab: usize, url: &str) {
+        if let Some(agent) = self.agent_tabs.iter_mut().find(|agent| agent.tab == tab) {
+            agent.page = url.to_owned();
+            agent.actions = 0;
+            agent.action = None;
+            return;
+        }
+        self.last_agent += 1;
+        self.agent_tabs.push(AgentTab {
+            number: self.last_agent,
+            tab,
+            page: url.to_owned(),
+            actions: 0,
+            action: None,
+        });
     }
 
     /// Whether the scan drives its tab at `slot` even with no worker on it: the
@@ -1521,6 +1615,7 @@ impl ScanRun {
             Some(tab) => {
                 self.tab_of.insert(url.to_owned(), tab);
                 self.loading.remove(&tab);
+                self.place_agent(tab, url);
                 if self.phase == Phase::ApiDiscover && url == self.target {
                     self.start_reads = Some(StartReads::new(Instant::now()));
                 }
@@ -1570,6 +1665,7 @@ impl ScanRun {
             .map(|(&slot, _)| slot)
             .collect();
         self.loading.retain(|_, loading| loading != url);
+        self.agent_tabs.retain(|agent| !lost.contains(&agent.tab));
         let before = self.slots.len();
         self.slots.retain(|slot| !lost.contains(slot));
         self.retired_slots += before - self.slots.len();
@@ -1757,16 +1853,26 @@ impl ScanRun {
     }
 
     fn log(&mut self, kind: LineKind, text: impl Into<String>, tab: Option<String>) {
-        let text = text.into();
+        self.log_line(kind, text.into(), tab, None);
+    }
+
+    /// A line `turn` wrote: tagged with its page and its agent.
+    fn turn_log(&mut self, turn: &Turn, kind: LineKind, text: impl Into<String>) {
+        let agent = self.agent_of_turn(turn).map(|agent| agent.number);
+        self.log_line(kind, text.into(), turn.label.clone(), agent);
+    }
+
+    fn log_line(&mut self, kind: LineKind, text: String, tab: Option<String>, agent: Option<u32>) {
         self.record(
             "log",
-            json!({ "kind": format!("{kind:?}").to_lowercase(), "text": text, "tab": tab }),
+            json!({ "kind": format!("{kind:?}").to_lowercase(), "text": text, "tab": tab, "agent": agent }),
         );
         self.log.push(ScanLine {
             kind,
             text,
             at: self.elapsed_secs(),
             tab,
+            agent,
         });
         if self.log.len() > LOG_CAP {
             let cut = self.log.len() - LOG_CAP;
@@ -1826,7 +1932,10 @@ impl ScanRun {
                             "args": args.as_ref().map(run_log::scrub_args),
                         }));
                     }
-                    self.log(LineKind::Tool, text, turn.label.clone());
+                    if let Some(agent) = self.agent_of_turn(turn) {
+                        agent.action = Some(text.clone());
+                    }
+                    self.turn_log(turn, LineKind::Tool, text);
                     // The command only *asks* to record a finding; it is tallied
                     // and shown as a finding when its result confirms the store
                     // saved it (see the ToolResult arm). Counting the firing is
@@ -1848,10 +1957,10 @@ impl ScanRun {
                             continue;
                         }
                         if !std::mem::replace(&mut self.uncounted_noted, true) {
-                            self.log(
+                            self.turn_log(
+                                turn,
                                 LineKind::Phase,
                                 "No token count from the model. The token caps cannot see this lab scan",
-                                turn.label.clone(),
                             );
                         }
                     }
@@ -1865,10 +1974,10 @@ impl ScanRun {
                             tool.starts_with("browser_") && named_tab(args.as_ref()).as_ref() != own
                         });
                         if stray {
-                            self.log(
+                            self.turn_log(
+                                turn,
                                 LineKind::Phase,
                                 "A worker named a tab that is not its own. It stopped",
-                                turn.label.clone(),
                             );
                             self.cut_turn(turn, "wrong_tab");
                             continue;
@@ -1880,6 +1989,10 @@ impl ScanRun {
                             .filter(|(tool, _)| EXPLORE_ACTIONS.contains(&tool.as_str()))
                             .count();
                         turn.actions = turn.actions.saturating_add(acts as u8);
+                        let actions = turn.actions;
+                        if let Some(agent) = self.agent_of_turn(turn) {
+                            agent.actions = actions;
+                        }
                     }
                     if let Some((_, args)) = calls.iter().find(|(tool, _)| tool == "finding_add") {
                         turn.outcome.pending_finding =
@@ -1900,7 +2013,7 @@ impl ScanRun {
                     {
                         turn.outcome.finding_adds += 1;
                         if !title.is_empty() {
-                            self.log(LineKind::Finding, title, turn.label.clone());
+                            self.turn_log(turn, LineKind::Finding, title);
                         }
                     }
                     if self.explore && !turn.done {
@@ -2032,7 +2145,7 @@ impl ScanRun {
         } else {
             return;
         };
-        self.log(LineKind::Phase, why, turn.label.clone());
+        self.turn_log(turn, LineKind::Phase, why);
         self.cut_turn(turn, reason);
     }
 
@@ -2345,24 +2458,24 @@ impl ScanRun {
             if let Some(error) = &failed {
                 if turn.stopped {
                     // The scan's own time cap, or the user's stop: said, not counted.
-                    self.log(LineKind::Error, error.clone(), label.clone());
+                    self.turn_log(&turn, LineKind::Error, error.clone());
                 } else {
                     self.warnings += 1;
                     self.trace(format!("warning worker {named}: {error}"));
                     match &again {
                         Some(job) => {
                             self.slow_down(error);
-                            self.log(
+                            self.turn_log(
+                                &turn,
                                 LineKind::Phase,
                                 format!("Worker interrupted, restarting ({named})"),
-                                label.clone(),
                             );
                             self.queue.push_back(Job {
                                 attempts: job.attempts + 1,
                                 ..job.clone()
                             });
                         }
-                        None => self.log(LineKind::Error, error.clone(), label.clone()),
+                        None => self.turn_log(&turn, LineKind::Error, error.clone()),
                     }
                 }
             }
@@ -7638,6 +7751,116 @@ mod api_scan_tests {
                 .find(|event| event["event"] == "scan_start")
                 .expect("a scan_start event");
             assert_eq!(start["budget"].get("memory_mb"), None);
+        }
+
+        fn numbers(scan: &ScanRun) -> Vec<(u32, usize)> {
+            scan.agents()
+                .iter()
+                .map(|agent| (agent.number, agent.tab))
+                .collect()
+        }
+
+        #[test]
+        fn agents_are_numbered_in_the_order_their_tabs_joined() {
+            let mut scan = sharing(8);
+            scan.set_links(&links(&[named("orders"), named("users")]));
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(&named("users"), Some(2));
+            scan.tab_opened(&named("orders"), Some(1));
+            let pages: Vec<String> = scan.agents().into_iter().map(|agent| agent.page).collect();
+            assert_eq!(
+                (numbers(&scan), pages),
+                (
+                    vec![(1, 0), (2, 2), (3, 1)],
+                    vec![LAB.to_owned(), named("users"), named("orders")]
+                )
+            );
+        }
+
+        #[test]
+        fn a_tab_that_loads_its_next_page_keeps_its_agent() {
+            let mut scan = sharing(8);
+            scan.loading.insert(0, named("orders"));
+            scan.tab_opened(&named("orders"), Some(0));
+            let agents = scan.agents();
+            assert_eq!(
+                (numbers(&scan), agents[0].page.as_str()),
+                (vec![(1, 0)], named("orders").as_str())
+            );
+        }
+
+        #[test]
+        fn the_number_of_a_lost_tab_is_never_given_again() {
+            let mut scan = sharing(8);
+            scan.tab_opened(&named("orders"), Some(1));
+            scan.loading.insert(1, named("users"));
+            scan.tab_lost(&named("users"));
+            scan.tab_opened(&named("billing"), Some(1));
+            assert_eq!(numbers(&scan), [(1, 0), (3, 1)]);
+        }
+
+        #[test]
+        fn a_worker_call_gives_its_agent_the_action_and_the_count() {
+            let mut scan = sharing(8);
+            let mut turn = live_turn(LAB);
+            scan.apply_events(&mut turn, action("browser_click", LAB));
+            scan.pool.push(turn);
+            let agent = scan.agents().remove(0);
+            assert_eq!(
+                (
+                    agent.working,
+                    agent.actions,
+                    agent.cap,
+                    agent.action.is_some_and(|text| !text.is_empty())
+                ),
+                (true, 1, Some(EXPLORE_ACTION_CAP), true)
+            );
+        }
+
+        #[test]
+        fn an_agent_keeps_its_last_action_after_its_worker_ended() {
+            let mut scan = sharing(8);
+            let mut turn = live_turn(LAB);
+            scan.apply_events(&mut turn, action("browser_click", LAB));
+            turn.done = true;
+            scan.pool.push(turn);
+            let agent = scan.agents().remove(0);
+            assert_eq!((agent.working, agent.action.is_some()), (false, true));
+        }
+
+        #[test]
+        fn a_worker_log_line_names_its_agent() {
+            let mut scan = sharing(8);
+            scan.tab_opened(&named("orders"), Some(1));
+            let mut turn = live_turn(&named("orders"));
+            scan.apply_events(&mut turn, action("browser_click", &named("orders")));
+            let tagged: Vec<Option<u32>> = scan
+                .log
+                .iter()
+                .filter(|line| line.kind == LineKind::Tool)
+                .map(|line| line.agent)
+                .collect();
+            assert_eq!(tagged, [Some(2)]);
+        }
+
+        #[test]
+        fn a_scan_line_without_a_worker_names_no_agent() {
+            let scan = sharing(8);
+            assert!(scan.log.iter().all(|line| line.agent.is_none()));
+        }
+
+        #[test]
+        fn the_page_budget_is_readable() {
+            assert_eq!(sharing(8).pages(), 8);
+        }
+
+        #[test]
+        fn a_red_team_page_tab_is_an_agent_without_an_action_cap() {
+            let mut scan = ScanRun::new(LAB, 3, "probe");
+            scan.tab_opened(&named("orders"), Some(4));
+            let agent = scan.agents().remove(0);
+            assert_eq!((agent.number, agent.tab, agent.cap), (1, 4, None));
         }
     }
 }
