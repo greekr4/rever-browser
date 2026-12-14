@@ -240,6 +240,7 @@ impl KeptSignIn {
 
     /// Keeps what the site set in `reply` to a request for `url`: a cookie it set,
     /// or one it took back. A cookie that has ended is dropped.
+    // shortcut: the cookies of a followed same-origin redirect's 3xx are lost and a cookie without Path takes the first URL's default path, since reqwest's redirect policy shows no headers; follow redirects by hand in send_verified_same_origin if an API signs in through one.
     fn keep_cookies(&self, reply: &Reply, url: &str) {
         let (Ok(url), false) = (Url::parse(url), reply.set_cookies.is_empty()) else {
             return;
@@ -284,9 +285,9 @@ impl KeptSignIn {
 
 /// The cookie a `Set-Cookie` header of an answer to `url` sets at `now`, with its
 /// `Path`, `Secure` and end (`Max-Age` before `Expires`). A cookie that ends at
-/// once (an empty value, `Max-Age=0` or an `Expires` in the past) comes back
-/// ended, so keeping it drops the cookie of its name and path. `None` for a
-/// header that sets none.
+/// once (`Max-Age=0`, an `Expires` in the past, or an `Expires` that does not read)
+/// comes back ended, so keeping it drops the cookie of its name and path. An empty
+/// value is a value (RFC 6265). `None` for a header that sets none.
 fn set_cookie(header: &str, url: &Url, now: u64) -> Option<Cookie> {
     let mut parts = header.split(';');
     let (name, value) = parts.next()?.split_once('=')?;
@@ -305,7 +306,9 @@ fn set_cookie(header: &str, url: &Url, now: u64) -> Option<Cookie> {
             "path" if text.starts_with('/') => text.clone_into(&mut cookie.path),
             "secure" => cookie.secure = true,
             "max-age" => max_age = text.parse::<i64>().ok().or(max_age),
-            "expires" => cookie.expires = http_date(text).or(cookie.expires),
+            // A date that does not read ends the cookie, so a cookie a server deletes
+            // with a date of another form is never kept.
+            "expires" => cookie.expires = Some(http_date(text).unwrap_or(0)),
             _ => {}
         }
     }
@@ -318,13 +321,7 @@ fn set_cookie(header: &str, url: &Url, now: u64) -> Option<Cookie> {
                 .map_or(0, |seconds| now.saturating_add(seconds)),
         );
     }
-    if cookie.name.is_empty() {
-        return None;
-    }
-    if cookie.value.is_empty() {
-        cookie.expires = Some(0);
-    }
-    Some(cookie)
+    (!cookie.name.is_empty()).then_some(cookie)
 }
 
 /// The path a cookie set without a `Path` goes to (RFC 6265 5.1.4): the request
@@ -482,8 +479,8 @@ impl Runner {
         flags: &Record<String>,
     ) -> Result<String, CallError> {
         // A call `plan` refuses sends nothing, not even the CSRF call before it.
-        self.plan(endpoint, flags)?;
-        self.fetch_csrf(endpoint).await;
+        let planned = self.plan(endpoint, flags)?;
+        self.fetch_csrf(endpoint, &planned.url).await;
         let request = self.plan(endpoint, flags)?;
         let reply = self.transport.send(&request).await;
         self.kept
@@ -577,13 +574,14 @@ impl Runner {
     /// Makes the call that hands the CSRF pair out before a call that needs it
     /// and holds no pair yet. A first try that fails is left at that: the call
     /// goes out all the same and the site says what it misses.
-    async fn fetch_csrf(&self, endpoint: &ApiEndpoint) {
+    /// The pair counts as held only when its cookie goes with the call to `url`,
+    /// as [`Runner::sign_in`] sends it.
+    async fn fetch_csrf(&self, endpoint: &ApiEndpoint, url: &str) {
         let (Some(kept), Some(csrf)) = (&self.kept, &self.bundle.csrf) else {
             return;
         };
         let held = kept.kept();
-        let now = now();
-        let live: Vec<&Cookie> = held.cookies.iter().filter(|c| !c.ended(now)).collect();
+        let live = cookies_for(&held.cookies, url, now());
         let lacks = endpoint
             .command
             .session_headers
@@ -1507,13 +1505,20 @@ mod tests {
                 ("/api", true, Some(1_700_000_060))
             );
             for ended in [
-                "sid=; Path=/",
                 "sid=abc; Max-Age=0",
                 "sid=abc; Max-Age=-5",
                 "sid=abc; Expires=Wed, 21 Oct 2015 07:28:00 GMT",
+                // The RFC 850 form with a two-digit year, which some servers send to
+                // delete a cookie, and any other date that does not read.
+                "sid=abc; Expires=Thu, 01-Jan-70 00:00:01 GMT",
+                "sid=abc; Expires=soon",
+                "sid=; Max-Age=0; Path=/",
             ] {
                 assert!(cookie(ended).ended(now), "{ended}");
             }
+            // An empty value is a value and stays.
+            let empty = cookie("flag=; Path=/");
+            assert_eq!((empty.value.as_str(), empty.ended(now)), ("", false));
             assert_eq!(
                 cookie("sid=abc; Expires=Fri, 01-Jan-2100 00:00:00 GMT").expires,
                 Some(4_102_444_800)
@@ -1594,6 +1599,37 @@ mod tests {
                 ),
                 (None, Some("csrf-8202=T1".to_owned()), Some("T1".to_owned()))
             );
+        }
+
+        #[tokio::test]
+        async fn a_csrf_cookie_of_another_path_is_not_held_for_the_call() {
+            let mut value: Value = serde_json::from_str(BUNDLE).expect("the fixture is JSON");
+            value["writes"] = json!(true);
+            value["auth"] = json!({ "mode": "none" });
+            value["signIn"] = serde_json::from_str(BY_NAME).expect("a sign-in");
+            value["csrf"] = json!("get-api-product-id0");
+            value["endpoints"][0]["command"]["path"] = json!("/api/auth/csrf");
+            value["endpoints"][0]["command"]["params"] = json!({});
+            let bundle = ApiBundle::from_json(&value.to_string()).expect("a bundle");
+            // The post sets the pair under /auth, which a call to /api/items never gets.
+            let mut site = Site::new(200, LOGIN_ANSWER);
+            Arc::get_mut(&mut site)
+                .expect("one owner")
+                .login
+                .set_cookies = sets(&["csrf-8202=T1; Path=/auth"]);
+            let runner = keeping(bundle, Credentials::None, site.clone());
+            for _ in 0..2 {
+                runner
+                    .call(&runner.bundle().endpoints[1], &values(&[]))
+                    .await
+                    .expect("a sign-in answers");
+            }
+            let methods: Vec<String> = requests(&site)
+                .iter()
+                .map(|request| request.method.clone())
+                .collect();
+            // So the second post asks for the pair again instead of going without it.
+            assert_eq!(methods, ["GET", "POST", "GET", "POST"]);
         }
 
         #[tokio::test]
