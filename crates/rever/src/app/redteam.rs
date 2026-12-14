@@ -668,6 +668,7 @@ impl Browser {
     /// Advance the scan one tick: spawn what the phases need, execute the
     /// actions it returns (open/close its tabs), and finish it cleanly.
     pub(super) fn pump_scan(&mut self, cx: &mut Context<Self>) {
+        self.refresh_scan_agents();
         // Probes the app ran are handed to the scan before it is pumped.
         let outcomes = self
             .probe_outcomes
@@ -1378,12 +1379,6 @@ pub(super) fn public_refusal(
     ))
 }
 
-/// Whether a window that the tab `opener` opened belongs to the scan: only while it
-/// explores, and only when one of its own tabs (`scan_tabs`) opened it.
-pub(super) fn opened_by_scan(exploring: bool, scan_tabs: &[TabId], opener: TabId) -> bool {
-    exploring && scan_tabs.contains(&opener)
-}
-
 /// Where the tab the app opened for the scan (`opened`, its index then and its id) is
 /// among `tabs` now. A tab that closed meanwhile is gone; one that moved is found by
 /// its id, so no other tab is taken for it.
@@ -1573,21 +1568,6 @@ mod slot_tests {
             !asks_first(ScanPurpose::RedTeam, true, "https://shop.example.com/")
                 && !asks_first(ScanPurpose::ApiScan, false, "https://shop.example.com/")
         );
-    }
-
-    #[test]
-    fn a_window_a_scan_tab_opens_while_exploring_joins_the_scan() {
-        assert!(opened_by_scan(true, &[TabId(4), TabId(7)], TabId(7)));
-    }
-
-    #[test]
-    fn a_window_the_user_opens_during_an_exploring_scan_stays_theirs() {
-        assert!(!opened_by_scan(true, &[TabId(4), TabId(7)], TabId(1)));
-    }
-
-    #[test]
-    fn a_window_a_scan_tab_opens_without_exploring_stays_out() {
-        assert!(!opened_by_scan(false, &[TabId(7)], TabId(7)));
     }
 
     #[test]

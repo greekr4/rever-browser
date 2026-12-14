@@ -59,8 +59,8 @@ impl Browser {
         };
         let running = self.redteam_running;
         let api = scan.purpose() == ScanPurpose::ApiScan;
-        let agents = scan.agents();
-        let agent = shown_agent(&agents, self.scan_view_agent);
+        let agents = &self.scan_agents;
+        let agent = shown_agent(agents, self.scan_view_agent);
         let working = agents.iter().filter(|agent| agent.working).count();
         let host = url::Url::parse(scan.target())
             .ok()

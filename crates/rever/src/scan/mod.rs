@@ -1578,6 +1578,12 @@ impl ScanRun {
         self.stop = true;
     }
 
+    /// Whether the scan was told to stop.
+    #[cfg(test)]
+    pub fn stop_asked(&self) -> bool {
+        self.stop
+    }
+
     /// Whether a page worker that has not finished owns the tab at `url`.
     pub fn worker_on(&self, url: &str) -> bool {
         self.pool
