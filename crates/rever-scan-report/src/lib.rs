@@ -53,6 +53,8 @@ pub struct EndpointRow {
     /// The Client shelf structure, when the app could join it.
     pub shelf: Option<ShelfEndpoint>,
     pub summary: Option<Summary>,
+    /// Last seen before the scan started: a call of an earlier session.
+    pub earlier_session: bool,
 }
 
 /// Which scan a report is for. It picks the overview tiles and the last sections. It

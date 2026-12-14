@@ -3168,6 +3168,89 @@ mod tests {
         assert!(!static_asset("/x.jsx"));
     }
 
+    #[rstest]
+    #[case("/font/pdf/a.otf")]
+    #[case("/f/a.TTF")]
+    #[case("/f/a.eot")]
+    #[case("/m/a.wasm")]
+    #[case("/i/a.webp")]
+    #[case("/i/a.avif")]
+    #[case("/v/a.mp4")]
+    #[case("/_next/static/development/_devPagesManifest.json")]
+    #[case("/_next/static/chunks/app.txt")]
+    #[case("/__nextjs_original-stack-frames")]
+    #[case("/_next/webpack-hmr")]
+    fn fonts_binaries_and_next_dev_tooling_are_static(#[case] path: &str) {
+        assert!(static_asset(path), "{path}");
+    }
+
+    #[rstest]
+    #[case("/_next/data/build/posts.json")]
+    #[case("/_next/data/build/posts/12.json")]
+    #[case("/api/next/static")]
+    fn next_data_and_api_paths_are_not_static(#[case] path: &str) {
+        assert!(!static_asset(path), "{path}");
+    }
+
+    #[test]
+    fn a_fetched_font_or_dev_manifest_makes_no_command() {
+        let data = compile(&[
+            call("a", "https://t.example/font/pdf/a.otf"),
+            call("b", "https://t.example/_next/static/development/_devPagesManifest.json"),
+            post("c", "https://t.example/__nextjs_original-stack-frames", "{}"),
+            call("d", "https://t.example/_next/data/build/posts.json"),
+        ]);
+        assert_eq!(paths(&data), ["/_next/data/build/posts.json"]);
+    }
+
+    #[test]
+    fn any_id_shape_with_an_extension_folds_into_one_route() {
+        let data = compile(&[
+            call("a", &format!("https://t.example/_next/data/b/posts/{UUID}.json")),
+            call("b", &format!("https://t.example/_next/data/b/posts/{UUID_2}.json")),
+            call("c", "https://t.example/kits/KIT-1.json"),
+            call("d", "https://t.example/kits/KIT-2.json"),
+            call("e", "https://t.example/blobs/0123456789abcdef0123.json"),
+        ]);
+        assert_eq!(
+            paths(&data),
+            [
+                "/_next/data/b/posts/{id0}.json",
+                "/kits/{id0}.json",
+                "/blobs/{id0}.json"
+            ]
+        );
+        assert_eq!(data.commands[0].evidence_request_ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_query_key_that_copies_a_path_parameter_is_no_flag() {
+        let data = compile(&[
+            call(
+                "a",
+                &format!("https://t.example/_next/data/b/posts/{UUID}.json?id={UUID}&tab=info"),
+            ),
+            call(
+                "b",
+                &format!("https://t.example/_next/data/b/posts/{UUID_2}.json?id={UUID_2}"),
+            ),
+        ]);
+        assert_eq!(data.commands.len(), 1);
+        let query: Vec<&str> = data.commands[0].query.keys().map(String::as_str).collect();
+        assert_eq!(query, ["tab"]);
+    }
+
+    #[test]
+    fn a_query_key_that_differs_from_the_path_once_stays_a_flag() {
+        let data = compile(&[
+            call("a", "https://t.example/users/12?ref=12"),
+            call("b", "https://t.example/users/13?ref=home"),
+            call("c", "https://t.example/plain?ref=plain"),
+        ]);
+        assert!(data.commands[0].query.contains_key("ref"));
+        assert!(data.commands[1].query.contains_key("ref"));
+    }
+
     #[test]
     fn masks_bearer_and_jwt_with_javascript_word_boundary_and_space_rules() {
         assert_eq!(scrub_secrets("Bearer abcdefgh12== x"), "Bearer **** x");

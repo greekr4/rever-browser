@@ -87,6 +87,7 @@ pub(crate) fn report_input(
             statuses: ep.statuses.clone(),
             shelf: joined(shelf, ep).cloned(),
             summary: None,
+            earlier_session: false,
         })
         .collect();
     if endpoints.is_empty() {
@@ -143,6 +144,7 @@ fn shelf_rows(shelf: &[ShelfSite], target: &str) -> Vec<EndpointRow> {
         statuses: Some(e.last_status).filter(|s| *s > 0).into_iter().collect(),
         shelf: Some(e.clone()),
         summary: None,
+        earlier_session: false,
     });
     rows.collect()
 }
@@ -215,7 +217,9 @@ pub(crate) fn api_report_input(
     seen: &[ApiEndpoint],
     shelf: &[ShelfSite],
     mcp: Option<McpInfo>,
+    since: u64,
 ) -> ReportInput {
+    let _ = since;
     let site = api_site(shelf, target);
     let mut endpoints: Vec<EndpointRow> = site
         .into_iter()
@@ -235,6 +239,7 @@ pub(crate) fn api_report_input(
                     ),
                     shelf: Some(e.clone()),
                     summary: None,
+                    earlier_session: false,
                 }
             })
         })
@@ -255,6 +260,7 @@ pub(crate) fn api_report_input(
         statuses: ep.statuses.clone(),
         shelf: None,
         summary: None,
+        earlier_session: false,
     }));
     ReportInput {
         meta,
@@ -269,7 +275,8 @@ pub(crate) fn api_report_input(
 
 /// What `Copy map` copies and what the scan's Markdown report holds: every command of
 /// the API site with its request, effect and flags.
-pub(crate) fn api_map_markdown(site: Option<&ShelfSite>) -> String {
+pub(crate) fn api_map_markdown(site: Option<&ShelfSite>, since: u64) -> String {
+    let _ = since;
     let Some(site) = site.filter(|site| !site.endpoints.is_empty()) else {
         return "# API map\n\nNo API endpoint was seen during the scan.\n".to_owned();
     };
@@ -665,6 +672,7 @@ mod tests {
                 ],
                 &shelf,
                 None,
+                0,
             );
             let rows: Vec<(&str, &str, usize, bool)> = input
                 .endpoints
@@ -690,7 +698,7 @@ mod tests {
 
         #[test]
         fn the_api_report_is_of_its_kind_and_carries_no_finding() {
-            let input = api_report_input(ReportMeta::default(), ORIGIN, &[], &[], None);
+            let input = api_report_input(ReportMeta::default(), ORIGIN, &[], &[], None, 0);
             assert_eq!((input.kind, input.findings.len()), (ReportKind::ApiScan, 0));
         }
 
@@ -716,6 +724,7 @@ mod tests {
                 &[],
                 &shelf,
                 None,
+                0,
             ))
             .replace("<wbr>", "");
             let bundle = api_bundle(&shelf[0], &[], "rever test");
@@ -727,7 +736,7 @@ mod tests {
         #[test]
         fn the_map_lists_every_command_of_the_site() {
             let shelf = site(ORIGIN, vec![structure("GET", "/api/cart")]);
-            let map = api_map_markdown(Some(&shelf));
+            let map = api_map_markdown(Some(&shelf), 0);
             assert!(
                 map.starts_with("# API map of 127.0.0.1:8780") && map.contains("GET /api/cart"),
                 "{map}"
@@ -736,7 +745,48 @@ mod tests {
 
         #[test]
         fn the_map_of_nothing_says_so() {
-            assert!(api_map_markdown(None).contains("No API endpoint was seen"));
+            assert!(api_map_markdown(None, 0).contains("No API endpoint was seen"));
+        }
+
+        #[test]
+        fn the_map_lists_endpoints_of_an_earlier_session_last_with_their_status() {
+            let missing = ShelfEndpoint {
+                last_status: 404,
+                ..seen_at("/api/me", 50)
+            };
+            let shelf = site(ORIGIN, vec![missing, seen_at("/api/cart", 100)]);
+            let map = api_map_markdown(Some(&shelf), 100);
+            let cart = map.find("GET /api/cart").expect("cart is listed");
+            let heading = map
+                .find("## Seen in an earlier session")
+                .expect("an earlier group");
+            let me = map.rfind("GET /api/me").expect("me is listed");
+            assert!(cart < heading && heading < me, "{map}");
+            assert!(map[heading..].contains("last status 404"), "{map}");
+            assert!(!map[..heading].contains("/api/me"), "{map}");
+        }
+
+        #[test]
+        fn a_map_of_this_scan_only_has_no_earlier_group() {
+            let shelf = site(ORIGIN, vec![seen_at("/api/cart", 100)]);
+            assert!(!api_map_markdown(Some(&shelf), 100).contains("earlier session"));
+        }
+
+        #[test]
+        fn a_report_card_marks_an_endpoint_of_an_earlier_session() {
+            let shelf = [site(
+                ORIGIN,
+                vec![seen_at("/api/me", 50), seen_at("/api/cart", 100)],
+            )];
+            let input = api_report_input(ReportMeta::default(), ORIGIN, &[], &shelf, None, 100);
+            let earlier: Vec<(&str, bool)> = input
+                .endpoints
+                .iter()
+                .map(|r| (r.path.as_str(), r.earlier_session))
+                .collect();
+            assert_eq!(earlier, [("/api/me", true), ("/api/cart", false)]);
+            let html = rever_scan_report::render(&input);
+            assert_eq!(html.matches("Seen in an earlier session.").count(), 1);
         }
 
         #[test]

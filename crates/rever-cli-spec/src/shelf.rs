@@ -1027,4 +1027,68 @@ mod tests {
             .clear();
         assert_eq!(reloaded, expected);
     }
+
+    #[test]
+    fn a_saved_shelf_drops_static_files_and_folds_literal_id_routes() {
+        const ID_1: &str = "550e8400-e29b-41d4-a716-446655440000";
+        const ID_2: &str = "550e8400-e29b-41d4-a716-446655440001";
+        let mut shelf = Shelf::default();
+        shelf.ingest(
+            &[
+                call("1", "GET", "https://a.test/posts/1.json"),
+                call("2", "GET", "https://a.test/list"),
+            ],
+            1_000,
+        );
+        let mut site = shelf.sites()[0].clone();
+        let (folded, list) = (site.endpoints[0].clone(), site.endpoints[1].clone());
+        // A record an older compiler wrote: the id is part of the path.
+        let literal = |id: &str, calls: u32, last_status: u16, last_seen: u64| {
+            let mut endpoint = folded.clone();
+            endpoint.command.path = format!("/posts/{id}.json");
+            endpoint.command.name = format!("get-posts-{id}-json");
+            endpoint.command.params.clear();
+            ShelfEndpoint {
+                calls,
+                last_status,
+                last_seen,
+                ..endpoint
+            }
+        };
+        let mut font = list.clone();
+        font.command.path = "/font/pdf/a.otf".to_owned();
+        font.command.name = "get-font-pdf-a-otf".to_owned();
+        site.endpoints = vec![
+            literal(ID_1, 1, 200, 10),
+            list,
+            font,
+            literal(ID_2, 2, 404, 20),
+            folded,
+        ];
+        site.saved = vec![SavedRequest {
+            id: "s1".to_owned(),
+            name: "GET /posts".to_owned(),
+            endpoint: Some(format!("get-posts-{ID_2}-json")),
+            request: ShelfRequest::default(),
+            created_at: 0,
+            updated_at: 0,
+        }];
+
+        let reloaded = Shelf::from_saved(vec![site]);
+        let site = &reloaded.sites()[0];
+        assert_eq!(paths(site), ["GET /posts/{id0}.json", "GET /list"]);
+        let posts = &site.endpoints[0];
+        assert_eq!(
+            (
+                posts.command.name.as_str(),
+                posts.calls,
+                posts.last_seen,
+                posts.last_status
+            ),
+            ("get-posts-id0-json", 4, 1_000, 200)
+        );
+        assert!(posts.command.params["id0"].required);
+        assert_eq!(posts.command.desc, "Observed GET 4 time(s), last status 200.");
+        assert_eq!(site.saved[0].endpoint.as_deref(), Some("get-posts-id0-json"));
+    }
 }
