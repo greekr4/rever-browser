@@ -362,6 +362,9 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let mut scan = crate::scan::ScanRun::api_scan(target, pages);
+        // The live counts, the report, its summaries and the export all follow the
+        // switch as it was when the scan started.
+        scan.hide_static = self.hides_static();
         scan.set_explore(explore, confirmed);
         scan.set_share(
             self.tool_context
@@ -1065,8 +1068,6 @@ impl Browser {
         }
         let since = scan.since_ms;
         if !self.scan_summary.started(since) {
-            // The report, its summaries and its count follow the switch as it is now.
-            scan.hide_static = self.hides_static();
             let seen =
                 crate::scan_report::api_seen(scan.endpoints.sorted(), since, scan.hide_static);
             let rows = crate::scan_report::api_report_input(
@@ -1188,9 +1189,9 @@ impl Browser {
             return;
         };
         let target = scan.target().to_owned();
-        let hide = self.hides_static();
         let Some(site) =
-            crate::scan_report::api_site(&self.api_shelf(scan, hide, cx), &target).cloned()
+            crate::scan_report::api_site(&self.api_shelf(scan, scan.hide_static, cx), &target)
+                .cloned()
         else {
             self.scan_export_notice = Some(
                 self.lang

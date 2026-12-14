@@ -26,8 +26,8 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "apiScan.map.hidden",
-        "{n} static or data file(s) of this site are hidden. Turn off Hide static in the API Map to list them in the next report.",
-        "이 사이트의 정적 파일과 데이터 파일 {n}개를 숨겼습니다. 다음 보고서에 넣으려면 API Map에서 정적 숨기기를 끄세요.",
+        "{n} framework file(s) of this site are hidden. Turn off Hide static in the API Map to list them in the next report.",
+        "이 사이트의 프레임워크 파일 {n}개를 숨겼습니다. 다음 보고서에 넣으려면 API Map에서 정적 숨기기를 끄세요.",
     ),
     (
         "apiScan.map.lastStatus",

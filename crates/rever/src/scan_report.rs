@@ -519,9 +519,10 @@ fn seen_in(seen: &[ApiEndpoint], method: &str, url: &str) -> bool {
 }
 
 /// Whether "hide static" keeps the endpoint at `path` out of an API scan's lists: a
-/// framework file, as the API Map judges it ([`rever_core::traffic::is_noise_asset`]).
+/// framework file ([`rever_core::traffic::is_framework_path`]). The API Map's wider
+/// asset rule is not used: a scan's outputs keep `/products.json` and the like.
 fn hidden(path: &str, hide: bool) -> bool {
-    hide && rever_core::traffic::is_noise_asset(path)
+    hide && rever_core::traffic::is_framework_path(path)
 }
 
 /// How many page calls of the target's site (every host of it) "hide static" keeps out
@@ -1143,13 +1144,56 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn a_scan_drops_only_framework_files_and_keeps_json_apis() {
+            let paths = [
+                "/_next/data/b1/x.json",
+                "/_next/static/chunks/a.js",
+                "/v1/export.json",
+                "/products.json",
+                "/users/{id0}.json",
+            ];
+            let kept_paths = &paths[2..];
+            let files: Vec<ShelfEndpoint> = paths.iter().map(|path| seen_at(path, 100)).collect();
+            let shelf = api_shelf(&[site(ORIGIN, files.clone())], 100, true);
+            let page = |path: &str| ApiEndpoint {
+                last_seen: 100,
+                ..seen(ORIGIN, "GET", path)
+            };
+            let seen = api_seen(paths.iter().map(|path| page(path)).collect(), 100, true);
+            assert_eq!(
+                seen.iter().map(|ep| ep.path.as_str()).collect::<Vec<_>>(),
+                kept_paths
+            );
+            // The report and the summary step read the same rows.
+            let input = api_report_input(ReportMeta::default(), ORIGIN, &seen, &shelf, None, 100);
+            let rows: Vec<&str> = input
+                .endpoints
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect();
+            assert_eq!(rows, kept_paths);
+            let items = crate::scan_summary::items(&input.endpoints, &[]);
+            let asked: Vec<&str> = items.iter().map(|item| item.key.1.as_str()).collect();
+            assert_eq!(asked, kept_paths);
+            // The export.
+            let bundle = api_bundle(&shelf[0], &[], "rever test", &Record::new());
+            let exported: Vec<&str> = bundle
+                .endpoints
+                .iter()
+                .map(|endpoint| endpoint.command.path.as_str())
+                .collect();
+            assert_eq!(exported, kept_paths);
+            assert_eq!(api_hidden(&[site(ORIGIN, files)], ORIGIN, 100), 2);
+        }
+
+        #[test]
         fn the_map_counts_the_hidden_files_and_names_the_switch() {
             let shelf = site(ORIGIN, vec![seen_at("/api/me", 100)]);
             let map = api_map_markdown(Some(&shelf), 100, &Summaries::new(), 2, Lang::En);
             assert!(
                 map.contains(
-                    "2 static or data file(s) of this site are hidden. Turn off Hide static in \
-                     the API Map to list them in the next report."
+                    "2 framework file(s) of this site are hidden. Turn off Hide static in the \
+                     API Map to list them in the next report."
                 ),
                 "{map}"
             );
@@ -1180,7 +1224,7 @@ pub(crate) mod tests {
                 "## 이전 세션에서 본 엔드포인트".to_owned(),
                 "엔드포인트 1개입니다. 이번 스캔은 이 엔드포인트를 호출하지 않았습니다.".to_owned(),
                 "마지막 상태 201".to_owned(),
-                "이 사이트의 정적 파일과 데이터 파일 3개를 숨겼습니다.".to_owned(),
+                "이 사이트의 프레임워크 파일 3개를 숨겼습니다.".to_owned(),
                 "- `GET /api/cart`: 장바구니를 읽습니다.".to_owned(),
             ] {
                 assert!(map.contains(&line), "{line}\n{map}");
