@@ -665,6 +665,8 @@ impl Browser {
     /// Ask the running scan to stop; its next pump jumps to the report.
     pub fn stop_redteam(&mut self, cx: &mut Context<Self>) {
         if let Some(scan) = self.scan.as_mut() {
+            // An API scan's summary step is skipped, or ended with what it has.
+            self.scan_summary.stop(scan.since_ms);
             scan.stop();
         }
         self.pump_scan(cx);
@@ -1029,10 +1031,11 @@ impl Browser {
                     .collect()
             };
             let items = crate::scan_summary::items(&rows, &captured);
-            if !items.is_empty() {
+            if !items.is_empty() && !self.scan_summary.stopped(since) {
                 scan.note(format!("Summarizing {} endpoint(s)", items.len()));
             }
-            // The scan's own model, through the same CLI its workers ran on.
+            // The scan's own model, through the same CLI its workers ran on, in a
+            // session without tools: the endpoint lines are the site's text.
             let scratch = data_dir().join("agent-scratch");
             let model = self
                 .redteam_model
@@ -1051,9 +1054,8 @@ impl Browser {
             let env = self.redteam_cli_env.clone();
             let agent = crate::scan_summary::AgentModel {
                 spawn: move |wake: crate::scan_summary::Wake| {
-                    crate::agent::AgentSession::spawn_with_env(
+                    crate::agent::AgentSession::spawn_text(
                         &scratch,
-                        None,
                         model.as_deref(),
                         &env,
                         move || wake(),

@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,10 @@ pub(crate) const LINE_CHARS: usize = 600;
 const SENTENCE_CHARS: usize = 300;
 /// Keys of one response object the shape lists.
 const SHAPE_KEYS: usize = 12;
+/// Characters of one response key the shape shows. A longer one is cut.
+pub(crate) const KEY_CHARS: usize = 40;
+/// Why a step ended when its scan was stopped.
+pub(crate) const STOPPED: &str = "the scan was stopped";
 
 /// An endpoint as the report and the map key it: upper case method and path template.
 pub(crate) type Key = (String, String);
@@ -131,6 +136,15 @@ fn response_shape(row: &EndpointRow, captured: &[StoredRequest]) -> Option<Strin
     }
 }
 
+/// A response key of at most [`KEY_CHARS`] characters: the site picks its keys.
+fn cut_key(name: &str) -> String {
+    if name.chars().count() > KEY_CHARS {
+        format!("{}…", name.chars().take(KEY_CHARS).collect::<String>())
+    } else {
+        name.to_owned()
+    }
+}
+
 /// `{items: [{id: number}], total: number}`: three levels deep at most.
 fn shape(value: &Value, depth: usize) -> String {
     match value {
@@ -139,7 +153,7 @@ fn shape(value: &Value, depth: usize) -> String {
             let mut parts: Vec<String> = map
                 .iter()
                 .take(SHAPE_KEYS)
-                .map(|(name, value)| format!("{name}: {}", shape(value, depth + 1)))
+                .map(|(name, value)| format!("{}: {}", cut_key(name), shape(value, depth + 1)))
                 .collect();
             if map.len() > SHAPE_KEYS {
                 parts.push("…".to_owned());
@@ -168,7 +182,8 @@ pub(crate) struct Answer {
 /// The model that writes the summaries. The app's is [`AgentModel`]; tests use fakes.
 pub(crate) trait Model {
     /// The answer to `prompt`, or why there is none, within `within`.
-    fn ask(&mut self, prompt: &str, within: Duration) -> Result<Answer, String>;
+    /// `stop` turns true when the step must end at once.
+    fn ask(&mut self, prompt: &str, within: Duration, stop: &AtomicBool) -> Result<Answer, String>;
 }
 
 /// Which bound stopped the step before every endpoint was sent.
@@ -220,7 +235,7 @@ impl Outcome {
         }
         if let Some(why) = &self.failed {
             line.push_str(&format!(
-                ". The model stopped: {why}. The report is written without the rest"
+                ". Summaries stopped: {why}. The report is written without the rest"
             ));
         }
         line
@@ -232,25 +247,37 @@ impl Outcome {
             return None;
         }
         Some(match &self.failed {
-            Some(why) => format!("The model gave no usable summary: {why}."),
+            Some(why) => format!("The summary step ended without one: {why}."),
             None => "The summary bound was reached before the first call.".to_owned(),
         })
     }
 }
 
 /// Summarize `items` in as few calls as the bounds allow, in order.
-pub(crate) fn summarize(items: &[Item], model: &mut dyn Model) -> Outcome {
+pub(crate) fn summarize(
+    items: &[Item],
+    model: &mut dyn Model,
+    stop: &AtomicBool,
+    progress: &mut dyn FnMut(&Outcome),
+) -> Outcome {
     let started = Instant::now();
     let mut out = Outcome {
         asked: items.len(),
         ..Outcome::default()
     };
+    progress(&out);
     let mut sent = 0;
+    // What the last call spent: the next one is taken to spend as much.
+    let mut last = 0;
     for batch in items.chunks(BATCH) {
+        if stop.load(Ordering::Relaxed) {
+            out.failed = Some(STOPPED.to_owned());
+            break;
+        }
         let left = TIME.saturating_sub(started.elapsed());
         out.bound = if out.calls >= CALLS {
             Some(Bound::Calls)
-        } else if out.tokens >= TOKENS {
+        } else if out.tokens + last > TOKENS || out.tokens >= TOKENS {
             Some(Bound::Tokens)
         } else if left.is_zero() {
             Some(Bound::Time)
@@ -263,7 +290,7 @@ pub(crate) fn summarize(items: &[Item], model: &mut dyn Model) -> Outcome {
         }
         out.calls += 1;
         sent += batch.len();
-        let answer = match model.ask(&prompt(batch), left) {
+        let answer = match model.ask(&prompt(batch), left, stop) {
             Ok(answer) => answer,
             Err(why) => {
                 out.failed = Some(sentence(&why));
@@ -271,12 +298,16 @@ pub(crate) fn summarize(items: &[Item], model: &mut dyn Model) -> Outcome {
             }
         };
         out.tokens += answer.tokens;
+        last = answer.tokens;
         match parse(&answer.text, batch.len()) {
-            Ok(found) => out.summaries.extend(
-                found
-                    .into_iter()
-                    .map(|(at, summary)| (batch[at].key.clone(), summary)),
-            ),
+            Ok(found) => {
+                out.summaries.extend(
+                    found
+                        .into_iter()
+                        .map(|(at, summary)| (batch[at].key.clone(), summary)),
+                );
+                progress(&out);
+            }
             Err(why) => {
                 out.failed = Some(why);
                 break;
@@ -408,7 +439,7 @@ impl<F> Model for AgentModel<F>
 where
     F: FnMut(Wake) -> Result<Box<dyn ChatAgent>, String>,
 {
-    fn ask(&mut self, prompt: &str, within: Duration) -> Result<Answer, String> {
+    fn ask(&mut self, prompt: &str, within: Duration, stop: &AtomicBool) -> Result<Answer, String> {
         let deadline = Instant::now() + within;
         let (tx, rx) = std::sync::mpsc::channel();
         let mut session = (self.spawn)(Arc::new(move || {
@@ -417,6 +448,10 @@ where
         session.send(prompt)?;
         let (mut text, mut tokens) = (String::new(), 0);
         loop {
+            // Returning drops the session, which ends the CLI's process.
+            if stop.load(Ordering::Relaxed) {
+                return Err(STOPPED.to_owned());
+            }
             for event in session.drain() {
                 match event {
                     AgentEvent::Text(piece) => text.push_str(&piece),
@@ -442,18 +477,39 @@ where
     }
 }
 
-/// The summary step of one scan, run on a thread of its own.
-#[derive(Default)]
+/// The summary step of one scan, run on a thread of its own. The report reads what it
+/// ended with; the first ending (an answer, a stop or the time bound) is the one kept.
 pub(crate) struct Job {
     /// The scan it is for, by its start time.
     scan: Option<u64>,
+    /// The scan the user stopped, by its start time.
+    stopped: Option<u64>,
     /// The model's name for the report's header.
     model: Option<String>,
-    started: Option<Instant>,
+    /// Turned on to end the model call at once, which ends its process.
+    stop: Arc<AtomicBool>,
+    /// What the step has so far: the summaries of the calls that answered.
+    progress: Arc<Mutex<Outcome>>,
     result: Arc<Mutex<Option<Outcome>>>,
+    /// How long the step may take before it is ended: [`TIME`] and a grace period.
+    pub(crate) limit: Duration,
 }
 
-/// Time past [`TIME`] after which a job that never answered counts as failed.
+impl Default for Job {
+    fn default() -> Self {
+        Self {
+            scan: None,
+            stopped: None,
+            model: None,
+            stop: Arc::default(),
+            progress: Arc::default(),
+            result: Arc::default(),
+            limit: TIME + GRACE,
+        }
+    }
+}
+
+/// Time past [`TIME`] after which a step that has not ended is ended.
 const GRACE: Duration = Duration::from_secs(30);
 
 impl Job {
@@ -462,9 +518,14 @@ impl Job {
         self.scan == Some(scan)
     }
 
-    /// Run the step for the scan that started at `scan`. `wake` is called when it ends,
-    /// and once more after [`TIME`] and a grace period, so a hung model cannot hold the
-    /// report back.
+    /// Whether the user stopped the scan that started at `scan`.
+    pub(crate) fn stopped(&self, scan: u64) -> bool {
+        self.stopped == Some(scan)
+    }
+
+    /// Run the step for the scan that started at `scan`. A stopped scan's step ends at
+    /// once without the model. `wake` is called when the step ends, and at [`Self::limit`],
+    /// where a step still running is ended with what it has.
     pub(crate) fn start(
         &mut self,
         scan: u64,
@@ -475,30 +536,60 @@ impl Job {
     ) {
         self.scan = Some(scan);
         self.model = label;
-        self.started = Some(Instant::now());
-        let result = Arc::new(Mutex::new(None));
-        self.result = result.clone();
-        if items.is_empty() {
-            *lock(&result) = Some(Outcome::default());
+        self.stop = Arc::default();
+        let first = Outcome {
+            asked: items.len(),
+            ..Outcome::default()
+        };
+        self.progress = Arc::new(Mutex::new(first.clone()));
+        self.result = Arc::default();
+        if items.is_empty() || self.stopped(scan) {
+            let failed = (!items.is_empty()).then(|| STOPPED.to_owned());
+            *lock(&self.result) = Some(Outcome { failed, ..first });
             return;
         }
         let wake = Arc::new(wake);
+        let (stop, progress, result) = (
+            self.stop.clone(),
+            self.progress.clone(),
+            self.result.clone(),
+        );
+        let limit = self.limit;
         let watchdog = wake.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(TIME + GRACE);
+            std::thread::sleep(limit);
+            let why = format!("no answer within {} seconds", limit.as_secs());
+            end(&result, &progress, &stop, &why);
             watchdog();
         });
+        let (stop, progress, result) = (
+            self.stop.clone(),
+            self.progress.clone(),
+            self.result.clone(),
+        );
         std::thread::spawn(move || {
-            let outcome =
-                std::panic::catch_unwind(AssertUnwindSafe(|| summarize(&items, &mut model)))
-                    .unwrap_or_else(|_| Outcome {
-                        asked: items.len(),
-                        failed: Some("the summary step stopped on an internal error".to_owned()),
-                        ..Outcome::default()
-                    });
-            *lock(&result) = Some(outcome);
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                summarize(&items, &mut model, &stop, &mut |now| {
+                    *lock(&progress) = now.clone();
+                })
+            }))
+            .unwrap_or_else(|_| Outcome {
+                asked: items.len(),
+                failed: Some("the summary step stopped on an internal error".to_owned()),
+                ..Outcome::default()
+            });
+            lock(&result).get_or_insert(outcome);
             wake();
         });
+    }
+
+    /// The user stopped the scan that started at `scan`: a step not started yet skips
+    /// the model, and a running one ends now with the summaries it has.
+    pub(crate) fn stop(&mut self, scan: u64) {
+        self.stopped = Some(scan);
+        if self.started(scan) {
+            end(&self.result, &self.progress, &self.stop, STOPPED);
+        }
     }
 
     /// What the step for `scan` ended with, once it ended.
@@ -506,20 +597,27 @@ impl Job {
         if !self.started(scan) {
             return None;
         }
-        let outcome = lock(&self.result).clone().or_else(|| {
-            // A model that never returned does not hold the report back.
-            self.started
-                .filter(|at| at.elapsed() >= TIME + GRACE)
-                .map(|_| Outcome {
-                    failed: Some(format!("no answer within {} minutes", TIME.as_secs() / 60)),
-                    ..Outcome::default()
-                })
-        })?;
+        let outcome = lock(&self.result).clone()?;
         Some(Outcome {
             model: self.model.clone(),
             ..outcome
         })
     }
+}
+
+/// End a step that has not ended yet with what it has so far, and end its model call.
+fn end(result: &Mutex<Option<Outcome>>, progress: &Mutex<Outcome>, stop: &AtomicBool, why: &str) {
+    {
+        let mut result = lock(result);
+        if result.is_none() {
+            let so_far = lock(progress).clone();
+            *result = Some(Outcome {
+                failed: Some(why.to_owned()),
+                ..so_far
+            });
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -541,7 +639,12 @@ mod tests {
     }
 
     impl<A: FnMut(&str) -> Result<String, String>> Model for Fake<A> {
-        fn ask(&mut self, prompt: &str, _within: Duration) -> Result<Answer, String> {
+        fn ask(
+            &mut self,
+            prompt: &str,
+            _within: Duration,
+            _stop: &AtomicBool,
+        ) -> Result<Answer, String> {
             self.prompts.push(prompt.to_owned());
             (self.answer)(prompt).map(|text| Answer {
                 text,
@@ -764,7 +867,12 @@ mod tests {
             .map(|i| row("GET", &format!("/api/r{i}"), false))
             .collect();
         let mut model = fake(answer_all);
-        let outcome = summarize(&items(&rows, &[]), &mut model);
+        let outcome = summarize(
+            &items(&rows, &[]),
+            &mut model,
+            &AtomicBool::new(false),
+            &mut |_| (),
+        );
         assert_eq!((outcome.calls, outcome.summaries.len()), (1, 9));
         assert_eq!((outcome.bound, outcome.failed.as_deref()), (None, None));
         assert_eq!(
@@ -780,7 +888,12 @@ mod tests {
             .map(|i| row("GET", &format!("/api/r{i}"), i >= 150))
             .collect();
         let mut model = fake(answer_all);
-        let outcome = summarize(&items(&rows, &[]), &mut model);
+        let outcome = summarize(
+            &items(&rows, &[]),
+            &mut model,
+            &AtomicBool::new(false),
+            &mut |_| (),
+        );
         assert_eq!(model.prompts.len(), CALLS);
         for prompt in &model.prompts {
             assert!(numbers(prompt).len() <= BATCH, "{prompt}");
@@ -807,7 +920,12 @@ mod tests {
             .collect();
         let mut model = fake(answer_all);
         model.tokens = TOKENS;
-        let outcome = summarize(&items(&rows, &[]), &mut model);
+        let outcome = summarize(
+            &items(&rows, &[]),
+            &mut model,
+            &AtomicBool::new(false),
+            &mut |_| (),
+        );
         assert_eq!((outcome.calls, outcome.bound), (1, Some(Bound::Tokens)));
         assert_eq!(outcome.left_out, 60);
     }
@@ -824,12 +942,17 @@ mod tests {
     fn a_failing_model_leaves_no_summary_and_one_reason() {
         let rows = [row("GET", "/api/cart", false)];
         let mut model = fake(|_| Err("rate limited (429)".to_owned()));
-        let outcome = summarize(&items(&rows, &[]), &mut model);
+        let outcome = summarize(
+            &items(&rows, &[]),
+            &mut model,
+            &AtomicBool::new(false),
+            &mut |_| (),
+        );
         assert!(outcome.summaries.is_empty());
         assert_eq!(outcome.failed.as_deref(), Some("rate limited (429)"));
         assert_eq!(
             outcome.log_line(),
-            "Summarized 0 of 1 endpoint(s) in 1 call(s) and 0 tokens. The model stopped: rate limited (429). The report is written without the rest"
+            "Summarized 0 of 1 endpoint(s) in 1 call(s) and 0 tokens. Summaries stopped: rate limited (429). The report is written without the rest"
         );
     }
 
@@ -837,7 +960,12 @@ mod tests {
     fn a_malformed_answer_counts_as_a_failure() {
         let rows = [row("GET", "/api/cart", false)];
         let mut model = fake(|_| Ok("I cannot help with that.".to_owned()));
-        let outcome = summarize(&items(&rows, &[]), &mut model);
+        let outcome = summarize(
+            &items(&rows, &[]),
+            &mut model,
+            &AtomicBool::new(false),
+            &mut |_| (),
+        );
         assert!(outcome.summaries.is_empty());
         assert!(outcome.failed.is_some());
     }
@@ -852,7 +980,12 @@ mod tests {
                 r#"[{{"id":{id},"purpose":"Reads the cart of the user.","detail":"Returns items and total."}}]"#
             ))
         });
-        let mut outcome = summarize(&items(&rows, &[]), &mut model);
+        let mut outcome = summarize(
+            &items(&rows, &[]),
+            &mut model,
+            &AtomicBool::new(false),
+            &mut |_| (),
+        );
         outcome.model = Some("made-up-model".to_owned());
         let mut input = report(rows);
         apply(&mut input, &outcome);
@@ -867,14 +1000,19 @@ mod tests {
     fn a_failed_step_still_renders_the_whole_report() {
         let rows = vec![row("GET", "/api/cart", false), row("GET", "/api/me", false)];
         let mut model = fake(|_| Ok("not json".to_owned()));
-        let outcome = summarize(&items(&rows, &[]), &mut model);
+        let outcome = summarize(
+            &items(&rows, &[]),
+            &mut model,
+            &AtomicBool::new(false),
+            &mut |_| (),
+        );
         let mut input = report(rows);
         apply(&mut input, &outcome);
         let html = rever_scan_report::render(&input);
         assert!(html.contains("0 / 2</b><span>Endpoints summarized"));
         assert!(html.contains("/api/cart") && html.contains("/api/me"));
         assert!(
-            html.contains("No summaries. The model gave no usable summary"),
+            html.contains("No summaries. The summary step ended without one"),
             "{html}"
         );
     }
@@ -956,7 +1094,9 @@ mod tests {
                 AgentEvent::Done,
             ],
         ]);
-        let answer = model.ask("p", Duration::from_secs(5)).expect("an answer");
+        let answer = model
+            .ask("p", Duration::from_secs(5), &AtomicBool::new(false))
+            .expect("an answer");
         assert_eq!(
             (answer.text.as_str(), answer.tokens),
             ("[{\"id\":1,\"purpose\":\"x\"}]", 170)
@@ -969,17 +1109,26 @@ mod tests {
             "Bash".to_owned(),
             Value::Null,
         )]]);
-        assert!(tool.ask("p", Duration::from_secs(5)).is_err());
+        assert!(
+            tool.ask("p", Duration::from_secs(5), &AtomicBool::new(false))
+                .is_err()
+        );
         let mut failed = agent(vec![vec![AgentEvent::Failed("429".to_owned())]]);
         assert_eq!(
-            failed.ask("p", Duration::from_secs(5)).err().as_deref(),
+            failed
+                .ask("p", Duration::from_secs(5), &AtomicBool::new(false))
+                .err()
+                .as_deref(),
             Some("429")
         );
         let mut missing = AgentModel {
             spawn: |_wake: Wake| Err::<Box<dyn ChatAgent>, String>("no CLI".to_owned()),
         };
         assert_eq!(
-            missing.ask("p", Duration::from_secs(5)).err().as_deref(),
+            missing
+                .ask("p", Duration::from_secs(5), &AtomicBool::new(false))
+                .err()
+                .as_deref(),
             Some("no CLI")
         );
     }
@@ -988,7 +1137,7 @@ mod tests {
     fn the_agent_model_gives_up_at_its_time() {
         let mut silent = agent(Vec::new());
         let error = silent
-            .ask("p", Duration::from_millis(50))
+            .ask("p", Duration::from_millis(50), &AtomicBool::new(false))
             .expect_err("no answer");
         assert!(error.contains("no answer"), "{error}");
     }
@@ -1036,5 +1185,151 @@ mod tests {
         let outcome = job.outcome(7).expect("an outcome");
         assert!(outcome.summaries.is_empty() && outcome.failed.is_some());
         assert_eq!(outcome.model.as_deref(), Some("made-up-model"));
+    }
+
+    #[test]
+    fn a_call_that_would_pass_the_token_bound_is_not_made() {
+        let rows: Vec<EndpointRow> = (0..160)
+            .map(|i| row("GET", &format!("/api/r{i}"), false))
+            .collect();
+        let mut model = fake(answer_all);
+        model.tokens = 50_000;
+        let outcome = summarize(
+            &items(&rows, &[]),
+            &mut model,
+            &AtomicBool::new(false),
+            &mut |_| (),
+        );
+        // Two calls spend 100,000; a third like them would pass 120,000.
+        assert_eq!((outcome.calls, outcome.tokens), (2, 100_000));
+        assert_eq!((outcome.bound, outcome.left_out), (Some(Bound::Tokens), 80));
+    }
+
+    #[test]
+    fn a_long_response_key_is_cut() {
+        let mut endpoint = structure("GET", "/api/odd");
+        endpoint.command.evidence_request_ids = vec!["k1".to_owned()];
+        let mut odd = row("GET", "/api/odd", false);
+        odd.shelf = Some(endpoint);
+        let key = "k".repeat(200);
+        let captured = StoredRequest {
+            request_id: "k1".to_owned(),
+            response_body: Some(format!(r#"{{"{key}":1}}"#)),
+            ..StoredRequest::default()
+        };
+        let line = &items(&[odd], &[captured])[0].line;
+        assert!(!line.contains(&key), "{line}");
+        assert!(
+            line.contains(&format!("{}…: number", "k".repeat(KEY_CHARS))),
+            "{line}"
+        );
+    }
+
+    /// Answers its first call and holds the second until the step is stopped.
+    struct Held {
+        calls: usize,
+        entered: std::sync::mpsc::Sender<()>,
+        left: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Model for Held {
+        fn ask(
+            &mut self,
+            prompt: &str,
+            _within: Duration,
+            stop: &AtomicBool,
+        ) -> Result<Answer, String> {
+            self.calls += 1;
+            if self.calls == 1 {
+                return answer_all(prompt).map(|text| Answer { text, tokens: 10 });
+            }
+            let _ = self.entered.send(());
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = self.left.send(());
+            Err("ended".to_owned())
+        }
+    }
+
+    /// A job over 80 endpoints whose model holds its second call, and the two signals.
+    fn held_job(job: &mut Job) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Receiver<()>) {
+        let rows: Vec<EndpointRow> = (0..80)
+            .map(|i| row("GET", &format!("/api/r{i}"), false))
+            .collect();
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (left, left_rx) = std::sync::mpsc::channel();
+        let model = Held {
+            calls: 0,
+            entered,
+            left,
+        };
+        job.start(7, None, items(&rows, &[]), model, || ());
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the second call");
+        (entered_rx, left_rx)
+    }
+
+    #[test]
+    fn a_stop_before_the_step_skips_the_model() {
+        let rows = [row("GET", "/api/cart", false), row("GET", "/api/me", false)];
+        let mut job = Job::default();
+        job.stop(7);
+        job.start(
+            7,
+            Some("made-up-model".to_owned()),
+            items(&rows, &[]),
+            fake(|_| panic!("the model was called")),
+            || (),
+        );
+        let outcome = job.outcome(7).expect("an outcome at once");
+        assert_eq!((outcome.calls, outcome.asked), (0, 2));
+        assert_eq!(outcome.failed.as_deref(), Some(STOPPED));
+        let mut input = report(rows.to_vec());
+        apply(&mut input, &outcome);
+        let html = rever_scan_report::render(&input);
+        assert!(
+            html.contains("0 / 2</b><span>Endpoints summarized"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn a_stop_during_the_step_ends_it_at_once_and_keeps_what_came() {
+        let mut job = Job::default();
+        let (_entered, left) = held_job(&mut job);
+        assert_eq!(job.outcome(7), None, "still running");
+        job.stop(7);
+        let outcome = job.outcome(7).expect("an outcome at once");
+        assert_eq!(outcome.summaries.len(), BATCH);
+        assert_eq!(outcome.failed.as_deref(), Some(STOPPED));
+        left.recv_timeout(Duration::from_secs(10))
+            .expect("the model call ended");
+        // What the report was written with does not change afterwards.
+        assert_eq!(job.outcome(7), Some(outcome));
+    }
+
+    #[test]
+    fn the_time_bound_keeps_the_summaries_that_came_and_ends_the_call() {
+        let mut job = Job {
+            limit: Duration::from_millis(100),
+            ..Job::default()
+        };
+        let (_entered, left) = held_job(&mut job);
+        left.recv_timeout(Duration::from_secs(10))
+            .expect("the model call ended at the bound");
+        let outcome = job.outcome(7).expect("an outcome");
+        assert_eq!(outcome.summaries.len(), BATCH);
+        assert!(outcome.failed.is_some());
+    }
+
+    #[test]
+    fn the_agent_model_ends_its_session_when_stopped() {
+        let mut silent = agent(Vec::new());
+        let error = silent
+            .ask("p", Duration::from_secs(30), &AtomicBool::new(true))
+            .expect_err("stopped");
+        assert_eq!(error, STOPPED);
     }
 }

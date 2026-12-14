@@ -551,11 +551,8 @@ pub(crate) fn api_map_markdown(
             &e.command.method,
             &e.command.path,
         ))?;
-        Some(
-            format!("{} {}", summary.purpose, summary.detail)
-                .trim_end()
-                .to_owned(),
-        )
+        let text = format!("{} {}", summary.purpose, summary.detail);
+        Some(md_text(text.trim_end()))
     };
     let mut out = format!("# API map of {}\n\n", site.title);
     let summarized = site.endpoints.iter().filter_map(summary).count();
@@ -604,6 +601,18 @@ pub(crate) fn api_map_markdown(
         }
         out.push('\n');
         out.push_str(&block(&earlier));
+    }
+    out
+}
+
+/// Model-written text as Markdown shows it: no code span, link, tag or emphasis of its own.
+fn md_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\`*_[]()<>#|".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
     }
     out
 }
@@ -1286,6 +1295,27 @@ pub(crate) mod tests {
                 "{map}"
             );
             assert!(!map.contains("`GET /api/list`:"), "{map}");
+        }
+
+        #[test]
+        fn the_map_escapes_a_summary() {
+            let shelf = site(ORIGIN, vec![seen_at("/api/cart", 100)]);
+            let summaries: Summaries = [(
+                crate::scan_summary::key("GET", "/api/cart"),
+                rever_scan_report::Summary {
+                    purpose: "Reads `x` [here](http://made.up) <b>now</b> *a*_b_.".to_owned(),
+                    detail: String::new(),
+                },
+            )]
+            .into_iter()
+            .collect();
+            let map = api_map_markdown(Some(&shelf), 100, &summaries);
+            assert!(
+                map.contains(
+                    r"- `GET /api/cart`: Reads \`x\` \[here\]\(http://made.up\) \<b\>now\</b\> \*a\*\_b\_."
+                ),
+                "{map}"
+            );
         }
 
         #[test]
