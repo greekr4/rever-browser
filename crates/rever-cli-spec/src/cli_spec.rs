@@ -569,9 +569,18 @@ fn json_scalar_text(raw: &RawValue) -> Option<String> {
     }
 }
 
-/// The [`CHANGES`] words that can name a page showing a form, as `/portfolio/create`
-/// does. See [`page_path`].
-const PAGE_WORDS: &[&str] = &["create", "add", "edit", "update", "save"];
+/// The [`CHANGES`] words that name a form page even after a path parameter. See
+/// [`page_path`].
+// create: `/projects/{id0}/tasks/create` is the form for a new child of the object.
+// edit: `/posts/{id0}/edit` is the edit form of the object.
+// update: `/users/{id0}/update` is an older name of that edit form.
+const ID_PAGE_WORDS: &[&str] = &["create", "edit", "update"];
+
+/// The [`CHANGES`] words that name a form page only when no path parameter comes before
+/// them. See [`page_path`].
+// add: `/cart/{id0}/add` puts the object in a list, while `/cart/add` is the form.
+// save: `/posts/{id0}/save` keeps the object, while `/drafts/save` is the form.
+const PLAIN_PAGE_WORDS: &[&str] = &["add", "save"];
 
 /// Sign-out and mark-as-read spellings that split into more than one word.
 const CHANGE_PHRASES: &[&str] = &[
@@ -1087,13 +1096,21 @@ fn add_kinds<K: AsRef<str>>(
     }
 }
 
-/// Whether a GET's path names a page that shows a form: its last segment is a
-/// [`PAGE_WORDS`] word (`create`, `create.json`), no other segment holds a [`CHANGES`]
-/// word, and the call has no query. `/cart/add/{id0}` and `/wishlist/add?id=1` act.
+/// Whether a GET's path names a page that shows a form: its last segment is a page
+/// word (`create`, `create.json`), no other segment holds a [`CHANGES`] word, and the
+/// call has no query. A [`PLAIN_PAGE_WORDS`] word also needs no path parameter before
+/// it. `/cart/add/{id0}`, `/cart/{id0}/add` and `/wishlist/add?id=1` act.
 fn page_path(path: &str, has_query: bool) -> bool {
     let (head, last) = path.rsplit_once('/').unwrap_or(("", path));
     let stem = last.split('.').next().unwrap_or(last).to_ascii_lowercase();
-    !has_query && PAGE_WORDS.contains(&stem.as_str()) && !dangerous_intent(head)
+    let stem = stem.as_str();
+    // The build id of a Next.js data route is a prefix, not an object id.
+    let own = head
+        .strip_prefix("/_next/data/")
+        .map_or(head, |rest| rest.split_once('/').map_or("", |(_, own)| own));
+    let page =
+        ID_PAGE_WORDS.contains(&stem) || (PLAIN_PAGE_WORDS.contains(&stem) && !own.contains('{'));
+    !has_query && page && !dangerous_intent(head)
 }
 
 /// The method decides first. A HEAD or OPTIONS call never acts. A GET is a write for
@@ -4031,6 +4048,15 @@ mod tests {
             ("GET", "/cart/add"),
             ("GET", "/drafts/save"),
             ("GET", "/forms/create.html"),
+            // The build id of a Next.js data route is a prefix, not an object id.
+            (
+                "GET",
+                "/_next/data/Xk3P9aQ2bZ7mN1vR4tY8w/portfolio/create.json",
+            ),
+            ("GET", "/_next/data/Xk3P9aQ2bZ7mN1vR4tY8w/cart/add.json"),
+            ("GET", "/posts/123/edit"),
+            ("GET", "/projects/123/tasks/create"),
+            ("GET", "/users/123/update"),
             ("HEAD", "/users/delete"),
             ("OPTIONS", "/api/save?query=mutation+x"),
         ] {
@@ -4071,6 +4097,10 @@ mod tests {
             // A page word reads only as the last segment of a call without a query.
             "/cart/add/123",
             "/favorites/add/9",
+            // Add and save after an object id act on that object.
+            "/cart/123/add",
+            "/wishlist/123/add",
+            "/posts/123/save",
             "/wishlist/add?id=1",
             "/bookmarks/save?id=1",
             "/profile/update?email=x",
@@ -4118,6 +4148,13 @@ mod tests {
         assert_eq!(stored_effect("GET", "/profile/update", false, write), read);
         // A page word reads only as the last segment.
         assert_eq!(stored_effect("GET", "/cart/add/{id0}", false, write), write);
+        assert_eq!(stored_effect("GET", "/cart/{id0}/add", false, write), write);
+        assert_eq!(
+            stored_effect("GET", "/posts/{id0}/edit", false, write),
+            read
+        );
+        let next = "/_next/data/{id0}/portfolio/create.json";
+        assert_eq!(stored_effect("GET", next, false, write), read);
     }
 
     #[test]
