@@ -47,7 +47,7 @@ const USAGE: &str = "usage: scan-bench list | run <target> [--intensity redteam|
                      | api <site> [flags] | export <run folder> [...] | \
                      export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL] | \
                      rescore <run folder> [--key <ground-truth.json>]";
-const USAGE_API: &str = "usage: scan-bench api <site> [--pages N] [--no-explore] [--sign-in] [--price IN,CACHE_READ,OUT] \
+const USAGE_API: &str = "usage: scan-bench api <site> [--pages N] [--no-explore] [--sign-in | --sign-in-as ROLE] [--price IN,CACHE_READ,OUT] \
                                         [--app PATH] [--build SHA] [--timeout SECS]";
 const USAGE_EXPORT: &str =
     "usage: scan-bench export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]";
@@ -491,6 +491,72 @@ fn revb(root: &Path, user_data: &Path, tool: &str, args: &Value) -> Result<Strin
     Ok(text)
 }
 
+/// Only the sibling scan-sites executable can own an API bench listener.
+/// It binds before creating its log, so an occupied port never counts as ready.
+struct ApiCopy(Child);
+
+impl ApiCopy {
+    fn start(site: &str, url: &str, hits: &Path) -> Result<Self, String> {
+        let origin = truth::api_origin(site, url)?;
+        if hits.symlink_metadata().is_ok() {
+            return Err("the copy needs a fresh hit log".into());
+        }
+        let program = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("scan-sites");
+        let child = Command::new(program)
+            .arg(site)
+            .arg("--hits")
+            .arg(hits)
+            .env("REVER_BENCH_ORIGIN", origin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            // Read only after it exits: it says one line at start and why it stopped.
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("scan-sites: {e}"))?;
+        let mut copy = Self(child);
+        for _ in 0..100 {
+            copy.running()?;
+            if hits.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                return Ok(copy);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err("scan-sites did not create its own hit log".into())
+    }
+
+    fn running(&mut self) -> Result<(), String> {
+        if self.0.try_wait().map_err(|e| e.to_string())?.is_some() {
+            let mut said = String::new();
+            if let Some(mut stderr) = self.0.stderr.take() {
+                let _ = stderr.read_to_string(&mut said);
+            }
+            return Err(format!(
+                "the dedicated copy exited or could not bind its port: {}",
+                said.trim()
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ApiCopy {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A private directory that was not present before this run.
+fn fresh_dir(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
 /// The fixture's server, started here when nothing listens on the target's port. Its
 /// stderr is kept for the error message when it does not come up.
 struct Server(Option<Child>);
@@ -546,11 +612,6 @@ impl Server {
             "{command} did not start listening on {authority}: {}",
             said.trim()
         ))
-    }
-
-    /// Whether this run started the server.
-    fn started(&self) -> bool {
-        self.0.is_some()
     }
 
     fn stop(self) {
@@ -720,7 +781,14 @@ impl App {
             .join(" | ")
     }
 
-    fn stop(mut self) {
+    fn stop(self) {
+        drop(self);
+    }
+}
+
+/// A panic after the start must not leave the app on a data folder that is removed.
+impl Drop for App {
+    fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -732,6 +800,43 @@ mod tests {
 
     fn args<const N: usize>(list: [&str; N]) -> Vec<String> {
         list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn a_copy_that_exits_says_why() {
+        let child = Command::new("sh")
+            .args(["-c", "echo address already in use >&2"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("sh");
+        let mut copy = ApiCopy(child);
+        let mut result = Ok(());
+        for _ in 0..200 {
+            result = copy.running();
+            if result.is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let error = result.expect_err("the copy exited");
+        assert!(error.contains("address already in use"), "{error}");
+    }
+
+    #[test]
+    fn dropping_the_app_stops_its_process() {
+        let child = Command::new("sleep").arg("30").spawn().expect("sleep");
+        let pid = child.id().to_string();
+        drop(App {
+            child,
+            stderr: Arc::default(),
+        });
+        let alive = Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(Stdio::null())
+            .status()
+            .expect("kill -0");
+        assert!(!alive.success(), "the app process outlived its App");
     }
 
     #[test]
