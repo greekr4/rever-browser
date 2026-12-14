@@ -134,14 +134,15 @@ pub fn read_site(path: &Path) -> Result<ShelfSite, LoadError> {
     versioned(site, path)
 }
 
-/// `site` when this rever reads its version.
-fn versioned(site: ShelfSite, path: &Path) -> Result<ShelfSite, LoadError> {
+/// `site`, [tidied](ShelfSite::tidy), when this rever reads its version.
+fn versioned(mut site: ShelfSite, path: &Path) -> Result<ShelfSite, LoadError> {
     if site.version > SHELF_VERSION {
         return Err(LoadError {
             path: path.to_owned(),
             message: "written by a newer version of the app".to_owned(),
         });
     }
+    site.tidy();
     Ok(site)
 }
 

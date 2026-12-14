@@ -241,7 +241,13 @@ pub const OUTCOME_UNKNOWN: &str = "action_outcome_unknown";
 
 const STATIC_EXT: &[&str] = &[
     ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".woff2", ".ico", ".map",
+    ".otf", ".ttf", ".eot", ".wasm", ".webp", ".avif", ".mp4",
 ];
+
+/// Next.js build output and dev server tooling a page fetches. `/_next/data/` is not
+/// among them: it is the page data. Matched anywhere in the path, so a `basePath`
+/// before them counts too.
+const STATIC_PATHS: &[&str] = &["/_next/static/", "/__nextjs_", "/_next/webpack-hmr"];
 
 const DROPPED_TYPES: &[&str] = &[
     "script",
@@ -587,6 +593,7 @@ pub fn secret_field(key: &str) -> bool {
 pub fn static_asset(path: &str) -> bool {
     let lower = path.to_lowercase();
     STATIC_EXT.iter().any(|ext| lower.ends_with(ext))
+        || STATIC_PATHS.iter().any(|part| lower.contains(part))
 }
 
 /// A JSONP data request looks like a script load. Recognize one callback name
@@ -859,12 +866,19 @@ fn templify(pathname: &str, origin: &str, members: &BTreeSet<&str>) -> String {
             let member = !members.is_empty()
                 && seg.starts_with('v')
                 && members.contains(format!("{origin}{}", &pathname[..end]).as_str());
-            let suffix = seg.split_once('.').and_then(|(stem, ext)| {
-                (!stem.is_empty()
-                    && stem.bytes().all(|b| b.is_ascii_digit())
-                    && ext.starts_with(|c: char| c.is_ascii_alphabetic())
-                    && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
-                .then(|| &seg[stem.len()..])
+            // A placeholder an earlier compile made: a saved record read again. A
+            // captured path never holds a brace, the URL parser escapes it.
+            let held = seg
+                .strip_prefix('{')
+                .and_then(|rest| rest.split_once('}'))
+                .map(|(_, ext)| ext);
+            let suffix = held.or_else(|| {
+                seg.split_once('.').and_then(|(stem, ext)| {
+                    (is_dynamic(stem)
+                        && ext.starts_with(|c: char| c.is_ascii_alphabetic())
+                        && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    .then(|| &seg[stem.len()..])
+                })
             });
             if !member && !is_dynamic(seg) && suffix.is_none() {
                 return seg.to_owned();
@@ -877,7 +891,31 @@ fn templify(pathname: &str, origin: &str, members: &BTreeSet<&str>) -> String {
         .join("/")
 }
 
-fn slugify(method: &str, template: &str) -> String {
+/// The template the compiler makes of `path` alone, without the numbered members of a
+/// collection. A template it already made comes back the same.
+pub(crate) fn template_of(path: &str) -> String {
+    templify(path, "", &BTreeSet::new())
+}
+
+/// The path parameter values a query key may copy without being a parameter of its own:
+/// Next.js appends a data route's dynamic segments to its query, and its server reads
+/// them from the path. Elsewhere a key with the path's value may still be read, and a
+/// short or numeric value can match by chance (`/forums/1?page=1`), so none counts.
+fn copied_values<'a>(path: &'a str, template: &str) -> Vec<&'a str> {
+    if !path.contains("/_next/data/") {
+        return Vec::new();
+    }
+    path.split('/')
+        .zip(template.split('/'))
+        .filter_map(|(seg, slot)| {
+            let (_, ext) = slot.strip_prefix('{')?.split_once('}')?;
+            seg.strip_suffix(ext)
+        })
+        .filter(|value| value.len() >= 4 && !value.bytes().all(|b| b.is_ascii_digit()))
+        .collect()
+}
+
+pub(crate) fn slugify(method: &str, template: &str) -> String {
     let mut body = String::with_capacity(template.len());
     for c in template.to_lowercase().chars() {
         if matches!(c, '{' | '}' | '/' | '-') {
@@ -989,6 +1027,10 @@ struct Cluster {
     session_headers: BTreeSet<String>,
     pointers: Vec<String>,
     raw_for_effect: String,
+    /// Query keys seen carrying a path parameter's value, and keys seen with any other
+    /// value. Next.js sends a dynamic route segment as a query key too.
+    path_copies: BTreeSet<String>,
+    own_values: BTreeSet<String>,
 }
 
 fn add_fields<K: AsRef<str>, V: AsRef<str>>(
@@ -1075,7 +1117,7 @@ fn read_post(post: &str, headers: Option<&Record<String>>) -> PostBody {
     }
 }
 
-fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url) {
+fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url, path_values: &[&str]) {
     cluster.count += 1;
     cluster.last_status = call.status.unwrap_or(cluster.last_status);
     cluster.ids.push(call.request_id.clone());
@@ -1083,6 +1125,14 @@ fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url) {
         cluster.is_json = true;
     }
     add_fields(&mut cluster.query, url.query_pairs());
+    for (key, value) in url.query_pairs() {
+        let seen = if path_values.contains(&value.as_ref()) {
+            &mut cluster.path_copies
+        } else {
+            &mut cluster.own_values
+        };
+        seen.insert(key.into_owned());
+    }
     let headers = call.request_headers.as_ref();
     for name in headers.into_iter().flat_map(|headers| headers.keys()) {
         if let Some(kept) = header_name(name) {
@@ -1134,6 +1184,24 @@ fn to_params(fields: &Record<CliParamKind>, required: bool) -> Record<CliParam> 
                         required,
                     },
                 )
+            })
+            .collect(),
+    )
+}
+
+/// The path flags of `template`: one required string for each placeholder.
+pub(crate) fn path_params(template: &str) -> Record<CliParam> {
+    js_key_order(
+        PLACEHOLDER_RE
+            .captures_iter(template)
+            .filter_map(|found| found.get(1))
+            .filter(|key| !secret_field(key.as_str()))
+            .map(|key| {
+                let param = CliParam {
+                    kind: CliParamKind::String,
+                    required: true,
+                };
+                (key.as_str().to_owned(), param)
             })
             .collect(),
     )
@@ -1199,7 +1267,12 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
                 last_status: call.status.unwrap_or(0),
                 ..Cluster::default()
             });
-        absorb(cluster, call, &url);
+        absorb(
+            cluster,
+            call,
+            &url,
+            &copied_values(&path, &cluster.template),
+        );
     }
 
     let mut clusters: Vec<Cluster> = groups.into_values().collect();
@@ -1230,10 +1303,15 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
     });
     let mut used: BTreeSet<String> = BTreeSet::new();
     let mut commands = Vec::new();
-    for cluster in clusters {
+    for mut cluster in clusters {
         if cluster.ids.is_empty() {
             continue;
         }
+        // A key that only ever copied a path parameter adds nothing to the path flag.
+        let (copies, own) = (&cluster.path_copies, &cluster.own_values);
+        cluster
+            .query
+            .retain(|key, _| !copies.contains(key) || own.contains(key));
         // The effect is judged on the derived name, so a friendly name chosen by
         // the caller can never turn a write into a read.
         let derived = slugify(&cluster.method, &cluster.template);
@@ -1245,20 +1323,7 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
             name.push_str("-x");
         }
         used.insert(name.clone());
-        let params = js_key_order(
-            PLACEHOLDER_RE
-                .captures_iter(&cluster.template)
-                .filter_map(|found| found.get(1))
-                .filter(|key| !secret_field(key.as_str()))
-                .map(|key| {
-                    let param = CliParam {
-                        kind: CliParamKind::String,
-                        required: true,
-                    };
-                    (key.as_str().to_owned(), param)
-                })
-                .collect(),
-        );
+        let params = path_params(&cluster.template);
         let json = to_params(&cluster.json_body, false);
         let form = to_params(&cluster.form_body, false);
         let body = if !json.is_empty() {
@@ -3166,6 +3231,117 @@ mod tests {
         assert!(static_asset("/x.map"));
         assert!(!static_asset("/a.json"));
         assert!(!static_asset("/x.jsx"));
+    }
+
+    #[rstest]
+    #[case("/font/pdf/a.otf")]
+    #[case("/f/a.TTF")]
+    #[case("/f/a.eot")]
+    #[case("/m/a.wasm")]
+    #[case("/i/a.webp")]
+    #[case("/i/a.avif")]
+    #[case("/v/a.mp4")]
+    #[case("/_next/static/development/_devPagesManifest.json")]
+    #[case("/_next/static/chunks/app.txt")]
+    #[case("/__nextjs_original-stack-frames")]
+    #[case("/_next/webpack-hmr")]
+    fn fonts_binaries_and_next_dev_tooling_are_static(#[case] path: &str) {
+        assert!(static_asset(path), "{path}");
+    }
+
+    #[rstest]
+    #[case("/_next/data/build/posts.json")]
+    #[case("/_next/data/build/posts/12.json")]
+    #[case("/api/next/static")]
+    fn next_data_and_api_paths_are_not_static(#[case] path: &str) {
+        assert!(!static_asset(path), "{path}");
+    }
+
+    #[test]
+    fn a_fetched_font_or_dev_manifest_makes_no_command() {
+        let data = compile(&[
+            call("a", "https://t.example/font/pdf/a.otf"),
+            call(
+                "b",
+                "https://t.example/_next/static/development/_devPagesManifest.json",
+            ),
+            post(
+                "c",
+                "https://t.example/__nextjs_original-stack-frames",
+                "{}",
+            ),
+            call("d", "https://t.example/_next/data/build/posts.json"),
+        ]);
+        assert_eq!(paths(&data), ["/_next/data/build/posts.json"]);
+    }
+
+    #[test]
+    fn any_id_shape_with_an_extension_folds_into_one_route() {
+        let data = compile(&[
+            call(
+                "a",
+                &format!("https://t.example/_next/data/b/posts/{UUID}.json"),
+            ),
+            call(
+                "b",
+                &format!("https://t.example/_next/data/b/posts/{UUID_2}.json"),
+            ),
+            call("c", "https://t.example/kits/KIT-1.json"),
+            call("d", "https://t.example/kits/KIT-2.json"),
+            call("e", "https://t.example/blobs/0123456789abcdef0123.json"),
+        ]);
+        assert_eq!(
+            paths(&data),
+            [
+                "/_next/data/b/posts/{id0}.json",
+                "/kits/{id0}.json",
+                "/blobs/{id0}.json"
+            ]
+        );
+        assert_eq!(data.commands[0].evidence_request_ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_query_key_that_copies_a_path_parameter_is_no_flag() {
+        let data = compile(&[
+            call(
+                "a",
+                &format!("https://t.example/_next/data/b/posts/{UUID}.json?id={UUID}&tab=info"),
+            ),
+            call(
+                "b",
+                &format!("https://t.example/_next/data/b/posts/{UUID_2}.json?id={UUID_2}"),
+            ),
+        ]);
+        assert_eq!(data.commands.len(), 1);
+        let query: Vec<&str> = data.commands[0].query.keys().map(String::as_str).collect();
+        assert_eq!(query, ["tab"]);
+    }
+
+    #[test]
+    fn a_query_key_that_differs_from_the_path_once_stays_a_flag() {
+        let data = compile(&[
+            call("a", "https://t.example/users/12?ref=12"),
+            call("b", "https://t.example/users/13?ref=home"),
+            call("c", "https://t.example/plain?ref=plain"),
+        ]);
+        assert!(data.commands[0].query.contains_key("ref"));
+        assert!(data.commands[1].query.contains_key("ref"));
+    }
+
+    /// One call is all a compile may see. A key equal to the path value by chance, or
+    /// one an API outside a Next.js data route may read, stays a flag.
+    #[rstest]
+    #[case("https://t.example/forums/1/threads?page=1&limit=20", "page")]
+    #[case("https://t.example/items/20?limit=20", "limit")]
+    #[case("https://t.example/_next/data/b/forums/1.json?page=1", "page")]
+    #[case(
+        "https://t.example/orgs/550e8400-e29b-41d4-a716-446655440000/members?org=550e8400-e29b-41d4-a716-446655440000",
+        "org"
+    )]
+    fn a_single_call_keeps_a_query_key_that_equals_the_path(#[case] url: &str, #[case] key: &str) {
+        let data = compile(&[call("a", url)]);
+        assert!(data.commands[0].query.contains_key(key), "{url}");
     }
 
     #[test]

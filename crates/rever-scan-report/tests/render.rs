@@ -58,6 +58,7 @@ fn row(method: &str, path: &str) -> EndpointRow {
             &format!("Observed {method} 3 time(s)."),
         )),
         summary: None,
+        earlier_session: false,
     }
 }
 

@@ -551,6 +551,7 @@ impl Browser {
                 &crate::scan_report::api_seen(scan.endpoints.sorted(), scan.since_ms),
                 &self.api_shelf(scan, cx),
                 self.scan_mcp.clone(),
+                scan.since_ms,
             );
         }
         let scope = resolve_export_scope(Some(target), None, false).scope;
@@ -747,6 +748,7 @@ impl Browser {
                 // An API scan's Markdown report is its map.
                 ScanPurpose::ApiScan => Ok(crate::scan_report::api_map_markdown(
                     crate::scan_report::api_site(&self.api_shelf(&scan, cx), scan.target()),
+                    scan.since_ms,
                 )),
             };
             actions.extend(scan.set_report(report));
