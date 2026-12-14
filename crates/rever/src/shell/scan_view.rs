@@ -14,9 +14,13 @@ use super::redteam::{
 use crate::app::{Browser, PageFrame};
 use crate::scan::{ScanAgent, ScanPurpose, TabStatus, shown_agent};
 
-/// Agent 1, 2 and 3 in green, blue and amber, then the same again.
+/// Agent colours in turn: green, blue, amber, violet, rose, teal, then again. Each
+/// reads on the dark skin.
 pub(super) fn agent_color(number: u32) -> u32 {
-    [CRT_GREEN, CRT_INFO, 0xe0_a3_3e][(number.max(1) as usize - 1) % 3]
+    const COLORS: [u32; 6] = [
+        CRT_GREEN, CRT_INFO, 0xe0_a3_3e, 0xa7_8b_fa, 0xe0_6c_9f, 0x3f_b8_af,
+    ];
+    COLORS[(number.max(1) as usize - 1) % COLORS.len()]
 }
 
 /// How a page chip reads: its mark and colour, and whether it still waits (dashed).
@@ -653,10 +657,10 @@ mod tests {
     }
 
     #[test]
-    fn agents_take_green_blue_and_amber_in_turn() {
+    fn agents_past_the_third_take_colours_of_their_own_then_repeat() {
         assert_eq!(
-            [1, 2, 3, 4].map(agent_color),
-            [CRT_GREEN, CRT_INFO, 0xe0_a3_3e, CRT_GREEN]
+            [1, 4, 5, 6, 7].map(agent_color),
+            [CRT_GREEN, 0xa7_8b_fa, 0xe0_6c_9f, 0x3f_b8_af, CRT_GREEN]
         );
     }
 
