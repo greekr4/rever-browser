@@ -1,0 +1,12 @@
+diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/webstorage_thread.rs b/webstorage_thread.rs
+--- a/webstorage_thread.rs	2026-12-13 05:34:20
++++ b/webstorage_thread.rs	2026-12-13 05:34:20
+@@ -97,6 +97,8 @@
+         src: WebViewId,
+         dest: WebViewId,
+     },
++    /// rever patch: drops the session storage data of a webview that has closed.
++    CloseWebView(WebViewId),
+ 
+     /// gets the list of origin descriptors for given storage type
+     ///

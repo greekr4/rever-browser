@@ -554,6 +554,21 @@ impl Engine {
         Ok(id)
     }
 
+    /// Open a tab that starts with a copy of the session storage of the tab `source`:
+    /// the whole-tab copy a window that `source` opens gets, made before the page's
+    /// first script runs. Each origin still reads its own area only. Without a page
+    /// in `source` the tab opens as any other.
+    pub fn open_with_session_of(
+        &mut self,
+        url: Url,
+        size: PhysicalSize<u32>,
+        source: TabId,
+    ) -> Result<TabId, String> {
+        let id = self.reserve();
+        self.open_page(id, url, size, Some(source))?;
+        Ok(id)
+    }
+
     /// An id for a tab whose page is opened later with [`Engine::open_as`].
     pub fn reserve(&self) -> TabId {
         let id = TabId(self.next_id.get());
@@ -563,6 +578,16 @@ impl Engine {
 
     /// Open the page of the tab `id`: one that was reserved, or closed to sleep.
     pub fn open_as(&mut self, id: TabId, url: Url, size: PhysicalSize<u32>) -> Result<(), String> {
+        self.open_page(id, url, size, None)
+    }
+
+    fn open_page(
+        &mut self,
+        id: TabId,
+        url: Url,
+        size: PhysicalSize<u32>,
+        session_of: Option<TabId>,
+    ) -> Result<(), String> {
         let context = Rc::new(
             SoftwareRenderingContext::new(size)
                 .map_err(|error| format!("could not create a rendering surface: {error:?}"))?,
@@ -574,7 +599,12 @@ impl Engine {
             rever_inject::visualizer::VISUALIZER_INIT_SCRIPT.to_owned(),
             None,
         )));
-        let webview = WebViewBuilder::new(&self.servo, context.clone())
+        let mut builder = WebViewBuilder::new(&self.servo, context.clone());
+        // Asked of Servo before the page: no script of it runs ahead of the copy.
+        if let Some(source) = session_of.and_then(|tab| self.page(tab)) {
+            builder = builder.clone_session_storage_from(&source.webview);
+        }
+        let webview = builder
             .user_content_manager(scripts.clone())
             .url(url)
             .hidpi_scale_factor(euclid::Scale::new(self.scale))
@@ -1234,10 +1264,173 @@ mod tests {
     #[test]
     fn page_cursor_and_entry_animation_reach_the_window() {
         let mut page = Headless::new();
+        a_tab_opened_with_the_session_of_another_starts_with_its_entries(&mut page);
         a_tab_that_is_not_painted_keeps_its_page_and_paints_again(&mut page);
         cursor_none_is_reported(&mut page);
         animation_behind_a_slow_stylesheet_starts_at_its_first_keyframe(&mut page);
         a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
+    }
+
+    /// A site on an origin of its own (its port): `/set` and `/set-other` write the
+    /// session storage, and any other path keeps what its first script read there in
+    /// `window.first`.
+    fn session_site() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let body = if request[..read].starts_with(b"GET /set ") {
+                    "<!doctype html><script>sessionStorage.setItem('signin', 'start tab');\
+                    sessionStorage.setItem('blob', 'x'.repeat(400000));\
+                    window.first = 'set';</script>"
+                } else if request[..read].starts_with(b"GET /set-other ") {
+                    "<!doctype html><script>sessionStorage.setItem('signin', 'other origin');\
+                    window.first = 'set other';</script>"
+                } else {
+                    "<!doctype html><script>\
+                    window.first = String(sessionStorage.getItem('signin'));</script>"
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                        Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        format!("http://{address}")
+    }
+
+    /// What the page's first script left in `window.first`.
+    fn first_read(page: &mut Headless) -> String {
+        let mut read = String::new();
+        for _ in 0..200 {
+            read = page.evaluate("window.first");
+            if read.starts_with("Ok(String(") {
+                break;
+            }
+        }
+        read
+    }
+
+    /// The bytes Servo holds as session storage, for all tabs together.
+    fn session_storage_bytes(page: &mut Headless) -> usize {
+        use servo::profile_traits::mem::MemoryReportResult;
+        let answer = Arc::new(Mutex::new(None));
+        let slot = answer.clone();
+        let answered = servo_base::generic_channel::GenericCallback::new(
+            move |result: Result<MemoryReportResult, _>| {
+                let Ok(result) = result else { return };
+                let bytes = result
+                    .results
+                    .into_iter()
+                    .flat_map(|process| process.reports)
+                    .filter(|report| report.path == ["storage", "session"])
+                    .map(|report| report.size)
+                    .sum();
+                *slot.lock().unwrap() = Some(bytes);
+            },
+        )
+        .unwrap();
+        page.engine.servo.create_memory_report(answered);
+        assert!(
+            page.spin(|_| answer.lock().unwrap().is_some()),
+            "no memory report"
+        );
+        answer.lock().unwrap().take().unwrap()
+    }
+
+    /// How often the session check opens two tabs and closes them at once.
+    const SESSION_ROUNDS: usize = 20;
+
+    /// The tab a scan opens: it has the entries of the tab it was given when its first
+    /// script runs, and they are let go when it closes. A tab opened as any other has
+    /// none of them.
+    fn a_tab_opened_with_the_session_of_another_starts_with_its_entries(page: &mut Headless) {
+        const BLOB: usize = 400_000;
+        let site = session_site();
+        let size = PhysicalSize::new(400, 300);
+        let url = |path: &str| Url::parse(&format!("{site}{path}")).unwrap();
+        let start = page.engine.open(url("/set"), size).unwrap();
+        page.tab = start;
+        assert_eq!(first_read(page), r#"Ok(String("set"))"#);
+        // The start tab goes on to another origin and writes the same key there.
+        let other = session_site();
+        let other_url = |path: &str| Url::parse(&format!("{other}{path}")).unwrap();
+        page.engine.load(start, other_url("/set-other"));
+        let moved = (0..200).any(|_| page.evaluate("window.first") == r#"Ok(String("set other"))"#);
+        assert!(moved, "the start tab did not reach the other origin");
+        let alone = session_storage_bytes(page);
+        assert!(alone >= BLOB, "the start tab holds {alone} bytes");
+
+        page.tab = page.engine.open(url("/read"), size).unwrap();
+        assert_eq!(first_read(page), r#"Ok(String("null"))"#, "an ordinary tab");
+        page.engine.close(page.tab);
+
+        page.tab = page
+            .engine
+            .open_with_session_of(url("/read"), size, start)
+            .unwrap();
+        assert_eq!(
+            first_read(page),
+            r#"Ok(String("start tab"))"#,
+            "a tab opened with the start tab's session storage"
+        );
+        let copied = session_storage_bytes(page);
+        assert!(
+            copied >= alone + BLOB,
+            "the copy holds {copied} bytes, the start tab alone {alone}"
+        );
+        page.engine.close(page.tab);
+        // The whole tab was copied, and each origin reads its own area only.
+        page.tab = page
+            .engine
+            .open_with_session_of(other_url("/read"), size, start)
+            .unwrap();
+        assert_eq!(first_read(page), r#"Ok(String("other origin"))"#);
+        // The start tab keeps its own: the copy is not a move.
+        page.engine.close(page.tab);
+        page.tab = start;
+        assert_eq!(
+            page.evaluate("sessionStorage.getItem('signin')"),
+            r#"Ok(String("other origin"))"#
+        );
+        // Opened and closed at once, many times: a close that overtakes the page's load,
+        // a copy taken from a tab that closes the same moment, and a close with no
+        // turn of Servo in between.
+        for round in 0..SESSION_ROUNDS {
+            let tab = page
+                .engine
+                .open_with_session_of(url("/read"), size, start)
+                .unwrap();
+            let child = page
+                .engine
+                .open_with_session_of(url("/read"), size, tab)
+                .unwrap();
+            if round % 2 == 0 {
+                page.engine.pump();
+            }
+            page.engine.close(tab);
+            page.engine.close(child);
+        }
+        let mut left = copied;
+        for _ in 0..50 {
+            left = session_storage_bytes(page);
+            if left < alone + BLOB / 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            left < alone + BLOB / 2,
+            "a closed tab's copy is still held: {left} bytes, the start tab alone {alone}"
+        );
+        page.engine.close(start);
     }
 
     /// A scan tab's beacon (sent with no tab), a `MERGE`, a form POST and a WebSocket
