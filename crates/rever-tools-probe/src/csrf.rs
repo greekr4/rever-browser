@@ -475,7 +475,7 @@ impl Tool for CsrfProbe {
                 set_header(&mut variant, "Origin", ATTACKER_ORIGIN);
                 drop_header(&mut variant, "Referer");
                 let out = send(&variant, SEND_TIMEOUT).await;
-                let sent = out.status != 0 && out.error.is_none();
+                let sent = out.answered();
                 let confirmed = sent && (200..300).contains(&out.status);
                 ActiveResult {
                     confirmed,
