@@ -558,15 +558,19 @@ pub(crate) fn api_map_markdown(
     let summarized = site.endpoints.iter().filter_map(summary).count();
     if summarized > 0 {
         out.push_str(&format!(
-            "{summarized} of {} endpoint(s) summarized. A summary is what the model read from \
+            "{summarized} of the {} endpoint(s) of {} summarized. A summary is what the model read from \
              the path and the field names: an inference, not a fact read from the site.\n\n",
-            site.endpoints.len()
+            site.endpoints.len(),
+            site.title
         ));
     }
     if now.is_empty() {
         out.push_str("No API endpoint was called during the scan.\n");
     } else {
-        out.push_str(&format!("{} endpoint(s).\n\n", now.len()));
+        out.push_str(&format!(
+            "{} endpoint(s) called during the scan.\n\n",
+            now.len()
+        ));
         let lines: Vec<String> = now
             .iter()
             .filter_map(|e| {
@@ -1284,7 +1288,17 @@ pub(crate) mod tests {
             .into_iter()
             .collect();
             let map = api_map_markdown(Some(&shelf), 100, &summaries);
-            assert!(map.contains("2 of 3 endpoint(s) summarized."), "{map}");
+            assert!(
+                map.contains(&format!(
+                    "2 of the 3 endpoint(s) of {} summarized.",
+                    shelf.title
+                )),
+                "{map}"
+            );
+            assert!(
+                map.contains("2 endpoint(s) called during the scan."),
+                "{map}"
+            );
             assert!(
                 map.contains("- `GET /api/cart`: Reads the cart. Takes nothing."),
                 "{map}"

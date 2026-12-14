@@ -1051,7 +1051,7 @@ impl Browser {
             };
             let items = crate::scan_summary::items(&rows, &captured);
             if !items.is_empty() && !self.scan_summary.stopped(since) {
-                scan.note(format!("Summarizing {} endpoint(s)", items.len()));
+                scan.note(crate::scan_summary::start_line(&items));
             }
             // The scan's own model, through the same CLI its workers ran on, in a
             // session without tools: the endpoint lines are the site's text.
