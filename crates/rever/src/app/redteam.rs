@@ -908,13 +908,13 @@ impl Browser {
 
     /// Let go of what an API scan held and put the scope back as it was.
     fn release_scan_fence(&mut self) {
+        // No mark outlives its scan.
+        self.scan_marks.clear();
         let Some(hold) = self.scan_fence.take() else {
             return;
         };
         if hold.explore {
-            self.tool_context
-                .state::<rever_tools_browser::explore_share::ExploreShare>()
-                .stop();
+            rever_tools_browser::action_marks::stop_share(&self.tool_context);
             self.public_grace_until = Some(std::time::Instant::now() + PUBLIC_GRACE);
         }
         hold.release(&crate::agent::SCAN_TOOL_ALLOW);

@@ -380,43 +380,17 @@ fn short_page(page: &str) -> String {
         },
         None => page,
     };
-    // A readable slug (`/how-to-build-a-rust-engine`) stays: a token mixes digits in.
+    // A readable slug (`/how-to-build-a-rust-engine`) stays: a token has digits in it.
     TOKEN_SEGMENT
         .replace_all(path, |found: &regex::Captures| {
             let segment = &found[0];
-            let mixed = segment.chars().any(|c| c.is_ascii_digit())
-                && segment.chars().any(|c| c.is_ascii_alphabetic());
-            if mixed {
+            if segment.chars().any(|c| c.is_ascii_digit()) {
                 "/{token}".to_owned()
             } else {
                 segment.to_owned()
             }
         })
         .into_owned()
-}
-
-/// Words that name a secret field in a Korean label. The ASCII split of
-/// [`names_a_secret`] sees no word in Hangul.
-const SECRET_WORDS_KO: [&str; 10] = [
-    "비밀번호",
-    "비번",
-    "암호",
-    "패스워드",
-    "인증번호",
-    "인증 번호",
-    "보안코드",
-    "보안 코드",
-    "주민등록번호",
-    "카드번호",
-];
-
-/// Whether an element label names a field whose value is a secret.
-pub(super) fn names_a_secret(label: &str) -> bool {
-    label
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(rever_core::secret_scan::is_sensitive_field)
-        || label.to_ascii_lowercase().contains("password")
-        || SECRET_WORDS_KO.iter().any(|word| label.contains(word))
 }
 
 /// The model's own words with what may be a secret masked: the word after one that
@@ -460,11 +434,9 @@ fn capitalized(text: &str) -> String {
 /// Typed `text` as the scan view may show it: dots when the field's `label` names a
 /// secret, and when it is not known, since the field may be a password.
 pub fn shown_typed(label: Option<&str>, typed: &str) -> String {
-    if label.is_none_or(names_a_secret) || typed.contains(super::run_log::MASK) {
-        "•".repeat(typed.chars().count().clamp(4, 12))
-    } else {
-        typed.to_owned()
-    }
+    // Text the file masked shows as dots too.
+    let label = label.filter(|_| !typed.contains(super::run_log::MASK));
+    rever_core::secret_scan::typed_for_view(label, typed)
 }
 
 /// `text` as a line may show it: secrets masked as in the log file and the report,
@@ -686,6 +658,10 @@ mod tests {
         assert_eq!(
             short_page("https://b.test/blog/how-to-build-a-rust-engine"),
             "/blog/how-to-build-a-rust-engine"
+        );
+        assert_eq!(
+            short_page("https://b.test/order/202612141530998877665544"),
+            "/order/{token}"
         );
     }
 

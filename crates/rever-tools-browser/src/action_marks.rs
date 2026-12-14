@@ -25,8 +25,16 @@ pub struct ActionMark {
     pub point: RefPoint,
     /// The element as `role "name"`.
     pub label: String,
-    /// The text typed, unmasked: the app masks it before it is shown.
+    /// The text typed as the view may show it: dots for a secret field or one of no
+    /// name. The raw text is never held.
     pub typed: Option<String>,
+}
+
+/// The scan stopped sharing its pages: its marks go with it, so none waits for the
+/// next scan.
+pub fn stop_share(ctx: &rever_tools_api::tool::ToolContext) {
+    ctx.state::<crate::explore_share::ExploreShare>().stop();
+    ctx.state::<ActionMarks>().take();
 }
 
 /// The marks of the running scan's workers, taken by the app on each pump.

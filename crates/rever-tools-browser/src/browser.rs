@@ -1840,6 +1840,76 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_tab_that_is_no_scan_agent_tab_leaves_no_mark_while_a_scan_explores() {
+        use crate::action_marks::ActionMarks;
+        let (_, [one, _], ctx) = background_tabs();
+        call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+            .await
+            .unwrap();
+        // The scan shares its pages, but tab 1 is not one of its agents' tabs.
+        ctx.state::<ExploreShare>().start();
+        let tab = Tab {
+            index: 1,
+            browser: one.clone(),
+        };
+        click_ref_in(&ctx, &tab, "r1").await.unwrap();
+        type_ref_in(&ctx, &tab, "r1", "hello", false).await.unwrap();
+        assert!(ctx.state::<ActionMarks>().take().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_typed_secret_is_never_held_raw_in_a_mark() {
+        use crate::action_marks::ActionMarks;
+        for (name, held) in [
+            ("Password", "••••••••"),
+            ("비밀번호", "••••••••"),
+            ("", "••••••••"),
+            ("Search", "hunter22"),
+        ] {
+            let (_, [one, _], ctx) = background_tabs();
+            let mut page = button_page("https://b.test/", name);
+            page["nodes"][1]["role"]["value"] = json!("textbox");
+            *one.capture.lock().unwrap() = Some(page);
+            call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+                .await
+                .unwrap();
+            start_share(&ctx);
+            let tab = Tab {
+                index: 1,
+                browser: one.clone(),
+            };
+            type_ref_in(&ctx, &tab, "r1", "hunter22", false)
+                .await
+                .unwrap();
+            let marks = ctx.state::<ActionMarks>().take();
+            assert_eq!(marks[0].typed.as_deref(), Some(held), "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_marks_go_when_the_scan_stops_sharing() {
+        use crate::action_marks::{ActionMarks, stop_share};
+        let (_, [one, _], ctx) = background_tabs();
+        call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+            .await
+            .unwrap();
+        start_share(&ctx);
+        let tab = Tab {
+            index: 1,
+            browser: one.clone(),
+        };
+        click_ref_in(&ctx, &tab, "r1").await.unwrap();
+        stop_share(&ctx);
+        assert_eq!(
+            (
+                ctx.state::<ActionMarks>().take().len(),
+                ctx.state::<ExploreShare>().active()
+            ),
+            (0, false)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_scan_worker_cannot_send_by_enter_or_by_click() {
         for (name, role) in [
             ("Write a message", "textbox"),
