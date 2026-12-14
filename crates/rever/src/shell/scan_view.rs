@@ -18,7 +18,7 @@ use super::redteam::{
 };
 use crate::app::{Browser, PageFrame};
 use crate::scan::{
-    Activity, ActivityTag, ScanAgent, ScanPurpose, TabStatus, clean_line, shown_agent, shown_typed,
+    Activity, ActivityTag, ScanAgent, ScanPurpose, TabStatus, clean_line, shown_agent,
 };
 
 /// How long a mark shows over the live view. The cursor glides to its point first.
@@ -57,11 +57,7 @@ pub(crate) fn keep_marks(kept: &mut Vec<ScanMark>, taken: Vec<ActionMark>, now: 
             .map(|old| old.point);
         let caption = match mark.kind {
             MarkKind::Click => format!("Click {}", mark.label),
-            MarkKind::Type => {
-                let named = mark.label.contains('"').then_some(mark.label.as_str());
-                let typed = mark.typed.as_deref().unwrap_or_default();
-                format!("Type \"{}\"", shown_typed(named, typed))
-            }
+            MarkKind::Type => format!("Type \"{}\"", mark.typed.as_deref().unwrap_or_default()),
         };
         let p = mark.point;
         kept.push(ScanMark {
@@ -1094,27 +1090,22 @@ mod tests {
     }
 
     #[test]
-    fn typed_text_shows_only_into_a_named_field_that_is_no_secret() {
-        let now = Instant::now();
+    fn a_mark_caption_names_the_action_with_the_text_the_mark_holds() {
         let mut marks = Vec::new();
         keep_marks(
             &mut marks,
             vec![
                 action(1, MarkKind::Type, "searchbox \"Search\"", Some("red shoes")),
-                action(1, MarkKind::Type, "textbox \"Password\"", Some("hunter22")),
-                action(1, MarkKind::Type, "textbox \"비밀번호\"", Some("hunter22")),
-                action(1, MarkKind::Type, "textbox", Some("hunter22")),
+                action(1, MarkKind::Type, "textbox \"Password\"", Some("••••••••")),
                 action(1, MarkKind::Click, "button \"Save draft\"", None),
             ],
-            now,
+            Instant::now(),
         );
         let captions: Vec<&str> = marks.iter().map(|mark| mark.caption.as_str()).collect();
         assert_eq!(
             captions,
             [
                 "Type \"red shoes\"",
-                "Type \"••••••••\"",
-                "Type \"••••••••\"",
                 "Type \"••••••••\"",
                 "Click button \"Save draft\"",
             ]

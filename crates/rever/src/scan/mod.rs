@@ -38,7 +38,7 @@ mod probes;
 mod prompts;
 mod run_log;
 
-pub use activity::{Activity, ActivityLog, Tag as ActivityTag, clean as clean_line, shown_typed};
+pub use activity::{Activity, ActivityLog, Tag as ActivityTag, clean as clean_line};
 pub(crate) use endpoints::{CapturedRequest, ws_candidates};
 pub(crate) use probes::{ProbeOutcomes, run_probes};
 #[cfg(test)]

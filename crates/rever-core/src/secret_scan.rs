@@ -65,6 +65,40 @@ pub static SECRET_PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
     ])
 });
 
+/// Words that name a secret field in a Korean label. The ASCII split of
+/// [`names_a_secret`] sees no word in Hangul.
+const SECRET_WORDS_KO: [&str; 10] = [
+    "비밀번호",
+    "비번",
+    "암호",
+    "패스워드",
+    "인증번호",
+    "인증 번호",
+    "보안코드",
+    "보안 코드",
+    "주민등록번호",
+    "카드번호",
+];
+
+/// Whether an element label names a field whose value is a secret.
+pub fn names_a_secret(label: &str) -> bool {
+    label
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(is_sensitive_field)
+        || label.to_ascii_lowercase().contains("password")
+        || SECRET_WORDS_KO.iter().any(|word| label.contains(word))
+}
+
+/// Typed `text` as a view may show it: dots when the field's `label` names a secret,
+/// and when it is not known, since the field may be a password.
+pub fn typed_for_view(label: Option<&str>, typed: &str) -> String {
+    if label.is_none_or(names_a_secret) {
+        "•".repeat(typed.chars().count().clamp(4, 12))
+    } else {
+        typed.to_owned()
+    }
+}
+
 /// JSON keys that name sensitive data. Reported even when the value is null or
 /// empty — a field like `pinCode: null` in a create-response proves the server
 /// stores it, which is the finding a red-team report wants.

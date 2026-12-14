@@ -126,8 +126,9 @@ pub(crate) async fn type_ref_in(
     Ok(described(&entry))
 }
 
-/// Note where a scan worker acts on its tab, for the scan view to mark. Only while a
-/// scan shares its pages: the element's box costs one more call into the page.
+/// Note where a scan worker acts on its own tab, for the scan view to mark. Only a
+/// scan agent's tab: the user's agent or another client acting meanwhile is not
+/// marked. The element's box costs one more call into the page.
 async fn mark(
     ctx: &ToolContext,
     tab: &Tab,
@@ -137,16 +138,21 @@ async fn mark(
     entry: &RefEntry,
     typed: Option<&str>,
 ) {
-    if !ctx.state::<crate::explore_share::ExploreShare>().active() {
+    if !ctx
+        .state::<crate::explore_share::ExploreShare>()
+        .is_worker(tab.index)
+    {
         return;
     }
+    let named = (!entry.name.is_empty()).then(|| described(entry));
     if let Ok(point) = snapshotter.point_for_ref(tab.browser.as_ref(), r).await {
         ctx.state::<ActionMarks>().push(ActionMark {
             tab: tab.index,
             kind,
             point,
             label: described(entry),
-            typed: typed.map(str::to_owned),
+            typed: typed
+                .map(|typed| rever_core::secret_scan::typed_for_view(named.as_deref(), typed)),
         });
     }
 }
