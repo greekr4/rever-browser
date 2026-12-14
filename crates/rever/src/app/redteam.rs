@@ -131,8 +131,7 @@ impl Browser {
         let pages = payload
             .get("pages")
             .and_then(serde_json::Value::as_i64)
-            .unwrap_or(20)
-            .clamp(1, 200) as u32;
+            .map(|pages| pages.clamp(1, 200) as u32);
         let intensity = payload
             .get("intensity")
             .and_then(serde_json::Value::as_str)
@@ -149,6 +148,11 @@ impl Browser {
             Some("api" | "apiScan" | "api_scan") => ScanPurpose::ApiScan,
             _ => ScanPurpose::RedTeam,
         };
+        // A Red Team launch without pages takes 20. An API Scan has no limit.
+        let pages = match purpose {
+            ScanPurpose::RedTeam => pages.or(Some(20)),
+            ScanPurpose::ApiScan => pages,
+        };
         let autostart = payload
             .get("autostart")
             .and_then(serde_json::Value::as_bool)
@@ -162,9 +166,9 @@ impl Browser {
         self.views
             .redteam_target
             .update(cx, |input, cx| input.set_text(url, cx));
-        self.views
-            .redteam_pages
-            .update(cx, |input, cx| input.set_text(pages.to_string(), cx));
+        self.views.redteam_pages.update(cx, |input, cx| {
+            input.set_text(pages.map(|pages| pages.to_string()).unwrap_or_default(), cx)
+        });
         self.redteam_intensity = intensity;
         self.set_scan_purpose(purpose, cx);
         // start_redteam still explores only a loopback target, or a public or lab one
@@ -255,7 +259,7 @@ impl Browser {
     /// that kind of scan starts with.
     pub(crate) fn set_scan_purpose(&mut self, purpose: ScanPurpose, cx: &mut Context<Self>) {
         self.redteam_purpose = purpose;
-        let pages = crate::scan::default_pages(purpose).to_string();
+        let pages = crate::scan::pages_placeholder(purpose);
         self.views
             .redteam_pages
             .update(cx, |input, cx| input.set_placeholder(pages, cx));
@@ -280,9 +284,10 @@ impl Browser {
             .read(cx)
             .text()
             .trim()
-            .parse()
-            .unwrap_or(crate::scan::default_pages(self.redteam_purpose))
-            .clamp(1, 200);
+            .parse::<u32>()
+            .ok()
+            .map(|pages| pages.clamp(1, 200))
+            .or_else(|| crate::scan::default_pages(self.redteam_purpose));
         self.redteam_pages = pages;
         self.redteam_notice = None;
         self.redteam_cli_env = Vec::new();
@@ -318,7 +323,7 @@ impl Browser {
         self.ws_probed.clear();
         let mut scan = crate::scan::ScanRun::new(
             &target,
-            pages,
+            pages.unwrap_or(crate::scan::RED_TEAM_PAGES),
             // "redteam" is the dialog's name for the orchestrator's "full".
             crate::scan::orchestrator_intensity(self.redteam_intensity),
         );
@@ -356,7 +361,7 @@ impl Browser {
     fn start_api_scan(
         &mut self,
         target: &str,
-        pages: u32,
+        pages: Option<u32>,
         explore: bool,
         confirmed: bool,
         cx: &mut Context<Self>,
@@ -386,8 +391,6 @@ impl Browser {
             self.tool_context
                 .state::<rever_tools_browser::explore_share::ExploreShare>()
                 .start();
-            // GLM reports a response's usage after its tool call.
-            scan.set_usage_after_call(self.redteam_agent == AcpAgentId::Glm);
             // Each worker gets its tools up front. GLM goes without as in Red Team.
             if self.redteam_agent != AcpAgentId::Glm {
                 scan.set_tool_cards(crate::scan::explore_tool_cards(

@@ -647,13 +647,13 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("repeater.sending", "Sending…", "보내는 중…"),
     (
         "scan.ask.explore",
-        "Explore it with the model? Page content goes to the model and writes are held. Token cap {tokens}.",
-        "Explore it with the model? Page content goes to the model and writes are held. Token cap {tokens}.",
+        "Explore it with the model? Page content goes to the model and writes are held. It runs until every page is done or you press Stop.",
+        "Explore it with the model? Page content goes to the model and writes are held. It runs until every page is done or you press Stop.",
     ),
     (
         "scan.ask.exploreLab",
-        "Explore it with the model? Page content goes to the model and writes go through. Token cap {tokens}.",
-        "Explore it with the model? Page content goes to the model and writes go through. Token cap {tokens}.",
+        "Explore it with the model? Page content goes to the model and writes go through. It runs until every page is done or you press Stop.",
+        "Explore it with the model? Page content goes to the model and writes go through. It runs until every page is done or you press Stop.",
     ),
     (
         "scan.ask.lab",

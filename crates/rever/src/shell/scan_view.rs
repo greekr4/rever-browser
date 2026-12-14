@@ -454,7 +454,7 @@ impl Browser {
                 "Pages",
                 match &found {
                     Some(found) => format!("{} found", found.len()),
-                    None => format!("{} / {}", scan.pages_seen(), scan.pages()),
+                    None => crate::scan::pages_label(scan.pages_seen(), scan.pages()),
                 },
             ))
             .child(stat(count_label, count.to_string()))
