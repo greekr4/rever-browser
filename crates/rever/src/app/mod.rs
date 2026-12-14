@@ -84,7 +84,7 @@ use chat::{
 };
 use redteam::scan_picker_props;
 pub(crate) use space::SPACES_ZOOM;
-use space::{Space, SpaceId};
+use space::{SCAN_SPACE, Space, SpaceId};
 
 mod agent;
 mod chat;
@@ -718,6 +718,9 @@ pub(crate) enum TabKind {
     /// The Client shelf, drawn by the app. It has no page in the engine and no
     /// address, so the engine calls and the saved session pass it by.
     Client,
+    /// The running or last scan, drawn by the app: the page of one of its agents and
+    /// what the scan does. Its page tabs live in [`SCAN_SPACE`].
+    Scan,
 }
 
 pub(crate) struct Tab {
@@ -764,6 +767,14 @@ impl Tab {
         }
     }
 
+    /// The scan view tab, titled after the scan. `id` is a reserved one with no page.
+    fn scan(id: TabId, space: SpaceId, title: &str) -> Self {
+        Self {
+            kind: TabKind::Scan,
+            ..Self::new(id, space, String::new(), title.to_owned().into())
+        }
+    }
+
     /// No page in the engine: asleep, or a tab the app draws itself. There is nothing
     /// to paint, measure or put to sleep.
     fn dormant(&self) -> bool {
@@ -782,8 +793,9 @@ impl Tab {
 
 /// The page tab in front: the shown tab, or under a tab the app draws the page tab
 /// that was used last.
+/// A scan's page tab is never the page in front.
 fn front_web_tab(tabs: &[Tab], active: usize) -> Option<usize> {
-    let web = |index: &usize| tabs[*index].kind == TabKind::Web;
+    let web = |index: &usize| tabs[*index].kind == TabKind::Web && tabs[*index].space != SCAN_SPACE;
     Some(active)
         .filter(|index| *index < tabs.len())
         .filter(web)
@@ -795,11 +807,11 @@ fn front_web_tab(tabs: &[Tab], active: usize) -> Option<usize> {
 }
 
 /// The open page tabs as the next start reads them. A tab the app draws is left out:
-/// it has no address to open again.
+/// it has no address to open again. A scan's page tabs are the scan's, not the user's.
 fn session_json(tabs: &[Tab], active: usize) -> String {
     let saved: Vec<SessionTab> = tabs
         .iter()
-        .filter(|tab| tab.kind == TabKind::Web)
+        .filter(|tab| tab.kind == TabKind::Web && tab.space != SCAN_SPACE)
         .map(|tab| SessionTab {
             id: tab.id.0.to_string(),
             url: tab.url.clone(),
@@ -814,6 +826,72 @@ fn session_json(tabs: &[Tab], active: usize) -> String {
     let shown =
         front_web_tab(tabs, active).map_or(String::new(), |index| tabs[index].id.0.to_string());
     serialize_tabs(&saved, &shown)
+}
+
+/// Where a window a page opened goes, and whether it is shown: one a scan tab opened
+/// stays with the scan tabs and is not shown, so a worker's click never takes the
+/// user into the scan's tabs.
+fn popup_place(opener: Option<SpaceId>, shown: SpaceId) -> (SpaceId, bool) {
+    if opener == Some(SCAN_SPACE) {
+        (SCAN_SPACE, false)
+    } else {
+        (shown, true)
+    }
+}
+
+/// The tab to show when `index` is picked: a scan's page tab is shown through the
+/// scan view tab, and is not shown at all without one.
+fn shown_tab_for(tabs: &[Tab], index: usize) -> Option<usize> {
+    if tabs.get(index)?.space != SCAN_SPACE {
+        return Some(index);
+    }
+    tabs.iter().position(|tab| tab.kind == TabKind::Scan)
+}
+
+/// The positions of the scan tabs `ids` to close, last first, so each position still
+/// holds when it is closed. One tab always stays open.
+fn scan_tabs_to_drop(tabs: &[Tab], ids: &[TabId]) -> Vec<usize> {
+    let mut drop: Vec<usize> = (0..tabs.len())
+        .rev()
+        .filter(|index| ids.contains(&tabs[*index].id))
+        .collect();
+    if drop.len() == tabs.len() {
+        drop.pop();
+    }
+    drop
+}
+
+/// The tabs to close when the scan ends: the ones it enrolled, and every tab left in
+/// [`SCAN_SPACE`], which no one could reach or close once the scan is gone.
+fn scan_end_ids(tabs: &[Tab], enrolled: Vec<TabId>) -> Vec<TabId> {
+    let mut ids = enrolled;
+    for tab in tabs.iter().filter(|tab| tab.space == SCAN_SPACE) {
+        if !ids.contains(&tab.id) {
+            ids.push(tab.id);
+        }
+    }
+    ids
+}
+
+/// Stop `scan` when `tab`, closing now, is the scan view tab (closed alone or with its
+/// space): a scan does not go on with no view. Whether it was that tab.
+fn stop_scan_with(tab: &Tab, scan: Option<&mut crate::scan::ScanRun>) -> bool {
+    let view = tab.kind == TabKind::Scan;
+    if view && let Some(scan) = scan {
+        scan.stop();
+    }
+    view
+}
+
+/// Why an agent may not pick `tab`: a scan's page tab is not shown, so picking it
+/// would move the user's view, and saying yes would send the agent's next click or
+/// key to the page the user has in front.
+fn agent_pick_refusal(tab: &Tab) -> Option<String> {
+    (tab.space == SCAN_SPACE).then(|| {
+        "This tab belongs to the scan and is never shown. Act on it by its index; \
+         clicks and keys that go to the tab in front do not reach it."
+            .to_owned()
+    })
 }
 
 /// The pages to open at start, with the titles their tabs show until they load, and
@@ -1261,8 +1339,12 @@ pub(crate) struct Browser {
     pub redteam_log_stick: bool,
     /// The scan report's own window, when one is open.
     pub redteam_report_win: Option<gpui::WindowHandle<crate::shell::report::ReportWindow>>,
-    /// A scan just started: open the spaces grid so its worker spaces show live.
-    pub scan_spaces_due: bool,
+    /// A scan just started: show the scan view tab once a window is at hand.
+    pub scan_view_due: bool,
+    /// The agent the scan view shows large, as the user picked it.
+    pub scan_view_agent: Option<u32>,
+    /// The scan's agents as of the last pump, read by the view and the paint rules.
+    pub scan_agents: Vec<crate::scan::ScanAgent>,
     /// The model the scan's CLI sessions run on (None = the CLI's own default).
     pub redteam_model: Option<(String, String)>,
     /// Whose model `redteam_model` is: Claude Code, or GLM run through the same CLI.
@@ -2400,7 +2482,9 @@ impl Browser {
             redteam_log_scroll: gpui::ScrollHandle::new(),
             redteam_log_stick: true,
             redteam_report_win: None,
-            scan_spaces_due: false,
+            scan_view_due: false,
+            scan_view_agent: None,
+            scan_agents: Vec::new(),
             scan: None,
             scan_tabs: Vec::new(),
             scan_tab_ids: Vec::new(),
@@ -2481,6 +2565,33 @@ impl Browser {
 
     pub fn active_id(&self) -> TabId {
         self.tabs[self.active].id
+    }
+
+    /// The page drawn in the window: the active tab's, or under the scan view the
+    /// page tab of the agent it shows.
+    fn shown_page(&self) -> TabId {
+        if self.tabs[self.active].kind == TabKind::Scan
+            && let Some(id) = self.scan_view_tab()
+        {
+            return id;
+        }
+        self.active_id()
+    }
+
+    /// Take the scan's agents once for this pump and the frames drawn after it.
+    pub(super) fn refresh_scan_agents(&mut self) {
+        self.scan_agents = self
+            .scan
+            .as_ref()
+            .map(crate::scan::ScanRun::agents)
+            .unwrap_or_default();
+    }
+
+    /// The page tab of the agent the scan view shows, while the scan has it.
+    pub(crate) fn scan_view_tab(&self) -> Option<TabId> {
+        let agent = crate::scan::shown_agent(&self.scan_agents, self.scan_view_agent)?;
+        let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
+        redteam::slot_tab(&ids, &self.scan_slot_ids, agent.tab)
     }
 
     /// Load a captured request into the repeater panel's store and open the
@@ -2602,7 +2713,8 @@ impl Browser {
 
     /// What the paint and sleep decisions need of every tab.
     fn tab_states(&self) -> Vec<TabState> {
-        let shown = self.active_id();
+        // Under the scan view the page shown is its agent's.
+        let shown = self.shown_page();
         self.tabs
             .iter()
             .map(|tab| TabState {
@@ -2652,10 +2764,11 @@ impl Browser {
     }
 
     fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.active_id();
+        self.refresh_scan_agents();
+        let active = self.shown_page();
         let mut frame_ready = false;
         let mut console_changed = false;
-        let mut opened = false;
+        let mut opened = None;
         let mut tabs_changed = false;
         // Tabs behind the active one that built a frame.
         let mut behind = Vec::new();
@@ -2680,16 +2793,16 @@ impl Browser {
                 EngineEvent::Opened { id, opener } => {
                     // A window an explore worker's click opened closes with the scan.
                     // One the user opens from a tab of theirs is never the scan's.
-                    let exploring = self
-                        .scan
-                        .as_ref()
-                        .is_some_and(|scan| scan.running() && scan.explores());
-                    if redteam::opened_by_scan(exploring, &self.scan_tab_ids, opener) {
+                    let opener = self.tabs.iter().find(|tab| tab.id == opener);
+                    let (space, shown) = popup_place(opener.map(|tab| tab.space), self.space);
+                    if space == SCAN_SPACE {
                         self.scan_tab_ids.push(id);
                     }
                     self.tabs
-                        .push(Tab::new(id, self.space, String::new(), "".into()));
-                    opened = true;
+                        .push(Tab::new(id, space, String::new(), "".into()));
+                    if shown {
+                        opened = Some(id);
+                    }
                 }
                 EngineEvent::Title(tab, title) => {
                     let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab) else {
@@ -2813,9 +2926,9 @@ impl Browser {
                 self.close_tab(index, window, cx);
             }
         }
-        if opened {
-            // As a browser does for a link that opens a window: show the new tab.
-            self.select_tab(self.tabs.len() - 1, window, cx);
+        // As a browser does for a link that opens a window: show the new tab.
+        if let Some(index) = opened.and_then(|id| self.tabs.iter().position(|tab| tab.id == id)) {
+            self.select_tab(index, window, cx);
         }
         for result in self.eval_results.take() {
             let reply = result.and_then(|value| panels::eval_reply(&value));
@@ -2865,12 +2978,10 @@ impl Browser {
             // As below: a notify from here does not by itself schedule a frame.
             window.refresh();
         }
-        if self.scan_spaces_due && !self.spaces_open {
-            self.scan_spaces_due = false;
-            self.toggle_spaces(window, cx);
-            // A notify from this async context does not by itself schedule a
-            // frame: without this, the opened grid never paints. request_
-            // animation_frame would panic here (it is paint-phase only).
+        if self.scan_view_due {
+            self.scan_view_due = false;
+            self.show_scan_view(window, cx);
+            // As above: a notify from here does not by itself schedule a frame.
             window.refresh();
         }
         self.pump_agent(cx);
@@ -2879,15 +2990,8 @@ impl Browser {
             self.close_scan_tabs = false;
             // By id only: a tab of the user's at a scan page's URL stays open.
             self.scan_tabs.clear();
-            let ids = std::mem::take(&mut self.scan_tab_ids);
-            let mut index = self.tabs.len();
-            while index > 0 {
-                index -= 1;
-                let tab = &self.tabs[index];
-                if self.tabs.len() > 1 && ids.contains(&tab.id) {
-                    self.close_tab(index, window, cx);
-                }
-            }
+            let ids = scan_end_ids(&self.tabs, std::mem::take(&mut self.scan_tab_ids));
+            self.drop_scan_tabs(&ids, window, cx);
         }
         let commanded = self.run_tool_commands(window, cx);
         self.update_painting();
@@ -2910,13 +3014,13 @@ impl Browser {
         // The GPU's picture as it is. A self-check run compares pixels, so it reads them.
         #[cfg(target_os = "macos")]
         if self.self_check.is_none() {
-            if let Some(surface) = self.engine.frame_surface(self.active_id()) {
+            if let Some(surface) = self.engine.frame_surface(self.shown_page()) {
                 self.frames += 1;
                 self.show_frame(PageFrame::Surface(surface), window);
             }
             return;
         }
-        let Some(image) = self.engine.frame_bgra(self.active_id()) else {
+        let Some(image) = self.engine.frame_bgra(self.shown_page()) else {
             return;
         };
         if self.self_check.is_some() {
@@ -2970,6 +3074,9 @@ impl Browser {
         };
         if self.tabs[self.active].kind == TabKind::Web {
             self.engine.load(self.active_id(), url);
+        } else if self.tabs[self.active].kind == TabKind::Scan {
+            // The scan view stays: the address opens in a tab of its own.
+            self.open_tab_from_menu(url.as_str(), cx);
         } else {
             // An address typed on the Client tab turns that tab into the page.
             self.tabs[self.active].become_page(&url);
@@ -3052,9 +3159,9 @@ impl Browser {
     }
 
     pub fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() {
+        let Some(index) = shown_tab_for(&self.tabs, index) else {
             return;
-        }
+        };
         // The tab being left is idle from now on. When it was just closed there is
         // none: `active` still names its place, which may be past the end.
         if let Some(left) = self.tabs.get_mut(self.active) {
@@ -3113,7 +3220,7 @@ impl Browser {
             of: self
                 .tabs
                 .iter()
-                .filter(|tab| !tab.url.is_empty())
+                .filter(|tab| !tab.url.is_empty() && tab.space != SCAN_SPACE)
                 .map(|tab| place(tab.space))
                 .collect(),
             current: place(self.space),
@@ -3131,6 +3238,11 @@ impl Browser {
         if self.tabs.len() == 1 || index >= self.tabs.len() {
             return;
         }
+        // A scan's page tab is in no space the user sees: it goes without a neighbour.
+        if self.tabs[index].space == SCAN_SPACE {
+            let id = self.tabs[index].id;
+            return self.drop_scan_tabs(&[id], window, cx);
+        }
         let Some(neighbour) = space_rules::neighbour_after_close(&self.tab_spaces(), index) else {
             // The only tab of its space: the space closes with it.
             return self.close_space(self.tabs[index].space, window, cx);
@@ -3147,9 +3259,38 @@ impl Browser {
         self.select_tab(next, window, cx);
     }
 
+    /// Close the scan's page tabs `ids` and keep the shown tab shown. Not through
+    /// `close_tab`: the scan space is in no space list, so closing its last tab would
+    /// try to close a space the user does not have.
+    fn drop_scan_tabs(&mut self, ids: &[TabId], window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.tabs.get(self.active).map(|tab| tab.id);
+        // The scan view lets go of the frame of the agent page that is closing.
+        if ids.contains(&self.shown_page())
+            && let Some(view) = self.tabs.iter_mut().find(|tab| tab.kind == TabKind::Scan)
+            && let Some(frame) = view.frame.take()
+        {
+            frame.release(window);
+        }
+        for index in scan_tabs_to_drop(&self.tabs, ids) {
+            self.drop_tab(index, window);
+        }
+        match self.tabs.iter().position(|tab| Some(tab.id) == shown) {
+            Some(index) => self.active = index,
+            None => {
+                let index = front_web_tab(&self.tabs, 0).unwrap_or(0);
+                self.select_tab(index, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
     /// Take the tab at `index` out of the list and end its page.
     fn drop_tab(&mut self, index: usize, window: &mut Window) {
         let tab = self.tabs.remove(index);
+        // The scan stops and writes what it found; the wake brings its pump.
+        if stop_scan_with(&tab, self.scan.as_mut()) {
+            let _ = self.wake.unbounded_send(());
+        }
         self.engine.close(tab.id);
         if is_web_url(&tab.url) {
             self.closed_tabs.push(tab.url.clone());
@@ -3429,6 +3570,29 @@ impl Browser {
     /// Show the Client tab: the one that is open, in whichever space, or a new one at
     /// the end of this space's tabs. The pages keep running in their own tabs, so
     /// their API calls still reach the shelf.
+    /// Show the scan view tab: the one that is open, titled after the scan, or a new
+    /// one at the end of this space's tabs. The scan dialog steps aside for it.
+    fn show_scan_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = match self.scan.as_ref().map(crate::scan::ScanRun::purpose) {
+            Some(crate::scan::ScanPurpose::RedTeam) => "Red Team",
+            _ => "API Scan",
+        };
+        self.scan_view_agent = None;
+        self.redteam_open = false;
+        let index = match self.tabs.iter().position(|tab| tab.kind == TabKind::Scan) {
+            Some(index) => {
+                self.tabs[index].title = title.into();
+                index
+            }
+            None => {
+                self.tabs
+                    .push(Tab::scan(self.engine.reserve(), self.space, title));
+                self.tabs.len() - 1
+            }
+        };
+        self.select_tab(index, window, cx);
+    }
+
     fn show_client_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open = self.tabs.iter().position(|tab| tab.kind == TabKind::Client);
         let index = open.unwrap_or_else(|| {
@@ -3993,7 +4157,14 @@ impl Browser {
                     let _ = answer.send(Ok(tabs.collect()));
                 }
                 Command::SelectTab(index, answer) => {
-                    let selected = if index < self.tabs.len() {
+                    let refusal = self
+                        .tabs
+                        .get(index)
+                        .filter(|_| by_agent)
+                        .and_then(agent_pick_refusal);
+                    let selected = if let Some(refusal) = refusal {
+                        Err(refusal)
+                    } else if index < self.tabs.len() {
                         self.select_tab(index, window, cx);
                         Ok(())
                     } else {
@@ -4002,7 +4173,10 @@ impl Browser {
                     let _ = answer.send(selected);
                 }
                 Command::OpenTab(url, scan_tab, answer) => {
-                    let size = self.engine.size(tab).unwrap_or(PhysicalSize::new(800, 600));
+                    // The user's page in front sets the size: the scan view has none.
+                    let size = front_web_tab(&self.tabs, self.active)
+                        .and_then(|index| self.engine.size(self.tabs[index].id))
+                        .unwrap_or(PhysicalSize::new(800, 600));
                     let opened = Url::parse(&normalize_address(&url))
                         .map_err(|error| format!("invalid URL: {error}"))
                         .and_then(|url| {
@@ -4019,21 +4193,9 @@ impl Browser {
                                 }
                                 None => self.engine.open(url, size),
                             }?;
-                            // A scan worker's tab gets a space of its own (the
-                            // ego-Lite shape: one live tile per worker in the
-                            // grid, which dies with the tab when the scan ends).
-                            let space = if self.redteam_running {
-                                let id = SpaceId(self.next_space);
-                                self.next_space += 1;
-                                self.spaces.push(Space {
-                                    id,
-                                    name: crate::scan::short_loc(&address),
-                                    shown: None,
-                                });
-                                id
-                            } else {
-                                self.space
-                            };
+                            // A tab the scan asked for is the scan's and closes with it.
+                            // One an agent opens on its own stays with the user's tabs.
+                            let space = if scan_tab { SCAN_SPACE } else { self.space };
                             // Not selected: the agent reads it by index while it loads.
                             self.tabs.push(Tab::new(id, space, address, "".into()));
                             // Enrolled before Servo runs again: a window it opens and
@@ -4998,5 +5160,124 @@ mod tests {
     #[test]
     fn history_tab_id_is_t_plus_number() {
         assert_eq!(history_tab_id(TabId(3)), "t3");
+    }
+
+    /// A page tab of the user's, the scan view tab, then two scan tabs.
+    fn tabs_with_a_scan() -> Vec<Tab> {
+        let scan_page = |id: u32| {
+            let mut tab = web_tab(id, &format!("https://shop.test/p{id}"));
+            tab.space = SCAN_SPACE;
+            tab
+        };
+        vec![
+            web_tab(1, "https://a.test/"),
+            Tab::scan(TabId(2), SpaceId(1), "API Scan"),
+            scan_page(3),
+            scan_page(4),
+        ]
+    }
+
+    #[test]
+    fn the_scan_view_tab_has_no_page_to_wake_paint_or_put_to_sleep() {
+        let tab = Tab::scan(TabId(7), SpaceId(1), "Red Team");
+        assert_eq!(
+            (
+                tab.kind,
+                tab.url.as_str(),
+                tab.title.as_ref(),
+                tab.dormant()
+            ),
+            (TabKind::Scan, "", "Red Team", true)
+        );
+    }
+
+    #[test]
+    fn scan_tabs_are_left_out_of_the_saved_session() {
+        let saved = session_json(&tabs_with_a_scan(), 0);
+        let (pages, _) = start_pages(None, Some(&saved));
+        let urls: Vec<&str> = pages.iter().map(|(url, _)| url.as_str()).collect();
+        assert_eq!(urls, ["https://a.test/"]);
+    }
+
+    #[test]
+    fn a_scan_tab_is_never_the_page_in_front() {
+        let mut tabs = tabs_with_a_scan();
+        tabs[3].used += Duration::from_secs(60);
+        // Under the scan view the user's page is in front: scan tabs open at its
+        // size and copy its session storage.
+        assert_eq!(front_web_tab(&tabs, 1), Some(0));
+    }
+
+    #[test]
+    fn a_window_a_scan_tab_opened_stays_hidden_and_is_not_selected() {
+        let shown = SpaceId(1);
+        assert_eq!(
+            (
+                popup_place(Some(SCAN_SPACE), shown),
+                popup_place(Some(shown), shown),
+                popup_place(None, shown)
+            ),
+            ((SCAN_SPACE, false), (shown, true), (shown, true))
+        );
+    }
+
+    #[test]
+    fn picking_a_scan_tab_shows_the_scan_view_instead() {
+        let tabs = tabs_with_a_scan();
+        assert_eq!(
+            [
+                shown_tab_for(&tabs, 3),
+                shown_tab_for(&tabs, 0),
+                shown_tab_for(&tabs[2..], 0)
+            ],
+            [Some(1), Some(0), None]
+        );
+    }
+
+    #[test]
+    fn every_scan_tab_closes_even_with_one_space() {
+        let tabs = tabs_with_a_scan();
+        assert_eq!(scan_tabs_to_drop(&tabs, &[TabId(3), TabId(4)]), [3, 2]);
+    }
+
+    #[test]
+    fn closing_the_scan_view_tab_stops_a_running_scan() {
+        let tabs = tabs_with_a_scan();
+        let mut scan = crate::scan::ScanRun::api_scan("https://shop.test/", 8);
+        let view = stop_scan_with(&tabs[1], Some(&mut scan));
+        assert_eq!((view, scan.stop_asked()), (true, true));
+    }
+
+    #[test]
+    fn closing_any_other_tab_leaves_the_scan_running() {
+        let tabs = tabs_with_a_scan();
+        let mut scan = crate::scan::ScanRun::api_scan("https://shop.test/", 8);
+        let views: Vec<bool> = [0, 2, 3]
+            .map(|index| stop_scan_with(&tabs[index], Some(&mut scan)))
+            .to_vec();
+        assert_eq!((views, scan.stop_asked()), (vec![false; 3], false));
+    }
+
+    #[test]
+    fn a_hidden_tab_the_scan_never_enrolled_still_closes_when_it_ends() {
+        let tabs = tabs_with_a_scan();
+        let ids = scan_end_ids(&tabs, vec![TabId(3)]);
+        assert_eq!(scan_tabs_to_drop(&tabs, &ids), [3, 2]);
+    }
+
+    #[test]
+    fn a_users_tab_never_closes_with_the_scan() {
+        let tabs = tabs_with_a_scan();
+        assert_eq!(scan_end_ids(&tabs, Vec::new()), [TabId(3), TabId(4)]);
+    }
+
+    #[test]
+    fn an_agent_may_not_pick_a_scan_tab_and_move_the_users_view() {
+        let tabs = tabs_with_a_scan();
+        let refused: Vec<bool> = tabs
+            .iter()
+            .map(|tab| agent_pick_refusal(tab).is_some())
+            .collect();
+        assert_eq!(refused, [false, false, true, true]);
     }
 }

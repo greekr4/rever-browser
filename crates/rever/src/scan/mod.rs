@@ -38,7 +38,6 @@ mod prompts;
 mod run_log;
 
 pub(crate) use endpoints::{CapturedRequest, ws_candidates};
-pub(crate) use log::short_loc;
 pub(crate) use probes::{ProbeOutcomes, run_probes};
 #[cfg(test)]
 pub(crate) use run_log::Scratch;
@@ -406,7 +405,6 @@ struct AgentTab {
 
 /// One scan tab an agent works in, as the scan view shows it.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the scan view reads it"))]
 pub struct ScanAgent {
     /// A1, A2 and on: given when the tab joined the scan and never given again.
     pub number: u32,
@@ -422,6 +420,16 @@ pub struct ScanAgent {
     pub cap: Option<u8>,
     /// The last thing a worker did in the tab, as the log says it.
     pub action: Option<String>,
+}
+
+/// The agent the scan view shows: the one the user picked while the scan has it, else
+/// the first one at work, else the first one.
+pub fn shown_agent(agents: &[ScanAgent], picked: Option<u32>) -> Option<&ScanAgent> {
+    agents
+        .iter()
+        .find(|agent| Some(agent.number) == picked)
+        .or_else(|| agents.iter().find(|agent| agent.working))
+        .or_else(|| agents.first())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1147,7 +1155,6 @@ impl ScanRun {
     }
 
     /// The scan's agents in the order their tabs joined it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the scan view reads it"))]
     pub fn agents(&self) -> Vec<ScanAgent> {
         self.agent_tabs
             .iter()
@@ -1167,7 +1174,6 @@ impl ScanRun {
     }
 
     /// The most pages the scan takes.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the scan view reads it"))]
     pub fn pages(&self) -> u32 {
         self.pages
     }
@@ -1570,6 +1576,12 @@ impl ScanRun {
 
     pub fn stop(&mut self) {
         self.stop = true;
+    }
+
+    /// Whether the scan was told to stop.
+    #[cfg(test)]
+    pub fn stop_asked(&self) -> bool {
+        self.stop
     }
 
     /// A phase line from the app, e.g. how the report's summaries went.
@@ -5278,13 +5290,6 @@ mod tests {
         assert_eq!(scan.tabs[1].findings, 3);
     }
 
-    #[test]
-    fn tile_name_uses_host_and_path() {
-        assert_eq!(short_loc("https://a.test/"), "a.test");
-        assert_eq!(short_loc("https://a.test/items?page=1"), "a.test/items");
-        assert_eq!(short_loc("not a url"), "not a url");
-    }
-
     /// A Bash tool call carrying a `finding_add` command for `title`.
     fn finding_add_call(title: &str) -> AgentEvent {
         AgentEvent::ToolCall(
@@ -7861,6 +7866,48 @@ mod api_scan_tests {
             scan.tab_opened(&named("orders"), Some(4));
             let agent = scan.agents().remove(0);
             assert_eq!((agent.number, agent.tab, agent.cap), (1, 4, None));
+        }
+
+        fn agent(number: u32, working: bool) -> ScanAgent {
+            ScanAgent {
+                number,
+                tab: number as usize,
+                page: String::new(),
+                working,
+                actions: 0,
+                cap: None,
+                action: None,
+            }
+        }
+
+        #[test]
+        fn the_view_shows_the_agent_the_user_picked() {
+            let agents = [agent(1, true), agent(2, false)];
+            assert_eq!(shown_agent(&agents, Some(2)).map(|a| a.number), Some(2));
+        }
+
+        #[test]
+        fn without_a_pick_the_view_shows_the_first_agent_at_work() {
+            let agents = [agent(1, false), agent(2, true), agent(3, true)];
+            assert_eq!(shown_agent(&agents, None).map(|a| a.number), Some(2));
+        }
+
+        #[test]
+        fn a_picked_agent_that_left_gives_way_to_one_at_work() {
+            let agents = [agent(2, false), agent(3, true)];
+            assert_eq!(shown_agent(&agents, Some(1)).map(|a| a.number), Some(3));
+        }
+
+        #[test]
+        fn with_no_agent_at_work_the_view_shows_the_first_and_with_none_nothing() {
+            let agents = [agent(4, false), agent(5, false)];
+            assert_eq!(
+                (
+                    shown_agent(&agents, None).map(|a| a.number),
+                    shown_agent(&[], None).is_none()
+                ),
+                (Some(4), true)
+            );
         }
     }
 }

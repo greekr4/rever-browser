@@ -29,23 +29,23 @@ struct RedteamResize;
 // Sampled from a macOS Terminal reference: a soft dark charcoal background
 // (not pure black), light-grey body text, and a modern green prompt rather
 // than a neon one. Fixed light-on-dark; the dialog stays dark in both themes.
-const CRT_BG: u32 = 0x14_19_1e; // terminal background, soft dark charcoal
-const CRT_PANEL: u32 = 0x11_16_1b; // log box, a hair below the background
-const CRT_PANEL_2: u32 = 0x20_27_2f; // selected chip fill, a step lighter
-const CRT_EDGE: u32 = 0x2b_33_3d; // soft borders
-const CRT_FG: u32 = 0xca_cb_cb; // body text, light grey
-const CRT_DIM: u32 = 0x6a_75_80; // labels, timestamps
+pub(super) const CRT_BG: u32 = 0x14_19_1e; // terminal background, soft dark charcoal
+pub(super) const CRT_PANEL: u32 = 0x11_16_1b; // log box, a hair below the background
+pub(super) const CRT_PANEL_2: u32 = 0x20_27_2f; // selected chip fill, a step lighter
+pub(super) const CRT_EDGE: u32 = 0x2b_33_3d; // soft borders
+pub(super) const CRT_FG: u32 = 0xca_cb_cb; // body text, light grey
+pub(super) const CRT_DIM: u32 = 0x6a_75_80; // labels, timestamps
 const CRT_FAINT: u32 = 0x27_2f_38; // faint divider under the banner
-const CRT_GREEN: u32 = 0x2b_bf_52; // modern prompt green (sampled #04c500, eased)
-const CRT_VULN: u32 = 0xee_5a_5a; // red, toned to the soft background
-const CRT_INFO: u32 = 0x5f_9e_c8; // tool action marker, calm steel blue
+pub(super) const CRT_GREEN: u32 = 0x2b_bf_52; // modern prompt green (sampled #04c500, eased)
+pub(super) const CRT_VULN: u32 = 0xee_5a_5a; // red, toned to the soft background
+pub(super) const CRT_INFO: u32 = 0x5f_9e_c8; // tool action marker, calm steel blue
 const CRT_TOOL: u32 = 0xb6_bd_c8;
-const CRT_HOVER: u32 = 0x1c_23_2b;
+pub(super) const CRT_HOVER: u32 = 0x1c_23_2b;
 /// DOS-terminal feel: Menlo, the macOS monospace the rest of the app already
 /// uses (no bundled font asset). The generic "monospace" is not resolved by
 /// GPUI here and falls back to a proportional face, which breaks the banner's
 /// column alignment.
-const MONO: &str = "Menlo";
+pub(super) const MONO: &str = "Menlo";
 
 // A flat block font: every glyph is 6 rows tall and sits on one flat
 // baseline, so the words read level with no wave. Each "R" is mirrored
@@ -82,7 +82,7 @@ const BANNER_API: [&str; 6] = [
 ];
 
 /// `MM:SS`, the log's timestamp and the stats row's clock.
-fn mmss(secs: u32) -> String {
+pub(super) fn mmss(secs: u32) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
@@ -586,113 +586,7 @@ impl Browser {
 
         // ── Terminal-style activity log, collapsible like the TS popup ─────────
         // Green-phosphor palette, fixed dark regardless of theme.
-        let mut lines: Vec<AnyElement> = Vec::new();
-        if let Some(scan) = scan {
-            let n = scan.log.len();
-            // History: every line but the newest, printed whole. A tool line
-            // that is a bare shell command reads with a `$`, every other action
-            // with a `›`, like a CLI.
-            for line in scan.log.iter().take(n.saturating_sub(1)) {
-                let is_cmd =
-                    matches!(line.kind, crate::scan::LineKind::Tool) && line.text.starts_with("$ ");
-                let (glyph, color) = match line.kind {
-                    crate::scan::LineKind::Phase => ("»", rgb(CRT_GREEN)),
-                    _ if is_cmd => ("$", rgb(CRT_GREEN)),
-                    crate::scan::LineKind::Tool => ("›", rgb(CRT_INFO)),
-                    crate::scan::LineKind::Finding => ("+", rgb(CRT_GREEN)),
-                    crate::scan::LineKind::Error => ("✕", rgb(CRT_VULN)),
-                };
-                let body = if is_cmd {
-                    line.text[2..].to_owned()
-                } else {
-                    line.text.clone()
-                };
-                let tag = line
-                    .tab
-                    .as_ref()
-                    .map(|tab| format!("[{tab}]"))
-                    .unwrap_or_default();
-                lines.push(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(rgb(CRT_DIM))
-                                .child(mmss(line.at)),
-                        )
-                        .child(div().flex_none().text_color(color).child(glyph))
-                        .when(!tag.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .max_w(px(110.0))
-                                    .truncate()
-                                    .text_color(rgb(0x6a_8f_6a))
-                                    .child(tag),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_color(match line.kind {
-                                    crate::scan::LineKind::Tool => rgb(CRT_TOOL),
-                                    _ => color,
-                                })
-                                .line_height(relative(1.4))
-                                .child(body),
-                        )
-                        .into_any_element(),
-                );
-            }
-            // The newest line sits at the bottom `$` prompt and types in there,
-            // char by char (~0.3s, the one-shot reveal the banner uses, keyed by
-            // its index so it plays once). When the next line arrives this one
-            // joins the history above and the new line types at the prompt, like
-            // pressing enter in a terminal. A block caret blinks at the typing
-            // end; with no lines yet the prompt just blinks on its own.
-            let caret = div()
-                .flex_none()
-                .text_color(rgb(CRT_GREEN))
-                .child("█")
-                .with_animation(
-                    "redteam-cursor",
-                    Animation::new(Duration::from_millis(1060)).repeat(),
-                    |el, delta| el.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
-                );
-            let mut prompt = div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(div().flex_none().text_color(rgb(CRT_GREEN)).child("$"));
-            if let Some(line) = scan.log.last() {
-                let is_cmd =
-                    matches!(line.kind, crate::scan::LineKind::Tool) && line.text.starts_with("$ ");
-                let full = if is_cmd {
-                    line.text[2..].to_owned()
-                } else {
-                    line.text.clone()
-                };
-                let chars = full.chars().count().max(1);
-                prompt = prompt.child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(CRT_FG))
-                        .line_height(relative(1.4))
-                        .with_animation(
-                            ("redteam-logtype", (n - 1) as u64),
-                            Animation::new(Duration::from_millis(300)),
-                            move |el, delta| {
-                                let shown = ((delta * chars as f32).ceil() as usize).max(1);
-                                el.child(full.chars().take(shown).collect::<String>())
-                            },
-                        ),
-                );
-            }
-            lines.push(prompt.child(caret).into_any_element());
-        }
+        let lines = scan.map(log_rows).unwrap_or_default();
         let log_open = self.redteam_log_open;
         let log_count = scan.map_or(0, |scan| scan.log.len());
         // Auto-follow is decided when new lines arrive (see the scan pump in
@@ -1068,6 +962,117 @@ impl Browser {
             }))
             .into_any_element()
     }
+}
+
+/// The scan log as terminal lines: every line but the newest whole, then the newest
+/// typing in at the `$` prompt with a blinking caret.
+pub(super) fn log_rows(scan: &crate::scan::ScanRun) -> Vec<AnyElement> {
+    let mut lines: Vec<AnyElement> = Vec::new();
+    let n = scan.log.len();
+    // History: every line but the newest, printed whole. A tool line
+    // that is a bare shell command reads with a `$`, every other action
+    // with a `›`, like a CLI.
+    for line in scan.log.iter().take(n.saturating_sub(1)) {
+        let is_cmd =
+            matches!(line.kind, crate::scan::LineKind::Tool) && line.text.starts_with("$ ");
+        let (glyph, color) = match line.kind {
+            crate::scan::LineKind::Phase => ("»", rgb(CRT_GREEN)),
+            _ if is_cmd => ("$", rgb(CRT_GREEN)),
+            crate::scan::LineKind::Tool => ("›", rgb(CRT_INFO)),
+            crate::scan::LineKind::Finding => ("+", rgb(CRT_GREEN)),
+            crate::scan::LineKind::Error => ("✕", rgb(CRT_VULN)),
+        };
+        let body = if is_cmd {
+            line.text[2..].to_owned()
+        } else {
+            line.text.clone()
+        };
+        let tag = line
+            .tab
+            .as_ref()
+            .map(|tab| format!("[{tab}]"))
+            .unwrap_or_default();
+        lines.push(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(CRT_DIM))
+                        .child(mmss(line.at)),
+                )
+                .child(div().flex_none().text_color(color).child(glyph))
+                .when(!tag.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .max_w(px(110.0))
+                            .truncate()
+                            .text_color(rgb(0x6a_8f_6a))
+                            .child(tag),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(match line.kind {
+                            crate::scan::LineKind::Tool => rgb(CRT_TOOL),
+                            _ => color,
+                        })
+                        .line_height(relative(1.4))
+                        .child(body),
+                )
+                .into_any_element(),
+        );
+    }
+    // The newest line sits at the bottom `$` prompt and types in there,
+    // char by char (~0.3s, the one-shot reveal the banner uses, keyed by
+    // its index so it plays once). When the next line arrives this one
+    // joins the history above and the new line types at the prompt, like
+    // pressing enter in a terminal. A block caret blinks at the typing
+    // end; with no lines yet the prompt just blinks on its own.
+    let caret = div()
+        .flex_none()
+        .text_color(rgb(CRT_GREEN))
+        .child("█")
+        .with_animation(
+            "redteam-cursor",
+            Animation::new(Duration::from_millis(1060)).repeat(),
+            |el, delta| el.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
+        );
+    let mut prompt = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(div().flex_none().text_color(rgb(CRT_GREEN)).child("$"));
+    if let Some(line) = scan.log.last() {
+        let is_cmd =
+            matches!(line.kind, crate::scan::LineKind::Tool) && line.text.starts_with("$ ");
+        let full = if is_cmd {
+            line.text[2..].to_owned()
+        } else {
+            line.text.clone()
+        };
+        let chars = full.chars().count().max(1);
+        prompt = prompt.child(
+            div()
+                .flex_none()
+                .text_color(rgb(CRT_FG))
+                .line_height(relative(1.4))
+                .with_animation(
+                    ("redteam-logtype", (n - 1) as u64),
+                    Animation::new(Duration::from_millis(300)),
+                    move |el, delta| {
+                        let shown = ((delta * chars as f32).ceil() as usize).max(1);
+                        el.child(full.chars().take(shown).collect::<String>())
+                    },
+                ),
+        );
+    }
+    lines.push(prompt.child(caret).into_any_element());
+    lines
 }
 
 #[cfg(test)]

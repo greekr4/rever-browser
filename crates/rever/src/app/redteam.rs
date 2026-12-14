@@ -302,10 +302,6 @@ impl Browser {
         crate::agent::REDTEAM_SCAN.store(true, Ordering::Relaxed);
         // A Red Team scan signs in with an account of its own.
         self.scan_start_tab = None;
-        // The scan's worker spaces open in the grid view as they arrive; the
-        // wake brings the pump, which opens it where a window is at hand.
-        self.scan_spaces_due = true;
-        let _ = self.wake.unbounded_send(());
         self.scan_tabs.clear();
         self.scan_tab_ids.clear();
         self.scan_slot_ids.clear();
@@ -389,8 +385,6 @@ impl Browser {
                     &tool_registry().defs(),
                 ));
             }
-            self.scan_spaces_due = true;
-            let _ = self.wake.unbounded_send(());
         }
         self.scan_tabs.clear();
         self.scan_tab_ids.clear();
@@ -398,7 +392,9 @@ impl Browser {
         self.ws_probed.clear();
         self.scan_mcp = None;
         self.scan_export_notice = None;
-        self.scan_start_tab = self.tabs.get(self.active).map(|tab| tab.id);
+        // The user's page, not the scan view of an earlier scan: its storage is copied.
+        self.scan_start_tab =
+            super::front_web_tab(&self.tabs, self.active).map(|index| self.tabs[index].id);
         self.scan = Some(scan);
         self.run_scan(cx);
     }
@@ -409,6 +405,9 @@ impl Browser {
             Some((id, _)) => format!("{:?} {id}", self.redteam_agent),
             None => format!("{:?} default", self.redteam_agent),
         };
+        // The wake brings the pump, which shows the scan tab where a window is at hand.
+        self.scan_view_due = true;
+        let _ = self.wake.unbounded_send(());
         if let Some(scan) = self.scan.as_mut() {
             // The scan's map counts from here: a page loaded before it is not this scan's.
             {
@@ -675,6 +674,7 @@ impl Browser {
     /// Advance the scan one tick: spawn what the phases need, execute the
     /// actions it returns (open/close its tabs), and finish it cleanly.
     pub(super) fn pump_scan(&mut self, cx: &mut Context<Self>) {
+        self.refresh_scan_agents();
         // Probes the app ran are handed to the scan before it is pumped.
         let outcomes = self
             .probe_outcomes
@@ -1396,7 +1396,7 @@ pub(super) fn scan_picker_props(browser: &WeakEntity<Browser>, cx: &App) -> Mode
 /// The scan's tab at `slot`: the tab the scan was given at that index (`given`), when
 /// it is still there among `tabs`. A tab that closed, or moved because a tab before
 /// it closed, has none, so a page never loads into a tab that is not the scan's.
-fn slot_tab(
+pub(super) fn slot_tab(
     tabs: &[TabId],
     given: &std::collections::HashMap<usize, TabId>,
     slot: usize,
@@ -1479,12 +1479,6 @@ pub(super) fn public_refusal(
         and does not retry.",
         own.join(", ")
     ))
-}
-
-/// Whether a window that the tab `opener` opened belongs to the scan: only while it
-/// explores, and only when one of its own tabs (`scan_tabs`) opened it.
-pub(super) fn opened_by_scan(exploring: bool, scan_tabs: &[TabId], opener: TabId) -> bool {
-    exploring && scan_tabs.contains(&opener)
 }
 
 /// Where the tab the app opened for the scan (`opened`, its index then and its id) is
@@ -1676,21 +1670,6 @@ mod slot_tests {
             !asks_first(ScanPurpose::RedTeam, true, "https://shop.example.com/")
                 && !asks_first(ScanPurpose::ApiScan, false, "https://shop.example.com/")
         );
-    }
-
-    #[test]
-    fn a_window_a_scan_tab_opens_while_exploring_joins_the_scan() {
-        assert!(opened_by_scan(true, &[TabId(4), TabId(7)], TabId(7)));
-    }
-
-    #[test]
-    fn a_window_the_user_opens_during_an_exploring_scan_stays_theirs() {
-        assert!(!opened_by_scan(true, &[TabId(4), TabId(7)], TabId(1)));
-    }
-
-    #[test]
-    fn a_window_a_scan_tab_opens_without_exploring_stays_out() {
-        assert!(!opened_by_scan(false, &[TabId(7)], TabId(7)));
     }
 
     #[test]
