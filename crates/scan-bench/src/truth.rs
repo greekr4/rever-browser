@@ -62,12 +62,10 @@ pub struct Account {
 pub struct ApiTruth {
     /// Where the scan starts.
     pub url: String,
-    /// The command that serves the copy, started in the answer key's folder when
-    /// nothing listens on the url's port.
+    /// Legacy metadata. The bench always launches its own scan-sites binary.
     #[serde(default)]
     pub server: Option<String>,
-    /// The copy's request log, one `METHOD path` a line, relative to the answer
-    /// key's folder. A run empties it first and reads it after the scan.
+    /// Legacy metadata. The bench creates its own private hit log for each run.
     #[serde(default)]
     pub hits: Option<String>,
     pub endpoints: Vec<ExpectedEndpoint>,
@@ -198,8 +196,8 @@ pub fn canonical_path(path: &str) -> String {
 }
 
 /// Whether `path` is the endpoint an answer key's `path` names: the same segments,
-/// where a `{name}` segment of the key takes any value. Query and fragment do not
-/// count.
+/// where a `{name}` segment takes any value and `{name}.ext` keeps the extension.
+/// Query and fragment do not count.
 pub fn endpoint_matches(template: &str, path: &str) -> bool {
     fn strip(text: &str) -> &str {
         text.split(['?', '#']).next().unwrap_or(text)
@@ -210,11 +208,20 @@ pub fn endpoint_matches(template: &str, path: &str) -> bool {
         match (template.next(), path.next()) {
             (None, None) => return true,
             (Some(expected), Some(found)) => {
-                let any = expected
-                    .strip_prefix('{')
-                    .and_then(|rest| rest.strip_suffix('}'))
-                    .is_some_and(|name| !name.is_empty());
-                if !any && expected != found {
+                if expected == found {
+                    continue;
+                }
+                let Some((name, suffix)) =
+                    expected.strip_prefix('{').and_then(|s| s.split_once('}'))
+                else {
+                    return false;
+                };
+                if name.is_empty()
+                    || (!suffix.is_empty() && !suffix.starts_with('.'))
+                    || !found
+                        .strip_suffix(suffix)
+                        .is_some_and(|value| !value.is_empty())
+                {
                     return false;
                 }
             }
@@ -248,6 +255,24 @@ pub fn on_this_machine(url: &str) -> bool {
             Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
             None => false,
         }
+}
+
+/// The local fixtures have one dedicated port each. No address from a key
+/// chooses the server, a command line, or an alternate listener.
+const API_COPIES: [&str; 9] = [
+    "shop", "feed", "admin", "video", "search", "mail", "booking", "map", "board",
+];
+
+pub fn api_origin(site: &str, url: &str) -> Result<String, String> {
+    let index = API_COPIES
+        .iter()
+        .position(|name| *name == site)
+        .ok_or("unknown API copy")?;
+    let origin = format!("http://127.0.0.1:{}", 8200 + index);
+    if url != format!("{origin}/") {
+        return Err("the key does not name this copy's designated HTTP origin".into());
+    }
+    Ok(origin)
 }
 
 /// Parse a copy's answer key.
@@ -292,11 +317,11 @@ pub fn api_check(truth: &ApiTruth) -> Result<(), String> {
     if truth.url.is_empty() {
         return Err("the answer key names no url".to_owned());
     }
-    if !on_this_machine(&truth.url) {
-        return Err(format!(
-            "the answer key names {}, which is not on this machine. A run resets the copy, signs in to it and sends its calls, so it only runs against 127.0.0.1 or localhost",
-            truth.url
-        ));
+    if !API_COPIES
+        .iter()
+        .any(|site| api_origin(site, &truth.url).is_ok())
+    {
+        return Err("not on this machine's approved API copy ports".into());
     }
     Ok(())
 }
@@ -532,6 +557,11 @@ mod tests {
                 true,
             ),
             ("/api/users/{id}", "/api/users/7", true),
+            ("/frames/{id}.bin", "/frames/7.bin?x=1", true),
+            ("/frames/{id}.bin", "/frames/{id0}.bin", true),
+            ("/frames/{id}.bin", "/frames/.bin", false),
+            ("/frames/{id}.bin", "/frames/7.csv", false),
+            ("/frames/{id}.bin", "/frames/7.bin.old", false),
             ("/api/users", "/api/users?x=1#top", true),
             ("/api/products/{sku}", "/api/products/KIT-1/reviews", false),
             ("/api/products/{sku}/reviews", "/api/products/KIT-1", false),
@@ -572,7 +602,7 @@ mod tests {
         assert!(api_load("{").is_err());
 
         let with = |endpoints: Vec<ExpectedEndpoint>| ApiTruth {
-            url: "http://127.0.0.1:1/".to_owned(),
+            url: "http://127.0.0.1:8200/".to_owned(),
             server: None,
             hits: None,
             accounts: Vec::new(),
@@ -608,17 +638,16 @@ mod tests {
             accounts: Vec::new(),
             endpoints: Vec::new(),
         };
+        assert!(api_origin("shop", "http://127.0.0.1:8201/").is_err());
+        assert!(api_origin("unknown", "http://127.0.0.1:8200/").is_err());
+        assert!(api_check(&at("http://127.0.0.1:8200/")).is_ok());
         for url in [
-            "http://127.0.0.1:8200/",
+            "http://127.0.0.1:8099/",
+            "http://127.0.0.1:8209/",
             "http://localhost:8200/a",
             "http://[::1]:8200/",
-            // The URL parser reads both as this machine, and so does the app.
             "http://LOCALHOST:8200/",
             "http://127.0.0.1.:8200/",
-        ] {
-            assert!(api_check(&at(url)).is_ok(), "{url}");
-        }
-        for url in [
             "https://shop.example/",
             "http://127.0.0.1.example/",
             "http://localhost.example:8200/",

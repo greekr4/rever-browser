@@ -22,7 +22,7 @@ use rmcp::{
 use rever_cli_spec::cli_spec::describe_cli;
 
 use crate::bundle::{ApiBundle, ToolSpec};
-use crate::call::{Credentials, Runner, Transport, flags};
+use crate::call::{Credentials, Runner, Transport, flags_for};
 use crate::folder::cli_data;
 
 /// The one resource: the whole API as Markdown, which an agent reads once.
@@ -38,8 +38,7 @@ pub struct ApiServer {
 }
 
 impl ApiServer {
-    /// A server of the [`MAX_TOOLS`](crate::bundle::MAX_TOOLS) endpoints with the
-    /// most calls, as [`ApiBundle::tools`] lists them.
+    /// A server of the endpoints selected by [`ApiBundle::tools`].
     pub fn new(bundle: ApiBundle, credentials: Credentials, transport: Arc<dyn Transport>) -> Self {
         Self::with_runner(Runner::new(bundle, credentials, transport))
     }
@@ -145,7 +144,12 @@ impl ServerHandler for ApiServer {
             ));
         };
         let endpoint = &self.runner.bundle().endpoints[tool.endpoint];
-        let called = match request.arguments.as_ref().map(flags).transpose() {
+        let called = match request
+            .arguments
+            .as_ref()
+            .map(|args| flags_for(args, Some(endpoint)))
+            .transpose()
+        {
             Err(error) => Err(error),
             Ok(arguments) => {
                 self.runner
@@ -398,6 +402,96 @@ mod tests {
             fake.sent()[0].url,
             "https://api.shop.test/api/product/7?sig=abc"
         );
+        finish(client, server).await;
+    }
+
+    #[tokio::test]
+    async fn a_numbered_file_path_goes_from_the_capture_to_the_call_url() {
+        use rever_cli_spec::cli_spec::{CapturedCall, Record};
+        use rever_cli_spec::shelf::Shelf;
+        let mut shelf = Shelf::default();
+        shelf.ingest(
+            &[CapturedCall {
+                request_id: "1".to_owned(),
+                method: "GET".to_owned(),
+                url: "https://a.test/records/12.bin".to_owned(),
+                resource_type: Some("Fetch".to_owned()),
+                status: Some(200),
+                ..CapturedCall::default()
+            }],
+            1000,
+        );
+        let bundle = ApiBundle::from_site(&shelf.sites()[0], &Record::new());
+        let name = bundle.endpoints[0].command.name.clone();
+        assert_eq!(bundle.endpoints[0].command.path, "/records/{id0}.bin");
+        let (client_side, server, fake) = serving(bundle, ok("x"));
+        let client = ().serve(client_side).await.expect("the client starts");
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new(name).with_arguments(
+                    json!({ "id0": "7" })
+                        .as_object()
+                        .expect("an object")
+                        .clone(),
+                ),
+            )
+            .await
+            .expect("the call is answered");
+        assert_eq!(result.is_error, Some(false), "{}", text(&result));
+        assert_eq!(fake.sent()[0].url, "https://a.test/records/7.bin");
+        finish(client, server).await;
+    }
+
+    #[tokio::test]
+    async fn a_captured_xhr_mark_goes_out_on_the_call_without_an_argument() {
+        use rever_cli_spec::cli_spec::{CapturedCall, Record};
+        use rever_cli_spec::shelf::Shelf;
+        let mut shelf = Shelf::default();
+        let read = |id: &str, value: Option<&str>| CapturedCall {
+            request_id: id.to_owned(),
+            method: "GET".to_owned(),
+            url: format!("https://a.test/{id}"),
+            resource_type: Some("Fetch".to_owned()),
+            status: Some(200),
+            request_headers: value
+                .map(|value| [("X-Requested-With".to_owned(), value.to_owned())].into()),
+            ..CapturedCall::default()
+        };
+        shelf.ingest(
+            &[read("mark", Some("XMLHttpRequest")), read("plain", None)],
+            1000,
+        );
+        let bundle = ApiBundle::from_site(&shelf.sites()[0], &Record::new());
+        let names: Vec<String> = bundle
+            .endpoints
+            .iter()
+            .map(|endpoint| endpoint.command.name.clone())
+            .collect();
+        // Through the bundle file, as `rever mcp serve` reads it.
+        let encoded = serde_json::to_string(&bundle).expect("bundle");
+        let bundle = ApiBundle::from_json(&encoded).expect("loads");
+        let (client_side, server, fake) = serving(bundle, ok("x"));
+        let client = ().serve(client_side).await.expect("the client starts");
+        for name in &names {
+            let result = client
+                .call_tool(CallToolRequestParams::new(name.clone()))
+                .await
+                .expect("the call is answered");
+            assert_eq!(result.is_error, Some(false), "{}", text(&result));
+        }
+        let sent = fake.sent();
+        let mark = |url: &str| {
+            sent.iter()
+                .find(|request| request.url == url)
+                .expect("sent")
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("x-requested-with"))
+                .map(|(_, value)| value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(mark("https://a.test/mark"), ["XMLHttpRequest"]);
+        assert!(mark("https://a.test/plain").is_empty());
         finish(client, server).await;
     }
 

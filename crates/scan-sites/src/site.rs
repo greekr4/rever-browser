@@ -341,38 +341,50 @@ pub trait Site {
 
 /// The hit log: one line per request. A line is
 /// `time METHOD path status caller shape` and `scan-bench api` reads the first three.
-pub struct Hits(Option<Mutex<File>>);
+/// A copy started for `scan-bench` keeps its log: its reset path is off.
+pub struct Hits {
+    file: Option<Mutex<File>>,
+    bench: bool,
+}
 
 impl Hits {
     /// An empty log at `path` or none at all.
     pub fn open(path: Option<PathBuf>) -> Result<Self, String> {
+        let bench = std::env::var_os("REVER_BENCH_ORIGIN").is_some();
         let Some(path) = path else {
-            return Ok(Self(None));
+            return Ok(Self { file: None, bench });
         };
         // Appended to: a log that somebody else emptied meanwhile takes the next
         // line at its new end.
         let file = OpenOptions::new()
             .create(true)
+            .create_new(bench)
             .append(true)
             .open(&path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         // The log is not emptied here. A run empties it before it starts the copy and
         // a copy that starts again in the middle of a run keeps what came before.
-        Ok(Self(Some(Mutex::new(file))))
+        Ok(Self {
+            file: Some(Mutex::new(file)),
+            bench,
+        })
     }
 
     /// A copy that keeps no log.
     pub fn none() -> Self {
-        Self(None)
+        Self {
+            file: None,
+            bench: false,
+        }
     }
 
-    fn write(&self, request: &Request, response: &Response, caller: &str) {
-        let Some(file) = &self.0 else {
+    fn write(&self, at: u64, request: &Request, response: &Response, caller: &str) {
+        let Some(file) = &self.file else {
             return;
         };
         let line = format!(
             "{} {} {} {} {} {}",
-            iso_utc(millis()),
+            iso_utc(at),
             request.method,
             request.target,
             response.status,
@@ -384,7 +396,7 @@ impl Hits {
     }
 
     fn clear(&self) {
-        let Some(file) = &self.0 else {
+        let Some(file) = &self.file else {
             return;
         };
         let file = file.lock().unwrap_or_else(PoisonError::into_inner);
@@ -409,6 +421,10 @@ fn reply<S: Site>(
         if request.method != "POST" {
             return Response::json(405, &json!({ "error": "method_not_allowed" }));
         }
+        // A reset would empty the log the bench scores.
+        if hits.bench {
+            return Response::json(403, &json!({ "error": "reset_off_for_the_bench" }));
+        }
         *state.lock().unwrap_or_else(PoisonError::into_inner) = S::State::default();
         hits.clear();
         return Response::empty(204);
@@ -418,8 +434,10 @@ fn reply<S: Site>(
     {
         return Response::text(200, file.content_type, file.body);
     }
+    // A long poll is logged when it arrived, not when it was answered.
+    let arrived = millis();
     let (response, caller) = respond::<S>(&request, state, patient);
-    hits.write(&request, &response, &caller);
+    hits.write(arrived, &request, &response, &caller);
     response
 }
 
@@ -762,6 +780,11 @@ pub fn shape(value: &Value) -> Value {
 
 /// Serves a copy on its fixed port until the process ends.
 pub fn serve<S: Site>(hits: Option<PathBuf>) -> Result<(), String> {
+    if let Ok(expected) = std::env::var("REVER_BENCH_ORIGIN")
+        && expected != format!("http://127.0.0.1:{}", S::PORT)
+    {
+        return Err("wrong origin for this copy".into());
+    }
     let listener = TcpListener::bind(("127.0.0.1", S::PORT)).map_err(|error| {
         format!(
             "{} cannot listen on port {port}: {error}. An old run may hold the port",
@@ -1160,6 +1183,22 @@ mod tests {
         );
         let after = answer_with("GET", ADD, "", "", &state, &hits);
         assert_eq!(body(&after)["count"], 0);
+    }
+
+    #[test]
+    fn a_copy_started_for_the_bench_refuses_the_reset_and_keeps_its_data() {
+        let state = Mutex::new(State::default());
+        let hits = Hits {
+            file: None,
+            bench: true,
+        };
+        answer_with("POST", ADD, &signed_in("editor", true), BODY, &state, &hits);
+        assert_eq!(
+            answer_with("POST", "/__reset", "", "", &state, &hits).status,
+            403
+        );
+        let after = answer_with("GET", ADD, "", "", &state, &hits);
+        assert_eq!(body(&after)["count"], 1);
     }
 
     #[test]

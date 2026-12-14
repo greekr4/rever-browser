@@ -392,6 +392,7 @@ mod tests {
     fn structure(method: &str, path: &str) -> ShelfEndpoint {
         ShelfEndpoint {
             command: CliCommand {
+                fixed_headers: Default::default(),
                 name: path.to_owned(),
                 desc: format!("Observed {method} {path}"),
                 method: method.to_owned(),

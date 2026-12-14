@@ -326,7 +326,7 @@ impl Tool for CachePoisonProbe {
                     poison_spec.url = url.clone();
                     set_header(&mut poison_spec, &header, &marker);
                     let p = send(&poison_spec, SEND_TIMEOUT).await;
-                    let p_sent = p.status != 0 && p.status != 204 && p.error.is_none();
+                    let p_sent = p.status != 204 && p.answered();
                     let p_cacheable = cache_signals(&p.headers).cacheable();
                     let p_reflected = reflects(&marker, &p.body, p.header("location"));
                     poison = ActiveSend {
@@ -347,7 +347,7 @@ impl Tool for CachePoisonProbe {
                         clean_spec.url = url;
                         remove_header(&mut clean_spec, &header);
                         let c = send(&clean_spec, SEND_TIMEOUT).await;
-                        let c_sent = c.status != 0 && c.status != 204 && c.error.is_none();
+                        let c_sent = c.status != 204 && c.answered();
                         clean_reflected =
                             c_sent && reflects(&marker, &c.body, c.header("location"));
                         clean = ActiveSend {
