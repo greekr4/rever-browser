@@ -121,6 +121,17 @@ pub fn claude_cli_args(model: Option<&str>) -> Vec<String> {
     args
 }
 
+/// The arguments of a session that only writes text: [`claude_cli_args`] without the
+/// tool guide and with no built-in tool.
+pub fn claude_cli_text_args(model: Option<&str>) -> Vec<String> {
+    let mut args = claude_cli_args(model);
+    // `--tools ""` turns every built-in tool off; the guide only tells of tools.
+    if let Some(at) = args.iter().position(|a| a == "--append-system-prompt") {
+        args.splice(at..at + 2, ["--tools".to_owned(), String::new()]);
+    }
+    args
+}
+
 pub fn line(o: &Value) -> String {
     format!("{o}\n")
 }
@@ -701,6 +712,17 @@ mod tests {
         assert!(!args.iter().any(|a| a == "--model"));
         let with_model = claude_cli_args(Some("opus"));
         assert_eq!(with_model[with_model.len() - 2..], ["--model", "opus"]);
+    }
+
+    #[test]
+    fn a_text_session_has_no_tools_and_no_tool_guide() {
+        let args = claude_cli_text_args(Some("opus"));
+        let at = args.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(args[at + 1], "");
+        assert!(!args.iter().any(|a| a == "--append-system-prompt"));
+        assert!(!args.iter().any(|a| a.contains("revb")));
+        assert!(args.join(" ").contains("--permission-prompt-tool stdio"));
+        assert_eq!(args[args.len() - 2..], ["--model", "opus"]);
     }
 
     #[test]

@@ -15,8 +15,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rever_agent::claude_cli_protocol::{
-    TranslateState, TurnOutcome, Usage, claude_cli_args, error_response, permission_denied,
-    permission_response, to_permission_request, translate, turn_outcome, usage_of, user_message,
+    TranslateState, TurnOutcome, Usage, claude_cli_args, claude_cli_text_args, error_response,
+    permission_denied, permission_response, to_permission_request, translate, turn_outcome,
+    usage_of, user_message,
 };
 use rever_chat_core::acp_permission::RequestPermissionResponse;
 use rever_tool_profile::risky_tools::is_risky_tool_request;
@@ -177,6 +178,9 @@ pub const SCAN_DENIAL: &str = "Not allowed in an unattended scan. Run a tool as 
     `cd <folder> &&`, a trailing `2>&1` and a pipe into head, tail, grep or jq are \
     fine. Example: revb call list_requests '{}'";
 
+/// Why a text session refused a tool call.
+const NO_TOOLS: &str = "No tool is available in this session. Answer with text only.";
+
 #[derive(Debug, PartialEq)]
 pub enum AgentEvent {
     /// A piece of the reply, in order.
@@ -264,6 +268,8 @@ pub struct AgentSession {
     /// is counted twice.
     usage_counted: Usage,
     outbox: Outbox,
+    /// A session that only writes text: every tool request is refused.
+    no_tools: bool,
 }
 
 /// The CLI's arguments. The app's tools are a CLI (`revb`), so no MCP server is
@@ -450,12 +456,7 @@ fn prepend_revb_path(cmd: &mut Command) {
 
 /// `REVER_CLAUDE_CLI` wins; otherwise `claude` on PATH, then the usual install
 /// folders (an app started from the Finder has a minimal PATH).
-fn spawn_cli(
-    cwd: &Path,
-    _mcp: Option<(&str, &str)>,
-    model: Option<&str>,
-    env: &[(&str, String)],
-) -> Result<Child, String> {
+fn spawn_cli(cwd: &Path, args: &[String], env: &[(&str, String)]) -> Result<Child, String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let candidates = match std::env::var("REVER_CLAUDE_CLI") {
         Ok(path) if !path.is_empty() => vec![path],
@@ -469,7 +470,7 @@ fn spawn_cli(
     let mut last_error = String::new();
     for candidate in candidates {
         let mut cmd = Command::new(&candidate);
-        cmd.args(cli_args(model))
+        cmd.args(args)
             .current_dir(cwd)
             .envs(env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::piped())
@@ -512,13 +513,34 @@ impl AgentSession {
     /// [`crate::chat_agents::glm_cli_env`] gives).
     pub fn spawn_with_env(
         cwd: &Path,
-        mcp: Option<(&str, &str)>,
+        _mcp: Option<(&str, &str)>,
         model: Option<&str>,
         env: &[(&str, String)],
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
+        Self::start(cwd, &cli_args(model), env, wake, false)
+    }
+
+    /// A session that only writes text, such as a scan report's summaries: no built-in
+    /// tool, no tool guide, and every tool request it still makes is refused.
+    pub fn spawn_text(
+        cwd: &Path,
+        model: Option<&str>,
+        env: &[(&str, String)],
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        Self::start(cwd, &claude_cli_text_args(model), env, wake, true)
+    }
+
+    fn start(
+        cwd: &Path,
+        args: &[String],
+        env: &[(&str, String)],
+        wake: impl Fn() + Send + Sync + 'static,
+        no_tools: bool,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(cwd).map_err(|error| format!("{}: {error}", cwd.display()))?;
-        let mut child = spawn_cli(cwd, mcp, model, env)?;
+        let mut child = spawn_cli(cwd, args, env)?;
         let (Some(stdin), Some(stdout), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -564,6 +586,7 @@ impl AgentSession {
             tool_names: std::collections::HashMap::new(),
             usage_counted: Usage::default(),
             outbox,
+            no_tools,
         })
     }
 
@@ -594,6 +617,8 @@ impl AgentSession {
                     let request = &message["request"];
                     let reply = if request["subtype"] != "can_use_tool" {
                         error_response(id, "unsupported control request")
+                    } else if self.no_tools {
+                        permission_denied(id, NO_TOOLS)
                     } else if auto_allowed(request) {
                         let allow =
                             json!({ "outcome": { "outcome": "selected", "optionId": "allow" } });
@@ -676,6 +701,63 @@ mod tests {
             .unwrap();
         assert_eq!(args[at + 1], "");
         assert_eq!(args[at + 2], "--disallowed-tools");
+    }
+
+    /// A session whose CLI is `cat`: what the session writes comes back as a line.
+    fn echo_session(no_tools: bool) -> (AgentSession, BufReader<std::process::ChildStdout>) {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("cat");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let session = AgentSession {
+            child,
+            stdin,
+            inbox: Arc::default(),
+            state: TranslateState::default(),
+            tool_names: std::collections::HashMap::new(),
+            usage_counted: Usage::default(),
+            outbox: Outbox::new(Arc::new(|| ())),
+            no_tools,
+        };
+        (session, BufReader::new(stdout))
+    }
+
+    #[test]
+    fn a_text_session_refuses_every_tool_request() {
+        let (mut session, mut echo) = echo_session(true);
+        let asks = [
+            ("r1", "ToolSearch", json!({})),
+            (
+                "r2",
+                "Bash",
+                json!({ "command": "revb call list_requests '{}'" }),
+            ),
+            ("r3", "Read", json!({ "file_path": "/made/up" })),
+        ];
+        for (id, tool, input) in &asks {
+            session.inbox.lock().unwrap().push(json!({
+                "type": "control_request",
+                "request_id": id,
+                "request": request(tool, input.clone()),
+            }));
+        }
+        let events = session.drain();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Permission(_))),
+            "{events:?}"
+        );
+        for (id, _, _) in &asks {
+            let mut line = String::new();
+            echo.read_line(&mut line).unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["response"]["request_id"], *id, "{line}");
+            assert_eq!(reply["response"]["response"]["behavior"], "deny", "{line}");
+        }
     }
 
     #[test]
