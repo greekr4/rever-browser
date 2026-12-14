@@ -670,12 +670,27 @@ pub const NOISE_ASSET_EXTENSIONS: &[&str] = &[
     ".gif", ".svg", ".ico", ".webp", ".avif", ".mp4",
 ];
 
+/// The paths of a framework's own files: Next.js bundles, page data and dev tooling.
+pub const NOISE_PATHS: &[&str] = &[
+    "/_next/static/",
+    "/_next/data/",
+    "/__nextjs_",
+    "/_next/webpack-hmr",
+];
+
 /// Whether a URL or bare path points at static-asset or data noise: its path
-/// (query and fragment dropped) ends in one of [`NOISE_ASSET_EXTENSIONS`].
+/// (query and fragment dropped) holds one of [`NOISE_PATHS`] or ends in one of
+/// [`NOISE_ASSET_EXTENSIONS`]. A `.json` under `/api/` is an API's answer, not noise.
 pub fn is_noise_asset(url: &str) -> bool {
     // Only the path decides; a query or fragment can hold anything.
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let lower = path.to_ascii_lowercase();
+    if NOISE_PATHS.iter().any(|part| lower.contains(part)) {
+        return true;
+    }
+    if lower.ends_with(".json") && lower.contains("/api/") {
+        return false;
+    }
     NOISE_ASSET_EXTENSIONS
         .iter()
         .any(|ext| lower.ends_with(ext))
@@ -737,6 +752,20 @@ mod tests {
             "https://x.com/api/login?next=/home.json",
             "https://x.com/users/42",
         ] {
+            assert!(!is_noise_asset(url), "{url} should not be noise");
+        }
+    }
+
+    #[test]
+    fn framework_paths_are_noise_and_an_api_json_is_not() {
+        for url in [
+            "https://x.com/_next/webpack-hmr",
+            "https://x.com/__nextjs_original-stack-frame?file=a",
+            "https://x.com/_next/data/build/api/list.json",
+        ] {
+            assert!(is_noise_asset(url), "{url} should be noise");
+        }
+        for url in ["https://x.com/api/v1/items.json", "/api/feed.json?page=2"] {
             assert!(!is_noise_asset(url), "{url} should not be noise");
         }
     }

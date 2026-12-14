@@ -557,12 +557,16 @@ impl Browser {
                 now_ms(),
             );
             meta.intensity = "Read only".to_owned();
-            let seen = crate::scan_report::api_seen(scan.endpoints.sorted(), scan.since_ms);
+            let seen = crate::scan_report::api_seen(
+                scan.endpoints.sorted(),
+                scan.since_ms,
+                scan.hide_static,
+            );
             let mut input = crate::scan_report::api_report_input(
                 meta,
                 target,
                 &seen,
-                &self.api_shelf(scan, cx),
+                &self.api_shelf(scan, scan.hide_static, cx),
                 self.scan_mcp.clone(),
                 scan.since_ms,
             );
@@ -788,9 +792,22 @@ impl Browser {
                 ),
                 // An API scan's Markdown report is its map.
                 ScanPurpose::ApiScan => Ok(crate::scan_report::api_map_markdown(
-                    crate::scan_report::api_site(&self.api_shelf(&scan, cx), scan.target()),
+                    crate::scan_report::api_site(
+                        &self.api_shelf(&scan, scan.hide_static, cx),
+                        scan.target(),
+                    ),
                     scan.since_ms,
                     &self.scan_summaries(&scan),
+                    if scan.hide_static {
+                        crate::scan_report::api_hidden(
+                            self.stores.client.read(cx).shelf().sites(),
+                            scan.target(),
+                            scan.since_ms,
+                        )
+                    } else {
+                        0
+                    },
+                    rever_ui_kit::i18n::Lang::En,
                 )),
             };
             actions.extend(scan.set_report(report));
@@ -1048,12 +1065,15 @@ impl Browser {
         }
         let since = scan.since_ms;
         if !self.scan_summary.started(since) {
-            let seen = crate::scan_report::api_seen(scan.endpoints.sorted(), since);
+            // The report, its summaries and its count follow the switch as it is now.
+            scan.hide_static = self.hides_static();
+            let seen =
+                crate::scan_report::api_seen(scan.endpoints.sorted(), since, scan.hide_static);
             let rows = crate::scan_report::api_report_input(
                 rever_scan_report::ReportMeta::default(),
                 scan.target(),
                 &seen,
-                &self.api_shelf(scan, cx),
+                &self.api_shelf(scan, scan.hide_static, cx),
                 None,
                 since,
             )
@@ -1131,9 +1151,19 @@ impl Browser {
     fn api_shelf(
         &self,
         scan: &crate::scan::ScanRun,
+        hide: bool,
         cx: &Context<Self>,
     ) -> Vec<rever_cli_spec::shelf::ShelfSite> {
-        crate::scan_report::api_shelf(self.stores.client.read(cx).shelf().sites(), scan.since_ms)
+        crate::scan_report::api_shelf(
+            self.stores.client.read(cx).shelf().sites(),
+            scan.since_ms,
+            hide,
+        )
+    }
+
+    /// The API Map's "Hide static" switch as it is now.
+    fn hides_static(&self) -> bool {
+        crate::panels::hides_static(self.stores.storage.as_ref())
     }
 
     /// `Copy map`: the finished API scan's map as Markdown, on the clipboard and saved
@@ -1157,7 +1187,9 @@ impl Browser {
             return;
         };
         let target = scan.target().to_owned();
-        let Some(site) = crate::scan_report::api_site(&self.api_shelf(scan, cx), &target).cloned()
+        let hide = self.hides_static();
+        let Some(site) =
+            crate::scan_report::api_site(&self.api_shelf(scan, hide, cx), &target).cloned()
         else {
             self.scan_export_notice = Some(
                 self.lang
