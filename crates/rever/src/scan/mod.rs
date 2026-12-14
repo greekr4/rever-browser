@@ -1154,6 +1154,29 @@ impl ScanRun {
         self.tab_of.get(&self.target).copied()
     }
 
+    /// How many workers run at once: one per agent at most.
+    pub fn agent_slots(&self) -> usize {
+        if self.explore {
+            self.parallel.min(EXPLORE_PARALLEL)
+        } else {
+            self.parallel
+        }
+    }
+
+    /// The pages found so far while the scan reads its target's links, the target
+    /// first. `None` once it took its pages: its agents have them then.
+    pub fn pages_found(&self) -> Option<Vec<String>> {
+        if self.phase != Phase::ApiDiscover || self.links_set {
+            return None;
+        }
+        let mut pages = vec![self.target.clone()];
+        if let Some(reads) = &self.start_reads {
+            pages.extend(reads.best.iter().cloned());
+        }
+        pages.truncate((self.pages as usize).max(1));
+        Some(pages)
+    }
+
     /// The scan's agents in the order their tabs joined it.
     pub fn agents(&self) -> Vec<ScanAgent> {
         self.agent_tabs
@@ -2581,11 +2604,7 @@ impl ScanRun {
             }
             self.start_together = None;
         }
-        let parallel = if self.explore {
-            self.parallel.min(EXPLORE_PARALLEL)
-        } else {
-            self.parallel
-        };
+        let parallel = self.agent_slots();
         while self.pool.len() < parallel {
             // A page worker starts once the app opened its tab, so it can be told the index.
             let ready =
@@ -3143,11 +3162,7 @@ impl ScanRun {
                 return;
             }
         }
-        let parallel = if self.explore {
-            self.parallel.min(EXPLORE_PARALLEL)
-        } else {
-            self.parallel
-        };
+        let parallel = self.agent_slots();
         let worker_secs = if self.explore {
             EXPLORE_DEADLINE
         } else {
@@ -7866,6 +7881,42 @@ mod api_scan_tests {
             scan.tab_opened(&named("orders"), Some(4));
             let agent = scan.agents().remove(0);
             assert_eq!((agent.number, agent.tab, agent.cap), (1, 4, None));
+        }
+
+        #[test]
+        fn before_a_read_the_target_is_the_one_page_found() {
+            assert_eq!(sharing(8).pages_found(), Some(vec![LAB.to_owned()]));
+        }
+
+        #[test]
+        fn a_read_that_waits_for_more_shows_the_pages_it_found() {
+            let mut scan = sharing(8);
+            scan.start_page_loaded();
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.links_collected(0, &links(&[named("orders")]));
+            assert_eq!(
+                scan.pages_found(),
+                Some(vec![LAB.to_owned(), named("orders")])
+            );
+        }
+
+        #[test]
+        fn once_the_scan_took_its_pages_none_are_shown_as_found() {
+            let mut scan = sharing(8);
+            scan.start_page_loaded();
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.links_collected(0, &links(&[named("orders"), named("users")]));
+            pump(&mut scan, &mut spawned);
+            assert_eq!(scan.pages_found(), None);
+        }
+
+        #[test]
+        fn an_exploring_scan_runs_at_most_its_explore_workers_at_once() {
+            let mut scan = sharing(8);
+            scan.parallel = 8;
+            assert_eq!(scan.agent_slots(), EXPLORE_PARALLEL);
         }
 
         fn agent(number: u32, working: bool) -> ScanAgent {
