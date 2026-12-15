@@ -1,0 +1,1091 @@
+//! The parameter tables of an API scan's report: for each endpoint of a host with a
+//! section, what its captured calls sent (path, query, header and body fields) and
+//! what they answered (the fields of a JSON answer and the status codes). Built from
+//! the capture only, with no model.
+//!
+//! The examples come from the owner's real traffic, so each goes through
+//! [`example`]: a value whose name looks like a secret or personal data is masked, an
+//! id keeps its shape and not its value, a value the report's scrub would change or
+//! that looks like a token is masked, and the rest is cut to [`EXAMPLE_CHARS`].
+
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use regex::Regex;
+use rever_cli_spec::shelf::ShelfEndpoint;
+use rever_core::secret_scan::is_sensitive_field;
+use rever_core::traffic::StoredRequest;
+use rever_scan_report::{EndpointRow, Table};
+use rever_ui_kit::i18n::Lang;
+use serde_json::Value;
+
+use crate::scan_report::{ApiHosts, scrub};
+
+/// The newest calls of one endpoint a table reads.
+pub(crate) const CALLS_READ: usize = 20;
+/// The levels of a nested body or answer a table goes into: `a.b.c.d`.
+const DEPTH: usize = 4;
+/// The elements of an array whose fields a table reads.
+const ELEMENTS: usize = 5;
+/// The rows of one table. The caption counts the rest.
+const ROWS: usize = 60;
+/// The characters of an example.
+const EXAMPLE_CHARS: usize = 40;
+
+/// Parts of a name that mark a secret or personal data: its value is never shown.
+const PRIVATE_WORDS: [&str; 24] = [
+    "password",
+    "passwd",
+    "pwd",
+    "token",
+    "secret",
+    "key",
+    "session",
+    "auth",
+    "cookie",
+    "csrf",
+    "xsrf",
+    "signature",
+    "credential",
+    "phone",
+    "mobile",
+    "tel",
+    "email",
+    "mail",
+    "name",
+    "address",
+    "birth",
+    "ssn",
+    "card",
+    "otp",
+];
+
+/// Request headers a table lists besides the endpoint's own: the rest are what any
+/// browser sends.
+const LISTED_HEADERS: [&str; 4] = ["authorization", "cookie", "content-type", "x-api-key"];
+
+/// Where a request carries a parameter, in the order a table lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Place {
+    Path,
+    Query,
+    Header,
+    Body,
+}
+
+/// What a table shows as the example of a parameter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Example {
+    /// A value safe to show, cut to [`EXAMPLE_CHARS`].
+    Text(String),
+    /// A value never shown: its name looks like a secret or personal data, or the
+    /// value itself looks like one.
+    Masked,
+    /// An id: its shape (`uuid`, `hex`, `number`, `id`) and not its value.
+    Shape(&'static str),
+    /// No example: an object or an array.
+    None,
+}
+
+/// One parameter of an endpoint over its captured calls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Param {
+    pub(crate) place: Place,
+    /// The name, or the dotted path of a nested body field (`items[].id`).
+    pub(crate) name: String,
+    /// The JSON types seen, in the order first seen.
+    pub(crate) types: Vec<&'static str>,
+    /// The calls that sent it.
+    pub(crate) seen: usize,
+    /// The calls that could have sent it: all of them, or those with a body read.
+    pub(crate) of: usize,
+    /// From the newest call that sent it.
+    pub(crate) example: Example,
+}
+
+/// What the captured calls of one endpoint show.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Params {
+    pub(crate) calls: usize,
+    pub(crate) request: Vec<Param>,
+    /// Calls whose body is neither JSON nor a form, so it was not read.
+    pub(crate) unread_bodies: usize,
+    /// The fields of the JSON answers, with their types.
+    pub(crate) response: Vec<(String, Vec<&'static str>)>,
+    pub(crate) statuses: Vec<u16>,
+}
+
+/// The captured calls of `endpoint` on `base_url`, newest first: same origin and
+/// method, and a path that fits the endpoint's template. At most [`CALLS_READ`].
+pub(crate) fn calls_of<'a>(
+    endpoint: &ShelfEndpoint,
+    base_url: &str,
+    captured: &'a [StoredRequest],
+) -> Vec<&'a StoredRequest> {
+    let template: Vec<&str> = endpoint.command.path.split('/').collect();
+    captured
+        .iter()
+        .filter(|row| row.method.eq_ignore_ascii_case(&endpoint.command.method))
+        .filter(|row| {
+            url::Url::parse(&row.url).is_ok_and(|url| {
+                let path: Vec<&str> = url.path().split('/').collect();
+                url.origin().ascii_serialization() == base_url
+                    && path.len() == template.len()
+                    && template
+                        .iter()
+                        .zip(&path)
+                        .all(|(t, p)| t == p || is_slot(t))
+            })
+        })
+        .take(CALLS_READ)
+        .collect()
+}
+
+/// A path template's slot: `{id0}`.
+fn is_slot(segment: &str) -> bool {
+    segment.starts_with('{') && segment.ends_with('}')
+}
+
+/// What `calls` (newest first) of `endpoint` sent and answered.
+pub(crate) fn params(endpoint: &ShelfEndpoint, calls: &[&StoredRequest]) -> Params {
+    let mut out = Params {
+        calls: calls.len(),
+        ..Params::default()
+    };
+    let template: Vec<&str> = endpoint.command.path.split('/').collect();
+    let own_headers: Vec<String> = endpoint
+        .command
+        .session_headers
+        .iter()
+        .chain(endpoint.command.headers.keys())
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let mut request: Vec<Param> = Vec::new();
+    let mut bodies = 0;
+    let mut response: Vec<(String, Vec<&'static str>)> = Vec::new();
+    let mut statuses: Vec<u16> = Vec::new();
+    for call in calls {
+        let mut sent: Vec<(Place, String, &'static str, Example)> = Vec::new();
+        if let Ok(url) = url::Url::parse(&call.url) {
+            for (slot, value) in template.iter().zip(url.path().split('/')) {
+                if is_slot(slot) {
+                    let name = slot.trim_matches(['{', '}']).to_owned();
+                    let value = scalar(value);
+                    sent.push((
+                        Place::Path,
+                        name.clone(),
+                        kind(&value),
+                        example(&name, &value),
+                    ));
+                }
+            }
+            for (name, value) in url.query_pairs() {
+                let value = scalar(&value);
+                sent.push((
+                    Place::Query,
+                    name.to_string(),
+                    kind(&value),
+                    example(&name, &value),
+                ));
+            }
+        }
+        for (name, value) in call.request_headers.iter().flatten() {
+            let lower = name.to_ascii_lowercase();
+            if LISTED_HEADERS.contains(&lower.as_str()) || own_headers.contains(&lower) {
+                let value = Value::String(value.clone());
+                sent.push((
+                    Place::Header,
+                    lower.clone(),
+                    "string",
+                    example(&lower, &value),
+                ));
+            }
+        }
+        match call
+            .request_post_data
+            .as_deref()
+            .filter(|body| !body.is_empty())
+        {
+            None => {}
+            Some(body) => match read_body(body, content_type(call).as_deref()) {
+                Some(fields) => {
+                    bodies += 1;
+                    sent.extend(
+                        fields
+                            .into_iter()
+                            .map(|(name, kind, example)| (Place::Body, name, kind, example)),
+                    );
+                }
+                None => out.unread_bodies += 1,
+            },
+        }
+        // Each parameter counts once per call.
+        let mut counted: HashSet<(Place, String)> = HashSet::new();
+        for (place, name, kind, example) in sent {
+            let first = counted.insert((place, name.clone()));
+            match request
+                .iter_mut()
+                .find(|param| param.place == place && param.name == name)
+            {
+                Some(param) => {
+                    if first {
+                        param.seen += 1;
+                    }
+                    if !param.types.contains(&kind) {
+                        param.types.push(kind);
+                    }
+                }
+                None => request.push(Param {
+                    place,
+                    name,
+                    types: vec![kind],
+                    seen: 1,
+                    of: 0,
+                    example,
+                }),
+            }
+        }
+        if let Some(answer) = json_answer(call) {
+            let mut fields = Vec::new();
+            flatten("", &answer, 0, &mut fields);
+            for (path, kind, _) in fields {
+                match response.iter_mut().find(|(known, _)| *known == path) {
+                    Some((_, kinds)) if !kinds.contains(&kind) => kinds.push(kind),
+                    Some(_) => {}
+                    None => response.push((path, vec![kind])),
+                }
+            }
+        }
+        if let Some(status) = call.status.filter(|status| *status > 0)
+            && !statuses.contains(&status)
+        {
+            statuses.push(status);
+        }
+    }
+    for param in &mut request {
+        param.of = if param.place == Place::Body {
+            bodies
+        } else {
+            calls.len()
+        };
+    }
+    // Stable: the first-seen order stays within each place.
+    request.sort_by_key(|param| param.place);
+    statuses.sort_unstable();
+    out.request = request;
+    out.response = response;
+    out.statuses = statuses;
+    out
+}
+
+/// The `content-type` a call sent, lower case.
+fn content_type(call: &StoredRequest) -> Option<String> {
+    call.request_headers
+        .iter()
+        .flatten()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.to_ascii_lowercase())
+}
+
+/// The fields of a request body: JSON by its dotted paths, or a URL-encoded form.
+/// `None` for any other body.
+fn read_body(
+    body: &str,
+    content_type: Option<&str>,
+) -> Option<Vec<(String, &'static str, Example)>> {
+    let mut fields = Vec::new();
+    if let Ok(value) = serde_json::from_str::<Value>(body) {
+        flatten("", &value, 0, &mut fields);
+        return Some(fields);
+    }
+    let form = content_type.is_some_and(|kind| kind.contains("x-www-form-urlencoded"))
+        || (content_type.is_none() && body.contains('=') && !body.contains(char::is_whitespace));
+    if !form {
+        return None;
+    }
+    for (name, value) in url::form_urlencoded::parse(body.as_bytes()) {
+        let value = scalar(&value);
+        fields.push((name.to_string(), kind(&value), example(&name, &value)));
+    }
+    Some(fields)
+}
+
+/// The JSON answer of a call, when it has one as text.
+fn json_answer(call: &StoredRequest) -> Option<Value> {
+    let json = call
+        .mime_type
+        .as_deref()
+        .is_some_and(|mime| mime.to_ascii_lowercase().contains("json"));
+    if !json || call.response_body_base64 == Some(true) {
+        return None;
+    }
+    serde_json::from_str(call.response_body.as_deref()?).ok()
+}
+
+/// Each field of `value` under `path`, as its dotted path, its type and its example.
+/// An object's fields go [`DEPTH`] levels deep, and an array's elements are read as
+/// one (`items[]`), from the first [`ELEMENTS`] of them.
+fn flatten(
+    path: &str,
+    value: &Value,
+    depth: usize,
+    out: &mut Vec<(String, &'static str, Example)>,
+) {
+    let mut push = |path: String| {
+        if !out.iter().any(|(known, ..)| *known == path) {
+            let example = example(&path, value);
+            out.push((path, kind(value), example));
+        }
+    };
+    match value {
+        Value::Object(map) if depth < DEPTH && !map.is_empty() => {
+            for (key, child) in map {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                flatten(&child_path, child, depth + 1, out);
+            }
+        }
+        Value::Array(items) if depth < DEPTH && !items.is_empty() => {
+            let child_path = format!("{path}[]");
+            for item in items.iter().take(ELEMENTS) {
+                flatten(&child_path, item, depth + 1, out);
+            }
+        }
+        _ if path.is_empty() => {}
+        _ => push(path.to_owned()),
+    }
+}
+
+/// A query, path or form value as the JSON value it reads as.
+fn scalar(text: &str) -> Value {
+    match text {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        _ => text
+            .parse::<i64>()
+            .map(Value::from)
+            .or_else(|_| text.parse::<f64>().map(Value::from))
+            .ok()
+            .filter(|_| !text.starts_with('0') || text == "0" || text.starts_with("0."))
+            .unwrap_or_else(|| Value::String(text.to_owned())),
+    }
+}
+
+/// The JSON type of a value.
+fn kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Whether a name or a dotted path looks like it holds a secret or personal data.
+pub(crate) fn private(name: &str) -> bool {
+    name.split(['.', '[', ']', '-', '_'])
+        .filter(|part| !part.is_empty())
+        .chain(std::iter::once(name))
+        .any(|part| {
+            let lower = part.to_ascii_lowercase();
+            is_sensitive_field(part) || PRIVATE_WORDS.iter().any(|word| lower.contains(word))
+        })
+}
+
+/// Whether a name is an id's: `id`, `userId`, `user_id`, `ids`.
+fn id_name(name: &str) -> bool {
+    let last = name
+        .rsplit(['.', '[', ']'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(name);
+    let lower = last.to_ascii_lowercase();
+    lower == "id"
+        || lower == "ids"
+        || lower.ends_with("_id")
+        || last.ends_with("Id")
+        || last.ends_with("ID")
+}
+
+/// The example a table shows for the value of `name`: see the module's text.
+pub(crate) fn example(name: &str, value: &Value) -> Example {
+    static UUID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+            .expect("constant pattern")
+    });
+    if private(name) {
+        return Example::Masked;
+    }
+    match value {
+        Value::Null => Example::Text("null".to_owned()),
+        Value::Bool(flag) => Example::Text(flag.to_string()),
+        Value::Number(number) => {
+            let digits = number
+                .to_string()
+                .chars()
+                .filter(char::is_ascii_digit)
+                .count();
+            if id_name(name) || digits >= 6 {
+                Example::Shape("number")
+            } else {
+                Example::Text(number.to_string())
+            }
+        }
+        Value::String(text) => {
+            let digits = text.chars().filter(char::is_ascii_digit).count();
+            if UUID.is_match(text) {
+                Example::Shape("uuid")
+            } else if text.len() >= 16 && text.chars().all(|c| c.is_ascii_hexdigit()) {
+                Example::Shape("hex")
+            } else if text.len() >= 6 && text.chars().all(|c| c.is_ascii_digit()) {
+                Example::Shape("number")
+            } else if id_name(name) && !text.is_empty() {
+                Example::Shape("id")
+            } else if scrub(text) != *text
+                || text.contains('@')
+                || digits >= 7
+                || (text.chars().count() >= 24 && !text.contains(char::is_whitespace))
+            {
+                // A secret pattern, an email, a phone or card number, or a token.
+                Example::Masked
+            } else {
+                Example::Text(cut(text))
+            }
+        }
+        Value::Array(_) | Value::Object(_) => Example::None,
+    }
+}
+
+/// `text` cut to [`EXAMPLE_CHARS`] characters, on one line.
+fn cut(text: &str) -> String {
+    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= EXAMPLE_CHARS {
+        return line;
+    }
+    let mut short: String = line.chars().take(EXAMPLE_CHARS - 1).collect();
+    short.push('…');
+    short
+}
+
+/// The tables of `params` in `lang`: a request table and a response table, or a
+/// note line where there is nothing to list.
+pub(crate) fn tables(params: &Params, lang: Lang) -> Vec<Table> {
+    let t = |key: &'static str| lang.t(key).to_owned();
+    let note = |caption: String| Table {
+        caption,
+        ..Table::default()
+    };
+    if params.calls == 0 {
+        return vec![note(t("apiScan.params.noCalls"))];
+    }
+    let mut out = Vec::new();
+    let more = |shown: usize, all: usize| {
+        (all > shown)
+            .then(|| {
+                format!(
+                    " {}",
+                    t("apiScan.params.more").replace("{n}", &(all - shown).to_string())
+                )
+            })
+            .unwrap_or_default()
+    };
+    if params.request.is_empty() {
+        out.push(note(t("apiScan.params.noInput")));
+    } else {
+        let caption = t("apiScan.params.request").replace("{n}", &params.calls.to_string());
+        out.push(Table {
+            caption: format!("{caption}{}", more(ROWS, params.request.len())),
+            head: [
+                "apiScan.params.name",
+                "apiScan.params.where",
+                "apiScan.params.type",
+                "apiScan.params.required",
+                "apiScan.params.example",
+            ]
+            .into_iter()
+            .map(t)
+            .collect(),
+            rows: params
+                .request
+                .iter()
+                .take(ROWS)
+                .map(|param| {
+                    vec![
+                        param.name.clone(),
+                        t(match param.place {
+                            Place::Path => "apiScan.params.path",
+                            Place::Query => "apiScan.params.query",
+                            Place::Header => "apiScan.params.header",
+                            Place::Body => "apiScan.params.body",
+                        }),
+                        param.types.join(" | "),
+                        required(param, lang),
+                        match &param.example {
+                            Example::Text(text) => text.clone(),
+                            Example::Masked => t("apiScan.params.masked"),
+                            Example::Shape(shape) => format!("<{shape}>"),
+                            Example::None => String::new(),
+                        },
+                    ]
+                })
+                .collect(),
+        });
+    }
+    if params.unread_bodies > 0 {
+        out.push(note(
+            t("apiScan.params.notRead").replace("{n}", &params.unread_bodies.to_string()),
+        ));
+    }
+    let status = match params.statuses.as_slice() {
+        [] => String::new(),
+        codes => format!(
+            " ({})",
+            t("apiScan.params.status").replace(
+                "{codes}",
+                &codes
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(&t("apiScan.params.or")),
+            )
+        ),
+    };
+    if params.response.is_empty() {
+        out.push(note(format!("{}{status}", t("apiScan.params.noAnswer"))));
+    } else {
+        out.push(Table {
+            caption: format!(
+                "{}{status}{}",
+                t("apiScan.params.response"),
+                more(ROWS, params.response.len())
+            ),
+            head: vec![t("apiScan.params.field"), t("apiScan.params.type")],
+            rows: params
+                .response
+                .iter()
+                .take(ROWS)
+                .map(|(path, kinds)| vec![path.clone(), kinds.join(" | ")])
+                .collect(),
+        });
+    }
+    out
+}
+
+/// Whether a parameter is required: sent by every call that could send it. One call
+/// cannot tell, and the cell says so.
+fn required(param: &Param, lang: Lang) -> String {
+    if param.place == Place::Path {
+        return lang.t("apiScan.params.yes").to_owned();
+    }
+    match (param.seen, param.of) {
+        (_, 0 | 1) => lang.t("apiScan.params.oneCall").to_owned(),
+        (seen, of) if seen >= of => lang.t("apiScan.params.yes").to_owned(),
+        (seen, of) => lang
+            .t("apiScan.params.no")
+            .replace("{k}", &seen.to_string())
+            .replace("{n}", &of.to_string()),
+    }
+}
+
+/// The tables of each endpoint of the hosts of `hosts` with a section, by host title,
+/// method and path, read from `captured` (newest first).
+pub(crate) type Tables = HashMap<(String, String, String), Vec<Table>>;
+
+pub(crate) fn endpoint_tables(hosts: &ApiHosts, captured: &[StoredRequest], lang: Lang) -> Tables {
+    let mut out = Tables::new();
+    for host in &hosts.full {
+        for endpoint in &host.site.endpoints {
+            let calls = calls_of(endpoint, &host.site.base_url, captured);
+            let key = (
+                host.site.title.clone(),
+                endpoint.command.method.clone(),
+                endpoint.command.path.clone(),
+            );
+            out.insert(key, tables(&params(endpoint, &calls), lang));
+        }
+    }
+    out
+}
+
+/// Puts the tables on the report's rows of a section's endpoints. A framework row and
+/// a row with no shelf structure get none.
+pub(crate) fn attach(rows: &mut [EndpointRow], hosts: &ApiHosts, tables: &Tables) {
+    for row in rows.iter_mut().filter(|row| !row.framework) {
+        let Some(endpoint) = row.shelf.as_ref() else {
+            continue;
+        };
+        let Some(host) = hosts
+            .full
+            .iter()
+            .find(|host| host.site.endpoints.contains(endpoint))
+        else {
+            continue;
+        };
+        let key = (
+            host.site.title.clone(),
+            endpoint.command.method.clone(),
+            endpoint.command.path.clone(),
+        );
+        if let Some(found) = tables.get(&key) {
+            row.params = found.clone();
+        }
+    }
+}
+
+/// The Markdown of the tables, host by host and endpoint by endpoint in the order of
+/// `hosts`, under one heading. Empty when no endpoint has a table.
+pub(crate) fn markdown(hosts: &ApiHosts, tables: &Tables, lang: Lang) -> String {
+    let mut out = String::new();
+    for host in &hosts.full {
+        let mut section = String::new();
+        for endpoint in &host.site.endpoints {
+            let command = &endpoint.command;
+            let key = (
+                host.site.title.clone(),
+                command.method.clone(),
+                command.path.clone(),
+            );
+            let Some(found) = tables.get(&key) else {
+                continue;
+            };
+            section.push_str(&format!("\n#### `{} {}`\n", command.method, command.path));
+            for table in found {
+                section.push_str(&format!("\n{}\n", md_text(&table.caption)));
+                if table.head.is_empty() {
+                    continue;
+                }
+                section.push_str(&format!(
+                    "\n| {} |\n",
+                    table
+                        .head
+                        .iter()
+                        .map(|h| md_text(h))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                ));
+                section.push_str(&format!("|{}\n", " --- |".repeat(table.head.len())));
+                for row in &table.rows {
+                    let cells: Vec<String> = row
+                        .iter()
+                        .enumerate()
+                        .map(|(i, cell)| match i {
+                            0 if !cell.is_empty() => {
+                                format!("`{}`", cell.replace('`', "'").replace('|', "\\|"))
+                            }
+                            _ => md_text(cell),
+                        })
+                        .collect();
+                    section.push_str(&format!("| {} |\n", cells.join(" | ")));
+                }
+            }
+        }
+        if !section.is_empty() {
+            out.push_str(&format!("\n### {}\n{section}", host.site.title));
+        }
+    }
+    if out.is_empty() {
+        return out;
+    }
+    format!("\n## {}\n{out}", lang.t("apiScan.params.heading"))
+}
+
+/// Text for a Markdown table cell or line: on one line, with the characters Markdown
+/// reads escaped.
+fn md_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\r' => out.push(' '),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '#' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan_report::tests::{site, structure};
+    use crate::scan_report::{ApiHost, Why};
+
+    const BASE: &str = "https://api.made-up.test";
+
+    /// A captured call of `method` to `url` with `body`, answered `status` with `answer`.
+    fn call(
+        method: &str,
+        url: &str,
+        body: Option<&str>,
+        status: u16,
+        answer: &str,
+    ) -> StoredRequest {
+        let mut headers = rever_core::traffic::Headers::new();
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+        headers.insert("accept-language".to_owned(), "en".to_owned());
+        StoredRequest {
+            url: url.to_owned(),
+            host: "api.made-up.test".to_owned(),
+            method: method.to_owned(),
+            request_headers: Some(headers),
+            request_post_data: body.map(str::to_owned),
+            status: Some(status),
+            mime_type: Some("application/json".to_owned()),
+            response_body: Some(answer.to_owned()),
+            ..StoredRequest::default()
+        }
+    }
+
+    fn hosts(endpoints: Vec<ShelfEndpoint>) -> ApiHosts {
+        ApiHosts {
+            full: vec![ApiHost {
+                site: site(BASE, endpoints),
+                why: Why::SameSite,
+                uncommanded: 0,
+            }],
+            others: Vec::new(),
+        }
+    }
+
+    fn param<'a>(params: &'a Params, name: &str) -> &'a Param {
+        params
+            .request
+            .iter()
+            .find(|param| param.name == name)
+            .unwrap_or_else(|| panic!("no {name} in {:?}", params.request))
+    }
+
+    /// The parameters of `calls` (newest first) of `endpoint`.
+    fn read(endpoint: &ShelfEndpoint, calls: &[StoredRequest]) -> Params {
+        let found = calls_of(endpoint, BASE, calls);
+        params(endpoint, &found)
+    }
+
+    #[test]
+    fn a_nested_body_and_an_array_go_by_dotted_paths() {
+        let save = structure("POST", "/api/save");
+        let body = r#"{"job":{"title":"made-up","level":{"rank":2}},"items":[{"id":7,"qty":1},{"id":8,"note":"x"}]}"#;
+        let found = read(
+            &save,
+            &[call(
+                "POST",
+                &format!("{BASE}/api/save"),
+                Some(body),
+                204,
+                "",
+            )],
+        );
+        let names: Vec<&str> = found
+            .request
+            .iter()
+            .filter(|p| p.place == Place::Body)
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "job.title",
+                "job.level.rank",
+                "items[].id",
+                "items[].qty",
+                "items[].note"
+            ]
+        );
+        assert_eq!(param(&found, "job.level.rank").types, ["number"]);
+        assert_eq!(
+            param(&found, "job.level.rank").example,
+            Example::Text("2".to_owned())
+        );
+        assert_eq!(
+            param(&found, "items[].id").example,
+            Example::Shape("number")
+        );
+        assert_eq!(found.statuses, [204]);
+    }
+
+    #[test]
+    fn a_field_in_every_call_is_required_and_one_in_some_is_not() {
+        let save = structure("POST", "/api/save");
+        let url = format!("{BASE}/api/save?draft=true");
+        let calls = [
+            call(
+                "POST",
+                &url,
+                Some(r#"{"title":"one","tag":"a"}"#),
+                200,
+                "{}",
+            ),
+            call(
+                "POST",
+                &format!("{BASE}/api/save"),
+                Some(r#"{"title":"two"}"#),
+                200,
+                "{}",
+            ),
+        ];
+        let found = read(&save, &calls);
+        assert_eq!(required(param(&found, "title"), Lang::En), "yes");
+        assert_eq!(required(param(&found, "tag"), Lang::En), "no (1 of 2)");
+        assert_eq!(required(param(&found, "draft"), Lang::En), "no (1 of 2)");
+        assert_eq!(param(&found, "draft").place, Place::Query);
+        assert_eq!(param(&found, "draft").types, ["boolean"]);
+    }
+
+    #[test]
+    fn a_single_call_says_so_instead_of_claiming_required() {
+        let save = structure("POST", "/api/save");
+        let found = read(
+            &save,
+            &[call(
+                "POST",
+                &format!("{BASE}/api/save"),
+                Some(r#"{"title":"one"}"#),
+                200,
+                "{}",
+            )],
+        );
+        assert_eq!(required(param(&found, "title"), Lang::En), "one call only");
+        assert_eq!(required(param(&found, "title"), Lang::Ko), "호출 1건뿐");
+    }
+
+    #[test]
+    fn a_path_slot_is_required_and_keeps_its_shape() {
+        let item = structure("GET", "/api/items/{id0}");
+        let calls = [
+            call("GET", &format!("{BASE}/api/items/123456"), None, 200, "{}"),
+            call("GET", &format!("{BASE}/api/other/123456"), None, 200, "{}"),
+            call("POST", &format!("{BASE}/api/items/1"), None, 200, "{}"),
+        ];
+        let found = read(&item, &calls);
+        assert_eq!(found.calls, 1);
+        let slot = param(&found, "id0");
+        assert_eq!(slot.place, Place::Path);
+        assert_eq!(slot.example, Example::Shape("number"));
+        assert_eq!(required(slot, Lang::En), "yes");
+    }
+
+    #[test]
+    fn secret_and_personal_names_are_masked() {
+        for name in [
+            "password",
+            "accessToken",
+            "api_key",
+            "sessionId",
+            "user.email",
+            "phone",
+            "user.name",
+            "address.city",
+            "birthDate",
+            "client_secret",
+            "authCode",
+            "csrf",
+        ] {
+            assert_eq!(
+                example(name, &Value::String("plain".to_owned())),
+                Example::Masked,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            example("title", &Value::String("plain".to_owned())),
+            Example::Text("plain".to_owned())
+        );
+    }
+
+    #[test]
+    fn values_that_look_private_are_masked_and_ids_keep_their_shape() {
+        let text = |value: &str| Value::String(value.to_owned());
+        assert_eq!(
+            example("note", &text("someone@made-up.test")),
+            Example::Masked
+        );
+        assert_eq!(example("note", &text("010-1234-5678")), Example::Masked);
+        assert_eq!(
+            example("note", &text("eyJhbGciOiJIUzI1NiJ9abcdefgh")),
+            Example::Masked
+        );
+        assert_eq!(
+            example("ref", &text("3f2b8c1e-0000-4000-8000-0123456789ab")),
+            Example::Shape("uuid")
+        );
+        assert_eq!(
+            example("ref", &text("0123456789abcdef0123")),
+            Example::Shape("hex")
+        );
+        assert_eq!(example("jobId", &text("job-abc")), Example::Shape("id"));
+        assert_eq!(
+            example("page", &Value::from(3)),
+            Example::Text("3".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_long_example_is_cut_to_forty_characters() {
+        let long = "a made up sentence that runs on well past the forty character cut";
+        let Example::Text(cut) = example("title", &Value::String(long.to_owned())) else {
+            panic!("not text");
+        };
+        assert_eq!(cut.chars().count(), EXAMPLE_CHARS);
+        assert!(cut.ends_with('…'));
+        assert!(long.starts_with(cut.trim_end_matches('…')));
+    }
+
+    #[test]
+    fn credential_headers_are_listed_but_never_shown() {
+        let me = structure("GET", "/api/me");
+        let mut row = call("GET", &format!("{BASE}/api/me"), None, 200, "{}");
+        let headers = row.request_headers.as_mut().unwrap();
+        headers.insert(
+            "Authorization".to_owned(),
+            "Bearer made-up-secret-value".to_owned(),
+        );
+        headers.insert("Cookie".to_owned(), "sid=made-up-cookie-value".to_owned());
+        let found = read(&me, &[row]);
+        assert_eq!(param(&found, "authorization").example, Example::Masked);
+        assert_eq!(param(&found, "cookie").example, Example::Masked);
+        assert_eq!(
+            param(&found, "content-type").example,
+            Example::Text("application/json".to_owned())
+        );
+        assert!(found.request.iter().all(|p| p.name != "accept-language"));
+    }
+
+    #[test]
+    fn the_answer_table_lists_field_paths_and_types_only() {
+        let me = structure("GET", "/api/me");
+        let answer = r#"{"user":{"id":5,"nickname":"made-up"},"tags":["a"],"ok":true}"#;
+        let found = read(
+            &me,
+            &[call("GET", &format!("{BASE}/api/me"), None, 200, answer)],
+        );
+        assert_eq!(
+            found.response,
+            [
+                ("user.id".to_owned(), vec!["number"]),
+                ("user.nickname".to_owned(), vec!["string"]),
+                ("tags[]".to_owned(), vec!["string"]),
+                ("ok".to_owned(), vec!["boolean"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_held_write_with_a_body_tapped_after_the_fence_gets_its_fields() {
+        // The fence answers a held write itself; the engine patch taps its body under
+        // the same id (engine.rs, the strict fence test), so the row has both.
+        let save = structure("POST", "/api/save/jobpost");
+        let found = read(
+            &save,
+            &[call(
+                "POST",
+                &format!("{BASE}/api/save/jobpost"),
+                Some(r#"{"post":{"title":"made-up"}}"#),
+                204,
+                "",
+            )],
+        );
+        assert_eq!(param(&found, "post.title").place, Place::Body);
+        let tables = tables(&found, Lang::En);
+        assert_eq!(tables[0].head.len(), 5);
+        assert_eq!(tables[1].caption, "No JSON answer (status 204)");
+    }
+
+    #[test]
+    fn the_tables_follow_the_app_language() {
+        let save = structure("POST", "/api/save");
+        let found = read(
+            &save,
+            &[call(
+                "POST",
+                &format!("{BASE}/api/save"),
+                Some(r#"{"title":"one"}"#),
+                200,
+                r#"{"ok":true}"#,
+            )],
+        );
+        let en = tables(&found, Lang::En);
+        let ko = tables(&found, Lang::Ko);
+        assert_eq!(en[0].head, ["Name", "Where", "Type", "Required", "Example"]);
+        assert_eq!(ko[0].head, ["이름", "위치", "타입", "필수", "예시"]);
+        assert_eq!(en[0].caption, "Request (captured calls: 1)");
+        assert_eq!(ko[0].caption, "요청 (캡처 호출 1건)");
+        assert!(
+            ko[0]
+                .rows
+                .iter()
+                .any(|row| row[0] == "title" && row[1] == "본문")
+        );
+        assert_eq!(ko[1].caption, "응답 필드 (상태 200)");
+        assert_eq!(ko[1].head, ["필드", "타입"]);
+    }
+
+    #[test]
+    fn no_secret_from_the_capture_reaches_the_markdown_or_the_html() {
+        let save = structure("POST", "/api/save");
+        let hosts = hosts(vec![save.clone()]);
+        let mut row = call(
+            "POST",
+            &format!("{BASE}/api/save?token=made-up-query-token"),
+            Some(
+                r#"{"password":"made-up-password","user":{"email":"someone@made-up.test","note":"ghp_madeupmadeupmadeupmadeupmadeup1234"},"title":"plain"}"#,
+            ),
+            200,
+            r#"{"accessToken":"made-up-answer-token"}"#,
+        );
+        row.request_headers.as_mut().unwrap().insert(
+            "authorization".to_owned(),
+            "Bearer made-up-bearer".to_owned(),
+        );
+        let tables = endpoint_tables(&hosts, &[row], Lang::En);
+        let markdown = markdown(&hosts, &tables, Lang::En);
+        let mut rows = vec![EndpointRow {
+            host: "api.made-up.test".to_owned(),
+            method: "POST".to_owned(),
+            path: "/api/save".to_owned(),
+            shelf: Some(save),
+            ..EndpointRow::default()
+        }];
+        attach(&mut rows, &hosts, &tables);
+        assert!(!rows[0].params.is_empty());
+        let html = rever_scan_report::render(&rever_scan_report::ReportInput {
+            endpoints: rows,
+            ..rever_scan_report::ReportInput::default()
+        });
+        for secret in [
+            "made-up-query-token",
+            "made-up-password",
+            "someone@made-up.test",
+            "ghp_madeup",
+            "made-up-answer-token",
+            "made-up-bearer",
+        ] {
+            assert!(!markdown.contains(secret), "{secret} in the Markdown");
+            assert!(!html.contains(secret), "{secret} in the HTML");
+        }
+        assert!(
+            markdown.contains("| `title` | body | string | one call only | plain |"),
+            "{markdown}"
+        );
+        assert!(html.contains("<td>plain</td>"));
+    }
+
+    #[test]
+    fn a_framework_row_gets_no_table() {
+        let save = structure("POST", "/api/save");
+        let hosts = hosts(vec![save.clone()]);
+        let tables = endpoint_tables(&hosts, &[], Lang::En);
+        let mut rows = vec![EndpointRow {
+            framework: true,
+            shelf: Some(save),
+            ..EndpointRow::default()
+        }];
+        attach(&mut rows, &hosts, &tables);
+        assert!(rows[0].params.is_empty());
+    }
+}

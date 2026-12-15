@@ -766,6 +766,7 @@ mod tests {
             summary: None,
             earlier_session: earlier,
             framework: false,
+            params: Vec::new(),
         }
     }
 

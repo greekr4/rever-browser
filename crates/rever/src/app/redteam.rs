@@ -593,6 +593,8 @@ impl Browser {
             if let Some(outcome) = self.scan_summary.outcome(scan.since_ms) {
                 crate::scan_summary::apply(&mut input, &outcome);
             }
+            let tables = self.api_param_tables(&hosts);
+            crate::scan_params::attach(&mut input.endpoints, &hosts, &tables);
             // After the summaries: a framework file never gets one.
             input
                 .endpoints
@@ -812,14 +814,16 @@ impl Browser {
                 // An API scan's Markdown report is its map.
                 ScanPurpose::ApiScan => {
                     let hosts = self.api_hosts(&scan, cx);
-                    Ok(crate::scan_report::api_map_markdown(
+                    let map = crate::scan_report::api_map_markdown(
                         &hosts,
                         scan.target(),
                         scan.since_ms,
                         &self.scan_summaries(&scan),
                         &self.api_left_out(&scan, &hosts, cx),
                         self.lang,
-                    ))
+                    );
+                    let tables = self.api_param_tables(&hosts);
+                    Ok(map + &crate::scan_params::markdown(&hosts, &tables, self.lang))
                 }
             };
             actions.extend(scan.set_report(report));
@@ -1218,6 +1222,39 @@ impl Browser {
 
     /// What the API scan `scan` leaves out of its report: the pages it did not queue and
     /// the framework files it kept out of `hosts`.
+    /// The parameter tables of the endpoints of `hosts`, read from the capture: the
+    /// newest calls of each section's host are copied out first, so the network tap
+    /// does not wait on the traffic lock while the tables are built.
+    fn api_param_tables(&self, hosts: &crate::scan_report::ApiHosts) -> crate::scan_params::Tables {
+        let captured: Vec<rever_core::traffic::StoredRequest> = {
+            let store = self
+                .stores
+                .traffic
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hosts
+                .full
+                .iter()
+                .filter_map(|host| url::Url::parse(&host.site.base_url).ok())
+                .filter_map(|url| url.host_str().map(str::to_owned))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .flat_map(|host| {
+                    store
+                        .list(&ListFilter {
+                            host: Some(host),
+                            limit: Some(500),
+                            ..ListFilter::default()
+                        })
+                        .into_iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        crate::scan_params::endpoint_tables(hosts, &captured, self.lang)
+    }
+
     fn api_left_out(
         &self,
         scan: &crate::scan::ScanRun,

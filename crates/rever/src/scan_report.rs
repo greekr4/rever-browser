@@ -106,6 +106,7 @@ pub(crate) fn report_input(
             summary: None,
             earlier_session: false,
             framework: false,
+            params: Vec::new(),
         })
         .collect();
     if endpoints.is_empty() {
@@ -167,6 +168,7 @@ fn shelf_rows(shelf: &[ShelfSite], target: &str) -> Vec<EndpointRow> {
         summary: None,
         earlier_session: false,
         framework: false,
+        params: Vec::new(),
     });
     rows.collect()
 }
@@ -513,6 +515,7 @@ pub(crate) fn api_report_input(
                     summary: None,
                     earlier_session: earlier_session(e, since),
                     framework: false,
+                    params: Vec::new(),
                 }
             })
         })
@@ -537,6 +540,7 @@ pub(crate) fn api_report_input(
         summary: None,
         earlier_session: false,
         framework: false,
+        params: Vec::new(),
     }));
     ReportInput {
         meta,

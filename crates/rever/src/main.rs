@@ -31,6 +31,7 @@ mod panels;
 mod permissions;
 mod profile_windows;
 mod scan;
+mod scan_params;
 mod scan_report;
 mod scan_summary;
 mod setup_host;
