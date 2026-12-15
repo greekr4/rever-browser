@@ -866,8 +866,9 @@ fn tree_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
                 RowKind::Summary { .. } => None,
             });
             let color = match leaf {
-                Some(leaf) => fade(method_color(&s.eps[leaf].method, t), 0.5),
-                None => fade(t.theme.text_dim, 0.55),
+                // opaque: links that share a trunk must not darken where they overlap
+                Some(leaf) => mix(t.surface, method_color(&s.eps[leaf].method, t), 0.5),
+                None => mix(t.surface, t.theme.text_dim, 0.55),
             };
             (link.clone(), color)
         })
@@ -901,13 +902,15 @@ fn tree_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
         let at = |(x, y): (f32, f32)| point(origin.x + px(x), origin.y + px(y));
         let mut ops = Vec::new();
         for (link, color) in &links {
-            let c = tree_layout::curve(link.from, link.to);
+            let segs = tree_layout::link_path(link.from, link.to);
             let mut builder = PathBuilder::stroke(px(link.width));
             if link.dashed {
                 builder = builder.dash_array(&[px(4.0), px(3.0)]);
             }
-            builder.move_to(at(c[0]));
-            builder.cubic_bezier_to(at(c[3]), at(c[1]), at(c[2]));
+            builder.move_to(at(segs[0][0]));
+            for c in &segs {
+                builder.cubic_bezier_to(at(c[3]), at(c[1]), at(c[2]));
+            }
             if let Ok(path) = builder.build() {
                 ops.push(Op::Path(path, (*color).into()));
             }

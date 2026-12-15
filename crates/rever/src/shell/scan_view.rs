@@ -266,14 +266,16 @@ fn chip_look(status: TabStatus, agent: Option<u32>) -> (String, u32, bool) {
 
 /// A bar of the agent's page actions in a row that found no new endpoint, out of
 /// the [`FRUITLESS_ACTIONS`] that end its worker, in `color`, with its action and
-/// endpoint counts beside it.
+/// endpoint counts beside it. In a narrow card the counts wrap under the bar.
 fn progress(agent: &ScanAgent, endpoints: u32, color: gpui::Rgba, width: f32) -> gpui::Div {
     let done = (f32::from(agent.fruitless) / f32::from(FRUITLESS_ACTIONS)).min(1.0);
     let count = |n: u32, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
     div()
         .flex()
+        .flex_wrap()
         .items_center()
-        .gap(px(8.0))
+        .gap_x(px(8.0))
+        .gap_y(px(4.0))
         .child(
             div()
                 .w(px(width))
@@ -282,11 +284,17 @@ fn progress(agent: &ScanAgent, endpoints: u32, color: gpui::Rgba, width: f32) ->
                 .bg(rgb(CRT_EDGE))
                 .child(div().h_full().w(relative(done)).rounded(px(2.0)).bg(color)),
         )
-        .child(div().text_color(rgb(CRT_DIM)).child(format!(
-            "{} and {}",
-            count(u32::from(agent.actions), "action"),
-            count(endpoints, "endpoint")
-        )))
+        // two pieces, so a narrow card breaks the sentence after "and" (text has no min-content width)
+        .child(
+            div()
+                .text_color(rgb(CRT_DIM))
+                .child(format!("{} and", count(u32::from(agent.actions), "action"))),
+        )
+        .child(
+            div()
+                .text_color(rgb(CRT_DIM))
+                .child(count(endpoints, "endpoint")),
+        )
 }
 
 /// A rail picture as a frame to draw.
