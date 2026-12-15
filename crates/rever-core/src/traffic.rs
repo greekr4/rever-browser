@@ -670,12 +670,43 @@ pub const NOISE_ASSET_EXTENSIONS: &[&str] = &[
     ".gif", ".svg", ".ico", ".webp", ".avif", ".mp4",
 ];
 
-/// Whether a URL or bare path points at static-asset or data noise: its path
-/// (query and fragment dropped) ends in one of [`NOISE_ASSET_EXTENSIONS`].
+/// The paths of a framework's own files: Next.js bundles, page data and dev tooling.
+pub const NOISE_PATHS: &[&str] = &[
+    "/_next/static/",
+    "/_next/data/",
+    "/__nextjs_",
+    "/_next/webpack-hmr",
+];
+
+/// The lower case path of a URL or bare path: query and fragment dropped, since they
+/// can hold anything.
+fn lower_path(url: &str) -> String {
+    url.split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase()
+}
+
+/// Whether a URL or bare path is a framework's own file: its path holds one of
+/// [`NOISE_PATHS`]. What an API scan's report and export leave out; a path that only
+/// ends like an asset can be a real API (`/products.json`, a JSONP `/config.js`).
+pub fn is_framework_path(url: &str) -> bool {
+    let lower = lower_path(url);
+    NOISE_PATHS.iter().any(|part| lower.contains(part))
+}
+
+/// Whether a URL or bare path points at static-asset or data noise: a framework file
+/// ([`is_framework_path`]) or a path that ends in one of [`NOISE_ASSET_EXTENSIONS`].
+/// A `.json` under `/api/` is an API's answer, not noise. The API Map and the traffic
+/// view hide these; the user sees the count there and can turn the switch off.
 pub fn is_noise_asset(url: &str) -> bool {
-    // Only the path decides; a query or fragment can hold anything.
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    let lower = path.to_ascii_lowercase();
+    if is_framework_path(url) {
+        return true;
+    }
+    let lower = lower_path(url);
+    if lower.ends_with(".json") && lower.contains("/api/") {
+        return false;
+    }
     NOISE_ASSET_EXTENSIONS
         .iter()
         .any(|ext| lower.ends_with(ext))
@@ -738,6 +769,40 @@ mod tests {
             "https://x.com/users/42",
         ] {
             assert!(!is_noise_asset(url), "{url} should not be noise");
+        }
+    }
+
+    #[test]
+    fn framework_paths_are_noise_and_an_api_json_is_not() {
+        for url in [
+            "https://x.com/_next/webpack-hmr",
+            "https://x.com/__nextjs_original-stack-frame?file=a",
+            "https://x.com/_next/data/build/api/list.json",
+        ] {
+            assert!(is_noise_asset(url), "{url} should be noise");
+        }
+        for url in ["https://x.com/api/v1/items.json", "/api/feed.json?page=2"] {
+            assert!(!is_noise_asset(url), "{url} should not be noise");
+        }
+    }
+
+    #[test]
+    fn only_the_framework_paths_are_framework_files() {
+        for url in [
+            "https://x.com/_next/data/b1/x.json",
+            "https://x.com/_next/static/chunks/a.js?v=1",
+            "/__nextjs_original-stack-frame",
+        ] {
+            assert!(is_framework_path(url), "{url} is a framework file");
+        }
+        for url in [
+            "/v1/export.json",
+            "/products.json",
+            "/users/{id0}.json",
+            "/config.js",
+            "https://api.x.com/v1/items.json",
+        ] {
+            assert!(!is_framework_path(url), "{url} is not a framework file");
         }
     }
 

@@ -84,6 +84,12 @@ fn open_storage(persist: bool) -> Rc<dyn Storage> {
     }
 }
 
+/// The API Map's "Hide static" switch: on unless the user turned it off. The map, the
+/// API scan report and its exports read it.
+pub(crate) fn hides_static(storage: &dyn Storage) -> bool {
+    storage.get(APIMAP_HIDE_STATIC).as_deref() != Some("0")
+}
+
 fn save(storage: &dyn Storage, key: &str, value: &str) {
     if let Err(error) = storage.set(key, value) {
         eprintln!("rever: {key} was not saved: {error}");
@@ -274,7 +280,7 @@ impl Views {
             .as_deref()
             .and_then(MapView::parse)
             .unwrap_or_default();
-        let hide_static = stores.storage.get(APIMAP_HIDE_STATIC).as_deref() == Some("1");
+        let hide_static = hides_static(stores.storage.as_ref());
         let traffic_store = stores.traffic.clone();
         let apimap =
             cx.new(|cx| ApiMapPanel::new(traffic_store, view, hide_static, lang, theme_mode, cx));

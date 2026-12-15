@@ -14,6 +14,57 @@ pub enum Lang {
 // Kept in key order: `Lang::t` finds a key by binary search.
 /// Strings the Rust app added: the Electron dictionaries (`locales.rs`) never had them.
 const PORT_STRINGS: &[(&str, &str, &str)] = &[
+    (
+        "apiScan.map.called",
+        "{n} endpoint(s) called during the scan.",
+        "스캔 중에 엔드포인트 {n}개를 호출했습니다.",
+    ),
+    (
+        "apiScan.map.earlier",
+        "## Seen in an earlier session",
+        "## 이전 세션에서 본 엔드포인트",
+    ),
+    (
+        "apiScan.map.hidden",
+        "{n} framework file(s) of this site are hidden. Turn off Hide static in the API Map to list them in the next report.",
+        "이 사이트의 프레임워크 파일 {n}개를 숨겼습니다. 다음 보고서에 넣으려면 API Map에서 정적 숨기기를 끄세요.",
+    ),
+    (
+        "apiScan.map.lastStatus",
+        "last status {n}",
+        "마지막 상태 {n}",
+    ),
+    ("apiScan.map.noStatus", "no status", "상태 없음"),
+    (
+        "apiScan.map.none",
+        "# API map\n\nNo API endpoint was seen during the scan.\n",
+        "# API 지도\n\n스캔 중에 본 API 엔드포인트가 없습니다.\n",
+    ),
+    (
+        "apiScan.map.noneCalled",
+        "No API endpoint was called during the scan.",
+        "스캔 중에 호출한 API 엔드포인트가 없습니다.",
+    ),
+    (
+        "apiScan.map.notCalled",
+        "{n} endpoint(s). The scan did not call these.",
+        "엔드포인트 {n}개입니다. 이번 스캔은 이 엔드포인트를 호출하지 않았습니다.",
+    ),
+    (
+        "apiScan.map.summarized",
+        "{n} of the {total} endpoint(s) of {host} summarized. A summary is what the model read from the path and the field names: an inference, not a fact read from the site.",
+        "{host}의 엔드포인트 {total}개 중 {n}개를 요약했습니다. 요약은 모델이 경로와 필드 이름을 읽고 추론한 것이며 사이트에서 읽은 사실이 아닙니다.",
+    ),
+    (
+        "apiScan.map.title",
+        "# API map of {host}",
+        "# {host} API 지도",
+    ),
+    (
+        "apimap.hiddenStatic",
+        "{n} static hidden",
+        "정적 {n}개 숨김",
+    ),
     ("apimap.hideStatic", "Hide static", "정적 숨기기"),
     ("chat.tools.ran", "Ran {n} tools", "도구 {n}개 실행함"),
     (
