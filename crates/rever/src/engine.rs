@@ -1302,6 +1302,11 @@ mod tests {
         cursor_none_is_reported(&mut page);
         animation_behind_a_slow_stylesheet_starts_at_its_first_keyframe(&mut page);
         a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::intercept::tests::held_body_reads());
     }
 
     /// A site on an origin of its own (its port): `/set` and `/set-other` write the

@@ -132,16 +132,6 @@ pub(crate) struct Params {
     pub(crate) statuses: Vec<u16>,
 }
 
-/// The captured calls of `endpoint` on `base_url`, newest first: same origin and
-/// method, and a path that fits the endpoint's template. At most [`CALLS_READ`].
-pub(crate) fn calls_of<'a>(
-    endpoint: &ShelfEndpoint,
-    base_url: &str,
-    captured: &'a [StoredRequest],
-) -> Vec<&'a StoredRequest> {
-    Index::new(captured).calls(&endpoint.command.method, base_url, &endpoint.command.path)
-}
-
 /// Whether `row` is a call of the scan's own pages: made in one of its tabs `tabs`
 /// after it started at `since`. The tables read no other row, so a value the user
 /// sent in another tab, before the scan or after it from the same tab, is never shown.
@@ -179,13 +169,15 @@ pub(crate) fn rows_read<'a>(
 
 /// The captured rows by origin and method, each URL parsed once.
 struct Index<'a> {
-    rows: HashMap<(String, String), Vec<(Vec<String>, &'a StoredRequest)>>,
+    rows: Rows<'a>,
 }
+
+/// The rows of each origin and method, with the segments of their paths.
+type Rows<'a> = HashMap<(String, String), Vec<(Vec<String>, &'a StoredRequest)>>;
 
 impl<'a> Index<'a> {
     fn new(captured: impl IntoIterator<Item = &'a StoredRequest>) -> Self {
-        let mut rows: HashMap<(String, String), Vec<(Vec<String>, &'a StoredRequest)>> =
-            HashMap::new();
+        let mut rows = Rows::new();
         for row in captured {
             let Ok(url) = url::Url::parse(&row.url) else {
                 continue;
@@ -863,6 +855,16 @@ mod tests {
     use crate::scan_report::{ApiHost, Why};
 
     const BASE: &str = "https://api.made-up.test";
+
+    /// The captured calls of `endpoint` on `base_url`, newest first: same origin and
+    /// method, and a path that fits the endpoint's template. At most [`CALLS_READ`].
+    fn calls_of<'a>(
+        endpoint: &ShelfEndpoint,
+        base_url: &str,
+        captured: &'a [StoredRequest],
+    ) -> Vec<&'a StoredRequest> {
+        Index::new(captured).calls(&endpoint.command.method, base_url, &endpoint.command.path)
+    }
 
     /// A captured call of `method` to `url` with `body`, answered `status` with `answer`.
     fn call(

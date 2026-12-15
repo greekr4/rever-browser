@@ -447,7 +447,7 @@ pub(crate) fn fence_serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
@@ -499,7 +499,17 @@ mod tests {
 
     const WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
-    #[tokio::test]
+    /// The engine's read of a held request's body: up to its cap, every chunk, a page
+    /// that never answers and a closed stream. Run from the headless engine test, after
+    /// the engine started: a body chunk's shared memory reads Servo's options, which
+    /// the engine must be the first to set.
+    pub(crate) async fn held_body_reads() {
+        a_held_body_over_the_cap_is_cut_and_marked().await;
+        a_held_body_reads_every_chunk_until_done().await;
+        a_page_that_never_answers_gives_an_empty_body_after_the_wait().await;
+        a_closed_or_missing_stream_gives_an_empty_body_at_once().await;
+    }
+
     async fn a_held_body_over_the_cap_is_cut_and_marked() {
         use net::request_interceptor::{HELD_BODY_MAX, held_body};
         let part = HELD_BODY_MAX / 3 * 2;
@@ -515,7 +525,6 @@ mod tests {
         assert_eq!((body.len(), cut), (HELD_BODY_MAX, false));
     }
 
-    #[tokio::test]
     async fn a_held_body_reads_every_chunk_until_done() {
         let stream = page_body(|asked| match asked {
             1 => chunk(b"made-".to_vec()),
@@ -526,7 +535,6 @@ mod tests {
         assert_eq!(read, (b"made-up".to_vec(), false));
     }
 
-    #[tokio::test]
     async fn a_page_that_never_answers_gives_an_empty_body_after_the_wait() {
         let started = std::time::Instant::now();
         let stream = page_body(|asked| (asked == 1).then(|| chunk(b"a".to_vec())).flatten());
@@ -536,7 +544,6 @@ mod tests {
         assert!(waited >= WAIT && waited < WAIT * 5, "{waited:?}");
     }
 
-    #[tokio::test]
     async fn a_closed_or_missing_stream_gives_an_empty_body_at_once() {
         use net::request_interceptor::held_body;
         let started = std::time::Instant::now();
