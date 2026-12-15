@@ -447,6 +447,15 @@ fn own_origin(target: &str, url: &str) -> bool {
     origin.is_some() && origin == target_origin(target)
 }
 
+/// Whether `url` is of an origin of the scan: the target's own, or one its pages called
+/// ([`SiteCalls`]). A host of the site the pages never called (an old subdomain, or on a
+/// local target another project's port) is not.
+fn scan_origin(target: &str, calls: &SiteCalls, url: &str) -> bool {
+    own_origin(target, url)
+        || url::Url::parse(url)
+            .is_ok_and(|url| calls.origin_called(&url.origin().ascii_serialization()))
+}
+
 /// Whether `url` is of the target's site as [`site_call`] reads it: [`same_site`], but
 /// for a target on the user's own machine only its own origin, because [`same_site`]
 /// folds every local port into one site and the other ports are the user's other
@@ -782,7 +791,11 @@ const SOURCE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// The target site's captured rows the static pass reads, copied out of `store` with
 /// each body cut to [`SOURCE_BODY_BYTES`] and all of them to [`SOURCE_TOTAL_BYTES`], so
 /// the traffic lock is not held while the pass scans.
-pub(crate) fn source_rows(target: &str, store: &TrafficStore) -> Vec<StoredRequest> {
+pub(crate) fn source_rows(
+    target: &str,
+    store: &TrafficStore,
+    calls: &SiteCalls,
+) -> Vec<StoredRequest> {
     let site = site_of(&normalize_address(target)).filter(|site| !site.is_empty());
     let mut budget = SOURCE_TOTAL_BYTES;
     let mut cut = |text: &Option<String>| {
@@ -800,7 +813,9 @@ pub(crate) fn source_rows(target: &str, store: &TrafficStore) -> Vec<StoredReque
             ..ListFilter::default()
         })
         .into_iter()
-        .filter(|row| site.is_some() && site_of(&row.url) == site)
+        .filter(|row| {
+            site.is_some() && site_of(&row.url) == site && scan_origin(target, calls, &row.url)
+        })
         .map(|row| StoredRequest {
             url: row.url.clone(),
             resource_type: row.resource_type.clone(),
@@ -823,13 +838,15 @@ pub(crate) fn api_source(
     target: &str,
     rows: &[StoredRequest],
     seen: &[ApiEndpoint],
+    calls: &SiteCalls,
 ) -> SourceFindings {
+    let typed = target;
     let target = normalize_address(target);
     let site = site_of(&target).filter(|site| !site.is_empty());
     let on_site = |url: &str| {
         // `site_of` knows http(s) only; a socket's host is read the same way.
         let url = url.replacen("ws", "http", usize::from(url.starts_with("ws")));
-        site.is_some() && site_of(&url) == site
+        site.is_some() && site_of(&url) == site && scan_origin(typed, calls, &url)
     };
     let mut scripts: Vec<&StoredRequest> = rows
         .iter()
@@ -1017,11 +1034,8 @@ pub(crate) fn framework_rows(
     target: &str,
     since: u64,
 ) -> Vec<EndpointRow> {
-    // `seen` is scoped ([`scope_seen`]): a host of the site the pages called is in it.
     let shown = |origin: &str| {
-        own_origin(target, origin)
-            || hosts.full.iter().any(|host| host.site.base_url == origin)
-            || seen.iter().any(|ep| ep.origin == origin)
+        own_origin(target, origin) || hosts.full.iter().any(|host| host.site.base_url == origin)
     };
     let sites: Vec<ShelfSite> = page_calls(shelf, since)
         .into_iter()
@@ -1419,10 +1433,12 @@ pub(crate) mod tests {
             3,
         );
         let target = "http://127.0.0.1:8120/";
+        let calls = store_calls(target, &store);
         let found = api_source(
             target,
-            &source_rows(target, &store),
+            &source_rows(target, &store, &calls),
             &[seen("http://127.0.0.1:8120", "GET", "/api/users")],
+            &calls,
         );
         let rows: Vec<(&str, &str, bool)> = found
             .endpoints
@@ -1533,7 +1549,8 @@ pub(crate) mod tests {
             3,
         );
         let target = "http://127.0.0.1:8120/";
-        let found = api_source(target, &source_rows(target, &store), &[]);
+        let calls = store_calls(target, &store);
+        let found = api_source(target, &source_rows(target, &store, &calls), &[], &calls);
         assert!(!found.secrets.is_empty() && !found.comment_params.is_empty());
         let meta = report_meta(target, "full", 1, 60, false, 0);
         let mut input = api_report_input(meta, target, &[], &ApiHosts::default(), None, 0);
@@ -1576,6 +1593,92 @@ pub(crate) mod tests {
             "/api/items?page=2&api_key=****"
         );
         assert_eq!(scrub("next=made-up-long-value-01"), "next=ma…01 (21 chars)");
+    }
+
+    /// What the pages of `target` called, read from every row of `store` as one scan tab.
+    fn store_calls(target: &str, store: &TrafficStore) -> SiteCalls {
+        let rows: Vec<StoredRequest> = store
+            .list(&ListFilter {
+                limit: Some(usize::MAX),
+                ..ListFilter::default()
+            })
+            .into_iter()
+            .map(|row| StoredRequest {
+                tab_id: Some(1),
+                started_at: 1,
+                ..row.clone()
+            })
+            .collect();
+        let mut calls = SiteCalls::default();
+        calls.read(&rows, target, 0, &HashSet::from([1]));
+        calls
+    }
+
+    /// A script `url` with `body`, loaded in tab `tab`.
+    fn script_in(id: &str, url: &str, body: &str, tab: u64) -> StoredRequest {
+        StoredRequest {
+            request_id: id.to_owned(),
+            url: url.to_owned(),
+            method: "GET".to_owned(),
+            resource_type: "Script".to_owned(),
+            tab_id: Some(tab),
+            started_at: 200,
+            response_body: Some(body.to_owned()),
+            ..StoredRequest::default()
+        }
+    }
+
+    #[test]
+    fn found_in_source_holds_nothing_of_another_local_project() {
+        let target = "http://127.0.0.1:8765/";
+        let rows = [
+            script_in(
+                "1",
+                "http://127.0.0.1:8765/app.js",
+                "fetch('/api/mine');",
+                7,
+            ),
+            // The user's other project, open in another tab.
+            script_in(
+                "2",
+                "http://localhost:3000/other.js",
+                "fetch('http://localhost:3000/api/theirs');\nconst KEY = 'sk_live_madeupmadeupmadeup';",
+                9,
+            ),
+        ];
+        let mut calls = SiteCalls::default();
+        calls.read(&rows, target, 100, &HashSet::from([7]));
+        let mut store = TrafficStore::default();
+        for (i, row) in rows.iter().enumerate() {
+            let patch = rever_core::traffic::RequestPatch {
+                request_id: row.request_id.clone(),
+                url: Some(row.url.clone()),
+                method: Some(row.method.clone()),
+                resource_type: Some(row.resource_type.clone()),
+                started_at: Some(row.started_at),
+                tab_id: row.tab_id,
+                response_body: row.response_body.clone(),
+                ..rever_core::traffic::RequestPatch::default()
+            };
+            store.upsert(patch, i as u64);
+        }
+        let kept = source_rows(target, &store, &calls);
+        let urls: Vec<&str> = kept.iter().map(|row| row.url.as_str()).collect();
+        assert_eq!(urls, ["http://127.0.0.1:8765/app.js"]);
+        let found = api_source(target, &kept, &[], &calls);
+        let text = format!("{found:?}");
+        assert!(
+            !text.contains("3000") && !text.contains("theirs") && !text.contains("madeup"),
+            "{text}"
+        );
+        // Even when handed the other project's row, nothing of it is listed.
+        let all: Vec<StoredRequest> = rows.to_vec();
+        let found = api_source(target, &all, &[], &calls);
+        let endpoints: Vec<&str> = found.endpoints.iter().map(|e| e.url.as_str()).collect();
+        assert!(
+            endpoints.iter().all(|url| !url.contains("3000")),
+            "{endpoints:?}"
+        );
     }
 
     fn seen(origin: &str, method: &str, path: &str) -> ApiEndpoint {
@@ -2614,14 +2717,25 @@ pub(crate) mod tests {
                     PAGE_TAB,
                     &[],
                 ),
+                // The user's own tab on another local project, during the scan.
+                tab_call(
+                    "u1",
+                    "POST",
+                    "http://localhost:3000/api/save",
+                    9,
+                    &[("Referer", "http://localhost:3000/")],
+                ),
             ];
             let mut calls = SiteCalls::default();
             calls.read(&captured, LOCAL, 100, &HashSet::from([PAGE_TAB]));
             let all = vec![
                 seen("http://127.0.0.1:8765", "GET", "/api/page"),
                 seen("http://127.0.0.1:8766", "GET", "/api/items"),
+                seen("http://localhost:3000", "POST", "/api/save"),
             ];
+            assert!(!calls.origin_called("http://localhost:3000"));
             let seen = scope_seen(api_seen(all, 100), &calls, LOCAL);
+            assert_eq!(seen.len(), 2);
             let hosts = api_hosts(&api_shelf(&shelf, 100), &seen, &calls, LOCAL);
             let input = api_report_input(ReportMeta::default(), LOCAL, &seen, &hosts, None, 100);
             let items = crate::scan_summary::items(&input.endpoints, &[]);

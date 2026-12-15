@@ -587,9 +587,17 @@ impl Browser {
             // The static pass runs at every API scan end, Explore or not. No model.
             // The rows are copied out first, so the network tap does not wait on the
             // traffic lock while the pass scans.
-            let rows =
-                crate::scan_report::source_rows(target, &self.stores.traffic.lock().unwrap());
-            input.source = Some(crate::scan_report::api_source(target, &rows, &seen));
+            let rows = crate::scan_report::source_rows(
+                target,
+                &self.stores.traffic.lock().unwrap(),
+                &scan.site_calls,
+            );
+            input.source = Some(crate::scan_report::api_source(
+                target,
+                &rows,
+                &seen,
+                &scan.site_calls,
+            ));
             if let Some(outcome) = self.scan_summary.outcome(scan.since_ms) {
                 crate::scan_summary::apply(&mut input, &outcome);
             }
