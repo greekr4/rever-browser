@@ -3842,8 +3842,9 @@ impl ScanRun {
     }
 
     /// `--ui-shot`: a finished exploring API scan whose agents took `rows` of
-    /// (actions, endpoints), for the scan view's agent cards.
-    pub(crate) fn ui_shot_agents(target: &str, rows: &[(u8, u32)]) -> Self {
+    /// (actions, endpoints), for the scan view's agent cards. Agent n works in the
+    /// browser tab at `first_tab + n`.
+    pub(crate) fn ui_shot_agents(target: &str, rows: &[(u8, u32)], first_tab: usize) -> Self {
         let mut scan = Self::api_scan(target, None);
         (scan.explore, scan.links_set, scan.phase) = (true, true, Phase::Done);
         scan.agent_tabs = rows
@@ -3851,7 +3852,7 @@ impl ScanRun {
             .enumerate()
             .map(|(n, &(actions, endpoints))| AgentTab {
                 number: n as u32 + 1,
-                tab: n + 1,
+                tab: first_tab + n,
                 page: format!("{target}page/{}", n + 1),
                 actions,
                 endpoints,

@@ -911,6 +911,86 @@ fn thumbs_due(last: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last) >= Duration::from_millis(500)
 }
 
+/// How many due pumps in a row a painted page may give no rail picture before it is
+/// no longer asked: about 1.5 s. A new frame of the page, or the Scan tab shown
+/// again, asks again.
+const THUMB_TRIES: u8 = 3;
+
+/// A page waiting for its rail picture, and how many tries already gave none.
+type WantedThumb = (TabId, u8);
+
+/// The rail pictures to take in this pump. A page that painted joins `wanted` and
+/// stays there until the pictures are due, whichever pump its frame came in: a page
+/// that paints once and then keeps still still gets its picture. A new frame starts
+/// its tries over.
+fn thumbs_to_take(
+    wanted: &mut Vec<WantedThumb>,
+    painted: impl IntoIterator<Item = TabId>,
+    due: bool,
+) -> Vec<WantedThumb> {
+    for tab in painted {
+        match wanted.iter_mut().find(|(id, _)| *id == tab) {
+            Some((_, tries)) => *tries = 0,
+            None => wanted.push((tab, 0)),
+        }
+    }
+    if due {
+        std::mem::take(wanted)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Keep in `wanted` only the agents' pages the rail shows now: none while the Scan
+/// tab is not shown, and not the page the view shows large.
+fn keep_wanted(wanted: &mut Vec<WantedThumb>, scan_shown: bool, shown: TabId, slots: &[TabId]) {
+    wanted.retain(|(id, _)| scan_shown && *id != shown && slots.contains(id));
+}
+
+/// Every agent's page, wanted from its first try: the Scan tab is shown again.
+fn want_every_slot(
+    wanted: &mut Vec<WantedThumb>,
+    slot_ids: &std::collections::HashMap<usize, TabId>,
+) {
+    let mut slots: Vec<TabId> = slot_ids.values().copied().collect();
+    slots.sort_by_key(|id| id.0);
+    thumbs_to_take(wanted, slots, false);
+}
+
+/// When to pump again for the rail pictures: when they are next due, if a page waits
+/// and no wake is on its way already.
+fn thumbs_wake_in(waiting: bool, wake_due: bool, since_last: Duration) -> Option<Duration> {
+    (waiting && !wake_due).then(|| Duration::from_millis(500).saturating_sub(since_last))
+}
+
+/// Take the pictures of `take` into `thumbs`, and say whether one arrived: the rail
+/// is drawn again then. A page that is painted but gave none yet is wanted again, up
+/// to [`THUMB_TRIES`] tries; one that is not painted sends a frame when it paints
+/// again.
+fn take_thumbs<T>(
+    take: Vec<WantedThumb>,
+    thumbs: &mut Vec<(TabId, T)>,
+    wanted: &mut Vec<WantedThumb>,
+    mut shoot: impl FnMut(TabId) -> Option<T>,
+    painting: impl Fn(TabId) -> bool,
+) -> bool {
+    let mut taken = false;
+    for (tab, tries) in take {
+        match shoot(tab) {
+            Some(frame) => {
+                taken = true;
+                match thumbs.iter_mut().find(|(id, _)| *id == tab) {
+                    Some((_, old)) => *old = frame,
+                    None => thumbs.push((tab, frame)),
+                }
+            }
+            None if painting(tab) && tries + 1 < THUMB_TRIES => wanted.push((tab, tries + 1)),
+            None => {}
+        }
+    }
+    taken
+}
+
 /// Where a window a page opened goes, and whether it is shown: one a scan tab opened
 /// stays with the scan tabs and is not shown, so a worker's click never takes the
 /// user into the scan's tabs.
@@ -1484,6 +1564,10 @@ pub(crate) struct Browser {
     pub scan_thumbs: Vec<(TabId, Thumb)>,
     /// When the rail pictures were last taken.
     scan_thumbs_at: Instant,
+    /// The agents' pages that painted since their last rail picture, or have none.
+    scan_thumbs_wanted: Vec<WantedThumb>,
+    /// A wake for the rail pictures is on its way.
+    thumbs_wake_due: bool,
     /// The model the scan's CLI sessions run on (None = the CLI's own default).
     pub redteam_model: Option<(String, String)>,
     /// Whose model `redteam_model` is: Claude Code, or GLM run through the same CLI.
@@ -2286,12 +2370,62 @@ impl Browser {
                     this.scan = Some(crate::scan::ScanRun::ui_shot_agents(
                         "https://shop.test/",
                         &[(7, 8), (2, 2), (1, 0), (100, 154), (12, 1)],
+                        1,
                     ));
                     this.scan_view_due = true;
                     cx.notify();
                 });
                 settle(1500).await;
                 report_shot(&dir, "scan-agents.png");
+                // The cards' pictures of real pages: five still pages that paint once
+                // and never again, driven by a chat turn so they are painted.
+                let _ = this.update(cx, |this, cx| {
+                    let now = Instant::now();
+                    this.agent_busy = true;
+                    this.turn_started = Some(now);
+                    for n in 1..=5usize {
+                        let page = format!(
+                            "data:text/html,<body style='margin:0;background:rgb({},{},160);\
+                             font:bold 220px sans-serif;color:white'><title>T{n}</title>A{n}</body>",
+                            40 * n,
+                            200 - 30 * n
+                        );
+                        let Ok(url) = Url::parse(&page) else { continue };
+                        let Ok(id) = this.engine.open(url, PhysicalSize::new(800, 600)) else {
+                            continue;
+                        };
+                        let mut tab = Tab::new(id, SCAN_SPACE, page, "".into());
+                        tab.agent_acted = Some(now);
+                        this.tabs.push(tab);
+                        this.scan_tab_ids.push(id);
+                        this.scan_slot_ids.insert(this.tabs.len() - 1, id);
+                    }
+                    // Slots are the tabs' places in the strip, as a scan's are.
+                    let first = this.tabs.len() - 5;
+                    this.scan = Some(crate::scan::ScanRun::ui_shot_agents(
+                        "https://shop.test/",
+                        &[(0, 0), (0, 2), (0, 2), (0, 0), (0, 0)],
+                        first,
+                    ));
+                    this.scan_view_due = true;
+                    cx.notify();
+                });
+                settle(1500).await;
+                report_shot(&dir, "scan-thumbs-early.png");
+                settle(3000).await;
+                report_shot(&dir, "scan-thumbs-late.png");
+                // Away to the Client tab, which lets the pictures go, and back.
+                let _ = this.update(cx, |this, _| {
+                    this.client_tab_due = true;
+                    let _ = this.wake.unbounded_send(());
+                });
+                settle(1000).await;
+                let _ = this.update(cx, |this, _| {
+                    this.scan_view_due = true;
+                    let _ = this.wake.unbounded_send(());
+                });
+                settle(1500).await;
+                report_shot(&dir, "scan-thumbs-return.png");
                 let _ = this.update(cx, |_, cx| cx.quit());
             })
             .detach();
@@ -2722,6 +2856,8 @@ impl Browser {
             scan_agents: Vec::new(),
             scan_thumbs: Vec::new(),
             scan_thumbs_at: Instant::now(),
+            scan_thumbs_wanted: Vec::new(),
+            thumbs_wake_due: false,
             scan: None,
             scan_tabs: Vec::new(),
             scan_tab_ids: Vec::new(),
@@ -2826,14 +2962,14 @@ impl Browser {
 
     /// The page of `tab` as the GPU drew it, for a rail picture. Taking it settles the
     /// frame as [`Engine::settle`] would, and the page keeps no older one for it.
-    fn thumb_of(&self, tab: TabId) -> Option<Thumb> {
+    fn thumb_of(engine: &Engine, tab: TabId) -> Option<Thumb> {
         // One: GPUI copies the surface into its own drawable every frame, so the page
         // may draw into it again as soon as the next picture is taken.
         #[cfg(target_os = "macos")]
-        return self.engine.frame_surface_keeping(tab, 1);
+        return engine.frame_surface_keeping(tab, 1);
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = tab;
+            let _ = (engine, tab);
             None
         }
     }
@@ -2847,6 +2983,33 @@ impl Browser {
                 self.engine.forget_shown(id);
             }
         }
+    }
+
+    /// Back on the Scan tab: every agent's page gets its rail picture again, painted
+    /// since or not.
+    fn want_all_thumbs(&mut self, cx: &mut Context<Self>) {
+        want_every_slot(&mut self.scan_thumbs_wanted, &self.scan_slot_ids);
+        self.wake_for_thumbs(cx);
+    }
+
+    /// Pump again when the rail pictures are next due: a page that painted between
+    /// two due pumps and then kept still sends no event that would.
+    fn wake_for_thumbs(&mut self, cx: &mut Context<Self>) {
+        let Some(wait) = thumbs_wake_in(
+            !self.scan_thumbs_wanted.is_empty(),
+            self.thumbs_wake_due,
+            self.scan_thumbs_at.elapsed(),
+        ) else {
+            return;
+        };
+        self.thumbs_wake_due = true;
+        let wake = self.wake.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, _| this.thumbs_wake_due = false);
+            let _ = wake.unbounded_send(());
+        })
+        .detach();
     }
 
     /// Show the agent `number` large in the scan view, from its last frame on.
@@ -2864,7 +3027,7 @@ impl Browser {
         // paints again.
         if before != shown
             && self.scan_slot_ids.values().any(|id| *id == before)
-            && let Some(frame) = self.thumb_of(before)
+            && let Some(frame) = Self::thumb_of(&self.engine, before)
         {
             self.scan_thumbs.retain(|(id, _)| *id != before);
             self.scan_thumbs.push((before, frame));
@@ -3194,26 +3357,37 @@ impl Browser {
             }
         }
         let painted = frame_ready || !behind.is_empty();
-        // The rail's pictures follow the agents' pages, twice a second at most.
-        let thumbs_due = self.tabs[self.active].kind == TabKind::Scan
-            && thumbs_due(self.scan_thumbs_at, Instant::now());
-        if thumbs_due {
+        // The rail's pictures follow the agents' pages, twice a second at most. Only
+        // while the Scan tab is shown: on leaving it they are let go.
+        let scan_shown = self.tabs[self.active].kind == TabKind::Scan;
+        let slots: Vec<TabId> = self.scan_slot_ids.values().copied().collect();
+        keep_wanted(&mut self.scan_thumbs_wanted, scan_shown, active, &slots);
+        let take = thumbs_to_take(
+            &mut self.scan_thumbs_wanted,
+            behind
+                .iter()
+                .copied()
+                .filter(|tab| scan_shown && slots.contains(tab)),
+            scan_shown && thumbs_due(self.scan_thumbs_at, Instant::now()),
+        );
+        if !take.is_empty() {
             self.scan_thumbs_at = Instant::now();
         }
-        for tab in behind {
-            let thumb = if thumbs_due && self.scan_slot_ids.values().any(|id| *id == tab) {
-                self.thumb_of(tab)
-            } else {
-                None
-            };
-            match thumb {
-                Some(frame) => match self.scan_thumbs.iter_mut().find(|(id, _)| *id == tab) {
-                    Some((_, old)) => *old = frame,
-                    None => self.scan_thumbs.push((tab, frame)),
-                },
-                None => self.engine.settle(tab),
-            }
+        for &tab in behind
+            .iter()
+            .filter(|tab| !take.iter().any(|(id, _)| id == *tab))
+        {
+            self.engine.settle(tab);
         }
+        let engine = &self.engine;
+        let thumbs_taken = take_thumbs(
+            take,
+            &mut self.scan_thumbs,
+            &mut self.scan_thumbs_wanted,
+            |tab| Self::thumb_of(engine, tab),
+            |tab| engine.painting(tab),
+        );
+        self.wake_for_thumbs(cx);
         // The grid view's pictures follow their pages, twice a second at most.
         if self.spaces_open && painted && self.space_shots_at.elapsed() > Duration::from_millis(500)
         {
@@ -3316,6 +3490,7 @@ impl Browser {
             || self.agent_busy
             || self.scan.is_some()
             || !self.waiting_shots.is_empty()
+            || thumbs_taken
         {
             cx.notify();
         }
@@ -3481,6 +3656,9 @@ impl Browser {
             .get(self.active)
             .is_some_and(|left| left.kind == TabKind::Scan);
         let to_scan = self.tabs[index].kind == TabKind::Scan;
+        if to_scan && !leaving_scan {
+            self.want_all_thumbs(cx);
+        }
         if leaving_scan && !to_scan {
             self.release_thumbs();
             if self.chat_fold.leave(self.chat_collapsed, false) {
@@ -5654,6 +5832,114 @@ mod tests {
         let mut thumbs = vec![(TabId(3), 'a'), (TabId(4), 'b')];
         let gone = drop_thumbs(&mut thumbs, |_| true);
         assert_eq!((gone, thumbs.is_empty()), (vec![TabId(3), TabId(4)], true));
+    }
+
+    #[test]
+    fn a_page_that_painted_between_due_pumps_gets_its_picture_when_due() {
+        let mut wanted = Vec::new();
+        assert!(thumbs_to_take(&mut wanted, [TabId(3), TabId(4)], false).is_empty());
+        // No frame in the due pump: the pages painted once and kept still.
+        assert!(thumbs_to_take(&mut wanted, [TabId(4)], false).is_empty());
+        assert_eq!(
+            thumbs_to_take(&mut wanted, [], true),
+            vec![(TabId(3), 0), (TabId(4), 0)]
+        );
+        assert!(wanted.is_empty());
+    }
+
+    /// One due pump of the rail: take what is wanted, with a surface or none.
+    fn due_pump(thumbs: &mut Vec<(TabId, u8)>, wanted: &mut Vec<WantedThumb>, ready: bool) -> bool {
+        let due = thumbs_to_take(wanted, [], true);
+        take_thumbs(due, thumbs, wanted, |_| ready.then_some(7), |_| true)
+    }
+
+    #[test]
+    fn a_picture_is_asked_for_again_until_one_arrives() {
+        let (mut thumbs, mut wanted) = (Vec::new(), vec![(TabId(5), 0)]);
+        // Painted, no surface yet: no redraw, still wanted.
+        assert!(!due_pump(&mut thumbs, &mut wanted, false));
+        assert_eq!(wanted, vec![(TabId(5), 1)]);
+        // It arrives: kept, and the rail is drawn again.
+        assert!(due_pump(&mut thumbs, &mut wanted, true));
+        assert_eq!((thumbs, wanted), (vec![(TabId(5), 7)], vec![]));
+    }
+
+    #[test]
+    fn a_page_that_keeps_giving_no_picture_is_asked_three_times() {
+        let (mut thumbs, mut wanted) = (Vec::new(), vec![(TabId(5), 0)]);
+        for tries in 1..THUMB_TRIES {
+            assert!(!due_pump(&mut thumbs, &mut wanted, false));
+            assert_eq!(wanted, vec![(TabId(5), tries)]);
+        }
+        assert!(!due_pump(&mut thumbs, &mut wanted, false));
+        assert!(wanted.is_empty(), "no more tries, so no more wakes");
+        assert_eq!(THUMB_TRIES, 3);
+        // A new frame of the page asks again from the first try.
+        wanted.push((TabId(5), 2));
+        thumbs_to_take(&mut wanted, [TabId(5)], false);
+        assert_eq!(wanted, vec![(TabId(5), 0)]);
+        // So does the Scan tab shown again.
+        wanted.clear();
+        want_every_slot(&mut wanted, &[(1, TabId(5))].into_iter().collect());
+        assert_eq!(wanted, vec![(TabId(5), 0)]);
+    }
+
+    #[test]
+    fn a_page_not_painted_is_not_asked_for_again() {
+        let (mut thumbs, mut wanted) = (vec![(TabId(2), 1u8)], Vec::new());
+        let taken = take_thumbs(
+            vec![(TabId(6), 0)],
+            &mut thumbs,
+            &mut wanted,
+            |_| None,
+            |_| false,
+        );
+        assert!(!taken);
+        assert!(wanted.is_empty());
+        // A new picture of a page replaces its old one.
+        assert!(take_thumbs(
+            vec![(TabId(2), 0)],
+            &mut thumbs,
+            &mut wanted,
+            |_| Some(9),
+            |_| true
+        ));
+        assert_eq!(thumbs, vec![(TabId(2), 9)]);
+    }
+
+    #[test]
+    fn the_scan_tab_shown_again_wants_every_agent_page() {
+        let slots = [(1, TabId(9)), (2, TabId(4)), (3, TabId(6))]
+            .into_iter()
+            .collect();
+        // One still waits on its last try: it starts over, and is listed once.
+        let mut wanted = vec![(TabId(6), 2)];
+        want_every_slot(&mut wanted, &slots);
+        wanted.sort_by_key(|(id, _)| id.0);
+        assert_eq!(wanted, vec![(TabId(4), 0), (TabId(6), 0), (TabId(9), 0)]);
+    }
+
+    #[test]
+    fn only_the_rail_pages_of_a_shown_scan_tab_stay_wanted() {
+        let slots = [TabId(1), TabId(2), TabId(3)];
+        let all = || vec![(TabId(1), 0), (TabId(2), 1), (TabId(3), 0), (TabId(8), 0)];
+        // The page shown large is no card, and a tab no longer a slot is gone.
+        let mut wanted = all();
+        keep_wanted(&mut wanted, true, TabId(2), &slots);
+        assert_eq!(wanted, vec![(TabId(1), 0), (TabId(3), 0)]);
+        // The Scan tab is not shown: nothing is wanted, so nothing wakes the app.
+        let mut wanted = all();
+        keep_wanted(&mut wanted, false, TabId(2), &slots);
+        assert!(wanted.is_empty());
+    }
+
+    #[test]
+    fn the_rail_wakes_the_app_only_when_a_page_waits_and_once_at_a_time() {
+        let ms = Duration::from_millis;
+        assert_eq!(thumbs_wake_in(false, false, ms(100)), None);
+        assert_eq!(thumbs_wake_in(true, true, ms(100)), None);
+        assert_eq!(thumbs_wake_in(true, false, ms(100)), Some(ms(400)));
+        assert_eq!(thumbs_wake_in(true, false, ms(900)), Some(Duration::ZERO));
     }
 
     #[test]
