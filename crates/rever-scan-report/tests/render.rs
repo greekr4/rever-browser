@@ -42,6 +42,7 @@ fn shelf(method: &str, path: &str, desc: &str) -> ShelfEndpoint {
         calls: 3,
         last_status: 200,
         last_seen: 0,
+        shape: None,
     }
 }
 

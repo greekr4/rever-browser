@@ -11,7 +11,8 @@ use url::{Url, form_urlencoded};
 
 use crate::cli_spec::{
     CapturedCall, CliBody, CliCommand, CliEffect, CliParam, CliParamKind, CompileOptions, Record,
-    compile_cli, path_params, slugify, static_asset, stored_effect, template_of,
+    compile_cli, fold_shape, fold_values, path_params, slugify, static_asset, stored_effect,
+    template_of,
 };
 
 pub const SHELF_VERSION: u32 = 1;
@@ -60,6 +61,10 @@ pub struct ShelfEndpoint {
     pub last_status: u16,
     /// Epoch milliseconds.
     pub last_seen: u64,
+    /// A hash of the shape of its newest JSON answer ([`fold_shape`], never a field
+    /// name): value siblings of one shape fold into one endpoint ([`fold_values`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
 }
 
 impl ShelfEndpoint {
@@ -275,7 +280,19 @@ impl ShelfSite {
     }
 
     /// Takes one compiled command in: a new endpoint, or more evidence for a known one.
-    fn absorb(&mut self, mut command: CliCommand, status: &HashMap<&str, u16>, now: u64) {
+    fn absorb(
+        &mut self,
+        mut command: CliCommand,
+        status: &HashMap<&str, u16>,
+        shapes: &HashMap<&str, String>,
+        now: u64,
+    ) {
+        let shape = command
+            .evidence_request_ids
+            .iter()
+            .rev()
+            .find_map(|id| shapes.get(id.as_str()))
+            .cloned();
         let seen = u32::try_from(command.evidence_request_ids.len()).unwrap_or(u32::MAX);
         // Ids are only good for this session, so one is enough: the newest call.
         let newest = command.evidence_request_ids.pop();
@@ -310,14 +327,45 @@ impl ShelfSite {
                     calls: seen,
                     last_status: 0,
                     last_seen: now,
+                    shape: None,
                     command,
                 });
                 self.endpoints.last_mut().expect("just pushed")
             }
         };
+        if shape.is_some() {
+            endpoint.shape = shape;
+        }
         endpoint.last_seen = now;
         endpoint.last_status = last_status.unwrap_or(endpoint.last_status);
         endpoint.describe();
+    }
+
+    /// Folds value siblings of one shape into one endpoint ([`fold_values`]): their
+    /// paths take a slot and [`Self::tidy`] joins them, saved requests following.
+    fn fold(&mut self) {
+        let groups: Vec<&str> = self
+            .endpoints
+            .iter()
+            .map(|e| e.command.method.as_str())
+            .collect();
+        let rows: Vec<(&str, &str, Option<&str>)> = self
+            .endpoints
+            .iter()
+            .zip(&groups)
+            .map(|(e, group)| (*group, e.command.path.as_str(), e.shape.as_deref()))
+            .collect();
+        let folds = fold_values(&rows);
+        if folds.iter().all(Option::is_none) {
+            return;
+        }
+        for (endpoint, fold) in self.endpoints.iter_mut().zip(folds) {
+            if let Some(path) = fold {
+                // `tidy` templates `{}` and renames the command.
+                endpoint.command.path = path;
+            }
+        }
+        self.tidy();
     }
 
     /// A site as this compiler would have made it: a record an older one wrote can
@@ -531,6 +579,10 @@ impl Shelf {
             .iter()
             .filter_map(|call| Some((call.request_id.as_str(), call.status?)))
             .collect();
+        let shapes: HashMap<&str, String> = calls
+            .iter()
+            .filter_map(|call| Some((call.request_id.as_str(), fold_shape(&call.method, call)?)))
+            .collect();
         let mut origins: Vec<String> = Vec::new();
         for origin in calls.iter().filter_map(|call| http_origin(&call.url)) {
             if !origins.contains(&origin) {
@@ -561,8 +613,9 @@ impl Shelf {
             };
             let site = &mut self.sites[index];
             for command in data.commands {
-                site.absorb(command, &status, now);
+                site.absorb(command, &status, &shapes, now);
             }
+            site.fold();
             site.trim();
             site.updated_at = now;
             change.changed.push(origin);
@@ -609,6 +662,72 @@ mod tests {
             .iter()
             .map(|endpoint| format!("{} {}", endpoint.command.method, endpoint.command.path))
             .collect()
+    }
+
+    fn answered(id: &str, url: &str) -> CapturedCall {
+        CapturedCall {
+            mime_type: Some("application/json".to_owned()),
+            response_body: Some(r#"{"tool":"a","result":{"ok":true}}"#.to_owned()),
+            ..call(id, "GET", url)
+        }
+    }
+
+    #[test]
+    fn value_siblings_fold_across_ingests_and_a_saved_request_follows() {
+        let mut shelf = Shelf::default();
+        shelf.ingest(&[answered("1", "https://t.test/v1/tools/tool01/run")], 1);
+        shelf.ingest(&[answered("2", "https://t.test/v1/tools/tool02/run")], 2);
+        let site = shelf.site("https://t.test").unwrap();
+        assert_eq!(paths(site).len(), 2);
+        let first = site.endpoints[0].command.name.clone();
+        shelf.sites[0].saved.push(SavedRequest {
+            id: "s".to_owned(),
+            name: "mine".to_owned(),
+            endpoint: Some(first),
+            request: ShelfRequest::default(),
+            created_at: 1,
+            updated_at: 1,
+        });
+        shelf.ingest(&[answered("3", "https://t.test/v1/tools/tool15/run")], 3);
+        let site = shelf.site("https://t.test").unwrap();
+        assert_eq!(paths(site), ["GET /v1/tools/{id0}/run"]);
+        assert_eq!(site.endpoints[0].calls, 3);
+        assert_eq!(
+            site.saved[0].endpoint.as_deref(),
+            Some(site.endpoints[0].command.name.as_str())
+        );
+        // A later value joins the slot.
+        shelf.ingest(&[answered("4", "https://t.test/v1/tools/tool20/run")], 4);
+        assert_eq!(
+            paths(shelf.site("https://t.test").unwrap()),
+            ["GET /v1/tools/{id0}/run"]
+        );
+    }
+
+    #[test]
+    fn the_shelf_keeps_a_hash_of_the_shape_and_no_answer_key() {
+        let mut shelf = Shelf::default();
+        let mut answer = answered("1", "https://t.test/v1/items/item01");
+        answer.response_body = Some(r#"{"zebra_field":"a","quokka_flag":true}"#.to_owned());
+        let plain = CapturedCall {
+            response_body: Some(r#"{"success":true}"#.to_owned()),
+            ..answered("2", "https://t.test/v1/ping")
+        };
+        shelf.ingest(&[answer, plain], 1);
+        let site = shelf.site("https://t.test").unwrap();
+        // Response pointers name an answer's top-level fields already; nothing else may.
+        let mut value = serde_json::to_value(site).unwrap();
+        for endpoint in value["endpoints"].as_array_mut().unwrap() {
+            endpoint["command"]["responsePointers"].take();
+        }
+        let json = value.to_string();
+        assert!(!json.contains("zebra_field") && !json.contains("quokka_flag"));
+        let shapes: Vec<Option<&str>> = site.endpoints.iter().map(|e| e.shape.as_deref()).collect();
+        assert_eq!(shapes.len(), 2);
+        let hash = shapes.iter().flatten().next().expect("one shape");
+        assert!(hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        // A shape too plain to count is stored as none.
+        assert_eq!(shapes.iter().filter(|shape| shape.is_none()).count(), 1);
     }
 
     #[test]
