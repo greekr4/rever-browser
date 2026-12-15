@@ -1529,6 +1529,9 @@ impl ScanRun {
         if !self.collecting.remove(&tab) || self.stop {
             return;
         }
+        // shortcut: the frontier keeps the typed target's site only, so a target that
+        // lands on another registrable domain queues none of its pages. Add the landed
+        // site here (and to check_explore's left-site test) when that case matters.
         let site = scope_key(&self.target).unwrap_or_default();
         let mut found = 0;
         for link in parse_links(text, &site, FRONTIER_LINKS) {
@@ -1658,8 +1661,12 @@ impl ScanRun {
         let Some(page) = page else {
             return;
         };
+        let targets: Vec<&str> = [Some(self.target.as_str()), self.landed.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
         let Some(key) = novelty::novelty_key(
-            &self.target,
+            &targets,
             Some(&page),
             &request.method,
             &request.url,
@@ -1677,10 +1684,7 @@ impl ScanRun {
     /// host when that is not the target's ([`Self::target_host`]). A shape on
     /// another host carries the host: `/docs/` on two hosts are two groups.
     fn repeat_groups(&self, url: &str) -> Vec<(Group, String)> {
-        let other = url::Url::parse(url)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .filter(|host| !self.target_host(host));
+        let other = self.other_host(url);
         let mut groups = Vec::new();
         if let Some(parent) = parent_group(url) {
             let kind = if parent.ends_with("/*") {
@@ -1692,6 +1696,24 @@ impl ScanRun {
         }
         groups.extend(other.map(|host| (Group::Host, host)));
         groups
+    }
+
+    /// The host of `url` when it is not the target's ([`Self::target_host`]).
+    fn other_host(&self, url: &str) -> Option<String> {
+        url::Url::parse(url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .filter(|host| !self.target_host(host))
+    }
+
+    /// The shape of `url` ([`parent_shape`]) that the queue order counts as visited,
+    /// with the host when it is not the target's, as [`Self::repeat_groups`] keys it.
+    fn visit_shape(&self, url: &str) -> Option<String> {
+        let shape = parent_shape(url)?;
+        Some(format!(
+            "{}{shape}",
+            self.other_host(url).unwrap_or_default()
+        ))
     }
 
     /// Whether `host` is the target's: as typed, as its tab landed after loading, or
@@ -1821,7 +1843,8 @@ impl ScanRun {
 
     /// A tab is on its way to `url` or loading it: its template counts as started.
     fn start_page(&mut self, url: &str) {
-        self.visited_shapes.extend(parent_shape(url));
+        let shape = self.visit_shape(url);
+        self.visited_shapes.extend(shape);
         let waiting = self.waiting_pages();
         if let Some(template) = page_templates(&waiting).get(url) {
             *self.started_count.entry(template.clone()).or_default() += 1;
@@ -1860,7 +1883,8 @@ impl ScanRun {
             // A page of a shape no tab was given yet goes before a further page of
             // one that was. When only those are left they run.
             let new_shape = |url: &str| {
-                parent_shape(url).is_none_or(|shape| !self.visited_shapes.contains(&shape))
+                self.visit_shape(url)
+                    .is_none_or(|shape| !self.visited_shapes.contains(&shape))
             };
             let fresh_page = self
                 .queue
@@ -8656,6 +8680,21 @@ mod api_scan_tests {
             assert_eq!(
                 (first, then),
                 (Some(format!("{LAB}pricing")), Some(article(2)))
+            );
+        }
+
+        #[test]
+        fn a_shape_visited_on_another_host_is_not_visited_on_the_target() {
+            let mut scan = with_queued(&[article(1), format!("{LAB}pricing")]);
+            scan.queue.retain(|job| job.url != LAB);
+            scan.start_page("http://localhost:8099/article/post-9");
+            // The target's /article/* is still new: it keeps its place before pricing.
+            let first = scan
+                .next_page(|_| true)
+                .map(|at| scan.queue[at].url.clone());
+            assert_eq!(
+                (first, scan.visited_shapes.contains("localhost/article/*")),
+                (Some(article(1)), true)
             );
         }
 

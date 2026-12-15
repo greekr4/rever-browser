@@ -14,10 +14,12 @@ const NAME_DEPTH: u8 = 2;
 const NAME_BYTES: usize = 256 * 1024;
 
 /// Whether a field or query name is a value: an id, a slug, a handle, an email, a
-/// domain, a `Type:id` key or a long token. It reads as `:id`.
+/// domain, a `Type:id` key or a long token. It reads as `:id`. A long name of plain
+/// letters and underscores (`recommendedJobPostings`) is a field, not a token.
 fn names_a_value(name: &str) -> bool {
+    let plain = name.chars().all(|c| c.is_ascii_alphabetic() || c == '_');
     is_id(name)
-        || name.len() > 20
+        || name.len() > 20 && !plain
         || name.contains(['-', '@', '.', ':'])
         || name.contains(|c: char| c.is_ascii_digit())
 }
@@ -25,10 +27,11 @@ fn names_a_value(name: &str) -> bool {
 /// The key that tells an answered call from the ones the scan saw: method, origin and
 /// path with ids, item names and the calling page's own last segment folded, the
 /// query's names, the GraphQL operation or JSON-RPC method, and the field names of the
-/// request and the response. `None` for a call off the target's site (an ad, analytics
-/// or RUM host), which says nothing about the site's pages.
+/// request and the response. `None` for a call off the sites of `targets` (the target
+/// as typed and where it landed): an ad, analytics or RUM host says nothing about the
+/// site's pages.
 pub(super) fn novelty_key(
-    target: &str,
+    targets: &[&str],
     page: Option<&str>,
     method: &str,
     url: &str,
@@ -36,8 +39,10 @@ pub(super) fn novelty_key(
     response: Option<&str>,
 ) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
-    let same_site = scope_key(url).is_some() && scope_key(url) == scope_key(target)
-        || is_loopback_host(target) && is_loopback_host(url);
+    let same_site = targets.iter().any(|target| {
+        scope_key(url).is_some() && scope_key(url) == scope_key(target)
+            || is_loopback_host(target) && is_loopback_host(url)
+    });
     if !same_site {
         return None;
     }
@@ -154,7 +159,7 @@ mod tests {
     const SITE: &str = "https://www.shop.test/";
 
     fn key(page: &str, method: &str, url: &str, body: Option<&str>, response: &str) -> String {
-        novelty_key(SITE, Some(page), method, url, body, Some(response)).unwrap()
+        novelty_key(&[SITE], Some(page), method, url, body, Some(response)).unwrap()
     }
 
     /// The key of a GET of `url` from the site's root that answered `response`.
@@ -181,7 +186,7 @@ mod tests {
     fn a_call_off_the_site_has_no_key() {
         let rum = |n: u32| {
             novelty_key(
-                SITE,
+                &[SITE],
                 None,
                 "POST",
                 &format!("https://rum.datadoghq.test/api/v2/rum/{n}a"),
@@ -267,6 +272,44 @@ mod tests {
             assert_eq!(call(first), call(second), "{first}");
         }
         assert_ne!(call("users"), call("orders"));
+    }
+
+    #[test]
+    fn long_plain_field_names_stay_apart_and_long_tokens_fold() {
+        let root = |field: &str| {
+            key_of(
+                "https://www.shop.test/graphql",
+                &format!(r#"{{"data":{{"{field}":[{{"id":1}}]}}}}"#),
+            )
+        };
+        assert_ne!(
+            root("subscriptionExpiresAt"),
+            root("recommendedJobPostings")
+        );
+        assert_eq!(
+            root("abcdefghijklmnopqrstuv+w"),
+            root("zyxwvutsrqponmlkjihgfe/x")
+        );
+        assert_eq!(
+            root("aGVsbG8gd29ybGQgdGhpcyBpcw"),
+            root("dGhpcyBpcyBhbm90aGVyIGlk")
+        );
+    }
+
+    #[test]
+    fn a_call_on_the_site_the_target_landed_on_has_a_key() {
+        let call = |targets: &[&str]| {
+            novelty_key(
+                targets,
+                None,
+                "GET",
+                "https://api.shop-store.test/v1/cart",
+                None,
+                Some("{}"),
+            )
+        };
+        assert_eq!(call(&[SITE]), None);
+        assert!(call(&[SITE, "https://www.shop-store.test/home"]).is_some());
     }
 
     #[test]
