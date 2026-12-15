@@ -23,6 +23,7 @@ use rever_scan_report::{EndpointRow, ReportInput, Summary};
 use serde_json::Value;
 
 use crate::agent::{AgentEvent, ChatAgent};
+use crate::scan_params::key_segment;
 use crate::scan_report::scrub;
 use rever_ui_kit::i18n::Lang;
 
@@ -56,8 +57,6 @@ pub(crate) const LINE_CHARS: usize = 600;
 const SENTENCE_CHARS: usize = 300;
 /// Keys of one response object the shape lists.
 const SHAPE_KEYS: usize = 12;
-/// Characters of one response key the shape shows. A longer one is cut.
-pub(crate) const KEY_CHARS: usize = 40;
 /// Why a step ended when its scan was stopped.
 pub(crate) const STOPPED: &str = "the scan was stopped";
 
@@ -130,7 +129,13 @@ fn line(row: &EndpointRow, captured: &[StoredRequest]) -> String {
         let c = &shelf.command;
         let names = |label: &str, fields: &Record<CliParam>| {
             (!fields.is_empty()).then(|| {
-                let names: Vec<&str> = fields.keys().map(String::as_str).collect();
+                // A name that looks like data goes as a slot, not to the model.
+                let mut names: Vec<String> = Vec::new();
+                for name in fields.keys().map(|name| key_segment(name)) {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
                 format!("{label}: {}", names.join(", "))
             })
         };
@@ -181,26 +186,29 @@ fn response_shape(row: &EndpointRow, captured: &[StoredRequest]) -> Option<Strin
     }
 }
 
-/// A response key of at most [`KEY_CHARS`] characters: the site picks its keys.
-fn cut_key(name: &str) -> String {
-    if name.chars().count() > KEY_CHARS {
-        format!("{}…", name.chars().take(KEY_CHARS).collect::<String>())
-    } else {
-        name.to_owned()
-    }
-}
-
 /// `{items: [{id: number}], total: number}`: three levels deep at most.
 fn shape(value: &Value, depth: usize) -> String {
     match value {
         Value::Object(_) if depth >= 3 => "object".to_owned(),
         Value::Object(map) => {
-            let mut parts: Vec<String> = map
-                .iter()
-                .take(SHAPE_KEYS)
-                .map(|(name, value)| format!("{}: {}", cut_key(name), shape(value, depth + 1)))
-                .collect();
-            if map.len() > SHAPE_KEYS {
+            // A key that looks like data (an email, a name, an id) is a slot, and equal
+            // slots go once.
+            let mut names: Vec<String> = Vec::new();
+            let mut parts: Vec<String> = Vec::new();
+            let mut more = false;
+            for (name, value) in map {
+                let name = key_segment(name);
+                if names.contains(&name) {
+                    continue;
+                }
+                if parts.len() == SHAPE_KEYS {
+                    more = true;
+                    break;
+                }
+                parts.push(format!("{name}: {}", shape(value, depth + 1)));
+                names.push(name);
+            }
+            if more {
                 parts.push("…".to_owned());
             }
             format!("{{{}}}", parts.join(", "))
@@ -1420,7 +1428,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_response_key_is_cut() {
+    fn a_long_response_key_is_a_slot() {
         let mut endpoint = structure("GET", "/api/odd");
         endpoint.command.evidence_request_ids = vec!["k1".to_owned()];
         let mut odd = row("GET", "/api/odd", false);
@@ -1433,10 +1441,55 @@ mod tests {
         };
         let line = &items(&[odd], &[captured])[0].line;
         assert!(!line.contains(&key), "{line}");
-        assert!(
-            line.contains(&format!("{}…: number", "k".repeat(KEY_CHARS))),
-            "{line}"
-        );
+        assert!(line.contains("{key}: number"), "{line}");
+    }
+
+    #[test]
+    fn data_used_as_a_key_never_reaches_the_model() {
+        let mut endpoint = structure("POST", "/api/scores");
+        let param = CliParam {
+            kind: CliParamKind::String,
+            required: true,
+        };
+        endpoint.command.body = Some(CliBody {
+            json: Some(
+                [
+                    ("someone@made-up.test".to_owned(), param),
+                    ("\u{d64d}\u{ae38}\u{b3d9}".to_owned(), param),
+                    ("qty".to_owned(), param),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            form: None,
+        });
+        endpoint.command.evidence_request_ids = vec!["s1".to_owned()];
+        let mut scores = row("POST", "/api/scores", false);
+        scores.shelf = Some(endpoint);
+        let captured = StoredRequest {
+            request_id: "s1".to_owned(),
+            response_body: Some(
+                concat!(
+                    r#"{"byEmail":{"someone@made-up.test":{"score":1},"#,
+                    r#""other@made-up.test":{"score":2}},"byId":{"1234567":true},"#,
+                    "\"byName\":{\"\u{d64d}\u{ae38}\u{b3d9}\":1}}"
+                )
+                .to_owned(),
+            ),
+            ..StoredRequest::default()
+        };
+        let line = &items(&[scores], &[captured])[0].line;
+        for data in ["made-up.test", "1234567", "\u{d64d}"] {
+            assert!(!line.contains(data), "{data} in {line}");
+        }
+        for part in [
+            "json body: {key}, qty",
+            "byEmail: {{key}: {score: number}}",
+            "byId: {{key}: boolean}",
+            "byName: {{key}: number}",
+        ] {
+            assert!(line.contains(part), "{part} is missing from {line}");
+        }
     }
 
     /// Answers its first call and holds the second until the step is stopped.

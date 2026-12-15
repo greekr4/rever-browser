@@ -1473,8 +1473,8 @@ mod tests {
 
     /// A scan tab's beacon (sent with no tab), a `MERGE`, a form POST and a WebSocket
     /// to a public host: the strict fence answers each with a 204 and records it. A held
-    /// body over the cap is cut and marked, a Blob body is read, and a Modify rule's
-    /// answer to a navigation reaches the tap with its body.
+    /// body over the cap is cut and marked, and a Blob body is read. A Modify rule's
+    /// answer is noted at once and taps no answer, so an attachment saves no file.
     fn a_beacon_and_a_custom_method_are_held_under_the_strict_fence(page: &mut Headless) {
         use rever_scope::fence;
         let _serial = crate::intercept::fence_serial();
@@ -1605,7 +1605,7 @@ mod tests {
         let alive = page.evaluate("1 + 1");
         let blocks = fence::get_fence_blocks();
         fence::release_strict_fence();
-        // A Modify rule answers a navigation with an attachment: the tap gets its body.
+        // A Modify rule answers a navigation with an attachment.
         rules.set_rules(vec![rever_tools_debug::intercept::InterceptRule {
             id: "file".to_owned(),
             url_pattern: "http://modify.test/*".to_owned(),
@@ -1620,7 +1620,13 @@ mod tests {
         page.engine
             .load(page.tab, Url::parse("http://modify.test/file").unwrap());
         let file_id = || id_of("http://modify.test/file");
-        let file_answered = page.spin(|_| file_id().is_some_and(|id| answered(&id).is_some()));
+        let file_noted = page.spin(|_| file_id().is_some());
+        // Some turns of Servo for a tap that should not come.
+        let turns = std::cell::Cell::new(0);
+        page.spin(|_| {
+            turns.set(turns.get() + 1);
+            turns.get() > 50
+        });
         rules.set_rules(Vec::new());
         page.engine.on_resource_load(|_, _| {});
         assert!(all_held, "held: {blocks:?}");
@@ -1651,11 +1657,18 @@ mod tests {
         assert_eq!(tapped_body(&blob).as_deref(), Some("made-up blob"));
         assert_eq!(answered(&blob), Some(204));
         assert_eq!(alive, "Ok(Number(2.0))");
-        assert!(file_answered, "the Modify answer never reached the tap");
-        assert_eq!(
-            answer_of(&file_id().unwrap()),
-            Some((200, b"made-up file".to_vec()))
-        );
+        // The rule's answer is noted with its status, and nothing is tapped: the app
+        // saves a download only from a tapped answer.
+        assert!(file_noted, "the Modify answer was not noted");
+        let file = file_id().unwrap();
+        let status = notes
+            .borrow()
+            .iter()
+            .find(|patch| patch.request_id == file)
+            .and_then(|patch| patch.status);
+        assert_eq!(status, Some(200));
+        assert_eq!(answer_of(&file), None);
+        assert_eq!(tapped(&file), None);
     }
 
     fn cursor_none_is_reported(page: &mut Headless) {

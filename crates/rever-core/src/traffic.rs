@@ -65,8 +65,9 @@ pub struct StoredRequest {
     pub request_headers: Option<Headers>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_post_data: Option<String>,
-    /// Set when the request body was cut: at [`MAX_BODY_CHARS`], at the engine's cap
-    /// for a request it answered itself, or dropped by the body budget.
+    /// Set when the request body was cut: at the engine's cap for a request it answered
+    /// itself, or dropped by the body budget. Only the API scan's parameter tables read
+    /// it so far.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_post_data_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -252,9 +253,6 @@ impl TrafficStore {
         if patch.response_body.as_mut().is_some_and(cap_body) {
             patch.response_body_truncated = Some(true);
         }
-        if patch.request_post_data.as_mut().is_some_and(cap_body) {
-            patch.request_post_data_truncated = Some(true);
-        }
         if !self.entries.contains_key(&patch.request_id) {
             self.order.push_back(patch.request_id.clone());
         }
@@ -325,22 +323,29 @@ impl TrafficStore {
         if self.total_body_bytes <= MAX_TOTAL_BODY_BYTES {
             return;
         }
-        // Over the global budget: empty the oldest bodies first. The entry itself
-        // stays so its metadata (URL, status, ...) is still reachable.
-        for id in &self.order {
-            if self.total_body_bytes <= MAX_TOTAL_BODY_BYTES {
-                break;
-            }
-            let Some(entry) = self.entries.get_mut(id) else {
-                continue;
-            };
-            if let Some(body) = entry.response_body.take_if(|body| !body.is_empty()) {
-                self.total_body_bytes = self.total_body_bytes.saturating_sub(body.len());
-                entry.response_body_truncated = Some(true);
-            }
-            if let Some(body) = entry.request_post_data.take_if(|body| !body.is_empty()) {
-                self.total_body_bytes = self.total_body_bytes.saturating_sub(body.len());
-                entry.request_post_data_truncated = Some(true);
+        // Over the global budget: empty the oldest response bodies first, and the
+        // oldest request bodies only when that was not enough (a replay needs them).
+        // The entry itself stays so its metadata (URL, status, ...) is still reachable.
+        for requests in [false, true] {
+            for id in &self.order {
+                if self.total_body_bytes <= MAX_TOTAL_BODY_BYTES {
+                    return;
+                }
+                let Some(entry) = self.entries.get_mut(id) else {
+                    continue;
+                };
+                let (body, truncated) = if requests {
+                    (
+                        &mut entry.request_post_data,
+                        &mut entry.request_post_data_truncated,
+                    )
+                } else {
+                    (&mut entry.response_body, &mut entry.response_body_truncated)
+                };
+                if let Some(body) = body.take_if(|body| !body.is_empty()) {
+                    self.total_body_bytes = self.total_body_bytes.saturating_sub(body.len());
+                    *truncated = Some(true);
+                }
             }
         }
     }
@@ -947,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn request_bodies_are_capped_and_count_in_the_budget() {
+    fn request_bodies_count_in_the_budget_and_go_last() {
         let mut store = TrafficStore::default();
         let sent = |id: &str, text: String| RequestPatch {
             request_id: id.to_owned(),
@@ -959,15 +964,16 @@ mod tests {
         assert_eq!(store.total_body_bytes, 11);
         store.upsert(sent("a", "x".into()), 1);
         assert_eq!(store.total_body_bytes, 3);
+        // A sent body is kept whole, as before request bodies were counted.
         store.upsert(sent("big", "a".repeat(MAX_BODY_CHARS + 10)), 1);
         let big = store.get("big").unwrap();
         assert_eq!(
             big.request_post_data.as_ref().map(String::len),
-            Some(MAX_BODY_CHARS)
+            Some(MAX_BODY_CHARS + 10)
         );
-        assert_eq!(big.request_post_data_truncated, Some(true));
-        // Past the budget the oldest request bodies go too, and say so.
-        for n in 0..(MAX_TOTAL_BODY_BYTES / MAX_BODY_CHARS + 1) {
+        assert_eq!(big.request_post_data_truncated, None);
+        // Over the budget by request bodies alone: the oldest go, and say so.
+        for n in 0..(MAX_TOTAL_BODY_BYTES / MAX_BODY_CHARS) {
             store.upsert(sent(&format!("fill-{n}"), "a".repeat(MAX_BODY_CHARS)), 1);
         }
         assert!(store.total_body_bytes <= MAX_TOTAL_BODY_BYTES);
@@ -977,6 +983,34 @@ mod tests {
         assert_eq!(store.get("a").unwrap().request_post_data, None);
         store.clear();
         assert_eq!(store.total_body_bytes, 0);
+    }
+
+    #[test]
+    fn response_bodies_over_the_budget_never_take_a_request_body() {
+        let mut store = TrafficStore::default();
+        let rounds = MAX_TOTAL_BODY_BYTES / MAX_BODY_CHARS + 2;
+        for n in 0..rounds {
+            let id = format!("post-{n}");
+            store.upsert(
+                RequestPatch {
+                    request_id: id.clone(),
+                    request_post_data: Some(format!(r#"{{"n":{n}}}"#)),
+                    ..RequestPatch::default()
+                },
+                1,
+            );
+            store.upsert(body(&id, "a".repeat(MAX_BODY_CHARS)), 1);
+        }
+        assert!(store.total_body_bytes <= MAX_TOTAL_BODY_BYTES);
+        assert_eq!(store.get("post-0").unwrap().response_body, None);
+        for n in 0..rounds {
+            let entry = store.get(&format!("post-{n}")).unwrap();
+            assert_eq!(
+                entry.request_post_data.as_deref(),
+                Some(format!(r#"{{"n":{n}}}"#).as_str())
+            );
+            assert_eq!(entry.request_post_data_truncated, None);
+        }
     }
 
     #[test]

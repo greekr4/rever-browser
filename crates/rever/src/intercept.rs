@@ -241,12 +241,12 @@ pub fn on_load(
                 answer(load, Decision::Fail);
             }
             (Mode::Modify, _, Some(body)) => {
-                noted(None);
-                let mut headers = rule.modify_headers.unwrap_or_default();
-                headers.extend(held_id(&request_id));
+                // No held id: the rule stands in for the server, and its row keeps no
+                // request body (the engine taps only what the fence held).
+                noted(Some(200));
                 let fulfill = Decision::Fulfill {
                     status: 200,
-                    headers,
+                    headers: rule.modify_headers.unwrap_or_default(),
                     body: body.into_bytes(),
                 };
                 answer(load, fulfill);

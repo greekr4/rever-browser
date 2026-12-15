@@ -447,7 +447,7 @@ fn flatten(
 /// and not a field name (an email, a user name, a phone number or an id used as a
 /// key): any non-ASCII character, `@`, whitespace, 4 or more digits, or more than 40
 /// characters.
-fn key_segment(key: &str) -> String {
+pub(crate) fn key_segment(key: &str) -> String {
     let data = !key.is_ascii()
         || key.contains('@')
         || key.contains(char::is_whitespace)
@@ -498,6 +498,34 @@ pub(crate) fn private(name: &str) -> bool {
         })
 }
 
+/// Whole parts of a name that mark personal data where a substring would mask too
+/// much (`age` in `page`, `lat` in `template`).
+const PRIVATE_PARTS: [&str; 16] = [
+    "user", "u", "login", "handle", "q", "query", "search", "keyword", "age", "dob", "yob",
+    "gender", "zip", "lat", "lng", "lon",
+];
+
+/// Whether a part of `name` is one of [`PRIVATE_PARTS`]: parts split at any character
+/// that is not a letter or a digit and at a lower to upper case step (`userName`).
+fn private_part(name: &str) -> bool {
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    let mut after_lower = false;
+    for c in name.chars() {
+        if !c.is_alphanumeric() || (c.is_uppercase() && after_lower) {
+            parts.push(std::mem::take(&mut part));
+        }
+        if c.is_alphanumeric() {
+            part.extend(c.to_lowercase());
+        }
+        after_lower = c.is_lowercase() || c.is_ascii_digit();
+    }
+    parts.push(part);
+    parts
+        .iter()
+        .any(|part| PRIVATE_PARTS.contains(&part.as_str()))
+}
+
 /// Whether a name is an id's: `id`, `userId`, `user_id`, `ids`.
 fn id_name(name: &str) -> bool {
     let last = name
@@ -529,7 +557,7 @@ pub(crate) fn example(place: Place, name: &str, value: &Value) -> Example {
         Regex::new(r"^[a-z]+/[a-z0-9.+-]{1,40}(; ?charset=[A-Za-z0-9-]{1,20})?$")
             .expect("constant pattern")
     });
-    if private(name) {
+    if private(name) || private_part(name) {
         return Example::Masked;
     }
     if place == Place::Path {
@@ -1119,6 +1147,18 @@ mod tests {
             (Place::Query, "code", Value::from(48213)),
             (Place::Body, "otp", Value::from(4821)),
             (Place::Body, "v", text("4821")),
+            // A short word or number under a name that tells what it is.
+            (Place::Query, "u", text("johndoe")),
+            (Place::Query, "userName", text("johndoe")),
+            (Place::Query, "q", text("cancer")),
+            (Place::Query, "search_term", text("hiv-test")),
+            (Place::Query, "gender", text("female")),
+            (Place::Body, "age", Value::from(34)),
+            (Place::Query, "yob", Value::from(1990)),
+            (Place::Body, "address.zip", Value::from(13494)),
+            (Place::Query, "lat", Value::from(37.566)),
+            (Place::Query, "lng", Value::from(126.97)),
+            (Place::Body, "user.login", text("jd")),
         ];
         for (place, name, value) in cases {
             let shown = example(place, name, &value);
@@ -1158,6 +1198,15 @@ mod tests {
         );
         assert_eq!(shown(Place::Query, "tag", text("a b")), Example::None);
         assert_eq!(shown(Place::Query, "tag", text("1abc")), Example::None);
+        // A private part is a whole part, not a substring.
+        assert_eq!(
+            shown(Place::Query, "template", text("basic")),
+            Example::Text("basic".to_owned())
+        );
+        assert_eq!(
+            shown(Place::Query, "pageSize", Value::from(20)),
+            Example::Text("20".to_owned())
+        );
         assert_eq!(
             shown(Place::Body, "count", Value::from(123456)),
             Example::Shape("number")
@@ -1182,7 +1231,9 @@ mod tests {
             Example::Shape("hex")
         );
         assert_eq!(query("jobId", text("job-abc")), Example::Shape("id"));
-        assert_eq!(query("userId", Value::from(12)), Example::Shape("number"));
+        assert_eq!(query("orderId", Value::from(12)), Example::Shape("number"));
+        // A user's id names the user: masked, not even its shape.
+        assert_eq!(query("userId", Value::from(12)), Example::Masked);
     }
 
     #[test]

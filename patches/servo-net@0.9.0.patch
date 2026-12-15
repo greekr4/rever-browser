@@ -265,7 +265,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  mod websocket_loader;
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/request_interceptor.rs b/request_interceptor.rs
 --- a/request_interceptor.rs	2006-07-24 10:21:28
-+++ b/request_interceptor.rs	2026-12-15 11:46:36
++++ b/request_interceptor.rs	2026-12-15 12:07:33
 @@ -12,6 +12,15 @@
  
  use crate::embedder::NetToEmbedderMsg;
@@ -301,7 +301,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                      response_override.status = HttpStatus::new(
                          webresource_response.status_code,
                          webresource_response.status_message,
-@@ -84,5 +98,113 @@
+@@ -84,5 +98,118 @@
                  WebResourceResponseMsg::DoNotIntercept => break,
              }
          }
@@ -359,6 +359,11 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +#[cfg(feature = "devtools")]
 +impl Drop for HeldAnswer {
 +    fn drop(&mut self) {
++        // A tap that panicked on the request must not panic again here: a second panic
++        // while unwinding aborts the process.
++        if std::thread::panicking() {
++            return;
++        }
 +        crate::tap::emit(crate::tap::NetworkTapEvent::Response {
 +            id: std::mem::take(&mut self.id),
 +            url: self.url.clone(),
