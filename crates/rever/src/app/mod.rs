@@ -2161,6 +2161,17 @@ impl Browser {
                 });
                 settle(5000).await;
                 report_shot(&dir, "report-html-tab.png");
+                // The scan view's agent cards, up to the longest counts a page reaches.
+                let _ = this.update(cx, |this, cx| {
+                    this.scan = Some(crate::scan::ScanRun::ui_shot_agents(
+                        "https://shop.test/",
+                        &[(7, 8), (2, 2), (1, 0), (100, 154), (12, 1)],
+                    ));
+                    this.scan_view_due = true;
+                    cx.notify();
+                });
+                settle(1500).await;
+                report_shot(&dir, "scan-agents.png");
                 let _ = this.update(cx, |_, cx| cx.quit());
             })
             .detach();

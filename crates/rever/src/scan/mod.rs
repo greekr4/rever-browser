@@ -3817,6 +3817,27 @@ impl ScanRun {
         Some(path)
     }
 
+    /// `--ui-shot`: a finished exploring API scan whose agents took `rows` of
+    /// (actions, endpoints), for the scan view's agent cards.
+    pub(crate) fn ui_shot_agents(target: &str, rows: &[(u8, u32)]) -> Self {
+        let mut scan = Self::api_scan(target, None);
+        (scan.explore, scan.links_set, scan.phase) = (true, true, Phase::Done);
+        scan.agent_tabs = rows
+            .iter()
+            .enumerate()
+            .map(|(n, &(actions, endpoints))| AgentTab {
+                number: n as u32 + 1,
+                tab: n + 1,
+                page: format!("{target}page/{}", n + 1),
+                actions,
+                endpoints,
+                fruitless: actions.min(FRUITLESS_ACTIONS),
+                action: Some("click Load more".to_owned()),
+            })
+            .collect();
+        scan
+    }
+
     /// The pages the scan left out of its queue: per parent path, past a full ledger,
     /// per closed page group and other host, and the pages left unfinished.
     pub(crate) fn pages_left_out(&self) -> crate::scan_report::LeftOut {
