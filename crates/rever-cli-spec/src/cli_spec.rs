@@ -940,6 +940,12 @@ const SHAPE_DEPTH: usize = 4;
 /// empty array or object anywhere (`{"success":true}`, `{"items":[],"total":0}`, `{}`).
 /// Only the hash is kept, never a field name.
 pub(crate) fn fold_shape(method: &str, call: &CapturedCall) -> Option<String> {
+    answer_shape(method, call.status, call.response_body.as_deref())
+}
+
+/// [`fold_shape`] of an answer given by its parts: the API Map panel's requests are no
+/// [`CapturedCall`].
+pub fn answer_shape(method: &str, status: Option<u16>, body: Option<&str>) -> Option<String> {
     /// Writes the shape of `value` and returns its typed leaves, or `None` for an
     /// empty array or object.
     fn shape(value: &Value, depth: usize, out: &mut String) -> Option<usize> {
@@ -983,10 +989,10 @@ pub(crate) fn fold_shape(method: &str, call: &CapturedCall) -> Option<String> {
         Some(1)
     }
     let get = method.is_empty() || method.eq_ignore_ascii_case("GET");
-    if !get || !matches!(call.status, Some(200..=299)) {
+    if !get || !matches!(status, Some(200..=299)) {
         return None;
     }
-    let value: Value = serde_json::from_str(js_trim(call.response_body.as_deref()?)).ok()?;
+    let value: Value = serde_json::from_str(js_trim(body?)).ok()?;
     let mut out = String::new();
     if shape(&value, 0, &mut out)? < 2 {
         return None;
@@ -1032,7 +1038,7 @@ fn is_slot(seg: &str) -> bool {
 /// alone](joins_alone) folds beside a slot already there. A row without a shape
 /// ([`fold_shape`]: GET only) never folds. The result depends on the set of rows only,
 /// not on their order.
-pub(crate) fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
+pub fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
     // Each row's candidate families: (group, shape, segment index, path with `*` there),
     // and whether the row holds a slot there already.
     type Family<'a> = ((&'a str, &'a str, usize, String), bool);
