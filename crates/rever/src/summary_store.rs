@@ -22,7 +22,7 @@ use rever_ui_kit::i18n::Lang;
 use serde::{Deserialize, Serialize};
 
 use crate::scan_report::scrub;
-use crate::scan_summary::{Item, Key, Summaries};
+use crate::scan_summary::{Item, Key, Summaries, sentence};
 
 /// The file's name in the app's data folder.
 pub(crate) const FILE: &str = "api-summaries.json";
@@ -95,19 +95,19 @@ impl Store {
             .into_iter()
             .filter(|item| {
                 let (host, method, path) = &item.key;
-                let Some(entry) = stored
+                // The cut and clean-up a model answer gets: the file may be edited by hand.
+                let Some(summary) = stored
                     .get(&(&**host, &**method, &**path))
                     .filter(|entry| entry.line == hash(&item.line))
+                    .map(|entry| Summary {
+                        purpose: sentence(&entry.purpose),
+                        detail: sentence(&entry.detail),
+                    })
+                    .filter(|summary| !summary.purpose.is_empty())
                 else {
                     return true;
                 };
-                reused.insert(
-                    item.key.clone(),
-                    Summary {
-                        purpose: entry.purpose.clone(),
-                        detail: entry.detail.clone(),
-                    },
-                );
+                reused.insert(item.key.clone(), summary);
                 false
             })
             .collect();
@@ -148,6 +148,7 @@ impl Store {
             return Ok(());
         }
         let _lock = Lock::take(&self.path)?;
+        self.sweep();
         let replaced: HashSet<Key> = fresh.iter().map(Entry::key).collect();
         let mut entries = fresh;
         entries.extend(self.read().entries.into_iter().filter(|old| {
@@ -180,14 +181,49 @@ impl Store {
             })
     }
 
-    /// The file, or an empty book when it is missing, too large or not one.
+    /// The file, or an empty book when it is missing, too large or not one. An entry
+    /// that is not one (a field missing or of another type) is skipped alone.
     fn read(&self) -> Book {
-        std::fs::metadata(&self.path)
+        #[derive(Deserialize)]
+        struct Raw {
+            entries: Vec<serde_json::Value>,
+        }
+        let raw = std::fs::metadata(&self.path)
             .ok()
             .filter(|meta| meta.len() <= MAX_BYTES as u64)
             .and_then(|_| std::fs::read(&self.path).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .and_then(|bytes| serde_json::from_slice::<Raw>(&bytes).ok());
+        Book {
+            entries: raw
+                .into_iter()
+                .flat_map(|raw| raw.entries)
+                .filter_map(|entry| serde_json::from_value(entry).ok())
+                .collect(),
+        }
+    }
+
+    /// Remove the temp files of this store that a write which died left behind. Called
+    /// under the lock; a temp file younger than [`LOCK_STALE`] may be another write's.
+    fn sweep(&self) {
+        let (Some(dir), Some(name)) = (
+            self.path.parent(),
+            self.path.file_name().and_then(|name| name.to_str()),
+        ) else {
+            return;
+        };
+        let Ok(list) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let prefix = format!("{name}.");
+        for file in list.flatten() {
+            let ours = file
+                .file_name()
+                .to_str()
+                .is_some_and(|file| file.starts_with(&prefix) && file.ends_with(".tmp"));
+            if ours && stale(file.metadata()) {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
     }
 }
 
@@ -195,6 +231,14 @@ impl Entry {
     fn key(&self) -> Key {
         (self.host.clone(), self.method.clone(), self.path.clone())
     }
+}
+
+/// Whether a file was last written more than [`LOCK_STALE`] ago.
+fn stale(meta: std::io::Result<std::fs::Metadata>) -> bool {
+    meta.and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| SystemTime::now().duration_since(at).ok())
+        .is_some_and(|age| age > LOCK_STALE)
 }
 
 fn code(lang: Lang) -> &'static str {
@@ -215,12 +259,7 @@ impl Lock {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(_) => return Ok(Self(path)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|meta| meta.modified())
-                        .ok()
-                        .and_then(|at| SystemTime::now().duration_since(at).ok())
-                        .is_some_and(|age| age > LOCK_STALE);
-                    if stale {
+                    if stale(std::fs::metadata(&path)) {
                         let _ = std::fs::remove_file(&path);
                         continue;
                     }
@@ -566,5 +605,132 @@ mod tests {
     fn the_hash_is_fnv_1a() {
         assert_eq!(hash(""), "cbf29ce484222325");
         assert_eq!(hash("a"), "af63dc4c8601ec8c");
+    }
+
+    /// Write `entries` as the store's file, by hand.
+    fn write_book(dir: &Path, entries: Value) {
+        let book = serde_json::json!({ "entries": entries });
+        std::fs::write(dir.join(FILE), book.to_string()).unwrap();
+    }
+
+    fn entry_json(path: &str, line: &str, purpose: &str) -> Value {
+        serde_json::json!({
+            "host": HOST, "method": "GET", "path": path, "lang": "en",
+            "line": hash(line), "prompt": "v1", "purpose": purpose,
+            "detail": "Takes nothing.", "made_ms": 5,
+        })
+    }
+
+    #[test]
+    fn the_port_is_part_of_the_key() {
+        let dir = Dir::new("port");
+        let store = Store::new(&dir.0);
+        let one = vec![item("shop.example.test:8080", "/api/cart", "GET /api/cart")];
+        store
+            .save(&one, &said(&one, "Lists"), Lang::En, "v1", 5)
+            .unwrap();
+        let other = vec![item("shop.example.test:8081", "/api/cart", "GET /api/cart")];
+        assert_eq!(store.reuse(other.clone(), Lang::En, "v1").0, other);
+        assert!(store.reuse(one, Lang::En, "v1").0.is_empty());
+    }
+
+    #[test]
+    fn an_entry_with_a_missing_field_is_skipped_and_the_others_are_read() {
+        let dir = Dir::new("missing-field");
+        let mut broken = entry_json("/api/me", "GET /api/me", "Reads the user.");
+        broken.as_object_mut().unwrap().remove("made_ms");
+        write_book(
+            &dir.0,
+            serde_json::json!([
+                broken,
+                entry_json("/api/cart", "GET /api/cart", "Lists it.")
+            ]),
+        );
+        let items = vec![
+            item(HOST, "/api/me", "GET /api/me"),
+            item(HOST, "/api/cart", "GET /api/cart"),
+        ];
+        let (left, reused) = Store::new(&dir.0).reuse(items.clone(), Lang::En, "v1");
+        assert_eq!(left, [items[0].clone()]);
+        assert_eq!(reused[&items[1].key].purpose, "Lists it.");
+    }
+
+    #[test]
+    fn an_extra_field_is_ignored_and_not_written_back() {
+        let dir = Dir::new("extra-field");
+        let mut extra = entry_json("/api/cart", "GET /api/cart", "Lists it.");
+        extra["made_up_extra"] = Value::from("made-up-extra-value");
+        write_book(&dir.0, serde_json::json!([extra]));
+        let store = Store::new(&dir.0);
+        let cart = vec![item(HOST, "/api/cart", "GET /api/cart")];
+        assert!(store.reuse(cart, Lang::En, "v1").0.is_empty());
+        let me = vec![item(HOST, "/api/me", "GET /api/me")];
+        store
+            .save(&me, &said(&me, "Reads"), Lang::En, "v1", 6)
+            .unwrap();
+        let text = std::fs::read_to_string(dir.0.join(FILE)).unwrap();
+        assert!(!text.contains("made_up_extra"), "{text}");
+        assert!(
+            text.contains("/api/cart") && text.contains("/api/me"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_huge_or_hostile_stored_purpose_is_cut_to_one_line() {
+        let dir = Dir::new("hostile");
+        let purpose = format!("Reads\n\u{7}<script>x</script> {}", "a".repeat(5_000));
+        write_book(
+            &dir.0,
+            serde_json::json!([entry_json("/api/cart", "GET /api/cart", &purpose)]),
+        );
+        let items = vec![item(HOST, "/api/cart", "GET /api/cart")];
+        let (_, reused) = Store::new(&dir.0).reuse(items.clone(), Lang::En, "v1");
+        let got = &reused[&items[0].key].purpose;
+        assert_eq!(got.chars().count(), 300);
+        assert!(got.starts_with("Reads <script>x</script> aaa"), "{got}");
+        assert!(!got.chars().any(char::is_control), "{got}");
+    }
+
+    #[test]
+    fn a_stored_purpose_that_is_only_blank_is_not_reused() {
+        let dir = Dir::new("blank");
+        write_book(
+            &dir.0,
+            serde_json::json!([entry_json("/api/cart", "GET /api/cart", " \n ")]),
+        );
+        let items = vec![item(HOST, "/api/cart", "GET /api/cart")];
+        assert_eq!(
+            Store::new(&dir.0).reuse(items.clone(), Lang::En, "v1").0,
+            items
+        );
+    }
+
+    #[test]
+    fn a_save_removes_temp_files_a_crash_left() {
+        let dir = Dir::new("temp-left");
+        let old = dir.0.join(format!("{FILE}.123.ThreadId(4).tmp"));
+        let fresh = dir.0.join(format!("{FILE}.124.ThreadId(5).tmp"));
+        let other = dir.0.join("other.json.1.tmp");
+        for path in [&old, &fresh, &other] {
+            std::fs::write(path, "{").unwrap();
+        }
+        let past = SystemTime::now() - LOCK_STALE - Duration::from_secs(5);
+        for path in [&old, &other] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+        }
+        let store = Store::new(&dir.0);
+        let items = vec![item(HOST, "/api/cart", "GET /api/cart")];
+        store
+            .save(&items, &said(&items, "Lists"), Lang::En, "v1", 5)
+            .unwrap();
+        assert!(!old.exists(), "an old temp file of the store goes");
+        assert!(fresh.exists(), "a temp file of a write still running stays");
+        assert!(other.exists(), "a file of another store stays");
     }
 }

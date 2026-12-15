@@ -109,6 +109,9 @@ pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Ite
 /// the count its closing line gives, how many are of an earlier session and how many
 /// `reused` summaries an earlier scan left ([`crate::summary_store`]).
 pub(crate) fn start_line(items: &[Item], reused: usize) -> String {
+    if items.is_empty() && reused > 0 {
+        return format!("All {reused} summaries are reused from earlier scans");
+    }
     let earlier = items.iter().filter(|item| item.earlier).count();
     let now = items.len() - earlier;
     let mut line = if earlier == 0 {
@@ -454,7 +457,7 @@ pub(crate) fn parse(text: &str, len: usize) -> Result<Vec<(usize, Summary)>, Str
 }
 
 /// Model-written text as one line of at most [`SENTENCE_CHARS`] characters.
-fn sentence(text: &str) -> String {
+pub(crate) fn sentence(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -905,8 +908,7 @@ mod tests {
         );
         assert_eq!(
             start_line(&[], 2),
-            "Summarizing 0 endpoint(s) seen in this scan. 2 summaries are reused from earlier \
-             scans"
+            "All 2 summaries are reused from earlier scans"
         );
     }
 
