@@ -156,9 +156,11 @@ pub enum Decision {
 /// Decides each request as Servo is about to send it: the first matching rule
 /// blocks it, answers it with the rule's body, or holds it for the agent.
 ///
-/// A request that is answered here never reaches the network tap, so `note`
-/// records it: the capture shows what the page tried to send, with the status
-/// it was answered with (none while it is held or when it was blocked). `tab` is
+/// A request that is answered here is never sent, so `note` records it: the capture
+/// shows what the page tried to send. A request answered with a response names its
+/// row in [`held_id`], and the engine then taps its body and its status, in that
+/// order: the Client shelf takes a call in once it has a status, so it reads the
+/// body too. A blocked or held request has no status. `tab` is
 /// the sending tab's request key, or `None` for a request no tab sent (a beacon).
 pub fn on_load(
     state: Arc<InterceptState>,
@@ -201,10 +203,10 @@ pub fn on_load(
             .or_else(|| fence::strict_hold_reason(&url, sender));
         if let Some(reason) = reason {
             fence::record_fence_block(load.request.method.as_str(), &url, reason);
-            noted(Some(204));
+            noted(None);
             let held_back = Decision::Fulfill {
                 status: 204,
-                headers: Vec::new(),
+                headers: held_id(&request_id),
                 body: Vec::new(),
             };
             return answer(load, held_back);
@@ -220,10 +222,10 @@ pub fn on_load(
             && let Some(reason) = ip_guard::block_reason(&url)
         {
             fence::record_fence_block(load.request.method.as_str(), &url, reason);
-            noted(Some(204));
+            noted(None);
             let held_back = Decision::Fulfill {
                 status: 204,
-                headers: Vec::new(),
+                headers: held_id(&request_id),
                 body: Vec::new(),
             };
             return answer(load, held_back);
@@ -239,10 +241,12 @@ pub fn on_load(
                 answer(load, Decision::Fail);
             }
             (Mode::Modify, _, Some(body)) => {
-                noted(Some(200));
+                noted(None);
+                let mut headers = rule.modify_headers.unwrap_or_default();
+                headers.extend(held_id(&request_id));
                 let fulfill = Decision::Fulfill {
                     status: 200,
-                    headers: rule.modify_headers.unwrap_or_default(),
+                    headers,
                     body: body.into_bytes(),
                 };
                 answer(load, fulfill);
@@ -259,6 +263,16 @@ pub fn on_load(
             }
         }
     }
+}
+
+/// The header that names the captured row of a request answered here. The engine
+/// takes it off the answer, reads the request's body and taps it under that id, so a
+/// held write keeps its payload ([`net::request_interceptor::HELD_ID_HEADER`]).
+fn held_id(request_id: &str) -> Vec<(String, String)> {
+    vec![(
+        net::request_interceptor::HELD_ID_HEADER.to_owned(),
+        request_id.to_owned(),
+    )]
 }
 
 /// What the capture records for a request answered here. It names the tab, so an

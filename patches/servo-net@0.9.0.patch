@@ -262,6 +262,120 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  #[cfg(feature = "test-util")]
  pub mod test_util;
  mod websocket_loader;
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/request_interceptor.rs b/request_interceptor.rs
+--- a/request_interceptor.rs	2006-07-24 10:21:28
++++ b/request_interceptor.rs	2026-12-15 10:30:25
+@@ -12,6 +12,15 @@
+ 
+ use crate::embedder::NetToEmbedderMsg;
+ 
++/// rever patch: the response header by which the embedder names the captured request
++/// it answered. The interceptor takes it off the response and hands the request, its
++/// body read from the page, and then the answer to the tap under that name: a request
++/// answered here is never sent, so the tap would not see it otherwise.
++pub const HELD_ID_HEADER: &str = "x-rever-held-id";
++
++/// rever patch: the most of a held request's body the tap is given.
++const HELD_BODY_MAX: usize = 1024 * 1024;
++
+ #[derive(Clone)]
+ pub struct RequestInterceptor {
+     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+@@ -49,6 +58,7 @@
+ 
+         // TODO: use done_chan and run in CoreResourceThreadPool.
+         let mut accumulated_body = Vec::new();
++        let mut held_id = None;
+         while let Some(message) = receiver.recv().await {
+             match message {
+                 WebResourceResponseMsg::Start(webresource_response) => {
+@@ -56,6 +66,10 @@
+                     let mut response_override =
+                         Response::new(webresource_response.url.into(), timing);
+                     response_override.headers = webresource_response.headers;
++                    held_id = response_override
++                        .headers
++                        .remove(HELD_ID_HEADER)
++                        .and_then(|value| value.to_str().ok().map(str::to_owned));
+                     response_override.status = HttpStatus::new(
+                         webresource_response.status_code,
+                         webresource_response.status_message,
+@@ -84,5 +98,75 @@
+                 WebResourceResponseMsg::DoNotIntercept => break,
+             }
+         }
++        // The request, its body included, then its answer: the embedder counts a call once
++        // it has an answer, so the body is there by then.
++        #[cfg(feature = "devtools")]
++        if let Some(id) = held_id.filter(|_| crate::tap::active()) {
++            let body = match request.body.as_ref().filter(|body| !body.source_is_null()) {
++                Some(body) => held_body(body.clone_stream()).await,
++                None => Vec::new(),
++            };
++            crate::tap::emit(crate::tap::NetworkTapEvent::Request {
++                id: id.clone(),
++                url: request.url(),
++                method: request.method.clone(),
++                headers: request.headers.clone(),
++                body,
++                destination: format!("{:?}", request.destination),
++                webview_id: request.target_webview_id.map(|id| {
++                    use std::hash::{Hash, Hasher};
++                    let mut hasher = std::hash::DefaultHasher::new();
++                    id.hash(&mut hasher);
++                    hasher.finish()
++                }),
++            });
++            if let Some(answer) = response.as_ref() {
++                crate::tap::emit(crate::tap::NetworkTapEvent::Response {
++                    id,
++                    url: request.url(),
++                    status: answer.status.raw_code(),
++                    headers: answer.headers.clone(),
++                    body: Vec::new(),
++                });
++            }
++        }
+     }
++}
++
++/// rever patch: the body of a request that was answered here, read from the page as a
++/// send would read it, up to [`HELD_BODY_MAX`]. Empty when the page does not answer
++/// within a few seconds or the stream is gone.
++#[cfg(feature = "devtools")]
++async fn held_body(
++    stream: std::sync::Arc<
++        parking_lot::Mutex<Option<ipc_channel::ipc::IpcSender<net_traits::request::BodyChunkRequest>>>,
++    >,
++) -> Vec<u8> {
++    use net_traits::request::{BodyChunkRequest, BodyChunkResponse};
++    let read = move || -> Option<Vec<u8>> {
++        let (chan, port) = ipc_channel::ipc::channel().ok()?;
++        let ask = |message: BodyChunkRequest| stream.lock().as_ref()?.send(message).ok();
++        ask(BodyChunkRequest::Connect(chan))?;
++        ask(BodyChunkRequest::Chunk)?;
++        let mut bytes = Vec::new();
++        loop {
++            match port.try_recv_timeout(std::time::Duration::from_secs(3)).ok()? {
++                BodyChunkResponse::Chunk(chunk) => {
++                    bytes.extend_from_slice(&chunk);
++                    if bytes.len() >= HELD_BODY_MAX {
++                        bytes.truncate(HELD_BODY_MAX);
++                        return Some(bytes);
++                    }
++                    ask(BodyChunkRequest::Chunk)?;
++                },
++                BodyChunkResponse::Done => return Some(bytes),
++                BodyChunkResponse::Error => return None,
++            }
++        }
++    };
++    tokio::task::spawn_blocking(read)
++        .await
++        .ok()
++        .flatten()
++        .unwrap_or_default()
+ }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/tap.rs b/tap.rs
 --- a/tap.rs	1970-01-01 09:00:00
 +++ b/tap.rs	2026-12-11 10:32:11

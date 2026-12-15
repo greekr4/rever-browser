@@ -1471,6 +1471,28 @@ mod tests {
     fn a_beacon_and_a_custom_method_are_held_under_the_strict_fence(page: &mut Headless) {
         use rever_scope::fence;
         let _serial = crate::intercept::fence_serial();
+        // What the engine taps: a held write's body arrives under its captured id.
+        // Each tapped request as its id and body, and each answer as its id and status.
+        static TAPPED: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
+        static ANSWERED: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
+        net::tap::set_network_tap(|event| match event {
+            net::tap::NetworkTapEvent::Request { id, body, .. } => {
+                TAPPED.lock().unwrap().push((id, body));
+            }
+            net::tap::NetworkTapEvent::Response { id, status, .. } => {
+                // The body was tapped first: a call is taken in once it has a status.
+                let first = TAPPED
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(tapped, _)| *tapped == id);
+                ANSWERED
+                    .lock()
+                    .unwrap()
+                    .push((id, if first { status } else { 0 }));
+            }
+            _ => {}
+        });
         let notes = Rc::new(RefCell::new(Vec::new()));
         let noted = notes.clone();
         page.engine.on_resource_load(crate::intercept::on_load(
@@ -1485,6 +1507,9 @@ mod tests {
             <input name=a value=1></form><script>\
             navigator.sendBeacon('http://fence.test/beacon', 'x');\
             fetch('http://fence.test/merge', { method: 'MERGE' }).catch(function () {});\
+            fetch('http://fence.test/save', { method: 'POST', headers: { 'content-type': \
+            'application/json' }, body: JSON.stringify({ user: { name: 'made-up' }, items: \
+            [{ id: 7 }] }) }).catch(function () {});\
             new WebSocket('ws://fence.test/socket');\
             document.getElementById('f').submit();</script>",
         );
@@ -1493,6 +1518,7 @@ mod tests {
         let wanted = [
             ("http://fence.test/beacon", fence::FenceReason::Mutation),
             ("http://fence.test/merge", fence::FenceReason::Mutation),
+            ("http://fence.test/save", fence::FenceReason::Mutation),
             ("http://fence.test/form", fence::FenceReason::Mutation),
             ("http://fence.test/socket", fence::FenceReason::WebSocket),
         ];
@@ -1505,6 +1531,30 @@ mod tests {
             })
         };
         let all_held = page.spin(held);
+        let save_id = || {
+            notes
+                .borrow()
+                .iter()
+                .find(|patch| patch.url.as_deref() == Some("http://fence.test/save"))
+                .map(|patch| patch.request_id.clone())
+        };
+        let tapped_body = |id: &str| {
+            TAPPED
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(tapped, _)| tapped == id)
+                .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
+        };
+        let answered = |id: &str| {
+            ANSWERED
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(answered, _)| answered == id)
+                .map(|(_, status)| *status)
+        };
+        let body_tapped = page.spin(|_| save_id().is_some_and(|id| answered(&id).is_some()));
         let blocks = fence::get_fence_blocks();
         fence::release_strict_fence();
         page.engine.on_resource_load(|_, _| {});
@@ -1515,6 +1565,12 @@ mod tests {
             .find(|patch| patch.url.as_deref() == Some("http://fence.test/beacon"))
             .map(|patch| patch.tab_id);
         assert_eq!(beacon_tab, Some(None), "the beacon is no tab's request");
+        // The held write keeps its payload, under the id its captured row has.
+        assert!(body_tapped, "the held write's body never reached the tap");
+        let id = save_id().unwrap();
+        let body = tapped_body(&id).unwrap();
+        assert_eq!(body, r#"{"user":{"name":"made-up"},"items":[{"id":7}]}"#);
+        assert_eq!(answered(&id), Some(204), "the 204 came before the body");
     }
 
     fn cursor_none_is_reported(page: &mut Headless) {
