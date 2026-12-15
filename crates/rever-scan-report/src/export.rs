@@ -50,28 +50,50 @@ pub(crate) fn effect_counts(endpoints: &[EndpointRow]) -> (usize, usize) {
         })
 }
 
-/// The two sections. CLI export comes first.
+/// The two sections. CLI export comes first. Each host is exported on its own, so
+/// each has its own table, script and tool names, in the order of the rows.
 pub(crate) fn sections(out: &mut String, input: &ReportInput) {
     let joined: Vec<(&EndpointRow, &ShelfEndpoint)> = input
         .endpoints
         .iter()
         .filter_map(|ep| Some((ep, ep.shelf.as_ref()?)))
         .collect();
-    // A tool name depends on every command before it. The whole list is passed.
-    let tools = tool_names(joined.iter().map(|(_, shelf)| &shelf.command));
-    let rows: Vec<Row<'_>> = joined
-        .into_iter()
-        .zip(tools)
-        .map(|((endpoint, shelf), tool)| Row {
-            endpoint,
-            shelf,
-            tool,
+    let mut hosts: Vec<&str> = Vec::new();
+    for (endpoint, _) in &joined {
+        if !hosts.contains(&endpoint.host.as_str()) {
+            hosts.push(&endpoint.host);
+        }
+    }
+    let groups: Vec<Vec<Row<'_>>> = hosts
+        .iter()
+        .map(|host| {
+            let mine: Vec<&(&EndpointRow, &ShelfEndpoint)> = joined
+                .iter()
+                .filter(|(endpoint, _)| endpoint.host == *host)
+                .collect();
+            // A tool name depends on every command before it in its bundle.
+            let tools = tool_names(mine.iter().map(|(_, shelf)| &shelf.command));
+            mine.into_iter()
+                .zip(tools)
+                .map(|(&(endpoint, shelf), tool)| Row {
+                    endpoint,
+                    shelf,
+                    tool,
+                })
+                .collect()
         })
         .collect();
     // A bundle lets write commands run only when it says so.
     let writes = input.mcp.as_ref().is_some_and(|info| info.writes);
-    cli(out, &rows, writes);
-    mcp(out, input, &rows, writes);
+    cli(out, &groups, writes);
+    mcp(out, input, &groups, writes);
+}
+
+/// The heading of a host's part of a section, when the report has more than one host.
+fn host_heading(out: &mut String, groups: &[Vec<Row<'_>>], rows: &[Row<'_>]) {
+    if let (true, Some(first)) = (groups.len() > 1, rows.first()) {
+        out.push_str(&format!("<h3>{}</h3>\n", esc(&first.endpoint.host)));
+    }
 }
 
 /// One endpoint that has a command: a row of both tables.
@@ -82,14 +104,14 @@ struct Row<'a> {
     tool: String,
 }
 
-fn cli(out: &mut String, rows: &[Row<'_>], writes: bool) {
+fn cli(out: &mut String, groups: &[Vec<Row<'_>>], writes: bool) {
     out.push_str(
         "<section id=\"cli\">\n<h2>CLI export</h2>\n<p class=\"note\">Each command is one \
          curl line. BASE is the site origin and the flags are placeholders. Captured secrets \
          and cookie values are not in the script. Save the files from the Scan dialog with \
          Export CLI.</p>\n",
     );
-    let Some(first) = rows.first() else {
+    let Some(first) = groups.first().and_then(|rows| rows.first()) else {
         out.push_str(&format!(
             "<p class=\"note\">{NO_COMMANDS}</p>\n</section>\n"
         ));
@@ -108,6 +130,15 @@ fn cli(out: &mut String, rows: &[Row<'_>], writes: bool) {
          </div>\n",
         esc(&first.shelf.command.name),
     ));
+    for rows in groups {
+        host_heading(out, groups, rows);
+        cli_host(out, rows, writes);
+    }
+    out.push_str("</section>\n");
+}
+
+/// One host's table and script of the CLI export section.
+fn cli_host(out: &mut String, rows: &[Row<'_>], writes: bool) {
     out.push_str(
         "<table class=\"list\">\n<thead><tr><th>Command</th><th>Request</th><th>Flags</th>\
          <th>Session headers</th><th>Effect</th></tr></thead>\n<tbody>\n",
@@ -139,12 +170,13 @@ fn cli(out: &mut String, rows: &[Row<'_>], writes: bool) {
         writes,
     };
     out.push_str(&format!(
-        "<pre class=\"script\">{}</pre>\n</section>\n",
+        "<pre class=\"script\">{}</pre>\n",
         esc(&export_curl(&data))
     ));
 }
 
-fn mcp(out: &mut String, input: &ReportInput, rows: &[Row<'_>], writes: bool) {
+fn mcp(out: &mut String, input: &ReportInput, groups: &[Vec<Row<'_>>], writes: bool) {
+    let rows: usize = groups.iter().map(Vec::len).sum();
     let (reads, write_tools) = effect_counts(&input.endpoints);
     out.push_str(
         "<section id=\"mcp\">\n<h2>MCP export</h2>\n<p class=\"note\">One tool per endpoint. \
@@ -152,7 +184,7 @@ fn mcp(out: &mut String, input: &ReportInput, rows: &[Row<'_>], writes: bool) {
          and sends each call to the site. Reads answer at once. Writes stay off until you \
          turn them on.</p>\n",
     );
-    if rows.is_empty() {
+    if rows == 0 {
         out.push_str(&format!(
             "<p class=\"note\">{NO_COMMANDS}</p>\n</section>\n"
         ));
@@ -162,12 +194,11 @@ fn mcp(out: &mut String, input: &ReportInput, rows: &[Row<'_>], writes: bool) {
         Some(info) => {
             // The server serves the most called endpoints only. A big site has fewer
             // tools than endpoints.
-            if info.tools < rows.len() {
+            if info.tools < rows {
                 out.push_str(&format!(
                     "<p class=\"note\">{} of these {} endpoints are served as tools: the ones \
                      with the most calls. The rest stay in api.json.</p>\n",
-                    info.tools,
-                    rows.len(),
+                    info.tools, rows,
                 ));
             }
             out.push_str(&format!(
@@ -180,22 +211,26 @@ fn mcp(out: &mut String, input: &ReportInput, rows: &[Row<'_>], writes: bool) {
              attaches the server to a client.</p>\n",
         ),
     }
-    out.push_str(
-        "<table class=\"list\">\n<thead><tr><th>Tool</th><th>Request</th><th>Effect</th>\
-         <th>Description the agent reads</th><th>Inputs</th></tr></thead>\n<tbody>\n",
-    );
-    for row in rows {
-        let command = &row.shelf.command;
-        out.push_str(&format!(
-            "<tr><td class=\"m\">{}</td>{}<td>{}</td><td>{}</td><td>{}</td></tr>\n",
-            esc_seams(&row.tool),
-            request(command),
-            command.effect,
-            esc(&describe(row, writes)),
-            chips(flag_chips(command)),
-        ));
+    for rows in groups {
+        host_heading(out, groups, rows);
+        out.push_str(
+            "<table class=\"list\">\n<thead><tr><th>Tool</th><th>Request</th><th>Effect</th>\
+             <th>Description the agent reads</th><th>Inputs</th></tr></thead>\n<tbody>\n",
+        );
+        for row in rows {
+            let command = &row.shelf.command;
+            out.push_str(&format!(
+                "<tr><td class=\"m\">{}</td>{}<td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                esc_seams(&row.tool),
+                request(command),
+                command.effect,
+                esc(&describe(row, writes)),
+                chips(flag_chips(command)),
+            ));
+        }
+        out.push_str("</tbody>\n</table>\n");
     }
-    out.push_str("</tbody>\n</table>\n<div class=\"rules\">\n");
+    out.push_str("<div class=\"rules\">\n");
     if reads > 0 {
         out.push_str(&format!(
             "<p><b>Reads</b> {reads} {} answer at once.</p>\n",

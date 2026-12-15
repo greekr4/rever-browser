@@ -15,24 +15,64 @@ pub enum Lang {
 /// Strings the Rust app added: the Electron dictionaries (`locales.rs`) never had them.
 const PORT_STRINGS: &[(&str, &str, &str)] = &[
     (
+        "apiScan.export.unsignedMany",
+        "Your sign-in was left out for {n} hosts that are not the scan target's site.",
+        "스캔 대상과 다른 사이트인 호스트 {n}곳에는 로그인 정보를 넣지 않았습니다.",
+    ),
+    (
+        "apiScan.export.unsignedOne",
+        "Your sign-in was left out for {host}: it is not the scan target's site.",
+        "{host}에는 로그인 정보를 넣지 않았습니다. 스캔 대상과 다른 사이트입니다.",
+    ),
+    (
         "apiScan.map.called",
         "{n} endpoint(s) called during the scan.",
         "스캔 중에 엔드포인트 {n}개를 호출했습니다.",
     ),
     (
+        "apiScan.map.calledAsApi",
+        "Another site. The scanned pages called it as an API.",
+        "다른 사이트입니다. 스캔한 페이지가 이 호스트를 API로 호출했습니다.",
+    ),
+    (
+        "apiScan.map.count",
+        "{n} endpoint(s) on {hosts} host(s).",
+        "호스트 {hosts}곳에서 엔드포인트 {n}개를 찾았습니다.",
+    ),
+    (
         "apiScan.map.earlier",
-        "## Seen in an earlier session",
-        "## 이전 세션에서 본 엔드포인트",
+        "### Seen in an earlier session",
+        "### 이전 세션에서 본 엔드포인트",
     ),
     (
         "apiScan.map.hidden",
-        "{n} framework file(s) of this site are hidden. Turn off Hide static in the API Map to list them in the next report.",
-        "이 사이트의 프레임워크 파일 {n}개를 숨겼습니다. 다음 보고서에 넣으려면 API Map에서 정적 숨기기를 끄세요.",
+        "{n} framework file(s) are left out of this map.",
+        "프레임워크 파일 {n}개는 이 지도에서 뺐습니다.",
+    ),
+    (
+        "apiScan.map.hostCount",
+        "{n} endpoint(s)",
+        "엔드포인트 {n}개",
     ),
     (
         "apiScan.map.lastStatus",
         "last status {n}",
         "마지막 상태 {n}",
+    ),
+    (
+        "apiScan.map.leftOutLedger",
+        "{n} page(s) were left out: the page ledger was full.",
+        "페이지 장부가 가득 차서 페이지 {n}개를 넣지 않았습니다.",
+    ),
+    (
+        "apiScan.map.leftOutParent",
+        "{n} page(s) under {parent} were left out.",
+        "{parent} 아래 페이지 {n}개를 넣지 않았습니다.",
+    ),
+    (
+        "apiScan.map.noCommand",
+        "{n} endpoint(s) the scan saw on {host} have no command in this map or the export. The Client shelf keeps the newest {max} of a host.",
+        "스캔이 {host}에서 본 엔드포인트 {n}개는 이 지도와 export에 명령이 없습니다. Client 보관함은 호스트마다 최근 {max}개만 둡니다.",
     ),
     ("apiScan.map.noStatus", "no status", "상태 없음"),
     (
@@ -51,6 +91,21 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "엔드포인트 {n}개입니다. 이번 스캔은 이 엔드포인트를 호출하지 않았습니다.",
     ),
     (
+        "apiScan.map.onlyHidden",
+        "# API map\n\nThe scan saw only framework files. They are hidden.\n",
+        "# API 지도\n\n스캔이 본 것은 프레임워크 파일뿐이며 숨겼습니다.\n",
+    ),
+    (
+        "apiScan.map.others",
+        "## Other hosts\n\nThe pages also called these hosts. They are not mapped:",
+        "## 다른 호스트\n\n페이지가 이 호스트도 호출했습니다. 지도에는 넣지 않았습니다:",
+    ),
+    (
+        "apiScan.map.sameSite",
+        "Same site as the scan target.",
+        "스캔 대상과 같은 사이트입니다.",
+    ),
+    (
         "apiScan.map.summarized",
         "{n} of the {total} endpoint(s) of {host} summarized. A summary is what the model read from the path and the field names: an inference, not a fact read from the site.",
         "{host}의 엔드포인트 {total}개 중 {n}개를 요약했습니다. 요약은 모델이 경로와 필드 이름을 읽고 추론한 것이며 사이트에서 읽은 사실이 아닙니다.",
@@ -59,6 +114,11 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "apiScan.map.title",
         "# API map of {host}",
         "# {host} API 지도",
+    ),
+    (
+        "apiScan.report.frameworkFiles",
+        "Framework files ({n})",
+        "프레임워크 파일 ({n}개)",
     ),
     (
         "apimap.hiddenStatic",
