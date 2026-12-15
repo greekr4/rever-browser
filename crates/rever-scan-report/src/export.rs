@@ -30,7 +30,7 @@ pub(crate) const CSS: &str = r#"
 .export span { color:var(--dim); font-size:12.5px; }
 table.list { width:100%; border-collapse:collapse; font-size:12.5px; margin:0 0 14px; }
 table.list th { text-align:left; color:var(--dim); font-weight:600; padding:6px 10px; border-bottom:1px solid var(--line); }
-table.list td { padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+table.list td { padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:baseline; }
 table.list td.m { font-family:Menlo, Consolas, "Liberation Mono", monospace; font-size:12px; min-width:11rem; overflow-wrap:anywhere; }
 pre.script { background:var(--soft); border:1px solid var(--line); border-radius:8px; padding:10px 12px; overflow-x:auto; margin:0 0 14px; white-space:pre; font:12px/1.55 Menlo, Consolas, "Liberation Mono", monospace; }
 .rules { border:1px solid var(--line); border-left:4px solid var(--info); border-radius:6px; padding:8px 14px; }
