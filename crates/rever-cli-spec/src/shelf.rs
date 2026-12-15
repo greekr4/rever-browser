@@ -1,5 +1,5 @@
 //! The Client shelf: per origin, the API a site was seen to call and the requests the
-//! user saved for it. The structure comes from [`compile_cli`], so the shelf groups
+//! user saved for it. The structure comes from [`compile_cli`](crate::cli_spec::compile_cli), so the shelf groups
 //! captured calls exactly as a site CLI does (method, origin and path template).
 //! Pure data: no GPUI and no file IO.
 
@@ -11,8 +11,7 @@ use url::{Url, form_urlencoded};
 
 use crate::cli_spec::{
     CapturedCall, CliBody, CliCommand, CliEffect, CliParam, CliParamKind, CompileOptions, Record,
-    compile_cli, fold_shape, fold_values, path_params, slugify, static_asset, stored_effect,
-    template_of,
+    compile_shaped, fold_values, path_params, slugify, static_asset, stored_effect, template_of,
 };
 
 pub const SHELF_VERSION: u32 = 1;
@@ -61,7 +60,7 @@ pub struct ShelfEndpoint {
     pub last_status: u16,
     /// Epoch milliseconds.
     pub last_seen: u64,
-    /// A hash of the shape of its newest JSON answer ([`fold_shape`], never a field
+    /// A hash of the shape of its newest JSON answer ([`fold_shape`](crate::cli_spec::fold_shape), never a field
     /// name): value siblings of one shape fold into one endpoint ([`fold_values`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<String>,
@@ -284,7 +283,7 @@ impl ShelfSite {
         &mut self,
         mut command: CliCommand,
         status: &HashMap<&str, u16>,
-        shapes: &HashMap<&str, String>,
+        shapes: &HashMap<String, String>,
         now: u64,
     ) {
         let shape = command
@@ -579,10 +578,6 @@ impl Shelf {
             .iter()
             .filter_map(|call| Some((call.request_id.as_str(), call.status?)))
             .collect();
-        let shapes: HashMap<&str, String> = calls
-            .iter()
-            .filter_map(|call| Some((call.request_id.as_str(), fold_shape(&call.method, call)?)))
-            .collect();
         let mut origins: Vec<String> = Vec::new();
         for origin in calls.iter().filter_map(|call| http_origin(&call.url)) {
             if !origins.contains(&origin) {
@@ -598,7 +593,8 @@ impl Shelf {
                 limit: Some(COMPILE_LIMIT),
                 ..CompileOptions::default()
             };
-            let Ok(data) = compile_cli(calls, &options) else {
+            // The compiler gives each call's shape, so no answer is parsed twice.
+            let Ok((data, shapes)) = compile_shaped(calls, &options) else {
                 continue;
             };
             if data.commands.is_empty() {
@@ -702,6 +698,26 @@ mod tests {
             paths(shelf.site("https://t.test").unwrap()),
             ["GET /v1/tools/{id0}/run"]
         );
+    }
+
+    #[test]
+    fn a_body_over_the_cap_gives_the_shelf_no_shape_and_no_fold() {
+        let big = format!(
+            r#"{{"tool":"a","pad":"{}"}}"#,
+            "x".repeat(crate::cli_spec::SHAPE_BODY_CAP)
+        );
+        let mut shelf = Shelf::default();
+        let calls: Vec<CapturedCall> = ["tool01", "tool02", "tool15"]
+            .iter()
+            .map(|name| CapturedCall {
+                response_body: Some(big.clone()),
+                ..answered(name, &format!("https://t.test/v1/tools/{name}/run"))
+            })
+            .collect();
+        shelf.ingest(&calls, 1);
+        let site = shelf.site("https://t.test").unwrap();
+        assert_eq!(paths(site).len(), 3);
+        assert!(site.endpoints.iter().all(|e| e.shape.is_none()));
     }
 
     #[test]

@@ -1111,7 +1111,20 @@ fn ui_shot_apimap_requests() -> Vec<RequestPatch> {
         status: Some(200),
         ..RequestPatch::default()
     };
+    // Three value siblings of one answer shape: the map folds them into one row.
+    let tool = |id: &str, name: &str| RequestPatch {
+        mime_type: Some("application/json".to_owned()),
+        response_body: Some(r#"{"tool":"a","result":{"ok":true}}"#.to_owned()),
+        ..fetch(
+            id,
+            "GET",
+            &format!("https://api.shop.test/v1/tools/{name}/run"),
+        )
+    };
     vec![
+        tool("amt1", "tool01"),
+        tool("amt2", "tool02"),
+        tool("amt3", "tool15"),
         fetch("am1", "GET", "https://api.shop.test/v1/products"),
         fetch("am2", "GET", "https://api.shop.test/v1/products/42"),
         fetch("am3", "POST", "https://api.shop.test/v1/cart"),

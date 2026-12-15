@@ -7167,6 +7167,7 @@ version = "0.0.0"
 dependencies = [
  "gpui",
  "rever-analysis",
+ "rever-cli-spec",
  "rever-core",
  "rever-ui-kit",
 ]

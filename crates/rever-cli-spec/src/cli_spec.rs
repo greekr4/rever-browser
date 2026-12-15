@@ -6,7 +6,7 @@
 //! The fork greekr4/Hycli matched that upstream at the time of the port.
 //! Values, cookies, and machine paths are not stored.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -932,6 +932,9 @@ const VALUE_SIBLINGS: usize = 3;
 const LONG_VALUE: usize = 24;
 /// The levels of an answer its shape goes into.
 const SHAPE_DEPTH: usize = 4;
+/// The largest answer [`answer_shape`] parses: the rule needs field names only, and a
+/// bigger body has no shape and never folds.
+pub const SHAPE_BODY_CAP: usize = 256 * 1024;
 
 /// What value siblings compare ([`fold_values`]): a short hash (FNV-1a 64, 16 hex) of
 /// the shape of a GET's 2xx JSON answer, its field names and types with keys sorted
@@ -940,6 +943,12 @@ const SHAPE_DEPTH: usize = 4;
 /// empty array or object anywhere (`{"success":true}`, `{"items":[],"total":0}`, `{}`).
 /// Only the hash is kept, never a field name.
 pub(crate) fn fold_shape(method: &str, call: &CapturedCall) -> Option<String> {
+    answer_shape(method, call.status, call.response_body.as_deref())
+}
+
+/// [`fold_shape`] of an answer given by its parts: the API Map panel's requests are no
+/// [`CapturedCall`].
+pub fn answer_shape(method: &str, status: Option<u16>, body: Option<&str>) -> Option<String> {
     /// Writes the shape of `value` and returns its typed leaves, or `None` for an
     /// empty array or object.
     fn shape(value: &Value, depth: usize, out: &mut String) -> Option<usize> {
@@ -983,10 +992,11 @@ pub(crate) fn fold_shape(method: &str, call: &CapturedCall) -> Option<String> {
         Some(1)
     }
     let get = method.is_empty() || method.eq_ignore_ascii_case("GET");
-    if !get || !matches!(call.status, Some(200..=299)) {
+    if !get || !matches!(status, Some(200..=299)) {
         return None;
     }
-    let value: Value = serde_json::from_str(js_trim(call.response_body.as_deref()?)).ok()?;
+    let body = body.filter(|body| body.len() <= SHAPE_BODY_CAP)?;
+    let value: Value = serde_json::from_str(js_trim(body)).ok()?;
     let mut out = String::new();
     if shape(&value, 0, &mut out)? < 2 {
         return None;
@@ -1032,7 +1042,7 @@ fn is_slot(seg: &str) -> bool {
 /// alone](joins_alone) folds beside a slot already there. A row without a shape
 /// ([`fold_shape`]: GET only) never folds. The result depends on the set of rows only,
 /// not on their order.
-pub(crate) fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
+pub fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
     // Each row's candidate families: (group, shape, segment index, path with `*` there),
     // and whether the row holds a slot there already.
     type Family<'a> = ((&'a str, &'a str, usize, String), bool);
@@ -1441,6 +1451,15 @@ pub(crate) fn path_params(template: &str) -> Record<CliParam> {
 /// Err is the message of the error the TypeScript throws: `baseUrl`, or the
 /// origin the site name would come from, is not a URL.
 pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliData, String> {
+    compile_shaped(calls, opts).map(|(data, _)| data)
+}
+
+/// [`compile_cli`], and the shape ([`fold_shape`]) of each compiled call that has one, by
+/// request id: each answer is parsed for it once, and the shelf takes it from here.
+pub(crate) fn compile_shaped(
+    calls: &[CapturedCall],
+    opts: &CompileOptions,
+) -> Result<(CliData, HashMap<String, String>), String> {
     const INVALID_URL: &str = "Invalid URL";
     let limit = limit_of(opts.limit);
     let origin_filter = match non_empty(&opts.base_url) {
@@ -1491,12 +1510,14 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
         let template = templify(if path.is_empty() { "/" } else { &path }, &origin, &members);
         kept.push((index, call, url, origin, path, method, template));
     }
+    let mut by_id: HashMap<String, String> = HashMap::new();
     let folded = {
         // The newest shape of each method, origin and template.
         let mut shapes: IndexMap<(&str, &str, &str), Option<String>> = IndexMap::new();
         for (_, call, _, origin, _, method, template) in &kept {
             let shape = shapes.entry((method, origin, template)).or_default();
             if let Some(newer) = fold_shape(method, call) {
+                by_id.insert(call.request_id.clone(), newer.clone());
                 *shape = Some(newer);
             }
         }
@@ -1636,13 +1657,14 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
         });
     }
 
-    Ok(CliData {
+    let data = CliData {
         title: non_empty(&opts.title).unwrap_or(&site).to_owned(),
         site,
         base_url: base,
         commands,
         writes: false,
-    })
+    };
+    Ok((data, by_id))
 }
 
 pub(crate) fn json_fields(command: &CliCommand) -> Option<&Record<CliParam>> {
@@ -4011,6 +4033,23 @@ mod tests {
         assert_eq!(compiled_paths(&reversed), expected);
         reversed.rotate_left(2);
         assert_eq!(compiled_paths(&reversed), expected);
+    }
+
+    #[test]
+    fn a_body_over_the_cap_has_no_shape_and_never_folds() {
+        let big = format!(r#"{{"tool":"a","pad":"{}"}}"#, "x".repeat(SHAPE_BODY_CAP));
+        assert!(answer_shape("GET", Some(200), Some(&big)).is_none());
+        let urls = ["tool01", "tool02", "tool15"]
+            .map(|name| format!("https://t.test/v1/tools/{name}/run"));
+        let calls: Vec<_> = urls.iter().map(|url| tool_call(url, url, &big)).collect();
+        let (data, shapes) = compile_shaped(&calls, &CompileOptions::default()).unwrap();
+        assert_eq!(data.commands.len(), 3);
+        assert!(shapes.is_empty());
+        // Under the cap the same answers give one shape each.
+        let calls: Vec<_> = urls.iter().map(|url| tool_call(url, url, RUN)).collect();
+        let (data, shapes) = compile_shaped(&calls, &CompileOptions::default()).unwrap();
+        assert_eq!(data.commands.len(), 1);
+        assert_eq!(shapes.len(), 3);
     }
 
     #[test]

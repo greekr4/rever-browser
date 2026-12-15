@@ -11,6 +11,8 @@ rever-ui-kit = { path = "../rever-ui-kit" }
 rever-core = { path = "../rever-core" }
 # Groups captured XHR/Fetch requests into endpoints by method, origin and path template.
 rever-analysis = { path = "../rever-analysis" }
+# The value-sibling rule the Client shelf and the scan report fold endpoints by.
+rever-cli-spec = { path = "../rever-cli-spec" }
 
 [dev-dependencies]
 # TestAppContext: clicks and hover are tested against a real window tree.
