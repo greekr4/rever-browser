@@ -177,7 +177,8 @@ pub(crate) enum Why {
     /// A host of the scan target's site ([`same_site`]): the only hosts whose export
     /// carries the user's sign-in.
     SameSite,
-    /// A host of another domain the pages called as an API ([`called_as_api`]).
+    /// A host of another domain whose calls carried the site's own credential
+    /// ([`SiteCalls::carries_site_key`]): the site's API on a host of its own.
     CalledAsApi,
 }
 
@@ -201,60 +202,244 @@ pub(crate) struct ApiHosts {
     pub(crate) others: Vec<(String, usize)>,
 }
 
-/// The hosts of an API scan of `target`. A shelf site (`shelf` as [`api_shelf`] reads
-/// it) gets a section when it is of the target's site ([`same_site`]) or the pages called
-/// it as an API ([`called_as_api`], read from `captured`). Every other host the shelf or
-/// the map (`seen`) holds is listed by name. A host name alone never decides.
+/// The hosts of an API scan of `target`, only those the pages of the target's site
+/// called (`calls`). A shelf site (`shelf` as [`api_shelf`] reads it) of the target's
+/// site gets a section. A host of another domain gets one only when its calls carried
+/// the site's own credential ([`SiteCalls::carries_site_key`]) and then with only the
+/// endpoints the pages called. Every other host the pages called is listed by name. A
+/// host the pages never called (the user's other browsing, which the shelf and the
+/// capture hold too) is not in it at all.
 pub(crate) fn api_hosts(
     shelf: &[ShelfSite],
     seen: &[ApiEndpoint],
-    captured: &[StoredRequest],
+    calls: &SiteCalls,
     target: &str,
 ) -> ApiHosts {
     let used: Vec<&ShelfSite> = shelf.iter().filter(|s| !s.endpoints.is_empty()).collect();
     let mut hosts = ApiHosts::default();
+    let unjoined = |site: &ShelfSite, ep: &ApiEndpoint| {
+        ep.origin == site.base_url && joined(std::slice::from_ref(site), ep).is_none()
+    };
     for site in &used {
-        let why = if same_site(target, &site.base_url) {
-            Some(Why::SameSite)
-        } else if called_as_api(site, captured) {
-            Some(Why::CalledAsApi)
-        } else {
-            None
-        };
-        let uncommanded = seen
-            .iter()
-            .filter(|ep| {
-                ep.origin == site.base_url && joined(std::slice::from_ref(*site), ep).is_none()
-            })
-            .count();
-        match why {
-            Some(why) => hosts.full.push(ApiHost {
+        if same_site(target, &site.base_url) {
+            hosts.full.push(ApiHost {
                 site: (*site).clone(),
-                why,
+                why: Why::SameSite,
+                uncommanded: seen.iter().filter(|ep| unjoined(site, ep)).count(),
+            });
+            continue;
+        }
+        if !calls.origin_called(&site.base_url) {
+            continue;
+        }
+        let site = ShelfSite {
+            endpoints: site
+                .endpoints
+                .iter()
+                .filter(|e| calls.shelf_called(&site.base_url, e))
+                .cloned()
+                .collect(),
+            ..(*site).clone()
+        };
+        if site.endpoints.is_empty() {
+            // Called, but by none of the shelf's endpoints: listed by what was called.
+            continue;
+        }
+        if calls.carries_site_key(&site.base_url) {
+            let uncommanded = seen
+                .iter()
+                .filter(|ep| unjoined(&site, ep) && calls.called(&ep.method, &ep.origin, &ep.path))
+                .count();
+            hosts.full.push(ApiHost {
+                site,
+                why: Why::CalledAsApi,
                 uncommanded,
-            }),
-            None => hosts
+            });
+        } else {
+            hosts
                 .others
-                .push((site.title.clone(), site.endpoints.len())),
+                .push((site.title.clone(), site.endpoints.len()));
         }
     }
-    // What the map saw of a host the shelf holds nothing of.
+    // What the map saw of a host of the site the shelf holds nothing of.
+    let listed = |origin: &str| {
+        hosts.full.iter().any(|host| host.site.base_url == origin)
+            || used
+                .iter()
+                .any(|site| site.base_url == origin && same_site(target, origin))
+    };
+    let mut others: Vec<(String, usize)> = Vec::new();
+    let mut count =
+        |host: String, n: usize| match others.iter_mut().find(|(known, _)| *known == host) {
+            Some((_, count)) => *count += n,
+            None => others.push((host, n)),
+        };
     for ep in seen
         .iter()
-        .filter(|ep| !used.iter().any(|site| site.base_url == ep.origin))
+        .filter(|ep| same_site(target, &ep.origin) && !listed(&ep.origin))
     {
-        let host = host_of(ep);
-        match hosts.others.iter_mut().find(|(known, _)| *known == host) {
-            Some((_, count)) => *count += 1,
-            None => hosts.others.push((host, 1)),
+        count(host_of(ep), 1);
+    }
+    // What the pages called of another domain that has no section and no line yet.
+    let named: Vec<String> = hosts.others.iter().map(|(host, _)| host.clone()).collect();
+    for (origin, n) in calls.other_origins() {
+        let host = origin
+            .split_once("://")
+            .map_or(origin, |(_, host)| host)
+            .to_owned();
+        if !listed(origin) && !named.contains(&host) {
+            count(host, n);
         }
     }
+    hosts.others.extend(others);
     // Stable: equals keep the shelf's order.
     hosts
         .full
         .sort_by_key(|host| Reverse(host.site.endpoints.len()));
     hosts.others.sort_by_key(|(_, count)| Reverse(*count));
     hosts
+}
+
+/// What the pages of an API scan's target site called, read from the capture while the
+/// scan runs ([`Self::read`]): the capture keeps only its newest rows, so the report
+/// cannot read them at the end. A call is the site's ([`site_call`]) when it went to a
+/// host of the site, came from one of the scan's tabs during the scan, or carried an
+/// Origin or Referer of the site. Credential values are kept as hashes, only to tell
+/// whether another domain got the site's own key, and never shown.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SiteCalls {
+    /// Request ids already read.
+    read: HashSet<String>,
+    /// Per origin, each `METHOD path` called, the path as the map writes it.
+    called: std::collections::BTreeMap<String, HashSet<String>>,
+    /// Hashes of the credential values the pages sent to hosts of the site.
+    site_keys: HashSet<u64>,
+    /// Per origin of another domain, hashes of the credential values its calls carried.
+    other_keys: std::collections::HashMap<String, HashSet<u64>>,
+}
+
+impl SiteCalls {
+    /// Reads the rows of the capture not read before: what the pages of `target`'s
+    /// site called, for a scan that started at `since` in the tabs `tabs`.
+    pub(crate) fn read<'a>(
+        &mut self,
+        rows: impl IntoIterator<Item = &'a StoredRequest>,
+        target: &str,
+        since: u64,
+        tabs: &HashSet<u64>,
+    ) {
+        for row in rows {
+            if !self.read.insert(row.request_id.clone()) || !site_call(row, target, since, tabs) {
+                continue;
+            }
+            let Ok(url) = url::Url::parse(&row.url) else {
+                continue;
+            };
+            let origin = url.origin().ascii_serialization();
+            let method = row.method.to_ascii_uppercase();
+            let path = rever_analysis::endpoint_template::template_path(url.path());
+            self.called
+                .entry(origin.clone())
+                .or_default()
+                .insert(format!("{method} {path}"));
+            let keys = credential_hashes(row);
+            if same_site(target, &origin) {
+                self.site_keys.extend(keys);
+            } else {
+                self.other_keys.entry(origin).or_default().extend(keys);
+            }
+        }
+    }
+
+    /// Whether the pages called `origin`.
+    fn origin_called(&self, origin: &str) -> bool {
+        self.called.contains_key(origin)
+    }
+
+    /// Whether the pages called `method` `path` on `origin`, the path as the map writes it.
+    fn called(&self, method: &str, origin: &str, path: &str) -> bool {
+        self.called.get(origin).is_some_and(|called| {
+            called.contains(&format!("{} {path}", method.to_ascii_uppercase()))
+        })
+    }
+
+    /// Whether the pages called the shelf endpoint `endpoint` of `origin`: a slot of its
+    /// template (`{id0}`) takes any segment.
+    fn shelf_called(&self, origin: &str, endpoint: &ShelfEndpoint) -> bool {
+        let method = endpoint.command.method.to_ascii_uppercase();
+        let template: Vec<&str> = endpoint.command.path.split('/').collect();
+        self.called.get(origin).is_some_and(|called| {
+            called.iter().any(|key| {
+                key.split_once(' ').is_some_and(|(m, path)| {
+                    let path: Vec<&str> = path.split('/').collect();
+                    m == method
+                        && path.len() == template.len()
+                        && template
+                            .iter()
+                            .zip(&path)
+                            .all(|(t, p)| t == p || (t.starts_with('{') && t.ends_with('}')))
+                })
+            })
+        })
+    }
+
+    /// Whether a call to `origin` carried a credential value the pages also sent to a
+    /// host of the site: the site's API on another domain, and not a third party with a
+    /// key of its own.
+    fn carries_site_key(&self, origin: &str) -> bool {
+        self.other_keys
+            .get(origin)
+            .is_some_and(|keys| !keys.is_disjoint(&self.site_keys))
+    }
+
+    /// Each origin of another domain the pages called, with its `METHOD path` count.
+    fn other_origins(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.called
+            .iter()
+            .filter(|(origin, _)| self.other_keys.contains_key(*origin))
+            .map(|(origin, called)| (origin.as_str(), called.len()))
+    }
+}
+
+/// Whether `row` is a call of the pages of `target`'s site, for an API scan that started
+/// at `since` in the tabs `tabs` (the capture's tab ids): it went to a host of the site,
+/// it came from one of the scan's tabs during the scan, or its Origin or Referer is of
+/// the site. The user's other tabs call other sites, and those calls are not the scan's.
+pub(crate) fn site_call(
+    row: &StoredRequest,
+    target: &str,
+    since: u64,
+    tabs: &HashSet<u64>,
+) -> bool {
+    same_site(target, &row.url)
+        || (row.started_at >= since && row.tab_id.is_some_and(|tab| tabs.contains(&tab)))
+        || ["origin", "referer"]
+            .iter()
+            .any(|name| header(row, name).is_some_and(|value| same_site(target, value)))
+}
+
+/// Hashes of the credential values `row` sent: an Authorization header, or an API key
+/// header (`x-api-key`, `apikey` and the like). A cookie is not one: a browser sends a
+/// cookie to any host that set it.
+fn credential_hashes(row: &StoredRequest) -> Vec<u64> {
+    use std::hash::{Hash, Hasher};
+    row.request_headers
+        .iter()
+        .flatten()
+        .filter(|(name, value)| {
+            let name = name.to_ascii_lowercase();
+            !value.is_empty()
+                && (name == "authorization"
+                    || name.contains("api-key")
+                    || name.contains("apikey")
+                    || name.contains("api_key"))
+        })
+        .map(|(_, value)| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        })
+        .collect()
 }
 
 /// Shared hosting suffixes the public suffix list Servo 0.9.0 bakes in lacks: each name
@@ -386,35 +571,6 @@ pub(crate) fn unique_sites(bundles: &mut [ApiBundle]) {
             bundle.site = format!("{base}-{n}");
         }
     }
-}
-
-/// Whether the pages called `site` as an API: an XHR or a fetch of it either carried a
-/// credential header ([`CREDENTIALS`] but `cookie`, which a browser sends to any host
-/// that set one) or answered JSON. When the capture no longer holds an endpoint's
-/// calls, the JSON fields the shelf read from its answer stand in for them.
-fn called_as_api(site: &ShelfSite, captured: &[StoredRequest]) -> bool {
-    site.endpoints.iter().any(|e| {
-        let ids = &e.command.evidence_request_ids;
-        let mut rows = captured
-            .iter()
-            .filter(|row| ids.contains(&row.request_id))
-            .peekable();
-        if rows.peek().is_none() {
-            return !e.command.response_pointers.is_empty();
-        }
-        rows.any(|row| {
-            let kind = &row.resource_type;
-            let fetched = kind.eq_ignore_ascii_case("xhr") || kind.eq_ignore_ascii_case("fetch");
-            let credential = CREDENTIALS
-                .iter()
-                .any(|(name, _)| *name != "cookie" && header(row, name).is_some());
-            let json = row
-                .mime_type
-                .as_deref()
-                .is_some_and(|mime| mime.to_ascii_lowercase().contains("json"));
-            fetched && (credential || json)
-        })
-    })
 }
 
 /// Whether a record an API scan reads is a call a page made. The Client shelf keeps
@@ -1588,9 +1744,40 @@ pub(crate) mod tests {
             }
         }
 
+        /// The tab the scan's pages ran in, in the fixtures.
+        const PAGE_TAB: u64 = 7;
+
+        /// What the pages of `WWW` called, when every row of `captured` came from the
+        /// scan's tab with the method of the `shelf` endpoint it is the evidence of.
+        fn from_pages(shelf: &[ShelfSite], captured: &[StoredRequest]) -> SiteCalls {
+            pages_of(shelf, captured, WWW)
+        }
+
+        fn pages_of(shelf: &[ShelfSite], captured: &[StoredRequest], target: &str) -> SiteCalls {
+            let method = |row: &StoredRequest| {
+                shelf
+                    .iter()
+                    .flat_map(|site| &site.endpoints)
+                    .find(|e| e.command.evidence_request_ids.contains(&row.request_id))
+                    .map_or_else(|| row.method.clone(), |e| e.command.method.clone())
+            };
+            let rows: Vec<StoredRequest> = captured
+                .iter()
+                .map(|row| StoredRequest {
+                    tab_id: Some(PAGE_TAB),
+                    started_at: 200,
+                    method: method(row),
+                    ..row.clone()
+                })
+                .collect();
+            let mut calls = SiteCalls::default();
+            calls.read(&rows, target, 100, &HashSet::from([PAGE_TAB]));
+            calls
+        }
+
         /// The hosts of an API scan of `target` that read `shelf` and no capture.
         fn of(shelf: &[ShelfSite], target: &str) -> ApiHosts {
-            api_hosts(shelf, &[], &[], target)
+            api_hosts(shelf, &[], &SiteCalls::default(), target)
         }
 
         /// A captured call `id` of `kind` to `url`, answered with `mime`.
@@ -1697,7 +1884,7 @@ pub(crate) mod tests {
         fn the_site_hosts_and_an_api_of_another_domain_get_sections() {
             let (shelf, captured) = four_hosts();
             let seen = [seen("https://ads.other.test", "GET", "/pixel")];
-            let hosts = api_hosts(&shelf, &seen, &captured, WWW);
+            let hosts = api_hosts(&shelf, &seen, &from_pages(&shelf, &captured), WWW);
             let full: Vec<(&str, Why)> = hosts
                 .full
                 .iter()
@@ -1711,46 +1898,8 @@ pub(crate) mod tests {
                     ("www.shop.test", Why::SameSite),
                 ]
             );
-            assert_eq!(
-                hosts.others,
-                [
-                    ("collect.metrics.test".to_owned(), 1),
-                    ("ads.other.test".to_owned(), 1)
-                ]
-            );
-        }
-
-        #[test]
-        fn a_json_answer_to_a_fetch_is_an_api_and_a_script_is_not() {
-            const FEED: &str = "https://feed.partner.test/v1/feed";
-            let shelf = [site(
-                "https://feed.partner.test",
-                vec![evidenced("GET", "/v1/feed", "f1")],
-            )];
-            let fetched = [call(
-                "f1",
-                FEED,
-                "Fetch",
-                "application/json; charset=utf-8",
-                &[],
-            )];
-            let bearer = [("Authorization", "Bearer made-up")];
-            let script = [call("f1", FEED, "Script", "application/json", &bearer)];
-            let full =
-                |captured: &[StoredRequest]| api_hosts(&shelf, &[], captured, WWW).full.len();
-            assert_eq!((full(&fetched), full(&script)), (1, 0));
-        }
-
-        #[test]
-        fn a_dropped_capture_falls_back_to_the_json_fields_of_the_shelf() {
-            let mut endpoint = evidenced("GET", "/v1/feed", "gone");
-            let full = |endpoint: &ShelfEndpoint| {
-                let shelf = [site("https://feed.partner.test", vec![endpoint.clone()])];
-                api_hosts(&shelf, &[], &[], WWW).full.len()
-            };
-            assert_eq!(full(&endpoint), 0);
-            endpoint.command.response_pointers = vec!["/items".to_owned()];
-            assert_eq!(full(&endpoint), 1);
+            // The map saw ads.other.test, but no page of the site called it.
+            assert_eq!(hosts.others, [("collect.metrics.test".to_owned(), 1)]);
         }
 
         /// The folders an export of `hosts` writes under `root`, with the sign-in each
@@ -1801,7 +1950,7 @@ pub(crate) mod tests {
         #[test]
         fn only_the_hosts_of_the_target_site_get_the_sign_in() {
             let (shelf, captured) = four_hosts();
-            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let hosts = api_hosts(&shelf, &[], &from_pages(&shelf, &captured), WWW);
             let root = scratch("sign-in");
             let exports = export_folders(&hosts, &captured, "sid=made-up", &root);
             let mut secrets: Vec<(&str, bool)> = Vec::new();
@@ -1928,7 +2077,12 @@ pub(crate) mod tests {
                     &bearer,
                 ),
             ];
-            let hosts = api_hosts(&shelf, &[], &captured, "https://myapp.vercel.app/");
+            let hosts = api_hosts(
+                &shelf,
+                &[],
+                &pages_of(&shelf, &captured, "https://myapp.vercel.app/"),
+                "https://myapp.vercel.app/",
+            );
             let signed: Vec<(&str, Why, bool)> = hosts
                 .full
                 .iter()
@@ -1965,7 +2119,7 @@ pub(crate) mod tests {
         #[test]
         fn no_secret_value_reaches_the_report_the_map_or_the_notice() {
             let (shelf, captured) = four_hosts();
-            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let hosts = api_hosts(&shelf, &[], &from_pages(&shelf, &captured), WWW);
             let left_out = LeftOut {
                 hidden: 1,
                 parents: vec![("/reset?access_token=made-up-parent-token".to_owned(), 2)],
@@ -1984,9 +2138,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn a_tracker_that_answers_json_to_a_fetch_gets_a_section() {
-            // shortcut: today's rule gives any fetch answered with JSON a section, a
-            // tracker's too; a narrower rule is an open question.
+        fn a_tracker_that_answers_json_to_a_fetch_gets_no_section() {
             let shelf = [site(
                 "https://collect.tracker.test",
                 vec![evidenced("POST", "/v1/events", "k1")],
@@ -1998,14 +2150,226 @@ pub(crate) mod tests {
                 "application/json",
                 &[],
             )];
-            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let hosts = api_hosts(&shelf, &[], &from_pages(&shelf, &captured), WWW);
+            assert!(hosts.full.is_empty());
+            assert_eq!(hosts.others, [("collect.tracker.test".to_owned(), 1)]);
+        }
+
+        #[test]
+        fn another_domain_with_the_site_bearer_gets_a_section_and_one_with_its_own_key_does_not() {
+            let shelf = [
+                site(
+                    "https://api.shop.test",
+                    vec![evidenced("GET", "/v1/me", "s1")],
+                ),
+                site(
+                    "https://data.partner.test",
+                    vec![evidenced("GET", "/v2/items", "d1")],
+                ),
+                site(
+                    "https://chat.widget.test",
+                    vec![evidenced("GET", "/v1/boot", "c1")],
+                ),
+            ];
+            let json = "application/json";
+            let captured = [
+                call(
+                    "s1",
+                    "https://api.shop.test/v1/me",
+                    "XHR",
+                    json,
+                    &[("Authorization", "Bearer site-made-up")],
+                ),
+                call(
+                    "d1",
+                    "https://data.partner.test/v2/items",
+                    "XHR",
+                    json,
+                    &[("Authorization", "Bearer site-made-up")],
+                ),
+                call(
+                    "c1",
+                    "https://chat.widget.test/v1/boot",
+                    "XHR",
+                    json,
+                    &[("x-api-key", "widget-made-up")],
+                ),
+            ];
+            let hosts = api_hosts(&shelf, &[], &from_pages(&shelf, &captured), WWW);
             let full: Vec<(&str, Why)> = hosts
                 .full
                 .iter()
                 .map(|host| (host.site.title.as_str(), host.why))
                 .collect();
-            assert_eq!(full, [("collect.tracker.test", Why::CalledAsApi)]);
-            assert_eq!(export_sign_in(&hosts.full[0], &captured, None), None);
+            assert_eq!(
+                full,
+                [
+                    ("api.shop.test", Why::SameSite),
+                    ("data.partner.test", Why::CalledAsApi)
+                ]
+            );
+            assert_eq!(hosts.others, [("chat.widget.test".to_owned(), 1)]);
+        }
+
+        /// The capture of an API scan of `WWW` that started at 100 in `PAGE_TAB`, with
+        /// the user's other browsing in tab 9.
+        fn mixed_capture() -> (Vec<ShelfSite>, Vec<StoredRequest>) {
+            let shelf = vec![
+                site(
+                    "https://api.shop.test",
+                    vec![evidenced("GET", "/v1/me", "s1")],
+                ),
+                site(
+                    "https://www.other-site.test",
+                    vec![evidenced("GET", "/api/feed", "o1")],
+                ),
+                site(
+                    "http://localhost:3000",
+                    vec![evidenced("POST", "/api/save", "l1")],
+                ),
+                site("https://pixel.ads.test", vec![evidenced("GET", "/p", "a1")]),
+                site(
+                    "https://old.partner.test",
+                    vec![evidenced("GET", "/v1/list", "e1")],
+                ),
+            ];
+            let json = "application/json";
+            let at = |mut row: StoredRequest, tab: u64, started_at: u64| {
+                row.method = if row.request_id == "l1" {
+                    "POST"
+                } else {
+                    "GET"
+                }
+                .to_owned();
+                row.tab_id = Some(tab);
+                row.started_at = started_at;
+                row
+            };
+            let referred = |mut row: StoredRequest, referer: &str| {
+                row.request_headers
+                    .get_or_insert_with(Default::default)
+                    .insert("Referer".to_owned(), referer.to_owned());
+                row
+            };
+            let captured = vec![
+                at(
+                    call(
+                        "s1",
+                        "https://api.shop.test/v1/me",
+                        "XHR",
+                        json,
+                        &[("Authorization", "Bearer site-made-up")],
+                    ),
+                    PAGE_TAB,
+                    200,
+                ),
+                at(
+                    call("a1", "https://pixel.ads.test/p", "Fetch", json, &[]),
+                    PAGE_TAB,
+                    210,
+                ),
+                // The user's other browsing, in another tab during the scan.
+                at(
+                    call(
+                        "o1",
+                        "https://www.other-site.test/api/feed",
+                        "Fetch",
+                        json,
+                        &[("Authorization", "Bearer other-made-up")],
+                    ),
+                    9,
+                    220,
+                ),
+                at(
+                    call("l1", "http://localhost:3000/api/save", "Fetch", json, &[]),
+                    9,
+                    230,
+                ),
+                // Before the scan, from a page of the site: the earlier session.
+                at(
+                    referred(
+                        call("e1", "https://old.partner.test/v1/list", "Fetch", json, &[]),
+                        "https://www.shop.test/list",
+                    ),
+                    9,
+                    50,
+                ),
+            ];
+            (shelf, captured)
+        }
+
+        fn scan_calls(captured: &[StoredRequest]) -> SiteCalls {
+            let mut calls = SiteCalls::default();
+            calls.read(captured, WWW, 100, &HashSet::from([PAGE_TAB]));
+            calls
+        }
+
+        #[test]
+        fn hosts_the_pages_never_called_are_not_in_the_report() {
+            let (shelf, captured) = mixed_capture();
+            let seen = [
+                seen("https://api.shop.test", "GET", "/v1/me"),
+                seen("https://www.other-site.test", "GET", "/api/feed"),
+                seen("http://localhost:3000", "POST", "/api/save"),
+            ];
+            let hosts = api_hosts(&shelf, &seen, &scan_calls(&captured), WWW);
+            let full: Vec<&str> = hosts
+                .full
+                .iter()
+                .map(|host| host.site.title.as_str())
+                .collect();
+            assert_eq!(full, ["api.shop.test"]);
+            assert_eq!(
+                hosts.others,
+                [
+                    ("pixel.ads.test".to_owned(), 1),
+                    ("old.partner.test".to_owned(), 1)
+                ]
+            );
+            let meta = ReportMeta::default();
+            let input = api_report_input(meta, WWW, &seen, &hosts, None, 100);
+            let map = api_map_markdown(
+                &hosts,
+                WWW,
+                100,
+                &Summaries::default(),
+                &LeftOut::default(),
+                Lang::En,
+            );
+            let html = rever_scan_report::render(&input);
+            for unrelated in ["other-site", "localhost"] {
+                assert!(!map.contains(unrelated), "{unrelated} in the map: {map}");
+                assert!(!html.contains(unrelated), "{unrelated} in the HTML");
+                assert!(
+                    input
+                        .endpoints
+                        .iter()
+                        .all(|row| !row.host.contains(unrelated))
+                );
+            }
+            // The summary step reads these rows: only hosts with a section.
+            let summarized: Vec<&str> = input
+                .endpoints
+                .iter()
+                .map(|row| row.host.as_str())
+                .collect();
+            assert_eq!(summarized, ["api.shop.test"]);
+            // The export writes one folder per host with a section.
+            let root = scratch("scope");
+            let folders = export_folders(&hosts, &captured, "sid=made-up", &root);
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(folders.len(), 1);
+        }
+
+        #[test]
+        fn a_call_from_the_site_before_the_scan_counts_by_its_referer() {
+            let (_, captured) = mixed_capture();
+            let calls = scan_calls(&captured);
+            assert!(calls.origin_called("https://old.partner.test"));
+            assert!(!calls.origin_called("https://www.other-site.test"));
+            assert!(!calls.origin_called("http://localhost:3000"));
+            // The other tab's bearer is not the site's.
+            assert!(!calls.carries_site_key("https://www.other-site.test"));
         }
 
         #[test]
@@ -2031,7 +2395,7 @@ pub(crate) mod tests {
         #[test]
         fn the_map_has_a_section_per_host_and_lists_the_rest_by_name() {
             let (shelf, captured) = four_hosts();
-            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let hosts = api_hosts(&shelf, &[], &from_pages(&shelf, &captured), WWW);
             let map = api_map_markdown(
                 &hosts,
                 WWW,
@@ -2088,7 +2452,7 @@ pub(crate) mod tests {
         #[test]
         fn every_host_says_how_many_of_its_endpoints_have_no_summary() {
             let (shelf, captured) = four_hosts();
-            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let hosts = api_hosts(&shelf, &[], &from_pages(&shelf, &captured), WWW);
             let summaries: Summaries = [(
                 crate::scan_summary::key("api.shop.test", "GET", "/v1/me"),
                 rever_scan_report::Summary {
@@ -2114,7 +2478,7 @@ pub(crate) mod tests {
                 seen("https://api.shop.test", "GET", "/v1/me"),
                 seen("https://api.shop.test", "GET", "/v1/evicted"),
             ];
-            let hosts = api_hosts(&shelf, &seen, &captured, WWW);
+            let hosts = api_hosts(&shelf, &seen, &from_pages(&shelf, &captured), WWW);
             let left_out = LeftOut {
                 hidden: 4,
                 parents: vec![("/article/*".to_owned(), 13)],
@@ -2147,7 +2511,7 @@ pub(crate) mod tests {
         #[test]
         fn notes_say_which_groups_hosts_and_pages_the_scan_closed_in_the_app_language() {
             let (shelf, captured) = four_hosts();
-            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let hosts = api_hosts(&shelf, &[], &from_pages(&shelf, &captured), WWW);
             let left_out = LeftOut {
                 shapes: vec![("/article/*".to_owned(), 5), ("/tag/".to_owned(), 3)],
                 hosts: vec![("blog.shop.test".to_owned(), 41)],
@@ -2188,7 +2552,7 @@ pub(crate) mod tests {
             // A host listed by name only: its files are not this map's.
             shelf[3].endpoints.push(framework("/_next/static/c.js"));
             let read = api_shelf(&shelf, 0);
-            let hosts = api_hosts(&read, &[], &captured, WWW);
+            let hosts = api_hosts(&read, &[], &from_pages(&read, &captured), WWW);
             let titles: Vec<&str> = hosts
                 .full
                 .iter()
@@ -2219,7 +2583,7 @@ pub(crate) mod tests {
                 ..seen(ORIGIN, "GET", path)
             };
             let saw = vec![page("/api/me"), page("/_next/data/b1/home.json")];
-            let hosts = api_hosts(&api_shelf(&shelf, 100), &[], &[], ORIGIN);
+            let hosts = api_hosts(&api_shelf(&shelf, 100), &[], &SiteCalls::default(), ORIGIN);
             let mut input = api_report_input(
                 ReportMeta::default(),
                 ORIGIN,
@@ -2297,7 +2661,7 @@ pub(crate) mod tests {
         #[test]
         fn the_report_has_rows_of_every_host_with_a_section() {
             let (shelf, captured) = four_hosts();
-            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let hosts = api_hosts(&shelf, &[], &from_pages(&shelf, &captured), WWW);
             let input = api_report_input(ReportMeta::default(), WWW, &[], &hosts, None, 0);
             let mut rows: Vec<&str> = input
                 .endpoints

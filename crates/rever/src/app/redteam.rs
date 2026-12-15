@@ -740,6 +740,27 @@ impl Browser {
         // takes the calls in here too: the frame handler that feeds it stops while the
         // window is covered, and the capture's ring moves on.
         if scan.running() {
+            // What the site's pages called, read before the capture's ring moves on.
+            scan.page_tabs.extend(
+                self.scan_tab_ids
+                    .iter()
+                    .chain(self.scan_slot_ids.values())
+                    .filter_map(|id| self.engine.webview_u64(*id)),
+            );
+            {
+                let store = self
+                    .stores
+                    .traffic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let rows = store.list(&ListFilter {
+                    limit: Some(usize::MAX),
+                    ..ListFilter::default()
+                });
+                let target = scan.target().to_owned();
+                let (since, tabs) = (scan.since_ms, scan.page_tabs.clone());
+                scan.site_calls.read(rows, &target, since, &tabs);
+            }
             let arrivals = scan.endpoints.apply(&self.stores.traffic.lock().unwrap());
             scan.note_endpoints(arrivals.iter().map(|arrival| arrival.key.as_str()));
             // Calls new to the scan count for the page that sent them (page shapes).
@@ -1190,8 +1211,8 @@ impl Browser {
         crate::scan_report::api_shelf(self.stores.client.read(cx).shelf().sites(), scan.since_ms)
     }
 
-    /// The hosts of the API scan `scan` ([`crate::scan_report::api_hosts`]), judged by
-    /// the calls the capture still holds of each shelf endpoint.
+    /// The hosts of the API scan `scan` ([`crate::scan_report::api_hosts`]): only those
+    /// the pages of its target's site called while it ran ([`crate::scan::ScanRun::site_calls`]).
     fn api_hosts(
         &self,
         scan: &crate::scan::ScanRun,
@@ -1199,28 +1220,7 @@ impl Browser {
     ) -> crate::scan_report::ApiHosts {
         let shelf = self.api_shelf(scan, cx);
         let seen = crate::scan_report::api_seen(scan.endpoints.sorted(), scan.since_ms);
-        // Only what the rule reads is copied out of the store: no body.
-        let captured: Vec<rever_core::traffic::StoredRequest> = {
-            let store = self
-                .stores
-                .traffic
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            shelf
-                .iter()
-                .flat_map(|site| &site.endpoints)
-                .flat_map(|endpoint| &endpoint.command.evidence_request_ids)
-                .filter_map(|id| store.get(id))
-                .map(|row| rever_core::traffic::StoredRequest {
-                    request_id: row.request_id.clone(),
-                    resource_type: row.resource_type.clone(),
-                    mime_type: row.mime_type.clone(),
-                    request_headers: row.request_headers.clone(),
-                    ..rever_core::traffic::StoredRequest::default()
-                })
-                .collect()
-        };
-        crate::scan_report::api_hosts(&shelf, &seen, &captured, scan.target())
+        crate::scan_report::api_hosts(&shelf, &seen, &scan.site_calls, scan.target())
     }
 
     /// The framework files of the API scan `scan` on the hosts of its site and of

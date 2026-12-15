@@ -987,6 +987,11 @@ pub struct ScanRun {
     /// The API endpoints the pages called while the scan ran. It outlives the
     /// capture's ring, so endpoints of the first pages stay in the HTML report.
     pub endpoints: rever_ui_apimap::api_map_panel::EndpointMap,
+    /// What the pages of the target's site called, read while the scan ran: an API
+    /// scan's report holds only these hosts, and never the user's other browsing.
+    pub site_calls: crate::scan_report::SiteCalls,
+    /// The capture's ids of the scan's tabs, kept after the tabs close.
+    pub page_tabs: std::collections::HashSet<u64>,
     /// Epoch milliseconds the API scan started at: a page call recorded before it may
     /// be a Red Team sweep's (`scan_report::api_shelf`). 0 for a Red Team scan.
     pub since_ms: u64,
@@ -1140,6 +1145,8 @@ impl ScanRun {
             html: String::new(),
             // Every endpoint the scan saw stays until its report and export are written.
             endpoints: rever_ui_apimap::api_map_panel::EndpointMap::uncapped(),
+            site_calls: crate::scan_report::SiteCalls::default(),
+            page_tabs: std::collections::HashSet::new(),
             since_ms: 0,
             log: Vec::new(),
             activity: ActivityLog::default(),
