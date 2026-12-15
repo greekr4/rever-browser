@@ -171,7 +171,8 @@ fn shelf_rows(shelf: &[ShelfSite], target: &str) -> Vec<EndpointRow> {
 /// Why a host has a section of its own in an API scan's map, report and export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Why {
-    /// A host of the scan target's registrable domain.
+    /// A host of the scan target's site ([`same_site`]): the only hosts whose export
+    /// carries the user's sign-in.
     SameSite,
     /// A host of another domain the pages called as an API ([`called_as_api`]).
     CalledAsApi,
@@ -198,7 +199,7 @@ pub(crate) struct ApiHosts {
 }
 
 /// The hosts of an API scan of `target`. A shelf site (`shelf` as [`api_shelf`] reads
-/// it) gets a section when it is of the target's registrable domain or the pages called
+/// it) gets a section when it is of the target's site ([`same_site`]) or the pages called
 /// it as an API ([`called_as_api`], read from `captured`). Every other host the shelf or
 /// the map (`seen`) holds is listed by name. A host name alone never decides.
 pub(crate) fn api_hosts(
@@ -207,11 +208,10 @@ pub(crate) fn api_hosts(
     captured: &[StoredRequest],
     target: &str,
 ) -> ApiHosts {
-    let target_site = site_of(&normalize_address(target)).filter(|site| !site.is_empty());
     let used: Vec<&ShelfSite> = shelf.iter().filter(|s| !s.endpoints.is_empty()).collect();
     let mut hosts = ApiHosts::default();
     for site in &used {
-        let why = if target_site.is_some() && site_of(&site.base_url) == target_site {
+        let why = if same_site(target, &site.base_url) {
             Some(Why::SameSite)
         } else if called_as_api(site, captured) {
             Some(Why::CalledAsApi)
@@ -252,6 +252,123 @@ pub(crate) fn api_hosts(
         .sort_by_key(|host| Reverse(host.site.endpoints.len()));
     hosts.others.sort_by_key(|(_, count)| Reverse(*count));
     hosts
+}
+
+/// Shared hosting suffixes the public suffix list Servo 0.9.0 bakes in lacks: each name
+/// under one is another customer's site, as under the list's own github.io or
+/// herokuapp.com.
+const SHARED_HOSTING: [&str; 7] = [
+    "amplifyapp.com",
+    "fly.dev",
+    "netlify.app",
+    "pages.dev",
+    "railway.app",
+    "surge.sh",
+    "vercel.app",
+];
+
+/// The site of `host`: its registrable domain by Servo's public suffix list and
+/// [`SHARED_HOSTING`], so a tenant of myapp.vercel.app or of user.github.io is a site of
+/// its own. An IP address, a one label host such as localhost, and a public suffix are
+/// their own site. A port never counts.
+fn site_of_host(host: &str) -> String {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok() || !host.contains('.') {
+        return host;
+    }
+    if let Some(suffix) = SHARED_HOSTING
+        .iter()
+        .find(|suffix| host.ends_with(&format!(".{suffix}")))
+    {
+        let tenant = host[..host.len() - suffix.len() - 1]
+            .rsplit('.')
+            .next()
+            .unwrap_or_default();
+        return format!("{tenant}.{suffix}");
+    }
+    let mut rest = host.as_str();
+    loop {
+        if servo::is_reg_domain(rest) {
+            return rest.to_owned();
+        }
+        match rest.split_once('.') {
+            Some((_, next)) if next.contains('.') => rest = next,
+            _ => return host,
+        }
+    }
+}
+
+/// Whether the origin `origin` is of the site of the scan target `target` (what was
+/// typed into the dialog), by [`site_of_host`]: a host of a section labelled as the
+/// target's site, and the only hosts an export gives the user's sign-in.
+pub(crate) fn same_site(target: &str, origin: &str) -> bool {
+    let host = |url: &str| {
+        url::Url::parse(url)
+            .ok()
+            .and_then(|url| url.host_str().map(site_of_host))
+            .filter(|site| !site.is_empty())
+    };
+    let target = host(&normalize_address(target));
+    target.is_some() && host(origin) == target
+}
+
+/// The user's sign-in for the export of `host`, with `cookie` from the tab's cookie jar:
+/// [`sign_in_headers`] for a host of the target's site ([`Why::SameSite`]), and none for
+/// a host of another domain, so the cookies and tokens of a partner or a tracker the
+/// pages called never go into a folder.
+pub(crate) fn export_sign_in(
+    host: &ApiHost,
+    captured: &[StoredRequest],
+    cookie: Option<String>,
+) -> Option<Record<String>> {
+    if host.why != Why::SameSite {
+        return None;
+    }
+    let mut session: Vec<String> = host
+        .site
+        .endpoints
+        .iter()
+        .flat_map(|endpoint| endpoint.command.session_headers.iter().cloned())
+        .collect();
+    session.sort();
+    session.dedup();
+    Some(sign_in_headers(
+        captured,
+        &host.site.base_url,
+        &session,
+        cookie,
+    ))
+}
+
+/// The sentence an export with Include my sign-in adds for the hosts of another domain
+/// (`unsigned`, by name) that it wrote without `secrets.json`. English, as the panel's
+/// log is.
+pub(crate) fn unsigned_note(unsigned: &[String]) -> Option<String> {
+    match unsigned {
+        [] => None,
+        [host] => Some(format!(
+            "Your sign-in was left out for {host}: it is not the scan target's site."
+        )),
+        hosts => Some(format!(
+            "Your sign-in was left out for {} hosts that are not the scan target's site.",
+            hosts.len()
+        )),
+    }
+}
+
+/// Gives each bundle of one export its own folder and MCP server name: a bundle whose
+/// site slug an earlier one of `bundles` has already (two hosts or two schemes that slug
+/// alike) gets `-2`, `-3` and on, so it does not overwrite the earlier folder.
+pub(crate) fn unique_sites(bundles: &mut [ApiBundle]) {
+    let mut taken: HashSet<String> = HashSet::new();
+    for bundle in bundles {
+        let base = bundle.site.clone();
+        let mut n = 1;
+        while !taken.insert(bundle.site.clone()) {
+            n += 1;
+            bundle.site = format!("{base}-{n}");
+        }
+    }
 }
 
 /// Whether the pages called `site` as an API: an XHR or a fetch of it either carried a
@@ -364,7 +481,6 @@ pub(crate) fn api_report_input(
             })
         })
         .collect();
-    let target_site = site_of(&normalize_address(target)).filter(|site| !site.is_empty());
     let unjoined = seen.iter().filter(|ep| {
         match hosts
             .full
@@ -372,7 +488,7 @@ pub(crate) fn api_report_input(
             .find(|host| host.site.base_url == ep.origin)
         {
             Some(host) => joined(std::slice::from_ref(&host.site), ep).is_none(),
-            None => target_site.is_some() && site_of(&ep.origin) == target_site,
+            None => same_site(target, &ep.origin),
         }
     });
     endpoints.extend(unjoined.map(|ep| EndpointRow {
@@ -639,11 +755,10 @@ fn hidden(path: &str, hide: bool) -> bool {
 /// on every host of the target's site, including one left with nothing but framework
 /// files, and on every host of `hosts` with a section.
 pub(crate) fn api_hidden(shelf: &[ShelfSite], hosts: &ApiHosts, target: &str, since: u64) -> usize {
-    let site = site_of(&normalize_address(target)).filter(|site| !site.is_empty());
     api_shelf(shelf, since, false)
         .iter()
         .filter(|s| {
-            (site.is_some() && site_of(&s.base_url) == site)
+            same_site(target, &s.base_url)
                 || hosts
                     .full
                     .iter()
@@ -679,10 +794,11 @@ pub(crate) fn report_notes(
         .parents
         .iter()
         .map(|(parent, count)| {
+            let parent = scrub(parent);
             let parent = if markdown {
                 format!("`{parent}`")
             } else {
-                parent.clone()
+                parent
             };
             t("apiScan.map.leftOutParent", *count).replace("{parent}", &parent)
         })
@@ -1549,6 +1665,238 @@ pub(crate) mod tests {
             assert_eq!(full(&endpoint), 1);
         }
 
+        /// The folders an export of `hosts` writes under `root`, with the sign-in each
+        /// host gets from `captured` and the jar `cookie`.
+        fn export_folders(
+            hosts: &ApiHosts,
+            captured: &[StoredRequest],
+            cookie: &str,
+            root: &std::path::Path,
+        ) -> Vec<rever_api_export::folder::Export> {
+            let mut bundles: Vec<ApiBundle> = hosts
+                .full
+                .iter()
+                .map(|host| api_bundle(&host.site, captured, "rever test", &Record::new()))
+                .collect();
+            unique_sites(&mut bundles);
+            hosts
+                .full
+                .iter()
+                .zip(bundles)
+                .map(|(host, bundle)| {
+                    let sign_in =
+                        export_sign_in(host, captured, Some(cookie.to_owned())).map(|headers| {
+                            rever_api_export::folder::SignIn {
+                                headers,
+                                captured_at: 0,
+                            }
+                        });
+                    rever_api_export::folder::Export::of_bundle(
+                        bundle,
+                        0,
+                        root,
+                        std::path::Path::new("rever"),
+                        sign_in,
+                    )
+                })
+                .collect()
+        }
+
+        /// An empty folder of its own under the system's temp folder.
+        fn scratch(name: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir()
+                .join(format!("rever-scan-report-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            dir
+        }
+
+        #[test]
+        fn only_the_hosts_of_the_target_site_get_the_sign_in() {
+            let (shelf, captured) = four_hosts();
+            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let root = scratch("sign-in");
+            let exports = export_folders(&hosts, &captured, "sid=made-up", &root);
+            let mut secrets: Vec<(&str, bool)> = Vec::new();
+            for (host, export) in hosts.full.iter().zip(&exports) {
+                export.write().expect("the export writes");
+                let file = export.dir.join(rever_api_export::folder::SECRETS_JSON);
+                secrets.push((host.site.title.as_str(), file.exists()));
+            }
+            let api = std::fs::read_to_string(
+                exports[0].dir.join(rever_api_export::folder::SECRETS_JSON),
+            )
+            .expect("the site's folder has secrets.json");
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(
+                secrets,
+                [
+                    ("api.shop.test", true),
+                    ("pay.partner.test", false),
+                    ("www.shop.test", true),
+                ]
+            );
+            assert!(
+                api.contains("Bearer made-up") && api.contains("sid=made-up"),
+                "{api}"
+            );
+            // The partner's bearer header was captured, and still stays out.
+            let partner = &hosts.full[1];
+            assert_eq!(partner.why, Why::CalledAsApi);
+            assert_eq!(
+                export_sign_in(partner, &captured, Some("sid=made-up".into())),
+                None
+            );
+            assert_eq!(
+                unsigned_note(&[partner.site.title.clone()]).as_deref(),
+                Some(
+                    "Your sign-in was left out for pay.partner.test: it is not the scan target's site."
+                )
+            );
+        }
+
+        #[test]
+        fn a_tenant_of_a_shared_hosting_suffix_is_a_site_of_its_own() {
+            for (target, origin, same) in [
+                (
+                    "https://myapp.vercel.app/",
+                    "https://other.vercel.app",
+                    false,
+                ),
+                (
+                    "https://myapp.vercel.app/",
+                    "https://api.myapp.vercel.app",
+                    true,
+                ),
+                (
+                    "https://user.github.io/app",
+                    "https://other.github.io",
+                    false,
+                ),
+                (
+                    "https://shop.herokuapp.com/",
+                    "https://evil.herokuapp.com",
+                    false,
+                ),
+                ("https://www.shop.co.kr/", "https://api.shop.co.kr", true),
+                ("https://www.shop.co.kr/", "https://other.co.kr", false),
+                ("https://www.shop.test/", "https://api.shop.test", true),
+                ("http://127.0.0.1:8780/", "http://127.0.0.1:9000", true),
+            ] {
+                assert_eq!(same_site(target, origin), same, "{target} and {origin}");
+            }
+            // A sibling tenant the pages called with a bearer header gets a section of
+            // another site, and no sign-in.
+            let shelf = [
+                site(
+                    "https://myapp.vercel.app",
+                    vec![evidenced("GET", "/api/me", "t1")],
+                ),
+                site(
+                    "https://other.vercel.app",
+                    vec![evidenced("GET", "/api/feed", "t2")],
+                ),
+            ];
+            let bearer = [("Authorization", "Bearer made-up")];
+            let json = "application/json";
+            let captured = [
+                call(
+                    "t1",
+                    "https://myapp.vercel.app/api/me",
+                    "Fetch",
+                    json,
+                    &bearer,
+                ),
+                call(
+                    "t2",
+                    "https://other.vercel.app/api/feed",
+                    "Fetch",
+                    json,
+                    &bearer,
+                ),
+            ];
+            let hosts = api_hosts(&shelf, &[], &captured, "https://myapp.vercel.app/");
+            let signed: Vec<(&str, Why, bool)> = hosts
+                .full
+                .iter()
+                .map(|host| {
+                    let sign_in = export_sign_in(host, &captured, None);
+                    (host.site.title.as_str(), host.why, sign_in.is_some())
+                })
+                .collect();
+            assert_eq!(
+                signed,
+                [
+                    ("myapp.vercel.app", Why::SameSite, true),
+                    ("other.vercel.app", Why::CalledAsApi, false),
+                ]
+            );
+        }
+
+        #[test]
+        fn no_secret_value_reaches_the_report_the_map_or_the_notice() {
+            let (shelf, captured) = four_hosts();
+            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let left_out = LeftOut {
+                hidden: 1,
+                parents: vec![("/reset?access_token=made-up-parent-token".to_owned(), 2)],
+                ledger_full: 0,
+            };
+            let mut input = api_report_input(ReportMeta::default(), WWW, &[], &hosts, None, 0);
+            input.notes = report_notes(&hosts, &left_out, Lang::En, false);
+            let html = rever_scan_report::render(&input);
+            let map = api_map_markdown(&hosts, WWW, 0, &Summaries::default(), &left_out, Lang::En);
+            let note = unsigned_note(&["pay.partner.test".to_owned()]).unwrap_or_default();
+            for text in [&html, &map, &note] {
+                assert!(!text.contains("made-up"), "{text}");
+            }
+            assert!(map.contains("2 page(s) under `/reset?‹"), "{map}");
+        }
+
+        #[test]
+        fn a_tracker_that_answers_json_to_a_fetch_gets_a_section() {
+            // shortcut: today's rule gives any fetch answered with JSON a section, a
+            // tracker's too; a narrower rule is an open question.
+            let shelf = [site(
+                "https://collect.tracker.test",
+                vec![evidenced("POST", "/v1/events", "k1")],
+            )];
+            let captured = [call(
+                "k1",
+                "https://collect.tracker.test/v1/events",
+                "Fetch",
+                "application/json",
+                &[],
+            )];
+            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let full: Vec<(&str, Why)> = hosts
+                .full
+                .iter()
+                .map(|host| (host.site.title.as_str(), host.why))
+                .collect();
+            assert_eq!(full, [("collect.tracker.test", Why::CalledAsApi)]);
+            assert_eq!(export_sign_in(&hosts.full[0], &captured, None), None);
+        }
+
+        #[test]
+        fn hosts_that_slug_alike_get_folders_of_their_own() {
+            let shelf = [
+                site("https://api.shop.test", vec![structure("GET", "/v1/me")]),
+                site("https://api-shop.test", vec![structure("GET", "/v1/me")]),
+                site("http://api.shop.test", vec![structure("GET", "/v1/you")]),
+            ];
+            let mut bundles: Vec<ApiBundle> = shelf
+                .iter()
+                .map(|site| api_bundle(site, &[], "rever test", &Record::new()))
+                .collect();
+            let before: Vec<String> = bundles.iter().map(|b| b.site.clone()).collect();
+            unique_sites(&mut bundles);
+            let after: Vec<String> = bundles.iter().map(|b| b.site.clone()).collect();
+            let unique: HashSet<&String> = after.iter().collect();
+            assert_eq!(unique.len(), 3, "{before:?} became {after:?}");
+            assert_eq!(after[0], before[0]);
+            assert!(after[1].starts_with(&before[1]), "{after:?}");
+        }
+
         #[test]
         fn the_map_has_a_section_per_host_and_lists_the_rest_by_name() {
             let (shelf, captured) = four_hosts();
@@ -1646,7 +1994,7 @@ pub(crate) mod tests {
                 [
                     "13 page(s) under `/article/*` were left out.",
                     "2 page(s) were left out: the page ledger was full.",
-                    "4 framework file(s) of this site are hidden. Turn off Hide static in the API \
+                    "4 framework file(s) the scan saw are hidden. Turn off Hide static in the API \
                      Map to list them in the next report.",
                     "1 endpoint(s) the scan saw on api.shop.test have no command in this map or \
                      the export. The Client shelf keeps the newest 200 of a host.",
@@ -1793,7 +2141,7 @@ pub(crate) mod tests {
             );
             assert!(
                 map.contains(
-                    "2 framework file(s) of this site are hidden. Turn off Hide static in the \
+                    "2 framework file(s) the scan saw are hidden. Turn off Hide static in the \
                      API Map to list them in the next report."
                 ),
                 "{map}"
@@ -1832,7 +2180,7 @@ pub(crate) mod tests {
                 "## 이전 세션에서 본 엔드포인트".to_owned(),
                 "엔드포인트 1개입니다. 이번 스캔은 이 엔드포인트를 호출하지 않았습니다.".to_owned(),
                 "마지막 상태 201".to_owned(),
-                "이 사이트의 프레임워크 파일 3개를 숨겼습니다.".to_owned(),
+                "스캔이 본 프레임워크 파일 3개를 숨겼습니다.".to_owned(),
                 "- `GET /api/cart`: 장바구니를 읽습니다.".to_owned(),
             ] {
                 assert!(map.contains(&line), "{line}\n{map}");

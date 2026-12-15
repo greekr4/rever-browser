@@ -1252,8 +1252,9 @@ impl Browser {
 
     /// `Export CLI` or `Export MCP`: write a bundle folder per host of the API scan
     /// with a section to `~/Downloads/rever-api-<host>-<date>/`, copy the lines that use
-    /// them and show the first in Finder. With Include my sign-in each folder carries
-    /// `secrets.json`, which needs the tab's cookies of its host first.
+    /// them and show the first in Finder. With Include my sign-in the folder of each host
+    /// of the target's site carries `secrets.json`, which needs the tab's cookies of its
+    /// host first. A host of another domain gets no sign-in, and the notice says so.
     pub fn export_api_scan(&mut self, cli: bool, cx: &mut Context<Self>) {
         let Some(scan) = self.scan.as_ref() else {
             return;
@@ -1282,66 +1283,65 @@ impl Browser {
             .collect();
         let generator = format!("rever {}", env!("CARGO_PKG_VERSION"));
         let all = self.scan_summaries(scan);
-        let bundles: Vec<(
-            rever_cli_spec::shelf::ShelfSite,
-            rever_api_export::bundle::ApiBundle,
-        )> = hosts
-            .into_iter()
+        let mut bundles: Vec<rever_api_export::bundle::ApiBundle> = hosts
+            .iter()
             .map(|host| {
                 let summaries = crate::scan_summary::by_name(&host.site, &all);
-                let bundle =
-                    crate::scan_report::api_bundle(&host.site, &captured, &generator, &summaries);
-                (host.site, bundle)
+                crate::scan_report::api_bundle(&host.site, &captured, &generator, &summaries)
             })
             .collect();
+        crate::scan_report::unique_sites(&mut bundles);
         if !self.scan_sign_in {
-            let bundles = bundles
-                .into_iter()
-                .map(|(_, bundle)| (bundle, None))
-                .collect();
-            self.finish_api_export(bundles, cli, cx);
+            let bundles = bundles.into_iter().map(|bundle| (bundle, None)).collect();
+            self.finish_api_export(bundles, None, cli, cx);
             return;
         }
-        let asked: Vec<_> = bundles
+        // Only a host of the target's site gets the sign-in, so only its cookies are read.
+        let unsigned: Vec<String> = hosts
+            .iter()
+            .filter(|host| host.why != crate::scan_report::Why::SameSite)
+            .map(|host| host.site.title.clone())
+            .collect();
+        let note = crate::scan_report::unsigned_note(&unsigned);
+        let asked: Vec<_> = hosts
             .into_iter()
-            .map(|(site, bundle)| {
-                let (answer, cookies) = oneshot::channel();
-                let _ = self
-                    .tool_tx
-                    .unbounded_send(bridge::Command::Cookies(site.base_url.clone(), answer));
-                (site, bundle, cookies)
+            .zip(bundles)
+            .map(|(host, bundle)| {
+                let cookies = (host.why == crate::scan_report::Why::SameSite).then(|| {
+                    let (answer, cookies) = oneshot::channel();
+                    let _ = self.tool_tx.unbounded_send(bridge::Command::Cookies(
+                        host.site.base_url.clone(),
+                        answer,
+                    ));
+                    cookies
+                });
+                (host, bundle, cookies)
             })
             .collect();
         let _ = self.wake.unbounded_send(());
         cx.spawn(async move |this, cx| {
             let mut signed = Vec::new();
-            for (site, bundle, cookies) in asked {
-                let cookie = cookies.await.ok().and_then(Result::ok).map(|jar| {
-                    jar.iter()
-                        .map(|cookie| format!("{}={}", cookie.name, cookie.value))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                });
-                let mut session: Vec<String> = site
-                    .endpoints
-                    .iter()
-                    .flat_map(|endpoint| endpoint.command.session_headers.iter().cloned())
-                    .collect();
-                session.sort();
-                session.dedup();
-                let sign_in = rever_api_export::folder::SignIn {
-                    headers: crate::scan_report::sign_in_headers(
-                        &captured,
-                        &site.base_url,
-                        &session,
-                        cookie,
-                    ),
-                    captured_at: now_ms(),
+            for (host, bundle, cookies) in asked {
+                let cookie = match cookies {
+                    Some(cookies) => cookies.await.ok().and_then(Result::ok).map(|jar| {
+                        jar.iter()
+                            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    }),
+                    None => None,
                 };
-                signed.push((bundle, Some(sign_in)));
+                let sign_in =
+                    crate::scan_report::export_sign_in(&host, &captured, cookie).map(|headers| {
+                        rever_api_export::folder::SignIn {
+                            headers,
+                            captured_at: now_ms(),
+                        }
+                    });
+                signed.push((bundle, sign_in));
             }
             let _ = this.update(cx, |this, cx| {
-                this.finish_api_export(signed, cli, cx);
+                this.finish_api_export(signed, note, cli, cx);
             });
         })
         .detach();
@@ -1353,6 +1353,7 @@ impl Browser {
             rever_api_export::bundle::ApiBundle,
             Option<rever_api_export::folder::SignIn>,
         )>,
+        note: Option<String>,
         cli: bool,
         cx: &mut Context<Self>,
     ) {
@@ -1403,11 +1404,14 @@ impl Browser {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = shown;
-        self.scan_export_notice = Some(
-            self.lang
-                .t("scan.panel.exported")
-                .replace("{path}", &dirs.join("\n")),
-        );
+        let saved = self
+            .lang
+            .t("scan.panel.exported")
+            .replace("{path}", &dirs.join("\n"));
+        self.scan_export_notice = Some(match note {
+            Some(note) => format!("{saved} {note}"),
+            None => saved,
+        });
         // The report shows the attach commands once there are folders they point at.
         self.scan_mcp = Some(rever_scan_report::McpInfo {
             tools,
