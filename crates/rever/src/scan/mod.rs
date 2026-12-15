@@ -130,6 +130,21 @@ const PAGES_PER_TEMPLATE: usize = 2;
 /// worker each: `/article/how-to` and `/article/why` are names, not ids, so the
 /// page key keeps them apart.
 const PAGES_PER_PARENT: usize = 8;
+/// Pages of one shape ([`parent_shape`]) in a row that found no new endpoint, after
+/// the shape's first explored page, before the rest of the shape is left out. A
+/// page that finds one starts the count again.
+const SHAPE_REPEATS: u8 = 2;
+
+/// How the pages of one shape went: the shape is sampled, not walked.
+#[derive(Debug, Default)]
+struct ShapeRun {
+    /// A page of the shape was explored.
+    explored: bool,
+    /// Pages in a row since then that found no new endpoint.
+    repeats: u8,
+    /// The shape had its [`SHAPE_REPEATS`]: its other pages are left out.
+    closed: bool,
+}
 /// The page budget a Red Team scan starts with when the dialog's field is empty. It
 /// probes each page with a model.
 pub(crate) const RED_TEAM_PAGES: u32 = 8;
@@ -940,6 +955,16 @@ pub struct ScanRun {
     left_out: std::collections::HashSet<String>,
     /// Pages left out under each parent that had its [`PAGES_PER_PARENT`].
     cut_parents: std::collections::BTreeMap<String, usize>,
+    /// The sampling of each page shape ([`SHAPE_REPEATS`]).
+    shapes: std::collections::HashMap<String, ShapeRun>,
+    /// Pages left out of each shape that had its repeats.
+    repeat_shapes: std::collections::BTreeMap<String, usize>,
+    /// The shapes a tab was given a page of: their next pages wait behind new shapes.
+    visited_shapes: std::collections::HashSet<String>,
+    /// New endpoints each page's tab called, by page URL.
+    found: std::collections::HashMap<String, u32>,
+    /// The page each scan tab was last given.
+    on_tab: std::collections::HashMap<usize, String>,
     /// Pages left out because the ledger held [`PAGE_CAP`] pages.
     ledger_left_out: usize,
     /// The scan logged that its model gives no token count.
@@ -1054,6 +1079,11 @@ impl ScanRun {
             parents: Default::default(),
             left_out: Default::default(),
             cut_parents: Default::default(),
+            shapes: Default::default(),
+            repeat_shapes: Default::default(),
+            visited_shapes: Default::default(),
+            found: Default::default(),
+            on_tab: Default::default(),
             ledger_left_out: 0,
             uncounted_noted: false,
             failed_in_a_row: 0,
@@ -1406,7 +1436,7 @@ impl ScanRun {
             {
                 continue;
             }
-            if self.parent_full(&link) {
+            if self.repeat_shape(&link) || self.parent_full(&link) {
                 continue;
             }
             // The ledger did not know the page, so a refusal means it is full.
@@ -1482,6 +1512,86 @@ impl ScanRun {
         }
     }
 
+    /// The scan tab `tab` called an endpoint the scan did not have: it counts for
+    /// the page the tab loads or holds.
+    pub fn endpoint_found(&mut self, tab: usize) {
+        if let Some(url) = self.loading.get(&tab).or_else(|| self.on_tab.get(&tab)) {
+            *self.found.entry(url.clone()).or_default() += 1;
+        }
+    }
+
+    /// The page `url` was explored and its tab called `found` new endpoints. After
+    /// the first page of its shape, [`SHAPE_REPEATS`] pages in a row that found none
+    /// leave the rest of the shape out.
+    fn sample(&mut self, url: &str, found: u32) {
+        let Some(shape) = parent_shape(url) else {
+            return;
+        };
+        let run = self.shapes.entry(shape.clone()).or_default();
+        if run.closed {
+            return;
+        }
+        if !std::mem::replace(&mut run.explored, true) {
+            return;
+        }
+        run.repeats = if found == 0 {
+            run.repeats.saturating_add(1)
+        } else {
+            0
+        };
+        if run.repeats < SHAPE_REPEATS {
+            return;
+        }
+        run.closed = true;
+        self.log(
+            LineKind::Phase,
+            format!(
+                "{SHAPE_REPEATS} pages of {shape} in a row found no new endpoint. Its other pages are left out"
+            ),
+            None,
+        );
+        self.record(
+            "shape_sampled",
+            json!({ "shape": shape, "repeats": SHAPE_REPEATS }),
+        );
+        // The pages that wait without a tab leave the queue.
+        let waiting = self.without_a_tab();
+        let out: Vec<String> = self
+            .queue
+            .iter()
+            .filter(|job| {
+                job.attempts == 0 && waiting(job) && parent_shape(&job.url).as_ref() == Some(&shape)
+            })
+            .map(|job| job.url.clone())
+            .collect();
+        self.queue.retain(|job| !out.contains(&job.url));
+        for url in out {
+            self.mark_tile(&url, TabStatus::Skipped, 0);
+            self.leave_out_repeat(shape.clone(), &url);
+        }
+    }
+
+    /// Whether `url` belongs to a shape that had its repeats: then it is left out.
+    fn repeat_shape(&mut self, url: &str) -> bool {
+        let Some(shape) = parent_shape(url) else {
+            return false;
+        };
+        if !self.shapes.get(&shape).is_some_and(|run| run.closed) {
+            return false;
+        }
+        self.leave_out_repeat(shape, url);
+        true
+    }
+
+    /// Count `url` as left out of `shape`, once per page shape.
+    fn leave_out_repeat(&mut self, shape: String, url: &str) {
+        if let Some(key) = shape_of(url)
+            && self.left_out.insert(key)
+        {
+            *self.repeat_shapes.entry(shape).or_default() += 1;
+        }
+    }
+
     /// Queue `url` for an explore worker. Its tile waits for a tab.
     fn queue_page(&mut self, url: String) {
         self.explore_queued += 1;
@@ -1501,6 +1611,7 @@ impl ScanRun {
 
     /// A tab is on its way to `url` or loading it: its template counts as started.
     fn start_page(&mut self, url: &str) {
+        self.visited_shapes.extend(parent_shape(url));
         let waiting = self.waiting_pages();
         if let Some(template) = page_templates(&waiting).get(url) {
             *self.started_count.entry(template.clone()).or_default() += 1;
@@ -1536,11 +1647,22 @@ impl ScanRun {
                     .get(self.queue[at].url.as_str())
                     .is_none_or(|template| !self.started_templates.contains(template))
             };
+            // A page of a shape no tab was given yet goes before a further page of
+            // one that was. When only those are left they run.
+            let new_shape = |url: &str| {
+                parent_shape(url).is_none_or(|shape| !self.visited_shapes.contains(&shape))
+            };
             let fresh_page = self
                 .queue
                 .iter()
                 .enumerate()
-                .position(|(at, job)| ready(job) && fresh(at));
+                .position(|(at, job)| ready(job) && fresh(at) && new_shape(&job.url))
+                .or_else(|| {
+                    self.queue
+                        .iter()
+                        .enumerate()
+                        .position(|(at, job)| ready(job) && fresh(at))
+                });
             // Every page left belongs to a template somebody started on. Of a
             // template that had its fill, the pages are folded.
             let folded: Vec<(String, String, usize)> = self
@@ -1823,6 +1945,7 @@ impl ScanRun {
         match tab {
             Some(tab) => {
                 self.tab_of.insert(url.to_owned(), tab);
+                self.on_tab.insert(tab, url.to_owned());
                 self.loading.remove(&tab);
                 self.place_agent(tab, url);
                 if self.phase == Phase::ApiDiscover && url == self.target {
@@ -2701,6 +2824,13 @@ impl ScanRun {
                 if self.explore && failed.is_none() && turn.actions > 0 {
                     self.explored_details.insert(path_of(url));
                 }
+                // A page that gets another worker keeps what its tab found so far.
+                if self.explore && again.is_none() {
+                    let found = self.found.remove(url).unwrap_or(0);
+                    if failed.is_none() || turn.actions > 0 {
+                        self.sample(url, found);
+                    }
+                }
                 if self.explore
                     && again.is_none()
                     && let Some(&tab) = self.tab_of.get(url)
@@ -3193,6 +3323,9 @@ impl ScanRun {
                 self.ledger_left_out
             ));
         }
+        skipped.extend(self.repeat_shapes.iter().map(|(shape, count)| {
+            format!("{count} page(s) of {shape} were left out: its pages found no new endpoint")
+        }));
         for line in skipped {
             self.log(LineKind::Phase, line, None);
         }
@@ -3401,6 +3534,7 @@ impl ScanRun {
                 "pages_left_out": {
                     "parents": self.cut_parents,
                     "ledger_full": self.ledger_left_out,
+                    "repeats": self.repeat_shapes,
                 },
                 "summaries": summaries,
                 "findings": self.findings,
@@ -7931,6 +8065,167 @@ mod api_scan_tests {
                 (1 + PAGES_PER_PARENT, Some(&12))
             );
             assert!(logged(&scan, "More pages under /article/* are left out"));
+        }
+
+        fn article(n: u32) -> String {
+            format!("{LAB}article/post-{n}")
+        }
+
+        /// A sharing scan with `pages` queued from one link read.
+        fn with_queued(pages: &[String]) -> ScanRun {
+            let mut scan = sharing(None);
+            scan.set_links("");
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.collecting.insert(0);
+            scan.links_collected(0, &links(pages));
+            scan
+        }
+
+        /// Workers on `pages` end done with an action each, after their tabs found
+        /// the given number of new endpoints. One reap takes them all.
+        fn explored(scan: &mut ScanRun, pages: &[(String, u32)]) {
+            for (url, found) in pages {
+                scan.queue.retain(|job| &job.url != url);
+                if *found > 0 {
+                    scan.found.insert(url.clone(), *found);
+                }
+                let mut turn = live_turn(url);
+                (turn.done, turn.actions) = (true, 1);
+                scan.pool.push(turn);
+            }
+            scan.reap_pool();
+        }
+
+        fn shape_left(scan: &ScanRun, part: &str) -> usize {
+            queued(scan).iter().filter(|url| url.contains(part)).count()
+        }
+
+        #[test]
+        fn a_run_of_articles_is_cut_after_its_repeats() {
+            let mut scan = with_queued(&(1..=6).map(article).collect::<Vec<_>>());
+            for page in [(article(1), 3), (article(2), 0), (article(3), 0)] {
+                explored(&mut scan, &[page]);
+            }
+            assert_eq!(
+                (
+                    shape_left(&scan, "/article/"),
+                    scan.repeat_shapes.get("/article/*")
+                ),
+                (0, Some(&3))
+            );
+            // A later link of the shape is left out too, each page once.
+            scan.collecting.insert(0);
+            scan.links_collected(0, &links(&[article(7), article(7), article(4)]));
+            assert_eq!(scan.repeat_shapes.get("/article/*"), Some(&4));
+            let notes = scan
+                .log
+                .iter()
+                .filter(|line| line.text.contains("2 pages of /article/* in a row"))
+                .count();
+            assert_eq!(notes, 1);
+            scan.start_report();
+            assert!(logged(
+                &scan,
+                "4 page(s) of /article/* were left out: its pages found no new endpoint"
+            ));
+        }
+
+        #[test]
+        fn a_page_with_a_new_endpoint_starts_the_repeats_again() {
+            let mut scan = with_queued(&(1..=6).map(article).collect::<Vec<_>>());
+            for page in [
+                (article(1), 1),
+                (article(2), 0),
+                (article(3), 2),
+                (article(4), 0),
+            ] {
+                explored(&mut scan, &[page]);
+            }
+            assert_eq!(
+                (shape_left(&scan, "/article/"), scan.repeat_shapes.len()),
+                (2, 0)
+            );
+        }
+
+        #[test]
+        fn distinct_hyphenated_screens_under_one_parent_are_not_cut() {
+            let screens = [
+                "career-status",
+                "activity-log",
+                "billing-info",
+                "saved-jobs",
+                "alert-rules",
+            ]
+            .map(|name| format!("{LAB}my/{name}"));
+            let mut scan = with_queued(&screens);
+            let each_new: Vec<(String, u32)> =
+                screens[..3].iter().map(|url| (url.clone(), 1)).collect();
+            for page in each_new {
+                explored(&mut scan, &[page]);
+            }
+            assert_eq!(
+                (shape_left(&scan, "/my/"), scan.repeat_shapes.len()),
+                (2, 0)
+            );
+        }
+
+        #[test]
+        fn two_agents_ending_pages_of_one_shape_together_count_once() {
+            let mut scan = with_queued(&(1..=6).map(article).collect::<Vec<_>>());
+            explored(&mut scan, &[(article(1), 2)]);
+            explored(&mut scan, &[(article(2), 0), (article(3), 0)]);
+            let notes = scan
+                .log
+                .iter()
+                .filter(|line| line.text.contains("in a row found no new endpoint"))
+                .count();
+            assert_eq!(
+                (
+                    notes,
+                    shape_left(&scan, "/article/"),
+                    scan.repeat_shapes.get("/article/*")
+                ),
+                (1, 0, Some(&3))
+            );
+        }
+
+        #[test]
+        fn a_new_shape_goes_before_a_further_page_of_a_visited_one() {
+            let mut scan = with_queued(&[article(1), article(2), format!("{LAB}pricing")]);
+            scan.queue.retain(|job| job.url != LAB);
+            scan.start_page(&article(1));
+            scan.queue.retain(|job| job.url != article(1));
+            let first = scan
+                .next_page(|_| true)
+                .map(|at| scan.queue[at].url.clone());
+            scan.queue.retain(|job| !job.url.ends_with("pricing"));
+            // Only a page of a visited shape is left: it still runs.
+            let then = scan
+                .next_page(|_| true)
+                .map(|at| scan.queue[at].url.clone());
+            assert_eq!(
+                (first, then),
+                (Some(format!("{LAB}pricing")), Some(article(2)))
+            );
+        }
+
+        #[test]
+        fn a_new_endpoint_counts_for_the_page_on_the_tab_that_called_it() {
+            let mut scan = sharing(None);
+            scan.tab_opened(&article(1), Some(2));
+            scan.endpoint_found(2);
+            scan.loading.insert(2, article(2));
+            scan.endpoint_found(2);
+            scan.endpoint_found(4);
+            assert_eq!(
+                (
+                    scan.found.get(&article(1)),
+                    scan.found.get(&article(2)),
+                    scan.found.len()
+                ),
+                (Some(&1), Some(&1), 2)
+            );
         }
 
         #[test]

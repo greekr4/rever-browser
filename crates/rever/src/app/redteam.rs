@@ -731,6 +731,21 @@ impl Browser {
         if scan.running() {
             let arrivals = scan.endpoints.apply(&self.stores.traffic.lock().unwrap());
             scan.note_endpoints(arrivals.iter().map(|arrival| arrival.key.as_str()));
+            // A new endpoint counts for the page of the scan tab that called it.
+            for key in arrivals
+                .iter()
+                .filter(|arrival| arrival.new)
+                .filter_map(|arrival| arrival.tab_id)
+            {
+                let slot = self
+                    .scan_slot_ids
+                    .iter()
+                    .find(|(_, id)| self.engine.webview_u64(**id) == Some(key))
+                    .map(|(slot, _)| *slot);
+                if let Some(slot) = slot {
+                    scan.endpoint_found(slot);
+                }
+            }
             let traffic = self.stores.traffic.clone();
             self.stores
                 .client
