@@ -1475,11 +1475,22 @@ mod tests {
         // Each tapped request as its id and body, and each answer as its id and status.
         static TAPPED: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
         static ANSWERED: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
+        // Each answer's id and whether its headers still carry the held id.
+        static ANSWER_ID: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
         net::tap::set_network_tap(|event| match event {
             net::tap::NetworkTapEvent::Request { id, body, .. } => {
                 TAPPED.lock().unwrap().push((id, body));
             }
-            net::tap::NetworkTapEvent::Response { id, status, .. } => {
+            net::tap::NetworkTapEvent::Response {
+                id,
+                status,
+                headers,
+                ..
+            } => {
+                ANSWER_ID.lock().unwrap().push((
+                    id.clone(),
+                    headers.contains_key(net::request_interceptor::HELD_ID_HEADER),
+                ));
                 // The body was tapped first: a call is taken in once it has a status.
                 let first = TAPPED
                     .lock()
@@ -1554,6 +1565,14 @@ mod tests {
                 .find(|(answered, _)| answered == id)
                 .map(|(_, status)| *status)
         };
+        let answer_has_id = |id: &str| {
+            ANSWER_ID
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(answered, _)| answered == id)
+                .map(|(_, has)| *has)
+        };
         let body_tapped = page.spin(|_| save_id().is_some_and(|id| answered(&id).is_some()));
         let blocks = fence::get_fence_blocks();
         fence::release_strict_fence();
@@ -1571,6 +1590,8 @@ mod tests {
         let body = tapped_body(&id).unwrap();
         assert_eq!(body, r#"{"user":{"name":"made-up"},"items":[{"id":7}]}"#);
         assert_eq!(answered(&id), Some(204), "the 204 came before the body");
+        // The id the app put on the answer is stripped from the Response the page gets.
+        assert_eq!(answer_has_id(&id), Some(false));
     }
 
     fn cursor_none_is_reported(page: &mut Headless) {
