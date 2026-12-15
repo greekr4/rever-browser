@@ -115,14 +115,19 @@ const QUIET_CAP: Duration = Duration::from_secs(30);
 /// Links read from one explored page at most, before the ledger and the Pages
 /// value thin them.
 const FRONTIER_LINKS: usize = 200;
-/// How long one explore worker may act on its page.
-const EXPLORE_DEADLINE: Duration = Duration::from_secs(3 * 60);
+/// How long an explore worker may go without a page action (a stuck model call or
+/// page) before it is stopped.
+const EXPLORE_IDLE: Duration = Duration::from_secs(3 * 60);
 /// Explore workers at once, one per agent tab. Each one paints its tab (about 120MB
 /// of GPU memory) and runs a CLI child next to it. Five is the owner's choice of
 /// 2026-12-14.
 const EXPLORE_PARALLEL: usize = 5;
-/// Page actions one explore worker may take. Its session ends on the result of the last.
-const EXPLORE_ACTION_CAP: u8 = 12;
+/// Page actions in a row that found no new endpoint for the page
+/// ([`novelty::novelty_key`]) before its explore worker ends.
+pub const FRUITLESS_ACTIONS: u8 = 6;
+/// The most page actions one explore worker takes, for a page that finds a new
+/// endpoint on every action. The page then counts as left unfinished.
+const EXPLORE_ACTION_BACKSTOP: u8 = 100;
 /// Pages of one template an exploring scan starts at most. The rest of the
 /// template's pages leave the queue: the product pages of a shop have the same
 /// controls.
@@ -526,6 +531,10 @@ struct AgentTab {
     tab: usize,
     page: String,
     actions: u8,
+    /// New endpoints its page found ([`Pace::found`]).
+    endpoints: u32,
+    /// [`Pace::fruitless`] of its worker.
+    fruitless: u8,
     action: Option<String>,
 }
 
@@ -542,8 +551,10 @@ pub struct ScanAgent {
     pub working: bool,
     /// Page actions the tab's worker took.
     pub actions: u8,
-    /// The most page actions one worker may take: exploring scans only.
-    pub cap: Option<u8>,
+    /// New endpoints the tab's page found: exploring scans only.
+    pub endpoints: Option<u32>,
+    /// Page actions in a row that found none, of [`FRUITLESS_ACTIONS`].
+    pub fruitless: u8,
     /// The last thing a worker did in the tab, as the log says it.
     pub action: Option<String>,
 }
@@ -746,8 +757,11 @@ struct Turn {
     /// the model's API failing, so it is neither a warning nor worth another worker.
     stopped: bool,
     started: Instant,
-    /// Only the pooled workers are capped; the sequential phases are not.
+    /// Only the pooled workers are capped; the sequential phases are not. The time
+    /// counts from the start, or for an explore worker from its last page action.
     limit: Option<Duration>,
+    /// How an explore worker's page actions went.
+    pace: Pace,
     /// Page actions an explore worker took ([`EXPLORE_ACTIONS`]).
     actions: u8,
     /// Tool calls the worker made.
@@ -794,6 +808,7 @@ impl Turn {
             tokens: 0,
             pending_calls: Vec::new(),
             text_seen: 0,
+            pace: Pace::default(),
         });
         Ok(())
     }
@@ -806,10 +821,8 @@ impl Turn {
     }
 
     fn over_deadline(&self) -> bool {
-        !self.done
-            && self
-                .limit
-                .is_some_and(|limit| self.started.elapsed() >= limit)
+        let since = self.pace.acted.unwrap_or(self.started);
+        !self.done && self.limit.is_some_and(|limit| since.elapsed() >= limit)
     }
 
     /// Stop the turn at its cap. Dropping the session kills the CLI child; what
@@ -826,6 +839,17 @@ impl Turn {
         self.done = true;
         Some(secs)
     }
+}
+
+/// How an explore worker's page actions went.
+#[derive(Debug, Default)]
+struct Pace {
+    /// When it took its last page action.
+    acted: Option<Instant>,
+    /// Page actions since its page last found a new endpoint.
+    fruitless: u8,
+    /// New endpoints its page had found when it last looked.
+    found: u32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1005,6 +1029,8 @@ pub struct ScanRun {
     repeat_shapes: std::collections::BTreeMap<String, usize>,
     /// Pages left out of each host that had its [`HOST_REPEATS`].
     repeat_hosts: std::collections::BTreeMap<String, usize>,
+    /// Pages whose worker took [`EXPLORE_ACTION_BACKSTOP`] actions.
+    unfinished: usize,
     /// The shapes a tab was given a page of: their next pages wait behind new shapes.
     visited_shapes: std::collections::HashSet<String>,
     /// Calls new to the scan ([`novelty::novelty_key`]) each page sent, by page URL.
@@ -1135,6 +1161,7 @@ impl ScanRun {
             shapes: Default::default(),
             repeat_shapes: Default::default(),
             repeat_hosts: Default::default(),
+            unfinished: 0,
             visited_shapes: Default::default(),
             found: Default::default(),
             novel: Default::default(),
@@ -1401,7 +1428,8 @@ impl ScanRun {
                     .iter()
                     .any(|turn| !turn.done && self.tab_of_turn(turn) == Some(agent.tab)),
                 actions: agent.actions,
-                cap: self.explore.then_some(EXPLORE_ACTION_CAP),
+                endpoints: self.explore.then_some(agent.endpoints),
+                fruitless: agent.fruitless,
                 action: agent.action.clone(),
             })
             .collect()
@@ -1428,7 +1456,7 @@ impl ScanRun {
     fn place_agent(&mut self, tab: usize, url: &str) {
         if let Some(agent) = self.agent_tabs.iter_mut().find(|agent| agent.tab == tab) {
             agent.page = url.to_owned();
-            agent.actions = 0;
+            (agent.actions, agent.endpoints, agent.fruitless) = (0, 0, 0);
             agent.action = None;
             return;
         }
@@ -1438,6 +1466,8 @@ impl ScanRun {
             tab,
             page: url.to_owned(),
             actions: 0,
+            endpoints: 0,
+            fruitless: 0,
             action: None,
         });
     }
@@ -2435,10 +2465,38 @@ impl ScanRun {
                             .iter()
                             .filter(|(tool, _)| EXPLORE_ACTIONS.contains(&tool.as_str()))
                             .count();
+                        // A call looks back: the actions before it had their calls
+                        // answered by now.
+                        let found = turn
+                            .url
+                            .as_ref()
+                            .and_then(|url| self.found.get(url))
+                            .copied()
+                            .unwrap_or(0);
+                        if found > turn.pace.found {
+                            turn.pace.found = found;
+                            turn.pace.fruitless = 0;
+                        }
+                        if turn.pace.fruitless >= FRUITLESS_ACTIONS && !turn.done {
+                            self.turn_log(
+                                turn,
+                                LineKind::Phase,
+                                format!(
+                                    "{FRUITLESS_ACTIONS} actions in a row found no new endpoint. The worker stopped"
+                                ),
+                            );
+                            self.cut_turn(turn, "no_new_endpoint");
+                            continue;
+                        }
+                        if acts > 0 {
+                            turn.pace.acted = Some(Instant::now());
+                            turn.pace.fruitless = turn.pace.fruitless.saturating_add(acts as u8);
+                        }
                         turn.actions = turn.actions.saturating_add(acts as u8);
-                        let actions = turn.actions;
+                        let (actions, fruitless) = (turn.actions, turn.pace.fruitless);
                         if let Some(agent) = self.agent_of_turn(turn) {
-                            agent.actions = actions;
+                            (agent.actions, agent.endpoints, agent.fruitless) =
+                                (actions, found, fruitless);
                         }
                     }
                     if let Some((_, args)) = calls.iter().find(|(tool, _)| tool == "finding_add") {
@@ -2547,10 +2605,13 @@ impl ScanRun {
                 format!("Left the site for {key}. The worker stopped"),
                 "left_site",
             )
-        } else if turn.actions >= EXPLORE_ACTION_CAP {
+        } else if turn.actions >= EXPLORE_ACTION_BACKSTOP && !turn.done {
+            self.unfinished += 1;
             (
-                format!("{EXPLORE_ACTION_CAP} actions taken. The worker stopped"),
-                "action_cap",
+                format!(
+                    "{EXPLORE_ACTION_BACKSTOP} actions taken and new endpoints still came. The page is left unfinished"
+                ),
+                "action_backstop",
             )
         } else {
             return;
@@ -2577,9 +2638,16 @@ impl ScanRun {
                 // Also on stderr: a stopped worker is what makes a slow scan
                 // finish, and a headless run has no dialog log to read.
                 eprintln!("[scan] worker stopped at its {secs}s cap");
+                let reason = if self.explore {
+                    let why = format!("No page action for {secs} s. The worker stopped");
+                    self.turn_log(&turn, LineKind::Phase, why);
+                    "idle"
+                } else {
+                    "time_cap"
+                };
                 self.record(
                     "cut",
-                    json!({ "worker": worker_name(turn.id), "reason": "time_cap", "secs": secs }),
+                    json!({ "worker": worker_name(turn.id), "reason": reason, "secs": secs }),
                 );
             }
             self.pool.push(turn);
@@ -3063,7 +3131,7 @@ impl ScanRun {
             let limit = Some(if self.phase == Phase::ProbeWorkers {
                 PROBE_DEADLINE
             } else if self.explore {
-                EXPLORE_DEADLINE
+                EXPLORE_IDLE
             } else {
                 WORKER_DEADLINE
             });
@@ -3473,6 +3541,12 @@ impl ScanRun {
         skipped.extend(self.repeat_hosts.iter().map(|(host, count)| {
             format!("{count} page(s) on {host} were left out: its pages found no new endpoint")
         }));
+        if self.unfinished > 0 {
+            skipped.push(format!(
+                "{} page(s) were left unfinished: new endpoints still came after {EXPLORE_ACTION_BACKSTOP} actions",
+                self.unfinished
+            ));
+        }
         for line in skipped {
             self.log(LineKind::Phase, line, None);
         }
@@ -3555,6 +3629,7 @@ impl ScanRun {
                     tokens: 0,
                     pending_calls: Vec::new(),
                     text_seen: 0,
+                    pace: Pace::default(),
                 };
                 if let Some(session) = turn.session.as_mut() {
                     let _ = session.send(&prompt);
@@ -3613,21 +3688,22 @@ impl ScanRun {
             }
         }
         let parallel = self.agent_slots();
-        let worker_secs = if self.explore {
-            EXPLORE_DEADLINE
-        } else {
-            WORKER_DEADLINE
-        };
         let budget = if self.explore {
             json!({
                 "pages": self.pages,
                 "per_parent": PAGES_PER_PARENT,
-                "worker_secs": worker_secs.as_secs(),
-                "actions": EXPLORE_ACTION_CAP,
+                "idle_secs": EXPLORE_IDLE.as_secs(),
+                "fruitless_actions": FRUITLESS_ACTIONS,
+                "action_backstop": EXPLORE_ACTION_BACKSTOP,
+                "repeats": {
+                    "items": SHAPE_REPEATS,
+                    "words": WORD_REPEATS,
+                    "host": HOST_REPEATS,
+                },
             })
         } else {
             json!({
-                "worker_secs": worker_secs.as_secs(),
+                "worker_secs": WORKER_DEADLINE.as_secs(),
                 "probe_secs": PROBE_DEADLINE.as_secs(),
             })
         };
@@ -3683,6 +3759,7 @@ impl ScanRun {
                     "ledger_full": self.ledger_left_out,
                     "repeats": self.repeat_shapes,
                     "hosts": self.repeat_hosts,
+                    "unfinished": self.unfinished,
                 },
                 "summaries": summaries,
                 "findings": self.findings,
@@ -3730,7 +3807,6 @@ impl ScanRun {
         let scene = activity::Scene {
             at: at as u32,
             tokens: self.tokens_total,
-            action_cap: self.explore.then_some(EXPLORE_ACTION_CAP),
             agent_of_tab: &agent_of_tab,
             page_agent,
         };
@@ -5961,6 +6037,7 @@ mod tests {
             tokens: 0,
             pending_calls: Vec::new(),
             text_seen: 0,
+            pace: Pace::default(),
         }
     }
 
@@ -6692,13 +6769,14 @@ mod api_scan_tests {
                 done: false,
                 stopped: false,
                 started: Instant::now(),
-                limit: Some(EXPLORE_DEADLINE),
+                limit: Some(EXPLORE_IDLE),
                 actions: 0,
                 calls: 0,
                 id: 1,
                 tokens: 0,
                 pending_calls: Vec::new(),
                 text_seen: 0,
+                pace: Pace::default(),
             };
             turn.label = Some(short_tag(url));
             turn
@@ -7651,19 +7729,77 @@ mod api_scan_tests {
             );
         }
 
+        /// `n` page actions on `turn`, the page finding a new endpoint before each
+        /// when `finding`.
+        fn act(scan: &mut ScanRun, turn: &mut Turn, n: usize, finding: bool) {
+            for _ in 0..n {
+                if finding {
+                    *scan.found.entry(LAB.to_owned()).or_default() += 1;
+                }
+                scan.apply_events(turn, action("browser_click", LAB));
+            }
+        }
+
         #[test]
-        fn the_twelfth_action_ends_the_session() {
+        fn a_worker_goes_on_while_its_page_finds_new_endpoints() {
             let mut scan = exploring(8);
             let mut turn = live_turn(LAB);
-            for _ in 0..11 {
-                scan.apply_events(&mut turn, action("browser_click", LAB));
-            }
-            let after_eleven = turn.done;
-            scan.apply_events(&mut turn, action("browser_type", LAB));
+            act(&mut scan, &mut turn, 30, true);
+            assert_eq!((turn.actions, turn.done), (30, false));
+        }
+
+        #[test]
+        fn six_fruitless_actions_in_a_row_end_the_worker() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            act(&mut scan, &mut turn, 5, false);
+            // The calls of the fifth arrive: the next action starts a new run.
+            act(&mut scan, &mut turn, 1, true);
+            act(&mut scan, &mut turn, 4, false);
+            let after_a_new_one = turn.done;
+            act(&mut scan, &mut turn, 1, false);
+            let after_six = turn.done;
+            scan.apply_events(&mut turn, action("browser_snapshot", LAB));
             assert_eq!(
-                (after_eleven, turn.done, turn.stopped, turn.failed.is_none()),
-                (false, true, true, true)
+                (
+                    after_a_new_one,
+                    after_six,
+                    turn.done,
+                    turn.stopped,
+                    turn.failed.is_none()
+                ),
+                (false, false, true, true, true)
             );
+        }
+
+        #[test]
+        fn a_worker_without_an_action_for_its_idle_time_is_stopped() {
+            let long_ago = Instant::now()
+                .checked_sub(EXPLORE_IDLE * 2)
+                .expect("the clock runs past six minutes");
+            let mut acting = live_turn(LAB);
+            (acting.started, acting.pace.acted) = (long_ago, Some(Instant::now()));
+            let mut idle = live_turn(LAB);
+            idle.pace.acted = Some(long_ago);
+            assert_eq!(
+                (acting.enforce_deadline(), idle.enforce_deadline().is_some()),
+                (None, true)
+            );
+        }
+
+        #[test]
+        fn the_backstop_leaves_a_page_that_always_finds_more_unfinished() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            act(
+                &mut scan,
+                &mut turn,
+                usize::from(EXPLORE_ACTION_BACKSTOP) - 1,
+                true,
+            );
+            let before = turn.done;
+            act(&mut scan, &mut turn, 1, true);
+            assert_eq!((before, turn.done, scan.unfinished), (false, true, 1));
         }
 
         #[test]
@@ -8966,10 +9102,10 @@ mod api_scan_tests {
                 (
                     agent.working,
                     agent.actions,
-                    agent.cap,
+                    agent.endpoints,
                     agent.action.is_some_and(|text| !text.is_empty())
                 ),
-                (true, 1, Some(EXPLORE_ACTION_CAP), true)
+                (true, 1, Some(0), true)
             );
         }
 
@@ -9015,7 +9151,7 @@ mod api_scan_tests {
             let mut scan = ScanRun::new(LAB, 3, "probe");
             scan.tab_opened(&named("orders"), Some(4));
             let agent = scan.agents().remove(0);
-            assert_eq!((agent.number, agent.tab, agent.cap), (1, 4, None));
+            assert_eq!((agent.number, agent.tab, agent.endpoints), (1, 4, None));
         }
 
         #[test]
@@ -9066,7 +9202,8 @@ mod api_scan_tests {
                 page: String::new(),
                 working,
                 actions: 0,
-                cap: None,
+                endpoints: None,
+                fruitless: 0,
                 action: None,
             }
         }

@@ -61,8 +61,6 @@ pub(super) struct Scene<'a> {
     pub at: u32,
     /// Tokens the scan spent so far.
     pub tokens: u64,
-    /// The most page actions one worker may take, on an exploring scan.
-    pub action_cap: Option<u8>,
     /// The agent of a tab index.
     pub agent_of_tab: &'a dyn Fn(usize) -> Option<u32>,
     /// The agent of the event's `page`, for a `worker_start`.
@@ -346,10 +344,7 @@ fn worker_end(fields: &Value, started: Option<u32>, scene: &Scene) -> String {
         text.push_str(&format!(". {} tokens", grouped(tokens)));
     }
     if let Some(actions) = number("actions") {
-        match scene.action_cap {
-            Some(cap) => text.push_str(&format!(". {actions} of {cap} actions")),
-            None => text.push_str(&format!(". {actions} actions")),
-        }
+        text.push_str(&format!(". {actions} actions"));
     }
     if let Some(endpoints) = number("endpoints") {
         text.push_str(&format!(". {endpoints} endpoints"));
@@ -471,7 +466,6 @@ mod tests {
         Scene {
             at,
             tokens: 0,
-            action_cap: Some(12),
             agent_of_tab: &|tab| Some(tab as u32 + 1),
             page_agent: Some(2),
         }
@@ -504,7 +498,7 @@ mod tests {
             (
                 Tag::Agent,
                 Some(2),
-                "Done after 42 s. 182,400 tokens. 5 of 12 actions. 3 endpoints".to_owned()
+                "Done after 42 s. 182,400 tokens. 5 actions. 3 endpoints".to_owned()
             )
         );
     }
