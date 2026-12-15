@@ -80,16 +80,22 @@ const PRIVATE_PARTS: [&str; 12] = [
     "pw", "pass", "tel", "name", "addr", "otp", "pin", "hp", "code", "nonce", "nick", "card",
 ];
 
-/// `value` as the report prints it: the value itself while [`SHOW_VALUES`] is on, and
-/// `None` (the caller masks it) when it is off.
+/// Parts of a name that say whose credential it is and not what it holds: they do not
+/// mask a credential word (`user_token`, `account_session`).
+const SUBJECT_PARTS: [&str; 4] = ["user", "account", "member", "customer"];
+
+/// `value` as the report prints it, in both the Credentials part and the parameter
+/// tables: cut to [`VALUE_MAX`] while [`SHOW_VALUES`] is on, and `None` (the caller
+/// masks it) when it is off.
 pub(crate) fn shown(value: &str) -> Option<String> {
-    SHOW_VALUES.then(|| value.to_owned())
+    SHOW_VALUES.then(|| cut(value, VALUE_MAX).to_owned())
 }
 
 /// Whether a header, cookie or field name carries a credential. Only the last segment
 /// of a dotted or bracketed path counts (`auth.email` is an email, `session[password]`
 /// a password), and a name of a password or of personal data never does, as the
-/// parameter tables of #239 mask it.
+/// parameter tables of #239 mask it. A subject part ([`SUBJECT_PARTS`]) does not mask a
+/// credential word.
 pub(crate) fn credential_name(name: &str) -> bool {
     let last = name
         .rsplit(['.', '[', ']'])
@@ -105,7 +111,14 @@ pub(crate) fn credential_name(name: &str) -> bool {
         || parts
             .iter()
             .any(|part| PRIVATE_PARTS.contains(&part.as_str()))
-        || private_part(last);
+        || private_part(
+            &parts
+                .iter()
+                .filter(|part| !SUBJECT_PARTS.contains(&part.as_str()))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("_"),
+        );
     !private
         && (CREDENTIAL_WORDS.iter().any(|word| compact.contains(word))
             || parts
@@ -651,8 +664,15 @@ fn named(
     target: &str,
     budget: &mut usize,
 ) -> Source {
+    let origin = url::Url::parse(&hit.row.url)
+        .ok()
+        .map(|url| url.origin().ascii_serialization());
+    let report_host = hosts
+        .full
+        .iter()
+        .find(|host| origin.as_deref() == Some(host.site.base_url.as_str()));
     if matches!(hit.how, How::Page) {
-        return if same_site(target, &hit.row.url) {
+        return if same_site(target, &hit.row.url) || report_host.is_some() {
             Source::Page {
                 file: file_name(&hit.row.url),
             }
@@ -661,14 +681,7 @@ fn named(
         };
     }
     let Some((_, endpoint)) = of_endpoint.get(hit.row.request_id.as_str()) else {
-        let origin = url::Url::parse(&hit.row.url)
-            .ok()
-            .map(|url| url.origin().ascii_serialization());
-        return match hosts
-            .full
-            .iter()
-            .find(|host| origin.as_deref() == Some(host.site.base_url.as_str()))
-        {
+        return match report_host {
             Some(host) => Source::Host {
                 host: host.site.title.clone(),
             },
@@ -1656,6 +1669,56 @@ mod tests {
     }
 
     #[test]
+    fn a_long_value_is_cut_the_same_in_both_tables() {
+        let hosts = hosts(vec![structure("GET", "/v1/me")]);
+        let long = "a".repeat(9000);
+        let me = sending(
+            call("1", 10, "GET", &format!("{API}/v1/me")),
+            "x-api-key",
+            &long,
+        );
+        let (markdown, html, _) = reports(&hosts, &[me]);
+        let kept = "a".repeat(VALUE_MAX);
+        assert!(!markdown.contains(&long) && !html.contains(&long));
+        assert_eq!(
+            markdown.matches(&format!("`{kept}`")).count(),
+            2,
+            "{markdown}"
+        );
+        assert_eq!(html.matches(&format!("<td>{kept}</td>")).count(), 2);
+    }
+
+    #[test]
+    fn a_page_file_of_a_report_host_on_another_domain_is_named() {
+        let mut hosts = hosts(vec![structure("GET", "/v1/me")]);
+        hosts.full.push(ApiHost {
+            site: site(
+                "https://api.other-made-up.test",
+                vec![structure("GET", "/v2/items")],
+            ),
+            why: Why::CalledAsApi,
+            uncommanded: 0,
+        });
+        let mut script = answering(
+            call("1", 5, "GET", "https://api.other-made-up.test/sdk.js"),
+            "application/javascript",
+            r#"var k="made-up-api-key-0042";"#,
+        );
+        script.resource_type = "Script".to_owned();
+        let me = sending(
+            call("2", 20, "GET", &format!("{API}/v1/me")),
+            "x-api-key",
+            "made-up-api-key-0042",
+        );
+        assert_eq!(
+            only(&trace(&hosts, &[script, me])).source,
+            Source::Page {
+                file: "api.other-made-up.test/sdk.js".to_owned()
+            }
+        );
+    }
+
+    #[test]
     fn names_that_carry_a_credential() {
         for name in [
             "authorization",
@@ -1668,6 +1731,12 @@ mod tests {
             "PHPSESSID",
             "client_secret",
             "x-auth",
+            // A subject part says whose credential it is.
+            "user_token",
+            "userToken",
+            "user_session",
+            "account_token",
+            "x-session-user",
         ] {
             assert!(credential_name(name), "{name}");
         }
@@ -1687,8 +1756,11 @@ mod tests {
             "session[password]",
             "session_password",
             "tokenEmail",
+            "password_token",
+            "email_token",
+            "user_email",
+            "username",
             "user_pwd",
-            "x-session-user",
             // A plain field under a credential named parent.
             "session.theme",
             "auth.provider",
