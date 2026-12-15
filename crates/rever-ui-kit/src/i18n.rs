@@ -27,8 +27,18 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "custom header",
         "사용자 정의 헤더",
     ),
+    (
+        "apiScan.creds.cut",
+        "Only its first 8 KiB is shown",
+        "앞의 8 KiB만 보여 줍니다",
+    ),
     ("apiScan.creds.field", "field", "필드"),
     ("apiScan.creds.heading", "Credentials", "자격 증명"),
+    (
+        "apiScan.creds.host",
+        "issued by a call of {host} that is not a listed endpoint",
+        "{host}의 목록에 없는 호출에서 발급",
+    ),
     (
         "apiScan.creds.issued",
         "issued by {endpoint} ({field})",
@@ -41,9 +51,10 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "apiScan.creds.notCaptured",
-        "sent by the browser (not in the capture)",
-        "브라우저가 보냄 (캡처에 없음)",
+        "set by this response. Sending was not captured",
+        "이 응답이 설정함. 보낸 기록은 캡처에 없음",
     ),
+    ("apiScan.creds.notSearched", "not searched", "찾지 않음"),
     (
         "apiScan.creds.notice",
         "This report contains live credentials. Do not share it.",
@@ -80,6 +91,11 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "알 수 없음은 이 스캔이 캡처한 응답과 페이지 파일 어디에도 값이 없었다는 뜻입니다. 계산하거나 서명한 값일 수 있습니다. 스캔 전에 발급되거나 저장된 값일 수도 있으며 리포트는 이를 구분하지 않습니다.",
     ),
     ("apiScan.creds.value", "Value", "값"),
+    (
+        "apiScan.creds.values",
+        "{n} values were seen and the newest is shown",
+        "값 {n}개를 봤고 가장 새 값을 보여 줍니다",
+    ),
     ("apiScan.creds.what", "What", "종류"),
     (
         "apiScan.export.unsignedMany",

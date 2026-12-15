@@ -10,7 +10,7 @@
 //! them up to [`TOTAL_SEARCHED`]. Whether a value is printed is decided by [`shown`]
 //! alone. A value never goes anywhere but the report and its Markdown map.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use regex::Regex;
 use rever_analysis::token_decode::{decode_base64_url, try_parse_json};
@@ -20,7 +20,7 @@ use rever_scan_report::{CredentialsPart, Table};
 use rever_ui_kit::i18n::Lang;
 use serde_json::Value;
 
-use crate::scan_params::{endpoint_calls, key_segment, name_parts};
+use crate::scan_params::{endpoint_calls, endpoint_of, key_segment, name_parts, private_part};
 use crate::scan_report::{ApiHosts, page_path, same_site};
 
 /// Whether the report and its Markdown map print a credential's value: the owner's
@@ -33,8 +33,14 @@ pub(crate) const SHOW_VALUES: bool = true;
 pub(crate) const BODY_SEARCHED: usize = 2 * 1024 * 1024;
 /// Bytes of all bodies searched, so the traffic lock is held briefly.
 pub(crate) const TOTAL_SEARCHED: usize = 16 * 1024 * 1024;
+/// Bytes of a value searched for and printed. A longer value is printed cut and is not
+/// searched.
+pub(crate) const VALUE_MAX: usize = 8 * 1024;
+/// Bytes of all values searched at once, so the pattern stays small.
+const PATTERN_MAX: usize = 64 * 1024;
 /// Distinct values of one credential traced.
-const VALUES: usize = 4;
+// shortcut: the count a report gives stops here, raise it if a scan ever rotates more.
+const VALUES: usize = 8;
 /// Claim names of a JWT listed.
 const CLAIMS: usize = 12;
 /// The levels of a JSON body searched for a credential field.
@@ -61,23 +67,50 @@ const CREDENTIAL_WORDS: [&str; 11] = [
 /// much (`auth` in `author`).
 const CREDENTIAL_PARTS: [&str; 4] = ["auth", "authorization", "sid", "secret"];
 
+/// Parts of a name, lower case and with `-` and `_` taken out, that mark a password or
+/// personal data and not a credential: they win over [`CREDENTIAL_WORDS`].
+const PRIVATE_WORDS: [&str; 14] = [
+    "password", "passwd", "pwd", "email", "mail", "phone", "mobile", "address", "birth", "ssn",
+    "jumin", "rrn", "nickname", "username",
+];
+
+/// Whole parts that say the same where a substring would catch too much (`hp` in
+/// `phpsessid`, `pin` in `spinner`).
+const PRIVATE_PARTS: [&str; 12] = [
+    "pw", "pass", "tel", "name", "addr", "otp", "pin", "hp", "code", "nonce", "nick", "card",
+];
+
 /// `value` as the report prints it: the value itself while [`SHOW_VALUES`] is on, and
 /// `None` (the caller masks it) when it is off.
 pub(crate) fn shown(value: &str) -> Option<String> {
     SHOW_VALUES.then(|| value.to_owned())
 }
 
-/// Whether a header, cookie or field name carries a credential.
+/// Whether a header, cookie or field name carries a credential. Only the last segment
+/// of a dotted or bracketed path counts (`auth.email` is an email, `session[password]`
+/// a password), and a name of a password or of personal data never does, as the
+/// parameter tables of #239 mask it.
 pub(crate) fn credential_name(name: &str) -> bool {
-    let compact: String = name
+    let last = name
+        .rsplit(['.', '[', ']'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(name);
+    let compact: String = last
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .collect::<String>()
         .to_ascii_lowercase();
-    CREDENTIAL_WORDS.iter().any(|word| compact.contains(word))
-        || name_parts(name)
+    let parts = name_parts(last);
+    let private = PRIVATE_WORDS.iter().any(|word| compact.contains(word))
+        || parts
             .iter()
-            .any(|part| CREDENTIAL_PARTS.contains(&part.as_str()))
+            .any(|part| PRIVATE_PARTS.contains(&part.as_str()))
+        || private_part(last);
+    !private
+        && (CREDENTIAL_WORDS.iter().any(|word| compact.contains(word))
+            || parts
+                .iter()
+                .any(|part| CREDENTIAL_PARTS.contains(&part.as_str())))
 }
 
 /// Whether `token` (a value, or an Authorization header after its scheme) can be a
@@ -137,10 +170,15 @@ pub(crate) enum Source {
     },
     /// A page's HTML or a script it loaded, of the target's site: `host/path`.
     Page { file: String },
+    /// A response of a host with a section, of a call that is not one of its listed
+    /// endpoints: the host's title.
+    Host { host: String },
     /// A response or a page file of a host the report leaves out: not named.
     Outside,
     /// None of the above.
     Unknown,
+    /// The value is over [`VALUE_MAX`], or did not fit in the search: not looked for.
+    NotSearched,
 }
 
 /// One credential the calls of a host sent.
@@ -151,8 +189,15 @@ pub(crate) struct Credential {
     pub(crate) name: String,
     /// The Authorization scheme as sent (`Bearer`).
     pub(crate) scheme: Option<String>,
-    /// The newest value. Printed only through [`shown`].
+    /// The newest value, cut to [`VALUE_MAX`]. Printed only through [`shown`]. Its source
+    /// is the source of this value.
     pub(crate) value: String,
+    /// The newest value's length in characters, before any cut.
+    pub(crate) length: usize,
+    /// Whether [`Self::value`] was cut.
+    pub(crate) cut: bool,
+    /// The distinct values the calls sent under this name, up to [`VALUES`].
+    pub(crate) values: usize,
     pub(crate) kind: Kind,
     pub(crate) source: Source,
     /// The endpoints (method and path) whose calls sent it. Empty for a cookie a
@@ -165,8 +210,9 @@ pub(crate) struct Credential {
 pub(crate) type Credentials = Vec<(String, Vec<Credential>)>;
 
 /// What `row` sent as a credential: where, under which name, the Authorization
-/// scheme, and the value.
-fn sent(row: &StoredRequest) -> Vec<(Carrier, String, Option<String>, String)> {
+/// scheme, and the value. A request body is parsed only within `budget`, which it
+/// takes from.
+fn sent(row: &StoredRequest, budget: &mut usize) -> Vec<(Carrier, String, Option<String>, String)> {
     let mut out = Vec::new();
     for (name, value) in row.request_headers.iter().flatten() {
         let lower = name.to_ascii_lowercase();
@@ -199,11 +245,10 @@ fn sent(row: &StoredRequest) -> Vec<(Carrier, String, Option<String>, String)> {
             }
         }
     }
-    if let Some(body) = row
-        .request_post_data
-        .as_deref()
-        .filter(|body| body.len() <= BODY_SEARCHED && row.request_post_data_truncated != Some(true))
-    {
+    if let Some(body) = row.request_post_data.as_deref().filter(|body| {
+        body.len() <= BODY_SEARCHED.min(*budget) && row.request_post_data_truncated != Some(true)
+    }) {
+        *budget -= body.len();
         if let Ok(value) = serde_json::from_str::<Value>(body) {
             let mut strings = Vec::new();
             walk("", &value, 0, &mut strings);
@@ -329,25 +374,25 @@ struct Hit<'a> {
 /// The credentials the calls of each host of `hosts` sent and where each came from,
 /// read from `rows`: the scan's own rows ([`crate::scan_params::scan_row`]), newest
 /// first. `target` is the scan's target, whose site's page files are named.
+///
+/// A value's source is a row that answered before any call of the scan first sent the
+/// value: its response completed at or before that call started. Every row of the
+/// scan counts for both, not only the calls a parameter table reads.
 pub(crate) fn credentials<'a>(
     hosts: &ApiHosts,
     rows: &[&'a StoredRequest],
     target: &str,
 ) -> Credentials {
-    let calls = endpoint_calls(hosts, rows.iter().copied());
-    // Each call of an endpoint in the report: its host and its endpoint.
-    let mut of_endpoint: HashMap<&str, (usize, &ShelfEndpoint)> = HashMap::new();
+    let mut budget = TOTAL_SEARCHED;
+    let of_endpoint = endpoint_of(hosts, rows.iter().copied());
     let mut traced: Vec<Traced<'a>> = Vec::new();
-    for (host, endpoint, found) in &calls {
+    for (host, endpoint, found) in &endpoint_calls(hosts, rows.iter().copied()) {
         let by = (
             endpoint.command.method.clone(),
             endpoint.command.path.clone(),
         );
         for &row in found {
-            of_endpoint
-                .entry(row.request_id.as_str())
-                .or_insert((*host, *endpoint));
-            for (carrier, name, scheme, value) in sent(row) {
+            for (carrier, name, scheme, value) in sent(row, &mut budget) {
                 let at = match traced
                     .iter()
                     .position(|t| t.host == *host && t.carrier == carrier && t.name == name)
@@ -388,38 +433,93 @@ pub(crate) fn credentials<'a>(
             }
         }
     }
-    // Each value with the call that sent it first.
-    let mut first_use: HashMap<&str, &StoredRequest> = HashMap::new();
+    // The values searched: shortest first into the pattern's room, then longest first so
+    // a value inside another is not found in its place.
+    let mut texts: Vec<&str> = traced
+        .iter()
+        .flat_map(|t| &t.values)
+        .map(|seen| seen.value.as_str())
+        .filter(|value| value.len() <= VALUE_MAX)
+        .collect();
+    texts.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+    texts.dedup();
+    let mut room = PATTERN_MAX;
+    texts.retain(|text| {
+        let fits = text.len() <= room;
+        if fits {
+            room -= text.len();
+        }
+        fits
+    });
+    texts.reverse();
+    let pattern = if texts.is_empty() {
+        None
+    } else {
+        let alternatives: Vec<String> = texts.iter().map(|text| regex::escape(text)).collect();
+        Regex::new(&alternatives.join("|")).ok()
+    };
+    if pattern.is_none() {
+        texts.clear();
+    }
+    let searched: HashSet<&str> = texts.iter().copied().collect();
+    // When each value was first sent, by any call of the scan. Oldest first.
+    let mut first_use: HashMap<&str, &'a StoredRequest> = HashMap::new();
+    for &row in rows.iter().rev() {
+        let mut found: Vec<&str> = texts
+            .iter()
+            .copied()
+            .filter(|text| {
+                row.url.contains(text)
+                    || row
+                        .request_headers
+                        .iter()
+                        .flatten()
+                        .any(|(_, value)| value.contains(text))
+            })
+            .collect();
+        if let (Some(pattern), Some(body)) = (&pattern, row.request_post_data.as_deref())
+            && budget > 0
+        {
+            let body = cut(body, BODY_SEARCHED.min(budget));
+            budget -= body.len();
+            found.extend(
+                pattern
+                    .find_iter(body)
+                    .filter_map(|hit| searched.get(hit.as_str()).copied()),
+            );
+        }
+        for text in found {
+            first_use.entry(text).or_insert(row);
+        }
+    }
+    // A value read out of an escaped JSON body may not be found as it is written.
     for seen in traced.iter().flat_map(|t| &t.values) {
-        let first = first_use.entry(seen.value.as_str()).or_insert(seen.first);
+        let value = seen.value.as_str();
+        if !searched.contains(value) {
+            continue;
+        }
+        let first = first_use.entry(value).or_insert(seen.first);
         if seen.first.started_at < first.started_at {
             *first = seen.first;
         }
     }
-    let mut texts: Vec<&str> = first_use.keys().copied().collect();
-    // Longest first: a value inside another is not found in its place.
-    texts.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
-    let pattern = (!texts.is_empty())
-        .then(|| {
-            let alternatives: Vec<String> = texts.iter().map(|text| regex::escape(text)).collect();
-            Regex::new(&alternatives.join("|")).ok()
-        })
-        .flatten();
     let mut best: HashMap<&str, Hit<'a>> = HashMap::new();
-    let mut set_cookies: Vec<(&'a StoredRequest, &'a str, &'a str)> = Vec::new();
-    let mut budget = TOTAL_SEARCHED;
+    // Per host, each credential named cookie a listed endpoint set, the newest last.
+    let mut set_cookies: Vec<(usize, &'a str, &'a str, &ShelfEndpoint)> = Vec::new();
     // Oldest first: the search budget goes to the rows that can issue a value.
     for &row in rows.iter().rev() {
         let mut offer = |text: &str, rank: u8, how: How| {
             let Some((&text, first)) = first_use.get_key_value(text) else {
                 return;
             };
-            if row.request_id == first.request_id || row.started_at > first.started_at {
-                return;
-            }
-            if best
-                .get(text)
-                .is_none_or(|hit| (rank, row.started_at) < (hit.rank, hit.row.started_at))
+            let before = row.request_id != first.request_id
+                && row
+                    .completed_at
+                    .is_some_and(|done| done <= first.started_at);
+            if before
+                && best
+                    .get(text)
+                    .is_none_or(|hit| (rank, row.started_at) < (hit.rank, hit.row.started_at))
             {
                 best.insert(text, Hit { rank, row, how });
             }
@@ -433,8 +533,18 @@ pub(crate) fn credentials<'a>(
                     };
                     let (cookie, value) = (cookie.trim(), value.trim());
                     offer(value, 0, How::SetCookie(cookie.to_owned()));
-                    if credential_name(cookie) && real_value(value) {
-                        set_cookies.push((row, cookie, value));
+                    if credential_name(cookie)
+                        && real_value(value)
+                        && let Some(&(host, endpoint)) = of_endpoint.get(row.request_id.as_str())
+                    {
+                        let set = (host, cookie, value, endpoint);
+                        match set_cookies
+                            .iter_mut()
+                            .find(|known| known.0 == host && known.1 == cookie)
+                        {
+                            Some(known) => *known = set,
+                            None => set_cookies.push(set),
+                        }
                     }
                 }
             } else {
@@ -470,53 +580,34 @@ pub(crate) fn credentials<'a>(
             offer(found.as_str(), rank, how.clone());
         }
     }
-    let source_of = |text: &str| -> Option<(u8, u64, Source)> {
-        let hit = best.get(text)?;
-        let source = match (&hit.how, of_endpoint.get(hit.row.request_id.as_str())) {
-            (How::Page, _) if same_site(target, &hit.row.url) => Source::Page {
-                file: file_name(&hit.row.url),
-            },
-            (How::Page, _) | (_, None) => Source::Outside,
-            (how, Some((_, endpoint))) => Source::Response {
-                method: endpoint.command.method.clone(),
-                path: endpoint.command.path.clone(),
-                field: match how {
-                    How::Json => Field::Body(json_field(hit.row, text)),
-                    How::Header(name) => Field::Header(name.clone()),
-                    How::SetCookie(name) => Field::SetCookie(name.clone()),
-                    How::Body | How::Page => Field::Body(None),
-                },
-            },
-        };
-        Some((hit.rank, hit.row.started_at, source))
-    };
     let mut out: Vec<Vec<Credential>> = vec![Vec::new(); hosts.full.len()];
     for credential in &traced {
         let Some(newest) = credential.values.iter().max_by_key(|seen| seen.last_at) else {
             continue;
         };
-        let source = credential
-            .values
-            .iter()
-            .filter_map(|seen| source_of(&seen.value))
-            .min_by_key(|(rank, at, _)| (*rank, *at))
-            .map_or(Source::Unknown, |(.., source)| source);
+        let value = newest.value.as_str();
+        // The source of the value printed, and not of an older one.
+        let source = match best.get(value) {
+            _ if !searched.contains(value) => Source::NotSearched,
+            None => Source::Unknown,
+            Some(hit) => named(hit, value, hosts, &of_endpoint, target, &mut budget),
+        };
         out[credential.host].push(Credential {
             carrier: credential.carrier,
             name: credential.name.clone(),
             scheme: credential.scheme.clone(),
-            value: newest.value.clone(),
-            kind: kind_of(&newest.value),
+            value: cut(value, VALUE_MAX).to_owned(),
+            length: value.chars().count(),
+            cut: value.len() > VALUE_MAX,
+            values: credential.values.len(),
+            kind: kind_of(value),
             source,
             sent_by: credential.sent_by.clone(),
         });
     }
-    // A cookie a response of the report set, that no captured call shows being sent:
-    // the capture of a request is taken before the browser adds its cookies.
-    for (row, cookie, value) in set_cookies {
-        let Some(&(host, endpoint)) = of_endpoint.get(row.request_id.as_str()) else {
-            continue;
-        };
+    // A cookie a listed endpoint set, that no captured call shows being sent: the capture
+    // of a request is taken before the browser adds its cookies.
+    for (host, cookie, value, endpoint) in set_cookies {
         if out[host]
             .iter()
             .any(|known| known.carrier == Carrier::Cookie && known.name == cookie)
@@ -527,7 +618,10 @@ pub(crate) fn credentials<'a>(
             carrier: Carrier::Cookie,
             name: cookie.to_owned(),
             scheme: None,
-            value: value.to_owned(),
+            value: cut(value, VALUE_MAX).to_owned(),
+            length: value.chars().count(),
+            cut: value.len() > VALUE_MAX,
+            values: 1,
             kind: kind_of(value),
             source: Source::Response {
                 method: endpoint.command.method.clone(),
@@ -544,6 +638,66 @@ pub(crate) fn credentials<'a>(
         .filter(|(_, found)| !found.is_empty())
         .map(|(host, found)| (host.site.title.clone(), found))
         .collect()
+}
+
+/// The source `hit` names for `text`: a listed endpoint's response, a call of a host
+/// with a section, a page file of the target's site, or else a host outside the report.
+/// A JSON field's path is read within `budget`, which it takes from.
+fn named(
+    hit: &Hit,
+    text: &str,
+    hosts: &ApiHosts,
+    of_endpoint: &HashMap<&str, (usize, &ShelfEndpoint)>,
+    target: &str,
+    budget: &mut usize,
+) -> Source {
+    if matches!(hit.how, How::Page) {
+        return if same_site(target, &hit.row.url) {
+            Source::Page {
+                file: file_name(&hit.row.url),
+            }
+        } else {
+            Source::Outside
+        };
+    }
+    let Some((_, endpoint)) = of_endpoint.get(hit.row.request_id.as_str()) else {
+        let origin = url::Url::parse(&hit.row.url)
+            .ok()
+            .map(|url| url.origin().ascii_serialization());
+        return match hosts
+            .full
+            .iter()
+            .find(|host| origin.as_deref() == Some(host.site.base_url.as_str()))
+        {
+            Some(host) => Source::Host {
+                host: host.site.title.clone(),
+            },
+            None => Source::Outside,
+        };
+    };
+    let field = match &hit.how {
+        How::Json => {
+            let length = hit
+                .row
+                .response_body
+                .as_deref()
+                .map_or(0, |body| body.len().min(BODY_SEARCHED));
+            if length <= *budget {
+                *budget -= length;
+                Field::Body(json_field(hit.row, text))
+            } else {
+                Field::Body(None)
+            }
+        }
+        How::Header(name) => Field::Header(name.clone()),
+        How::SetCookie(name) => Field::SetCookie(name.clone()),
+        How::Body | How::Page => Field::Body(None),
+    };
+    Source::Response {
+        method: endpoint.command.method.clone(),
+        path: endpoint.command.path.clone(),
+        field,
+    }
 }
 
 /// A page file as the report names it: its host and path, without the query.
@@ -628,7 +782,7 @@ fn row(credential: &Credential, lang: Lang) -> Vec<String> {
     };
     let length = lang
         .t("apiScan.creds.chars")
-        .replace("{n}", &credential.value.chars().count().to_string());
+        .replace("{n}", &credential.length.to_string());
     let what = match &credential.kind {
         Kind::Opaque => format!("{label} {} ({length})", t("apiScan.creds.opaque")),
         Kind::Jwt { alg, claims } => {
@@ -646,6 +800,17 @@ fn row(credential: &Credential, lang: Lang) -> Vec<String> {
             what
         }
     };
+    let mut what = what;
+    if credential.cut {
+        what.push_str(&format!(". {}", t("apiScan.creds.cut")));
+    }
+    if credential.values > 1 {
+        what.push_str(&format!(
+            ". {}",
+            lang.t("apiScan.creds.values")
+                .replace("{n}", &credential.values.to_string())
+        ));
+    }
     let source = match &credential.source {
         Source::Response {
             method,
@@ -667,7 +832,9 @@ fn row(credential: &Credential, lang: Lang) -> Vec<String> {
                 .replace("{field}", &field)
         }
         Source::Page { file } => lang.t("apiScan.creds.page").replace("{file}", file),
+        Source::Host { host } => lang.t("apiScan.creds.host").replace("{host}", host),
         Source::Outside => t("apiScan.creds.outside"),
+        Source::NotSearched => t("apiScan.creds.notSearched"),
         Source::Unknown => t("apiScan.creds.unknown"),
     };
     let sent_by = match credential.sent_by.as_slice() {
@@ -742,6 +909,7 @@ mod tests {
         StoredRequest {
             request_id: id.to_owned(),
             started_at: at,
+            completed_at: Some(at + 1),
             tab_id: Some(1),
             url: url.to_owned(),
             host: url::Url::parse(url)
@@ -904,7 +1072,7 @@ mod tests {
         assert!(credential.sent_by.is_empty());
         assert_eq!(
             row(credential, Lang::En)[5],
-            "sent by the browser (not in the capture)"
+            "set by this response. Sending was not captured"
         );
     }
 
@@ -1090,9 +1258,9 @@ mod tests {
             .split("#### Credentials")
             .nth(1)
             .expect("a Credentials part");
-        assert!(credentials.contains(&format!("| `authorization` | header | {TOKEN} |")));
+        assert!(credentials.contains(&format!("| `authorization` | header | `{TOKEN}` |")));
         assert!(markdown.contains(&format!(
-            "| `authorization` | header | string | one call only | Bearer {TOKEN} |"
+            "| `authorization` | header | string | one call only | `Bearer {TOKEN}` |"
         )));
         assert!(html.contains("<section id=\"credentials\">"));
         assert!(html.contains(&format!("<td>{TOKEN}</td>")));
@@ -1182,6 +1350,312 @@ mod tests {
     }
 
     #[test]
+    fn a_password_and_an_email_under_a_credential_named_parent_stay_masked() {
+        let hosts = hosts(vec![structure("POST", "/v1/login")]);
+        let bodies = [
+            (
+                "application/json",
+                r#"{"auth":{"email":"someone@made-up.test","password":"made-up-password"}}"#,
+            ),
+            (
+                "application/json",
+                r#"{"credentials":{"username":"made-up-username","password":"made-up-password"}}"#,
+            ),
+            (
+                "application/x-www-form-urlencoded",
+                "session%5Bemail%5D=someone%40made-up.test&session%5Bpassword%5D=made-up-password",
+            ),
+        ];
+        for (kind, body) in bodies {
+            let mut login = sending(
+                call("1", 10, "POST", &format!("{API}/v1/login")),
+                "content-type",
+                kind,
+            );
+            login.request_post_data = Some(body.to_owned());
+            let (markdown, html, found) = reports(&hosts, &[login]);
+            assert!(found.is_empty(), "{body}: {found:?}");
+            for private in [
+                "made-up-password",
+                "someone@made-up.test",
+                "made-up-username",
+            ] {
+                assert!(
+                    !markdown.contains(private),
+                    "{private} in the Markdown of {body}"
+                );
+                assert!(!html.contains(private), "{private} in the HTML of {body}");
+            }
+            assert!(markdown.contains("| masked |"), "{markdown}");
+        }
+    }
+
+    #[test]
+    fn a_response_that_completed_after_the_first_use_is_not_the_issuer() {
+        let hosts = hosts(vec![
+            structure("POST", "/v1/login"),
+            structure("GET", "/v1/session"),
+            structure("GET", "/v1/me"),
+        ]);
+        // A long poll that started first and echoed the token after the first use.
+        let mut echo = answering(
+            call("1", 5, "GET", &format!("{API}/v1/session")),
+            "application/json",
+            &format!(r#"{{"token":"{TOKEN}"}}"#),
+        );
+        echo.completed_at = Some(25);
+        let login = answering(
+            call("2", 8, "POST", &format!("{API}/v1/login")),
+            "application/json",
+            &format!(r#"{{"access_token":"{TOKEN}"}}"#),
+        );
+        let me = sending(
+            call("3", 20, "GET", &format!("{API}/v1/me")),
+            "Authorization",
+            &format!("Bearer {TOKEN}"),
+        );
+        let found = trace(&hosts, &[echo.clone(), login, me.clone()]);
+        assert_eq!(
+            only(&found).source,
+            Source::Response {
+                method: "POST".to_owned(),
+                path: "/v1/login".to_owned(),
+                field: Field::Body(Some("access_token".to_owned())),
+            }
+        );
+        // With the echo alone, nothing issued it. A row with no completion time neither.
+        assert_eq!(
+            only(&trace(&hosts, &[echo, me.clone()])).source,
+            Source::Unknown
+        );
+        let mut open = answering(
+            call("4", 8, "POST", &format!("{API}/v1/login")),
+            "application/json",
+            &format!(r#"{{"access_token":"{TOKEN}"}}"#),
+        );
+        open.completed_at = None;
+        assert_eq!(only(&trace(&hosts, &[open, me])).source, Source::Unknown);
+    }
+
+    #[test]
+    fn more_than_twenty_calls_keep_the_true_issuer_and_first_use() {
+        let hosts = hosts(vec![
+            structure("GET", "/v1/session"),
+            structure("GET", "/v1/me"),
+            structure("GET", "/v1/profile"),
+        ]);
+        let bearer = format!("Bearer {TOKEN}");
+        // The oldest of 25 polls issued the token, and all of them echo it.
+        let mut rows: Vec<StoredRequest> = (0..25)
+            .map(|i| {
+                answering(
+                    call(
+                        &format!("s{i}"),
+                        10 + 10 * i,
+                        "GET",
+                        &format!("{API}/v1/session"),
+                    ),
+                    "application/json",
+                    &format!(r#"{{"token":"{TOKEN}"}}"#),
+                )
+            })
+            .collect();
+        rows.push(sending(
+            call("me", 15, "GET", &format!("{API}/v1/me")),
+            "Authorization",
+            &bearer,
+        ));
+        assert_eq!(
+            only(&trace(&hosts, &rows)).source,
+            Source::Response {
+                method: "GET".to_owned(),
+                path: "/v1/session".to_owned(),
+                field: Field::Body(Some("token".to_owned())),
+            }
+        );
+        // 25 calls send the token from 15 on. A response at 50 came after the first use,
+        // though the 20 newest of those calls start at 65.
+        let mut rows: Vec<StoredRequest> = (0..25)
+            .map(|i| {
+                sending(
+                    call(
+                        &format!("m{i}"),
+                        15 + 10 * i,
+                        "GET",
+                        &format!("{API}/v1/me"),
+                    ),
+                    "Authorization",
+                    &bearer,
+                )
+            })
+            .collect();
+        rows.push(answering(
+            call("p", 50, "GET", &format!("{API}/v1/profile")),
+            "application/json",
+            &format!(r#"{{"token":"{TOKEN}"}}"#),
+        ));
+        assert_eq!(only(&trace(&hosts, &rows)).source, Source::Unknown);
+    }
+
+    #[test]
+    fn a_call_of_a_host_in_the_report_that_is_not_listed_is_named_by_its_host() {
+        let hosts = hosts(vec![structure("GET", "/v1/me")]);
+        let issued = answering(
+            call("1", 10, "POST", &format!("{API}/v1/unlisted/login")),
+            "application/json",
+            r#"{"access_token":"made-up-hidden-token"}"#,
+        );
+        let me = sending(
+            call("2", 20, "GET", &format!("{API}/v1/me")),
+            "Authorization",
+            "Bearer made-up-hidden-token",
+        );
+        let found = trace(&hosts, &[issued, me]);
+        assert_eq!(
+            only(&found).source,
+            Source::Host {
+                host: "api.made-up.test".to_owned()
+            }
+        );
+        assert_eq!(
+            row(only(&found), Lang::En)[4],
+            "issued by a call of api.made-up.test that is not a listed endpoint"
+        );
+    }
+
+    #[test]
+    fn after_a_refresh_the_newest_value_comes_with_its_own_source() {
+        let hosts = hosts(vec![
+            structure("POST", "/v1/login"),
+            structure("POST", "/v1/refresh"),
+            structure("GET", "/v1/me"),
+        ]);
+        let rows = [
+            answering(
+                call("1", 10, "POST", &format!("{API}/v1/login")),
+                "application/json",
+                r#"{"access_token":"made-up-token-aaaa"}"#,
+            ),
+            sending(
+                call("2", 20, "GET", &format!("{API}/v1/me")),
+                "Authorization",
+                "Bearer made-up-token-aaaa",
+            ),
+            answering(
+                call("3", 30, "POST", &format!("{API}/v1/refresh")),
+                "application/json",
+                r#"{"access_token":"made-up-token-bbbb"}"#,
+            ),
+            sending(
+                call("4", 40, "GET", &format!("{API}/v1/me")),
+                "Authorization",
+                "Bearer made-up-token-bbbb",
+            ),
+        ];
+        let found = trace(&hosts, &rows);
+        let credential = only(&found);
+        assert_eq!(credential.value, "made-up-token-bbbb");
+        assert_eq!(credential.values, 2);
+        assert_eq!(
+            credential.source,
+            Source::Response {
+                method: "POST".to_owned(),
+                path: "/v1/refresh".to_owned(),
+                field: Field::Body(Some("access_token".to_owned())),
+            }
+        );
+        let what = &row(credential, Lang::En)[3];
+        assert!(
+            what.ends_with(". 2 values were seen and the newest is shown"),
+            "{what}"
+        );
+        let what = &row(credential, Lang::Ko)[3];
+        assert!(
+            what.ends_with(". 값 2개를 봤고 가장 새 값을 보여 줍니다"),
+            "{what}"
+        );
+    }
+
+    #[test]
+    fn a_value_over_the_cap_is_cut_and_not_searched_and_the_others_still_are() {
+        let (_, mut rows) = login_fixture();
+        let hosts = hosts(vec![
+            structure("POST", "/v1/login"),
+            structure("POST", "/v1/upload"),
+            structure("GET", "/v1/me"),
+        ]);
+        let huge = "a".repeat(1024 * 1024);
+        let mut upload = sending(
+            call("9", 5, "POST", &format!("{API}/v1/upload")),
+            "content-type",
+            "application/json",
+        );
+        upload.request_post_data = Some(format!(r#"{{"upload_token":"{huge}"}}"#));
+        rows.push(upload);
+        let found = trace(&hosts, &rows);
+        let credentials = &found[0].1;
+        let big = credentials
+            .iter()
+            .find(|c| c.name == "upload_token")
+            .expect("the long field");
+        assert_eq!(big.source, Source::NotSearched);
+        assert!(big.cut);
+        assert_eq!(big.value.len(), VALUE_MAX);
+        assert_eq!(big.length, 1024 * 1024);
+        let cells = row(big, Lang::En);
+        assert_eq!(cells[4], "not searched");
+        assert!(
+            cells[3].ends_with(". Only its first 8 KiB is shown"),
+            "{}",
+            cells[3]
+        );
+        let bearer = credentials
+            .iter()
+            .find(|c| c.carrier == Carrier::Authorization)
+            .expect("the bearer");
+        assert!(
+            matches!(bearer.source, Source::Response { .. }),
+            "{:?}",
+            bearer.source
+        );
+    }
+
+    #[test]
+    fn the_newest_set_cookie_is_the_one_listed() {
+        let hosts = hosts(vec![structure("POST", "/v1/session")]);
+        let set = |id: &str, at: u64, value: &str| {
+            let mut row = call(id, at, "POST", &format!("{API}/v1/session"));
+            let mut headers = Headers::new();
+            headers.insert("set-cookie".to_owned(), format!("sid={value}; HttpOnly"));
+            row.response_headers = Some(headers);
+            row
+        };
+        let found = trace(
+            &hosts,
+            &[
+                set("1", 10, "made-up-session-old1"),
+                set("2", 20, "made-up-session-new2"),
+            ],
+        );
+        assert_eq!(only(&found).value, "made-up-session-new2");
+    }
+
+    #[test]
+    fn a_value_in_the_markdown_is_a_code_span_that_copies_back() {
+        let hosts = hosts(vec![structure("GET", "/v1/me")]);
+        let me = sending(
+            call("1", 10, "GET", &format!("{API}/v1/me")),
+            "x-api-key",
+            "made_up|key`with_marks",
+        );
+        let (markdown, ..) = reports(&hosts, &[me]);
+        assert!(
+            markdown.contains("| header | ``made_up\\|key`with_marks`` |"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
     fn names_that_carry_a_credential() {
         for name in [
             "authorization",
@@ -1204,6 +1678,20 @@ mod tests {
             "page",
             "sidebar",
             "keyword",
+            // A password or personal data under a credential named parent.
+            "auth.email",
+            "auth.password",
+            "credentials.username",
+            "credentials.password",
+            "session[email]",
+            "session[password]",
+            "session_password",
+            "tokenEmail",
+            "user_pwd",
+            "x-session-user",
+            // A plain field under a credential named parent.
+            "session.theme",
+            "auth.provider",
         ] {
             assert!(!credential_name(name), "{name}");
         }

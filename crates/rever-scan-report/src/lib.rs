@@ -765,6 +765,7 @@ figure.map { margin:0; border:1px solid var(--line); border-radius:8px; padding:
 .ptable table { border-collapse:collapse; font-size:12.5px; }
 .ptable caption { text-align:left; color:var(--dim); padding:0 0 4px; }
 .ptable th, .ptable td { text-align:left; padding:3px 10px 3px 0; border-bottom:1px solid var(--line); white-space:nowrap; vertical-align:top; }
+#credentials .ptable td:nth-child(3), .ep .ptable td:nth-child(5) { white-space:normal; overflow-wrap:anywhere; min-width:16em; }
 .pnote { margin:4px 0 0; color:var(--dim); font-size:12.5px; }
 .summary .purpose { margin:0; }
 .summary .detail { margin:2px 0 0; color:var(--dim); font-size:12.5px; }

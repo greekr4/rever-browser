@@ -187,6 +187,26 @@ pub(crate) fn endpoint_calls<'a, 'h>(
     out
 }
 
+/// Each call in `captured` of an endpoint of the hosts of `hosts` with a section, by its
+/// request id: the host's index in [`ApiHosts::full`] and the endpoint. Every call,
+/// not only the newest [`CALLS_READ`].
+pub(crate) fn endpoint_of<'a, 'h>(
+    hosts: &'h ApiHosts,
+    captured: impl IntoIterator<Item = &'a StoredRequest>,
+) -> HashMap<&'a str, (usize, &'h ShelfEndpoint)> {
+    let index = Index::new(captured);
+    let mut out = HashMap::new();
+    for (at, host) in hosts.full.iter().enumerate() {
+        for endpoint in &host.site.endpoints {
+            let command = &endpoint.command;
+            for row in index.all_calls(&command.method, &host.site.base_url, &command.path) {
+                out.entry(row.request_id.as_str()).or_insert((at, endpoint));
+            }
+        }
+    }
+    out
+}
+
 /// The captured rows by origin and method, each URL parsed once.
 struct Index<'a> {
     rows: Rows<'a>,
@@ -216,18 +236,28 @@ impl<'a> Index<'a> {
     /// The calls of `method` on `base_url` whose path fits `template`, newest first, at
     /// most [`CALLS_READ`].
     fn calls(&self, method: &str, base_url: &str, template: &str) -> Vec<&'a StoredRequest> {
+        self.all_calls(method, base_url, template)
+            .take(CALLS_READ)
+            .collect()
+    }
+
+    /// Every call of `method` on `base_url` whose path fits `template`, newest first.
+    fn all_calls(
+        &self,
+        method: &str,
+        base_url: &str,
+        template: &str,
+    ) -> impl Iterator<Item = &'a StoredRequest> {
         let template: Vec<&str> = template.split('/').collect();
         self.rows
             .get(&(base_url.to_owned(), method.to_ascii_uppercase()))
             .into_iter()
             .flatten()
-            .filter(|(path, _)| {
+            .filter(move |(path, _)| {
                 path.len() == template.len()
                     && template.iter().zip(path).all(|(t, p)| t == p || is_slot(t))
             })
             .map(|(_, row)| *row)
-            .take(CALLS_READ)
-            .collect()
     }
 }
 
@@ -551,7 +581,7 @@ const PRIVATE_PARTS: [&str; 16] = [
 ];
 
 /// Whether a part of `name` ([`name_parts`]) is one of [`PRIVATE_PARTS`].
-fn private_part(name: &str) -> bool {
+pub(crate) fn private_part(name: &str) -> bool {
     name_parts(name)
         .iter()
         .any(|part| PRIVATE_PARTS.contains(&part.as_str()))
@@ -898,7 +928,7 @@ pub(crate) fn markdown(
             };
             section.push_str(&format!("\n#### `{} {}`\n", command.method, command.path));
             for table in found {
-                md_table(&mut section, table);
+                md_table(&mut section, table, 4, lang);
             }
         }
         if let Some((_, found)) = credentials
@@ -907,7 +937,7 @@ pub(crate) fn markdown(
         {
             let mut part = format!("\n#### {}\n", md_text(lang.t("apiScan.creds.heading")));
             for table in crate::scan_credentials::tables(found, lang) {
-                md_table(&mut part, &table);
+                md_table(&mut part, &table, 2, lang);
             }
             section.insert_str(0, &part);
         }
@@ -921,8 +951,11 @@ pub(crate) fn markdown(
     format!("\n## {}\n{out}", lang.t("apiScan.params.heading"))
 }
 
-/// One table as Markdown: its caption, then its rows with the first cell as code.
-fn md_table(out: &mut String, table: &Table) {
+/// One table as Markdown: its caption, then its rows with the first cell as code. The
+/// cell of column `value` is a code span too when it prints a value (not empty, not
+/// masked, not a `<shape>`), so a value copied from the raw Markdown is the value.
+fn md_table(out: &mut String, table: &Table, value: usize, lang: Lang) {
+    let masked = lang.t("apiScan.params.masked");
     out.push_str(&format!("\n{}\n", md_text(&table.caption)));
     if table.head.is_empty() {
         return;
@@ -953,11 +986,41 @@ fn md_table(out: &mut String, table: &Table) {
                         .collect();
                     format!("`{}`", cell.replace('|', "\\|"))
                 }
+                _ if i == value
+                    && !cell.is_empty()
+                    && cell != masked
+                    && !(cell.starts_with('<') && cell.ends_with('>')) =>
+                {
+                    md_code(cell)
+                }
                 _ => md_text(cell),
             })
             .collect();
         out.push_str(&format!("| {} |\n", cells.join(" | ")));
     }
+}
+
+/// A value as a Markdown code span in a table cell, its text kept as it is: fenced by
+/// one backtick more than its longest run of them, a pipe escaped as a table needs, and
+/// a line break (which no table row can hold) made a space.
+fn md_code(text: &str) -> String {
+    let text: String = text
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
+        .collect();
+    let mut longest = 0;
+    let mut run = 0;
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest + 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{}{pad}{fence}", text.replace('|', "\\|"))
 }
 
 /// Text for a Markdown table cell or line: on one line, with the characters Markdown
@@ -1652,7 +1715,7 @@ mod tests {
              Request (captured calls: 1)\n\n\
              | Name | Where | Type | Required | Example |\n\
              | --- | --- | --- | --- | --- |\n\
-             | `content-type` | header | string | one call only | application/json |\n\
+             | `content-type` | header | string | one call only | `application/json` |\n\
              | `title` | body | string | one call only |  |\n\
              | `user.email` | body | string | one call only | masked |\n\n\
              Response fields (status 201)\n\n\
@@ -1807,6 +1870,15 @@ mod tests {
             );
             assert!(!html.contains(other), "{other} in the HTML");
         }
+    }
+
+    #[test]
+    fn a_value_code_span_keeps_the_value_whole_in_a_table_cell() {
+        assert_eq!(md_code("a_b*c"), "`a_b*c`");
+        assert_eq!(md_code("a|b"), "`a\\|b`");
+        assert_eq!(md_code("a`b"), "``a`b``");
+        assert_eq!(md_code("`ab"), "`` `ab ``");
+        assert_eq!(md_code("a\nb\r"), "`a b `");
     }
 
     #[test]
