@@ -74,6 +74,16 @@ pub struct Table {
     pub rows: Vec<Vec<String>>,
 }
 
+/// What the calls of each host of an API scan sent as a credential, and where each
+/// came from. Report text already: in the report's language, with a value only where
+/// the app prints one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CredentialsPart {
+    pub heading: String,
+    /// Each host by its title, with its tables.
+    pub hosts: Vec<(String, Vec<Table>)>,
+}
+
 /// Which scan a report is for. It picks the overview tiles and the last sections. It
 /// also picks the heading and the table of contents that go with them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -122,6 +132,10 @@ pub struct ReportInput {
     /// The label of the switch that shows the framework rows, in the report's
     /// language, with `{n}` for their count. Empty means "Framework files and preflights ({n})".
     pub framework_label: String,
+    /// An API scan's Credentials part, after the endpoints. A Red Team report ignores it.
+    pub credentials: Option<CredentialsPart>,
+    /// One sentence shown at the top, under the header: the report holds live credentials.
+    pub notice: Option<String>,
 }
 
 /// The findings that point at one endpoint.
@@ -167,6 +181,9 @@ pub fn render(input: &ReportInput) -> String {
          <title>{name} {target}</title>\n<style>{CSS}{export_css}{source_css}</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
     ));
     header(&mut out, &input.meta, input.kind, source.is_some());
+    if let Some(notice) = &input.notice {
+        out.push_str(&format!("<p class=\"note\">{}</p>\n", esc(notice)));
+    }
     framework_switch(&mut out, input);
     overview(&mut out, input, &findings);
     out.push_str(
@@ -186,6 +203,9 @@ pub fn render(input: &ReportInput) -> String {
     match input.kind {
         ReportKind::RedTeam => findings_section(&mut out, &input.findings_markdown),
         ReportKind::ApiScan => {
+            if let Some(part) = &input.credentials {
+                credentials_section(&mut out, part);
+            }
             if let Some(found) = source {
                 source::section(&mut out, found);
             }
@@ -194,6 +214,21 @@ pub fn render(input: &ReportInput) -> String {
     }
     footer(&mut out, input.kind, source.is_some());
     out
+}
+
+/// An API scan's Credentials part: one heading and table per host.
+fn credentials_section(out: &mut String, part: &CredentialsPart) {
+    out.push_str(&format!(
+        "<section id=\"credentials\">\n<h2>{}</h2>\n",
+        esc(&part.heading)
+    ));
+    for (host, tables) in &part.hosts {
+        out.push_str(&format!("<h3 class=\"mono\">{}</h3>\n", esc(host)));
+        for table in tables {
+            param_table(out, table);
+        }
+    }
+    out.push_str("</section>\n");
 }
 
 /// The last section of a Red Team report: the Markdown findings as the scan wrote them.

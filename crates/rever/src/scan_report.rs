@@ -123,6 +123,8 @@ pub(crate) fn report_input(
         source: None,
         notes: Vec::new(),
         framework_label: String::new(),
+        credentials: None,
+        notice: None,
     }
 }
 
@@ -523,8 +525,7 @@ fn credential_hashes(row: &StoredRequest) -> Vec<u64> {
             let name = name.to_ascii_lowercase();
             // A logged-out page sends "Bearer null" and the like to any host.
             let token = value.rsplit(' ').next().unwrap_or_default();
-            token.len() >= 8
-                && !["null", "undefined", "false"].contains(&token.to_ascii_lowercase().as_str())
+            crate::scan_credentials::real_value(token)
                 && (name == "authorization"
                     || name.contains("api-key")
                     || name.contains("apikey")
@@ -827,6 +828,8 @@ pub(crate) fn api_report_input(
         source: None,
         notes: Vec::new(),
         framework_label: String::new(),
+        credentials: None,
+        notice: None,
     }
 }
 
@@ -1029,7 +1032,7 @@ fn url_path(url: &str) -> &str {
 
 /// `http://h:1/a?token=x#inline-script-1-L8` as `/a#inline-script-1-L8`: the query
 /// can carry a token, so only the path and an inline script's tag are shown.
-fn page_path(url: &str) -> String {
+pub(crate) fn page_path(url: &str) -> String {
     let path = url_path(url);
     let tag = path.find("#inline-script-").map_or("", |at| &path[at..]);
     // A path segment can be a token too, e.g. a magic link's JWT.

@@ -15,6 +15,73 @@ pub enum Lang {
 /// Strings the Rust app added: the Electron dictionaries (`locales.rs`) never had them.
 const PORT_STRINGS: &[(&str, &str, &str)] = &[
     (
+        "apiScan.creds.caption",
+        "The calls of this host sent {n} credential(s). The source is where this scan saw the value first.",
+        "이 호스트의 호출이 자격 증명 {n}개를 보냈습니다. 출처는 이 스캔이 값을 처음 본 곳입니다.",
+    ),
+    ("apiScan.creds.chars", "{n} chars", "{n}자"),
+    ("apiScan.creds.claims", "claims {names}", "클레임 {names}"),
+    ("apiScan.creds.cookie", "cookie", "쿠키"),
+    (
+        "apiScan.creds.customHeader",
+        "custom header",
+        "사용자 정의 헤더",
+    ),
+    ("apiScan.creds.field", "field", "필드"),
+    ("apiScan.creds.heading", "Credentials", "자격 증명"),
+    (
+        "apiScan.creds.issued",
+        "issued by {endpoint} ({field})",
+        "{endpoint} 응답에서 발급 ({field})",
+    ),
+    (
+        "apiScan.creds.more",
+        "{first} and {n} more",
+        "{first} 외 {n}개",
+    ),
+    (
+        "apiScan.creds.notCaptured",
+        "sent by the browser (not in the capture)",
+        "브라우저가 보냄 (캡처에 없음)",
+    ),
+    (
+        "apiScan.creds.notice",
+        "This report contains live credentials. Do not share it.",
+        "이 리포트에는 실제 자격 증명이 들어 있습니다. 다른 사람과 공유하지 마세요.",
+    ),
+    ("apiScan.creds.opaque", "opaque value", "불투명 값"),
+    (
+        "apiScan.creds.outside",
+        "issued by a host outside this report",
+        "이 리포트 밖의 호스트에서 발급",
+    ),
+    (
+        "apiScan.creds.page",
+        "in the page file {file}",
+        "페이지 파일 {file}에 들어 있음",
+    ),
+    ("apiScan.creds.responseBody", "response body", "응답 본문"),
+    (
+        "apiScan.creds.responseField",
+        "response field {name}",
+        "응답 필드 {name}",
+    ),
+    (
+        "apiScan.creds.responseHeader",
+        "response header {name}",
+        "응답 헤더 {name}",
+    ),
+    ("apiScan.creds.sentBy", "Sent by", "보낸 곳"),
+    ("apiScan.creds.source", "Source", "출처"),
+    ("apiScan.creds.unknown", "unknown", "알 수 없음"),
+    (
+        "apiScan.creds.unknownNote",
+        "Unknown means no response or page file this scan captured held the value. It may be derived or signed. It may also have been issued or stored before the scan: the report does not tell that apart.",
+        "알 수 없음은 이 스캔이 캡처한 응답과 페이지 파일 어디에도 값이 없었다는 뜻입니다. 계산하거나 서명한 값일 수 있습니다. 스캔 전에 발급되거나 저장된 값일 수도 있으며 리포트는 이를 구분하지 않습니다.",
+    ),
+    ("apiScan.creds.value", "Value", "값"),
+    ("apiScan.creds.what", "What", "종류"),
+    (
         "apiScan.export.unsignedMany",
         "Your sign-in was left out for {n} hosts that are not the scan target's site.",
         "스캔 대상과 다른 사이트인 호스트 {n}곳에는 로그인 정보를 넣지 않았습니다.",

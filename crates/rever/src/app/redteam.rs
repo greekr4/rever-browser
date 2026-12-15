@@ -23,7 +23,11 @@ use super::{Browser, data_dir, now_ms, tool_registry};
 type ToolAllow = std::sync::Mutex<Option<&'static [&'static str]>>;
 
 /// An API scan's report sections and the parameter tables of their endpoints.
-type ApiTables = (crate::scan_report::ApiHosts, crate::scan_params::Tables);
+type ApiTables = (
+    crate::scan_report::ApiHosts,
+    crate::scan_params::Tables,
+    crate::scan_credentials::Credentials,
+);
 
 /// What an API scan holds while it runs and gives back when it ends.
 pub struct ScanHold {
@@ -573,7 +577,7 @@ impl Browser {
             );
             meta.intensity = "Read only".to_owned();
             let seen = scan.api_seen();
-            let (hosts, tables) = built.unwrap_or_else(|| self.api_tables(scan, cx));
+            let (hosts, tables, credentials) = built.unwrap_or_else(|| self.api_tables(scan, cx));
             let mut input = crate::scan_report::api_report_input(
                 meta,
                 target,
@@ -607,6 +611,8 @@ impl Browser {
                 crate::scan_summary::apply(&mut input, &outcome);
             }
             crate::scan_params::attach(&mut input.endpoints, &hosts, &tables);
+            input.credentials = crate::scan_credentials::part(&credentials, self.lang);
+            input.notice = crate::scan_credentials::notice(&credentials, self.lang);
             // After the summaries: a framework file never gets one.
             input
                 .endpoints
@@ -873,7 +879,7 @@ impl Browser {
                     false,
                 ),
                 // An API scan's Markdown report is its map.
-                Some((hosts, tables)) => {
+                Some((hosts, tables, credentials)) => {
                     let map = crate::scan_report::api_map_markdown(
                         hosts,
                         scan.target(),
@@ -882,7 +888,11 @@ impl Browser {
                         &self.api_left_out(&scan, hosts, cx),
                         self.lang,
                     );
-                    Ok(map + &crate::scan_params::markdown(hosts, tables, self.lang))
+                    Ok(crate::scan_credentials::with_notice(
+                        map + &crate::scan_params::markdown(hosts, tables, credentials, self.lang),
+                        credentials,
+                        self.lang,
+                    ))
                 }
             };
             actions.extend(scan.set_report(report));
@@ -1270,20 +1280,25 @@ impl Browser {
     /// The sections of the API scan `scan` and their parameter tables.
     fn api_tables(&self, scan: &crate::scan::ScanRun, cx: &Context<Self>) -> ApiTables {
         let hosts = self.api_hosts(scan, cx);
-        let tables = self.api_param_tables(scan, &hosts);
-        (hosts, tables)
+        let (tables, credentials) = self.api_param_tables(scan, &hosts);
+        (hosts, tables, credentials)
     }
 
-    /// The parameter tables of the endpoints of `hosts`, read from the capture: only
-    /// the calls made in the scan's own tabs after it started
-    /// ([`crate::scan_params::scan_row`]). The rows the tables read are copied out
-    /// first, so the network tap does not wait on the traffic lock while they are built.
+    /// The parameter tables of the endpoints of `hosts` and the credentials their calls
+    /// sent, read from the capture: only the calls made in the scan's own tabs after it
+    /// started ([`crate::scan_params::scan_row`]). The rows the tables read are copied
+    /// out first, so the network tap does not wait on the traffic lock while they are
+    /// built. The credentials are traced in place under the lock: no body is copied,
+    /// and the search is bounded ([`crate::scan_credentials::TOTAL_SEARCHED`]).
     fn api_param_tables(
         &self,
         scan: &crate::scan::ScanRun,
         hosts: &crate::scan_report::ApiHosts,
-    ) -> crate::scan_params::Tables {
-        let captured: Vec<rever_core::traffic::StoredRequest> = {
+    ) -> (
+        crate::scan_params::Tables,
+        crate::scan_credentials::Credentials,
+    ) {
+        let (captured, credentials): (Vec<rever_core::traffic::StoredRequest>, _) = {
             let store = self
                 .stores
                 .traffic
@@ -1304,12 +1319,26 @@ impl Browser {
                     })
                 })
                 .filter(|row| crate::scan_params::scan_row(row, scan.since_ms, &scan.page_tabs));
-            crate::scan_params::rows_read(hosts, rows)
+            let captured = crate::scan_params::rows_read(hosts, rows)
                 .into_iter()
                 .cloned()
-                .collect()
+                .collect();
+            let scan_rows: Vec<&rever_core::traffic::StoredRequest> = store
+                .list(&ListFilter {
+                    limit: Some(rever_core::traffic::MAX_ENTRIES),
+                    ..ListFilter::default()
+                })
+                .into_iter()
+                .filter(|row| crate::scan_params::scan_row(row, scan.since_ms, &scan.page_tabs))
+                .collect();
+            let credentials =
+                crate::scan_credentials::credentials(hosts, &scan_rows, scan.target());
+            (captured, credentials)
         };
-        crate::scan_params::endpoint_tables(hosts, &captured, self.lang)
+        (
+            crate::scan_params::endpoint_tables(hosts, &captured, self.lang),
+            credentials,
+        )
     }
 
     /// What the API scan `scan` leaves out of its report: the pages it did not queue and
