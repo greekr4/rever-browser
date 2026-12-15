@@ -207,7 +207,7 @@ impl Views {
         .detach();
         let redteam_pages = cx.new(|cx| {
             TextInput::new(
-                crate::scan::default_pages(crate::scan::ScanPurpose::default()).to_string(),
+                crate::scan::pages_placeholder(crate::scan::ScanPurpose::default()),
                 cx,
             )
         });

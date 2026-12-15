@@ -310,14 +310,15 @@ impl Browser {
 
         // ── Config (idle or after a finished run) / stats (while running) ──────
         let top: AnyElement = if running {
-            let (pages_seen, findings, elapsed) = scan.map_or((0, 0, 0), |scan| {
-                let count = if api {
-                    scan.site_endpoints() as u32
-                } else {
-                    scan.findings
-                };
-                (scan.pages_seen(), count, scan.elapsed_secs())
-            });
+            let (pages_seen, limit, findings, elapsed) =
+                scan.map_or((0, self.redteam_pages, 0, 0), |scan| {
+                    let count = if api {
+                        scan.site_endpoints() as u32
+                    } else {
+                        scan.findings
+                    };
+                    (scan.pages_seen(), scan.pages(), count, scan.elapsed_secs())
+                });
             let stat = |dim: &str, value: String| {
                 div()
                     .flex()
@@ -339,7 +340,7 @@ impl Browser {
                 .font_family(MONO)
                 .child(stat(
                     lang.t("scan.panel.pages"),
-                    format!("{pages_seen}/{}", self.redteam_pages),
+                    crate::scan::pages_label(pages_seen, limit),
                 ))
                 .child(stat(
                     lang.t(if api {
@@ -739,10 +740,7 @@ impl Browser {
                                 .flex_1()
                                 .text_color(rgb(CRT_FG))
                                 .line_height(relative(1.4))
-                                .child(lang.t(explore_key).replace(
-                                    "{tokens}",
-                                    &crate::scan::grouped(crate::scan::EXPLORE_SCAN_TOKENS),
-                                )),
+                                .child(lang.t(explore_key)),
                         ),
                     )
                     .child(

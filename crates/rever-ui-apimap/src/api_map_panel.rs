@@ -183,9 +183,11 @@ struct Counted {
 /// endpoint just because its request scrolled out.
 #[derive(Debug, Default)]
 pub struct EndpointMap {
-    /// In insertion order, as the keys of the store's object. shortcut: lookups scan
-    /// at most 300 buckets; switch to an indexed map if the cap grows.
+    /// In insertion order, as the keys of the store's object. shortcut: lookups are
+    /// linear; switch to an indexed map if a scan's map holds thousands.
     buckets: Vec<ApiEndpoint>,
+    /// Keep every endpoint: a scan's map, which its report and export are built from.
+    uncapped: bool,
     /// By request id, for the requests still in the capture.
     counted: HashMap<String, Counted>,
     /// Id of the newest request the last `apply` saw.
@@ -193,6 +195,19 @@ pub struct EndpointMap {
 }
 
 impl EndpointMap {
+    /// A map without [`MAX_ENDPOINTS`]: it keeps every endpoint it saw.
+    pub fn uncapped() -> Self {
+        Self {
+            uncapped: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the map keeps every endpoint ([`EndpointMap::uncapped`]).
+    pub fn is_uncapped(&self) -> bool {
+        self.uncapped
+    }
+
     /// Take in what the capture store gained since the last call: new XHR/Fetch
     /// requests are counted, and new statuses added to their endpoints. Returns the
     /// requests counted this time, oldest first.
@@ -309,7 +324,7 @@ impl EndpointMap {
         }
         // drop the least-recently-seen endpoints; of two seen in the same millisecond
         // the one known longer goes first, as the store's stable sort has it
-        while self.buckets.len() > MAX_ENDPOINTS {
+        while !self.uncapped && self.buckets.len() > MAX_ENDPOINTS {
             let oldest = self
                 .buckets
                 .iter()
@@ -2335,6 +2350,20 @@ mod tests {
         assert_eq!(endpoints[0].status_counts, [(500, 2), (200, 1)]);
         assert_eq!(endpoints[0].count, 3);
         assert_eq!(endpoints[0].last_request_id, "r3");
+    }
+
+    #[test]
+    fn an_uncapped_map_keeps_every_endpoint() {
+        let urls: Vec<String> = (0..=MAX_ENDPOINTS)
+            .map(|n| format!("https://a.test/e{n}"))
+            .collect();
+        let requests: Vec<(&str, &str, &str, &str, Option<u16>)> = urls
+            .iter()
+            .map(|url| (url.as_str(), "GET", url.as_str(), "Fetch", None))
+            .collect();
+        let mut map = EndpointMap::uncapped();
+        map.apply(&store_of(&requests));
+        assert_eq!(map.sorted().len(), MAX_ENDPOINTS + 1);
     }
 
     #[test]

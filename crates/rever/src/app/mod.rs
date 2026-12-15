@@ -1403,7 +1403,7 @@ pub(crate) struct Browser {
     /// Chosen scan intensity: "readonly" | "probe" | "redteam".
     pub redteam_intensity: &'static str,
     /// Max same-site pages the scan opens.
-    pub redteam_pages: u32,
+    pub redteam_pages: Option<u32>,
     /// Top-left of the dialog in window pixels.
     pub redteam_pos: (f32, f32),
     /// While the header is dragged: the (pointer - pos) offset held constant.
