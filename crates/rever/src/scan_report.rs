@@ -15,7 +15,7 @@ use regex::{Captures, Regex};
 use rever_analysis::endpoints::site_of;
 use rever_analysis::source_scan::{SourceFindings, SourceSecret, scan_sources};
 use rever_api_export::bundle::{ApiBundle, Auth, AuthMode, swept};
-use rever_cli_spec::cli_spec::{CliData, Record, describe_cli};
+use rever_cli_spec::cli_spec::{CliData, Record, describe_cli, looks_like_value};
 use rever_cli_spec::shelf::{MAX_ENDPOINTS, ShelfEndpoint, ShelfSite};
 use rever_core::address::normalize_address;
 use rever_core::secret_scan::{PII_PATTERNS, SECRET_PATTERNS, is_sensitive_field, scan_request};
@@ -127,8 +127,9 @@ pub(crate) fn report_input(
 }
 
 /// The shelf's structure for a map row: same origin, method and path template, else
-/// a shelf template whose slot takes the row's segment there: the shelf folds value
-/// siblings (`/tools/{id0}/run`) the map lists one by one (`/tools/tool01/run`).
+/// a shelf template whose slot takes the row's segment there when that segment is an
+/// id or looks like a value: the shelf folds value siblings (`/tools/{id0}/run`) the
+/// map lists one by one (`/tools/tool01/run`).
 /// shortcut: the shelf and the map template ids by slightly different rules, so a few
 /// rows find no structure and show calls and statuses only; share one rule to fix it.
 fn joined<'a>(shelf: &'a [ShelfSite], ep: &ApiEndpoint) -> Option<&'a ShelfEndpoint> {
@@ -141,10 +142,12 @@ fn joined<'a>(shelf: &'a [ShelfSite], ep: &ApiEndpoint) -> Option<&'a ShelfEndpo
     let fits = |e: &&ShelfEndpoint| {
         let template: Vec<&str> = e.command.path.split('/').collect();
         template.len() == segs.len()
-            && template
-                .iter()
-                .zip(&segs)
-                .all(|(t, p)| t == p || (t.starts_with('{') && t.ends_with('}') && !p.is_empty()))
+            && template.iter().zip(&segs).all(|(t, p)| {
+                t == p
+                    || (t.starts_with('{')
+                        && t.ends_with('}')
+                        && (*p == ":id" || looks_like_value(p)))
+            })
     };
     methods
         .clone()
@@ -754,18 +757,34 @@ pub(crate) fn api_report_input(
         .flat_map(|host| {
             let site = &host.site;
             site.endpoints.iter().map(move |e| {
-                let saw = seen.iter().find(|ep| {
-                    joined(std::slice::from_ref(site), ep).is_some_and(|j| std::ptr::eq(j, e))
-                });
+                // A folded endpoint has one map row for each value it was called with.
+                let saw: Vec<&ApiEndpoint> = seen
+                    .iter()
+                    .filter(|ep| {
+                        joined(std::slice::from_ref(site), ep).is_some_and(|j| std::ptr::eq(j, e))
+                    })
+                    .collect();
+                let mut statuses: Vec<u16> = Vec::new();
+                for status in saw.iter().flat_map(|ep| &ep.statuses) {
+                    if !statuses.contains(status) {
+                        statuses.push(*status);
+                    }
+                }
+                if saw.is_empty() {
+                    statuses.extend(Some(e.last_status).filter(|s| *s > 0));
+                }
                 EndpointRow {
-                    host: saw.map_or_else(|| site.title.clone(), host_of),
+                    host: saw
+                        .first()
+                        .map_or_else(|| site.title.clone(), |ep| host_of(ep)),
                     method: e.command.method.clone(),
                     path: e.command.path.clone(),
-                    calls: saw.map_or(e.calls as usize, |ep| ep.count),
-                    statuses: saw.map_or_else(
-                        || Some(e.last_status).filter(|s| *s > 0).into_iter().collect(),
-                        |ep| ep.statuses.clone(),
-                    ),
+                    calls: if saw.is_empty() {
+                        e.calls as usize
+                    } else {
+                        saw.iter().map(|ep| ep.count).sum()
+                    },
+                    statuses,
                     shelf: Some(e.clone()),
                     summary: None,
                     earlier_session: earlier_session(e, since),
@@ -1849,6 +1868,53 @@ pub(crate) mod tests {
                 None
             ]
         );
+    }
+
+    fn one_host(site: ShelfSite) -> ApiHosts {
+        ApiHosts {
+            full: vec![ApiHost {
+                site,
+                why: Why::SameSite,
+                uncommanded: 0,
+            }],
+            others: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_folded_endpoint_sums_the_calls_and_statuses_of_every_value() {
+        let hosts = one_host(site(ORIGIN, vec![structure("GET", "/v1/tools/{id0}/run")]));
+        let seen: Vec<ApiEndpoint> = [("tool01", 200), ("tool02", 200), ("tool15", 500)]
+            .into_iter()
+            .map(|(tool, status)| ApiEndpoint {
+                count: 1,
+                statuses: vec![status],
+                ..seen(ORIGIN, "GET", &format!("/v1/tools/{tool}/run"))
+            })
+            .collect();
+        let input = api_report_input(ReportMeta::default(), ORIGIN, &seen, &hosts, None, 0);
+        let rows: Vec<(&str, usize, &[u16])> = input
+            .endpoints
+            .iter()
+            .map(|row| (row.path.as_str(), row.calls, row.statuses.as_slice()))
+            .collect();
+        assert_eq!(rows, [("/v1/tools/{id0}/run", 3, &[200, 500][..])]);
+    }
+
+    #[test]
+    fn a_word_value_joins_no_slot_of_the_shelf() {
+        let shelf = [site(ORIGIN, vec![structure("GET", "/users/{id0}")])];
+        let rows = input(
+            &[
+                seen(ORIGIN, "GET", "/users/me"),
+                seen(ORIGIN, "GET", "/users/:id"),
+                seen(ORIGIN, "GET", "/users/u_8f3a"),
+            ],
+            &shelf,
+        )
+        .endpoints;
+        let joined: Vec<bool> = rows.iter().map(|row| row.shelf.is_some()).collect();
+        assert_eq!(joined, [false, true, true]);
     }
 
     #[test]

@@ -933,50 +933,74 @@ const LONG_VALUE: usize = 24;
 /// The levels of an answer its shape goes into.
 const SHAPE_DEPTH: usize = 4;
 
-/// The shape of a 2xx JSON answer as one comparable string: field names and their
-/// types, keys sorted, an array by its first element. Never a value.
-pub(crate) fn response_shape(call: &CapturedCall) -> Option<String> {
-    fn shape(value: &Value, depth: usize, out: &mut String) {
+/// What value siblings compare ([`fold_values`]): a short hash (FNV-1a 64, 16 hex) of
+/// the shape of a GET's 2xx JSON answer, its field names and types with keys sorted
+/// and an array by its first element, 4 levels deep. `None` for any other method and
+/// for a shape too plain to tell endpoints apart: fewer than two typed leaves, or an
+/// empty array or object anywhere (`{"success":true}`, `{"items":[],"total":0}`, `{}`).
+/// Only the hash is kept, never a field name.
+pub(crate) fn fold_shape(method: &str, call: &CapturedCall) -> Option<String> {
+    /// Writes the shape of `value` and returns its typed leaves, or `None` for an
+    /// empty array or object.
+    fn shape(value: &Value, depth: usize, out: &mut String) -> Option<usize> {
         match value {
-            Value::Object(_) | Value::Array(_) if depth >= SHAPE_DEPTH => out.push('~'),
+            Value::Object(_) | Value::Array(_) if depth >= SHAPE_DEPTH => {
+                out.push('~');
+                Some(0)
+            }
+            Value::Object(map) if map.is_empty() => None,
             Value::Object(map) => {
                 let mut keys: Vec<&String> = map.keys().collect();
                 keys.sort();
                 out.push('{');
+                let mut leaves = 0;
                 for key in keys {
                     out.push_str(key);
                     out.push(':');
-                    shape(&map[key], depth + 1, out);
+                    leaves += shape(&map[key], depth + 1, out)?;
                     out.push(',');
                 }
                 out.push('}');
+                Some(leaves)
             }
             Value::Array(items) => {
                 out.push('[');
-                if let Some(first) = items.first() {
-                    shape(first, depth + 1, out);
-                }
+                let leaves = shape(items.first()?, depth + 1, out)?;
                 out.push(']');
+                Some(leaves)
             }
-            Value::String(_) => out.push('s'),
-            Value::Number(_) => out.push('n'),
-            Value::Bool(_) => out.push('b'),
-            Value::Null => out.push('0'),
+            Value::String(_) => leaf(out, 's'),
+            Value::Number(_) => leaf(out, 'n'),
+            Value::Bool(_) => leaf(out, 'b'),
+            Value::Null => {
+                out.push('0');
+                Some(0)
+            }
         }
     }
-    if !matches!(call.status, Some(200..=299)) {
+    fn leaf(out: &mut String, kind: char) -> Option<usize> {
+        out.push(kind);
+        Some(1)
+    }
+    let get = method.is_empty() || method.eq_ignore_ascii_case("GET");
+    if !get || !matches!(call.status, Some(200..=299)) {
         return None;
     }
     let value: Value = serde_json::from_str(js_trim(call.response_body.as_deref()?)).ok()?;
     let mut out = String::new();
-    shape(&value, 0, &mut out);
-    Some(out)
+    if shape(&value, 0, &mut out)? < 2 {
+        return None;
+    }
+    let hash = out.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    Some(format!("{hash:016x}"))
 }
 
 /// Whether a path segment reads as a value and not a resource name: it holds a digit,
 /// joins two or more words with `-` or `_`, or is [`LONG_VALUE`] bytes or more. A
 /// version (`v1`) is none.
-fn looks_like_value(seg: &str) -> bool {
+pub fn looks_like_value(seg: &str) -> bool {
     let version = seg
         .strip_prefix(['v', 'V'])
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
@@ -990,6 +1014,12 @@ fn looks_like_value(seg: &str) -> bool {
             || seg.len() >= LONG_VALUE)
 }
 
+/// A value strong enough to join a slot alone: it holds a digit or is [`LONG_VALUE`]
+/// bytes or more (`tool20` joins `/tools/{id0}`, `current-user` does not).
+fn joins_alone(seg: &str) -> bool {
+    looks_like_value(seg) && (seg.bytes().any(|b| b.is_ascii_digit()) || seg.len() >= LONG_VALUE)
+}
+
 fn is_slot(seg: &str) -> bool {
     seg.starts_with('{') && seg.contains('}')
 }
@@ -998,9 +1028,10 @@ fn is_slot(seg: &str) -> bool {
 /// (`{}`), or `None`. `group` holds what must be equal besides the path (method,
 /// origin). Rows of one group with as many segments, equal but in one segment past the
 /// first, and of one shape are siblings: [`VALUE_SIBLINGS`] of them whose segment
-/// there [looks like a value](looks_like_value) fold, and so does any such row beside a
-/// slot already there. A row without a shape never folds. The result depends on the
-/// set of rows only, not on their order.
+/// there [looks like a value](looks_like_value) fold, and a row whose value [joins
+/// alone](joins_alone) folds beside a slot already there. A row without a shape
+/// ([`fold_shape`]: GET only) never folds. The result depends on the set of rows only,
+/// not on their order.
 pub(crate) fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
     // Each row's candidate families: (group, shape, segment index, path with `*` there),
     // and whether the row holds a slot there already.
@@ -1029,16 +1060,18 @@ pub(crate) fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<Str
             count.1 |= slot;
         }
     }
-    let qualifies =
-        |(values, slot): (usize, bool)| values >= VALUE_SIBLINGS || (slot && values > 0);
     rows.iter()
         .map(|row| {
+            let mut segs: Vec<&str> = row.1.split('/').collect();
+            let qualifies = |key: &(&str, &str, usize, String)| {
+                let (values, slot) = counts[key];
+                values >= VALUE_SIBLINGS || (slot && joins_alone(segs[key.2]))
+            };
             // The largest family wins; of two as large, the one whose segment comes first.
             let (key, _) = families(row)
                 .into_iter()
-                .filter(|(key, slot)| !slot && qualifies(counts[key]))
+                .filter(|(key, slot)| !slot && qualifies(key))
                 .max_by_key(|(key, _)| (counts[key].0, std::cmp::Reverse(key.2)))?;
-            let mut segs: Vec<&str> = row.1.split('/').collect();
             segs[key.2] = "{}";
             Some(segs.join("/"))
         })
@@ -1463,7 +1496,7 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
         let mut shapes: IndexMap<(&str, &str, &str), Option<String>> = IndexMap::new();
         for (_, call, _, origin, _, method, template) in &kept {
             let shape = shapes.entry((method, origin, template)).or_default();
-            if let Some(newer) = response_shape(call) {
+            if let Some(newer) = fold_shape(method, call) {
                 *shape = Some(newer);
             }
         }
@@ -3978,6 +4011,68 @@ mod tests {
         assert_eq!(compiled_paths(&reversed), expected);
         reversed.rotate_left(2);
         assert_eq!(compiled_paths(&reversed), expected);
+    }
+
+    #[test]
+    fn writes_never_fold_by_value() {
+        for body in [r#"{"success":true}"#, RUN] {
+            let calls: Vec<_> = ["send-mail", "archive-all", "mark-read"]
+                .iter()
+                .map(|action| CapturedCall {
+                    status: Some(200),
+                    mime_type: Some("application/json".to_owned()),
+                    response_body: Some(body.to_owned()),
+                    ..post(
+                        action,
+                        &format!("https://t.test/api/actions/{action}"),
+                        "{}",
+                    )
+                })
+                .collect();
+            assert_eq!(compile(&calls).commands.len(), 3, "{body}");
+        }
+    }
+
+    #[test]
+    fn trivial_shapes_never_fold() {
+        for body in [
+            r#"{"success":true}"#,
+            r#"{"items":[],"total":0}"#,
+            "{}",
+            "[]",
+            r#"{"a":null,"b":null}"#,
+        ] {
+            let urls = ["send-mail", "archive-all", "mark-read"]
+                .map(|action| format!("https://t.test/api/actions/{action}"));
+            let urls: Vec<(&str, &str)> = urls.iter().map(|url| (url.as_str(), body)).collect();
+            assert_eq!(compiled_paths(&urls).len(), 3, "{body}");
+        }
+    }
+
+    #[test]
+    fn fold_shape_keeps_a_hash_and_no_field_name() {
+        let shape = fold_shape("GET", &tool_call("1", "https://t.test/a", RUN)).expect("shape");
+        assert_eq!(shape.len(), 16);
+        assert!(shape.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(fold_shape("POST", &tool_call("1", "https://t.test/a", RUN)).is_none());
+    }
+
+    #[test]
+    fn a_word_value_does_not_join_a_numeric_slot_and_a_digit_value_does() {
+        let item = r#"{"id":1,"name":"n"}"#;
+        let words = [
+            ("https://t.test/users/12", item),
+            ("https://t.test/users/current-user", item),
+        ];
+        assert_eq!(
+            compiled_paths(&words),
+            ["/users/current-user", "/users/{id0}"]
+        );
+        let digits = [
+            ("https://t.test/v1/tools/12/run", RUN),
+            ("https://t.test/v1/tools/tool20/run", RUN),
+        ];
+        assert_eq!(compiled_paths(&digits), ["/v1/tools/{id0}/run"]);
     }
 
     #[test]

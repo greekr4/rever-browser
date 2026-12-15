@@ -11,7 +11,7 @@ use url::{Url, form_urlencoded};
 
 use crate::cli_spec::{
     CapturedCall, CliBody, CliCommand, CliEffect, CliParam, CliParamKind, CompileOptions, Record,
-    compile_cli, fold_values, path_params, response_shape, slugify, static_asset, stored_effect,
+    compile_cli, fold_shape, fold_values, path_params, slugify, static_asset, stored_effect,
     template_of,
 };
 
@@ -61,8 +61,8 @@ pub struct ShelfEndpoint {
     pub last_status: u16,
     /// Epoch milliseconds.
     pub last_seen: u64,
-    /// The shape of its newest JSON answer ([`response_shape`]): value siblings of one
-    /// shape fold into one endpoint ([`fold_values`]).
+    /// A hash of the shape of its newest JSON answer ([`fold_shape`], never a field
+    /// name): value siblings of one shape fold into one endpoint ([`fold_values`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<String>,
 }
@@ -581,7 +581,7 @@ impl Shelf {
             .collect();
         let shapes: HashMap<&str, String> = calls
             .iter()
-            .filter_map(|call| Some((call.request_id.as_str(), response_shape(call)?)))
+            .filter_map(|call| Some((call.request_id.as_str(), fold_shape(&call.method, call)?)))
             .collect();
         let mut origins: Vec<String> = Vec::new();
         for origin in calls.iter().filter_map(|call| http_origin(&call.url)) {
@@ -702,6 +702,32 @@ mod tests {
             paths(shelf.site("https://t.test").unwrap()),
             ["GET /v1/tools/{id0}/run"]
         );
+    }
+
+    #[test]
+    fn the_shelf_keeps_a_hash_of_the_shape_and_no_answer_key() {
+        let mut shelf = Shelf::default();
+        let mut answer = answered("1", "https://t.test/v1/items/item01");
+        answer.response_body = Some(r#"{"zebra_field":"a","quokka_flag":true}"#.to_owned());
+        let plain = CapturedCall {
+            response_body: Some(r#"{"success":true}"#.to_owned()),
+            ..answered("2", "https://t.test/v1/ping")
+        };
+        shelf.ingest(&[answer, plain], 1);
+        let site = shelf.site("https://t.test").unwrap();
+        // Response pointers name an answer's top-level fields already; nothing else may.
+        let mut value = serde_json::to_value(site).unwrap();
+        for endpoint in value["endpoints"].as_array_mut().unwrap() {
+            endpoint["command"]["responsePointers"].take();
+        }
+        let json = value.to_string();
+        assert!(!json.contains("zebra_field") && !json.contains("quokka_flag"));
+        let shapes: Vec<Option<&str>> = site.endpoints.iter().map(|e| e.shape.as_deref()).collect();
+        assert_eq!(shapes.len(), 2);
+        let hash = shapes.iter().flatten().next().expect("one shape");
+        assert!(hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        // A shape too plain to count is stored as none.
+        assert_eq!(shapes.iter().filter(|shape| shape.is_none()).count(), 1);
     }
 
     #[test]
