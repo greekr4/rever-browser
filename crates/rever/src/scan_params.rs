@@ -21,6 +21,7 @@ use rever_scan_report::{EndpointRow, Table};
 use rever_ui_kit::i18n::Lang;
 use serde_json::Value;
 
+use crate::scan_credentials::{Credentials, cookies, credential_name, real_value, shown};
 use crate::scan_report::{ApiHosts, scrub};
 
 /// The newest calls of one endpoint a table reads.
@@ -167,6 +168,45 @@ pub(crate) fn rows_read<'a>(
     out
 }
 
+/// The calls of each endpoint of the hosts of `hosts` with a section in `captured`
+/// (newest first): the host's index in [`ApiHosts::full`], the endpoint, and its newest
+/// calls, at most [`CALLS_READ`]: the calls its tables read.
+pub(crate) fn endpoint_calls<'a, 'h>(
+    hosts: &'h ApiHosts,
+    captured: impl IntoIterator<Item = &'a StoredRequest>,
+) -> Vec<(usize, &'h ShelfEndpoint, Vec<&'a StoredRequest>)> {
+    let index = Index::new(captured);
+    let mut out = Vec::new();
+    for (at, host) in hosts.full.iter().enumerate() {
+        for endpoint in &host.site.endpoints {
+            let command = &endpoint.command;
+            let calls = index.calls(&command.method, &host.site.base_url, &command.path);
+            out.push((at, endpoint, calls));
+        }
+    }
+    out
+}
+
+/// Each call in `captured` of an endpoint of the hosts of `hosts` with a section, by its
+/// request id: the host's index in [`ApiHosts::full`] and the endpoint. Every call,
+/// not only the newest [`CALLS_READ`].
+pub(crate) fn endpoint_of<'a, 'h>(
+    hosts: &'h ApiHosts,
+    captured: impl IntoIterator<Item = &'a StoredRequest>,
+) -> HashMap<&'a str, (usize, &'h ShelfEndpoint)> {
+    let index = Index::new(captured);
+    let mut out = HashMap::new();
+    for (at, host) in hosts.full.iter().enumerate() {
+        for endpoint in &host.site.endpoints {
+            let command = &endpoint.command;
+            for row in index.all_calls(&command.method, &host.site.base_url, &command.path) {
+                out.entry(row.request_id.as_str()).or_insert((at, endpoint));
+            }
+        }
+    }
+    out
+}
+
 /// The captured rows by origin and method, each URL parsed once.
 struct Index<'a> {
     rows: Rows<'a>,
@@ -196,18 +236,28 @@ impl<'a> Index<'a> {
     /// The calls of `method` on `base_url` whose path fits `template`, newest first, at
     /// most [`CALLS_READ`].
     fn calls(&self, method: &str, base_url: &str, template: &str) -> Vec<&'a StoredRequest> {
+        self.all_calls(method, base_url, template)
+            .take(CALLS_READ)
+            .collect()
+    }
+
+    /// Every call of `method` on `base_url` whose path fits `template`, newest first.
+    fn all_calls(
+        &self,
+        method: &str,
+        base_url: &str,
+        template: &str,
+    ) -> impl Iterator<Item = &'a StoredRequest> {
         let template: Vec<&str> = template.split('/').collect();
         self.rows
             .get(&(base_url.to_owned(), method.to_ascii_uppercase()))
             .into_iter()
             .flatten()
-            .filter(|(path, _)| {
+            .filter(move |(path, _)| {
                 path.len() == template.len()
                     && template.iter().zip(path).all(|(t, p)| t == p || is_slot(t))
             })
             .map(|(_, row)| *row)
-            .take(CALLS_READ)
-            .collect()
     }
 }
 
@@ -530,9 +580,16 @@ const PRIVATE_PARTS: [&str; 16] = [
     "gender", "zip", "lat", "lng", "lon",
 ];
 
-/// Whether a part of `name` is one of [`PRIVATE_PARTS`]: parts split at any character
-/// that is not a letter or a digit and at a lower to upper case step (`userName`).
-fn private_part(name: &str) -> bool {
+/// Whether a part of `name` ([`name_parts`]) is one of [`PRIVATE_PARTS`].
+pub(crate) fn private_part(name: &str) -> bool {
+    name_parts(name)
+        .iter()
+        .any(|part| PRIVATE_PARTS.contains(&part.as_str()))
+}
+
+/// The parts of `name`, lower case: split at any character that is not a letter or a
+/// digit and at a lower to upper case step (`userName`).
+pub(crate) fn name_parts(name: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut part = String::new();
     let mut after_lower = false;
@@ -547,8 +604,6 @@ fn private_part(name: &str) -> bool {
     }
     parts.push(part);
     parts
-        .iter()
-        .any(|part| PRIVATE_PARTS.contains(&part.as_str()))
 }
 
 /// Whether a name is an id's: `id`, `userId`, `user_id`, `ids`.
@@ -578,6 +633,9 @@ pub(crate) fn example(place: Place, name: &str, value: &Value) -> Example {
         Regex::new(r"^[a-z]+/[a-z0-9.+-]{1,40}(; ?charset=[A-Za-z0-9-]{1,20})?$")
             .expect("constant pattern")
     });
+    if let Some(found) = credential_example(place, name, value) {
+        return found;
+    }
     if private(name) || private_part(name) {
         return Example::Masked;
     }
@@ -624,6 +682,37 @@ pub(crate) fn example(place: Place, name: &str, value: &Value) -> Example {
             }
         }
         Value::Array(_) | Value::Object(_) => Example::None,
+    }
+}
+
+/// The example of a credential parameter (as the report's Credentials part reads one:
+/// [`credential_name`], [`real_value`]): its value where the report prints credential
+/// values ([`shown`]), else masked. Of a Cookie header only its credential cookies.
+/// `None` for any other parameter.
+fn credential_example(place: Place, name: &str, value: &Value) -> Option<Example> {
+    let Value::String(text) = value else {
+        return None;
+    };
+    let print = |text: &str| Some(shown(text).map_or(Example::Masked, Example::Text));
+    match place {
+        Place::Path => None,
+        Place::Header if name == "authorization" => {
+            let token = text.trim().rsplit(' ').next().unwrap_or_default();
+            if real_value(token) { print(text) } else { None }
+        }
+        Place::Header if name == "cookie" => {
+            let kept: Vec<String> = cookies(text)
+                .filter(|(name, value)| credential_name(name) && real_value(value))
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect();
+            if kept.is_empty() {
+                None
+            } else {
+                print(&kept.join("; "))
+            }
+        }
+        _ if credential_name(name) && real_value(text) => print(text),
+        _ => None,
     }
 }
 
@@ -816,8 +905,14 @@ pub(crate) fn attach(rows: &mut [EndpointRow], hosts: &ApiHosts, tables: &Tables
 }
 
 /// The Markdown of the tables, host by host and endpoint by endpoint in the order of
-/// `hosts`, under one heading. Empty when no endpoint has a table.
-pub(crate) fn markdown(hosts: &ApiHosts, tables: &Tables, lang: Lang) -> String {
+/// `hosts`, under one heading. A host's section starts with its Credentials part
+/// (`credentials`, [`crate::scan_credentials`]). Empty when no endpoint has a table.
+pub(crate) fn markdown(
+    hosts: &ApiHosts,
+    tables: &Tables,
+    credentials: &Credentials,
+    lang: Lang,
+) -> String {
     let mut out = String::new();
     for host in &hosts.full {
         let mut section = String::new();
@@ -833,42 +928,18 @@ pub(crate) fn markdown(hosts: &ApiHosts, tables: &Tables, lang: Lang) -> String 
             };
             section.push_str(&format!("\n#### `{} {}`\n", command.method, command.path));
             for table in found {
-                section.push_str(&format!("\n{}\n", md_text(&table.caption)));
-                if table.head.is_empty() {
-                    continue;
-                }
-                section.push_str(&format!(
-                    "\n| {} |\n",
-                    table
-                        .head
-                        .iter()
-                        .map(|h| md_text(h))
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                ));
-                section.push_str(&format!("|{}\n", " --- |".repeat(table.head.len())));
-                for row in &table.rows {
-                    let cells: Vec<String> = row
-                        .iter()
-                        .enumerate()
-                        .map(|(i, cell)| match i {
-                            0 if !cell.is_empty() => {
-                                let cell: String = cell
-                                    .chars()
-                                    .map(|c| match c {
-                                        '\n' | '\r' => ' ',
-                                        '`' => '\'',
-                                        _ => c,
-                                    })
-                                    .collect();
-                                format!("`{}`", cell.replace('|', "\\|"))
-                            }
-                            _ => md_text(cell),
-                        })
-                        .collect();
-                    section.push_str(&format!("| {} |\n", cells.join(" | ")));
-                }
+                md_table(&mut section, table, 4, lang);
             }
+        }
+        if let Some((_, found)) = credentials
+            .iter()
+            .find(|(title, _)| *title == host.site.title)
+        {
+            let mut part = format!("\n#### {}\n", md_text(lang.t("apiScan.creds.heading")));
+            for table in crate::scan_credentials::tables(found, lang) {
+                md_table(&mut part, &table, 2, lang);
+            }
+            section.insert_str(0, &part);
         }
         if !section.is_empty() {
             out.push_str(&format!("\n### {}\n{section}", host.site.title));
@@ -878,6 +949,78 @@ pub(crate) fn markdown(hosts: &ApiHosts, tables: &Tables, lang: Lang) -> String 
         return out;
     }
     format!("\n## {}\n{out}", lang.t("apiScan.params.heading"))
+}
+
+/// One table as Markdown: its caption, then its rows with the first cell as code. The
+/// cell of column `value` is a code span too when it prints a value (not empty, not
+/// masked, not a `<shape>`), so a value copied from the raw Markdown is the value.
+fn md_table(out: &mut String, table: &Table, value: usize, lang: Lang) {
+    let masked = lang.t("apiScan.params.masked");
+    out.push_str(&format!("\n{}\n", md_text(&table.caption)));
+    if table.head.is_empty() {
+        return;
+    }
+    out.push_str(&format!(
+        "\n| {} |\n",
+        table
+            .head
+            .iter()
+            .map(|h| md_text(h))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    ));
+    out.push_str(&format!("|{}\n", " --- |".repeat(table.head.len())));
+    for row in &table.rows {
+        let cells: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| match i {
+                0 if !cell.is_empty() => {
+                    let cell: String = cell
+                        .chars()
+                        .map(|c| match c {
+                            '\n' | '\r' => ' ',
+                            '`' => '\'',
+                            _ => c,
+                        })
+                        .collect();
+                    format!("`{}`", cell.replace('|', "\\|"))
+                }
+                _ if i == value
+                    && !cell.is_empty()
+                    && cell != masked
+                    && !(cell.starts_with('<') && cell.ends_with('>')) =>
+                {
+                    md_code(cell)
+                }
+                _ => md_text(cell),
+            })
+            .collect();
+        out.push_str(&format!("| {} |\n", cells.join(" | ")));
+    }
+}
+
+/// A value as a Markdown code span in a table cell, its text kept as it is: fenced by
+/// one backtick more than its longest run of them, a pipe escaped as a table needs, and
+/// a line break (which no table row can hold) made a space.
+fn md_code(text: &str) -> String {
+    let text: String = text
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
+        .collect();
+    let mut longest = 0;
+    let mut run = 0;
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest + 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{}{pad}{fence}", text.replace('|', "\\|"))
 }
 
 /// Text for a Markdown table cell or line: on one line, with the characters Markdown
@@ -1258,7 +1401,7 @@ mod tests {
     }
 
     #[test]
-    fn credential_headers_are_listed_but_never_shown() {
+    fn credential_headers_show_their_value_and_other_cookies_stay_out() {
         let me = structure("GET", "/api/me");
         let mut row = call("GET", &format!("{BASE}/api/me"), None, 200, "{}");
         let headers = row.request_headers.as_mut().unwrap();
@@ -1266,8 +1409,26 @@ mod tests {
             "Authorization".to_owned(),
             "Bearer made-up-secret-value".to_owned(),
         );
-        headers.insert("Cookie".to_owned(), "sid=made-up-cookie-value".to_owned());
+        headers.insert(
+            "Cookie".to_owned(),
+            "sid=made-up-cookie-value; theme=made-up-dark-theme".to_owned(),
+        );
         let found = read(&me, &[row]);
+        // The owner's decision of 2026-12-15: the report prints credential values.
+        assert_eq!(
+            param(&found, "authorization").example,
+            Example::Text("Bearer made-up-secret-value".to_owned())
+        );
+        assert_eq!(
+            param(&found, "cookie").example,
+            Example::Text("sid=made-up-cookie-value".to_owned())
+        );
+        // A logged-out page's placeholder and a cookie header of no credential stay masked.
+        let mut out = call("GET", &format!("{BASE}/api/me"), None, 200, "{}");
+        let headers = out.request_headers.as_mut().unwrap();
+        headers.insert("authorization".to_owned(), "Bearer null".to_owned());
+        headers.insert("cookie".to_owned(), "theme=made-up-dark-theme".to_owned());
+        let found = read(&me, &[out]);
         assert_eq!(param(&found, "authorization").example, Example::Masked);
         assert_eq!(param(&found, "cookie").example, Example::Masked);
         assert_eq!(
@@ -1449,7 +1610,7 @@ mod tests {
     }
 
     #[test]
-    fn no_secret_from_the_capture_reaches_the_markdown_or_the_html() {
+    fn no_secret_but_a_credential_reaches_the_markdown_or_the_html() {
         let save = structure("POST", "/api/save");
         let hosts = hosts(vec![save.clone()]);
         let mut row = call(
@@ -1466,7 +1627,7 @@ mod tests {
             "Bearer made-up-bearer".to_owned(),
         );
         let tables = endpoint_tables(&hosts, &[row], Lang::En);
-        let markdown = markdown(&hosts, &tables, Lang::En);
+        let markdown = markdown(&hosts, &tables, &Vec::new(), Lang::En);
         let mut rows = vec![EndpointRow {
             host: "api.made-up.test".to_owned(),
             method: "POST".to_owned(),
@@ -1481,15 +1642,21 @@ mod tests {
             ..rever_scan_report::ReportInput::default()
         });
         for secret in [
-            "made-up-query-token",
             "made-up-password",
             "someone@made-up.test",
             "ghp_madeup",
             "made-up-answer-token",
-            "made-up-bearer",
         ] {
             assert!(!markdown.contains(secret), "{secret} in the Markdown");
             assert!(!html.contains(secret), "{secret} in the HTML");
+        }
+        // Credential parameters are printed by the owner's decision of 2026-12-15.
+        for credential in ["made-up-query-token", "Bearer made-up-bearer"] {
+            assert!(
+                markdown.contains(credential),
+                "{credential} not in the Markdown"
+            );
+            assert!(html.contains(credential), "{credential} not in the HTML");
         }
         assert!(
             markdown.contains("| `title` | body | string | one call only |  |"),
@@ -1543,12 +1710,12 @@ mod tests {
         );
         let tables = endpoint_tables(&hosts, &[row], Lang::En);
         assert_eq!(
-            markdown(&hosts, &tables, Lang::En),
+            markdown(&hosts, &tables, &Vec::new(), Lang::En),
             "\n## Parameters\n\n### api.made-up.test\n\n#### `POST /api/save`\n\n\
              Request (captured calls: 1)\n\n\
              | Name | Where | Type | Required | Example |\n\
              | --- | --- | --- | --- | --- |\n\
-             | `content-type` | header | string | one call only | application/json |\n\
+             | `content-type` | header | string | one call only | `application/json` |\n\
              | `title` | body | string | one call only |  |\n\
              | `user.email` | body | string | one call only | masked |\n\n\
              Response fields (status 201)\n\n\
@@ -1571,7 +1738,7 @@ mod tests {
             "",
         );
         let tables = endpoint_tables(&hosts, &[row], Lang::En);
-        let markdown = markdown(&hosts, &tables, Lang::En);
+        let markdown = markdown(&hosts, &tables, &Vec::new(), Lang::En);
         assert!(markdown.contains("| `{key}` | query |"), "{markdown}");
         assert!(
             markdown.contains("| `made'up\\|name` | query |"),
@@ -1674,7 +1841,7 @@ mod tests {
         .collect();
         assert_eq!(rows.len(), 1);
         let tables = endpoint_tables(&hosts, &rows, Lang::En);
-        let markdown = markdown(&hosts, &tables, Lang::En);
+        let markdown = markdown(&hosts, &tables, &Vec::new(), Lang::En);
         let mut input = api_report_input(
             rever_scan_report::ReportMeta::default(),
             LOCAL,
@@ -1703,6 +1870,15 @@ mod tests {
             );
             assert!(!html.contains(other), "{other} in the HTML");
         }
+    }
+
+    #[test]
+    fn a_value_code_span_keeps_the_value_whole_in_a_table_cell() {
+        assert_eq!(md_code("a_b*c"), "`a_b*c`");
+        assert_eq!(md_code("a|b"), "`a\\|b`");
+        assert_eq!(md_code("a`b"), "``a`b``");
+        assert_eq!(md_code("`ab"), "`` `ab ``");
+        assert_eq!(md_code("a\nb\r"), "`a b `");
     }
 
     #[test]
