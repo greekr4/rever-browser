@@ -3791,8 +3791,9 @@ impl ScanRun {
     }
 
     /// End the scan's log: a panel line with its path, then `scan_end`. `summaries`
-    /// is how many endpoints the report summarized. The path, when there was a log.
-    pub fn close_run_log(&mut self, summaries: usize) -> Option<PathBuf> {
+    /// is how many endpoints the report summarized, `reused` how many of those
+    /// summaries an earlier scan made. The path, when there was a log.
+    pub fn close_run_log(&mut self, summaries: usize, reused: usize) -> Option<PathBuf> {
         let path = self.run_log.as_ref()?.path().to_owned();
         self.log(
             LineKind::Phase,
@@ -3830,6 +3831,7 @@ impl ScanRun {
                     "unfinished": self.unfinished,
                 },
                 "summaries": summaries,
+                "summaries_reused": reused,
                 "findings": self.findings,
                 "warnings": self.warnings,
                 "tokens": self.tokens_total,
@@ -8010,7 +8012,7 @@ mod api_scan_tests {
                     AgentEvent::Done,
                 ],
             );
-            let path = scan.close_run_log(0).expect("the scan had a log");
+            let path = scan.close_run_log(0, 0).expect("the scan had a log");
             let read = |tag: ActivityTag, text: &str| {
                 scan.activity
                     .lines()
@@ -8037,7 +8039,7 @@ mod api_scan_tests {
                 "tool_call",
                 json!({ "worker": "w1", "tool": "browser_type", "tab": 0, "args": { "ref": "e1", "text": "hunter22" } }),
             );
-            let path = scan.close_run_log(0).expect("the scan had a log");
+            let path = scan.close_run_log(0, 0).expect("the scan had a log");
             let call = events(&path)
                 .into_iter()
                 .find(|line| line["event"] == "tool_call")
@@ -8058,7 +8060,7 @@ mod api_scan_tests {
                 result: "pressing",
                 by: Some(1),
             }]);
-            let path = scan.close_run_log(0).expect("the scan had a log");
+            let path = scan.close_run_log(0, 0).expect("the scan had a log");
             let claim = events(&path)
                 .into_iter()
                 .find(|line| line["event"] == "claim")
@@ -8119,7 +8121,7 @@ mod api_scan_tests {
                 vec![ScanAction::ExportReport]
             );
             scan.set_report(Ok(String::new()));
-            let path = scan.close_run_log(0).expect("the scan had a log");
+            let path = scan.close_run_log(0, 0).expect("the scan had a log");
 
             let written = events(&path);
             let kinds: Vec<&str> = written
@@ -8196,8 +8198,8 @@ mod api_scan_tests {
             assert_eq!(ended["result"], "stopped");
             let end = first("scan_end");
             assert_eq!(
-                (&end["reason"], &end["summaries"]),
-                (&json!("the user stopped the scan"), &json!(0))
+                (&end["reason"], &end["summaries"], &end["summaries_reused"]),
+                (&json!("the user stopped the scan"), &json!(0), &json!(0))
             );
             let text = std::fs::read_to_string(&path).unwrap();
             assert!(!text.contains("cookie-secret-9"), "{text}");
@@ -8213,7 +8215,7 @@ mod api_scan_tests {
             let mut scan = exploring(8);
             let mut turn = live_turn(LAB);
             scan.apply_events(&mut turn, action("browser_click", LAB));
-            assert_eq!(scan.close_run_log(0), None);
+            assert_eq!(scan.close_run_log(0, 0), None);
         }
 
         #[test]
@@ -8967,7 +8969,7 @@ mod api_scan_tests {
             let mut scan = ScanRun::api_scan(LAB, None);
             scan.set_explore(true, false);
             scan.open_run_log(dir.path(), "ClaudeCode test-model");
-            let path = scan.close_run_log(0).expect("the scan had a log");
+            let path = scan.close_run_log(0, 0).expect("the scan had a log");
             let start = events(&path)
                 .into_iter()
                 .find(|line| line["event"] == "scan_start")
@@ -9193,7 +9195,7 @@ mod api_scan_tests {
             read_again_now(&mut scan);
             pump(&mut scan, &mut spawned);
             scan.links_collected(0, &links(&[named("orders"), named("users")]));
-            let path = scan.close_run_log(0).expect("the scan had a log");
+            let path = scan.close_run_log(0, 0).expect("the scan had a log");
             let counts: Vec<Value> = events(&path)
                 .iter()
                 .filter(|event| event["event"] == "start_links")
@@ -9208,7 +9210,7 @@ mod api_scan_tests {
             let mut scan = ScanRun::api_scan(LAB, 8);
             scan.set_explore(true, false);
             scan.open_run_log(dir.path(), "ClaudeCode test-model");
-            let path = scan.close_run_log(0).expect("the scan had a log");
+            let path = scan.close_run_log(0, 0).expect("the scan had a log");
             let start = events(&path)
                 .into_iter()
                 .find(|event| event["event"] == "scan_start")

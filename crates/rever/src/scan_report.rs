@@ -2796,7 +2796,7 @@ pub(crate) mod tests {
             let input = api_report_input(ReportMeta::default(), LOCAL, &seen, &hosts, None, 100);
             let items = crate::scan_summary::items(&input.endpoints, &[]);
             assert_eq!(
-                crate::scan_summary::start_line(&items),
+                crate::scan_summary::start_line(&items, 0),
                 "Summarizing 3 endpoint(s). 2 were seen in this scan and 1 in an earlier session"
             );
             let mut origins: Vec<&str> = input
@@ -3746,6 +3746,50 @@ pub(crate) mod tests {
                     r"- `GET /api/cart`: Reads \`x\` \[here\]\(http://made.up\) \<b\>now\</b\> \*a\*\_b\_."
                 ),
                 "{map}"
+            );
+        }
+
+        #[test]
+        fn a_hostile_stored_summary_is_cut_and_escaped_in_the_map_and_the_html() {
+            let shelf = site(ORIGIN, vec![seen_at("/api/cart", 100)]);
+            let hosts = one(&shelf);
+            let mut input = api_report_input(ReportMeta::default(), ORIGIN, &[], &hosts, None, 100);
+            let items = crate::scan_summary::items(&input.endpoints, &[]);
+            let dir =
+                std::env::temp_dir().join(format!("rever-summary-hostile-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (host, method, path) = items[0].key.clone();
+            let purpose = format!(
+                "Reads `x` <script>alert(1)</script>\n# *a* {}",
+                "b".repeat(4_000)
+            );
+            let book = serde_json::json!({ "entries": [{
+                "host": host, "method": method, "path": path, "lang": "en",
+                "line": crate::summary_store::hash(&items[0].line),
+                "prompt": "v1", "purpose": purpose, "detail": "", "made_ms": 5,
+            }]});
+            std::fs::write(dir.join(crate::summary_store::FILE), book.to_string()).unwrap();
+            let (left, reused) =
+                crate::summary_store::Store::new(&dir).reuse(items, Lang::En, "v1");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(left.is_empty());
+            let map = api_map_markdown(&hosts, ORIGIN, 100, &reused, &LeftOut::default(), Lang::En);
+            assert!(
+                map.contains(r"Reads \`x\` \<script\>alert\(1\)\</script\> \# \*a\* bbb"),
+                "{map}"
+            );
+            assert!(!map.contains(&"b".repeat(300)), "the stored text is cut");
+            for row in &mut input.endpoints {
+                row.summary = reused
+                    .get(&crate::scan_summary::key(&row.host, &row.method, &row.path))
+                    .cloned();
+            }
+            let html = rever_scan_report::render(&input);
+            assert!(!html.contains("<script>alert"), "the HTML escapes it");
+            assert!(
+                html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+                "{html}"
             );
         }
 

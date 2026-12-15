@@ -894,7 +894,11 @@ impl Browser {
                 .iter()
                 .filter(|row| row.summary.is_some())
                 .count();
-            scan.close_run_log(summaries);
+            let reused = self
+                .scan_summary
+                .outcome(scan.since_ms)
+                .map_or(0, |outcome| outcome.reused);
+            scan.close_run_log(summaries, reused);
         }
         for action in actions {
             match action {
@@ -1163,8 +1167,13 @@ impl Browser {
                     .collect()
             };
             let items = crate::scan_summary::items(&rows, &captured);
-            if !items.is_empty() && !self.scan_summary.stopped(since) {
-                scan.note(crate::scan_summary::start_line(&items));
+            // The rows are the report's, scoped by its hosts: a summary of a host out
+            // of this scan's scope is neither read nor written.
+            self.scan_summary.lang = self.lang;
+            self.scan_summary.store = Some(crate::summary_store::Store::new(&data_dir()));
+            let (items, reused) = self.scan_summary.reuse(items);
+            if (!items.is_empty() || !reused.is_empty()) && !self.scan_summary.stopped(since) {
+                scan.note(crate::scan_summary::start_line(&items, reused.len()));
             }
             // The scan's own model, through the same CLI its workers ran on, in a
             // session without tools: the endpoint lines are the site's text.
@@ -1196,9 +1205,8 @@ impl Browser {
                 },
             };
             let wake = self.wake.clone();
-            self.scan_summary.lang = self.lang;
             self.scan_summary
-                .start(since, label, items, agent, move || {
+                .start(since, label, items, reused, agent, move || {
                     let _ = wake.unbounded_send(());
                 });
         }
