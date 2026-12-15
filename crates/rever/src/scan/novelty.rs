@@ -9,6 +9,18 @@ use serde_json::Value;
 
 /// How deep the field names of a body are read: `data` and `data.jobs`.
 const NAME_DEPTH: u8 = 2;
+/// The largest body whose field names are read. A larger one is not parsed: the
+/// app reads the calls under the capture's lock.
+const NAME_BYTES: usize = 256 * 1024;
+
+/// Whether a field or query name is a value: an id, a slug, a handle, an email, a
+/// domain, a `Type:id` key or a long token. It reads as `:id`.
+fn names_a_value(name: &str) -> bool {
+    is_id(name)
+        || name.len() > 20
+        || name.contains(['-', '@', '.', ':'])
+        || name.contains(|c: char| c.is_ascii_digit())
+}
 
 /// The key that tells an answered call from the ones the scan saw: method, origin and
 /// path with ids, item names and the calling page's own last segment folded, the
@@ -49,10 +61,17 @@ pub(super) fn novelty_key(
         .collect();
     let mut query: Vec<String> = parsed
         .query_pairs()
-        .map(|(name, _)| name.into_owned())
+        .map(|(name, _)| {
+            if names_a_value(&name) {
+                ":id".to_owned()
+            } else {
+                name.into_owned()
+            }
+        })
         .collect();
     query.sort();
     query.dedup();
+    let body = body.filter(|body| body.len() <= NAME_BYTES);
     let request = body.and_then(|body| serde_json::from_str::<Value>(body).ok());
     let operation = operation(&parsed, request.as_ref());
     let request_names = match &request {
@@ -60,6 +79,7 @@ pub(super) fn novelty_key(
         None => body.map(super::probes::body_params).unwrap_or_default(),
     };
     let response_names = response
+        .filter(|body| body.len() <= NAME_BYTES)
         .and_then(|body| serde_json::from_str::<Value>(body).ok())
         .map(|value| names(&value))
         .unwrap_or_default();
@@ -98,17 +118,13 @@ fn operation(url: &url::Url, body: Option<&Value>) -> String {
 }
 
 /// The field names of a JSON value to [`NAME_DEPTH`], sorted: an array stands for its
-/// first item. A key that is an id or has a hyphen (a slug) reads as `:id`.
+/// first item. A key that names a value ([`names_a_value`]) reads as `:id`.
 fn names(value: &Value) -> Vec<String> {
     fn walk(value: &Value, depth: u8, prefix: &str, out: &mut Vec<String>) {
         match value {
             Value::Object(fields) => {
                 for (key, inner) in fields {
-                    let key = if is_id(key) || key.contains('-') {
-                        ":id"
-                    } else {
-                        key
-                    };
+                    let key = if names_a_value(key) { ":id" } else { key };
                     let name = format!("{prefix}{key}");
                     if depth > 1 {
                         walk(inner, depth - 1, &format!("{name}."), out);
@@ -139,6 +155,11 @@ mod tests {
 
     fn key(page: &str, method: &str, url: &str, body: Option<&str>, response: &str) -> String {
         novelty_key(SITE, Some(page), method, url, body, Some(response)).unwrap()
+    }
+
+    /// The key of a GET of `url` from the site's root that answered `response`.
+    fn key_of(url: &str, response: &str) -> String {
+        key(SITE, "GET", url, None, response)
     }
 
     #[test]
@@ -226,6 +247,33 @@ mod tests {
             r#"{"events":[{"at":1}]}"#,
         );
         assert_ne!(career, activity);
+    }
+
+    #[test]
+    fn keys_and_query_names_that_are_values_fold() {
+        let call = |key: &str| {
+            key_of(
+                &format!("https://www.shop.test/api/users?{key}=1"),
+                &format!(r#"{{"users":{{"{key}":{{"name":"x"}}}}}}"#),
+            )
+        };
+        for (first, second) in [
+            ("u_123", "u_456"),
+            ("ann@shop.test", "bob@shop.test"),
+            ("shop.test", "blog.test"),
+            ("Post:abc", "Post:xyz"),
+            ("aGVsbG8gd29ybGQgdGhpcyBpcw", "dGhpcyBpcyBhbm90aGVyIGlk"),
+        ] {
+            assert_eq!(call(first), call(second), "{first}");
+        }
+        assert_ne!(call("users"), call("orders"));
+    }
+
+    #[test]
+    fn a_large_body_gives_no_field_names() {
+        let big = format!(r#"{{"items":[{{"name":"{}"}}]}}"#, "x".repeat(NAME_BYTES));
+        let url = "https://www.shop.test/api/items";
+        assert_eq!(key_of(url, &big), key_of(url, "not json"));
     }
 
     #[test]

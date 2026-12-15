@@ -727,8 +727,13 @@ impl Browser {
         // The target's links are read once its page loaded, not at a fixed time.
         if let Some(slot) = scan.start_tab_unloaded() {
             let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
-            if slot_tab(&ids, &self.scan_slot_ids, slot).is_some_and(|id| self.engine.loaded(id)) {
+            if let Some(id) =
+                slot_tab(&ids, &self.scan_slot_ids, slot).filter(|id| self.engine.loaded(*id))
+            {
                 scan.start_page_loaded();
+                if let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) {
+                    scan.target_landed(&tab.url);
+                }
             }
         }
         // The HTML report's map: what the pages called while the scan ran. The shelf

@@ -850,6 +850,8 @@ struct Pace {
     fruitless: u8,
     /// New endpoints its page had found when it last looked.
     found: u32,
+    /// The scan stopped it for going [`EXPLORE_IDLE`] without a page action.
+    idle: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1028,6 +1030,8 @@ pub struct ScanRun {
     repeat_hosts: std::collections::BTreeMap<String, usize>,
     /// Pages whose worker took [`EXPLORE_ACTION_BACKSTOP`] actions.
     unfinished: usize,
+    /// Where the target's tab landed after loading ([`Self::target_host`]).
+    landed: Option<String>,
     /// The shapes a tab was given a page of: their next pages wait behind new shapes.
     visited_shapes: std::collections::HashSet<String>,
     /// Calls new to the scan ([`novelty::novelty_key`]) each page sent, by page URL.
@@ -1158,6 +1162,7 @@ impl ScanRun {
             repeat_shapes: Default::default(),
             repeat_hosts: Default::default(),
             unfinished: 0,
+            landed: None,
             visited_shapes: Default::default(),
             found: Default::default(),
             novel: Default::default(),
@@ -1597,8 +1602,8 @@ impl ScanRun {
 
     /// A call the capture holds, sent by the scan tab `tab` when it is one. An
     /// answered XHR or fetch of the target's site that is new to the scan
-    /// ([`novelty::novelty_key`]) counts for the scan page its Referer names, else
-    /// for the page of `tab`.
+    /// ([`novelty::novelty_key`]) counts for the page of `tab`, else for the scan
+    /// page its Referer names. A call no scan page sent counts for none.
     pub fn call_answered(&mut self, tab: Option<usize>, request: &StoredRequest) {
         if !self.explore
             || request.completed_at.is_none()
@@ -1617,19 +1622,23 @@ impl ScanRun {
             .map(|(_, value)| value.as_str())
             .filter(|referer| url::Url::parse(referer).is_ok_and(|url| url.path() != "/"))
             .and_then(shape_of);
-        let page = referer
-            .and_then(|key| {
+        // The tab first: a route an SPA pushed is in the Referer but is not the page
+        // the worker was given. The Referer serves calls without a scan tab.
+        let page = tab
+            .and_then(|tab| self.loading.get(&tab).or_else(|| self.on_tab.get(&tab)))
+            .or_else(|| {
+                let key = referer?;
                 self.opened
                     .iter()
-                    .find(|page| shape_of(page) == Some(key.clone()))
-            })
-            .or_else(|| {
-                tab.and_then(|tab| self.loading.get(&tab).or_else(|| self.on_tab.get(&tab)))
+                    .find(|page| shape_of(page).as_ref() == Some(&key))
             })
             .cloned();
+        let Some(page) = page else {
+            return;
+        };
         let Some(key) = novelty::novelty_key(
             &self.target,
-            page.as_deref(),
+            Some(&page),
             &request.method,
             &request.url,
             request.request_post_data.as_deref(),
@@ -1637,16 +1646,19 @@ impl ScanRun {
         ) else {
             return;
         };
-        if self.novel.insert(key)
-            && let Some(page) = page
-        {
+        if self.novel.insert(key) {
             *self.found.entry(page).or_default() += 1;
         }
     }
 
     /// The groups `url` is sampled in: its shape or its plain word siblings, and its
-    /// host when that is not the target's.
+    /// host when that is not the target's ([`Self::target_host`]). A shape on
+    /// another host carries the host: `/docs/` on two hosts are two groups.
     fn repeat_groups(&self, url: &str) -> Vec<(Group, String)> {
+        let other = url::Url::parse(url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .filter(|host| !self.target_host(host));
         let mut groups = Vec::new();
         if let Some(parent) = parent_group(url) {
             let kind = if parent.ends_with("/*") {
@@ -1654,15 +1666,26 @@ impl ScanRun {
             } else {
                 Group::Words
             };
-            groups.push((kind, parent));
+            groups.push((kind, format!("{}{parent}", other.as_deref().unwrap_or(""))));
         }
-        let host = |url: &str| url::Url::parse(url).ok()?.host_str().map(str::to_owned);
-        if let Some(own) = host(url)
-            && Some(&own) != host(&self.target).as_ref()
-        {
-            groups.push((Group::Host, own));
-        }
+        groups.extend(other.map(|host| (Group::Host, host)));
         groups
+    }
+
+    /// Whether `host` is the target's: as typed, as its tab landed after loading, or
+    /// the www or bare form of either. Other hosts of its site (`blog.`) are not.
+    fn target_host(&self, host: &str) -> bool {
+        let bare = |host: &str| host.strip_prefix("www.").unwrap_or(host).to_owned();
+        [Some(self.target.as_str()), self.landed.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|url| url::Url::parse(url).ok()?.host_str().map(bare))
+            .any(|target| target == bare(host))
+    }
+
+    /// The target's tab loaded `url`: a redirect's host is the target's too.
+    pub fn target_landed(&mut self, url: &str) {
+        self.landed = Some(url.to_owned());
     }
 
     /// The page `url` was explored and its tab called `found` new endpoints. Each
@@ -2635,6 +2658,7 @@ impl ScanRun {
                 // finish, and a headless run has no dialog log to read.
                 eprintln!("[scan] worker stopped at its {secs}s cap");
                 let reason = if self.explore {
+                    turn.pace.idle = true;
                     let why = format!("No page action for {secs} s. The worker stopped");
                     self.turn_log(&turn, LineKind::Phase, why);
                     "idle"
@@ -2976,7 +3000,9 @@ impl ScanRun {
             if self.explore {
                 // A model that answers its usage limit as plain text ends done
                 // without a call: that page did no work either.
-                let idle = result == "done" && turn.actions == 0 && turn.calls == 0;
+                // So does one stopped idle before its first action: a hung model.
+                let idle = result == "done" && turn.actions == 0 && turn.calls == 0
+                    || turn.pace.idle && turn.actions == 0;
                 if idle || result == "failed" {
                     self.failed_in_a_row = self.failed_in_a_row.saturating_add(1);
                 } else if result != "retry" {
@@ -7454,6 +7480,8 @@ mod api_scan_tests {
             assert_eq!(asked.len(), 1);
             assert!(asked[0].starts_with("탭 0 이 이 페이지다(URL http://127.0.0.1:8099/)"));
             assert!(asked[0].contains("DONE <"));
+            assert!(asked[0].contains("6 번 이어서 새 엔드포인트를 내지 못하면"));
+            assert!(!asked[0].contains("12 번"));
             assert!(asked[0].contains("첫 화면의 검색"));
             assert!(!asked[0].contains("공통 메뉴만 남았으면"));
             assert!(!asked[0].contains("finding_add 로 기록"));
@@ -8610,23 +8638,23 @@ mod api_scan_tests {
         }
 
         #[test]
-        fn a_new_call_counts_for_the_page_its_referer_or_its_tab_names() {
+        fn a_new_call_counts_for_its_tab_page_else_its_referer_page() {
             let mut scan = with_queued(&[article(1), article(2)]);
             scan.tab_opened(&article(2), Some(2));
             let api = |path: &str| format!("{LAB}api/{path}");
-            // The tab's page: a bare origin Referer does not name one.
             scan.call_answered(Some(2), &call("a", "GET", &api("a"), LAB, None, "{}"));
-            // The Referer's page, though the tab moved on.
+            // An SPA route pushed on the tab is in the Referer: the tab's page keeps it.
             scan.call_answered(
                 Some(2),
                 &call("b", "GET", &api("b"), &article(1), None, "{}"),
             );
+            // Without a scan tab the Referer names the page.
+            scan.call_answered(None, &call("f", "GET", &api("f"), &article(1), None, "{}"));
             // Seen before: the same request, then the same call again.
-            scan.call_answered(
-                Some(2),
-                &call("b", "GET", &api("b"), &article(1), None, "{}"),
-            );
+            scan.call_answered(None, &call("f", "GET", &api("f"), &article(1), None, "{}"));
             scan.call_answered(Some(2), &call("c", "GET", &api("a"), LAB, None, "{}"));
+            // No scan page sent it (the user's own tab): it does not take the key.
+            scan.call_answered(None, &call("g", "GET", &api("g"), LAB, None, "{}"));
             // Not answered yet, and an image.
             let mut open = call("d", "GET", &api("d"), LAB, None, "{}");
             open.completed_at = None;
@@ -8640,8 +8668,57 @@ mod api_scan_tests {
                     scan.found.get(&article(2)),
                     scan.novel.len()
                 ),
-                (Some(&1), Some(&1), 2)
+                (Some(&1), Some(&2), 3)
             );
+        }
+
+        #[test]
+        fn the_target_host_is_as_typed_or_landed_and_its_www_form() {
+            let mut scan = ScanRun::api_scan("https://shop.test/", None);
+            let host_group = |scan: &ScanRun, url: &str| {
+                scan.repeat_groups(url)
+                    .into_iter()
+                    .any(|(group, _)| group == Group::Host)
+            };
+            let www = host_group(&scan, "https://www.shop.test/p");
+            let before = host_group(&scan, "https://store.shop-cdn.test/p");
+            scan.target_landed("https://store.shop-cdn.test/home");
+            assert_eq!(
+                (
+                    www,
+                    before,
+                    host_group(&scan, "https://store.shop-cdn.test/p"),
+                    host_group(&scan, "https://www.store.shop-cdn.test/p"),
+                    host_group(&scan, "https://blog.shop.test/p"),
+                ),
+                (false, true, false, false, true)
+            );
+            // A shape on another host is its own group.
+            assert_eq!(
+                scan.repeat_groups("https://blog.shop.test/docs/intro"),
+                [
+                    (Group::Words, "blog.shop.test/docs/".to_owned()),
+                    (Group::Host, "blog.shop.test".to_owned()),
+                ]
+            );
+        }
+
+        #[test]
+        fn an_idle_cut_before_any_action_counts_as_a_failed_page() {
+            let stopped_after = |actions: u8| {
+                let mut scan = exploring(None);
+                scan.set_links("");
+                let mut spawned = 0;
+                pump(&mut scan, &mut spawned);
+                scan.pool.extend((1..=3).map(|n| {
+                    let mut turn = live_turn(&lab_page(n));
+                    (turn.limit, turn.calls, turn.actions) = (Some(Duration::ZERO), 2, actions);
+                    turn
+                }));
+                pump(&mut scan, &mut spawned);
+                scan.stop
+            };
+            assert_eq!((stopped_after(0), stopped_after(1)), (true, false));
         }
 
         #[test]

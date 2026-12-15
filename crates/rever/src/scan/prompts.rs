@@ -84,6 +84,7 @@ pub fn explore_prompt(tab: usize, url: &str, site: &str, tools: &[&str], initial
         "이 페이지에만 있는 동작을 먼저 살핀다. 다른 워커가 맡은 화면으로 가는 공통 메뉴나 상단 검색을 매번 반복하지 않는다. 내 동작으로 바뀐 화면은 이어서 확인한다. 공통 메뉴만 남았으면 DONE 으로 끝낸다."
     };
     let tools = tools.join(" ");
+    let fruitless = super::FRUITLESS_ACTIONS;
     format!(
         "탭 {tab} 이 이 페이지다(URL {url}). 그 탭만 다룬다. 모든 호출에 \"tab\":{tab} 을 넣는다.\n\
 - 목적은 이 페이지가 부르는 API 엔드포인트를 드러내는 것이다. 취약점은 찾지 않는다. finding_add 는 부르지 않는다. 화면이 부른 요청은 캡처에 저절로 남는다.\n\
@@ -95,8 +96,8 @@ pub fn explore_prompt(tab: usize, url: &str, site: &str, tools: &[&str], initial
 - 스냅샷 줄 끝에 (worker N pressed: ...) 나 (worker N pressing) 표시가 붙은 요소는 다른 워커가 이 페이지에서 이미 눌렀다. 누르지 말고 다른 것을 고른다. (pressed on /경로: ...) 표시는 다른 페이지에서 같은 이름의 요소가 부른 API 를 알려 줄 뿐이다. 이 페이지의 그 요소는 눌러도 된다. 결과가 Skipped: 로 시작하면 그 요소를 건너뛰고 다른 것을 고른다.\n\
 - 폼에는 그럴듯한 가짜 값을 넣는다(이름 테스트. 이메일 test@example.com). 로그인 폼은 채우지 않고 있다는 것만 본다.\n\
 - 결과 머리의 url 이 {site} 밖이면 browser_navigate({{\"tab\":{tab},\"url\":\"{url}\"}}) 로 돌아온다. browser_navigate 는 이 사이트 안에서만 쓴다. 사이트 밖에 머물면 스캔이 세션을 끊는다.\n\
-- 행동(click 과 type 과 select_option 과 navigate)은 12 번까지다. 12 번째 결과가 오면 스캔이 세션을 끊는다.\n\
-- 더 누를 것이 없으면 `DONE <새로 본 엔드포인트 수>` 한 줄로 답한다."
+- 행동(click 과 type 과 select_option 과 navigate)이 {fruitless} 번 이어서 새 엔드포인트를 내지 못하면 스캔이 세션을 끊는다.\n\
+- 이 페이지에서 새로 드러날 것이 없거나 더 누를 것이 없으면 `DONE <새로 본 엔드포인트 수>` 한 줄로 답한다."
     )
 }
 
