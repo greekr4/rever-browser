@@ -1804,7 +1804,7 @@ pub(crate) mod tests {
                 None
             );
             assert_eq!(
-                unsigned_note(&[partner.site.title.clone()]).as_deref(),
+                unsigned_note(std::slice::from_ref(&partner.site.title)).as_deref(),
                 Some(
                     "Your sign-in was left out for pay.partner.test: it is not the scan target's site."
                 )
