@@ -697,14 +697,24 @@ figure.map { margin:0; border:1px solid var(--line); border-radius:8px; padding:
 .eps { border:1px solid var(--line); border-radius:8px; overflow:hidden; }
 .host { padding:8px 12px; font-weight:600; font-size:13px; border-top:1px solid var(--line); }
 .tag { padding:8px 12px; background:var(--soft); font-weight:600; font-size:13px; border-top:1px solid var(--line); }
-.fwbox { margin:0 6px 14px 0; vertical-align:middle; }
-.fwlabel { color:var(--dim); font-size:12.5px; vertical-align:middle; }
+/* The box is drawn by the label, centered on its text in a flex row: a native checkbox
+   sits on the baseline differently in each engine. The input stays for the rule below. */
+.fwbox { position:absolute; width:1px; height:1px; margin:0; opacity:0; }
+.fwlabel { display:flex; align-items:center; gap:7px; width:max-content; margin:0 0 14px;
+  color:var(--dim); font-size:12.5px; line-height:18px; cursor:pointer; }
+.fwlabel::before { content:""; flex:none; box-sizing:border-box; width:14px; height:14px;
+  border:1.5px solid #9aa1ab; border-radius:3px; background:var(--bg);
+  display:flex; align-items:center; justify-content:center;
+  color:#fff; font-size:11px; font-weight:700; line-height:1; }
+#show-fw:checked + .fwlabel::before { content:"\2713"; background:var(--accent); border-color:var(--accent); }
+#show-fw:focus-visible + .fwlabel::before { outline:2px solid var(--accent); outline-offset:2px; }
 #show-fw:not(:checked) ~ section .fw { display:none; }
 .fw { margin-top:14px; }
 .eps > :first-child { border-top:0; }
 .ep { padding:12px 14px; border-top:1px solid var(--line); display:grid; grid-template-columns:minmax(260px, 38%) 1fr; gap:4px 22px; }
 .ep:hover { background:#fbfcfe; }
-.ep .line { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
+/* Baseline, not center: the method, the path and the chips are three fonts and sizes. */
+.ep .line { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 10px; }
 .method { display:inline-block; min-width:52px; font-weight:700; font-size:12px; color:var(--dim); }
 .method.GET { color:var(--get); } .method.POST { color:var(--post); } .method.PUT { color:var(--put); }
 .method.PATCH { color:var(--patch); } .method.DELETE { color:var(--delete); }
