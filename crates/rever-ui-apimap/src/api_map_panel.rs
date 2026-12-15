@@ -5,7 +5,7 @@
 //! endpoint emits [`ApiMapEvent::OpenRequest`], and switching the view emits
 //! [`ApiMapEvent::ViewChanged`] so the host can remember it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -174,9 +174,11 @@ pub struct Arrival {
 struct Counted {
     key: String,
     status: Option<u16>,
-    /// Its answer was read for a shape ([`EndpointMap::folding`]).
-    shaped: bool,
 }
+
+/// The largest answer [`EndpointMap::read_shapes`] reads: the rule needs field names
+/// only, and a bigger body has no shape and never folds.
+pub const SHAPE_BODY_CAP: usize = 256 * 1024;
 
 /// The endpoints with value siblings folded ([`EndpointMap::folded`]).
 #[derive(Debug, Default)]
@@ -185,12 +187,23 @@ pub struct Folded {
     pub endpoints: Vec<ApiEndpoint>,
     /// The key of each endpoint that folded, to the key of its row.
     keys: HashMap<String, String>,
+    /// Whether a row with a folded endpoint is static or data noise: when all of its
+    /// endpoints are, as their own paths say (`/locales/:id` of `en-us.json` files).
+    noise: HashMap<String, bool>,
 }
 
 impl Folded {
     /// The row an endpoint key shows in: a folded sibling's row, else the key itself.
     pub fn key_of<'a>(&'a self, key: &'a str) -> &'a str {
         self.keys.get(key).map_or(key, String::as_str)
+    }
+
+    /// Whether "hide static" hides the row ([`rever_core::traffic::is_noise_asset`]).
+    pub fn is_noise(&self, row: &ApiEndpoint) -> bool {
+        self.noise
+            .get(&row.key)
+            .copied()
+            .unwrap_or_else(|| rever_core::traffic::is_noise_asset(&row.path))
     }
 }
 
@@ -216,6 +229,12 @@ pub struct EndpointMap {
     /// By endpoint key, the shape hash of its newest answer that has one (never the
     /// shape itself, never a field name). In memory only.
     shapes: HashMap<String, String>,
+    /// Ids of counted GET requests whose answer [`EndpointMap::read_shapes`] has not
+    /// read yet.
+    pending: Vec<String>,
+    /// By endpoint key, the path of the row it folded into. A fold stays while the map
+    /// lives, so a row does not split when a sibling is dropped or answers otherwise.
+    folds: HashMap<String, String>,
 }
 
 impl EndpointMap {
@@ -254,6 +273,8 @@ impl EndpointMap {
         if store.len() < MAX_ENTRIES && self.newest.as_ref().is_some_and(gone) {
             self.buckets.clear();
             self.shapes.clear();
+            self.pending.clear();
+            self.folds.clear();
         }
         self.counted.retain(|id, _| !gone(id));
         let live = store.list(&ListFilter {
@@ -274,29 +295,15 @@ impl EndpointMap {
                     key: key.clone(),
                     status: request.status,
                 });
-                let counted = Counted {
-                    key,
-                    status: None,
-                    shaped: false,
-                };
+                if self.folding && request.method.eq_ignore_ascii_case("GET") {
+                    self.pending.push(request.request_id.clone());
+                }
+                let counted = Counted { key, status: None };
                 self.counted.insert(request.request_id.clone(), counted);
             }
             let Some(counted) = self.counted.get_mut(&request.request_id) else {
                 continue;
             };
-            // Once per request, when its status and answer are both in.
-            if self.folding
-                && !counted.shaped
-                && request.status.is_some()
-                && let Some(body) = request.response_body.as_deref()
-            {
-                counted.shaped = true;
-                let shape = answer_shape(&request.method, request.status, Some(body));
-                let known = self.buckets.iter().any(|ep| ep.key == counted.key);
-                if let Some(shape) = shape.filter(|_| known) {
-                    self.shapes.insert(counted.key.clone(), shape);
-                }
-            }
             // The store's `response` event: seen once per status the request reports.
             if counted.status == request.status {
                 continue;
@@ -340,7 +347,6 @@ impl EndpointMap {
             let skipped = Counted {
                 key: String::new(),
                 status: request.status,
-                shaped: true,
             };
             self.counted.insert(request.request_id.clone(), skipped);
         }
@@ -386,6 +392,7 @@ impl EndpointMap {
             let Some(oldest) = oldest else { break };
             let gone = self.buckets.remove(oldest);
             self.shapes.remove(&gone.key);
+            self.folds.remove(&gone.key);
         }
         key
     }
@@ -401,11 +408,41 @@ impl EndpointMap {
 }
 
 impl EndpointMap {
+    /// Read the answers of the GET requests counted since the last call, one time each,
+    /// for their shape ([`answer_shape`]); a body over [`SHAPE_BODY_CAP`] is skipped.
+    /// A request without its answer yet waits. Whether a shape changed. Only a map made
+    /// with [`EndpointMap::folding`] has any to read.
+    pub fn read_shapes(&mut self, store: &TrafficStore) -> bool {
+        let (counted, buckets, shapes) = (&self.counted, &self.buckets, &mut self.shapes);
+        let mut changed = false;
+        self.pending.retain(|id| {
+            let (Some(request), Some(counted)) = (store.get(id), counted.get(id)) else {
+                return false;
+            };
+            let (Some(status), Some(body)) = (request.status, request.response_body.as_deref())
+            else {
+                return true;
+            };
+            if body.len() > SHAPE_BODY_CAP || !buckets.iter().any(|ep| ep.key == counted.key) {
+                return false;
+            }
+            if let Some(shape) = answer_shape(&request.method, Some(status), Some(body))
+                && shapes.get(&counted.key) != Some(&shape)
+            {
+                shapes.insert(counted.key.clone(), shape);
+                changed = true;
+            }
+            false
+        });
+        changed
+    }
+
     /// The endpoints with value siblings of one shape folded into one row, by the rule
     /// the Client shelf and the scan report use ([`fold_values`]). The row writes its
     /// slot `:id`, as an id row does, and sums its siblings' calls and statuses. The
     /// counted keys ([`EndpointMap::apply`], [`EndpointMap::sorted`]) do not change.
-    pub fn folded(&self) -> Folded {
+    /// It reads no answer: shapes come from [`EndpointMap::read_shapes`].
+    pub fn folded(&mut self) -> Folded {
         // The shared rule writes a slot `{...}`; this map writes it `:id`.
         let slots = |path: &str, from: &[&str], to: &str| {
             let segs = path
@@ -436,15 +473,21 @@ impl EndpointMap {
                 )
             })
             .collect();
+        let fresh = fold_values(&rows);
+        for (ep, fold) in self.buckets.iter().zip(fresh) {
+            if let Some(path) = fold {
+                let path = slots(&path, &["{}", "{id}"], ":id");
+                self.folds.entry(ep.key.clone()).or_insert(path);
+            }
+        }
         let mut folded = Folded::default();
         let mut at: HashMap<String, usize> = HashMap::new();
-        for (ep, fold) in self.buckets.iter().zip(fold_values(&rows)) {
-            let (key, path) = match fold {
+        for ep in &self.buckets {
+            let (key, path) = match self.folds.get(&ep.key) {
                 Some(path) => {
-                    let path = slots(&path, &["{}", "{id}"], ":id");
                     let key = format!("{} {}{path}", ep.method, ep.origin);
                     folded.keys.insert(ep.key.clone(), key.clone());
-                    (key, path)
+                    (key, path.clone())
                 }
                 None => (ep.key.clone(), ep.path.clone()),
             };
@@ -475,6 +518,16 @@ impl EndpointMap {
                     Some(entry) => entry.1 += calls,
                     None => row.status_counts.push((status, calls)),
                 }
+            }
+        }
+        // A row with a folded endpoint is noise when all of its endpoints are: the fold
+        // writes `:id` over a file's extension.
+        let rows_folded: HashSet<&String> = folded.keys.values().collect();
+        for ep in &self.buckets {
+            let row = folded.keys.get(&ep.key).unwrap_or(&ep.key);
+            if rows_folded.contains(row) {
+                let noise = rever_core::traffic::is_noise_asset(&ep.path);
+                *folded.noise.entry(row.clone()).or_insert(true) &= noise;
             }
         }
         // Rows are in first-seen order; sort as `sorted` does.
@@ -572,11 +625,13 @@ pub struct HostGroup<'a> {
 }
 
 /// How many endpoints of `domain` "hide static" keeps out of the map.
-pub fn hidden_count(all: &[ApiEndpoint], domain: &str) -> usize {
+pub fn hidden_count(
+    all: &[ApiEndpoint],
+    domain: &str,
+    noise: impl Fn(&ApiEndpoint) -> bool,
+) -> usize {
     all.iter()
-        .filter(|endpoint| {
-            domain_of(endpoint) == domain && rever_core::traffic::is_noise_asset(&endpoint.path)
-        })
+        .filter(|endpoint| domain_of(endpoint) == domain && noise(endpoint))
         .count()
 }
 
@@ -1693,6 +1748,9 @@ pub struct ApiMapPanel {
     pulses: Vec<Pulse>,
     /// The first refresh takes in what was captured before the panel existed, unanimated.
     primed: bool,
+    /// Traffic came in since the answers were last read for their shapes. They are read
+    /// when the panel draws, so a closed panel parses no body.
+    unread: bool,
     tree_scroll: ScrollHandle,
     menu_open: bool,
     lang: Lang,
@@ -1723,6 +1781,7 @@ impl ApiMapPanel {
             hover: None,
             pulses: Vec::new(),
             primed: false,
+            unread: false,
             tree_scroll: ScrollHandle::new(),
             menu_open: false,
             lang,
@@ -1745,22 +1804,44 @@ impl ApiMapPanel {
         };
         let mut arrivals = self.map.apply(&store);
         drop(store);
+        self.unread = true;
+        self.rebuild();
+        for arrival in &mut arrivals {
+            arrival.key = self.folded.key_of(&arrival.key).to_owned();
+        }
+        if std::mem::replace(&mut self.primed, true) {
+            self.launch(arrivals);
+        }
+        cx.notify();
+    }
+
+    /// Fold the map again. A row that folded while shown keeps its pulses and the
+    /// pointer on it.
+    fn rebuild(&mut self) {
         self.folded = self.map.folded();
         self.endpoints = self.sorted_endpoints();
-        // A row that folded while shown keeps its pulses and the pointer on it.
         let folded = &self.folded;
         let moved = |key: &mut String| *key = folded.key_of(key).to_owned();
         self.pulses
             .iter_mut()
             .for_each(|pulse| moved(&mut pulse.key));
         self.hover.iter_mut().for_each(moved);
-        arrivals
-            .iter_mut()
-            .for_each(|arrival| moved(&mut arrival.key));
-        if std::mem::replace(&mut self.primed, true) {
-            self.launch(arrivals);
+    }
+
+    /// Read the new answers for their shapes ([`EndpointMap::read_shapes`]) and fold
+    /// again when one changed. Called when the panel draws.
+    fn read_shapes(&mut self) {
+        if !std::mem::take(&mut self.unread) {
+            return;
         }
-        cx.notify();
+        let Ok(store) = self.store.lock() else {
+            return;
+        };
+        let changed = self.map.read_shapes(&store);
+        drop(store);
+        if changed {
+            self.rebuild();
+        }
     }
 
     /// The map's endpoints, most-called first, with the static/data-asset ones
@@ -1768,7 +1849,7 @@ impl ApiMapPanel {
     fn sorted_endpoints(&self) -> Vec<ApiEndpoint> {
         let mut endpoints = self.folded.endpoints.clone();
         if self.hide_static {
-            endpoints.retain(|endpoint| !rever_core::traffic::is_noise_asset(&endpoint.path));
+            endpoints.retain(|endpoint| !self.folded.is_noise(endpoint));
         }
         endpoints
     }
@@ -2070,6 +2151,7 @@ impl ApiMapPanel {
 impl Render for ApiMapPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Tokens::resolve(self.theme_mode, window);
+        self.read_shapes();
         let now = Instant::now();
         self.prune(now);
         // frames only while something moves: an idle map draws none
@@ -2078,21 +2160,19 @@ impl Render for ApiMapPanel {
         }
         let domains = domains(&self.endpoints);
         // What "hide static" keeps out, said in one line so nothing goes silently.
-        let all = if self.hide_static {
-            self.folded.endpoints.clone()
+        let all: &[ApiEndpoint] = if self.hide_static {
+            &self.folded.endpoints
         } else {
-            Vec::new()
+            &[]
         };
+        let noise = |endpoint: &ApiEndpoint| self.folded.is_noise(endpoint);
         let hidden_text = |n: usize| {
             self.lang
                 .t("apimap.hiddenStatic")
                 .replace("{n}", &grouped(n))
         };
         let Some(domain) = pick_domain(self.picked.as_deref(), &domains) else {
-            let hidden = all
-                .iter()
-                .filter(|endpoint| rever_core::traffic::is_noise_asset(&endpoint.path))
-                .count();
+            let hidden = all.iter().filter(|endpoint| noise(endpoint)).count();
             // `.panel-empty`
             return div()
                 .debug_selector(|| "apimap-empty".into())
@@ -2112,7 +2192,7 @@ impl Render for ApiMapPanel {
                     )
                 });
         };
-        let hidden = hidden_count(&all, domain);
+        let hidden = hidden_count(all, domain, noise);
         let groups = hosts(&self.endpoints, domain);
         let calls: usize = groups.iter().map(|group| group.hits).sum();
         let chip = |text: String| {
@@ -2807,7 +2887,7 @@ mod tests {
         store.upsert(patch, at);
     }
 
-    fn folded_keys(map: &EndpointMap) -> Vec<String> {
+    fn folded_keys(map: &mut EndpointMap) -> Vec<String> {
         map.folded()
             .endpoints
             .into_iter()
@@ -2822,13 +2902,17 @@ mod tests {
             answered(&mut store, name, method, &url, 200, RUN, n as u64 + 1);
         }
         map.apply(&store);
+        map.read_shapes(&store);
     }
 
     #[test]
     fn three_value_siblings_fold_into_one_row() {
         let mut map = EndpointMap::folding();
         tools(&mut map, "GET", &["tool01", "tool02", "tool15"]);
-        assert_eq!(folded_keys(&map), ["GET https://a.test/v1/tools/:id/run"]);
+        assert_eq!(
+            folded_keys(&mut map),
+            ["GET https://a.test/v1/tools/:id/run"]
+        );
         assert_eq!(map.folded().endpoints[0].count, 3);
     }
 
@@ -2836,10 +2920,10 @@ mod tests {
     fn two_siblings_and_writes_do_not_fold() {
         let mut map = EndpointMap::folding();
         tools(&mut map, "GET", &["tool01", "tool02"]);
-        assert_eq!(folded_keys(&map).len(), 2);
+        assert_eq!(folded_keys(&mut map).len(), 2);
         let mut map = EndpointMap::folding();
         tools(&mut map, "POST", &["tool01", "tool02", "tool15"]);
-        assert_eq!(folded_keys(&map).len(), 3);
+        assert_eq!(folded_keys(&mut map).len(), 3);
     }
 
     #[test]
@@ -2852,7 +2936,8 @@ mod tests {
         }
         let mut map = EndpointMap::folding();
         map.apply(&store);
-        assert_eq!(folded_keys(&map).len(), 3);
+        map.read_shapes(&store);
+        assert_eq!(folded_keys(&mut map).len(), 3);
     }
 
     #[test]
@@ -2864,10 +2949,12 @@ mod tests {
         answered(&mut store, "b", "GET", &url("tool01"), 200, RUN, 2);
         answered(&mut store, "c", "GET", &url("tool02"), 200, RUN, 3);
         map.apply(&store);
-        assert_eq!(folded_keys(&map).len(), 2);
+        map.read_shapes(&store);
+        assert_eq!(folded_keys(&mut map).len(), 2);
         answered(&mut store, "d", "GET", &url("tool15"), 200, RUN, 4);
         answered(&mut store, "e", "GET", &url("tool15"), 500, "{}", 5);
         map.apply(&store);
+        map.read_shapes(&store);
         let folded = map.folded().endpoints;
         assert_eq!(folded.len(), 1);
         let row = &folded[0];
@@ -2914,7 +3001,8 @@ mod tests {
         }
         let mut map = EndpointMap::folding();
         map.apply(&store);
-        let mut keys = folded_keys(&map);
+        map.read_shapes(&store);
+        let mut keys = folded_keys(&mut map);
         keys.sort();
         assert_eq!(
             keys,
@@ -2949,7 +3037,101 @@ mod tests {
         // A scan's map keeps no shape, so it never folds.
         let mut scan = EndpointMap::uncapped();
         tools(&mut scan, "GET", &names);
-        assert_eq!(folded_keys(&scan).len(), 3);
+        assert_eq!(folded_keys(&mut scan).len(), 3);
+    }
+
+    #[test]
+    fn a_folded_json_family_is_noise_like_its_files() {
+        let mut store = TrafficStore::default();
+        let bundle = r#"{"hello":"h","bye":"b"}"#;
+        for (n, locale) in ["en-us", "ko-kr", "ja-jp"].iter().enumerate() {
+            let url = format!("https://a.test/locales/{locale}.json");
+            answered(&mut store, locale, "GET", &url, 200, bundle, n as u64 + 1);
+        }
+        let mut map = EndpointMap::folding();
+        map.apply(&store);
+        map.read_shapes(&store);
+        let folded = map.folded();
+        assert_eq!(keys(&folded.endpoints), ["GET https://a.test/locales/:id"]);
+        assert!(folded.is_noise(&folded.endpoints[0]));
+        assert_eq!(
+            hidden_count(&folded.endpoints, "a.test", |ep| folded.is_noise(ep)),
+            1
+        );
+    }
+
+    #[test]
+    fn a_body_over_the_cap_has_no_shape_and_never_folds() {
+        let big = format!(r#"{{"tool":"a","pad":"{}"}}"#, "x".repeat(SHAPE_BODY_CAP));
+        let mut store = TrafficStore::default();
+        for (n, name) in ["tool01", "tool02", "tool15"].iter().enumerate() {
+            let url = format!("https://a.test/v1/tools/{name}/run");
+            answered(&mut store, name, "GET", &url, 200, &big, n as u64 + 1);
+        }
+        let mut map = EndpointMap::folding();
+        map.apply(&store);
+        map.read_shapes(&store);
+        assert_eq!(folded_keys(&mut map).len(), 3);
+    }
+
+    #[test]
+    fn apply_reads_no_answer_and_read_shapes_does() {
+        let mut store = TrafficStore::default();
+        for (n, name) in ["tool01", "tool02", "tool15"].iter().enumerate() {
+            let url = format!("https://a.test/v1/tools/{name}/run");
+            answered(&mut store, name, "GET", &url, 200, RUN, n as u64 + 1);
+        }
+        let mut map = EndpointMap::folding();
+        map.apply(&store);
+        assert_eq!(folded_keys(&mut map).len(), 3);
+        assert!(map.read_shapes(&store));
+        assert_eq!(folded_keys(&mut map).len(), 1);
+        // Nothing is left to read.
+        assert!(!map.read_shapes(&store));
+    }
+
+    #[test]
+    fn a_fold_stays_after_an_eviction_and_another_shape() {
+        let mut store = TrafficStore::default();
+        let mut map = EndpointMap::folding();
+        let url = |name: &str| format!("https://a.test/v1/tools/{name}/run");
+        for (n, name) in ["tool01", "tool02", "tool15"].iter().enumerate() {
+            answered(&mut store, name, "GET", &url(name), 200, RUN, n as u64 + 1);
+        }
+        map.apply(&store);
+        map.read_shapes(&store);
+        assert_eq!(folded_keys(&mut map).len(), 1);
+        // tool02 answers with another shape: the row stays one.
+        answered(
+            &mut store,
+            "odd",
+            "GET",
+            &url("tool02"),
+            200,
+            r#"{"a":1,"b":2}"#,
+            10,
+        );
+        map.apply(&store);
+        map.read_shapes(&store);
+        assert_eq!(folded_keys(&mut map).len(), 1);
+        // tool01, seen least recently, is dropped at the cap: the other two stay one row.
+        for n in 0..MAX_ENDPOINTS as u64 - 2 {
+            store.upsert(
+                fetch(&format!("o{n}"), &format!("https://a.test/o{n}")),
+                20 + n,
+            );
+        }
+        map.apply(&store);
+        let row = "GET https://a.test/v1/tools/:id/run";
+        let folded = map.folded();
+        let tools: Vec<&ApiEndpoint> = folded
+            .endpoints
+            .iter()
+            .filter(|ep| ep.path.starts_with("/v1/tools/"))
+            .collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].key, row);
+        assert_eq!(tools[0].count, 3);
     }
 
     // ── domains and hosts ───────────────────────────────────────────────────
@@ -2978,8 +3160,9 @@ mod tests {
             endpoint("GET", "https://api.a.test", "/api/me", 1),
             endpoint("GET", "https://b.test", "/_next/data/b1/home.json", 1),
         ];
-        assert_eq!(hidden_count(&all, "a.test"), 2);
-        assert_eq!(hidden_count(&all, "b.test"), 1);
+        let noise = |ep: &ApiEndpoint| rever_core::traffic::is_noise_asset(&ep.path);
+        assert_eq!(hidden_count(&all, "a.test", noise), 2);
+        assert_eq!(hidden_count(&all, "b.test", noise), 1);
     }
 
     #[test]
@@ -3428,6 +3611,8 @@ mod view_tests {
             .unwrap()
             .upsert(answered("d", &tool("tool02")), 9_003);
         panel.update(cx, |panel, cx| panel.refresh(cx));
+        // The answers are read when the panel draws.
+        cx.run_until_parked();
         let row = "GET https://solo.test/v1/tools/:id/run";
         panel.read_with(cx, |panel, _| {
             assert_eq!(keys_of(&panel.endpoints), [row]);
@@ -3435,6 +3620,82 @@ mod view_tests {
             assert_eq!(panel.hover.as_deref(), Some(row));
             assert!(!panel.pulses.is_empty());
             assert!(panel.pulses.iter().all(|pulse| pulse.key == row));
+        });
+    }
+
+    fn answered_by(id: &str, url: &str, body: &str) -> RequestPatch {
+        RequestPatch {
+            mime_type: Some("application/json".into()),
+            response_body: Some(body.into()),
+            ..request(id, url)
+        }
+    }
+
+    #[gpui::test]
+    fn answers_are_read_only_when_the_panel_draws(cx: &mut TestAppContext) {
+        let store = store_of(&[]);
+        let (panel, cx) = open_in(MapView::Flow, &store, cx);
+        let run = r#"{"tool":"a","result":{"ok":true}}"#;
+        for (n, name) in ["tool01", "tool02", "tool15"].iter().enumerate() {
+            let url = format!("https://solo.test/v1/tools/{name}/run");
+            store
+                .lock()
+                .unwrap()
+                .upsert(answered_by(name, &url, run), 9_000 + n as u64);
+        }
+        // A refresh while nothing draws reads no answer: three rows.
+        panel.update(cx, |panel, cx| {
+            panel.refresh(cx);
+            assert_eq!(panel.endpoints.len(), 3);
+            assert_eq!(panel.endpoint_count(), 3);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            // The header count and the Flow row of the folded family.
+            assert_eq!(panel.endpoint_count(), 1);
+            let groups = hosts(&panel.endpoints, "solo.test");
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].hits, 3);
+            assert_eq!(groups[0].eps.len(), 1);
+            assert_eq!(groups[0].eps[0].count, 3);
+        });
+    }
+
+    #[gpui::test]
+    fn hide_static_hides_a_folded_json_family(cx: &mut TestAppContext) {
+        let store = store_of(&[]);
+        let bundle = r#"{"hello":"h","bye":"b"}"#;
+        for (n, locale) in ["en-us", "ko-kr", "ja-jp"].iter().enumerate() {
+            let url = format!("https://solo.test/locales/{locale}.json");
+            store
+                .lock()
+                .unwrap()
+                .upsert(answered_by(locale, &url, bundle), 9_000 + n as u64);
+        }
+        store
+            .lock()
+            .unwrap()
+            .upsert(request("api", "https://solo.test/v1/me"), 9_010);
+        let shared = store.clone();
+        let (panel, cx) = cx.add_window_view(move |_, cx| {
+            ApiMapPanel::new(shared, MapView::Flow, true, Lang::En, ThemeMode::Light, cx)
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(keys_of(&panel.endpoints), ["GET https://solo.test/v1/me"]);
+        });
+        panel.update(cx, |panel, cx| panel.set_hide_static(false, cx));
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let mut keys = keys_of(&panel.endpoints);
+            keys.sort();
+            assert_eq!(
+                keys,
+                [
+                    "GET https://solo.test/locales/:id",
+                    "GET https://solo.test/v1/me"
+                ]
+            );
         });
     }
 
