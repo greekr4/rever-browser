@@ -926,6 +926,125 @@ fn templify(pathname: &str, origin: &str, members: &BTreeSet<&str>) -> String {
         .join("/")
 }
 
+/// Siblings it takes for a value segment to become a slot ([`fold_values`]).
+const VALUE_SIBLINGS: usize = 3;
+/// A segment this long is a value even as one word.
+const LONG_VALUE: usize = 24;
+/// The levels of an answer its shape goes into.
+const SHAPE_DEPTH: usize = 4;
+
+/// The shape of a 2xx JSON answer as one comparable string: field names and their
+/// types, keys sorted, an array by its first element. Never a value.
+pub(crate) fn response_shape(call: &CapturedCall) -> Option<String> {
+    fn shape(value: &Value, depth: usize, out: &mut String) {
+        match value {
+            Value::Object(_) | Value::Array(_) if depth >= SHAPE_DEPTH => out.push('~'),
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                out.push('{');
+                for key in keys {
+                    out.push_str(key);
+                    out.push(':');
+                    shape(&map[key], depth + 1, out);
+                    out.push(',');
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                if let Some(first) = items.first() {
+                    shape(first, depth + 1, out);
+                }
+                out.push(']');
+            }
+            Value::String(_) => out.push('s'),
+            Value::Number(_) => out.push('n'),
+            Value::Bool(_) => out.push('b'),
+            Value::Null => out.push('0'),
+        }
+    }
+    if !matches!(call.status, Some(200..=299)) {
+        return None;
+    }
+    let value: Value = serde_json::from_str(js_trim(call.response_body.as_deref()?)).ok()?;
+    let mut out = String::new();
+    shape(&value, 0, &mut out);
+    Some(out)
+}
+
+/// Whether a path segment reads as a value and not a resource name: it holds a digit,
+/// joins two or more words with `-` or `_`, or is [`LONG_VALUE`] bytes or more. A
+/// version (`v1`) is none.
+fn looks_like_value(seg: &str) -> bool {
+    let version = seg
+        .strip_prefix(['v', 'V'])
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    !version
+        && (seg.bytes().any(|b| b.is_ascii_digit())
+            || seg
+                .split(['-', '_'])
+                .filter(|word| !word.is_empty())
+                .count()
+                >= 2
+            || seg.len() >= LONG_VALUE)
+}
+
+fn is_slot(seg: &str) -> bool {
+    seg.starts_with('{') && seg.contains('}')
+}
+
+/// For each row `(group, path, shape)`, its path with one value segment made a slot
+/// (`{}`), or `None`. `group` holds what must be equal besides the path (method,
+/// origin). Rows of one group with as many segments, equal but in one segment past the
+/// first, and of one shape are siblings: [`VALUE_SIBLINGS`] of them whose segment
+/// there [looks like a value](looks_like_value) fold, and so does any such row beside a
+/// slot already there. A row without a shape never folds. The result depends on the
+/// set of rows only, not on their order.
+pub(crate) fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
+    // Each row's candidate families: (group, shape, segment index, path with `*` there),
+    // and whether the row holds a slot there already.
+    type Family<'a> = ((&'a str, &'a str, usize, String), bool);
+    fn families<'a>((group, path, shape): &(&'a str, &str, Option<&'a str>)) -> Vec<Family<'a>> {
+        let Some(shape) = *shape else {
+            return Vec::new();
+        };
+        let segs: Vec<&str> = path.split('/').collect();
+        // Index 0 is the empty part before the leading slash, 1 the first segment.
+        (2..segs.len())
+            .filter(|&at| is_slot(segs[at]) || looks_like_value(segs[at]))
+            .map(|at| {
+                let mut masked = segs.clone();
+                masked[at] = "*";
+                ((*group, shape, at, masked.join("/")), is_slot(segs[at]))
+            })
+            .collect()
+    }
+    // (values, a slot is there) of each family.
+    let mut counts: BTreeMap<(&str, &str, usize, String), (usize, bool)> = BTreeMap::new();
+    for row in rows {
+        for (key, slot) in families(row) {
+            let count = counts.entry(key).or_default();
+            count.0 += usize::from(!slot);
+            count.1 |= slot;
+        }
+    }
+    let qualifies =
+        |(values, slot): (usize, bool)| values >= VALUE_SIBLINGS || (slot && values > 0);
+    rows.iter()
+        .map(|row| {
+            // The largest family wins; of two as large, the one whose segment comes first.
+            let (key, _) = families(row)
+                .into_iter()
+                .filter(|(key, slot)| !slot && qualifies(counts[key]))
+                .max_by_key(|(key, _)| (counts[key].0, std::cmp::Reverse(key.2)))?;
+            let mut segs: Vec<&str> = row.1.split('/').collect();
+            segs[key.2] = "{}";
+            Some(segs.join("/"))
+        })
+        .collect()
+}
+
 /// The template the compiler makes of `path` alone, without the numbered members of a
 /// collection. A template it already made comes back the same.
 pub(crate) fn template_of(path: &str) -> String {
@@ -1301,7 +1420,8 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
         None => None,
     };
     let members = numbered_members(calls);
-    let mut groups: IndexMap<String, Cluster> = IndexMap::new();
+    // The calls to compile with their template, then value siblings folded together.
+    let mut kept: Vec<(usize, &CapturedCall, Url, String, String, String, String)> = Vec::new();
     for (index, call) in calls.iter().enumerate() {
         if js_trim(&call.request_id).is_empty() {
             continue;
@@ -1336,6 +1456,41 @@ pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliD
             continue;
         }
         let template = templify(if path.is_empty() { "/" } else { &path }, &origin, &members);
+        kept.push((index, call, url, origin, path, method, template));
+    }
+    let folded = {
+        // The newest shape of each method, origin and template.
+        let mut shapes: IndexMap<(&str, &str, &str), Option<String>> = IndexMap::new();
+        for (_, call, _, origin, _, method, template) in &kept {
+            let shape = shapes.entry((method, origin, template)).or_default();
+            if let Some(newer) = response_shape(call) {
+                *shape = Some(newer);
+            }
+        }
+        let groups: Vec<String> = shapes.keys().map(|(m, o, _)| format!("{m} {o}")).collect();
+        let rows: Vec<(&str, &str, Option<&str>)> = shapes
+            .iter()
+            .zip(&groups)
+            .map(|((key, shape), group)| (group.as_str(), key.2, shape.as_deref()))
+            .collect();
+        let folds = fold_values(&rows);
+        shapes
+            .keys()
+            .zip(folds)
+            .filter_map(|(key, fold)| {
+                Some((
+                    (key.0.to_owned(), key.1.to_owned(), key.2.to_owned()),
+                    template_of(&fold?),
+                ))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut groups: IndexMap<String, Cluster> = IndexMap::new();
+    for (index, call, url, origin, path, method, template) in kept {
+        let template = folded
+            .get(&(method.clone(), origin.clone(), template.clone()))
+            .cloned()
+            .unwrap_or(template);
         let cluster = groups
             .entry(format!("{method} {origin} {template}"))
             .or_insert_with(|| Cluster {
@@ -3694,6 +3849,135 @@ mod tests {
         calls.push(read("f", "https://t.example/api/records/v4"));
         calls.push(read("g", "https://other.example/api/records/v9"));
         assert_eq!(paths(&compile(&calls))[0], "/api/records/v4");
+    }
+
+    fn tool_call(id: &str, url: &str, body: &str) -> CapturedCall {
+        CapturedCall {
+            status: Some(200),
+            mime_type: Some("application/json".to_owned()),
+            response_body: Some(body.to_owned()),
+            ..call(id, url)
+        }
+    }
+
+    fn compiled_paths(urls: &[(&str, &str)]) -> Vec<String> {
+        let calls: Vec<_> = urls
+            .iter()
+            .enumerate()
+            .map(|(i, (url, body))| tool_call(&i.to_string(), url, body))
+            .collect();
+        let mut out: Vec<String> = paths(&compile(&calls))
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        out.sort();
+        out
+    }
+
+    const RUN: &str = r#"{"tool":"a","result":{"ok":true}}"#;
+
+    #[test]
+    fn three_value_siblings_of_one_shape_fold_into_one_slot() {
+        let urls = [
+            ("https://t.test/v1/tools/tool01/run", RUN),
+            ("https://t.test/v1/tools/tool02/run", RUN),
+            ("https://t.test/v1/tools/tool15/run", RUN),
+        ];
+        assert_eq!(compiled_paths(&urls), ["/v1/tools/{id0}/run"]);
+        let data = compile(&urls.map(|(url, body)| tool_call(url, url, body)));
+        assert_eq!(data.commands[0].evidence_request_ids.len(), 3);
+        assert_eq!(data.commands[0].name, "get-v1-tools-id0-run");
+    }
+
+    #[test]
+    fn two_siblings_or_three_shapes_stay_apart() {
+        let two = [
+            ("https://t.test/v1/tools/tool01/run", RUN),
+            ("https://t.test/v1/tools/tool02/run", RUN),
+        ];
+        assert_eq!(compiled_paths(&two).len(), 2);
+        let shapes = [
+            ("https://t.test/v1/tools/tool01/run", RUN),
+            (
+                "https://t.test/v1/tools/tool02/run",
+                r#"{"tool":"a","result":1}"#,
+            ),
+            ("https://t.test/v1/tools/tool15/run", r#"{"tool":"a"}"#),
+        ];
+        assert_eq!(compiled_paths(&shapes).len(), 3);
+    }
+
+    #[test]
+    fn a_sibling_without_a_shape_does_not_count() {
+        let calls = [
+            tool_call("1", "https://t.test/v1/tools/tool01/run", RUN),
+            tool_call("2", "https://t.test/v1/tools/tool02/run", RUN),
+            call("3", "https://t.test/v1/tools/tool15/run"),
+        ];
+        assert_eq!(compile(&calls).commands.len(), 3);
+    }
+
+    #[test]
+    fn plain_words_versions_and_first_segments_never_fold() {
+        let list = r#"{"items":[{"id":1}],"total":1}"#;
+        let words =
+            ["users", "orders", "products"].map(|w| (format!("https://t.test/api/{w}"), list));
+        let words: Vec<(&str, &str)> = words.iter().map(|(u, b)| (u.as_str(), *b)).collect();
+        assert_eq!(compiled_paths(&words).len(), 3);
+        let versions = ["v1", "v2", "v3"].map(|v| (format!("https://t.test/api/{v}/status"), list));
+        let versions: Vec<(&str, &str)> = versions.iter().map(|(u, b)| (u.as_str(), *b)).collect();
+        assert_eq!(compiled_paths(&versions).len(), 3);
+        let first = ["app-one", "app-two", "app-three"]
+            .map(|a| (format!("https://t.test/{a}/status"), list));
+        let first: Vec<(&str, &str)> = first.iter().map(|(u, b)| (u.as_str(), *b)).collect();
+        assert_eq!(compiled_paths(&first).len(), 3);
+    }
+
+    #[test]
+    fn three_slugs_of_one_shape_fold() {
+        let article = r#"{"title":"t","body":"b"}"#;
+        let urls = [
+            ("https://t.test/blog/article/first-post", article),
+            ("https://t.test/blog/article/second_post", article),
+            ("https://t.test/blog/article/a-third-one", article),
+        ];
+        assert_eq!(compiled_paths(&urls), ["/blog/article/{id0}"]);
+    }
+
+    #[test]
+    fn a_numeric_id_folds_the_same_and_a_value_joins_its_slot() {
+        let item = r#"{"id":1,"name":"n"}"#;
+        assert_eq!(
+            compiled_paths(&[("https://t.test/v1/activities/12", item)]),
+            ["/v1/activities/{id0}"]
+        );
+        let urls = [
+            ("https://t.test/users/12/files/file01", item),
+            ("https://t.test/users/13/files/file02", item),
+            ("https://t.test/users/14/files/file03", item),
+        ];
+        assert_eq!(compiled_paths(&urls), ["/users/{id0}/files/{id1}"]);
+    }
+
+    #[test]
+    fn arrival_order_does_not_change_the_keys() {
+        let urls = [
+            ("https://t.test/v1/tools/tool01/run", RUN),
+            ("https://t.test/v1/tools/search/run", RUN),
+            ("https://t.test/v1/tools/tool02/run", RUN),
+            ("https://t.test/v1/tools/tool15/run", RUN),
+            ("https://t.test/api/users", RUN),
+        ];
+        let expected = compiled_paths(&urls);
+        assert_eq!(
+            expected,
+            ["/api/users", "/v1/tools/search/run", "/v1/tools/{id0}/run"]
+        );
+        let mut reversed = urls;
+        reversed.reverse();
+        assert_eq!(compiled_paths(&reversed), expected);
+        reversed.rotate_left(2);
+        assert_eq!(compiled_paths(&reversed), expected);
     }
 
     #[test]

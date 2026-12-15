@@ -126,14 +126,30 @@ pub(crate) fn report_input(
     }
 }
 
-/// The shelf's structure for a map row: same origin, method and path template.
+/// The shelf's structure for a map row: same origin, method and path template, else
+/// a shelf template whose slot takes the row's segment there: the shelf folds value
+/// siblings (`/tools/{id0}/run`) the map lists one by one (`/tools/tool01/run`).
 /// shortcut: the shelf and the map template ids by slightly different rules, so a few
 /// rows find no structure and show calls and statuses only; share one rule to fix it.
 fn joined<'a>(shelf: &'a [ShelfSite], ep: &ApiEndpoint) -> Option<&'a ShelfEndpoint> {
     let site = shelf.iter().find(|site| site.base_url == ep.origin)?;
-    site.endpoints.iter().find(|e| {
-        e.command.method.eq_ignore_ascii_case(&ep.method) && colon_ids(&e.command.path) == ep.path
-    })
+    let methods = site
+        .endpoints
+        .iter()
+        .filter(|e| e.command.method.eq_ignore_ascii_case(&ep.method));
+    let segs: Vec<&str> = ep.path.split('/').collect();
+    let fits = |e: &&ShelfEndpoint| {
+        let template: Vec<&str> = e.command.path.split('/').collect();
+        template.len() == segs.len()
+            && template
+                .iter()
+                .zip(&segs)
+                .all(|(t, p)| t == p || (t.starts_with('{') && t.ends_with('}') && !p.is_empty()))
+    };
+    methods
+        .clone()
+        .find(|e| colon_ids(&e.command.path) == ep.path)
+        .or_else(|| methods.clone().find(fits))
 }
 
 /// `/a/{id0}/b` the way the map writes it: `/a/:id/b`.
@@ -1771,6 +1787,7 @@ pub(crate) mod tests {
             calls: 9,
             last_status: 201,
             last_seen: 0,
+            shape: None,
         }
     }
 
@@ -1800,6 +1817,38 @@ pub(crate) mod tests {
             Vec::new(),
             String::new(),
         )
+    }
+
+    #[test]
+    fn a_map_row_of_a_value_joins_the_folded_shelf_endpoint_and_an_exact_one_wins() {
+        let shelf = [site(
+            ORIGIN,
+            vec![
+                structure("GET", "/v1/tools/{id0}/run"),
+                structure("GET", "/v1/tools/search/run"),
+            ],
+        )];
+        let rows = input(
+            &[
+                seen(ORIGIN, "GET", "/v1/tools/tool01/run"),
+                seen(ORIGIN, "GET", "/v1/tools/search/run"),
+                seen(ORIGIN, "GET", "/v1/tools/tool01/stop"),
+            ],
+            &shelf,
+        )
+        .endpoints;
+        let joined: Vec<Option<&str>> = rows
+            .iter()
+            .map(|row| row.shelf.as_ref().map(|e| e.command.path.as_str()))
+            .collect();
+        assert_eq!(
+            joined,
+            [
+                Some("/v1/tools/{id0}/run"),
+                Some("/v1/tools/search/run"),
+                None
+            ]
+        );
     }
 
     #[test]
