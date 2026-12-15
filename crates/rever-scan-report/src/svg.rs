@@ -22,6 +22,8 @@ pub(crate) fn map(out: &mut String, root: &str, endpoints: &[EndpointRow], badge
     let leaves: Vec<Leaf> = endpoints
         .iter()
         .enumerate()
+        // A framework file stays off the map; its card keeps its index.
+        .filter(|(_, e)| !e.framework)
         .map(|(id, e)| Leaf {
             id,
             host: e.host.clone(),

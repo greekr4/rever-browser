@@ -57,6 +57,9 @@ pub struct EndpointRow {
     pub summary: Option<Summary>,
     /// Last seen before the scan started: a call of an earlier session.
     pub earlier_session: bool,
+    /// A framework file (a `/_next/` path and the like): a plain row the report keeps
+    /// out of its counts, map and exports and shows only when its switch is on.
+    pub framework: bool,
 }
 
 /// Which scan a report is for. It picks the overview tiles and the last sections. It
@@ -101,6 +104,12 @@ pub struct ReportInput {
     /// What an API scan's static pass read from the page's scripts. `None` leaves the
     /// section out; a Red Team report ignores it.
     pub source: Option<SourceFindings>,
+    /// What the scan left out (pages, hidden files, endpoints with no command), one
+    /// sentence each in the report's language, shown under the overview.
+    pub notes: Vec<String>,
+    /// The label of the switch that shows the framework rows, in the report's
+    /// language, with `{n}` for their count. Empty means "Framework files ({n})".
+    pub framework_label: String,
 }
 
 /// The findings that point at one endpoint.
@@ -146,13 +155,14 @@ pub fn render(input: &ReportInput) -> String {
          <title>{name} {target}</title>\n<style>{CSS}{export_css}{source_css}</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
     ));
     header(&mut out, &input.meta, input.kind, source.is_some());
+    framework_switch(&mut out, input);
     overview(&mut out, input, &findings);
     out.push_str(
         "<section id=\"map\">\n<h2>API map</h2>\n<p class=\"note\">Site and host on the left. \
          Path branches in the middle. One row per endpoint on the right. A thicker line means \
          more calls. Click a method to jump to the endpoint.</p>\n",
     );
-    if input.endpoints.is_empty() {
+    if input.endpoints.iter().all(|ep| ep.framework) {
         out.push_str(&format!("<p class=\"note\">{NO_ENDPOINTS}</p>\n"));
     } else {
         out.push_str("<figure class=\"map\">\n");
@@ -249,8 +259,34 @@ fn header(out: &mut String, meta: &ReportMeta, kind: ReportKind, source: bool) {
     ));
 }
 
+/// The switch that shows the framework rows: a checkbox that starts off every time the
+/// file opens, and a CSS rule, since the page runs no script. It sits before the
+/// sections, so the rule reaches them as its later siblings.
+fn framework_switch(out: &mut String, input: &ReportInput) {
+    let n = input.endpoints.iter().filter(|ep| ep.framework).count();
+    if n == 0 {
+        return;
+    }
+    let label = match input.framework_label.as_str() {
+        "" => "Framework files ({n})",
+        label => label,
+    };
+    out.push_str(&format!(
+        "<input type=\"checkbox\" id=\"show-fw\" class=\"fwbox\" autocomplete=\"off\" \
+         aria-controls=\"fw-rows\">\
+         <label for=\"show-fw\" class=\"fwlabel\">{}</label>\n",
+        esc(&label.replace("{n}", &n.to_string()))
+    ));
+}
+
 fn overview(out: &mut String, input: &ReportInput, findings: &[&Finding]) {
-    let eps = &input.endpoints;
+    let shown: Vec<EndpointRow> = input
+        .endpoints
+        .iter()
+        .filter(|ep| !ep.framework)
+        .cloned()
+        .collect();
+    let eps = &shown;
     let calls: usize = eps.iter().map(|e| e.calls).sum();
     let mut hosts: Vec<&str> = eps.iter().map(|e| e.host.as_str()).collect();
     hosts.sort_unstable();
@@ -309,19 +345,20 @@ fn overview(out: &mut String, input: &ReportInput, findings: &[&Finding]) {
             "<div class=\"tile\"><b>{value}</b><span>{label}</span></div>\n"
         ));
     }
-    out.push_str("</div>\n</section>\n");
+    out.push_str("</div>\n");
+    for note in &input.notes {
+        out.push_str(&format!("<p class=\"note\">{}</p>\n", esc(note)));
+    }
+    out.push_str("</section>\n");
 }
 
 fn endpoints(out: &mut String, input: &ReportInput, badges: &[Badge]) {
     let eps = &input.endpoints;
     out.push_str("<section id=\"endpoints\">\n<h2>Endpoints</h2>\n");
-    if eps.is_empty() {
-        out.push_str(&format!(
-            "<p class=\"note\">{NO_ENDPOINTS}</p>\n</section>\n"
-        ));
-        return;
-    }
-    let note = if eps.iter().any(|e| e.summary.is_some()) {
+    let note = if eps.iter().all(|ep| ep.framework) {
+        // Framework rows alone, behind the switch, are not an endpoint the scan saw.
+        NO_ENDPOINTS.to_owned()
+    } else if eps.iter().any(|e| e.summary.is_some()) {
         "A summary is what the model read from the path and the field names. It is an \
          inference and not a fact read from the site."
             .to_owned()
@@ -337,7 +374,24 @@ fn endpoints(out: &mut String, input: &ReportInput, badges: &[Badge]) {
         ""
     };
     out.push_str(&format!("<p class=\"note\">{note}{names_note}</p>\n"));
-    let mut order: Vec<usize> = (0..eps.len()).collect();
+    cards(out, input, badges, false);
+    if eps.iter().any(|ep| ep.framework) {
+        out.push_str("<div class=\"fw\" id=\"fw-rows\">\n");
+        cards(out, input, badges, true);
+        out.push_str("</div>\n");
+    }
+    out.push_str("</section>\n");
+}
+
+/// The cards of the framework rows (`framework`) or of the others, host by host.
+fn cards(out: &mut String, input: &ReportInput, badges: &[Badge], framework: bool) {
+    let eps = &input.endpoints;
+    let mut order: Vec<usize> = (0..eps.len())
+        .filter(|&i| eps[i].framework == framework)
+        .collect();
+    if order.is_empty() {
+        return;
+    }
     order.sort_by(|&a, &b| (&eps[a].host, tag(&eps[a])).cmp(&(&eps[b].host, tag(&eps[b]))));
     let many_hosts = order.iter().any(|&i| eps[i].host != eps[order[0]].host);
     out.push_str("<div class=\"eps\">\n");
@@ -357,7 +411,7 @@ fn endpoints(out: &mut String, input: &ReportInput, badges: &[Badge]) {
         last = Some(group);
         card(out, i, ep, badges[i], input.kind);
     }
-    out.push_str("</div>\n</section>\n");
+    out.push_str("</div>\n");
 }
 
 fn tag(e: &EndpointRow) -> &str {
@@ -605,6 +659,10 @@ figure.map { margin:0; border:1px solid var(--line); border-radius:8px; padding:
 .eps { border:1px solid var(--line); border-radius:8px; overflow:hidden; }
 .host { padding:8px 12px; font-weight:600; font-size:13px; border-top:1px solid var(--line); }
 .tag { padding:8px 12px; background:var(--soft); font-weight:600; font-size:13px; border-top:1px solid var(--line); }
+.fwbox { margin:0 6px 14px 0; vertical-align:middle; }
+.fwlabel { color:var(--dim); font-size:12.5px; vertical-align:middle; }
+#show-fw:not(:checked) ~ section .fw { display:none; }
+.fw { margin-top:14px; }
 .eps > :first-child { border-top:0; }
 .ep { padding:12px 14px; border-top:1px solid var(--line); display:grid; grid-template-columns:minmax(260px, 38%) 1fr; gap:4px 22px; }
 .ep:hover { background:#fbfcfe; }

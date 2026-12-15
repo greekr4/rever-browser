@@ -3,9 +3,11 @@
 //! summaries of [`crate::scan_summary`]; a card without one shows the compiler's
 //! description in its place.
 //!
-//! An API scan's report and its export come from one shelf site, [`api_site`], so the
-//! report's tool names are the ones the exported server serves.
+//! An API scan's report and its export come from the same hosts, [`api_hosts`], one
+//! section and one bundle each, so the report's tool names are the ones the exported
+//! servers serve.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -14,11 +16,11 @@ use rever_analysis::endpoints::site_of;
 use rever_analysis::source_scan::{SourceFindings, SourceSecret, scan_sources};
 use rever_api_export::bundle::{ApiBundle, Auth, AuthMode, swept};
 use rever_cli_spec::cli_spec::{CliData, Record, describe_cli};
-use rever_cli_spec::shelf::{ShelfEndpoint, ShelfSite};
+use rever_cli_spec::shelf::{MAX_ENDPOINTS, ShelfEndpoint, ShelfSite};
 use rever_core::address::normalize_address;
 use rever_core::secret_scan::{PII_PATTERNS, SECRET_PATTERNS, is_sensitive_field, scan_request};
 use rever_core::sweep::{ABSENT_MARKER, is_sweep_path};
-use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore};
+use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore, is_framework_path};
 use rever_scan_report::{EndpointRow, McpInfo, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
@@ -43,20 +45,12 @@ pub(crate) fn report_meta(
     fenced: bool,
     now_ms: u64,
 ) -> ReportMeta {
-    let url = url::Url::parse(&normalize_address(target)).ok();
-    let host = url.as_ref().and_then(|url| {
-        let host = url.host_str()?;
-        Some(match url.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_owned(),
-        })
-    });
     // `2026-12-09T06:42:30.000Z` as `2026-12-09 06:42 UTC`.
     let generated_at = rever_core::time::to_iso_string(now_ms)
         .and_then(|iso| iso.get(..16).map(|minutes| minutes.replace('T', " ")))
         .map_or_else(String::new, |minutes| format!("{minutes} UTC"));
     ReportMeta {
-        target: host.unwrap_or_else(|| target.to_owned()),
+        target: target_host(target),
         generated_at,
         // The dialog's labels for the scan's levels.
         intensity: match intensity {
@@ -71,6 +65,19 @@ pub(crate) fn report_meta(
         fenced,
         summary_model: None,
     }
+}
+
+/// The host and port of what was typed into the dialog, or the text as it is.
+fn target_host(target: &str) -> String {
+    let url = url::Url::parse(&normalize_address(target)).ok();
+    let host = url.as_ref().and_then(|url| {
+        let host = url.host_str()?;
+        Some(match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        })
+    });
+    host.unwrap_or_else(|| target.to_owned())
 }
 
 /// The report's input. Only endpoints of the target's site are kept (a scanned page
@@ -98,6 +105,7 @@ pub(crate) fn report_input(
             shelf: joined(shelf, ep).cloned(),
             summary: None,
             earlier_session: false,
+            framework: false,
         })
         .collect();
     if endpoints.is_empty() {
@@ -112,6 +120,8 @@ pub(crate) fn report_input(
         kind: ReportKind::RedTeam,
         mcp: None,
         source: None,
+        notes: Vec::new(),
+        framework_label: String::new(),
     }
 }
 
@@ -156,27 +166,255 @@ fn shelf_rows(shelf: &[ShelfSite], target: &str) -> Vec<EndpointRow> {
         shelf: Some(e.clone()),
         summary: None,
         earlier_session: false,
+        framework: false,
     });
     rows.collect()
 }
 
-/// The shelf site an API scan of `target` maps and exports: the target's origin when
-/// the shelf saw an endpoint there, or else the site of the same registrable domain
-/// with the most endpoints (a page on `shop.test` that calls `api.shop.test`).
-pub(crate) fn api_site<'a>(shelf: &'a [ShelfSite], target: &str) -> Option<&'a ShelfSite> {
-    let target = normalize_address(target);
-    let origin = url::Url::parse(&target)
-        .ok()
-        .map(|url| url.origin().ascii_serialization());
-    let site = site_of(&target).filter(|site| !site.is_empty())?;
-    let used = shelf.iter().filter(|s| !s.endpoints.is_empty());
-    if let Some(exact) = used.clone().find(|s| Some(&s.base_url) == origin.as_ref()) {
-        return Some(exact);
+/// Why a host has a section of its own in an API scan's map, report and export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// A host of the scan target's site ([`same_site`]): the only hosts whose export
+    /// carries the user's sign-in.
+    SameSite,
+    /// A host of another domain the pages called as an API ([`called_as_api`]).
+    CalledAsApi,
+}
+
+/// A host with a section: its shelf site as an API scan reads it ([`api_shelf`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ApiHost {
+    pub(crate) site: ShelfSite,
+    pub(crate) why: Why,
+    /// Endpoints the scan saw on the host that have no shelf command, so no line in the
+    /// map and no tool in the export: the shelf keeps the newest [`MAX_ENDPOINTS`] of a
+    /// host, and a few templates do not join ([`joined`]).
+    pub(crate) uncommanded: usize,
+}
+
+/// The hosts an API scan's pages called.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ApiHosts {
+    /// The hosts with a section, the most endpoints first.
+    pub(crate) full: Vec<ApiHost>,
+    /// Every other host, by name, with its endpoint count, the most first.
+    pub(crate) others: Vec<(String, usize)>,
+}
+
+/// The hosts of an API scan of `target`. A shelf site (`shelf` as [`api_shelf`] reads
+/// it) gets a section when it is of the target's site ([`same_site`]) or the pages called
+/// it as an API ([`called_as_api`], read from `captured`). Every other host the shelf or
+/// the map (`seen`) holds is listed by name. A host name alone never decides.
+pub(crate) fn api_hosts(
+    shelf: &[ShelfSite],
+    seen: &[ApiEndpoint],
+    captured: &[StoredRequest],
+    target: &str,
+) -> ApiHosts {
+    let used: Vec<&ShelfSite> = shelf.iter().filter(|s| !s.endpoints.is_empty()).collect();
+    let mut hosts = ApiHosts::default();
+    for site in &used {
+        let why = if same_site(target, &site.base_url) {
+            Some(Why::SameSite)
+        } else if called_as_api(site, captured) {
+            Some(Why::CalledAsApi)
+        } else {
+            None
+        };
+        let uncommanded = seen
+            .iter()
+            .filter(|ep| {
+                ep.origin == site.base_url && joined(std::slice::from_ref(*site), ep).is_none()
+            })
+            .count();
+        match why {
+            Some(why) => hosts.full.push(ApiHost {
+                site: (*site).clone(),
+                why,
+                uncommanded,
+            }),
+            None => hosts
+                .others
+                .push((site.title.clone(), site.endpoints.len())),
+        }
     }
-    // `max_by_key` keeps the last of equals; the first listed should win.
-    used.filter(|s| site_of(&s.base_url).as_ref() == Some(&site))
-        .rev()
-        .max_by_key(|s| s.endpoints.len())
+    // What the map saw of a host the shelf holds nothing of.
+    for ep in seen
+        .iter()
+        .filter(|ep| !used.iter().any(|site| site.base_url == ep.origin))
+    {
+        let host = host_of(ep);
+        match hosts.others.iter_mut().find(|(known, _)| *known == host) {
+            Some((_, count)) => *count += 1,
+            None => hosts.others.push((host, 1)),
+        }
+    }
+    // Stable: equals keep the shelf's order.
+    hosts
+        .full
+        .sort_by_key(|host| Reverse(host.site.endpoints.len()));
+    hosts.others.sort_by_key(|(_, count)| Reverse(*count));
+    hosts
+}
+
+/// Shared hosting suffixes the public suffix list Servo 0.9.0 bakes in lacks: each name
+/// under one is another customer's site, as under the list's own github.io or
+/// herokuapp.com. The longest suffix a host ends with counts, so a Railway tenant of
+/// up.railway.app is not the site up.railway.app.
+const SHARED_HOSTING: [&str; 13] = [
+    "amplifyapp.com",
+    "deno.dev",
+    "fly.dev",
+    "myshopify.com",
+    "netlify.app",
+    "ngrok-free.app",
+    "ngrok.app",
+    "pages.dev",
+    "railway.app",
+    "replit.app",
+    "surge.sh",
+    "up.railway.app",
+    "vercel.app",
+];
+
+/// The site of `host`: its registrable domain by Servo's public suffix list and
+/// [`SHARED_HOSTING`], so a tenant of myapp.vercel.app or of user.github.io is a site of
+/// its own. The user's own machine (localhost, 127.0.0.0/8 and [::1]) is one site.
+/// Another IP address, a one label host and a public suffix are their own site. A port
+/// never counts.
+fn site_of_host(host: &str) -> String {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let ip = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>();
+    if host == "localhost" || ip.as_ref().is_ok_and(std::net::IpAddr::is_loopback) {
+        return "localhost".to_owned();
+    }
+    if ip.is_ok() || !host.contains('.') {
+        return host;
+    }
+    if let Some(suffix) = SHARED_HOSTING
+        .iter()
+        .filter(|suffix| host.ends_with(&format!(".{suffix}")))
+        .max_by_key(|suffix| suffix.len())
+    {
+        let tenant = host[..host.len() - suffix.len() - 1]
+            .rsplit('.')
+            .next()
+            .unwrap_or_default();
+        return format!("{tenant}.{suffix}");
+    }
+    let mut rest = host.as_str();
+    loop {
+        if servo::is_reg_domain(rest) {
+            return rest.to_owned();
+        }
+        match rest.split_once('.') {
+            Some((_, next)) if next.contains('.') => rest = next,
+            _ => return host,
+        }
+    }
+}
+
+/// Whether the origin `origin` is of the site of the scan target `target` (what was
+/// typed into the dialog), by [`site_of_host`]: a host of a section labelled as the
+/// target's site, and the only hosts an export gives the user's sign-in.
+pub(crate) fn same_site(target: &str, origin: &str) -> bool {
+    let host = |url: &str| {
+        url::Url::parse(url)
+            .ok()
+            .and_then(|url| url.host_str().map(site_of_host))
+            .filter(|site| !site.is_empty())
+    };
+    let target = host(&normalize_address(target));
+    target.is_some() && host(origin) == target
+}
+
+/// The user's sign-in for the export of `host`, with `cookie` from the tab's cookie jar:
+/// [`sign_in_headers`] for a host of the target's site ([`Why::SameSite`]), and none for
+/// a host of another domain, so the cookies and tokens of a partner or a tracker the
+/// pages called never go into a folder.
+pub(crate) fn export_sign_in(
+    host: &ApiHost,
+    captured: &[StoredRequest],
+    cookie: Option<String>,
+) -> Option<Record<String>> {
+    if host.why != Why::SameSite {
+        return None;
+    }
+    let mut session: Vec<String> = host
+        .site
+        .endpoints
+        .iter()
+        .flat_map(|endpoint| endpoint.command.session_headers.iter().cloned())
+        .collect();
+    session.sort();
+    session.dedup();
+    Some(sign_in_headers(
+        captured,
+        &host.site.base_url,
+        &session,
+        cookie,
+    ))
+}
+
+/// The sentence an export with Include my sign-in adds for the hosts of another domain
+/// (`unsigned`, by name) that it wrote without `secrets.json`, in `lang` as the notice
+/// it follows is.
+pub(crate) fn unsigned_note(unsigned: &[String], lang: Lang) -> Option<String> {
+    match unsigned {
+        [] => None,
+        [host] => Some(lang.t("apiScan.export.unsignedOne").replace("{host}", host)),
+        hosts => Some(
+            lang.t("apiScan.export.unsignedMany")
+                .replace("{n}", &hosts.len().to_string()),
+        ),
+    }
+}
+
+/// Gives each bundle of one export its own folder and MCP server name: a bundle whose
+/// site slug an earlier one of `bundles` has already (two hosts or two schemes that slug
+/// alike) gets `-2`, `-3` and on, so it does not overwrite the earlier folder.
+pub(crate) fn unique_sites(bundles: &mut [ApiBundle]) {
+    let mut taken: HashSet<String> = HashSet::new();
+    for bundle in bundles {
+        let base = bundle.site.clone();
+        let mut n = 1;
+        while !taken.insert(bundle.site.clone()) {
+            n += 1;
+            bundle.site = format!("{base}-{n}");
+        }
+    }
+}
+
+/// Whether the pages called `site` as an API: an XHR or a fetch of it either carried a
+/// credential header ([`CREDENTIALS`] but `cookie`, which a browser sends to any host
+/// that set one) or answered JSON. When the capture no longer holds an endpoint's
+/// calls, the JSON fields the shelf read from its answer stand in for them.
+fn called_as_api(site: &ShelfSite, captured: &[StoredRequest]) -> bool {
+    site.endpoints.iter().any(|e| {
+        let ids = &e.command.evidence_request_ids;
+        let mut rows = captured
+            .iter()
+            .filter(|row| ids.contains(&row.request_id))
+            .peekable();
+        if rows.peek().is_none() {
+            return !e.command.response_pointers.is_empty();
+        }
+        rows.any(|row| {
+            let kind = &row.resource_type;
+            let fetched = kind.eq_ignore_ascii_case("xhr") || kind.eq_ignore_ascii_case("fetch");
+            let credential = CREDENTIALS
+                .iter()
+                .any(|(name, _)| *name != "cookie" && header(row, name).is_some());
+            let json = row
+                .mime_type
+                .as_deref()
+                .is_some_and(|mime| mime.to_ascii_lowercase().contains("json"));
+            fetched && (credential || json)
+        })
+    })
 }
 
 /// Whether a record an API scan reads is a call a page made. The Client shelf keeps
@@ -191,19 +429,28 @@ fn page_call(path: &str, swept: bool, last_seen: u64, since: u64) -> bool {
 }
 
 /// The shelf as an API scan that started at `since` reads it: each site with only
-/// the endpoints the pages called ([`page_call`]), without the framework files when
-/// `hide` is on ([`hidden`]).
-pub(crate) fn api_shelf(shelf: &[ShelfSite], since: u64, hide: bool) -> Vec<ShelfSite> {
+/// the endpoints the pages called ([`page_calls`]) and never a framework file
+/// ([`is_framework_path`]), whatever the API Map's switch says. The map's wider asset
+/// rule is not used: `/products.json` and the like stay.
+pub(crate) fn api_shelf(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
+    let mut sites = page_calls(shelf, since);
+    for site in &mut sites {
+        site.endpoints
+            .retain(|e| !is_framework_path(&e.command.path));
+    }
+    sites
+}
+
+/// Each site of `shelf` with only the endpoints the pages called during the API scan
+/// that started at `since` ([`page_call`]), framework files included.
+fn page_calls(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
     shelf
         .iter()
         .map(|site| ShelfSite {
             endpoints: site
                 .endpoints
                 .iter()
-                .filter(|e| {
-                    page_call(&e.command.path, swept(&e.command), e.last_seen, since)
-                        && !hidden(&e.command.path, hide)
-                })
+                .filter(|e| page_call(&e.command.path, swept(&e.command), e.last_seen, since))
                 .cloned()
                 .collect(),
             ..site.clone()
@@ -212,32 +459,43 @@ pub(crate) fn api_shelf(shelf: &[ShelfSite], since: u64, hide: bool) -> Vec<Shel
 }
 
 /// What an API scan that started at `since` saw of the capture, without what the
-/// pages did not call ([`page_call`]) and, when `hide` is on, without the framework
-/// files ([`hidden`]). The capture can still hold a Red Team sweep from before the scan.
-pub(crate) fn api_seen(seen: Vec<ApiEndpoint>, since: u64, hide: bool) -> Vec<ApiEndpoint> {
+/// pages did not call ([`page_call`]) and without the framework files
+/// ([`is_framework_path`]). The capture can still hold a Red Team sweep from before the
+/// scan.
+pub(crate) fn api_seen(seen: Vec<ApiEndpoint>, since: u64) -> Vec<ApiEndpoint> {
+    let mut seen = page_seen(seen, since);
+    seen.retain(|ep| !is_framework_path(&ep.path));
+    seen
+}
+
+/// What the pages called of `seen` during the API scan that started at `since`
+/// ([`page_call`]), framework files included.
+fn page_seen(seen: Vec<ApiEndpoint>, since: u64) -> Vec<ApiEndpoint> {
     seen.into_iter()
         .filter(|ep| {
             let swept = ep.method.eq_ignore_ascii_case("GET") && is_sweep_path(&ep.path);
-            page_call(&ep.path, swept, ep.last_seen, since) && !hidden(&ep.path, hide)
+            page_call(&ep.path, swept, ep.last_seen, since)
         })
         .collect()
 }
 
-/// An API scan's report input. Its rows are the endpoints of [`api_site`] in shelf
-/// order, which is the order of the exported bundle, with what the scan saw of each.
-/// The scan's other endpoints of the target's site follow, without a command.
+/// An API scan's report input. Its rows are the endpoints of each host of `hosts` with
+/// a section, host by host in shelf order, which is the order of the exported bundles,
+/// with what the scan saw of each. The scan's other endpoints of those hosts and of the
+/// target's site follow, without a command.
 pub(crate) fn api_report_input(
     meta: ReportMeta,
     target: &str,
     seen: &[ApiEndpoint],
-    shelf: &[ShelfSite],
+    hosts: &ApiHosts,
     mcp: Option<McpInfo>,
     since: u64,
 ) -> ReportInput {
-    let site = api_site(shelf, target);
-    let mut endpoints: Vec<EndpointRow> = site
-        .into_iter()
-        .flat_map(|site| {
+    let mut endpoints: Vec<EndpointRow> = hosts
+        .full
+        .iter()
+        .flat_map(|host| {
+            let site = &host.site;
             site.endpoints.iter().map(move |e| {
                 let saw = seen.iter().find(|ep| {
                     joined(std::slice::from_ref(site), ep).is_some_and(|j| std::ptr::eq(j, e))
@@ -254,17 +512,20 @@ pub(crate) fn api_report_input(
                     shelf: Some(e.clone()),
                     summary: None,
                     earlier_session: earlier_session(e, since),
+                    framework: false,
                 }
             })
         })
         .collect();
-    let target_site = site_of(&normalize_address(target)).filter(|site| !site.is_empty());
     let unjoined = seen.iter().filter(|ep| {
-        target_site.is_some()
-            && site_of(&ep.origin) == target_site
-            && site.is_none_or(|site| {
-                ep.origin != site.base_url || joined(std::slice::from_ref(site), ep).is_none()
-            })
+        match hosts
+            .full
+            .iter()
+            .find(|host| host.site.base_url == ep.origin)
+        {
+            Some(host) => joined(std::slice::from_ref(&host.site), ep).is_none(),
+            None => same_site(target, &ep.origin),
+        }
     });
     endpoints.extend(unjoined.map(|ep| EndpointRow {
         host: host_of(ep),
@@ -275,6 +536,7 @@ pub(crate) fn api_report_input(
         shelf: None,
         summary: None,
         earlier_session: false,
+        framework: false,
     }));
     ReportInput {
         meta,
@@ -285,6 +547,8 @@ pub(crate) fn api_report_input(
         kind: ReportKind::ApiScan,
         mcp,
         source: None,
+        notes: Vec::new(),
+        framework_label: String::new(),
     }
 }
 
@@ -518,23 +782,111 @@ fn seen_in(seen: &[ApiEndpoint], method: &str, url: &str) -> bool {
     })
 }
 
-/// Whether "hide static" keeps the endpoint at `path` out of an API scan's lists: a
-/// framework file ([`rever_core::traffic::is_framework_path`]). The API Map's wider
-/// asset rule is not used: a scan's outputs keep `/products.json` and the like.
-fn hidden(path: &str, hide: bool) -> bool {
-    hide && rever_core::traffic::is_framework_path(path)
+/// The framework files the API scan that started at `since` keeps out of its lists,
+/// summaries, Markdown and exports, as plain rows (method, path, status) the HTML
+/// report holds behind its switch: on every host of the target's site, including one
+/// left with nothing but framework files, and on every host of `hosts` with a section.
+/// The shelf gives what it holds, an earlier session's too; the scan's own map
+/// (`seen`) adds what the shelf did not keep.
+pub(crate) fn framework_rows(
+    shelf: &[ShelfSite],
+    seen: &[ApiEndpoint],
+    hosts: &ApiHosts,
+    target: &str,
+    since: u64,
+) -> Vec<EndpointRow> {
+    let shown = |origin: &str| {
+        same_site(target, origin) || hosts.full.iter().any(|host| host.site.base_url == origin)
+    };
+    let sites: Vec<ShelfSite> = page_calls(shelf, since)
+        .into_iter()
+        .filter(|site| shown(&site.base_url))
+        .collect();
+    let mut rows: Vec<EndpointRow> = sites
+        .iter()
+        .flat_map(|site| {
+            site.endpoints
+                .iter()
+                .filter(|e| is_framework_path(&e.command.path))
+                .map(|e| EndpointRow {
+                    host: site.title.clone(),
+                    method: e.command.method.clone(),
+                    path: e.command.path.clone(),
+                    calls: e.calls as usize,
+                    statuses: Some(e.last_status).filter(|s| *s > 0).into_iter().collect(),
+                    earlier_session: earlier_session(e, since),
+                    framework: true,
+                    ..EndpointRow::default()
+                })
+        })
+        .collect();
+    rows.extend(
+        page_seen(seen.to_vec(), since)
+            .iter()
+            .filter(|ep| {
+                is_framework_path(&ep.path) && shown(&ep.origin) && joined(&sites, ep).is_none()
+            })
+            .map(|ep| EndpointRow {
+                host: host_of(ep),
+                method: ep.method.clone(),
+                path: ep.path.clone(),
+                calls: ep.count,
+                statuses: ep.statuses.clone(),
+                framework: true,
+                ..EndpointRow::default()
+            }),
+    );
+    rows
 }
 
-/// How many page calls of the target's site (every host of it) "hide static" keeps out
-/// of the API scan that started at `since`.
-pub(crate) fn api_hidden(shelf: &[ShelfSite], target: &str, since: u64) -> usize {
-    let site = site_of(&normalize_address(target)).filter(|site| !site.is_empty());
-    api_shelf(shelf, since, false)
+/// What an API scan's map and report leave out, besides the hosts listed by name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct LeftOut {
+    /// Framework files the scan kept out ([`framework_rows`]).
+    pub(crate) hidden: usize,
+    /// Pages the scan did not queue, per parent path.
+    pub(crate) parents: Vec<(String, usize)>,
+    /// Pages the scan did not queue because its page ledger was full.
+    pub(crate) ledger_full: usize,
+}
+
+/// One sentence per thing an API scan's report leaves out, in `lang`: pages per parent,
+/// pages past a full ledger, hidden framework files and, per host, the endpoints with
+/// no command. `markdown` writes a parent path as a code span.
+pub(crate) fn report_notes(
+    hosts: &ApiHosts,
+    left_out: &LeftOut,
+    lang: Lang,
+    markdown: bool,
+) -> Vec<String> {
+    let t = |key: &'static str, n: usize| lang.t(key).replace("{n}", &n.to_string());
+    let mut notes: Vec<String> = left_out
+        .parents
         .iter()
-        .filter(|s| site.is_some() && site_of(&s.base_url) == site)
-        .flat_map(|s| &s.endpoints)
-        .filter(|e| hidden(&e.command.path, true))
-        .count()
+        .map(|(parent, count)| {
+            let parent = scrub(parent);
+            let parent = if markdown {
+                format!("`{parent}`")
+            } else {
+                parent
+            };
+            t("apiScan.map.leftOutParent", *count).replace("{parent}", &parent)
+        })
+        .collect();
+    if left_out.ledger_full > 0 {
+        notes.push(t("apiScan.map.leftOutLedger", left_out.ledger_full));
+    }
+    if left_out.hidden > 0 {
+        notes.push(t("apiScan.map.hidden", left_out.hidden));
+    }
+    for host in hosts.full.iter().filter(|host| host.uncommanded > 0) {
+        notes.push(
+            t("apiScan.map.noCommand", host.uncommanded)
+                .replace("{host}", &host.site.title)
+                .replace("{max}", &MAX_ENDPOINTS.to_string()),
+        );
+    }
+    notes
 }
 
 /// Whether the shelf last saw `e` before the scan that started at `since`: the one rule
@@ -544,26 +896,65 @@ fn earlier_session(e: &ShelfEndpoint, since: u64) -> bool {
     e.last_seen < since
 }
 
-/// What `Copy map` copies and what the scan's Markdown report holds: every command of
-/// the API site with its request, effect and flags. The endpoints last seen before the
-/// scan started at `since` follow in their own group, each with its last status. An
-/// endpoint with a summary is listed with it.
+/// What `Copy map` copies and what the scan's Markdown report holds: how many endpoints
+/// the hosts of `hosts` with a section have, then a section per host with why it is
+/// in and every command with its request, effect and flags. The endpoints last seen
+/// before the scan started at `since` follow in their own group, each with its last
+/// status. An endpoint with a summary is listed with it. The other hosts end the map,
+/// by name and endpoint count. `left_out` is what the scan kept out.
 pub(crate) fn api_map_markdown(
-    site: Option<&ShelfSite>,
+    hosts: &ApiHosts,
+    target: &str,
     since: u64,
     summaries: &Summaries,
-    hidden: usize,
+    left_out: &LeftOut,
     lang: Lang,
 ) -> String {
     let t = |key: &'static str, n: usize| lang.t(key).replace("{n}", &n.to_string());
-    let hidden_line = if hidden > 0 {
-        format!("{}\n\n", t("apiScan.map.hidden", hidden))
+    let hidden_line: String = report_notes(hosts, left_out, lang, true)
+        .into_iter()
+        .map(|note| format!("{note}\n\n"))
+        .collect();
+    let mut out = if hosts.full.is_empty() {
+        // A scan that saw only framework files did see something.
+        let none = if left_out.hidden > 0 {
+            "apiScan.map.onlyHidden"
+        } else {
+            "apiScan.map.none"
+        };
+        format!("{}{hidden_line}", lang.t(none))
     } else {
-        String::new()
+        let total: usize = hosts
+            .full
+            .iter()
+            .map(|host| host.site.endpoints.len())
+            .sum();
+        format!(
+            "{}\n\n{}\n\n{hidden_line}",
+            lang.t("apiScan.map.title")
+                .replace("{host}", &target_host(target)),
+            t("apiScan.map.count", total).replace("{hosts}", &hosts.full.len().to_string()),
+        )
     };
-    let Some(site) = site.filter(|site| !site.endpoints.is_empty()) else {
-        return format!("{}{hidden_line}", lang.t("apiScan.map.none"));
-    };
+    for host in &hosts.full {
+        host_section(&mut out, host, since, summaries, lang);
+    }
+    if !hosts.others.is_empty() {
+        out.push_str(&format!("\n{}\n\n", lang.t("apiScan.map.others")));
+        for (host, count) in &hosts.others {
+            out.push_str(&format!(
+                "- {host}: {}\n",
+                t("apiScan.map.hostCount", *count)
+            ));
+        }
+    }
+    out
+}
+
+/// One host's section of [`api_map_markdown`].
+fn host_section(out: &mut String, host: &ApiHost, since: u64, summaries: &Summaries, lang: Lang) {
+    let site = &host.site;
+    let t = |key: &'static str, n: usize| lang.t(key).replace("{n}", &n.to_string());
     let block = |endpoints: &[&ShelfEndpoint]| {
         let data = CliData {
             site: rever_cli_spec::cli_spec::slug_site(&site.title),
@@ -580,18 +971,21 @@ pub(crate) fn api_map_markdown(
         .partition(|e| !earlier_session(e, since));
     let summary = |e: &ShelfEndpoint| {
         let summary = summaries.get(&crate::scan_summary::key(
+            &site.title,
             &e.command.method,
             &e.command.path,
         ))?;
         let text = format!("{} {}", summary.purpose, summary.detail);
         Some(md_text(text.trim_end()))
     };
-    let mut out = format!(
-        "{}\n\n{hidden_line}",
-        lang.t("apiScan.map.title").replace("{host}", &site.title)
-    );
-    let summarized = site.endpoints.iter().filter_map(summary).count();
-    if summarized > 0 {
+    let why = match host.why {
+        Why::SameSite => lang.t("apiScan.map.sameSite"),
+        Why::CalledAsApi => lang.t("apiScan.map.calledAsApi"),
+    };
+    out.push_str(&format!("## {}\n\n{why}\n\n", site.title));
+    // Once the step wrote any summary, each host says how many of its endpoints have none.
+    if !summaries.is_empty() {
+        let summarized = site.endpoints.iter().filter_map(summary).count();
         out.push_str(&format!(
             "{}\n\n",
             t("apiScan.map.summarized", summarized)
@@ -640,7 +1034,6 @@ pub(crate) fn api_map_markdown(
         out.push('\n');
         out.push_str(&block(&earlier));
     }
-    out
 }
 
 /// Model-written text as Markdown shows it: no code span, link, tag or emphasis of its own.
@@ -901,10 +1294,17 @@ pub(crate) mod tests {
         let found = api_source(target, &source_rows(target, &store), &[]);
         assert!(!found.secrets.is_empty() && !found.comment_params.is_empty());
         let meta = report_meta(target, "full", 1, 60, false, 0);
-        let mut input = api_report_input(meta, target, &[], &[], None, 0);
+        let mut input = api_report_input(meta, target, &[], &ApiHosts::default(), None, 0);
         input.source = Some(found);
         let html = rever_scan_report::render(&input);
-        let markdown = api_map_markdown(None, 0, &Summaries::new(), 0, Lang::En);
+        let markdown = api_map_markdown(
+            &ApiHosts::default(),
+            ORIGIN,
+            0,
+            &Summaries::new(),
+            &LeftOut::default(),
+            Lang::En,
+        );
         let leaked: Vec<&str> = raw
             .into_iter()
             .filter(|value| html.contains(value) || markdown.contains(value))
@@ -977,7 +1377,11 @@ pub(crate) mod tests {
         ShelfSite {
             version: 1,
             base_url: base_url.to_owned(),
-            title: base_url.trim_start_matches("http://").to_owned(),
+            // As the shelf names a site: its origin without the scheme.
+            title: base_url
+                .split_once("://")
+                .map_or(base_url, |(_, host)| host)
+                .to_owned(),
             endpoints,
             saved: Vec::new(),
             updated_at: 0,
@@ -1106,7 +1510,7 @@ pub(crate) mod tests {
 
         /// The paths of the one site of `shelf` an API scan started at 100 reads.
         fn kept(endpoints: Vec<ShelfEndpoint>) -> Vec<String> {
-            let shelf = api_shelf(&[site(ORIGIN, endpoints)], 100, true);
+            let shelf = api_shelf(&[site(ORIGIN, endpoints)], 100);
             shelf[0]
                 .endpoints
                 .iter()
@@ -1115,32 +1519,745 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn hide_static_keeps_framework_files_out_of_the_scan_lists() {
+        fn framework_files_stay_out_of_the_scan_lists() {
             let files = vec![
                 seen_at("/_next/data/b1/portfolio/create.json", 100),
                 seen_at("/_next/static/chunks/main.js", 100),
                 seen_at("/api/me", 100),
             ];
             assert_eq!(kept(files.clone()), ["/api/me"]);
-            let all = api_shelf(&[site(ORIGIN, files.clone())], 100, false);
+            let all = page_calls(&[site(ORIGIN, files.clone())], 100);
             assert_eq!(all[0].endpoints.len(), 3);
-            assert_eq!(api_hidden(&[site(ORIGIN, files)], ORIGIN, 100), 2);
+            assert_eq!(
+                framework_rows(
+                    &[site(ORIGIN, files)],
+                    &[],
+                    &ApiHosts::default(),
+                    ORIGIN,
+                    100
+                )
+                .len(),
+                2
+            );
             let page = |path: &str| ApiEndpoint {
                 last_seen: 100,
                 ..seen(ORIGIN, "GET", path)
             };
-            let seen_paths = |hide| -> Vec<String> {
-                api_seen(
-                    vec![page("/_next/data/b1/x.json"), page("/api/me")],
-                    100,
-                    hide,
-                )
-                .into_iter()
-                .map(|ep| ep.path)
-                .collect()
+            let seen_paths: Vec<String> =
+                api_seen(vec![page("/_next/data/b1/x.json"), page("/api/me")], 100)
+                    .into_iter()
+                    .map(|ep| ep.path)
+                    .collect();
+            assert_eq!(seen_paths, ["/api/me"]);
+        }
+
+        /// The framework files the scan kept out, and nothing else.
+        fn hidden(n: usize) -> LeftOut {
+            LeftOut {
+                hidden: n,
+                ..LeftOut::default()
+            }
+        }
+
+        /// `site` as the one host of an API scan.
+        fn one(site: &ShelfSite) -> ApiHosts {
+            ApiHosts {
+                full: vec![ApiHost {
+                    site: site.clone(),
+                    why: Why::SameSite,
+                    uncommanded: 0,
+                }],
+                others: Vec::new(),
+            }
+        }
+
+        /// The hosts of an API scan of `target` that read `shelf` and no capture.
+        fn of(shelf: &[ShelfSite], target: &str) -> ApiHosts {
+            api_hosts(shelf, &[], &[], target)
+        }
+
+        /// A captured call `id` of `kind` to `url`, answered with `mime`.
+        fn call(
+            id: &str,
+            url: &str,
+            kind: &str,
+            mime: &str,
+            headers: &[(&str, &str)],
+        ) -> StoredRequest {
+            StoredRequest {
+                request_id: id.to_owned(),
+                resource_type: kind.to_owned(),
+                mime_type: Some(mime.to_owned()).filter(|mime| !mime.is_empty()),
+                ..request(url, headers)
+            }
+        }
+
+        /// The shelf endpoint `method path` with the captured call `id` as its evidence.
+        fn evidenced(method: &str, path: &str, id: &str) -> ShelfEndpoint {
+            let mut endpoint = structure(method, path);
+            endpoint.command.evidence_request_ids = vec![id.to_owned()];
+            endpoint
+        }
+
+        const WWW: &str = "https://www.shop.test/";
+
+        /// A page host, an API host of the same domain, an API host of another domain
+        /// that gets the Authorization header, and an analytics host that gets a POST
+        /// beacon, with the calls the capture holds of each.
+        fn four_hosts() -> (Vec<ShelfSite>, Vec<StoredRequest>) {
+            let shelf = vec![
+                site(
+                    "https://www.shop.test",
+                    vec![evidenced("GET", "/home.json", "w1")],
+                ),
+                site(
+                    "https://api.shop.test",
+                    vec![
+                        evidenced("GET", "/v1/me", "a1"),
+                        evidenced("GET", "/v1/orders", "a2"),
+                        evidenced("PUT", "/v1/orders/{id0}", "a3"),
+                    ],
+                ),
+                site(
+                    "https://pay.partner.test",
+                    vec![
+                        evidenced("GET", "/v2/cards", "p1"),
+                        evidenced("POST", "/v2/charge", "p2"),
+                    ],
+                ),
+                site(
+                    "https://collect.metrics.test",
+                    vec![evidenced("POST", "/beacon", "m1")],
+                ),
+            ];
+            let bearer = [("Authorization", "Bearer made-up")];
+            let json = "application/json";
+            let captured = vec![
+                call("w1", "https://www.shop.test/home.json", "Fetch", json, &[]),
+                call("a1", "https://api.shop.test/v1/me", "XHR", json, &bearer),
+                call(
+                    "a2",
+                    "https://api.shop.test/v1/orders",
+                    "XHR",
+                    json,
+                    &bearer,
+                ),
+                call(
+                    "a3",
+                    "https://api.shop.test/v1/orders/7",
+                    "XHR",
+                    "",
+                    &bearer,
+                ),
+                // Plain text answers: only the credential says it is an API.
+                call(
+                    "p1",
+                    "https://pay.partner.test/v2/cards",
+                    "Fetch",
+                    "text/plain",
+                    &bearer,
+                ),
+                call(
+                    "p2",
+                    "https://pay.partner.test/v2/charge",
+                    "Fetch",
+                    "text/plain",
+                    &bearer,
+                ),
+                // A beacon sent with fetch: a cookie, no credential header, no JSON.
+                call(
+                    "m1",
+                    "https://collect.metrics.test/beacon",
+                    "Fetch",
+                    "",
+                    &[("Cookie", "uid=made-up")],
+                ),
+            ];
+            (shelf, captured)
+        }
+
+        #[test]
+        fn the_site_hosts_and_an_api_of_another_domain_get_sections() {
+            let (shelf, captured) = four_hosts();
+            let seen = [seen("https://ads.other.test", "GET", "/pixel")];
+            let hosts = api_hosts(&shelf, &seen, &captured, WWW);
+            let full: Vec<(&str, Why)> = hosts
+                .full
+                .iter()
+                .map(|host| (host.site.title.as_str(), host.why))
+                .collect();
+            assert_eq!(
+                full,
+                [
+                    ("api.shop.test", Why::SameSite),
+                    ("pay.partner.test", Why::CalledAsApi),
+                    ("www.shop.test", Why::SameSite),
+                ]
+            );
+            assert_eq!(
+                hosts.others,
+                [
+                    ("collect.metrics.test".to_owned(), 1),
+                    ("ads.other.test".to_owned(), 1)
+                ]
+            );
+        }
+
+        #[test]
+        fn a_json_answer_to_a_fetch_is_an_api_and_a_script_is_not() {
+            const FEED: &str = "https://feed.partner.test/v1/feed";
+            let shelf = [site(
+                "https://feed.partner.test",
+                vec![evidenced("GET", "/v1/feed", "f1")],
+            )];
+            let fetched = [call(
+                "f1",
+                FEED,
+                "Fetch",
+                "application/json; charset=utf-8",
+                &[],
+            )];
+            let bearer = [("Authorization", "Bearer made-up")];
+            let script = [call("f1", FEED, "Script", "application/json", &bearer)];
+            let full =
+                |captured: &[StoredRequest]| api_hosts(&shelf, &[], captured, WWW).full.len();
+            assert_eq!((full(&fetched), full(&script)), (1, 0));
+        }
+
+        #[test]
+        fn a_dropped_capture_falls_back_to_the_json_fields_of_the_shelf() {
+            let mut endpoint = evidenced("GET", "/v1/feed", "gone");
+            let full = |endpoint: &ShelfEndpoint| {
+                let shelf = [site("https://feed.partner.test", vec![endpoint.clone()])];
+                api_hosts(&shelf, &[], &[], WWW).full.len()
             };
-            assert_eq!(seen_paths(true), ["/api/me"]);
-            assert_eq!(seen_paths(false).len(), 2);
+            assert_eq!(full(&endpoint), 0);
+            endpoint.command.response_pointers = vec!["/items".to_owned()];
+            assert_eq!(full(&endpoint), 1);
+        }
+
+        /// The folders an export of `hosts` writes under `root`, with the sign-in each
+        /// host gets from `captured` and the jar `cookie`.
+        fn export_folders(
+            hosts: &ApiHosts,
+            captured: &[StoredRequest],
+            cookie: &str,
+            root: &std::path::Path,
+        ) -> Vec<rever_api_export::folder::Export> {
+            let mut bundles: Vec<ApiBundle> = hosts
+                .full
+                .iter()
+                .map(|host| api_bundle(&host.site, captured, "rever test", &Record::new()))
+                .collect();
+            unique_sites(&mut bundles);
+            hosts
+                .full
+                .iter()
+                .zip(bundles)
+                .map(|(host, bundle)| {
+                    let sign_in =
+                        export_sign_in(host, captured, Some(cookie.to_owned())).map(|headers| {
+                            rever_api_export::folder::SignIn {
+                                headers,
+                                captured_at: 0,
+                            }
+                        });
+                    rever_api_export::folder::Export::of_bundle(
+                        bundle,
+                        0,
+                        root,
+                        std::path::Path::new("rever"),
+                        sign_in,
+                    )
+                })
+                .collect()
+        }
+
+        /// An empty folder of its own under the system's temp folder.
+        fn scratch(name: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir()
+                .join(format!("rever-scan-report-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            dir
+        }
+
+        #[test]
+        fn only_the_hosts_of_the_target_site_get_the_sign_in() {
+            let (shelf, captured) = four_hosts();
+            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let root = scratch("sign-in");
+            let exports = export_folders(&hosts, &captured, "sid=made-up", &root);
+            let mut secrets: Vec<(&str, bool)> = Vec::new();
+            for (host, export) in hosts.full.iter().zip(&exports) {
+                export.write().expect("the export writes");
+                let file = export.dir.join(rever_api_export::folder::SECRETS_JSON);
+                secrets.push((host.site.title.as_str(), file.exists()));
+            }
+            let api = std::fs::read_to_string(
+                exports[0].dir.join(rever_api_export::folder::SECRETS_JSON),
+            )
+            .expect("the site's folder has secrets.json");
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(
+                secrets,
+                [
+                    ("api.shop.test", true),
+                    ("pay.partner.test", false),
+                    ("www.shop.test", true),
+                ]
+            );
+            assert!(
+                api.contains("Bearer made-up") && api.contains("sid=made-up"),
+                "{api}"
+            );
+            // The partner's bearer header was captured, and still stays out.
+            let partner = &hosts.full[1];
+            assert_eq!(partner.why, Why::CalledAsApi);
+            assert_eq!(
+                export_sign_in(partner, &captured, Some("sid=made-up".into())),
+                None
+            );
+            assert_eq!(
+                unsigned_note(std::slice::from_ref(&partner.site.title), Lang::En).as_deref(),
+                Some(
+                    "Your sign-in was left out for pay.partner.test: it is not the scan target's site."
+                )
+            );
+        }
+
+        #[test]
+        fn a_tenant_of_a_shared_hosting_suffix_is_a_site_of_its_own() {
+            for (target, origin, same) in [
+                (
+                    "https://myapp.vercel.app/",
+                    "https://other.vercel.app",
+                    false,
+                ),
+                (
+                    "https://myapp.vercel.app/",
+                    "https://api.myapp.vercel.app",
+                    true,
+                ),
+                (
+                    "https://user.github.io/app",
+                    "https://other.github.io",
+                    false,
+                ),
+                (
+                    "https://shop.herokuapp.com/",
+                    "https://evil.herokuapp.com",
+                    false,
+                ),
+                ("https://www.shop.co.kr/", "https://api.shop.co.kr", true),
+                ("https://www.shop.co.kr/", "https://other.co.kr", false),
+                ("https://www.shop.test/", "https://api.shop.test", true),
+                (
+                    "https://myapp.up.railway.app/",
+                    "https://other.up.railway.app",
+                    false,
+                ),
+                (
+                    "https://myapp.up.railway.app/",
+                    "https://api.myapp.up.railway.app",
+                    true,
+                ),
+                (
+                    "https://shop.myshopify.com/",
+                    "https://other.myshopify.com",
+                    false,
+                ),
+                (
+                    "https://a.ngrok-free.app/",
+                    "https://b.ngrok-free.app",
+                    false,
+                ),
+                ("https://a.deno.dev/", "https://b.deno.dev", false),
+                ("http://127.0.0.1:8780/", "http://127.0.0.1:9000", true),
+                // The user's own machine is one site, whatever name a page uses for it.
+                ("http://localhost:3000/", "http://127.0.0.1:8000", true),
+                ("http://localhost:3000/", "http://127.0.0.2:8000", true),
+                ("http://localhost:3000/", "http://[::1]:8000", true),
+                ("http://127.0.0.1:3000/", "http://10.0.0.1:8000", false),
+            ] {
+                assert_eq!(same_site(target, origin), same, "{target} and {origin}");
+            }
+            // A sibling tenant the pages called with a bearer header gets a section of
+            // another site, and no sign-in.
+            let shelf = [
+                site(
+                    "https://myapp.vercel.app",
+                    vec![evidenced("GET", "/api/me", "t1")],
+                ),
+                site(
+                    "https://other.vercel.app",
+                    vec![evidenced("GET", "/api/feed", "t2")],
+                ),
+            ];
+            let bearer = [("Authorization", "Bearer made-up")];
+            let json = "application/json";
+            let captured = [
+                call(
+                    "t1",
+                    "https://myapp.vercel.app/api/me",
+                    "Fetch",
+                    json,
+                    &bearer,
+                ),
+                call(
+                    "t2",
+                    "https://other.vercel.app/api/feed",
+                    "Fetch",
+                    json,
+                    &bearer,
+                ),
+            ];
+            let hosts = api_hosts(&shelf, &[], &captured, "https://myapp.vercel.app/");
+            let signed: Vec<(&str, Why, bool)> = hosts
+                .full
+                .iter()
+                .map(|host| {
+                    let sign_in = export_sign_in(host, &captured, None);
+                    (host.site.title.as_str(), host.why, sign_in.is_some())
+                })
+                .collect();
+            assert_eq!(
+                signed,
+                [
+                    ("myapp.vercel.app", Why::SameSite, true),
+                    ("other.vercel.app", Why::CalledAsApi, false),
+                ]
+            );
+        }
+
+        #[test]
+        fn the_sentence_about_hosts_without_sign_in_follows_the_notice_language() {
+            let hosts = ["a.partner.test".to_owned(), "b.partner.test".to_owned()];
+            assert_eq!(unsigned_note(&[], Lang::Ko), None);
+            assert_eq!(
+                unsigned_note(&hosts[..1], Lang::Ko).as_deref(),
+                Some(
+                    "a.partner.test에는 로그인 정보를 넣지 않았습니다. 스캔 대상과 다른 사이트입니다."
+                )
+            );
+            assert_eq!(
+                unsigned_note(&hosts, Lang::En).as_deref(),
+                Some("Your sign-in was left out for 2 hosts that are not the scan target's site.")
+            );
+        }
+
+        #[test]
+        fn no_secret_value_reaches_the_report_the_map_or_the_notice() {
+            let (shelf, captured) = four_hosts();
+            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let left_out = LeftOut {
+                hidden: 1,
+                parents: vec![("/reset?access_token=made-up-parent-token".to_owned(), 2)],
+                ledger_full: 0,
+            };
+            let mut input = api_report_input(ReportMeta::default(), WWW, &[], &hosts, None, 0);
+            input.notes = report_notes(&hosts, &left_out, Lang::En, false);
+            let html = rever_scan_report::render(&input);
+            let map = api_map_markdown(&hosts, WWW, 0, &Summaries::default(), &left_out, Lang::En);
+            let note =
+                unsigned_note(&["pay.partner.test".to_owned()], Lang::En).unwrap_or_default();
+            for text in [&html, &map, &note] {
+                assert!(!text.contains("made-up"), "{text}");
+            }
+            assert!(map.contains("2 page(s) under `/reset?‹"), "{map}");
+        }
+
+        #[test]
+        fn a_tracker_that_answers_json_to_a_fetch_gets_a_section() {
+            // shortcut: today's rule gives any fetch answered with JSON a section, a
+            // tracker's too; a narrower rule is an open question.
+            let shelf = [site(
+                "https://collect.tracker.test",
+                vec![evidenced("POST", "/v1/events", "k1")],
+            )];
+            let captured = [call(
+                "k1",
+                "https://collect.tracker.test/v1/events",
+                "Fetch",
+                "application/json",
+                &[],
+            )];
+            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let full: Vec<(&str, Why)> = hosts
+                .full
+                .iter()
+                .map(|host| (host.site.title.as_str(), host.why))
+                .collect();
+            assert_eq!(full, [("collect.tracker.test", Why::CalledAsApi)]);
+            assert_eq!(export_sign_in(&hosts.full[0], &captured, None), None);
+        }
+
+        #[test]
+        fn hosts_that_slug_alike_get_folders_of_their_own() {
+            let shelf = [
+                site("https://api.shop.test", vec![structure("GET", "/v1/me")]),
+                site("https://api-shop.test", vec![structure("GET", "/v1/me")]),
+                site("http://api.shop.test", vec![structure("GET", "/v1/you")]),
+            ];
+            let mut bundles: Vec<ApiBundle> = shelf
+                .iter()
+                .map(|site| api_bundle(site, &[], "rever test", &Record::new()))
+                .collect();
+            let before: Vec<String> = bundles.iter().map(|b| b.site.clone()).collect();
+            unique_sites(&mut bundles);
+            let after: Vec<String> = bundles.iter().map(|b| b.site.clone()).collect();
+            let unique: HashSet<&String> = after.iter().collect();
+            assert_eq!(unique.len(), 3, "{before:?} became {after:?}");
+            assert_eq!(after[0], before[0]);
+            assert!(after[1].starts_with(&before[1]), "{after:?}");
+        }
+
+        #[test]
+        fn the_map_has_a_section_per_host_and_lists_the_rest_by_name() {
+            let (shelf, captured) = four_hosts();
+            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let map = api_map_markdown(
+                &hosts,
+                WWW,
+                0,
+                &Summaries::new(),
+                &LeftOut::default(),
+                Lang::En,
+            );
+            let at = |text: &str| map.find(text).unwrap_or_else(|| panic!("{text}\n{map}"));
+            assert!(
+                map.starts_with("# API map of www.shop.test\n\n6 endpoint(s) on 3 host(s).\n\n"),
+                "{map}"
+            );
+            let api = at("## api.shop.test\n\nSame site as the scan target.");
+            let partner =
+                at("## pay.partner.test\n\nAnother site. The scanned pages called it as an API.");
+            let page = at("## www.shop.test\n\nSame site as the scan target.");
+            assert!(api < partner && partner < page, "{map}");
+            // One spec block per host, each with its own base URL.
+            assert_eq!(map.matches("```\n").count(), 6, "{map}");
+            for base in [
+                "https://api.shop.test",
+                "https://pay.partner.test",
+                "https://www.shop.test",
+            ] {
+                assert!(map.contains(base), "{base}\n{map}");
+            }
+            assert!(
+                map.ends_with(
+                    "## Other hosts\n\nThe pages also called these hosts. They are not mapped:\n\n\
+                     - collect.metrics.test: 1 endpoint(s)\n"
+                ),
+                "{map}"
+            );
+            assert!(!map.contains("/beacon"), "{map}");
+            let korean = api_map_markdown(
+                &hosts,
+                WWW,
+                0,
+                &Summaries::new(),
+                &LeftOut::default(),
+                Lang::Ko,
+            );
+            for line in [
+                "호스트 3곳에서 엔드포인트 6개를 찾았습니다.",
+                "다른 사이트입니다. 스캔한 페이지가 이 호스트를 API로 호출했습니다.",
+                "## 다른 호스트",
+                "- collect.metrics.test: 엔드포인트 1개",
+            ] {
+                assert!(korean.contains(line), "{line}\n{korean}");
+            }
+        }
+
+        #[test]
+        fn every_host_says_how_many_of_its_endpoints_have_no_summary() {
+            let (shelf, captured) = four_hosts();
+            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let summaries: Summaries = [(
+                crate::scan_summary::key("api.shop.test", "GET", "/v1/me"),
+                rever_scan_report::Summary {
+                    purpose: "Reads the user.".to_owned(),
+                    detail: String::new(),
+                },
+            )]
+            .into_iter()
+            .collect();
+            let map = api_map_markdown(&hosts, WWW, 0, &summaries, &LeftOut::default(), Lang::En);
+            for line in [
+                "1 of the 3 endpoint(s) of api.shop.test summarized.",
+                "0 of the 2 endpoint(s) of pay.partner.test summarized.",
+            ] {
+                assert!(map.contains(line), "{line}\n{map}");
+            }
+        }
+
+        #[test]
+        fn notes_say_what_the_scan_left_out_in_the_app_language() {
+            let (shelf, captured) = four_hosts();
+            let seen = [
+                seen("https://api.shop.test", "GET", "/v1/me"),
+                seen("https://api.shop.test", "GET", "/v1/evicted"),
+            ];
+            let hosts = api_hosts(&shelf, &seen, &captured, WWW);
+            let left_out = LeftOut {
+                hidden: 4,
+                parents: vec![("/article/*".to_owned(), 13)],
+                ledger_full: 2,
+            };
+            assert_eq!(
+                report_notes(&hosts, &left_out, Lang::En, true),
+                [
+                    "13 page(s) under `/article/*` were left out.",
+                    "2 page(s) were left out: the page ledger was full.",
+                    "4 framework file(s) are left out of this map.",
+                    "1 endpoint(s) the scan saw on api.shop.test have no command in this map or \
+                     the export. The Client shelf keeps the newest 200 of a host.",
+                ]
+            );
+            let korean = report_notes(&hosts, &left_out, Lang::Ko, false);
+            assert_eq!(korean[0], "/article/* 아래 페이지 13개를 넣지 않았습니다.");
+            assert_eq!(
+                korean[1],
+                "페이지 장부가 가득 차서 페이지 2개를 넣지 않았습니다."
+            );
+            let map = api_map_markdown(&hosts, WWW, 0, &Summaries::new(), &left_out, Lang::En);
+            assert!(
+                map.contains("6 endpoint(s) on 3 host(s).\n\n13 page(s) under `/article/*`"),
+                "{map}"
+            );
+        }
+
+        #[test]
+        fn hidden_files_count_on_every_host_with_a_section() {
+            let (mut shelf, captured) = four_hosts();
+            let framework = |path: &str| seen_at(path, 100);
+            // The target holds framework files only.
+            shelf[0].endpoints = vec![
+                framework("/_next/static/chunks/a.js"),
+                framework("/_next/data/b1/home.json"),
+            ];
+            shelf[1].endpoints.push(framework("/_next/static/b.js"));
+            shelf[2].endpoints.push(framework("/_next/data/b1/x.json"));
+            // A host listed by name only: its files are not this map's.
+            shelf[3].endpoints.push(framework("/_next/static/c.js"));
+            let read = api_shelf(&shelf, 0);
+            let hosts = api_hosts(&read, &[], &captured, WWW);
+            let titles: Vec<&str> = hosts
+                .full
+                .iter()
+                .map(|host| host.site.title.as_str())
+                .collect();
+            assert_eq!(titles, ["api.shop.test", "pay.partner.test"]);
+            assert_eq!(framework_rows(&shelf, &[], &hosts, WWW, 0).len(), 4);
+            // The other hosts still have their sections: not an empty scan.
+            let map = api_map_markdown(&hosts, WWW, 0, &Summaries::new(), &hidden(4), Lang::En);
+            assert!(map.contains("## api.shop.test"), "{map}");
+            assert!(map.contains("5 endpoint(s) on 2 host(s)."), "{map}");
+            assert!(!map.contains("No API endpoint"), "{map}");
+        }
+
+        #[test]
+        fn the_html_holds_framework_files_behind_a_switch_that_starts_off() {
+            let shelf = [site(
+                ORIGIN,
+                vec![
+                    seen_at("/api/me", 100),
+                    seen_at("/_next/data/b1/home.json", 100),
+                    // An earlier session's framework file follows the same switch.
+                    seen_at("/_next/static/chunks/a.js", 50),
+                ],
+            )];
+            let page = |path: &str| ApiEndpoint {
+                last_seen: 100,
+                ..seen(ORIGIN, "GET", path)
+            };
+            let saw = vec![page("/api/me"), page("/_next/data/b1/home.json")];
+            let hosts = api_hosts(&api_shelf(&shelf, 100), &[], &[], ORIGIN);
+            let mut input = api_report_input(
+                ReportMeta::default(),
+                ORIGIN,
+                &api_seen(saw.clone(), 100),
+                &hosts,
+                None,
+                100,
+            );
+            // What the summary step reads holds no framework file.
+            let paths: Vec<&str> = input.endpoints.iter().map(|e| e.path.as_str()).collect();
+            assert_eq!(paths, ["/api/me"]);
+            let rows = framework_rows(&shelf, &saw, &hosts, ORIGIN, 100);
+            let marks: Vec<(&str, bool)> = rows
+                .iter()
+                .map(|row| (row.path.as_str(), row.earlier_session))
+                .collect();
+            assert_eq!(
+                marks,
+                [
+                    ("/_next/data/b1/home.json", false),
+                    ("/_next/static/chunks/a.js", true)
+                ]
+            );
+            assert!(rows.iter().all(|row| row.framework && row.shelf.is_none()));
+            input.endpoints.extend(rows);
+            input.framework_label = Lang::Ko.t("apiScan.report.frameworkFiles").to_owned();
+            let html = rever_scan_report::render(&input);
+            let switch = "<input type=\"checkbox\" id=\"show-fw\" class=\"fwbox\" \
+                          autocomplete=\"off\" aria-controls=\"fw-rows\"><label for=\"show-fw\" class=\"fwlabel\">\
+                          프레임워크 파일 (2개)</label>";
+            assert!(html.contains(switch), "{html}");
+            assert!(html.contains("#show-fw:not(:checked) ~ section .fw { display:none; }"));
+            let block = &html[html
+                .find("<div class=\"fw\" id=\"fw-rows\">")
+                .expect("a framework block")..];
+            assert!(block.contains("/_next/data/b1/home.json"));
+            assert!(block.contains("Seen in an earlier session."));
+            // Counted nowhere: one endpoint, and it alone can be summarized.
+            assert!(
+                html.contains("<b>0 / 1</b><span>Endpoints summarized</span>"),
+                "{html}"
+            );
+            // The Markdown map and the export cannot switch: they leave them out.
+            let left_out = hidden(framework_rows(&shelf, &saw, &hosts, ORIGIN, 100).len());
+            let map = api_map_markdown(&hosts, ORIGIN, 100, &Summaries::new(), &left_out, Lang::En);
+            assert!(!map.contains("/_next/"), "{map}");
+            assert!(
+                map.contains("2 framework file(s) are left out of this map."),
+                "{map}"
+            );
+            let bundle = api_bundle(&hosts.full[0].site, &[], "rever test", &Record::new());
+            let text = serde_json::to_string(&bundle).expect("a bundle serializes");
+            assert!(!text.contains("_next"), "{text}");
+        }
+
+        #[test]
+        fn a_scan_of_only_framework_files_says_so() {
+            let map = api_map_markdown(
+                &ApiHosts::default(),
+                WWW,
+                0,
+                &Summaries::new(),
+                &hidden(2),
+                Lang::En,
+            );
+            assert!(
+                map.starts_with(
+                    "# API map\n\nThe scan saw only framework files. They are hidden.\n"
+                ),
+                "{map}"
+            );
+            assert!(map.contains("2 framework file(s)"), "{map}");
+        }
+
+        #[test]
+        fn the_report_has_rows_of_every_host_with_a_section() {
+            let (shelf, captured) = four_hosts();
+            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let input = api_report_input(ReportMeta::default(), WWW, &[], &hosts, None, 0);
+            let mut rows: Vec<&str> = input
+                .endpoints
+                .iter()
+                .map(|row| row.host.as_str())
+                .collect();
+            rows.dedup();
+            assert_eq!(rows, ["api.shop.test", "pay.partner.test", "www.shop.test"]);
         }
 
         #[test]
@@ -1154,18 +2271,25 @@ pub(crate) mod tests {
             ];
             let kept_paths = &paths[2..];
             let files: Vec<ShelfEndpoint> = paths.iter().map(|path| seen_at(path, 100)).collect();
-            let shelf = api_shelf(&[site(ORIGIN, files.clone())], 100, true);
+            let shelf = api_shelf(&[site(ORIGIN, files.clone())], 100);
             let page = |path: &str| ApiEndpoint {
                 last_seen: 100,
                 ..seen(ORIGIN, "GET", path)
             };
-            let seen = api_seen(paths.iter().map(|path| page(path)).collect(), 100, true);
+            let seen = api_seen(paths.iter().map(|path| page(path)).collect(), 100);
             assert_eq!(
                 seen.iter().map(|ep| ep.path.as_str()).collect::<Vec<_>>(),
                 kept_paths
             );
             // The report and the summary step read the same rows.
-            let input = api_report_input(ReportMeta::default(), ORIGIN, &seen, &shelf, None, 100);
+            let input = api_report_input(
+                ReportMeta::default(),
+                ORIGIN,
+                &seen,
+                &of(&shelf, ORIGIN),
+                None,
+                100,
+            );
             let rows: Vec<&str> = input
                 .endpoints
                 .iter()
@@ -1173,7 +2297,7 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(rows, kept_paths);
             let items = crate::scan_summary::items(&input.endpoints, &[]);
-            let asked: Vec<&str> = items.iter().map(|item| item.key.1.as_str()).collect();
+            let asked: Vec<&str> = items.iter().map(|item| item.key.2.as_str()).collect();
             assert_eq!(asked, kept_paths);
             // The export.
             let bundle = api_bundle(&shelf[0], &[], "rever test", &Record::new());
@@ -1183,21 +2307,42 @@ pub(crate) mod tests {
                 .map(|endpoint| endpoint.command.path.as_str())
                 .collect();
             assert_eq!(exported, kept_paths);
-            assert_eq!(api_hidden(&[site(ORIGIN, files)], ORIGIN, 100), 2);
+            assert_eq!(
+                framework_rows(
+                    &[site(ORIGIN, files)],
+                    &[],
+                    &ApiHosts::default(),
+                    ORIGIN,
+                    100
+                )
+                .len(),
+                2
+            );
         }
 
         #[test]
         fn the_map_counts_the_hidden_files_and_names_the_switch() {
             let shelf = site(ORIGIN, vec![seen_at("/api/me", 100)]);
-            let map = api_map_markdown(Some(&shelf), 100, &Summaries::new(), 2, Lang::En);
+            let map = api_map_markdown(
+                &one(&shelf),
+                ORIGIN,
+                100,
+                &Summaries::new(),
+                &hidden(2),
+                Lang::En,
+            );
             assert!(
-                map.contains(
-                    "2 framework file(s) of this site are hidden. Turn off Hide static in the \
-                     API Map to list them in the next report."
-                ),
+                map.contains("2 framework file(s) are left out of this map."),
                 "{map}"
             );
-            let none = api_map_markdown(Some(&shelf), 100, &Summaries::new(), 0, Lang::En);
+            let none = api_map_markdown(
+                &one(&shelf),
+                ORIGIN,
+                100,
+                &Summaries::new(),
+                &LeftOut::default(),
+                Lang::En,
+            );
             assert!(!none.contains("hidden"), "{none}");
         }
 
@@ -1208,7 +2353,7 @@ pub(crate) mod tests {
                 vec![seen_at("/api/me", 50), seen_at("/api/cart", 100)],
             );
             let summaries: Summaries = [(
-                crate::scan_summary::key("GET", "/api/cart"),
+                crate::scan_summary::key("127.0.0.1:8780", "GET", "/api/cart"),
                 rever_scan_report::Summary {
                     purpose: "장바구니를 읽습니다.".to_owned(),
                     detail: String::new(),
@@ -1216,7 +2361,7 @@ pub(crate) mod tests {
             )]
             .into_iter()
             .collect();
-            let map = api_map_markdown(Some(&shelf), 100, &summaries, 3, Lang::Ko);
+            let map = api_map_markdown(&one(&shelf), ORIGIN, 100, &summaries, &hidden(3), Lang::Ko);
             for line in [
                 format!("# {} API 지도", shelf.title),
                 format!("{}의 엔드포인트 2개 중 1개를 요약했습니다.", shelf.title),
@@ -1224,7 +2369,7 @@ pub(crate) mod tests {
                 "## 이전 세션에서 본 엔드포인트".to_owned(),
                 "엔드포인트 1개입니다. 이번 스캔은 이 엔드포인트를 호출하지 않았습니다.".to_owned(),
                 "마지막 상태 201".to_owned(),
-                "이 사이트의 프레임워크 파일 3개를 숨겼습니다.".to_owned(),
+                "프레임워크 파일 3개는 이 지도에서 뺐습니다.".to_owned(),
                 "- `GET /api/cart`: 장바구니를 읽습니다.".to_owned(),
             ] {
                 assert!(map.contains(&line), "{line}\n{map}");
@@ -1282,7 +2427,7 @@ pub(crate) mod tests {
                 last_seen: 50,
                 ..seen(ORIGIN, "GET", "/api/me")
             };
-            let paths: Vec<String> = api_seen(vec![before, page], 100, true)
+            let paths: Vec<String> = api_seen(vec![before, page], 100)
                 .into_iter()
                 .map(|ep| ep.path)
                 .collect();
@@ -1290,19 +2435,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn the_api_site_is_the_target_origin_when_it_has_endpoints() {
-            let shelf = [
-                site("http://other.test", vec![structure("GET", "/a")]),
-                site(ORIGIN, vec![structure("GET", "/api/cart")]),
-            ];
-            assert_eq!(
-                api_site(&shelf, ORIGIN).map(|s| s.base_url.as_str()),
-                Some(ORIGIN)
-            );
-        }
-
-        #[test]
-        fn the_api_site_falls_back_to_the_busiest_site_of_the_same_domain() {
+        fn hosts_with_the_most_endpoints_come_first_and_an_empty_site_is_left_out() {
             let shelf = [
                 site("https://shop.test", Vec::new()),
                 site("https://static.shop.test", vec![structure("GET", "/a")]),
@@ -1310,19 +2443,13 @@ pub(crate) mod tests {
                     "https://api.shop.test",
                     vec![structure("GET", "/a"), structure("GET", "/b")],
                 ),
-                site(
-                    "https://elsewhere.test",
-                    vec![
-                        structure("GET", "/a"),
-                        structure("GET", "/b"),
-                        structure("GET", "/c"),
-                    ],
-                ),
             ];
-            assert_eq!(
-                api_site(&shelf, "https://shop.test/").map(|s| s.base_url.as_str()),
-                Some("https://api.shop.test")
-            );
+            let titles: Vec<String> = of(&shelf, "https://shop.test/")
+                .full
+                .into_iter()
+                .map(|host| host.site.title)
+                .collect();
+            assert_eq!(titles, ["api.shop.test", "static.shop.test"]);
         }
 
         #[test]
@@ -1341,7 +2468,7 @@ pub(crate) mod tests {
                     seen(ORIGIN, "GET", "/api/product/:id"),
                     seen(ORIGIN, "GET", "/api/unknown"),
                 ],
-                &shelf,
+                &of(&shelf, ORIGIN),
                 None,
                 0,
             );
@@ -1369,7 +2496,14 @@ pub(crate) mod tests {
 
         #[test]
         fn the_api_report_is_of_its_kind_and_carries_no_finding() {
-            let input = api_report_input(ReportMeta::default(), ORIGIN, &[], &[], None, 0);
+            let input = api_report_input(
+                ReportMeta::default(),
+                ORIGIN,
+                &[],
+                &ApiHosts::default(),
+                None,
+                0,
+            );
             assert_eq!((input.kind, input.findings.len()), (ReportKind::ApiScan, 0));
         }
 
@@ -1393,7 +2527,7 @@ pub(crate) mod tests {
                 ReportMeta::default(),
                 ORIGIN,
                 &[],
-                &shelf,
+                &of(&shelf, ORIGIN),
                 None,
                 0,
             ))
@@ -1407,7 +2541,14 @@ pub(crate) mod tests {
         #[test]
         fn the_map_lists_every_command_of_the_site() {
             let shelf = site(ORIGIN, vec![structure("GET", "/api/cart")]);
-            let map = api_map_markdown(Some(&shelf), 0, &Summaries::new(), 0, Lang::En);
+            let map = api_map_markdown(
+                &one(&shelf),
+                ORIGIN,
+                0,
+                &Summaries::new(),
+                &LeftOut::default(),
+                Lang::En,
+            );
             assert!(
                 map.starts_with("# API map of 127.0.0.1:8780") && map.contains("GET /api/cart"),
                 "{map}"
@@ -1430,17 +2571,24 @@ pub(crate) mod tests {
             };
             let summaries: Summaries = [
                 (
-                    crate::scan_summary::key("GET", "/api/cart"),
+                    crate::scan_summary::key("127.0.0.1:8780", "GET", "/api/cart"),
                     summary("Reads the cart."),
                 ),
                 (
-                    crate::scan_summary::key("GET", "/api/me"),
+                    crate::scan_summary::key("127.0.0.1:8780", "GET", "/api/me"),
                     summary("Reads the user."),
                 ),
             ]
             .into_iter()
             .collect();
-            let map = api_map_markdown(Some(&shelf), 100, &summaries, 0, Lang::En);
+            let map = api_map_markdown(
+                &one(&shelf),
+                ORIGIN,
+                100,
+                &summaries,
+                &LeftOut::default(),
+                Lang::En,
+            );
             assert!(
                 map.contains(&format!(
                     "2 of the 3 endpoint(s) of {} summarized.",
@@ -1468,7 +2616,7 @@ pub(crate) mod tests {
         fn the_map_escapes_a_summary() {
             let shelf = site(ORIGIN, vec![seen_at("/api/cart", 100)]);
             let summaries: Summaries = [(
-                crate::scan_summary::key("GET", "/api/cart"),
+                crate::scan_summary::key("127.0.0.1:8780", "GET", "/api/cart"),
                 rever_scan_report::Summary {
                     purpose: "Reads `x` [here](http://made.up) <b>now</b> *a*_b_.".to_owned(),
                     detail: String::new(),
@@ -1476,7 +2624,14 @@ pub(crate) mod tests {
             )]
             .into_iter()
             .collect();
-            let map = api_map_markdown(Some(&shelf), 100, &summaries, 0, Lang::En);
+            let map = api_map_markdown(
+                &one(&shelf),
+                ORIGIN,
+                100,
+                &summaries,
+                &LeftOut::default(),
+                Lang::En,
+            );
             assert!(
                 map.contains(
                     r"- `GET /api/cart`: Reads \`x\` \[here\]\(http://made.up\) \<b\>now\</b\> \*a\*\_b\_."
@@ -1488,8 +2643,15 @@ pub(crate) mod tests {
         #[test]
         fn the_map_of_nothing_says_so() {
             assert!(
-                api_map_markdown(None, 0, &Summaries::new(), 0, Lang::En)
-                    .contains("No API endpoint was seen")
+                api_map_markdown(
+                    &ApiHosts::default(),
+                    ORIGIN,
+                    0,
+                    &Summaries::new(),
+                    &LeftOut::default(),
+                    Lang::En
+                )
+                .contains("No API endpoint was seen")
             );
         }
 
@@ -1500,7 +2662,14 @@ pub(crate) mod tests {
                 ..seen_at("/api/me", 50)
             };
             let shelf = site(ORIGIN, vec![missing, seen_at("/api/cart", 100)]);
-            let map = api_map_markdown(Some(&shelf), 100, &Summaries::new(), 0, Lang::En);
+            let map = api_map_markdown(
+                &one(&shelf),
+                ORIGIN,
+                100,
+                &Summaries::new(),
+                &LeftOut::default(),
+                Lang::En,
+            );
             let cart = map.find("GET /api/cart").expect("cart is listed");
             let heading = map
                 .find("## Seen in an earlier session")
@@ -1515,8 +2684,15 @@ pub(crate) mod tests {
         fn a_map_of_this_scan_only_has_no_earlier_group() {
             let shelf = site(ORIGIN, vec![seen_at("/api/cart", 100)]);
             assert!(
-                !api_map_markdown(Some(&shelf), 100, &Summaries::new(), 0, Lang::En)
-                    .contains("earlier session")
+                !api_map_markdown(
+                    &one(&shelf),
+                    ORIGIN,
+                    100,
+                    &Summaries::new(),
+                    &LeftOut::default(),
+                    Lang::En
+                )
+                .contains("earlier session")
             );
         }
 
@@ -1526,7 +2702,14 @@ pub(crate) mod tests {
                 ORIGIN,
                 vec![seen_at("/api/me", 50), seen_at("/api/cart", 100)],
             )];
-            let input = api_report_input(ReportMeta::default(), ORIGIN, &[], &shelf, None, 100);
+            let input = api_report_input(
+                ReportMeta::default(),
+                ORIGIN,
+                &[],
+                &of(&shelf, ORIGIN),
+                None,
+                100,
+            );
             let earlier: Vec<(&str, bool)> = input
                 .endpoints
                 .iter()
@@ -1541,8 +2724,22 @@ pub(crate) mod tests {
         fn the_card_and_the_map_tell_an_earlier_session_by_one_rule() {
             let shelf = [site(ORIGIN, vec![seen_at("/api/me", 50)])];
             let seen = [seen(ORIGIN, "GET", "/api/me")];
-            let input = api_report_input(ReportMeta::default(), ORIGIN, &seen, &shelf, None, 100);
-            let map = api_map_markdown(Some(&shelf[0]), 100, &Summaries::new(), 0, Lang::En);
+            let input = api_report_input(
+                ReportMeta::default(),
+                ORIGIN,
+                &seen,
+                &of(&shelf, ORIGIN),
+                None,
+                100,
+            );
+            let map = api_map_markdown(
+                &one(&shelf[0]),
+                ORIGIN,
+                100,
+                &Summaries::new(),
+                &LeftOut::default(),
+                Lang::En,
+            );
             assert_eq!(
                 input.endpoints[0].earlier_session,
                 map.contains("## Seen in an earlier session")

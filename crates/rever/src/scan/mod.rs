@@ -849,9 +849,6 @@ impl StartReads {
 }
 
 pub struct ScanRun {
-    /// The API Map's "Hide static" switch as the API scan's report read it: framework
-    /// files stay out of its lists and counts.
-    pub hide_static: bool,
     purpose: ScanPurpose,
     target: String,
     /// The most pages the scan takes. `None` is no limit.
@@ -1008,7 +1005,6 @@ impl ScanRun {
         let aggressive = is_loopback_host(target);
         Self {
             purpose: ScanPurpose::RedTeam,
-            hide_static: true,
             target: target.trim().to_owned(),
             pages: Some(pages),
             intensity: intensity.to_owned(),
@@ -1154,7 +1150,7 @@ impl ScanRun {
         ));
         let mut seen = self.endpoints.sorted();
         if self.purpose == ScanPurpose::ApiScan {
-            seen = crate::scan_report::api_seen(seen, self.since_ms, self.hide_static);
+            seen = crate::scan_report::api_seen(seen, self.since_ms);
         }
         seen.iter()
             .filter(|ep| site.is_some() && rever_analysis::endpoints::site_of(&ep.origin) == site)
@@ -3410,6 +3406,12 @@ impl ScanRun {
         );
         self.run_log = None;
         Some(path)
+    }
+
+    /// The pages the scan left out of its queue: per parent path, and past a full ledger.
+    pub(crate) fn pages_left_out(&self) -> (Vec<(String, usize)>, usize) {
+        let parents = self.cut_parents.iter().map(|(p, n)| (p.clone(), *n));
+        (parents.collect(), self.ledger_left_out)
     }
 
     /// Write the explore tools' claim decisions as `claim` events. `tab` joins them

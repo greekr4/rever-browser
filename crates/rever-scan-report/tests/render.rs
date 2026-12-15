@@ -59,6 +59,7 @@ fn row(method: &str, path: &str) -> EndpointRow {
         )),
         summary: None,
         earlier_session: false,
+        framework: false,
     }
 }
 
@@ -619,4 +620,38 @@ fn red_team_report_ignores_the_static_pass() {
     let mut report = input(shop_rows(), "");
     report.source = Some(rever_analysis::source_scan::SourceFindings::default());
     assert_eq!(render(&report), render(&input(shop_rows(), "")));
+}
+
+#[test]
+fn api_report_exports_each_host_on_its_own() {
+    let mut rows = vec![row("GET", "/v1/me"), row("GET", "/api/cart")];
+    rows[0].host = "api.shop.test".to_owned();
+    let html = render(&api_input(rows));
+    for part in ["cli", "mcp"] {
+        let start = html.find(&format!("<section id=\"{part}\">")).unwrap();
+        let section = &html[start..start + html[start..].find("</section>").unwrap()];
+        let api = section.find("<h3>api.shop.test</h3>").expect(part);
+        let page = section.find("<h3>127.0.0.1:8780</h3>").expect(part);
+        assert!(api < page, "{section}");
+    }
+    // One script per host, each naming its own host.
+    assert_eq!(html.matches("<pre class=\"script\">").count(), 3, "{html}");
+    assert!(html.contains("api.shop.test") && html.contains("127.0.0.1:8780"));
+}
+
+#[test]
+fn api_report_of_one_host_has_no_host_heading() {
+    let html = render(&api_input(shop_rows()));
+    assert!(!html.contains("<h3>"), "{html}");
+}
+
+#[test]
+fn api_report_shows_what_the_scan_left_out() {
+    let mut report = api_input(shop_rows());
+    report.notes = vec!["13 page(s) under /article/<b> were left out.".to_owned()];
+    let html = render(&report);
+    assert!(
+        html.contains("<p class=\"note\">13 page(s) under /article/&lt;b&gt; were left out.</p>"),
+        "{html}"
+    );
 }

@@ -55,7 +55,9 @@ const STORAGE_FILE: &str = "rust-ui-storage.json";
 const APIMAP_VIEW: &str = "rev:apimap-view";
 
 /// The API map's "hide static" toggle, as the user last left it ("1" / "0").
-const APIMAP_HIDE_STATIC: &str = "rev:apimap-hide-static";
+// A new key: a "0" under the old `rev:apimap-hide-static` was saved by a build whose
+// switch started off, so it is ignored.
+const APIMAP_HIDE_STATIC: &str = "rev:apimap-hide-static-v2";
 
 /// The folder of the data dir the Client shelf keeps one file per site in.
 const CLIENT_SHELF_DIR: &str = "client-shelf";
@@ -84,8 +86,9 @@ fn open_storage(persist: bool) -> Rc<dyn Storage> {
     }
 }
 
-/// The API Map's "Hide static" switch: on unless the user turned it off. The map, the
-/// API scan report and its exports read it.
+/// The API Map's "Hide static" switch: on unless the user turned it off. Only the API
+/// Map reads it. An API scan's outputs do not: they always keep framework files out,
+/// and the HTML report has a switch of its own.
 pub(crate) fn hides_static(storage: &dyn Storage) -> bool {
     storage.get(APIMAP_HIDE_STATIC).as_deref() != Some("0")
 }
@@ -985,6 +988,19 @@ mod tests {
             .filter(|name| NativeSender.sends_header(name))
             .collect();
         assert_eq!(shown, ["Cookie", "Origin", "sec-ch-ua"]);
+    }
+
+    #[test]
+    fn hide_static_ignores_an_old_off_and_keeps_a_new_choice() {
+        let storage = MemoryStorage::new();
+        assert!(hides_static(&storage));
+        // Saved by a build whose switch started off.
+        storage.set("rev:apimap-hide-static", "0").unwrap();
+        assert!(hides_static(&storage));
+        storage.set(APIMAP_HIDE_STATIC, "0").unwrap();
+        assert!(!hides_static(&storage));
+        storage.set(APIMAP_HIDE_STATIC, "1").unwrap();
+        assert!(hides_static(&storage));
     }
 
     #[test]
