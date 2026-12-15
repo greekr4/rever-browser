@@ -19,7 +19,7 @@ use rever_ui_kit::theme::{Theme, ThemeMode};
 use url::Url;
 
 use crate::history::{HistoryEntry, HistoryStore, now_ms};
-use crate::{LocalTokens, MONO_FONT, OpenUrl};
+use crate::{HistoryCleared, LocalTokens, MONO_FONT, OpenUrl};
 
 // Inline English in the component (not dictionary keys), kept as it is there.
 const CLEAR_CONFIRM: &str = "Clear all history?";
@@ -373,6 +373,7 @@ pub struct HistoryPanel {
 }
 
 impl EventEmitter<OpenUrl> for HistoryPanel {}
+impl EventEmitter<HistoryCleared> for HistoryPanel {}
 
 impl HistoryPanel {
     pub fn new(
@@ -408,12 +409,14 @@ impl HistoryPanel {
             cx,
         );
         let store = self.store.clone();
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 store.update(cx, |store, cx| {
                     store.clear();
                     cx.notify();
                 });
+                // The host clears what it keeps beside the history (scan summaries).
+                let _ = this.update(cx, |_, cx| cx.emit(HistoryCleared));
             }
         })
         .detach();
@@ -1376,6 +1379,7 @@ mod view_tests {
     fn clear_empties_history_only_after_confirmation(cx: &mut TestAppContext) {
         let (store, panel, cx) = open(&["https://a.test/", "https://b.test/"], cx);
         let mut opened = cx.events::<OpenUrl, _>(&panel);
+        let mut cleared = cx.events::<HistoryCleared, _>(&panel);
         click("history-clear", cx);
         assert_eq!(
             cx.pending_prompt().map(|(message, _)| message),
@@ -1386,6 +1390,7 @@ mod view_tests {
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
         assert_eq!(store.read_with(cx, |store, _| store.entries().len()), 2);
+        assert!(cleared.try_recv().is_err(), "a cancel clears nothing");
 
         click("history-clear", cx);
         cx.simulate_prompt_answer("OK");
@@ -1393,6 +1398,7 @@ mod view_tests {
         assert!(store.read_with(cx, |store, _| store.entries().is_empty()));
         assert!(cx.debug_bounds("history-row-1").is_none());
         assert!(opened.try_recv().is_err());
+        assert!(matches!(cleared.try_recv(), Ok(HistoryCleared)));
     }
 
     #[gpui::test]

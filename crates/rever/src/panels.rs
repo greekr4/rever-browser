@@ -13,11 +13,11 @@ use rever_ui_client::{ClientHost, ClientPanel, ClientStore, ShelfFiles};
 use rever_ui_console::console_panel::{ConsolePanel, Evaluate};
 use rever_ui_console::exceptions_panel::ExceptionsPanel;
 use rever_ui_console::wasm_panel::{self, WasmPanel};
-use rever_ui_history::OpenUrl;
 use rever_ui_history::bookmark_bar::BookmarkBar;
 use rever_ui_history::bookmarks::BookmarksStore;
 use rever_ui_history::history::HistoryStore;
 use rever_ui_history::history_panel::HistoryPanel;
+use rever_ui_history::{HistoryCleared, OpenUrl};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::{Submitted, TextInput};
 use rever_ui_kit::theme::ThemeMode;
@@ -260,6 +260,15 @@ impl Views {
         let history = cx.new(|cx| HistoryPanel::new(stores.history.clone(), lang, theme_mode, cx));
         cx.subscribe(&history, |this, _, event: &OpenUrl, cx| {
             this.open_url(&event.0, cx)
+        })
+        .detach();
+        // Clearing all history also clears the scan summaries kept between API scans:
+        // they hold the hosts and paths a scan saw.
+        cx.subscribe(&history, |_, _, _: &HistoryCleared, _| {
+            let store = crate::summary_store::Store::new(&data_dir());
+            if let Err(error) = store.clear() {
+                eprintln!("rever: the saved endpoint summaries were not cleared: {error}");
+            }
         })
         .detach();
         let bookmark_bar =
