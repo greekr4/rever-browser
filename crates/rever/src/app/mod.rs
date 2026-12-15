@@ -1122,6 +1122,33 @@ fn ui_shot_apimap_requests() -> Vec<RequestPatch> {
             "https://shop.test/_next/data/B1/products.json",
         ),
         fetch("am7", "GET", "https://shop.test/_next/data/B1/cart.json"),
+        // More hosts, so the Tree view fans its root out to a column of them.
+        fetch("am8", "GET", "https://accounts.shop.test/v2/session"),
+        fetch("am9", "POST", "https://pay.shop.test/v1/charge"),
+        fetch("am10", "GET", "https://cdn.shop.test/img/7"),
+        fetch("am11", "GET", "https://search.shop.test/v1/query"),
+        fetch("am12", "GET", "https://reviews.shop.test/v1/list"),
+        // Enough hosts for a host column taller than the panel.
+        fetch("amh1", "GET", "https://h1.shop.test/v1/items"),
+        fetch("amh2", "GET", "https://h2.shop.test/v1/items"),
+        fetch("amh3", "GET", "https://h3.shop.test/v1/items"),
+        fetch("amh4", "GET", "https://h4.shop.test/v1/items"),
+        fetch("amh5", "GET", "https://h5.shop.test/v1/items"),
+        fetch("amh6", "GET", "https://h6.shop.test/v1/items"),
+        fetch("amh7", "GET", "https://h7.shop.test/v1/items"),
+        fetch("amh8", "GET", "https://h8.shop.test/v1/items"),
+        fetch("amh9", "GET", "https://h9.shop.test/v1/items"),
+        fetch("amh10", "GET", "https://h10.shop.test/v1/items"),
+        fetch("amh11", "GET", "https://h11.shop.test/v1/items"),
+        fetch("amh12", "GET", "https://h12.shop.test/v1/items"),
+        fetch("amh13", "GET", "https://h13.shop.test/v1/items"),
+        fetch("amh14", "GET", "https://h14.shop.test/v1/items"),
+        fetch("amh15", "GET", "https://h15.shop.test/v1/items"),
+        fetch("amh16", "GET", "https://h16.shop.test/v1/items"),
+        fetch("amh17", "GET", "https://h17.shop.test/v1/items"),
+        fetch("amh18", "GET", "https://h18.shop.test/v1/items"),
+        fetch("amh19", "GET", "https://h19.shop.test/v1/items"),
+        fetch("amh20", "GET", "https://h20.shop.test/v1/items"),
     ]
 }
 
@@ -1975,6 +2002,19 @@ impl Browser {
                     });
                     settle(900).await;
                     report_shot(&dir, &format!("apimap-on-{suffix}.png"));
+                    // The Tree view of the same hosts.
+                    let _ = this.update(cx, |this, cx| {
+                        this.views.apimap.update(cx, |panel, cx| {
+                            panel.set_view(rever_ui_apimap::api_map_panel::MapView::Tree, cx);
+                        });
+                    });
+                    settle(900).await;
+                    report_shot(&dir, &format!("apimap-tree-{suffix}.png"));
+                    let _ = this.update(cx, |this, cx| {
+                        this.views.apimap.update(cx, |panel, cx| {
+                            panel.set_view(rever_ui_apimap::api_map_panel::MapView::Flow, cx);
+                        });
+                    });
                 }
                 // The Client tab: one site with its endpoints and a request in the editor.
                 let _ = this.update(cx, |this, cx| {
@@ -2161,6 +2201,17 @@ impl Browser {
                 });
                 settle(5000).await;
                 report_shot(&dir, "report-html-tab.png");
+                // The scan view's agent cards, up to the longest counts a page reaches.
+                let _ = this.update(cx, |this, cx| {
+                    this.scan = Some(crate::scan::ScanRun::ui_shot_agents(
+                        "https://shop.test/",
+                        &[(7, 8), (2, 2), (1, 0), (100, 154), (12, 1)],
+                    ));
+                    this.scan_view_due = true;
+                    cx.notify();
+                });
+                settle(1500).await;
+                report_shot(&dir, "scan-agents.png");
                 let _ = this.update(cx, |_, cx| cx.quit());
             })
             .detach();
