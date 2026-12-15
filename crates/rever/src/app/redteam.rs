@@ -367,9 +367,6 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let mut scan = crate::scan::ScanRun::api_scan(target, pages);
-        // The live counts, the report, its summaries and the export all follow the
-        // switch as it was when the scan started.
-        scan.hide_static = self.hides_static();
         scan.set_explore(explore, confirmed);
         // A scan without model workers takes a limit of its own: the field shows it.
         let taken = scan
@@ -570,12 +567,8 @@ impl Browser {
                 now_ms(),
             );
             meta.intensity = "Read only".to_owned();
-            let seen = crate::scan_report::api_seen(
-                scan.endpoints.sorted(),
-                scan.since_ms,
-                scan.hide_static,
-            );
-            let hosts = self.api_hosts(scan, scan.hide_static, cx);
+            let seen = crate::scan_report::api_seen(scan.endpoints.sorted(), scan.since_ms);
+            let hosts = self.api_hosts(scan, cx);
             let mut input = crate::scan_report::api_report_input(
                 meta,
                 target,
@@ -584,12 +577,13 @@ impl Browser {
                 self.scan_mcp.clone(),
                 scan.since_ms,
             );
-            input.notes = crate::scan_report::report_notes(
-                &hosts,
-                &self.api_left_out(scan, &hosts, cx),
-                self.lang,
-                false,
-            );
+            // The HTML holds the framework files behind its switch, whose label counts
+            // them, so its notes leave that line out.
+            let left_out = crate::scan_report::LeftOut {
+                hidden: 0,
+                ..self.api_left_out(scan, &hosts, cx)
+            };
+            input.notes = crate::scan_report::report_notes(&hosts, &left_out, self.lang, false);
             // The static pass runs at every API scan end, Explore or not. No model.
             // The rows are copied out first, so the network tap does not wait on the
             // traffic lock while the pass scans.
@@ -599,6 +593,11 @@ impl Browser {
             if let Some(outcome) = self.scan_summary.outcome(scan.since_ms) {
                 crate::scan_summary::apply(&mut input, &outcome);
             }
+            // After the summaries: a framework file never gets one.
+            input
+                .endpoints
+                .extend(self.api_framework_rows(scan, &hosts, cx));
+            input.framework_label = self.lang.t("apiScan.report.frameworkFiles").to_owned();
             return input;
         }
         let scope = resolve_export_scope(Some(target), None, false).scope;
@@ -812,7 +811,7 @@ impl Browser {
                 ),
                 // An API scan's Markdown report is its map.
                 ScanPurpose::ApiScan => {
-                    let hosts = self.api_hosts(&scan, scan.hide_static, cx);
+                    let hosts = self.api_hosts(&scan, cx);
                     Ok(crate::scan_report::api_map_markdown(
                         &hosts,
                         scan.target(),
@@ -1078,13 +1077,12 @@ impl Browser {
         }
         let since = scan.since_ms;
         if !self.scan_summary.started(since) {
-            let seen =
-                crate::scan_report::api_seen(scan.endpoints.sorted(), since, scan.hide_static);
+            let seen = crate::scan_report::api_seen(scan.endpoints.sorted(), since);
             let rows = crate::scan_report::api_report_input(
                 rever_scan_report::ReportMeta::default(),
                 scan.target(),
                 &seen,
-                &self.api_hosts(scan, scan.hide_static, cx),
+                &self.api_hosts(scan, cx),
                 None,
                 since,
             )
@@ -1163,14 +1161,9 @@ impl Browser {
     fn api_shelf(
         &self,
         scan: &crate::scan::ScanRun,
-        hide: bool,
         cx: &Context<Self>,
     ) -> Vec<rever_cli_spec::shelf::ShelfSite> {
-        crate::scan_report::api_shelf(
-            self.stores.client.read(cx).shelf().sites(),
-            scan.since_ms,
-            hide,
-        )
+        crate::scan_report::api_shelf(self.stores.client.read(cx).shelf().sites(), scan.since_ms)
     }
 
     /// The hosts of the API scan `scan` ([`crate::scan_report::api_hosts`]), judged by
@@ -1178,11 +1171,10 @@ impl Browser {
     fn api_hosts(
         &self,
         scan: &crate::scan::ScanRun,
-        hide: bool,
         cx: &Context<Self>,
     ) -> crate::scan_report::ApiHosts {
-        let shelf = self.api_shelf(scan, hide, cx);
-        let seen = crate::scan_report::api_seen(scan.endpoints.sorted(), scan.since_ms, hide);
+        let shelf = self.api_shelf(scan, cx);
+        let seen = crate::scan_report::api_seen(scan.endpoints.sorted(), scan.since_ms);
         // Only what the rule reads is copied out of the store: no body.
         let captured: Vec<rever_core::traffic::StoredRequest> = {
             let store = self
@@ -1207,8 +1199,25 @@ impl Browser {
         crate::scan_report::api_hosts(&shelf, &seen, &captured, scan.target())
     }
 
+    /// The framework files of the API scan `scan` on the hosts of its site and of
+    /// `hosts` ([`crate::scan_report::framework_rows`]).
+    fn api_framework_rows(
+        &self,
+        scan: &crate::scan::ScanRun,
+        hosts: &crate::scan_report::ApiHosts,
+        cx: &Context<Self>,
+    ) -> Vec<rever_scan_report::EndpointRow> {
+        crate::scan_report::framework_rows(
+            self.stores.client.read(cx).shelf().sites(),
+            &scan.endpoints.sorted(),
+            hosts,
+            scan.target(),
+            scan.since_ms,
+        )
+    }
+
     /// What the API scan `scan` leaves out of its report: the pages it did not queue and
-    /// the framework files "hide static" kept out of `hosts`.
+    /// the framework files it kept out of `hosts`.
     fn api_left_out(
         &self,
         scan: &crate::scan::ScanRun,
@@ -1216,26 +1225,11 @@ impl Browser {
         cx: &Context<Self>,
     ) -> crate::scan_report::LeftOut {
         let (parents, ledger_full) = scan.pages_left_out();
-        let hidden = if scan.hide_static {
-            crate::scan_report::api_hidden(
-                self.stores.client.read(cx).shelf().sites(),
-                hosts,
-                scan.target(),
-                scan.since_ms,
-            )
-        } else {
-            0
-        };
         crate::scan_report::LeftOut {
-            hidden,
+            hidden: self.api_framework_rows(scan, hosts, cx).len(),
             parents,
             ledger_full,
         }
-    }
-
-    /// The API Map's "Hide static" switch as it is now.
-    fn hides_static(&self) -> bool {
-        crate::panels::hides_static(self.stores.storage.as_ref())
     }
 
     /// `Copy map`: the finished API scan's map as Markdown, on the clipboard and saved
@@ -1259,7 +1253,7 @@ impl Browser {
         let Some(scan) = self.scan.as_ref() else {
             return;
         };
-        let hosts = self.api_hosts(scan, scan.hide_static, cx).full;
+        let hosts = self.api_hosts(scan, cx).full;
         if hosts.is_empty() {
             self.scan_export_notice = Some(
                 self.lang

@@ -86,10 +86,12 @@ pub(crate) struct Item {
 
 /// The endpoints to summarize, one item each: the endpoints of this scan in report
 /// order, then those of an earlier session. When the bound is reached, the earlier
-/// ones are the ones left out.
+/// ones are the ones left out. A framework file is never one, whatever a switch says.
 pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
-    let (now, earlier): (Vec<&EndpointRow>, Vec<&EndpointRow>) =
-        rows.iter().partition(|row| !row.earlier_session);
+    let (now, earlier): (Vec<&EndpointRow>, Vec<&EndpointRow>) = rows
+        .iter()
+        .filter(|row| !row.framework && !rever_core::traffic::is_framework_path(&row.path))
+        .partition(|row| !row.earlier_session);
     let mut keys = HashSet::new();
     now.into_iter()
         .chain(earlier)
@@ -451,7 +453,7 @@ fn thousands(n: u64) -> String {
 
 /// Put the summaries on the report's rows. A report left with none says why.
 pub(crate) fn apply(input: &mut ReportInput, outcome: &Outcome) {
-    for row in &mut input.endpoints {
+    for row in input.endpoints.iter_mut().filter(|row| !row.framework) {
         row.summary = outcome
             .summaries
             .get(&key(&row.host, &row.method, &row.path))
@@ -763,6 +765,7 @@ mod tests {
             shelf: Some(structure(method, path)),
             summary: None,
             earlier_session: earlier,
+            framework: false,
         }
     }
 
@@ -773,6 +776,20 @@ mod tests {
             kind: rever_scan_report::ReportKind::ApiScan,
             ..ReportInput::default()
         }
+    }
+
+    #[test]
+    fn a_framework_file_is_never_sent_to_the_summary_step() {
+        let mut flagged = row("GET", "/api/feed", false);
+        flagged.framework = true;
+        let rows = [
+            row("GET", "/_next/data/b1/home.json", false),
+            row("GET", "/_next/static/chunks/a.js", true),
+            flagged,
+            row("GET", "/api/me", false),
+        ];
+        let keys: Vec<Key> = items(&rows, &[]).into_iter().map(|item| item.key).collect();
+        assert_eq!(keys, [key("127.0.0.1:8780", "GET", "/api/me")]);
     }
 
     #[test]

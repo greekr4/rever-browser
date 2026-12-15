@@ -20,7 +20,7 @@ use rever_cli_spec::shelf::{MAX_ENDPOINTS, ShelfEndpoint, ShelfSite};
 use rever_core::address::normalize_address;
 use rever_core::secret_scan::{PII_PATTERNS, SECRET_PATTERNS, is_sensitive_field, scan_request};
 use rever_core::sweep::{ABSENT_MARKER, is_sweep_path};
-use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore};
+use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore, is_framework_path};
 use rever_scan_report::{EndpointRow, McpInfo, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
@@ -105,6 +105,7 @@ pub(crate) fn report_input(
             shelf: joined(shelf, ep).cloned(),
             summary: None,
             earlier_session: false,
+            framework: false,
         })
         .collect();
     if endpoints.is_empty() {
@@ -120,6 +121,7 @@ pub(crate) fn report_input(
         mcp: None,
         source: None,
         notes: Vec::new(),
+        framework_label: String::new(),
     }
 }
 
@@ -164,6 +166,7 @@ fn shelf_rows(shelf: &[ShelfSite], target: &str) -> Vec<EndpointRow> {
         shelf: Some(e.clone()),
         summary: None,
         earlier_session: false,
+        framework: false,
     });
     rows.collect()
 }
@@ -412,19 +415,28 @@ fn page_call(path: &str, swept: bool, last_seen: u64, since: u64) -> bool {
 }
 
 /// The shelf as an API scan that started at `since` reads it: each site with only
-/// the endpoints the pages called ([`page_call`]), without the framework files when
-/// `hide` is on ([`hidden`]).
-pub(crate) fn api_shelf(shelf: &[ShelfSite], since: u64, hide: bool) -> Vec<ShelfSite> {
+/// the endpoints the pages called ([`page_calls`]) and never a framework file
+/// ([`is_framework_path`]), whatever the API Map's switch says. The map's wider asset
+/// rule is not used: `/products.json` and the like stay.
+pub(crate) fn api_shelf(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
+    let mut sites = page_calls(shelf, since);
+    for site in &mut sites {
+        site.endpoints
+            .retain(|e| !is_framework_path(&e.command.path));
+    }
+    sites
+}
+
+/// Each site of `shelf` with only the endpoints the pages called during the API scan
+/// that started at `since` ([`page_call`]), framework files included.
+fn page_calls(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
     shelf
         .iter()
         .map(|site| ShelfSite {
             endpoints: site
                 .endpoints
                 .iter()
-                .filter(|e| {
-                    page_call(&e.command.path, swept(&e.command), e.last_seen, since)
-                        && !hidden(&e.command.path, hide)
-                })
+                .filter(|e| page_call(&e.command.path, swept(&e.command), e.last_seen, since))
                 .cloned()
                 .collect(),
             ..site.clone()
@@ -433,13 +445,22 @@ pub(crate) fn api_shelf(shelf: &[ShelfSite], since: u64, hide: bool) -> Vec<Shel
 }
 
 /// What an API scan that started at `since` saw of the capture, without what the
-/// pages did not call ([`page_call`]) and, when `hide` is on, without the framework
-/// files ([`hidden`]). The capture can still hold a Red Team sweep from before the scan.
-pub(crate) fn api_seen(seen: Vec<ApiEndpoint>, since: u64, hide: bool) -> Vec<ApiEndpoint> {
+/// pages did not call ([`page_call`]) and without the framework files
+/// ([`is_framework_path`]). The capture can still hold a Red Team sweep from before the
+/// scan.
+pub(crate) fn api_seen(seen: Vec<ApiEndpoint>, since: u64) -> Vec<ApiEndpoint> {
+    let mut seen = page_seen(seen, since);
+    seen.retain(|ep| !is_framework_path(&ep.path));
+    seen
+}
+
+/// What the pages called of `seen` during the API scan that started at `since`
+/// ([`page_call`]), framework files included.
+fn page_seen(seen: Vec<ApiEndpoint>, since: u64) -> Vec<ApiEndpoint> {
     seen.into_iter()
         .filter(|ep| {
             let swept = ep.method.eq_ignore_ascii_case("GET") && is_sweep_path(&ep.path);
-            page_call(&ep.path, swept, ep.last_seen, since) && !hidden(&ep.path, hide)
+            page_call(&ep.path, swept, ep.last_seen, since)
         })
         .collect()
 }
@@ -477,6 +498,7 @@ pub(crate) fn api_report_input(
                     shelf: Some(e.clone()),
                     summary: None,
                     earlier_session: earlier_session(e, since),
+                    framework: false,
                 }
             })
         })
@@ -500,6 +522,7 @@ pub(crate) fn api_report_input(
         shelf: None,
         summary: None,
         earlier_session: false,
+        framework: false,
     }));
     ReportInput {
         meta,
@@ -511,6 +534,7 @@ pub(crate) fn api_report_input(
         mcp,
         source: None,
         notes: Vec::new(),
+        framework_label: String::new(),
     }
 }
 
@@ -744,35 +768,67 @@ fn seen_in(seen: &[ApiEndpoint], method: &str, url: &str) -> bool {
     })
 }
 
-/// Whether "hide static" keeps the endpoint at `path` out of an API scan's lists: a
-/// framework file ([`rever_core::traffic::is_framework_path`]). The API Map's wider
-/// asset rule is not used: a scan's outputs keep `/products.json` and the like.
-fn hidden(path: &str, hide: bool) -> bool {
-    hide && rever_core::traffic::is_framework_path(path)
-}
-
-/// How many page calls "hide static" keeps out of the API scan that started at `since`:
-/// on every host of the target's site, including one left with nothing but framework
-/// files, and on every host of `hosts` with a section.
-pub(crate) fn api_hidden(shelf: &[ShelfSite], hosts: &ApiHosts, target: &str, since: u64) -> usize {
-    api_shelf(shelf, since, false)
+/// The framework files the API scan that started at `since` keeps out of its lists,
+/// summaries, Markdown and exports, as plain rows (method, path, status) the HTML
+/// report holds behind its switch: on every host of the target's site, including one
+/// left with nothing but framework files, and on every host of `hosts` with a section.
+/// The shelf gives what it holds, an earlier session's too; the scan's own map
+/// (`seen`) adds what the shelf did not keep.
+pub(crate) fn framework_rows(
+    shelf: &[ShelfSite],
+    seen: &[ApiEndpoint],
+    hosts: &ApiHosts,
+    target: &str,
+    since: u64,
+) -> Vec<EndpointRow> {
+    let shown = |origin: &str| {
+        same_site(target, origin) || hosts.full.iter().any(|host| host.site.base_url == origin)
+    };
+    let sites: Vec<ShelfSite> = page_calls(shelf, since)
+        .into_iter()
+        .filter(|site| shown(&site.base_url))
+        .collect();
+    let mut rows: Vec<EndpointRow> = sites
         .iter()
-        .filter(|s| {
-            same_site(target, &s.base_url)
-                || hosts
-                    .full
-                    .iter()
-                    .any(|host| host.site.base_url == s.base_url)
+        .flat_map(|site| {
+            site.endpoints
+                .iter()
+                .filter(|e| is_framework_path(&e.command.path))
+                .map(|e| EndpointRow {
+                    host: site.title.clone(),
+                    method: e.command.method.clone(),
+                    path: e.command.path.clone(),
+                    calls: e.calls as usize,
+                    statuses: Some(e.last_status).filter(|s| *s > 0).into_iter().collect(),
+                    earlier_session: earlier_session(e, since),
+                    framework: true,
+                    ..EndpointRow::default()
+                })
         })
-        .flat_map(|s| &s.endpoints)
-        .filter(|e| hidden(&e.command.path, true))
-        .count()
+        .collect();
+    rows.extend(
+        page_seen(seen.to_vec(), since)
+            .iter()
+            .filter(|ep| {
+                is_framework_path(&ep.path) && shown(&ep.origin) && joined(&sites, ep).is_none()
+            })
+            .map(|ep| EndpointRow {
+                host: host_of(ep),
+                method: ep.method.clone(),
+                path: ep.path.clone(),
+                calls: ep.count,
+                statuses: ep.statuses.clone(),
+                framework: true,
+                ..EndpointRow::default()
+            }),
+    );
+    rows
 }
 
 /// What an API scan's map and report leave out, besides the hosts listed by name.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct LeftOut {
-    /// Framework files "hide static" kept out ([`api_hidden`]).
+    /// Framework files the scan kept out ([`framework_rows`]).
     pub(crate) hidden: usize,
     /// Pages the scan did not queue, per parent path.
     pub(crate) parents: Vec<(String, usize)>,
@@ -831,7 +887,7 @@ fn earlier_session(e: &ShelfEndpoint, since: u64) -> bool {
 /// in and every command with its request, effect and flags. The endpoints last seen
 /// before the scan started at `since` follow in their own group, each with its last
 /// status. An endpoint with a summary is listed with it. The other hosts end the map,
-/// by name and endpoint count. `hidden` is what "hide static" kept out.
+/// by name and endpoint count. `left_out` is what the scan kept out.
 pub(crate) fn api_map_markdown(
     hosts: &ApiHosts,
     target: &str,
@@ -1440,7 +1496,7 @@ pub(crate) mod tests {
 
         /// The paths of the one site of `shelf` an API scan started at 100 reads.
         fn kept(endpoints: Vec<ShelfEndpoint>) -> Vec<String> {
-            let shelf = api_shelf(&[site(ORIGIN, endpoints)], 100, true);
+            let shelf = api_shelf(&[site(ORIGIN, endpoints)], 100);
             shelf[0]
                 .endpoints
                 .iter()
@@ -1449,38 +1505,39 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn hide_static_keeps_framework_files_out_of_the_scan_lists() {
+        fn framework_files_stay_out_of_the_scan_lists() {
             let files = vec![
                 seen_at("/_next/data/b1/portfolio/create.json", 100),
                 seen_at("/_next/static/chunks/main.js", 100),
                 seen_at("/api/me", 100),
             ];
             assert_eq!(kept(files.clone()), ["/api/me"]);
-            let all = api_shelf(&[site(ORIGIN, files.clone())], 100, false);
+            let all = page_calls(&[site(ORIGIN, files.clone())], 100);
             assert_eq!(all[0].endpoints.len(), 3);
             assert_eq!(
-                api_hidden(&[site(ORIGIN, files)], &ApiHosts::default(), ORIGIN, 100),
+                framework_rows(
+                    &[site(ORIGIN, files)],
+                    &[],
+                    &ApiHosts::default(),
+                    ORIGIN,
+                    100
+                )
+                .len(),
                 2
             );
             let page = |path: &str| ApiEndpoint {
                 last_seen: 100,
                 ..seen(ORIGIN, "GET", path)
             };
-            let seen_paths = |hide| -> Vec<String> {
-                api_seen(
-                    vec![page("/_next/data/b1/x.json"), page("/api/me")],
-                    100,
-                    hide,
-                )
-                .into_iter()
-                .map(|ep| ep.path)
-                .collect()
-            };
-            assert_eq!(seen_paths(true), ["/api/me"]);
-            assert_eq!(seen_paths(false).len(), 2);
+            let seen_paths: Vec<String> =
+                api_seen(vec![page("/_next/data/b1/x.json"), page("/api/me")], 100)
+                    .into_iter()
+                    .map(|ep| ep.path)
+                    .collect();
+            assert_eq!(seen_paths, ["/api/me"]);
         }
 
-        /// What "hide static" kept out, and nothing else.
+        /// The framework files the scan kept out, and nothing else.
         fn hidden(n: usize) -> LeftOut {
             LeftOut {
                 hidden: n,
@@ -1994,8 +2051,7 @@ pub(crate) mod tests {
                 [
                     "13 page(s) under `/article/*` were left out.",
                     "2 page(s) were left out: the page ledger was full.",
-                    "4 framework file(s) the scan saw are hidden. Turn off Hide static in the API \
-                     Map to list them in the next report.",
+                    "4 framework file(s) the scan saw are hidden.",
                     "1 endpoint(s) the scan saw on api.shop.test have no command in this map or \
                      the export. The Client shelf keeps the newest 200 of a host.",
                 ]
@@ -2026,7 +2082,7 @@ pub(crate) mod tests {
             shelf[2].endpoints.push(framework("/_next/data/b1/x.json"));
             // A host listed by name only: its files are not this map's.
             shelf[3].endpoints.push(framework("/_next/static/c.js"));
-            let read = api_shelf(&shelf, 0, true);
+            let read = api_shelf(&shelf, 0);
             let hosts = api_hosts(&read, &[], &captured, WWW);
             let titles: Vec<&str> = hosts
                 .full
@@ -2034,12 +2090,82 @@ pub(crate) mod tests {
                 .map(|host| host.site.title.as_str())
                 .collect();
             assert_eq!(titles, ["api.shop.test", "pay.partner.test"]);
-            assert_eq!(api_hidden(&shelf, &hosts, WWW, 0), 4);
+            assert_eq!(framework_rows(&shelf, &[], &hosts, WWW, 0).len(), 4);
             // The other hosts still have their sections: not an empty scan.
             let map = api_map_markdown(&hosts, WWW, 0, &Summaries::new(), &hidden(4), Lang::En);
             assert!(map.contains("## api.shop.test"), "{map}");
             assert!(map.contains("5 endpoint(s) on 2 host(s)."), "{map}");
             assert!(!map.contains("No API endpoint"), "{map}");
+        }
+
+        #[test]
+        fn the_html_holds_framework_files_behind_a_switch_that_starts_off() {
+            let shelf = [site(
+                ORIGIN,
+                vec![
+                    seen_at("/api/me", 100),
+                    seen_at("/_next/data/b1/home.json", 100),
+                    // An earlier session's framework file follows the same switch.
+                    seen_at("/_next/static/chunks/a.js", 50),
+                ],
+            )];
+            let page = |path: &str| ApiEndpoint {
+                last_seen: 100,
+                ..seen(ORIGIN, "GET", path)
+            };
+            let saw = vec![page("/api/me"), page("/_next/data/b1/home.json")];
+            let hosts = api_hosts(&api_shelf(&shelf, 100), &[], &[], ORIGIN);
+            let mut input = api_report_input(
+                ReportMeta::default(),
+                ORIGIN,
+                &api_seen(saw.clone(), 100),
+                &hosts,
+                None,
+                100,
+            );
+            // What the summary step reads holds no framework file.
+            let paths: Vec<&str> = input.endpoints.iter().map(|e| e.path.as_str()).collect();
+            assert_eq!(paths, ["/api/me"]);
+            let rows = framework_rows(&shelf, &saw, &hosts, ORIGIN, 100);
+            let marks: Vec<(&str, bool)> = rows
+                .iter()
+                .map(|row| (row.path.as_str(), row.earlier_session))
+                .collect();
+            assert_eq!(
+                marks,
+                [
+                    ("/_next/data/b1/home.json", false),
+                    ("/_next/static/chunks/a.js", true)
+                ]
+            );
+            assert!(rows.iter().all(|row| row.framework && row.shelf.is_none()));
+            input.endpoints.extend(rows);
+            input.framework_label = Lang::Ko.t("apiScan.report.frameworkFiles").to_owned();
+            let html = rever_scan_report::render(&input);
+            let switch = "<input type=\"checkbox\" id=\"show-fw\" class=\"fwbox\" \
+                          autocomplete=\"off\"><label for=\"show-fw\" class=\"fwlabel\">\
+                          프레임워크 파일 (2개)</label>";
+            assert!(html.contains(switch), "{html}");
+            assert!(html.contains("#show-fw:not(:checked) ~ section .fw { display:none; }"));
+            let block = &html[html.find("<div class=\"fw\">").expect("a framework block")..];
+            assert!(block.contains("/_next/data/b1/home.json"));
+            assert!(block.contains("Seen in an earlier session."));
+            // Counted nowhere: one endpoint, and it alone can be summarized.
+            assert!(
+                html.contains("<b>0 / 1</b><span>Endpoints summarized</span>"),
+                "{html}"
+            );
+            // The Markdown map and the export cannot switch: they leave them out.
+            let left_out = hidden(framework_rows(&shelf, &saw, &hosts, ORIGIN, 100).len());
+            let map = api_map_markdown(&hosts, ORIGIN, 100, &Summaries::new(), &left_out, Lang::En);
+            assert!(!map.contains("/_next/"), "{map}");
+            assert!(
+                map.contains("2 framework file(s) the scan saw are hidden."),
+                "{map}"
+            );
+            let bundle = api_bundle(&hosts.full[0].site, &[], "rever test", &Record::new());
+            let text = serde_json::to_string(&bundle).expect("a bundle serializes");
+            assert!(!text.contains("_next"), "{text}");
         }
 
         #[test]
@@ -2086,12 +2212,12 @@ pub(crate) mod tests {
             ];
             let kept_paths = &paths[2..];
             let files: Vec<ShelfEndpoint> = paths.iter().map(|path| seen_at(path, 100)).collect();
-            let shelf = api_shelf(&[site(ORIGIN, files.clone())], 100, true);
+            let shelf = api_shelf(&[site(ORIGIN, files.clone())], 100);
             let page = |path: &str| ApiEndpoint {
                 last_seen: 100,
                 ..seen(ORIGIN, "GET", path)
             };
-            let seen = api_seen(paths.iter().map(|path| page(path)).collect(), 100, true);
+            let seen = api_seen(paths.iter().map(|path| page(path)).collect(), 100);
             assert_eq!(
                 seen.iter().map(|ep| ep.path.as_str()).collect::<Vec<_>>(),
                 kept_paths
@@ -2123,7 +2249,14 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(exported, kept_paths);
             assert_eq!(
-                api_hidden(&[site(ORIGIN, files)], &ApiHosts::default(), ORIGIN, 100),
+                framework_rows(
+                    &[site(ORIGIN, files)],
+                    &[],
+                    &ApiHosts::default(),
+                    ORIGIN,
+                    100
+                )
+                .len(),
                 2
             );
         }
@@ -2140,10 +2273,7 @@ pub(crate) mod tests {
                 Lang::En,
             );
             assert!(
-                map.contains(
-                    "2 framework file(s) the scan saw are hidden. Turn off Hide static in the \
-                     API Map to list them in the next report."
-                ),
+                map.contains("2 framework file(s) the scan saw are hidden."),
                 "{map}"
             );
             let none = api_map_markdown(
@@ -2238,7 +2368,7 @@ pub(crate) mod tests {
                 last_seen: 50,
                 ..seen(ORIGIN, "GET", "/api/me")
             };
-            let paths: Vec<String> = api_seen(vec![before, page], 100, true)
+            let paths: Vec<String> = api_seen(vec![before, page], 100)
                 .into_iter()
                 .map(|ep| ep.path)
                 .collect();

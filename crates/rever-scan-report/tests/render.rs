@@ -59,6 +59,7 @@ fn row(method: &str, path: &str) -> EndpointRow {
         )),
         summary: None,
         earlier_session: false,
+        framework: false,
     }
 }
 
