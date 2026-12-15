@@ -1840,6 +1840,7 @@ impl Browser {
         }
 
         if let Some(dir) = ui_shot {
+            let shot_window = window.window_handle();
             cx.spawn(async move |this, cx| {
                 let _ = std::fs::create_dir_all(&dir);
                 // A cloned executor, so waiting does not borrow `cx` across the
@@ -1984,6 +1985,70 @@ impl Browser {
                     });
                     settle(800).await;
                     report_shot(&dir, &format!("tab-strip-{suffix}.png"));
+                }
+                // The strip while an agent drives the shown tab: a long title, the
+                // working dot and the close button, at three window widths, with the
+                // other tabs of the space and alone.
+                let mut back = None;
+                let size = cx
+                    .update_window(shot_window, |_, window, _| window.viewport_size())
+                    .ok();
+                let _ = this.update(cx, |this, cx| {
+                    let now = Instant::now();
+                    this.agent_busy = true;
+                    this.turn_started = Some(now);
+                    let active = this.active;
+                    back = Some(this.tabs[active].title.clone());
+                    this.tabs[active].agent_acted = Some(now);
+                    this.tabs[active].title =
+                        "[게임] 나른한 오후 버그를 피해 달아나는 개발자의 하루".into();
+                    cx.notify();
+                });
+                let alone_space = SpaceId(u32::MAX);
+                for (tabs, mode, suffix) in [
+                    ("many", ThemeMode::Light, "light"),
+                    ("many", ThemeMode::Dark, "dark"),
+                    ("one", ThemeMode::Light, "light"),
+                ] {
+                    let _ = this.update(cx, |this, cx| {
+                        this.theme_mode = mode;
+                        this.rebuild_views(cx);
+                        if tabs == "one" {
+                            let (space, active) = (this.space, this.active);
+                            for (index, tab) in this.tabs.iter_mut().enumerate() {
+                                if tab.space == space && index != active {
+                                    tab.space = alone_space;
+                                }
+                            }
+                        }
+                    });
+                    for width in [1600.0, 1000.0, 640.0] {
+                        let _ = cx.update_window(shot_window, |_, window, _| {
+                            window.resize(gpui::size(gpui::px(width), gpui::px(820.0)))
+                        });
+                        settle(700).await;
+                        report_shot(
+                            &dir,
+                            &format!("tab-strip-agent-{tabs}-{width}-{suffix}.png"),
+                        );
+                    }
+                }
+                let _ = this.update(cx, |this, cx| {
+                    let space = this.space;
+                    for tab in this.tabs.iter_mut().filter(|tab| tab.space == alone_space) {
+                        tab.space = space;
+                    }
+                    this.agent_busy = false;
+                    this.turn_started = None;
+                    let active = this.active;
+                    this.tabs[active].agent_acted = None;
+                    if let Some(title) = back.take() {
+                        this.tabs[active].title = title;
+                    }
+                    cx.notify();
+                });
+                if let Some(size) = size {
+                    let _ = cx.update_window(shot_window, |_, window, _| window.resize(size));
                 }
                 // The API Map "정적 숨기기" toggle: seed live XHR traffic (real
                 // endpoints plus _next/data/*.json noise), then show it off and on.
