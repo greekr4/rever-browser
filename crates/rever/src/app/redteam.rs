@@ -601,7 +601,7 @@ impl Browser {
             if let Some(outcome) = self.scan_summary.outcome(scan.since_ms) {
                 crate::scan_summary::apply(&mut input, &outcome);
             }
-            let tables = self.api_param_tables(&hosts);
+            let tables = self.api_param_tables(scan, &hosts);
             crate::scan_params::attach(&mut input.endpoints, &hosts, &tables);
             // After the summaries: a framework file never gets one.
             input
@@ -877,7 +877,7 @@ impl Browser {
                         &self.api_left_out(&scan, &hosts, cx),
                         self.lang,
                     );
-                    let tables = self.api_param_tables(&hosts);
+                    let tables = self.api_param_tables(&scan, &hosts);
                     Ok(map + &crate::scan_params::markdown(&hosts, &tables, self.lang))
                 }
             };
@@ -1260,7 +1260,11 @@ impl Browser {
     /// The parameter tables of the endpoints of `hosts`, read from the capture: the
     /// newest calls of each section's host are copied out first, so the network tap
     /// does not wait on the traffic lock while the tables are built.
-    fn api_param_tables(&self, hosts: &crate::scan_report::ApiHosts) -> crate::scan_params::Tables {
+    fn api_param_tables(
+        &self,
+        scan: &crate::scan::ScanRun,
+        hosts: &crate::scan_report::ApiHosts,
+    ) -> crate::scan_params::Tables {
         let captured: Vec<rever_core::traffic::StoredRequest> = {
             let store = self
                 .stores
@@ -1282,6 +1286,16 @@ impl Browser {
                             ..ListFilter::default()
                         })
                         .into_iter()
+                        // Only the calls of the scan's pages: never the user's other
+                        // tabs or another local project on the same host.
+                        .filter(|row| {
+                            crate::scan_report::site_call(
+                                row,
+                                scan.target(),
+                                scan.since_ms,
+                                &scan.page_tabs,
+                            )
+                        })
                         .cloned()
                         .collect::<Vec<_>>()
                 })

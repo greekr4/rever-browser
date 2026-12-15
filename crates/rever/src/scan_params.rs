@@ -1159,6 +1159,105 @@ mod tests {
     }
 
     #[test]
+    fn a_local_scan_tables_hold_nothing_of_another_project_or_tab() {
+        use crate::scan_report::{SiteCalls, api_hosts, api_report_input, api_shelf, site_call};
+        use std::collections::HashSet;
+        const LOCAL: &str = "http://127.0.0.1:8765/";
+        let mut items = structure("POST", "/api/items");
+        items.last_seen = 200;
+        let mut save = structure("POST", "/api/save");
+        save.last_seen = 200;
+        let shelf = vec![
+            site("http://127.0.0.1:8766", vec![items]),
+            site("http://localhost:3000", vec![save]),
+        ];
+        let at = |mut row: StoredRequest, tab: u64, referer: &str| {
+            row.tab_id = Some(tab);
+            row.started_at = 200;
+            row.request_headers
+                .get_or_insert_with(Default::default)
+                .insert("Referer".to_owned(), referer.to_owned());
+            row
+        };
+        let captured = vec![
+            at(
+                call(
+                    "POST",
+                    "http://127.0.0.1:8766/api/items",
+                    Some(r#"{"qty":2}"#),
+                    200,
+                    "{}",
+                ),
+                7,
+                LOCAL,
+            ),
+            // The user's own tab on another local project.
+            at(
+                call(
+                    "POST",
+                    "http://localhost:3000/api/save",
+                    Some(r#"{"heading":"their-made-up-title","draft":true}"#),
+                    200,
+                    r#"{"saved":true}"#,
+                ),
+                9,
+                "http://localhost:3000/",
+            ),
+            // The same tab calling the scan's API port.
+            at(
+                call(
+                    "POST",
+                    "http://127.0.0.1:8766/api/items",
+                    Some(r#"{"stray":"from-the-other-tab"}"#),
+                    200,
+                    "{}",
+                ),
+                9,
+                "http://localhost:3000/",
+            ),
+        ];
+        let tabs = HashSet::from([7]);
+        let mut calls = SiteCalls::default();
+        calls.read(&captured, LOCAL, 100, &tabs);
+        let hosts = api_hosts(&api_shelf(&shelf, 100), &[], &calls, LOCAL);
+        // What the app hands the tables: the scan's own calls only.
+        let rows: Vec<StoredRequest> = captured
+            .iter()
+            .filter(|row| site_call(row, LOCAL, 100, &tabs))
+            .cloned()
+            .collect();
+        let tables = endpoint_tables(&hosts, &rows, Lang::En);
+        let markdown = markdown(&hosts, &tables, Lang::En);
+        let mut input = api_report_input(
+            rever_scan_report::ReportMeta::default(),
+            LOCAL,
+            &[],
+            &hosts,
+            None,
+            100,
+        );
+        attach(&mut input.endpoints, &hosts, &tables);
+        let html = rever_scan_report::render(&input);
+        assert!(markdown.contains("`qty`"), "{markdown}");
+        for other in [
+            "3000",
+            "/api/save",
+            "heading",
+            "their-made-up-title",
+            "draft",
+            "saved",
+            "stray",
+            "from-the-other-tab",
+        ] {
+            assert!(
+                !markdown.contains(other),
+                "{other} in the Markdown: {markdown}"
+            );
+            assert!(!html.contains(other), "{other} in the HTML");
+        }
+    }
+
+    #[test]
     fn a_framework_row_gets_no_table() {
         let save = structure("POST", "/api/save");
         let hosts = hosts(vec![save.clone()]);

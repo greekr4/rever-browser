@@ -3168,7 +3168,7 @@ pub(crate) mod tests {
                 seen(ORIGIN, "OPTIONS", "/api/save"),
                 seen(ORIGIN, "OPTIONS", "/api/lone"),
             ];
-            let hosts = api_hosts(&api_shelf(&shelf, 100), &[], &[], ORIGIN);
+            let hosts = api_hosts(&api_shelf(&shelf, 100), &[], &SiteCalls::default(), ORIGIN);
             let mut input = api_report_input(
                 ReportMeta::default(),
                 ORIGIN,
