@@ -987,6 +987,11 @@ pub struct ScanRun {
     /// The API endpoints the pages called while the scan ran. It outlives the
     /// capture's ring, so endpoints of the first pages stay in the HTML report.
     pub endpoints: rever_ui_apimap::api_map_panel::EndpointMap,
+    /// What the pages of the target's site called, read while the scan ran: an API
+    /// scan's report holds only these hosts, and never the user's other browsing.
+    pub site_calls: crate::scan_report::SiteCalls,
+    /// The capture's ids of the scan's tabs, kept after the tabs close.
+    pub page_tabs: std::collections::HashSet<u64>,
     /// Epoch milliseconds the API scan started at: a page call recorded before it may
     /// be a Red Team sweep's (`scan_report::api_shelf`). 0 for a Red Team scan.
     pub since_ms: u64,
@@ -1140,6 +1145,8 @@ impl ScanRun {
             html: String::new(),
             // Every endpoint the scan saw stays until its report and export are written.
             endpoints: rever_ui_apimap::api_map_panel::EndpointMap::uncapped(),
+            site_calls: crate::scan_report::SiteCalls::default(),
+            page_tabs: std::collections::HashSet::new(),
             since_ms: 0,
             log: Vec::new(),
             activity: ActivityLog::default(),
@@ -1262,6 +1269,21 @@ impl ScanRun {
         self.purpose == ScanPurpose::ApiScan && holds_write_fence(&self.target)
     }
 
+    /// What an API scan reports of its map: what the pages called
+    /// ([`crate::scan_report::scope_seen`]) without sweeps and framework files.
+    pub fn api_seen(&self) -> Vec<rever_ui_apimap::api_map_panel::ApiEndpoint> {
+        crate::scan_report::scope_seen(
+            crate::scan_report::api_seen(self.endpoints.sorted(), self.since_ms),
+            &self.site_calls,
+            &self.target,
+        )
+    }
+
+    /// The scan's map as [`Self::api_seen`] scopes it, framework files included.
+    pub fn api_seen_all(&self) -> Vec<rever_ui_apimap::api_map_panel::ApiEndpoint> {
+        crate::scan_report::scope_seen(self.endpoints.sorted(), &self.site_calls, &self.target)
+    }
+
     /// The API endpoints of the target's site the scan saw so far.
     pub fn site_endpoints(&self) -> usize {
         let site = rever_analysis::endpoints::site_of(&rever_core::address::normalize_address(
@@ -1269,7 +1291,7 @@ impl ScanRun {
         ));
         let mut seen = self.endpoints.sorted();
         if self.purpose == ScanPurpose::ApiScan {
-            seen = crate::scan_report::api_seen(seen, self.since_ms);
+            seen = self.api_seen();
         }
         seen.iter()
             .filter(|ep| site.is_some() && rever_analysis::endpoints::site_of(&ep.origin) == site)
