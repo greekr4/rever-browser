@@ -2587,6 +2587,93 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn a_local_scan_summarizes_only_its_origin_and_the_api_port_it_called() {
+            const LOCAL: &str = "http://127.0.0.1:8765/";
+            let at = |method: &str, path: &str, when: u64| ShelfEndpoint {
+                last_seen: when,
+                ..structure(method, path)
+            };
+            let shelf = vec![
+                site(
+                    "http://127.0.0.1:8765",
+                    vec![at("GET", "/api/page", 200), at("GET", "/api/old", 50)],
+                ),
+                site("http://127.0.0.1:8766", vec![at("GET", "/api/items", 200)]),
+                // Earlier sessions: another local project, another local test site and a
+                // public host.
+                site("http://localhost:3000", vec![at("POST", "/api/save", 50)]),
+                site("http://127.0.0.1:8120", vec![at("GET", "/api/x", 50)]),
+                site("https://feed.public.test", vec![at("GET", "/v1/feed", 50)]),
+            ];
+            let captured = [
+                tab_call("p1", "GET", "http://127.0.0.1:8765/api/page", PAGE_TAB, &[]),
+                tab_call(
+                    "p2",
+                    "GET",
+                    "http://127.0.0.1:8766/api/items",
+                    PAGE_TAB,
+                    &[],
+                ),
+            ];
+            let mut calls = SiteCalls::default();
+            calls.read(&captured, LOCAL, 100, &HashSet::from([PAGE_TAB]));
+            let all = vec![
+                seen("http://127.0.0.1:8765", "GET", "/api/page"),
+                seen("http://127.0.0.1:8766", "GET", "/api/items"),
+            ];
+            let seen = scope_seen(api_seen(all, 100), &calls, LOCAL);
+            let hosts = api_hosts(&api_shelf(&shelf, 100), &seen, &calls, LOCAL);
+            let input = api_report_input(ReportMeta::default(), LOCAL, &seen, &hosts, None, 100);
+            let items = crate::scan_summary::items(&input.endpoints, &[]);
+            assert_eq!(
+                crate::scan_summary::start_line(&items),
+                "Summarizing 3 endpoint(s). 2 were seen in this scan and 1 in an earlier session"
+            );
+            let mut origins: Vec<&str> = input
+                .endpoints
+                .iter()
+                .map(|row| row.host.as_str())
+                .collect();
+            origins.sort_unstable();
+            origins.dedup();
+            assert_eq!(origins, ["127.0.0.1:8765", "127.0.0.1:8766"]);
+            assert!(hosts.others.is_empty(), "{:?}", hosts.others);
+            let map = api_map_markdown(
+                &hosts,
+                LOCAL,
+                100,
+                &Summaries::default(),
+                &LeftOut::default(),
+                Lang::En,
+            );
+            let html = rever_scan_report::render(&input);
+            for text in [map.as_str(), html.as_str()] {
+                for other in ["3000", "8120", "feed.public.test"] {
+                    assert!(!text.contains(other), "{other}: {text}");
+                }
+            }
+            let bundles: Vec<String> = hosts
+                .full
+                .iter()
+                .map(|host| {
+                    serde_json::to_string(&api_bundle(
+                        &host.site,
+                        &captured,
+                        "rever test",
+                        &Record::new(),
+                    ))
+                    .expect("a bundle serializes")
+                })
+                .collect();
+            assert_eq!(bundles.len(), 2);
+            assert!(
+                bundles
+                    .iter()
+                    .all(|text| !text.contains("/api/save") && !text.contains("/v1/feed"))
+            );
+        }
+
+        #[test]
         fn a_host_of_the_site_the_pages_never_called_is_out() {
             let shelf = vec![
                 site(
