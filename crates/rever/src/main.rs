@@ -38,6 +38,7 @@ mod setup_host;
 mod shell;
 mod shot;
 mod storage_host;
+mod summary_store;
 mod workflow_agents;
 
 use std::ffi::OsString;

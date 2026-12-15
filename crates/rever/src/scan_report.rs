@@ -2796,7 +2796,7 @@ pub(crate) mod tests {
             let input = api_report_input(ReportMeta::default(), LOCAL, &seen, &hosts, None, 100);
             let items = crate::scan_summary::items(&input.endpoints, &[]);
             assert_eq!(
-                crate::scan_summary::start_line(&items),
+                crate::scan_summary::start_line(&items, 0),
                 "Summarizing 3 endpoint(s). 2 were seen in this scan and 1 in an earlier session"
             );
             let mut origins: Vec<&str> = input

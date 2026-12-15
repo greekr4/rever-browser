@@ -106,11 +106,12 @@ pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Ite
 }
 
 /// The log line that starts the step. It names how many endpoints are of this scan,
-/// the count its closing line gives, and how many are of an earlier session.
-pub(crate) fn start_line(items: &[Item]) -> String {
+/// the count its closing line gives, how many are of an earlier session and how many
+/// `reused` summaries an earlier scan left ([`crate::summary_store`]).
+pub(crate) fn start_line(items: &[Item], reused: usize) -> String {
     let earlier = items.iter().filter(|item| item.earlier).count();
     let now = items.len() - earlier;
-    if earlier == 0 {
+    let mut line = if earlier == 0 {
         format!("Summarizing {now} endpoint(s) seen in this scan")
     } else {
         format!(
@@ -118,7 +119,13 @@ pub(crate) fn start_line(items: &[Item]) -> String {
              earlier session",
             items.len()
         )
+    };
+    if reused > 0 {
+        line.push_str(&format!(
+            ". {reused} summaries are reused from earlier scans"
+        ));
     }
+    line
 }
 
 /// `POST /api/cart/{id0} | path: id0 | json body: qty | effect: write | status: 200 |
@@ -263,6 +270,8 @@ pub(crate) struct Outcome {
     pub(crate) failed: Option<String>,
     /// The model's name for the report's header.
     pub(crate) model: Option<String>,
+    /// Summaries in [`Self::summaries`] an earlier scan made, not sent to the model.
+    pub(crate) reused: usize,
 }
 
 impl Outcome {
@@ -270,7 +279,7 @@ impl Outcome {
     pub(crate) fn log_line(&self) -> String {
         let mut line = format!(
             "Summarized {} of {} endpoint(s) in {} call(s) and {} tokens",
-            self.summaries.len(),
+            self.summaries.len().saturating_sub(self.reused),
             self.asked,
             self.calls,
             thousands(self.tokens)
@@ -394,6 +403,12 @@ Use only what its line shows. Do not run any tool. Answer with only a JSON array
 one object per endpoint, in this form:
 [{\"id\": 1, \"purpose\": \"...\", \"detail\": \"...\"}]
 ";
+
+/// The version of the prompts, both languages: a stored summary of another version
+/// is not used again ([`crate::summary_store`]).
+pub(crate) fn prompt_version() -> String {
+    crate::summary_store::hash(&(prompt(&[], Lang::En) + &prompt(&[], Lang::Ko)))
+}
 
 /// The prompt of one call, asking for the sentences in `lang`.
 pub(crate) fn prompt(batch: &[Item], lang: Lang) -> String {
@@ -570,6 +585,11 @@ pub(crate) struct Job {
     pub(crate) limit: Option<Duration>,
     /// The language the summaries are written in: the app's.
     pub(crate) lang: Lang,
+    /// Where summaries are kept between scans: the app's data folder in a scan, none
+    /// in a test that does not set one.
+    pub(crate) store: Option<crate::summary_store::Store>,
+    /// The summaries of the scan's endpoints an earlier scan made ([`Self::reuse`]).
+    reused: Summaries,
 }
 
 impl Default for Job {
@@ -584,6 +604,8 @@ impl Default for Job {
             limits: NO_LIMIT,
             limit: NO_LIMIT.time.map(|time| time + GRACE),
             lang: Lang::En,
+            store: None,
+            reused: Summaries::new(),
         }
     }
 }
@@ -602,19 +624,32 @@ impl Job {
         self.stopped == Some(scan)
     }
 
-    /// Run the step for the scan that started at `scan`. A stopped scan's step ends at
-    /// once without the model. `wake` is called when the step ends, and at [`Self::limit`],
-    /// where a step still running is ended with what it has.
+    /// Split `items` into those to summarize and the summaries [`Self::store`] has for
+    /// the others in [`Self::lang`]. Without a store every item is left to summarize.
+    pub(crate) fn reuse(&self, items: Vec<Item>) -> (Vec<Item>, Summaries) {
+        match &self.store {
+            Some(store) => store.reuse(items, self.lang, &prompt_version()),
+            None => (items, Summaries::new()),
+        }
+    }
+
+    /// Run the step for the scan that started at `scan`, with the summaries `reused`
+    /// from an earlier scan ([`Self::reuse`]) for the endpoints not in `items`. The
+    /// outcome holds both. A stopped scan's step ends at once without the model. `wake`
+    /// is called when the step ends, and at [`Self::limit`], where a step still running
+    /// is ended with what it has.
     pub(crate) fn start(
         &mut self,
         scan: u64,
         label: Option<String>,
         items: Vec<Item>,
+        reused: Summaries,
         mut model: impl Model + Send + 'static,
         wake: impl Fn() + Send + Sync + 'static,
     ) {
         self.scan = Some(scan);
         self.model = label;
+        self.reused = reused;
         self.stop = Arc::default();
         let first = Outcome {
             asked: items.len(),
@@ -633,7 +668,7 @@ impl Job {
             self.progress.clone(),
             self.result.clone(),
         );
-        let (limits, lang) = (self.limits, self.lang);
+        let (limits, lang, store) = (self.limits, self.lang, self.store.clone());
         if let Some(limit) = self.limit {
             let watchdog = wake.clone();
             std::thread::spawn(move || {
@@ -659,6 +694,17 @@ impl Job {
                 failed: Some("the summary step stopped on an internal error".to_owned()),
                 ..Outcome::default()
             });
+            // Only the summaries of the calls that answered whole. A store that cannot
+            // be written is skipped: the report does not need it.
+            if let Some(store) = store {
+                let _ = store.save(
+                    &items,
+                    &outcome.summaries,
+                    lang,
+                    &prompt_version(),
+                    crate::app::now_ms(),
+                );
+            }
             lock(&result).get_or_insert(outcome);
             wake();
         });
@@ -678,9 +724,11 @@ impl Job {
         if !self.started(scan) {
             return None;
         }
-        let outcome = lock(&self.result).clone()?;
+        let mut outcome = lock(&self.result).clone()?;
+        outcome.summaries.extend(self.reused.clone());
         Some(Outcome {
             model: self.model.clone(),
+            reused: self.reused.len(),
             ..outcome
         })
     }
@@ -838,13 +886,145 @@ mod tests {
             row("POST", "/api/cart", false),
         ];
         assert_eq!(
-            start_line(&items(&rows, &[])),
+            start_line(&items(&rows, &[]), 0),
             "Summarizing 3 endpoint(s). 2 were seen in this scan and 1 in an earlier session"
         );
         assert_eq!(
-            start_line(&items(&rows[1..], &[])),
+            start_line(&items(&rows[1..], &[]), 0),
             "Summarizing 2 endpoint(s) seen in this scan"
         );
+    }
+
+    #[test]
+    fn the_start_line_says_how_many_summaries_are_reused() {
+        let rows = [row("GET", "/api/cart", false)];
+        assert_eq!(
+            start_line(&items(&rows, &[]), 348),
+            "Summarizing 1 endpoint(s) seen in this scan. 348 summaries are reused from \
+             earlier scans"
+        );
+        assert_eq!(
+            start_line(&[], 2),
+            "Summarizing 0 endpoint(s) seen in this scan. 2 summaries are reused from earlier \
+             scans"
+        );
+    }
+
+    /// A job over the store in `dir`, run to its end with `model` on the items of
+    /// `rows`: its outcome and the prompts the model got.
+    fn stored_run(
+        dir: &std::path::Path,
+        rows: &[EndpointRow],
+        answer: impl FnMut(&str) -> Result<String, String> + Send + 'static,
+    ) -> (Outcome, Vec<String>) {
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let mut job = Job {
+            store: Some(crate::summary_store::Store::new(dir)),
+            ..Job::default()
+        };
+        let (left, reused) = job.reuse(items(rows, &[]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let seen = prompts.clone();
+        let mut answer = answer;
+        let model = fake(move |prompt: &str| {
+            seen.lock().unwrap().push(prompt.to_owned());
+            answer(prompt)
+        });
+        let nothing = left.is_empty();
+        job.start(7, None, left, reused, model, move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        if !nothing {
+            rx.recv_timeout(Duration::from_secs(10)).expect("a wake");
+        }
+        let outcome = job.outcome(7).expect("an outcome");
+        let prompts = prompts.lock().unwrap().clone();
+        (outcome, prompts)
+    }
+
+    fn store_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rever-summary-job-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_second_scan_of_the_same_rows_asks_the_model_nothing() {
+        let dir = store_dir("second");
+        let rows = [
+            row("GET", "/api/cart", false),
+            row("POST", "/api/cart", true),
+        ];
+        let (first, prompts) = stored_run(&dir, &rows, answer_all);
+        assert_eq!(
+            (prompts.len(), first.summaries.len(), first.reused),
+            (1, 2, 0)
+        );
+        let (second, prompts) = stored_run(&dir, &rows, |_| panic!("the model was asked"));
+        assert!(prompts.is_empty());
+        assert_eq!(second.summaries, first.summaries);
+        assert_eq!((second.asked, second.calls, second.reused), (0, 0, 2));
+        let mut input = report(rows.to_vec());
+        apply(&mut input, &second);
+        assert!(input.endpoints.iter().all(|row| row.summary.is_some()));
+        assert_eq!(input.summary_missing, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_changed_row_is_summarized_again_and_the_others_are_reused() {
+        let dir = store_dir("changed");
+        let rows = [row("GET", "/api/cart", false), row("GET", "/api/me", false)];
+        stored_run(&dir, &rows, answer_all);
+        let mut changed = rows.clone();
+        changed[1].statuses = vec![200, 404];
+        let (outcome, prompts) = stored_run(&dir, &changed, answer_all);
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("GET /api/me"), "{}", prompts[0]);
+        assert!(!prompts[0].contains("GET /api/cart"), "{}", prompts[0]);
+        assert_eq!(
+            (outcome.asked, outcome.reused, outcome.summaries.len()),
+            (1, 1, 2)
+        );
+        assert!(
+            outcome
+                .log_line()
+                .starts_with("Summarized 1 of 1 endpoint(s)"),
+            "{}",
+            outcome.log_line()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_step_stores_only_the_summaries_that_came_back() {
+        let dir = store_dir("failed");
+        let rows: Vec<EndpointRow> = (0..BATCH + 1)
+            .map(|at| row("GET", &format!("/api/n{at}"), false))
+            .collect();
+        let mut calls = 0;
+        let (outcome, _) = stored_run(&dir, &rows, move |prompt| {
+            calls += 1;
+            if calls == 1 {
+                answer_all(prompt)
+            } else {
+                Err("made-up failure".to_owned())
+            }
+        });
+        assert_eq!(outcome.summaries.len(), BATCH);
+        let (again, prompts) = stored_run(&dir, &rows, answer_all);
+        assert_eq!((again.reused, again.asked, prompts.len()), (BATCH, 1, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_job_without_a_store_reuses_nothing() {
+        let rows = [row("GET", "/api/cart", false)];
+        let (left, reused) = Job::default().reuse(items(&rows, &[]));
+        assert_eq!((left.len(), reused.len()), (1, 0));
     }
 
     #[test]
@@ -1366,9 +1546,16 @@ mod tests {
         let tx = Mutex::new(tx);
         let mut job = Job::default();
         assert!(!job.started(7));
-        job.start(7, None, items(&rows, &[]), fake(answer_all), move || {
-            let _ = tx.lock().unwrap().send(());
-        });
+        job.start(
+            7,
+            None,
+            items(&rows, &[]),
+            Summaries::new(),
+            fake(answer_all),
+            move || {
+                let _ = tx.lock().unwrap().send(());
+            },
+        );
         assert!(job.started(7) && !job.started(8));
         rx.recv_timeout(Duration::from_secs(10)).expect("a wake");
         let outcome = job.outcome(7).expect("an outcome");
@@ -1379,7 +1566,14 @@ mod tests {
     #[test]
     fn a_job_with_nothing_to_summarize_ends_at_once() {
         let mut job = Job::default();
-        job.start(7, None, Vec::new(), fake(answer_all), || ());
+        job.start(
+            7,
+            None,
+            Vec::new(),
+            Summaries::new(),
+            fake(answer_all),
+            || (),
+        );
         assert_eq!(job.outcome(7).map(|o| o.calls), Some(0));
     }
 
@@ -1393,6 +1587,7 @@ mod tests {
             7,
             Some("made-up-model".to_owned()),
             items(&rows, &[]),
+            Summaries::new(),
             fake(|_| panic!("made-up model bug")),
             move || {
                 let _ = tx.lock().unwrap().send(());
@@ -1531,7 +1726,7 @@ mod tests {
             entered,
             left,
         };
-        job.start(7, None, items(&rows, &[]), model, || ());
+        job.start(7, None, items(&rows, &[]), Summaries::new(), model, || ());
         entered_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the second call");
@@ -1547,6 +1742,7 @@ mod tests {
             7,
             Some("made-up-model".to_owned()),
             items(&rows, &[]),
+            Summaries::new(),
             fake(|_| panic!("the model was called")),
             || (),
         );
