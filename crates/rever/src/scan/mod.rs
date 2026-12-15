@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use rever_agent::claude_cli_protocol::Usage;
 use rever_chat_core::acp_permission::{RequestPermissionOutcome, RequestPermissionResponse};
+use rever_core::traffic::StoredRequest;
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
 use rever_tool_profile::risky_tools::own_cli_calls;
@@ -34,6 +35,7 @@ mod endpoints;
 #[cfg(test)]
 mod lab;
 mod log;
+mod novelty;
 mod probes;
 mod prompts;
 mod run_log;
@@ -961,8 +963,15 @@ pub struct ScanRun {
     repeat_shapes: std::collections::BTreeMap<String, usize>,
     /// The shapes a tab was given a page of: their next pages wait behind new shapes.
     visited_shapes: std::collections::HashSet<String>,
-    /// New endpoints each page's tab called, by page URL.
+    /// Calls new to the scan ([`novelty::novelty_key`]) each page sent, by page URL.
     found: std::collections::HashMap<String, u32>,
+    /// The novelty keys of the calls the scan saw.
+    novel: std::collections::HashSet<String>,
+    /// The request ids [`Self::call_answered`] took.
+    checked: std::collections::HashSet<String>,
+    /// Pages whose worker ended, sampled at the next reap so a call that was
+    /// answered after it still counts, and whether the page was explored.
+    pending_samples: Vec<(String, bool)>,
     /// The page each scan tab was last given.
     on_tab: std::collections::HashMap<usize, String>,
     /// Pages left out because the ledger held [`PAGE_CAP`] pages.
@@ -1083,6 +1092,9 @@ impl ScanRun {
             repeat_shapes: Default::default(),
             visited_shapes: Default::default(),
             found: Default::default(),
+            novel: Default::default(),
+            checked: Default::default(),
+            pending_samples: Vec::new(),
             on_tab: Default::default(),
             ledger_left_out: 0,
             uncounted_noted: false,
@@ -1512,22 +1524,70 @@ impl ScanRun {
         }
     }
 
-    /// The scan tab `tab` called an endpoint the scan did not have: it counts for
-    /// the page the tab loads or holds.
-    pub fn endpoint_found(&mut self, tab: usize) {
-        if let Some(url) = self.loading.get(&tab).or_else(|| self.on_tab.get(&tab)) {
-            *self.found.entry(url.clone()).or_default() += 1;
+    /// A call the capture holds, sent by the scan tab `tab` when it is one. An
+    /// answered XHR or fetch of the target's site that is new to the scan
+    /// ([`novelty::novelty_key`]) counts for the scan page its Referer names, else
+    /// for the page of `tab`.
+    pub fn call_answered(&mut self, tab: Option<usize>, request: &StoredRequest) {
+        if !self.explore
+            || request.completed_at.is_none()
+            || request.started_at < self.since_ms
+            || !matches!(request.resource_type.as_str(), "XHR" | "Fetch")
+            || !self.checked.insert(request.request_id.clone())
+        {
+            return;
         }
+        // A bare origin Referer (a cross origin call) does not name the page.
+        let referer = request
+            .request_headers
+            .iter()
+            .flatten()
+            .find(|(name, _)| name.eq_ignore_ascii_case("referer"))
+            .map(|(_, value)| value.as_str())
+            .filter(|referer| url::Url::parse(referer).is_ok_and(|url| url.path() != "/"))
+            .and_then(shape_of);
+        let page = referer
+            .and_then(|key| {
+                self.opened
+                    .iter()
+                    .find(|page| shape_of(page) == Some(key.clone()))
+            })
+            .or_else(|| {
+                tab.and_then(|tab| self.loading.get(&tab).or_else(|| self.on_tab.get(&tab)))
+            })
+            .cloned();
+        let Some(key) = novelty::novelty_key(
+            &self.target,
+            page.as_deref(),
+            &request.method,
+            &request.url,
+            request.request_post_data.as_deref(),
+            request.response_body.as_deref(),
+        ) else {
+            return;
+        };
+        if self.novel.insert(key)
+            && let Some(page) = page
+        {
+            *self.found.entry(page).or_default() += 1;
+        }
+    }
+
+    /// The group whose pages [`SHAPE_REPEATS`] counts together: today the page's
+    /// shape ([`parent_shape`]).
+    fn repeat_group(url: &str) -> Option<String> {
+        parent_shape(url)
     }
 
     /// The page `url` was explored and its tab called `found` new endpoints. After
     /// the first page of its shape, [`SHAPE_REPEATS`] pages in a row that found none
     /// leave the rest of the shape out.
     fn sample(&mut self, url: &str, found: u32) {
-        let Some(shape) = parent_shape(url) else {
+        let Some(shape) = Self::repeat_group(url) else {
             return;
         };
         let run = self.shapes.entry(shape.clone()).or_default();
+        // A closed shape stays closed: a page of it still running cannot reopen it.
         if run.closed {
             return;
         }
@@ -1560,11 +1620,15 @@ impl ScanRun {
             .queue
             .iter()
             .filter(|job| {
-                job.attempts == 0 && waiting(job) && parent_shape(&job.url).as_ref() == Some(&shape)
+                job.attempts == 0
+                    && waiting(job)
+                    && Self::repeat_group(&job.url).as_ref() == Some(&shape)
             })
             .map(|job| job.url.clone())
             .collect();
         self.queue.retain(|job| !out.contains(&job.url));
+        // A typed page count still gets its pages: the frontier may queue others.
+        self.explore_queued = self.explore_queued.saturating_sub(out.len());
         for url in out {
             self.mark_tile(&url, TabStatus::Skipped, 0);
             self.leave_out_repeat(shape.clone(), &url);
@@ -1573,7 +1637,7 @@ impl ScanRun {
 
     /// Whether `url` belongs to a shape that had its repeats: then it is left out.
     fn repeat_shape(&mut self, url: &str) -> bool {
-        let Some(shape) = parent_shape(url) else {
+        let Some(shape) = Self::repeat_group(url) else {
             return false;
         };
         if !self.shapes.get(&shape).is_some_and(|run| run.closed) {
@@ -2716,6 +2780,13 @@ impl ScanRun {
     /// Take out the workers that ended. One the model's API cut off before it could
     /// look at its page gets another worker, and the pool then runs narrower.
     fn reap_pool(&mut self) {
+        // The pages that ended at the last reap: their late calls are in by now.
+        for (url, explored) in std::mem::take(&mut self.pending_samples) {
+            let found = self.found.remove(&url).unwrap_or(0);
+            if explored {
+                self.sample(&url, found);
+            }
+        }
         let mut keep = Vec::new();
         for mut turn in std::mem::take(&mut self.pool) {
             if !turn.done {
@@ -2826,10 +2897,8 @@ impl ScanRun {
                 }
                 // A page that gets another worker keeps what its tab found so far.
                 if self.explore && again.is_none() {
-                    let found = self.found.remove(url).unwrap_or(0);
-                    if failed.is_none() || turn.actions > 0 {
-                        self.sample(url, found);
-                    }
+                    self.pending_samples
+                        .push((url.clone(), failed.is_none() || turn.actions > 0));
                 }
                 if self.explore
                     && again.is_none()
@@ -8083,7 +8152,8 @@ mod api_scan_tests {
         }
 
         /// Workers on `pages` end done with an action each, after their tabs found
-        /// the given number of new endpoints. One reap takes them all.
+        /// the given number of new endpoints. One reap takes them all and the next
+        /// samples them.
         fn explored(scan: &mut ScanRun, pages: &[(String, u32)]) {
             for (url, found) in pages {
                 scan.queue.retain(|job| &job.url != url);
@@ -8095,6 +8165,58 @@ mod api_scan_tests {
                 scan.pool.push(turn);
             }
             scan.reap_pool();
+            scan.reap_pool();
+        }
+
+        /// An answered fetch the capture holds, sent from the page `referer`.
+        fn call(
+            id: &str,
+            method: &str,
+            url: &str,
+            referer: &str,
+            body: Option<&str>,
+            response: &str,
+        ) -> StoredRequest {
+            StoredRequest {
+                request_id: id.to_owned(),
+                url: url.to_owned(),
+                method: method.to_owned(),
+                resource_type: "Fetch".to_owned(),
+                // Later than any scan start.
+                started_at: u64::MAX,
+                completed_at: Some(u64::MAX),
+                request_headers: Some(
+                    [("Referer".to_owned(), referer.to_owned())]
+                        .into_iter()
+                        .collect(),
+                ),
+                request_post_data: body.map(str::to_owned),
+                response_body: Some(response.to_owned()),
+                ..StoredRequest::default()
+            }
+        }
+
+        /// The worker on `url` ends after the page sent `calls` (url, body, response).
+        fn explored_calling(scan: &mut ScanRun, url: &str, calls: &[(&str, Option<&str>, &str)]) {
+            for (n, (call_url, body, response)) in calls.iter().enumerate() {
+                let method = if body.is_some() { "POST" } else { "GET" };
+                scan.call_answered(
+                    None,
+                    &call(
+                        &format!("{url} {n}"),
+                        method,
+                        call_url,
+                        url,
+                        *body,
+                        response,
+                    ),
+                );
+            }
+            explored(scan, &[(url.to_owned(), 0)]);
+        }
+
+        fn closed(scan: &ScanRun, shape: &str) -> bool {
+            scan.shapes.get(shape).is_some_and(|run| run.closed)
         }
 
         fn shape_left(scan: &ScanRun, part: &str) -> usize {
@@ -8211,20 +8333,125 @@ mod api_scan_tests {
         }
 
         #[test]
-        fn a_new_endpoint_counts_for_the_page_on_the_tab_that_called_it() {
-            let mut scan = sharing(None);
-            scan.tab_opened(&article(1), Some(2));
-            scan.endpoint_found(2);
-            scan.loading.insert(2, article(2));
-            scan.endpoint_found(2);
-            scan.endpoint_found(4);
+        fn a_new_call_counts_for_the_page_its_referer_or_its_tab_names() {
+            let mut scan = with_queued(&[article(1), article(2)]);
+            scan.tab_opened(&article(2), Some(2));
+            let api = |path: &str| format!("{LAB}api/{path}");
+            // The tab's page: a bare origin Referer does not name one.
+            scan.call_answered(Some(2), &call("a", "GET", &api("a"), LAB, None, "{}"));
+            // The Referer's page, though the tab moved on.
+            scan.call_answered(
+                Some(2),
+                &call("b", "GET", &api("b"), &article(1), None, "{}"),
+            );
+            // Seen before: the same request, then the same call again.
+            scan.call_answered(
+                Some(2),
+                &call("b", "GET", &api("b"), &article(1), None, "{}"),
+            );
+            scan.call_answered(Some(2), &call("c", "GET", &api("a"), LAB, None, "{}"));
+            // Not answered yet, and an image.
+            let mut open = call("d", "GET", &api("d"), LAB, None, "{}");
+            open.completed_at = None;
+            scan.call_answered(Some(2), &open);
+            let mut image = call("e", "GET", &api("e"), LAB, None, "{}");
+            image.resource_type = "Image".to_owned();
+            scan.call_answered(Some(2), &image);
             assert_eq!(
                 (
                     scan.found.get(&article(1)),
                     scan.found.get(&article(2)),
-                    scan.found.len()
+                    scan.novel.len()
                 ),
                 (Some(&1), Some(&1), 2)
+            );
+        }
+
+        #[test]
+        fn graphql_screens_under_one_parent_stay_open() {
+            let screens = ["career-status", "activity-log", "job-offers", "saved-posts"]
+                .map(|name| format!("{LAB}my/{name}"));
+            let mut scan = with_queued(&screens);
+            let graphql = format!("{LAB}graphql");
+            for (screen, (op, data)) in screens.iter().zip([
+                ("CareerStatus", "career"),
+                ("ActivityLog", "events"),
+                ("JobOffers", "offers"),
+            ]) {
+                let body =
+                    format!(r#"{{"operationName":"{op}","query":"q","variables":{{"first":10}}}}"#);
+                let response = format!(r#"{{"data":{{"{data}":[{{"id":1}}]}}}}"#);
+                explored_calling(&mut scan, screen, &[(&graphql, Some(&body), &response)]);
+            }
+            assert_eq!(
+                (closed(&scan, "/my/*"), shape_left(&scan, "/my/")),
+                (false, 1)
+            );
+        }
+
+        #[test]
+        fn articles_calling_their_own_slug_close_their_shape() {
+            let mut scan = with_queued(&(1..=6).map(article).collect::<Vec<_>>());
+            for n in 1..=3 {
+                let api = format!("{LAB}api/articles/post-{n}");
+                explored_calling(
+                    &mut scan,
+                    &article(n),
+                    &[(&api, None, r#"{"title":"t","body":"b"}"#)],
+                );
+            }
+            assert_eq!(
+                (closed(&scan, "/article/*"), shape_left(&scan, "/article/")),
+                (true, 0)
+            );
+        }
+
+        #[test]
+        fn third_party_calls_find_nothing_new() {
+            let mut scan = with_queued(&(1..=6).map(article).collect::<Vec<_>>());
+            for n in 1..=3 {
+                let rum = format!("https://rum.vendor.test/v2/{n}/view?session={n}");
+                explored_calling(&mut scan, &article(n), &[(&rum, Some("{}"), "{}")]);
+            }
+            assert_eq!((closed(&scan, "/article/*"), scan.novel.len()), (true, 0));
+        }
+
+        #[test]
+        fn a_call_answered_after_its_worker_ended_still_counts() {
+            let mut scan = with_queued(&(1..=6).map(article).collect::<Vec<_>>());
+            explored(&mut scan, &[(article(1), 1)]);
+            scan.queue.retain(|job| job.url != article(2));
+            let mut turn = live_turn(&article(2));
+            (turn.done, turn.actions) = (true, 1);
+            scan.pool.push(turn);
+            scan.reap_pool();
+            let comments = format!("{LAB}api/comments");
+            scan.call_answered(
+                None,
+                &call("late", "GET", &comments, &article(2), None, "[]"),
+            );
+            scan.reap_pool();
+            explored(&mut scan, &[(article(3), 0)]);
+            assert!(!closed(&scan, "/article/*"));
+        }
+
+        #[test]
+        fn a_typed_page_count_fills_again_after_a_shape_closes() {
+            let mut scan = sharing(Some(5));
+            scan.set_links("");
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.collecting.insert(0);
+            scan.links_collected(0, &links(&(1..=6).map(article).collect::<Vec<_>>()));
+            explored(&mut scan, &[(article(1), 1)]);
+            explored(&mut scan, &[(article(2), 0)]);
+            explored(&mut scan, &[(article(3), 0)]);
+            let team = format!("{LAB}team");
+            scan.collecting.insert(0);
+            scan.links_collected(0, &links(std::slice::from_ref(&team)));
+            assert_eq!(
+                (closed(&scan, "/article/*"), queued(&scan).contains(&team)),
+                (true, true)
             );
         }
 

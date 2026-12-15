@@ -731,19 +731,23 @@ impl Browser {
         if scan.running() {
             let arrivals = scan.endpoints.apply(&self.stores.traffic.lock().unwrap());
             scan.note_endpoints(arrivals.iter().map(|arrival| arrival.key.as_str()));
-            // A new endpoint counts for the page of the scan tab that called it.
-            for key in arrivals
-                .iter()
-                .filter(|arrival| arrival.new)
-                .filter_map(|arrival| arrival.tab_id)
-            {
-                let slot = self
+            // Calls new to the scan count for the page that sent them (page shapes).
+            if scan.explores() {
+                let slots: std::collections::HashMap<u64, usize> = self
                     .scan_slot_ids
                     .iter()
-                    .find(|(_, id)| self.engine.webview_u64(**id) == Some(key))
-                    .map(|(slot, _)| *slot);
-                if let Some(slot) = slot {
-                    scan.endpoint_found(slot);
+                    .filter_map(|(slot, id)| Some((self.engine.webview_u64(*id)?, *slot)))
+                    .collect();
+                let traffic = self.stores.traffic.lock().unwrap();
+                let calls = traffic.list(&ListFilter {
+                    since: Some(scan.since_ms),
+                    limit: Some(500),
+                    ..ListFilter::default()
+                });
+                // Oldest first: the order the calls were sent in.
+                for request in calls.into_iter().rev() {
+                    let slot = request.tab_id.and_then(|key| slots.get(&key).copied());
+                    scan.call_answered(slot, request);
                 }
             }
             let traffic = self.stores.traffic.clone();

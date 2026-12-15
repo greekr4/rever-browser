@@ -165,10 +165,6 @@ pub struct Arrival {
     /// The endpoint's [`ApiEndpoint::key`].
     pub key: String,
     pub status: Option<u16>,
-    /// The map had no such endpoint before this request.
-    pub new: bool,
-    /// The tab that sent the request, as the capture names it.
-    pub tab_id: Option<u64>,
 }
 
 /// A request already counted: its bucket (`endpointKey` on the store's entry) and the
@@ -239,12 +235,10 @@ impl EndpointMap {
                 let Some(summary) = summarize_endpoints(std::iter::once(request)).pop() else {
                     continue;
                 };
-                let (key, new) = self.count(request, summary);
+                let key = self.count(request, summary);
                 arrivals.push(Arrival {
                     key: key.clone(),
                     status: request.status,
-                    new,
-                    tab_id: request.tab_id,
                 });
                 let counted = Counted { key, status: None };
                 self.counted.insert(request.request_id.clone(), counted);
@@ -300,11 +294,9 @@ impl EndpointMap {
         }
     }
 
-    /// Count `request` into its bucket and return the bucket's key, and whether the
-    /// bucket is new.
-    fn count(&mut self, request: &StoredRequest, summary: EndpointSummary) -> (String, bool) {
+    /// Count `request` into its bucket and return the bucket's key.
+    fn count(&mut self, request: &StoredRequest, summary: EndpointSummary) -> String {
         let key = format!("{} {}{}", summary.method, summary.origin, summary.path);
-        let new = !self.buckets.iter().any(|ep| ep.key == key);
         match self.buckets.iter_mut().find(|ep| ep.key == key) {
             Some(hit) => {
                 hit.count += 1;
@@ -342,7 +334,7 @@ impl EndpointMap {
             let Some(oldest) = oldest else { break };
             self.buckets.remove(oldest);
         }
-        (key, new)
+        key
     }
 
     /// The endpoints, most-called first.
@@ -2548,49 +2540,22 @@ mod tests {
         store.upsert(fetch("a", "https://a.test/x"), 1);
         store.upsert(status("a", 200), 1);
         store.upsert(fetch("b", "https://a.test/y"), 2);
-        let arrived = |key: &str, status: Option<u16>, new: bool| Arrival {
+        let arrived = |key: &str, status: Option<u16>| Arrival {
             key: key.into(),
             status,
-            new,
-            tab_id: None,
         };
         assert_eq!(
             map.apply(&store),
             [
-                arrived("GET https://a.test/x", Some(200), true),
-                arrived("GET https://a.test/y", None, true),
+                arrived("GET https://a.test/x", Some(200)),
+                arrived("GET https://a.test/y", None),
             ]
         );
         // A status arriving later is no new call.
         store.upsert(status("b", 404), 3);
         assert!(map.apply(&store).is_empty());
         store.upsert(fetch("c", "https://a.test/x"), 4);
-        // A second call of a known endpoint is no new endpoint.
-        assert_eq!(
-            map.apply(&store),
-            [arrived("GET https://a.test/x", None, false)]
-        );
-    }
-
-    #[test]
-    fn an_arrival_names_the_tab_that_sent_it() {
-        let mut store = TrafficStore::default();
-        let mut map = EndpointMap::default();
-        store.upsert(
-            RequestPatch {
-                tab_id: Some(7),
-                ..fetch("a", "https://a.test/x")
-            },
-            1,
-        );
-        let arrivals = map.apply(&store);
-        assert_eq!(
-            arrivals
-                .iter()
-                .map(|a| (a.tab_id, a.new))
-                .collect::<Vec<_>>(),
-            [(Some(7), true)]
-        );
+        assert_eq!(map.apply(&store), [arrived("GET https://a.test/x", None)]);
     }
 
     #[test]
