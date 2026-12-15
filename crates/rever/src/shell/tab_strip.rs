@@ -33,6 +33,11 @@ const TAB_TITLE_MIN: f32 = 72.0;
 /// The active tab keeps at least this width while the others shrink, so it stays
 /// readable, as long as there is room for the rest at their minimum.
 const ACTIVE_MIN_WIDTH: f32 = 120.0;
+/// The agent's working dot (6px) and the gap before it.
+const MARK_ROOM: f32 = 6.0 + 8.0;
+/// The narrowest the active tab is drawn: its favicon, the working dot and the close
+/// button with their gaps and padding, the title dropped. Below this the strip scrolls.
+const ACTIVE_FLOOR: f32 = 12.0 + 16.0 + 8.0 + MARK_ROOM + 18.0 + 8.0;
 /// Room the "+" new-tab button and the spaces button each take at the strip ends,
 /// kept clear when the tabs are sized so they do not push those off the strip.
 const STRIP_END_ROOM: f32 = 40.0;
@@ -52,9 +57,20 @@ fn strip_tab_widths(n: usize, available: f32, active: usize) -> (Vec<f32>, bool)
     if share >= TAB_MAX_WIDTH {
         return (vec![TAB_MAX_WIDTH; n], false);
     }
-    // Not even the minimum fits for all: every tab at the minimum, the strip scrolls.
-    if share < TAB_MIN_WIDTH {
-        return (vec![TAB_MIN_WIDTH; n], true);
+    // Not even the minimum fits for all, or the active tab would be squeezed below
+    // the room its dot and close button need: every other tab at the minimum, the
+    // active one at that room, and the strip scrolls.
+    if share < TAB_MIN_WIDTH || available - (n_f - 1.0) * TAB_MIN_WIDTH < ACTIVE_FLOOR {
+        let widths = (0..n)
+            .map(|index| {
+                if index == active {
+                    ACTIVE_FLOOR
+                } else {
+                    TAB_MIN_WIDTH
+                }
+            })
+            .collect();
+        return (widths, true);
     }
     // One tab, or still comfortable: share the width equally.
     if n == 1 || share >= ACTIVE_MIN_WIDTH {
@@ -82,36 +98,63 @@ fn strip_available(window_width: f32, left: f32, n: usize) -> f32 {
 /// close button and the padding around them. GPUI shapes a line once, at the width of
 /// its first measurement, so it ellipsizes a title only inside a box of a *set* width
 /// (see `bookmark_bar::title_width`); a `max-width` or a flex child alone clips it bare.
-fn tab_title_budget(side: bool, closable: bool) -> f32 {
+fn tab_title_budget(side: bool, closable: bool, marked: bool) -> f32 {
     // Capped on the strip; the sidebar's inner width (its 8px padding on each side) beside it.
     let tab_width = if side {
         SIDEBAR_WIDTH - 16.0
     } else {
         TAB_MAX_WIDTH
     };
-    tab_title_budget_for(tab_width, closable)
+    tab_title_budget_for(tab_width, closable, marked)
 }
 
 /// The title room inside a tab of a given width: the width less the favicon, the
-/// gaps, the close button and the padding around them.
-fn tab_title_budget_for(tab_width: f32, closable: bool) -> f32 {
+/// gaps, the working dot, the close button and the padding around them.
+fn tab_title_budget_for(tab_width: f32, closable: bool, marked: bool) -> f32 {
     // The close button rides in a 18px circle after an 8px gap, only when a tab can close.
     let close = if closable { 8.0 + 18.0 } else { 0.0 };
-    // tab padding (12 left, 8 right) + favicon (16) + the 8px gap after it + the close column.
-    tab_width - (12.0 + 8.0 + 16.0 + 8.0 + close)
+    let mark = if marked { MARK_ROOM } else { 0.0 };
+    // tab padding (12 left, 8 right) + favicon (16) + the 8px gap after it + the dot and
+    // the close column.
+    tab_width - (12.0 + 8.0 + 16.0 + 8.0 + mark + close)
 }
 
 /// The explicit box width a title needs to end in an ellipsis, or `None` when it already
 /// fits and the tab may shrink to it.
-fn tab_title_width(natural: f32, side: bool, closable: bool) -> Option<f32> {
-    let budget = tab_title_budget(side, closable);
+fn tab_title_width(natural: f32, side: bool, closable: bool, marked: bool) -> Option<f32> {
+    let budget = tab_title_budget(side, closable, marked);
     (natural > budget).then_some(budget)
 }
 
-/// As [`tab_title_width`] but for a strip tab of an explicit computed width.
-fn tab_title_width_for(natural: f32, tab_width: f32, closable: bool) -> Option<f32> {
-    let budget = tab_title_budget_for(tab_width, closable);
-    (natural > budget).then_some(budget)
+/// What a strip tab of `width` holds besides its favicon and its working dot: the
+/// room its title gets (`None`: the title is dropped) and whether it shows its close
+/// button. The title gives way first: the dot and the close button always fit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StripFit {
+    title_room: Option<f32>,
+    close: bool,
+}
+
+fn strip_tab_fit(width: f32, active: bool, closable: bool, marked: bool) -> StripFit {
+    // The active tab keeps its close button; a narrow other tab shows its favicon only.
+    let titled = active || width >= TAB_TITLE_MIN + if marked { MARK_ROOM } else { 0.0 };
+    let close = closable && titled;
+    let room = tab_title_budget_for(width, close, marked);
+    StripFit {
+        // Less than an ellipsis' room: no title at all.
+        title_room: (titled && room >= 12.0).then_some(room),
+        close,
+    }
+}
+
+/// The left padding and the gap of a strip tab: a tab that shows its favicon and its
+/// working dot only packs them closer, so a tab at the minimum width holds both.
+fn strip_tab_spacing(fit: StripFit, marked: bool) -> (f32, f32) {
+    if marked && fit.title_room.is_none() && !fit.close {
+        (10.0, 4.0)
+    } else {
+        (12.0, 8.0)
+    }
 }
 
 impl Browser {
@@ -321,9 +364,11 @@ impl Browser {
         } else {
             tab.title.clone()
         };
-        // Below a width a strip tab hides its title and shows the favicon only;
-        // the active one keeps its title (it is widened to stay readable).
-        let show_title = strip_width.is_none_or(|width| width >= TAB_TITLE_MIN || active);
+        let marked = self.agent_on(tab);
+        // Below a width a strip tab hides its title and shows the favicon only; the
+        // active one keeps its title while there is room for it.
+        let fit = strip_width.map(|width| strip_tab_fit(width, active, closable, marked));
+        let show_title = fit.is_none_or(|fit| fit.title_room.is_some());
         // A title wider than its room is drawn in a box of a set width so GPUI ends it
         // with an ellipsis; one that fits keeps its natural width and the tab shrinks to it.
         let title_width = show_title.then(|| {
@@ -339,25 +384,28 @@ impl Browser {
                 .text_system()
                 .shape_line(label.clone(), px(12.0), &[run], None);
             let natural = f32::from(line.width);
-            match strip_width {
-                Some(width) => tab_title_width_for(natural, width, closable),
-                None => tab_title_width(natural, side, closable),
+            match fit.and_then(|fit| fit.title_room) {
+                Some(room) => (natural > room).then_some(room),
+                None => tab_title_width(natural, side, closable, marked),
             }
         });
         // The close button shows on the sidebar and on wide strip tabs; on a
         // narrow favicon-only tab it shows on the active tab only.
-        let show_close = closable && (show_title || active);
+        let show_close = fit.map_or(closable, |fit| fit.close);
+        let (pad_left, gap) = fit.map_or((12.0, 8.0), |fit| strip_tab_spacing(fit, marked));
         div()
             .id(("tab", index))
             // A sleeping tab is drawn faint: its page loads again when it is picked.
             .when(tab.asleep, |tab| tab.opacity(0.55))
             .h(px(34.0))
-            .pl(px(12.0))
+            .pl(px(pad_left))
             .pr(px(8.0))
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(gap))
+            // Nothing a tab holds is drawn over its neighbors or the "+".
+            .overflow_hidden()
             .text_size(px(12.0))
             .cursor_pointer()
             .when(side, |tab| tab.rounded(px(8.0)))
@@ -418,7 +466,7 @@ impl Browser {
                 })
             })
             // The agent's mark: a tool is driving this tab.
-            .when(self.agent_on(tab), |tab| {
+            .when(marked, |tab| {
                 tab.child(
                     div()
                         .size(px(6.0))
@@ -542,35 +590,101 @@ impl Render for TabCard {
 
 #[cfg(test)]
 mod title_width_tests {
-    use super::{SIDEBAR_WIDTH, TAB_MAX_WIDTH, tab_title_budget, tab_title_width};
+    use super::{
+        ACTIVE_FLOOR, MARK_ROOM, SIDEBAR_WIDTH, TAB_MAX_WIDTH, TAB_MIN_WIDTH, strip_tab_fit,
+        strip_tab_spacing, strip_tab_widths, tab_title_budget, tab_title_width,
+    };
 
     #[test]
     fn a_title_that_fits_keeps_its_natural_width() {
         // Narrower than the budget: no set width, the tab shrinks to the title.
-        assert_eq!(tab_title_width(40.0, false, true), None);
-        assert_eq!(tab_title_width(40.0, true, true), None);
+        assert_eq!(tab_title_width(40.0, false, true, false), None);
+        assert_eq!(tab_title_width(40.0, true, true, false), None);
     }
 
     #[test]
     fn a_long_title_is_boxed_to_the_budget_so_it_ends_in_an_ellipsis() {
-        let budget = tab_title_budget(false, true);
-        assert_eq!(tab_title_width(10_000.0, false, true), Some(budget));
+        let budget = tab_title_budget(false, true, false);
+        assert_eq!(tab_title_width(10_000.0, false, true, false), Some(budget));
         // The box leaves the title clear of the tab edge and the close button.
         assert!(budget > 0.0 && budget < TAB_MAX_WIDTH);
     }
 
     #[test]
     fn a_closable_tab_leaves_the_title_less_room_than_a_lone_tab() {
-        assert!(tab_title_budget(false, true) < tab_title_budget(false, false));
+        assert!(tab_title_budget(false, true, false) < tab_title_budget(false, false, false));
         // The sidebar's narrower tab gives the title less room than the strip's.
-        assert!(tab_title_budget(true, true) < tab_title_budget(false, true));
-        assert_eq!(tab_title_budget(true, true), (SIDEBAR_WIDTH - 16.0) - 70.0);
+        assert!(tab_title_budget(true, true, false) < tab_title_budget(false, true, false));
+        assert_eq!(
+            tab_title_budget(true, true, false),
+            (SIDEBAR_WIDTH - 16.0) - 70.0
+        );
+    }
+
+    #[test]
+    fn the_working_dot_takes_its_room_from_the_title() {
+        for side in [false, true] {
+            assert_eq!(
+                tab_title_budget(side, true, true),
+                tab_title_budget(side, true, false) - MARK_ROOM
+            );
+        }
+    }
+
+    /// The width a strip tab's row needs: padding, favicon, dot, title and close
+    /// button with the gaps between them.
+    fn row_width(width: f32, active: bool, closable: bool, marked: bool) -> f32 {
+        let fit = strip_tab_fit(width, active, closable, marked);
+        let (left, gap) = strip_tab_spacing(fit, marked);
+        let mut parts = vec![16.0];
+        parts.extend(fit.title_room);
+        if marked {
+            parts.push(6.0);
+        }
+        if fit.close {
+            parts.push(18.0);
+        }
+        left + parts.iter().sum::<f32>() + gap * (parts.len() - 1) as f32 + 8.0
+    }
+
+    #[test]
+    fn every_strip_tab_holds_its_dot_and_close_button_at_every_width() {
+        for n in 1..=40 {
+            for window in (400..=3000).step_by(20) {
+                let available = super::strip_available(window as f32, 90.0, n);
+                for active in [0, n - 1] {
+                    let (widths, _) = strip_tab_widths(n, available, active);
+                    for (index, &width) in widths.iter().enumerate() {
+                        for marked in [false, true] {
+                            let need = row_width(width, index == active, n > 1, marked);
+                            assert!(
+                                need <= width + 0.01,
+                                "{n} tabs, window {window}, tab {index} of {width}px needs {need}px"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_active_tab_keeps_its_close_button_and_drops_its_title_first() {
+        let fit = strip_tab_fit(ACTIVE_FLOOR, true, true, true);
+        assert_eq!((fit.title_room, fit.close), (None, true));
+        // Wider, and the title comes back with what is left after the gap before it.
+        let fit = strip_tab_fit(ACTIVE_FLOOR + 40.0, true, true, true);
+        assert_eq!(fit.title_room, Some(32.0));
+        // An other tab at the minimum: its favicon and dot, packed closer.
+        let fit = strip_tab_fit(TAB_MIN_WIDTH, false, true, true);
+        assert_eq!((fit.title_room, fit.close), (None, false));
+        assert_eq!(strip_tab_spacing(fit, true), (10.0, 4.0));
     }
 }
 
 #[cfg(test)]
 mod strip_width_tests {
-    use super::{ACTIVE_MIN_WIDTH, TAB_MAX_WIDTH, TAB_MIN_WIDTH, strip_tab_widths};
+    use super::{ACTIVE_FLOOR, ACTIVE_MIN_WIDTH, TAB_MAX_WIDTH, TAB_MIN_WIDTH, strip_tab_widths};
 
     #[test]
     fn plenty_of_room_caps_each_tab_at_the_maximum_without_scrolling() {
@@ -608,8 +722,18 @@ mod strip_width_tests {
     #[test]
     fn below_the_minimum_every_tab_is_minimum_and_the_strip_scrolls() {
         let (widths, scroll) = strip_tab_widths(10, 300.0, 0);
-        assert_eq!(widths, vec![TAB_MIN_WIDTH; 10]);
+        // The active tab keeps the room of its dot and close button.
+        assert_eq!(widths[0], ACTIVE_FLOOR);
+        assert_eq!(&widths[1..], &[TAB_MIN_WIDTH; 9]);
         assert!(scroll);
+    }
+
+    #[test]
+    fn the_strip_scrolls_rather_than_squeeze_the_active_tab() {
+        // 10 tabs in 444px: 44px each would fit, but the active one would get 48.
+        let (widths, scroll) = strip_tab_widths(10, 444.0, 2);
+        assert!(scroll);
+        assert_eq!(widths[2], ACTIVE_FLOOR);
     }
 
     #[test]
