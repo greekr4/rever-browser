@@ -156,9 +156,11 @@ pub enum Decision {
 /// Decides each request as Servo is about to send it: the first matching rule
 /// blocks it, answers it with the rule's body, or holds it for the agent.
 ///
-/// A request that is answered here never reaches the network tap, so `note`
-/// records it: the capture shows what the page tried to send, with the status
-/// it was answered with (none while it is held or when it was blocked). `tab` is
+/// A request that is answered here is never sent, so `note` records it: the capture
+/// shows what the page tried to send. A request answered with a response names its
+/// row in [`held_id`], and the engine then taps its body and its status, in that
+/// order: the Client shelf takes a call in once it has a status, so it reads the
+/// body too. A blocked or held request has no status. `tab` is
 /// the sending tab's request key, or `None` for a request no tab sent (a beacon).
 pub fn on_load(
     state: Arc<InterceptState>,
@@ -201,10 +203,10 @@ pub fn on_load(
             .or_else(|| fence::strict_hold_reason(&url, sender));
         if let Some(reason) = reason {
             fence::record_fence_block(load.request.method.as_str(), &url, reason);
-            noted(Some(204));
+            noted(None);
             let held_back = Decision::Fulfill {
                 status: 204,
-                headers: Vec::new(),
+                headers: held_id(&request_id),
                 body: Vec::new(),
             };
             return answer(load, held_back);
@@ -220,10 +222,10 @@ pub fn on_load(
             && let Some(reason) = ip_guard::block_reason(&url)
         {
             fence::record_fence_block(load.request.method.as_str(), &url, reason);
-            noted(Some(204));
+            noted(None);
             let held_back = Decision::Fulfill {
                 status: 204,
-                headers: Vec::new(),
+                headers: held_id(&request_id),
                 body: Vec::new(),
             };
             return answer(load, held_back);
@@ -239,6 +241,8 @@ pub fn on_load(
                 answer(load, Decision::Fail);
             }
             (Mode::Modify, _, Some(body)) => {
+                // No held id: the rule stands in for the server, and its row keeps no
+                // request body (the engine taps only what the fence held).
                 noted(Some(200));
                 let fulfill = Decision::Fulfill {
                     status: 200,
@@ -259,6 +263,32 @@ pub fn on_load(
             }
         }
     }
+}
+
+/// The header that names the captured row of a request answered here. The engine
+/// takes it off the answer, reads the request's body and taps it under that id, so a
+/// held write keeps its payload ([`net::request_interceptor::HELD_ID_HEADER`]).
+fn held_id(request_id: &str) -> Vec<(String, String)> {
+    vec![(
+        net::request_interceptor::HELD_ID_HEADER.to_owned(),
+        request_id.to_owned(),
+    )]
+}
+
+/// The headers a tool's fulfil answers with. The held id header is the app's own: one a
+/// tool set would make the engine tap the paused request as another captured row.
+fn tool_headers(request: &FulfillRequest) -> Vec<(String, String)> {
+    request
+        .response_headers
+        .iter()
+        .flatten()
+        .filter(|header| {
+            !header
+                .name
+                .eq_ignore_ascii_case(net::request_interceptor::HELD_ID_HEADER)
+        })
+        .map(|header| (header.name.clone(), header.value.clone()))
+        .collect()
 }
 
 /// What the capture records for a request answered here. It names the tab, so an
@@ -390,12 +420,9 @@ impl InterceptEngine for AppIntercept {
             Some(Err(_)) => return Box::pin(async { Err("body is not base64".to_owned()) }),
             None => Vec::new(),
         };
-        let headers = request.response_headers.iter().flatten();
         let fulfill = Decision::Fulfill {
             status: u16::try_from(request.response_code).unwrap_or(200),
-            headers: headers
-                .map(|header| (header.name.clone(), header.value.clone()))
-                .collect(),
+            headers: tool_headers(request),
             body,
         };
         self.decide(&request.request_id, fulfill)
@@ -420,7 +447,7 @@ pub(crate) fn fence_serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
@@ -429,6 +456,124 @@ mod tests {
             map.insert(*name, HeaderValue::from_static(value));
         }
         map
+    }
+
+    /// The page side of a held request's body stream: it answers the `n`th ask for a
+    /// chunk with `answer(n)`, or never when that is None, and stops at `Some(None)`
+    /// by closing its channel.
+    fn page_body(
+        answer: impl Fn(usize) -> Option<Option<net_traits::request::BodyChunkResponse>>
+        + Send
+        + 'static,
+    ) -> net::request_interceptor::BodyStream {
+        use net_traits::request::BodyChunkRequest;
+        let (sender, asks) = ipc_channel::ipc::channel::<BodyChunkRequest>().unwrap();
+        std::thread::spawn(move || {
+            let mut to = None;
+            let mut asked = 0;
+            while let Ok(ask) = asks.recv() {
+                match ask {
+                    BodyChunkRequest::Connect(chan) => to = Some(chan),
+                    BodyChunkRequest::Chunk => {
+                        asked += 1;
+                        match answer(asked) {
+                            Some(Some(reply)) => {
+                                let _ = to.as_ref().map(|to| to.send(reply));
+                            }
+                            Some(None) => to = None,
+                            None => {}
+                        }
+                    }
+                    BodyChunkRequest::Extract(_) => {}
+                }
+            }
+        });
+        Arc::new(parking_lot::Mutex::new(Some(sender)))
+    }
+
+    fn chunk(bytes: Vec<u8>) -> Option<Option<net_traits::request::BodyChunkResponse>> {
+        Some(Some(net_traits::request::BodyChunkResponse::Chunk(
+            servo_base::generic_channel::GenericSharedMemory::from_vec(bytes),
+        )))
+    }
+
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// The engine's read of a held request's body: up to its cap, every chunk, a page
+    /// that never answers and a closed stream. Run from the headless engine test, after
+    /// the engine started: a body chunk's shared memory reads Servo's options, which
+    /// the engine must be the first to set.
+    pub(crate) async fn held_body_reads() {
+        a_held_body_over_the_cap_is_cut_and_marked().await;
+        a_held_body_reads_every_chunk_until_done().await;
+        a_page_that_never_answers_gives_an_empty_body_after_the_wait().await;
+        a_closed_or_missing_stream_gives_an_empty_body_at_once().await;
+    }
+
+    async fn a_held_body_over_the_cap_is_cut_and_marked() {
+        use net::request_interceptor::{HELD_BODY_MAX, held_body};
+        let part = HELD_BODY_MAX / 3 * 2;
+        let stream = page_body(move |_| chunk(vec![b'a'; part]));
+        let (body, cut) = held_body(stream, WAIT).await;
+        assert_eq!((body.len(), cut), (HELD_BODY_MAX, true));
+        // Exactly at the cap and then done is the whole body.
+        let stream = page_body(|asked| match asked {
+            1 => chunk(vec![b'a'; HELD_BODY_MAX]),
+            _ => Some(Some(net_traits::request::BodyChunkResponse::Done)),
+        });
+        let (body, cut) = held_body(stream, WAIT).await;
+        assert_eq!((body.len(), cut), (HELD_BODY_MAX, false));
+    }
+
+    async fn a_held_body_reads_every_chunk_until_done() {
+        let stream = page_body(|asked| match asked {
+            1 => chunk(b"made-".to_vec()),
+            2 => chunk(b"up".to_vec()),
+            _ => Some(Some(net_traits::request::BodyChunkResponse::Done)),
+        });
+        let read = net::request_interceptor::held_body(stream, WAIT).await;
+        assert_eq!(read, (b"made-up".to_vec(), false));
+    }
+
+    async fn a_page_that_never_answers_gives_an_empty_body_after_the_wait() {
+        let started = std::time::Instant::now();
+        let stream = page_body(|asked| (asked == 1).then(|| chunk(b"a".to_vec())).flatten());
+        let read = net::request_interceptor::held_body(stream, WAIT).await;
+        assert_eq!(read, (Vec::new(), false));
+        let waited = started.elapsed();
+        assert!(waited >= WAIT && waited < WAIT * 5, "{waited:?}");
+    }
+
+    async fn a_closed_or_missing_stream_gives_an_empty_body_at_once() {
+        use net::request_interceptor::held_body;
+        let started = std::time::Instant::now();
+        let gone = Arc::new(parking_lot::Mutex::new(None));
+        assert_eq!(held_body(gone, WAIT).await, (Vec::new(), false));
+        let closed = page_body(|_| Some(None));
+        assert_eq!(held_body(closed, WAIT).await, (Vec::new(), false));
+        assert!(started.elapsed() < WAIT, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_tool_cannot_name_the_row_a_fulfilled_request_is_tapped_under() {
+        use rever_tools_debug::intercept::HeaderEntry;
+        let entry = |name: &str, value: &str| HeaderEntry {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        };
+        let request = FulfillRequest {
+            request_id: "servo-9".to_owned(),
+            response_code: 200,
+            response_headers: Some(vec![
+                entry("X-Rever-Held-Id", "servo-7"),
+                entry("content-type", "text/plain"),
+            ]),
+            body: None,
+        };
+        assert_eq!(
+            tool_headers(&request),
+            [("content-type".to_owned(), "text/plain".to_owned())]
+        );
     }
 
     #[test]

@@ -384,6 +384,7 @@ fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: Network
             method,
             headers: h,
             body,
+            body_truncated,
             destination,
             webview_id,
         } => {
@@ -406,6 +407,7 @@ fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: Network
                 request_headers: Some(headers(h.iter().map(|(n, v)| (n.as_str(), v.as_bytes())))),
                 request_post_data: (!body.is_empty())
                     .then(|| String::from_utf8_lossy(&body).into_owned()),
+                request_post_data_truncated: body_truncated.then_some(true),
                 // The tab that sent it (its WebView id as u64); None for a request
                 // with no target webview.
                 tab_id: webview_id,
@@ -5133,6 +5135,7 @@ mod tests {
                 method: http::Method::GET,
                 headers,
                 body: Vec::new(),
+                body_truncated: false,
                 destination: "WebSocket".to_owned(),
                 webview_id: Some(7),
             },

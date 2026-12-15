@@ -60,6 +60,18 @@ pub struct EndpointRow {
     /// A framework file (a `/_next/` path and the like): a plain row the report keeps
     /// out of its counts, map and exports and shows only when its switch is on.
     pub framework: bool,
+    /// What the captured calls show of its input and its answer, as tables the card
+    /// draws under the summary. Every cell is report text already: masked, cut and
+    /// in the report's language.
+    pub params: Vec<Table>,
+}
+
+/// A small table of a card. With no heading it is a note line: its caption alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Table {
+    pub caption: String,
+    pub head: Vec<String>,
+    pub rows: Vec<Vec<String>>,
 }
 
 /// Which scan a report is for. It picks the overview tiles and the last sections. It
@@ -108,7 +120,7 @@ pub struct ReportInput {
     /// sentence each in the report's language, shown under the overview.
     pub notes: Vec<String>,
     /// The label of the switch that shows the framework rows, in the report's
-    /// language, with `{n}` for their count. Empty means "Framework files ({n})".
+    /// language, with `{n}` for their count. Empty means "Framework files and preflights ({n})".
     pub framework_label: String,
 }
 
@@ -268,7 +280,7 @@ fn framework_switch(out: &mut String, input: &ReportInput) {
         return;
     }
     let label = match input.framework_label.as_str() {
-        "" => "Framework files ({n})",
+        "" => "Framework files and preflights ({n})",
         label => label,
     };
     out.push_str(&format!(
@@ -478,7 +490,33 @@ fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge, kind: Report
         )),
         (None, None) => {}
     }
+    for table in &ep.params {
+        param_table(out, table);
+    }
     out.push_str("</article>\n");
+}
+
+/// One table of a card, in a box that scrolls sideways on a narrow window.
+fn param_table(out: &mut String, table: &Table) {
+    if table.head.is_empty() {
+        out.push_str(&format!("<p class=\"pnote\">{}</p>\n", esc(&table.caption)));
+        return;
+    }
+    let cells = |tag: &str, cells: &[String]| {
+        cells
+            .iter()
+            .map(|cell| format!("<{tag}>{}</{tag}>", esc(cell)))
+            .collect::<String>()
+    };
+    out.push_str(&format!(
+        "<div class=\"ptable\"><table><caption>{}</caption><thead><tr>{}</tr></thead><tbody>",
+        esc(&table.caption),
+        cells("th", &table.head)
+    ));
+    for row in &table.rows {
+        out.push_str(&format!("<tr>{}</tr>", cells("td", row)));
+    }
+    out.push_str("</tbody></table></div>\n");
 }
 
 fn params(out: &mut String, shelf: &ShelfEndpoint) {
@@ -677,6 +715,12 @@ figure.map { margin:0; border:1px solid var(--line); border-radius:8px; padding:
 .sev.critical { background:var(--critical); } .sev.info { background:var(--info); }
 .effect { display:inline-block; border:1px solid var(--line); border-radius:4px; padding:0 6px; font-size:11.5px; color:var(--dim); }
 .summary { grid-column:2; }
+.ptable, .pnote { grid-column:1 / -1; }
+.ptable { overflow-x:auto; margin:6px 0 2px; }
+.ptable table { border-collapse:collapse; font-size:12.5px; }
+.ptable caption { text-align:left; color:var(--dim); padding:0 0 4px; }
+.ptable th, .ptable td { text-align:left; padding:3px 10px 3px 0; border-bottom:1px solid var(--line); white-space:nowrap; vertical-align:top; }
+.pnote { margin:4px 0 0; color:var(--dim); font-size:12.5px; }
 .summary .purpose { margin:0; }
 .summary .detail { margin:2px 0 0; color:var(--dim); font-size:12.5px; }
 .params { margin-top:6px; display:flex; flex-wrap:wrap; gap:4px 6px; }

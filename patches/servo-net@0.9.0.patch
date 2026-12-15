@@ -29,7 +29,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/http_loader.rs b/http_loader.rs
 --- a/http_loader.rs	2006-07-24 10:21:28
-+++ b/http_loader.rs	2026-12-11 10:33:03
++++ b/http_loader.rs	2026-12-15 11:44:12
 @@ -651,6 +651,8 @@
          Ok(request) => request,
          Err(error) => return Err(NetworkError::HttpError(error.to_string())),
@@ -64,7 +64,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      let (request_id, pipeline_id, closure_url, method, send_start, headers) = (
          request_id.map(|value| value.to_owned()),
          pipeline_id,
-@@ -683,6 +703,16 @@
+@@ -683,6 +703,17 @@
          .and_then(move |res| {
              // TODO(#21271) response_start: immediately after receiving first byte of response
              #[cfg(feature = "devtools")]
@@ -74,6 +74,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +                method: tap_method,
 +                headers: tap_headers,
 +                body: tap_bytes.lock().clone(),
++                body_truncated: false,
 +                destination: tap_destination,
 +                webview_id: tap_webview_id,
 +            });
@@ -81,7 +82,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              let msg = if let Some(request_id) = request_id {
                  let send_end = CrossProcessInstant::now();
                  if let Some(pipeline_id) = pipeline_id {
-@@ -2355,6 +2385,13 @@
+@@ -2355,6 +2386,13 @@
          request.url()
      );
      response.headers = response_stream.headers().clone();
@@ -95,7 +96,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      response.referrer = request.referrer.to_url().cloned();
      response.referrer_policy = request.referrer_policy;
  
-@@ -2429,7 +2466,9 @@
+@@ -2429,7 +2467,9 @@
                  }
                  if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
                      body.extend_from_slice(&chunk);
@@ -106,7 +107,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                  }
                  future::ready(Ok(response_body_accumulator))
              })
-@@ -2442,6 +2481,31 @@
+@@ -2442,6 +2482,31 @@
                  };
                  // This allocation may be retained by the http-cache.
                  completed_body.shrink_to_fit();
@@ -262,10 +263,167 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  #[cfg(feature = "test-util")]
  pub mod test_util;
  mod websocket_loader;
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/request_interceptor.rs b/request_interceptor.rs
+--- a/request_interceptor.rs	2006-07-24 10:21:28
++++ b/request_interceptor.rs	2026-12-15 12:07:33
+@@ -12,6 +12,15 @@
+ 
+ use crate::embedder::NetToEmbedderMsg;
+ 
++/// rever patch: the response header by which the embedder names the captured request
++/// it answered. The interceptor takes it off the response and hands the request, its
++/// body read from the page, and then the answer to the tap under that name: a request
++/// answered here is never sent, so the tap would not see it otherwise.
++pub const HELD_ID_HEADER: &str = "x-rever-held-id";
++
++/// rever patch: the most of a held request's body the tap is given.
++pub const HELD_BODY_MAX: usize = 1024 * 1024;
++
+ #[derive(Clone)]
+ pub struct RequestInterceptor {
+     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+@@ -49,6 +58,7 @@
+ 
+         // TODO: use done_chan and run in CoreResourceThreadPool.
+         let mut accumulated_body = Vec::new();
++        let mut held_id = None;
+         while let Some(message) = receiver.recv().await {
+             match message {
+                 WebResourceResponseMsg::Start(webresource_response) => {
+@@ -56,6 +66,10 @@
+                     let mut response_override =
+                         Response::new(webresource_response.url.into(), timing);
+                     response_override.headers = webresource_response.headers;
++                    held_id = response_override
++                        .headers
++                        .remove(HELD_ID_HEADER)
++                        .and_then(|value| value.to_str().ok().map(str::to_owned));
+                     response_override.status = HttpStatus::new(
+                         webresource_response.status_code,
+                         webresource_response.status_message,
+@@ -84,5 +98,118 @@
+                 WebResourceResponseMsg::DoNotIntercept => break,
+             }
+         }
++        // The request, its body included, then its answer: the embedder counts a call once
++        // it has an answer, so the body is there by then. The answer is tapped even when
++        // this fetch is dropped while the body is read, so the row always gets its status.
++        #[cfg(feature = "devtools")]
++        if let Some(id) = held_id.filter(|_| crate::tap::active()) {
++            let answer = response.as_ref().map(|answer| HeldAnswer {
++                id: id.clone(),
++                url: request.url(),
++                status: answer.status.raw_code(),
++                headers: answer.headers.clone(),
++                body: match &*answer.body.lock() {
++                    ResponseBody::Done(bytes) => bytes.clone(),
++                    _ => Vec::new(),
++                },
++            });
++            let (body, body_truncated) =
++                match request.body.as_ref().filter(|body| !body.source_is_null()) {
++                    Some(body) => held_body(body.clone_stream(), HELD_BODY_WAIT).await,
++                    None => (Vec::new(), false),
++                };
++            crate::tap::emit(crate::tap::NetworkTapEvent::Request {
++                id,
++                url: request.url(),
++                method: request.method.clone(),
++                headers: request.headers.clone(),
++                body,
++                body_truncated,
++                destination: format!("{:?}", request.destination),
++                webview_id: request.target_webview_id.map(|id| {
++                    use std::hash::{Hash, Hasher};
++                    let mut hasher = std::hash::DefaultHasher::new();
++                    id.hash(&mut hasher);
++                    hasher.finish()
++                }),
++            });
++            drop(answer);
++        }
+     }
++}
++
++/// rever patch: the answer the embedder gave a held request, tapped when dropped: after
++/// the request's own event, or alone when the fetch is dropped while its body is read.
++#[cfg(feature = "devtools")]
++struct HeldAnswer {
++    id: String,
++    url: servo_url::ServoUrl,
++    status: u16,
++    headers: http::HeaderMap,
++    body: Vec<u8>,
++}
++
++#[cfg(feature = "devtools")]
++impl Drop for HeldAnswer {
++    fn drop(&mut self) {
++        // A tap that panicked on the request must not panic again here: a second panic
++        // while unwinding aborts the process.
++        if std::thread::panicking() {
++            return;
++        }
++        crate::tap::emit(crate::tap::NetworkTapEvent::Response {
++            id: std::mem::take(&mut self.id),
++            url: self.url.clone(),
++            status: self.status,
++            headers: std::mem::take(&mut self.headers),
++            body: std::mem::take(&mut self.body),
++        });
++    }
++}
++
++/// rever patch: how long a held request's body read waits for each chunk.
++#[cfg(feature = "devtools")]
++const HELD_BODY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
++
++/// rever patch: the body chunk stream of a request, as
++/// `net_traits::request::RequestBody::clone_stream` gives it.
++#[cfg(feature = "devtools")]
++pub type BodyStream = std::sync::Arc<
++    parking_lot::Mutex<Option<ipc_channel::ipc::IpcSender<net_traits::request::BodyChunkRequest>>>,
++>;
++
++/// rever patch: the body of a request that was answered here, read from the page as a
++/// send would read it, and whether it was cut at [`HELD_BODY_MAX`]. Empty when the page
++/// does not answer a chunk within `wait`, or the stream is closed or gone. Public for
++/// the embedder's tests.
++#[cfg(feature = "devtools")]
++pub async fn held_body(stream: BodyStream, wait: std::time::Duration) -> (Vec<u8>, bool) {
++    use net_traits::request::{BodyChunkRequest, BodyChunkResponse};
++    let read = move || -> Option<(Vec<u8>, bool)> {
++        let (chan, port) = ipc_channel::ipc::channel().ok()?;
++        let ask = |message: BodyChunkRequest| stream.lock().as_ref()?.send(message).ok();
++        ask(BodyChunkRequest::Connect(chan))?;
++        ask(BodyChunkRequest::Chunk)?;
++        let mut bytes = Vec::new();
++        loop {
++            match port.try_recv_timeout(wait).ok()? {
++                BodyChunkResponse::Chunk(chunk) => {
++                    // Only the room left under the cap is copied.
++                    let room = HELD_BODY_MAX - bytes.len();
++                    bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
++                    if chunk.len() > room {
++                        return Some((bytes, true));
++                    }
++                    ask(BodyChunkRequest::Chunk)?;
++                },
++                BodyChunkResponse::Done => return Some((bytes, false)),
++                BodyChunkResponse::Error => return None,
++            }
++        }
++    };
++    tokio::task::spawn_blocking(read)
++        .await
++        .ok()
++        .flatten()
++        .unwrap_or_default()
+ }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/tap.rs b/tap.rs
 --- a/tap.rs	1970-01-01 09:00:00
-+++ b/tap.rs	2026-12-11 10:32:11
-@@ -0,0 +1,95 @@
++++ b/tap.rs	2026-12-15 11:44:12
+@@ -0,0 +1,98 @@
 +/* rever patch (not upstream): hand request and response bodies to the embedder
 + * in-process. The network threads live in the embedder's process, so a
 + * process-wide callback is enough for a proof of concept. */
@@ -283,6 +441,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +        method: Method,
 +        headers: HeaderMap,
 +        body: Vec<u8>,
++        /// Whether `body` was cut: only the body of a request answered by the embedder
++        /// is read up to a cap.
++        body_truncated: bool,
 +        /// Debug name of the fetch destination ("Document", "Script", "None" for XHR/fetch, ...).
 +        destination: String,
 +        /// The initiating WebView (tab) as a u64 (namespace<<32 | index), so the
@@ -363,7 +524,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +}
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/websocket_loader.rs b/websocket_loader.rs
 --- a/websocket_loader.rs	2006-07-24 10:21:28
-+++ b/websocket_loader.rs	2026-12-11 10:32:53
++++ b/websocket_loader.rs	2026-12-15 11:44:12
 @@ -28,7 +28,6 @@
  use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
  use servo_base::generic_channel::CallbackSetter;
@@ -491,7 +652,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          client_async_tls_with_connector_and_config(builder, socket, Some(connector), None).await
      };
      let (stream, response) = select! {
-@@ -379,7 +432,31 @@
+@@ -379,7 +432,32 @@
          }
  
          trace!("about to start ws loop for {}", url);
@@ -505,6 +666,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +            method: http::Method::GET,
 +            headers: client.headers.clone(),
 +            body: Vec::new(),
++            body_truncated: false,
 +            destination: "WebSocket".to_owned(),
 +            webview_id: tap_webview_id,
 +        });

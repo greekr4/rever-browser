@@ -106,6 +106,7 @@ pub(crate) fn report_input(
             summary: None,
             earlier_session: false,
             framework: false,
+            params: Vec::new(),
         })
         .collect();
     if endpoints.is_empty() {
@@ -167,6 +168,7 @@ fn shelf_rows(shelf: &[ShelfSite], target: &str) -> Vec<EndpointRow> {
         summary: None,
         earlier_session: false,
         framework: false,
+        params: Vec::new(),
     });
     rows.collect()
 }
@@ -659,6 +661,14 @@ fn page_call(path: &str, swept: bool, last_seen: u64, since: u64) -> bool {
     !path.contains(ABSENT_MARKER) && (!swept || last_seen >= since)
 }
 
+/// Whether an API scan keeps the endpoint `method path` out of its map, summaries,
+/// Markdown report and exports, and holds it behind the HTML report's switch: a
+/// framework file ([`is_framework_path`]), or a CORS preflight (OPTIONS), which the
+/// browser sends on its own before a call.
+pub(crate) fn hidden_endpoint(method: &str, path: &str) -> bool {
+    is_framework_path(path) || method.eq_ignore_ascii_case("OPTIONS")
+}
+
 /// The shelf as an API scan that started at `since` reads it: each site with only
 /// the endpoints the pages called ([`page_calls`]) and never a framework file
 /// ([`is_framework_path`]), whatever the API Map's switch says. The map's wider asset
@@ -667,7 +677,7 @@ pub(crate) fn api_shelf(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
     let mut sites = page_calls(shelf, since);
     for site in &mut sites {
         site.endpoints
-            .retain(|e| !is_framework_path(&e.command.path));
+            .retain(|e| !hidden_endpoint(&e.command.method, &e.command.path));
     }
     sites
 }
@@ -695,7 +705,7 @@ fn page_calls(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
 /// scan.
 pub(crate) fn api_seen(seen: Vec<ApiEndpoint>, since: u64) -> Vec<ApiEndpoint> {
     let mut seen = page_seen(seen, since);
-    seen.retain(|ep| !is_framework_path(&ep.path));
+    seen.retain(|ep| !hidden_endpoint(&ep.method, &ep.path));
     seen
 }
 
@@ -744,6 +754,7 @@ pub(crate) fn api_report_input(
                     summary: None,
                     earlier_session: earlier_session(e, since),
                     framework: false,
+                    params: Vec::new(),
                 }
             })
         })
@@ -768,6 +779,7 @@ pub(crate) fn api_report_input(
         summary: None,
         earlier_session: false,
         framework: false,
+        params: Vec::new(),
     }));
     ReportInput {
         meta,
@@ -796,7 +808,6 @@ pub(crate) fn source_rows(
     store: &TrafficStore,
     calls: &SiteCalls,
 ) -> Vec<StoredRequest> {
-    let site = site_of(&normalize_address(target)).filter(|site| !site.is_empty());
     let mut budget = SOURCE_TOTAL_BYTES;
     let mut cut = |text: &Option<String>| {
         let text = text.as_deref()?;
@@ -813,9 +824,7 @@ pub(crate) fn source_rows(
             ..ListFilter::default()
         })
         .into_iter()
-        .filter(|row| {
-            site.is_some() && site_of(&row.url) == site && scan_origin(target, calls, &row.url)
-        })
+        .filter(|row| same_site(target, &row.url) && scan_origin(target, calls, &row.url))
         .map(|row| StoredRequest {
             url: row.url.clone(),
             resource_type: row.resource_type.clone(),
@@ -840,13 +849,10 @@ pub(crate) fn api_source(
     seen: &[ApiEndpoint],
     calls: &SiteCalls,
 ) -> SourceFindings {
-    let typed = target;
-    let target = normalize_address(target);
-    let site = site_of(&target).filter(|site| !site.is_empty());
     let on_site = |url: &str| {
-        // `site_of` knows http(s) only; a socket's host is read the same way.
+        // A URL is read as http(s): a socket's host is read the same way.
         let url = url.replacen("ws", "http", usize::from(url.starts_with("ws")));
-        site.is_some() && site_of(&url) == site && scan_origin(typed, calls, &url)
+        same_site(target, &url) && scan_origin(target, calls, &url)
     };
     let mut scripts: Vec<&StoredRequest> = rows
         .iter()
@@ -1046,7 +1052,7 @@ pub(crate) fn framework_rows(
         .flat_map(|site| {
             site.endpoints
                 .iter()
-                .filter(|e| is_framework_path(&e.command.path))
+                .filter(|e| hidden_endpoint(&e.command.method, &e.command.path))
                 .map(|e| EndpointRow {
                     host: site.title.clone(),
                     method: e.command.method.clone(),
@@ -1063,7 +1069,9 @@ pub(crate) fn framework_rows(
         page_seen(seen.to_vec(), since)
             .iter()
             .filter(|ep| {
-                is_framework_path(&ep.path) && shown(&ep.origin) && joined(&sites, ep).is_none()
+                hidden_endpoint(&ep.method, &ep.path)
+                    && shown(&ep.origin)
+                    && joined(&sites, ep).is_none()
             })
             .map(|ep| EndpointRow {
                 host: host_of(ep),
@@ -1626,6 +1634,54 @@ pub(crate) mod tests {
             response_body: Some(body.to_owned()),
             ..StoredRequest::default()
         }
+    }
+
+    #[test]
+    fn found_in_source_holds_nothing_of_a_sibling_tenant() {
+        let target = "https://myapp.vercel.app/";
+        let rows = [
+            script_in(
+                "1",
+                "https://myapp.vercel.app/app.js",
+                "fetch('/api/mine');",
+                7,
+            ),
+            // Another customer's app on the same shared host, called by the scan's page.
+            script_in(
+                "2",
+                "https://other.vercel.app/widget.js",
+                "fetch('https://other.vercel.app/api/theirs');",
+                7,
+            ),
+        ];
+        let mut calls = SiteCalls::default();
+        calls.read(&rows, target, 100, &HashSet::from([7]));
+        assert!(calls.origin_called("https://other.vercel.app"));
+        let mut store = TrafficStore::default();
+        for (i, row) in rows.iter().enumerate() {
+            let patch = rever_core::traffic::RequestPatch {
+                request_id: row.request_id.clone(),
+                url: Some(row.url.clone()),
+                method: Some(row.method.clone()),
+                resource_type: Some(row.resource_type.clone()),
+                started_at: Some(row.started_at),
+                tab_id: row.tab_id,
+                response_body: row.response_body.clone(),
+                ..rever_core::traffic::RequestPatch::default()
+            };
+            store.upsert(patch, i as u64);
+        }
+        let kept = source_rows(target, &store, &calls);
+        let urls: Vec<&str> = kept.iter().map(|row| row.url.as_str()).collect();
+        assert_eq!(urls, ["https://myapp.vercel.app/app.js"]);
+        let found = api_source(target, &rows, &[], &calls);
+        let endpoints: Vec<&str> = found.endpoints.iter().map(|e| e.url.as_str()).collect();
+        assert!(
+            endpoints
+                .iter()
+                .all(|url| !url.contains("other.vercel.app")),
+            "{endpoints:?}"
+        );
     }
 
     #[test]
@@ -3056,7 +3112,7 @@ pub(crate) mod tests {
                 [
                     "13 page(s) under `/article/*` were left out.",
                     "2 page(s) were left out: the page ledger was full.",
-                    "4 framework file(s) are left out of this map.",
+                    "4 framework file(s) and preflight (OPTIONS) call(s) are left out of this map.",
                     "1 endpoint(s) the scan saw on api.shop.test have no command in this map or \
                      the export. The Client shelf keeps the newest 200 of a host.",
                 ]
@@ -3134,6 +3190,77 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn preflights_are_held_behind_the_switch_and_left_out_of_everything_else() {
+            let at = |method: &str, path: &str| ShelfEndpoint {
+                last_seen: 100,
+                ..structure(method, path)
+            };
+            let shelf = [site(
+                ORIGIN,
+                vec![
+                    at("POST", "/api/save"),
+                    // The twin of the call above.
+                    at("OPTIONS", "/api/save"),
+                    // A preflight with no call the shelf kept.
+                    at("OPTIONS", "/api/lone"),
+                ],
+            )];
+            let saw = vec![
+                seen(ORIGIN, "POST", "/api/save"),
+                seen(ORIGIN, "OPTIONS", "/api/save"),
+                seen(ORIGIN, "OPTIONS", "/api/lone"),
+            ];
+            let hosts = api_hosts(&api_shelf(&shelf, 100), &[], &SiteCalls::default(), ORIGIN);
+            let mut input = api_report_input(
+                ReportMeta::default(),
+                ORIGIN,
+                &api_seen(saw.clone(), 100),
+                &hosts,
+                None,
+                100,
+            );
+            let methods: Vec<&str> = input.endpoints.iter().map(|e| e.method.as_str()).collect();
+            assert_eq!(methods, ["POST"]);
+            // The summary step never receives one.
+            let items = crate::scan_summary::items(&input.endpoints, &[]);
+            assert_eq!(items.len(), 1);
+            let rows = framework_rows(&shelf, &saw, &hosts, ORIGIN, 100);
+            let held: Vec<(&str, &str, bool)> = rows
+                .iter()
+                .map(|row| (row.method.as_str(), row.path.as_str(), row.framework))
+                .collect();
+            assert_eq!(
+                held,
+                [
+                    ("OPTIONS", "/api/save", true),
+                    ("OPTIONS", "/api/lone", true)
+                ]
+            );
+            input.endpoints.extend(rows);
+            input.framework_label = Lang::En.t("apiScan.report.frameworkFiles").to_owned();
+            let html = rever_scan_report::render(&input);
+            assert!(
+                html.contains("Framework files and preflights (2)</label>"),
+                "{html}"
+            );
+            // With the switch off one endpoint is counted, and it alone can be summarized.
+            assert!(
+                html.contains("<b>0 / 1</b><span>Endpoints summarized</span>"),
+                "{html}"
+            );
+            let left_out = hidden(framework_rows(&shelf, &saw, &hosts, ORIGIN, 100).len());
+            let map = api_map_markdown(&hosts, ORIGIN, 100, &Summaries::new(), &left_out, Lang::En);
+            assert!(!map.contains("OPTIONS /"), "{map}");
+            assert!(
+                map.contains("2 framework file(s) and preflight (OPTIONS) call(s)"),
+                "{map}"
+            );
+            let bundle = api_bundle(&hosts.full[0].site, &[], "rever test", &Record::new());
+            let text = serde_json::to_string(&bundle).expect("a bundle serializes");
+            assert!(!text.contains("OPTIONS"), "{text}");
+        }
+
+        #[test]
         fn the_html_holds_framework_files_behind_a_switch_that_starts_off() {
             let shelf = [site(
                 ORIGIN,
@@ -3179,7 +3306,7 @@ pub(crate) mod tests {
             let html = rever_scan_report::render(&input);
             let switch = "<input type=\"checkbox\" id=\"show-fw\" class=\"fwbox\" \
                           autocomplete=\"off\" aria-controls=\"fw-rows\"><label for=\"show-fw\" class=\"fwlabel\">\
-                          프레임워크 파일 (2개)</label>";
+                          프레임워크 파일과 사전 요청 (2개)</label>";
             assert!(html.contains(switch), "{html}");
             assert!(html.contains("#show-fw:not(:checked) ~ section .fw { display:none; }"));
             let block = &html[html
@@ -3197,7 +3324,9 @@ pub(crate) mod tests {
             let map = api_map_markdown(&hosts, ORIGIN, 100, &Summaries::new(), &left_out, Lang::En);
             assert!(!map.contains("/_next/"), "{map}");
             assert!(
-                map.contains("2 framework file(s) are left out of this map."),
+                map.contains(
+                    "2 framework file(s) and preflight (OPTIONS) call(s) are left out of this map."
+                ),
                 "{map}"
             );
             let bundle = api_bundle(&hosts.full[0].site, &[], "rever test", &Record::new());
@@ -3217,7 +3346,7 @@ pub(crate) mod tests {
             );
             assert!(
                 map.starts_with(
-                    "# API map\n\nThe scan saw only framework files. They are hidden.\n"
+                    "# API map\n\nThe scan saw only framework files and preflights. They are hidden.\n"
                 ),
                 "{map}"
             );
@@ -3310,7 +3439,9 @@ pub(crate) mod tests {
                 Lang::En,
             );
             assert!(
-                map.contains("2 framework file(s) are left out of this map."),
+                map.contains(
+                    "2 framework file(s) and preflight (OPTIONS) call(s) are left out of this map."
+                ),
                 "{map}"
             );
             let none = api_map_markdown(
@@ -3347,7 +3478,7 @@ pub(crate) mod tests {
                 "## 이전 세션에서 본 엔드포인트".to_owned(),
                 "엔드포인트 1개입니다. 이번 스캔은 이 엔드포인트를 호출하지 않았습니다.".to_owned(),
                 "마지막 상태 201".to_owned(),
-                "프레임워크 파일 3개는 이 지도에서 뺐습니다.".to_owned(),
+                "프레임워크 파일과 사전 요청(OPTIONS) 3개는 이 지도에서 뺐습니다.".to_owned(),
                 "- `GET /api/cart`: 장바구니를 읽습니다.".to_owned(),
             ] {
                 assert!(map.contains(&line), "{line}\n{map}");
