@@ -81,7 +81,9 @@ const PRIVATE_PARTS: [&str; 12] = [
 ];
 
 /// Parts of a name that say whose credential it is and not what it holds: they do not
-/// mask a credential word (`user_token`, `account_session`).
+/// mask a credential word (`user_token`, `account_session`). As the last part they
+/// name what the field holds, a user name or id (`x-session-user`, `token_account`),
+/// and mask it.
 const SUBJECT_PARTS: [&str; 4] = ["user", "account", "member", "customer"];
 
 /// `value` as the report prints it, in both the Credentials part and the parameter
@@ -95,7 +97,7 @@ pub(crate) fn shown(value: &str) -> Option<String> {
 /// of a dotted or bracketed path counts (`auth.email` is an email, `session[password]`
 /// a password), and a name of a password or of personal data never does, as the
 /// parameter tables of #239 mask it. A subject part ([`SUBJECT_PARTS`]) does not mask a
-/// credential word.
+/// credential word unless it is the last part.
 pub(crate) fn credential_name(name: &str) -> bool {
     let last = name
         .rsplit(['.', '[', ']'])
@@ -107,7 +109,11 @@ pub(crate) fn credential_name(name: &str) -> bool {
         .collect::<String>()
         .to_ascii_lowercase();
     let parts = name_parts(last);
-    let private = PRIVATE_WORDS.iter().any(|word| compact.contains(word))
+    let private = parts
+        .iter()
+        .rfind(|part| !part.is_empty())
+        .is_some_and(|part| SUBJECT_PARTS.contains(&part.as_str()))
+        || PRIVATE_WORDS.iter().any(|word| compact.contains(word))
         || parts
             .iter()
             .any(|part| PRIVATE_PARTS.contains(&part.as_str()))
@@ -1736,7 +1742,6 @@ mod tests {
             "userToken",
             "user_session",
             "account_token",
-            "x-session-user",
         ] {
             assert!(credential_name(name), "{name}");
         }
@@ -1761,6 +1766,12 @@ mod tests {
             "user_email",
             "username",
             "user_pwd",
+            // A subject as the last part holds the user, not the secret.
+            "x-session-user",
+            "session_user",
+            "auth_user",
+            "authUser",
+            "token_account",
             // A plain field under a credential named parent.
             "session.theme",
             "auth.provider",
