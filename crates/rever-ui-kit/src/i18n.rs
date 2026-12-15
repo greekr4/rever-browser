@@ -184,6 +184,11 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ("apiScan.params.where", "Where", "위치"),
     ("apiScan.params.yes", "yes", "예"),
     (
+        "apiScan.params.yesOf",
+        "yes ({n} of {n})",
+        "예 ({n}건 중 {n}건)",
+    ),
+    (
         "apiScan.report.frameworkFiles",
         "Framework files and preflights ({n})",
         "프레임워크 파일과 사전 요청 ({n}개)",

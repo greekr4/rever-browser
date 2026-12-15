@@ -22,6 +22,9 @@ use super::{Browser, data_dir, now_ms, tool_registry};
 /// The tools a scan's workers may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
 type ToolAllow = std::sync::Mutex<Option<&'static [&'static str]>>;
 
+/// An API scan's report sections and the parameter tables of their endpoints.
+type ApiTables = (crate::scan_report::ApiHosts, crate::scan_params::Tables);
+
 /// What an API scan holds while it runs and gives back when it ends.
 pub struct ScanHold {
     /// The scope the scan replaced.
@@ -546,13 +549,15 @@ impl Browser {
     /// shelf, and the findings of its site. No model call here: an API scan's
     /// summaries were written before ([`Self::scan_summaries_ready`]).
     fn scan_html(&self, scan: &crate::scan::ScanRun, cx: &Context<Self>) -> String {
-        rever_scan_report::render(&self.scan_report_input(scan, cx))
+        rever_scan_report::render(&self.scan_report_input(scan, None, cx))
     }
 
-    /// What [`Self::scan_html`] renders.
+    /// What [`Self::scan_html`] renders. An API scan's sections and parameter tables
+    /// are `built` when the caller has them already (the Markdown report read them).
     fn scan_report_input(
         &self,
         scan: &crate::scan::ScanRun,
+        built: Option<ApiTables>,
         cx: &Context<Self>,
     ) -> rever_scan_report::ReportInput {
         use rever_scope::findings_scope::{filter_by_origin, resolve_export_scope};
@@ -568,7 +573,7 @@ impl Browser {
             );
             meta.intensity = "Read only".to_owned();
             let seen = scan.api_seen();
-            let hosts = self.api_hosts(scan, cx);
+            let (hosts, tables) = built.unwrap_or_else(|| self.api_tables(scan, cx));
             let mut input = crate::scan_report::api_report_input(
                 meta,
                 target,
@@ -601,7 +606,6 @@ impl Browser {
             if let Some(outcome) = self.scan_summary.outcome(scan.since_ms) {
                 crate::scan_summary::apply(&mut input, &outcome);
             }
-            let tables = self.api_param_tables(scan, &hosts);
             crate::scan_params::attach(&mut input.endpoints, &hosts, &tables);
             // After the summaries: a framework file never gets one.
             input
@@ -859,31 +863,31 @@ impl Browser {
             .any(|action| matches!(action, crate::scan::ScanAction::ExportReport))
             && self.scan_summaries_ready(&mut scan, cx)
         {
-            let report = match scan.purpose() {
-                ScanPurpose::RedTeam => rever_tools_redteam::findings::export_findings(
+            // An API scan's sections and tables, read once for both reports.
+            let api = (scan.purpose() == ScanPurpose::ApiScan).then(|| self.api_tables(&scan, cx));
+            let report = match &api {
+                None => rever_tools_redteam::findings::export_findings(
                     &self.tool_context,
                     Some(scan.target()),
                     None,
                     false,
                 ),
                 // An API scan's Markdown report is its map.
-                ScanPurpose::ApiScan => {
-                    let hosts = self.api_hosts(&scan, cx);
+                Some((hosts, tables)) => {
                     let map = crate::scan_report::api_map_markdown(
-                        &hosts,
+                        hosts,
                         scan.target(),
                         scan.since_ms,
                         &self.scan_summaries(&scan),
-                        &self.api_left_out(&scan, &hosts, cx),
+                        &self.api_left_out(&scan, hosts, cx),
                         self.lang,
                     );
-                    let tables = self.api_param_tables(&scan, &hosts);
-                    Ok(map + &crate::scan_params::markdown(&hosts, &tables, self.lang))
+                    Ok(map + &crate::scan_params::markdown(hosts, tables, self.lang))
                 }
             };
             actions.extend(scan.set_report(report));
             // Built at every scan end, findings or not: the owner reads this one.
-            let input = self.scan_report_input(&scan, cx);
+            let input = self.scan_report_input(&scan, api, cx);
             scan.html = rever_scan_report::render(&input);
             let summaries = input
                 .endpoints
@@ -1255,11 +1259,17 @@ impl Browser {
         )
     }
 
-    /// What the API scan `scan` leaves out of its report: the pages it did not queue and
-    /// the framework files it kept out of `hosts`.
-    /// The parameter tables of the endpoints of `hosts`, read from the capture: the
-    /// newest calls of each section's host are copied out first, so the network tap
-    /// does not wait on the traffic lock while the tables are built.
+    /// The sections of the API scan `scan` and their parameter tables.
+    fn api_tables(&self, scan: &crate::scan::ScanRun, cx: &Context<Self>) -> ApiTables {
+        let hosts = self.api_hosts(scan, cx);
+        let tables = self.api_param_tables(scan, &hosts);
+        (hosts, tables)
+    }
+
+    /// The parameter tables of the endpoints of `hosts`, read from the capture: only
+    /// the calls made in the scan's own tabs after it started
+    /// ([`crate::scan_params::scan_row`]). The rows the tables read are copied out
+    /// first, so the network tap does not wait on the traffic lock while they are built.
     fn api_param_tables(
         &self,
         scan: &crate::scan::ScanRun,
@@ -1271,7 +1281,7 @@ impl Browser {
                 .traffic
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            hosts
+            let rows = hosts
                 .full
                 .iter()
                 .filter_map(|host| url::Url::parse(&host.site.base_url).ok())
@@ -1279,31 +1289,23 @@ impl Browser {
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .flat_map(|host| {
-                    store
-                        .list(&ListFilter {
-                            host: Some(host),
-                            limit: Some(500),
-                            ..ListFilter::default()
-                        })
-                        .into_iter()
-                        // Only the calls of the scan's pages: never the user's other
-                        // tabs or another local project on the same host.
-                        .filter(|row| {
-                            crate::scan_report::site_call(
-                                row,
-                                scan.target(),
-                                scan.since_ms,
-                                &scan.page_tabs,
-                            )
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>()
+                    store.list(&ListFilter {
+                        host: Some(host),
+                        limit: Some(500),
+                        ..ListFilter::default()
+                    })
                 })
+                .filter(|row| crate::scan_params::scan_row(row, scan.since_ms, &scan.page_tabs));
+            crate::scan_params::rows_read(hosts, rows)
+                .into_iter()
+                .cloned()
                 .collect()
         };
         crate::scan_params::endpoint_tables(hosts, &captured, self.lang)
     }
 
+    /// What the API scan `scan` leaves out of its report: the pages it did not queue and
+    /// the framework files it kept out of `hosts`.
     fn api_left_out(
         &self,
         scan: &crate::scan::ScanRun,

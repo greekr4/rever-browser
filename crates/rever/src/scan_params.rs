@@ -3,10 +3,12 @@
 //! what they answered (the fields of a JSON answer and the status codes). Built from
 //! the capture only, with no model.
 //!
-//! The examples come from the owner's real traffic, so each goes through
-//! [`example`]: a value whose name looks like a secret or personal data is masked, an
-//! id keeps its shape and not its value, a value the report's scrub would change or
-//! that looks like a token is masked, and the rest is cut to [`EXAMPLE_CHARS`].
+//! The examples come from the owner's real traffic and the report is a file the owner
+//! may share, so [`example`] shows a value only when it is plainly not personal: a
+//! boolean, null, a short number, or a short identifier-like word in the path or the
+//! query. A name that looks like a secret or personal data is masked, an id keeps its
+//! shape and not its value, and every other value (every string of a body included)
+//! shows its type only. A key of a JSON map that looks like data is written `{key}`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -29,11 +31,13 @@ const DEPTH: usize = 4;
 const ELEMENTS: usize = 5;
 /// The rows of one table. The caption counts the rest.
 const ROWS: usize = 60;
-/// The characters of an example.
-const EXAMPLE_CHARS: usize = 40;
+/// The bytes of a body or an answer a table reads: a larger one is not read.
+const BODY_MAX: usize = 1024 * 1024;
+/// Calls under which "yes" says how many calls it is from.
+const FEW_CALLS: usize = 5;
 
 /// Parts of a name that mark a secret or personal data: its value is never shown.
-const PRIVATE_WORDS: [&str; 24] = [
+const PRIVATE_WORDS: [&str; 34] = [
     "password",
     "passwd",
     "pwd",
@@ -58,6 +62,16 @@ const PRIVATE_WORDS: [&str; 24] = [
     "ssn",
     "card",
     "otp",
+    "pw",
+    "pass",
+    "pin",
+    "addr",
+    "nick",
+    "hp",
+    "jumin",
+    "rrn",
+    "code",
+    "nonce",
 ];
 
 /// Request headers a table lists besides the endpoint's own: the rest are what any
@@ -76,14 +90,15 @@ pub(crate) enum Place {
 /// What a table shows as the example of a parameter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Example {
-    /// A value safe to show, cut to [`EXAMPLE_CHARS`].
+    /// A value plainly not personal: see [`example`].
     Text(String),
     /// A value never shown: its name looks like a secret or personal data, or the
     /// value itself looks like one.
     Masked,
     /// An id: its shape (`uuid`, `hex`, `number`, `id`) and not its value.
     Shape(&'static str),
-    /// No example: an object or an array.
+    /// No example, the type only: an object, an array, or a value that may be
+    /// personal.
     None,
 }
 
@@ -122,33 +137,84 @@ pub(crate) fn calls_of<'a>(
     base_url: &str,
     captured: &'a [StoredRequest],
 ) -> Vec<&'a StoredRequest> {
-    captured
-        .iter()
-        .filter(|row| {
-            fits(
-                row,
-                &endpoint.command.method,
-                base_url,
-                &endpoint.command.path,
-            )
-        })
-        .take(CALLS_READ)
-        .collect()
+    Index::new(captured).calls(&endpoint.command.method, base_url, &endpoint.command.path)
 }
 
-/// Whether `row` is a call of `method` on `base_url` whose path fits `template`.
-fn fits(row: &StoredRequest, method: &str, base_url: &str, template: &str) -> bool {
-    row.method.eq_ignore_ascii_case(method)
-        && url::Url::parse(&row.url).is_ok_and(|url| {
-            let path: Vec<&str> = url.path().split('/').collect();
-            let template: Vec<&str> = template.split('/').collect();
-            url.origin().ascii_serialization() == base_url
-                && path.len() == template.len()
-                && template
-                    .iter()
-                    .zip(&path)
-                    .all(|(t, p)| t == p || is_slot(t))
-        })
+/// Whether `row` is a call of the scan's own pages: made in one of its tabs `tabs`
+/// after it started at `since`. The tables read no other row, so a value the user
+/// sent in another tab, before the scan or after it from the same tab, is never shown.
+pub(crate) fn scan_row(row: &StoredRequest, since: u64, tabs: &HashSet<u64>) -> bool {
+    row.started_at >= since && row.tab_id.is_some_and(|tab| tabs.contains(&tab))
+}
+
+/// The rows of `captured` that [`endpoint_tables`] reads for `hosts`: the calls of
+/// each endpoint and one of its preflights. The app copies only these out of the
+/// capture, and not every body of the hosts.
+pub(crate) fn rows_read<'a>(
+    hosts: &ApiHosts,
+    captured: impl IntoIterator<Item = &'a StoredRequest>,
+) -> Vec<&'a StoredRequest> {
+    let index = Index::new(captured);
+    let mut out: Vec<&StoredRequest> = Vec::new();
+    for host in &hosts.full {
+        for endpoint in &host.site.endpoints {
+            let command = &endpoint.command;
+            let base = &host.site.base_url;
+            let preflight = index.calls("OPTIONS", base, &command.path);
+            for row in index
+                .calls(&command.method, base, &command.path)
+                .into_iter()
+                .chain(preflight.into_iter().take(1))
+            {
+                if !out.iter().any(|known| std::ptr::eq(*known, row)) {
+                    out.push(row);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The captured rows by origin and method, each URL parsed once.
+struct Index<'a> {
+    rows: HashMap<(String, String), Vec<(Vec<String>, &'a StoredRequest)>>,
+}
+
+impl<'a> Index<'a> {
+    fn new(captured: impl IntoIterator<Item = &'a StoredRequest>) -> Self {
+        let mut rows: HashMap<(String, String), Vec<(Vec<String>, &'a StoredRequest)>> =
+            HashMap::new();
+        for row in captured {
+            let Ok(url) = url::Url::parse(&row.url) else {
+                continue;
+            };
+            let path = url.path().split('/').map(str::to_owned).collect();
+            rows.entry((
+                url.origin().ascii_serialization(),
+                row.method.to_ascii_uppercase(),
+            ))
+            .or_default()
+            .push((path, row));
+        }
+        Self { rows }
+    }
+
+    /// The calls of `method` on `base_url` whose path fits `template`, newest first, at
+    /// most [`CALLS_READ`].
+    fn calls(&self, method: &str, base_url: &str, template: &str) -> Vec<&'a StoredRequest> {
+        let template: Vec<&str> = template.split('/').collect();
+        self.rows
+            .get(&(base_url.to_owned(), method.to_ascii_uppercase()))
+            .into_iter()
+            .flatten()
+            .filter(|(path, _)| {
+                path.len() == template.len()
+                    && template.iter().zip(path).all(|(t, p)| t == p || is_slot(t))
+            })
+            .map(|(_, row)| *row)
+            .take(CALLS_READ)
+            .collect()
+    }
 }
 
 /// A path template's slot: `{id0}`.
@@ -185,17 +251,18 @@ pub(crate) fn params(endpoint: &ShelfEndpoint, calls: &[&StoredRequest]) -> Para
                         Place::Path,
                         name.clone(),
                         kind(&value),
-                        example(&name, &value),
+                        example(Place::Path, &name, &value),
                     ));
                 }
             }
             for (name, value) in url.query_pairs() {
                 let value = scalar(&value);
+                let name = key_segment(&name);
                 sent.push((
                     Place::Query,
-                    name.to_string(),
+                    name.clone(),
                     kind(&value),
-                    example(&name, &value),
+                    example(Place::Query, &name, &value),
                 ));
             }
         }
@@ -207,7 +274,7 @@ pub(crate) fn params(endpoint: &ShelfEndpoint, calls: &[&StoredRequest]) -> Para
                     Place::Header,
                     lower.clone(),
                     "string",
-                    example(&lower, &value),
+                    example(Place::Header, &lower, &value),
                 ));
             }
         }
@@ -303,6 +370,9 @@ fn read_body(
     body: &str,
     content_type: Option<&str>,
 ) -> Option<Vec<(String, &'static str, Example)>> {
+    if body.len() > BODY_MAX {
+        return None;
+    }
     let mut fields = Vec::new();
     if let Ok(value) = serde_json::from_str::<Value>(body) {
         flatten("", &value, 0, &mut fields);
@@ -315,7 +385,9 @@ fn read_body(
     }
     for (name, value) in url::form_urlencoded::parse(body.as_bytes()) {
         let value = scalar(&value);
-        fields.push((name.to_string(), kind(&value), example(&name, &value)));
+        let name = key_segment(&name);
+        let example = example(Place::Body, &name, &value);
+        fields.push((name, kind(&value), example));
     }
     Some(fields)
 }
@@ -329,12 +401,17 @@ fn json_answer(call: &StoredRequest) -> Option<Value> {
     if !json || call.response_body_base64 == Some(true) {
         return None;
     }
-    serde_json::from_str(call.response_body.as_deref()?).ok()
+    let body = call.response_body.as_deref()?;
+    if body.len() > BODY_MAX {
+        return None;
+    }
+    serde_json::from_str(body).ok()
 }
 
-/// Each field of `value` under `path`, as its dotted path, its type and its example.
-/// An object's fields go [`DEPTH`] levels deep, and an array's elements are read as
-/// one (`items[]`), from the first [`ELEMENTS`] of them.
+/// Each field of `value` under `path`, as its dotted path, its type and its example
+/// (as a body field's). An object's fields go [`DEPTH`] levels deep, and an array's
+/// elements are read as one (`items[]`), from the first [`ELEMENTS`] of them. A key
+/// that looks like data is written `{key}` ([`key_segment`]), and equal paths merge.
 fn flatten(
     path: &str,
     value: &Value,
@@ -343,15 +420,16 @@ fn flatten(
 ) {
     let mut push = |path: String| {
         if !out.iter().any(|(known, ..)| *known == path) {
-            let example = example(&path, value);
+            let example = example(Place::Body, &path, value);
             out.push((path, kind(value), example));
         }
     };
     match value {
         Value::Object(map) if depth < DEPTH && !map.is_empty() => {
             for (key, child) in map {
+                let key = key_segment(key);
                 let child_path = if path.is_empty() {
-                    key.clone()
+                    key
                 } else {
                     format!("{path}.{key}")
                 };
@@ -366,6 +444,23 @@ fn flatten(
         }
         _ if path.is_empty() => {}
         _ => push(path.to_owned()),
+    }
+}
+
+/// A key of a JSON map or a form as a table writes it: `{key}` when it looks like data
+/// and not a field name (an email, a user name, a phone number or an id used as a
+/// key): any non-ASCII character, `@`, whitespace, 4 or more digits, or more than 40
+/// characters.
+fn key_segment(key: &str) -> String {
+    let data = !key.is_ascii()
+        || key.contains('@')
+        || key.contains(char::is_whitespace)
+        || key.chars().filter(char::is_ascii_digit).count() >= 4
+        || key.len() > 40;
+    if data {
+        "{key}".to_owned()
+    } else {
+        key.to_owned()
     }
 }
 
@@ -421,14 +516,29 @@ fn id_name(name: &str) -> bool {
         || last.ends_with("ID")
 }
 
-/// The example a table shows for the value of `name`: see the module's text.
-pub(crate) fn example(name: &str, value: &Value) -> Example {
+/// The example a table shows for the value of `name` sent in `place`. An allow list:
+/// a name that looks private is masked, a path slot is an `<id>`, an id or a long
+/// number keeps its shape, and a value is shown only when it is a boolean, null, a
+/// number under 6 digits, or (in the query, or a content type) a short identifier-like
+/// word with fewer than 4 digits.
+/// Anything else, every string of a body included, shows its type only.
+pub(crate) fn example(place: Place, name: &str, value: &Value) -> Example {
     static UUID: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
             .expect("constant pattern")
     });
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_.:-]{0,23}$").expect("constant pattern"));
+    static MIME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[a-z]+/[a-z0-9.+-]{1,40}(; ?charset=[A-Za-z0-9-]{1,20})?$")
+            .expect("constant pattern")
+    });
     if private(name) {
         return Example::Masked;
+    }
+    if place == Place::Path {
+        // A slot can hold a user name or a slug as well as an id.
+        return Example::Shape("id");
     }
     match value {
         Value::Null => Example::Text("null".to_owned()),
@@ -446,7 +556,11 @@ pub(crate) fn example(name: &str, value: &Value) -> Example {
             }
         }
         Value::String(text) => {
-            let digits = text.chars().filter(char::is_ascii_digit).count();
+            let shown = match place {
+                Place::Query => WORD.is_match(text),
+                Place::Header => name == "content-type" && MIME.is_match(text),
+                Place::Path | Place::Body => false,
+            };
             if UUID.is_match(text) {
                 Example::Shape("uuid")
             } else if text.len() >= 16 && text.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -455,30 +569,17 @@ pub(crate) fn example(name: &str, value: &Value) -> Example {
                 Example::Shape("number")
             } else if id_name(name) && !text.is_empty() {
                 Example::Shape("id")
-            } else if scrub(text) != *text
-                || text.contains('@')
-                || digits >= 7
-                || (text.chars().count() >= 24 && !text.contains(char::is_whitespace))
+            } else if shown
+                && text.chars().filter(char::is_ascii_digit).count() < 4
+                && scrub(text) == *text
             {
-                // A secret pattern, an email, a phone or card number, or a token.
-                Example::Masked
+                Example::Text(text.clone())
             } else {
-                Example::Text(cut(text))
+                Example::None
             }
         }
         Value::Array(_) | Value::Object(_) => Example::None,
     }
-}
-
-/// `text` cut to [`EXAMPLE_CHARS`] characters, on one line.
-fn cut(text: &str) -> String {
-    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() <= EXAMPLE_CHARS {
-        return line;
-    }
-    let mut short: String = line.chars().take(EXAMPLE_CHARS - 1).collect();
-    short.push('…');
-    short
 }
 
 /// The tables of `params` in `lang`: a request table and a response table, or a
@@ -591,6 +692,9 @@ fn required(param: &Param, lang: Lang) -> String {
     }
     match (param.seen, param.of) {
         (_, 0 | 1) => lang.t("apiScan.params.oneCall").to_owned(),
+        (_, of) if param.seen >= of && of < FEW_CALLS => lang
+            .t("apiScan.params.yesOf")
+            .replace("{n}", &of.to_string()),
         (seen, of) if seen >= of => lang.t("apiScan.params.yes").to_owned(),
         (seen, of) => lang
             .t("apiScan.params.no")
@@ -605,14 +709,16 @@ pub(crate) type Tables = HashMap<(String, String, String), Vec<Table>>;
 
 pub(crate) fn endpoint_tables(hosts: &ApiHosts, captured: &[StoredRequest], lang: Lang) -> Tables {
     let mut out = Tables::new();
+    let index = Index::new(captured);
     for host in &hosts.full {
         for endpoint in &host.site.endpoints {
-            let calls = calls_of(endpoint, &host.site.base_url, captured);
+            let command = &endpoint.command;
+            let calls = index.calls(&command.method, &host.site.base_url, &command.path);
             // The browser's CORS preflight of this call: its row is hidden, so the real
             // call says it was seen.
-            let preflight = captured
-                .iter()
-                .any(|row| fits(row, "OPTIONS", &host.site.base_url, &endpoint.command.path));
+            let preflight = !index
+                .calls("OPTIONS", &host.site.base_url, &command.path)
+                .is_empty();
             let key = (
                 host.site.title.clone(),
                 endpoint.command.method.clone(),
@@ -697,7 +803,15 @@ pub(crate) fn markdown(hosts: &ApiHosts, tables: &Tables, lang: Lang) -> String 
                         .enumerate()
                         .map(|(i, cell)| match i {
                             0 if !cell.is_empty() => {
-                                format!("`{}`", cell.replace('`', "'").replace('|', "\\|"))
+                                let cell: String = cell
+                                    .chars()
+                                    .map(|c| match c {
+                                        '\n' | '\r' => ' ',
+                                        '`' => '\'',
+                                        _ => c,
+                                    })
+                                    .collect();
+                                format!("`{}`", cell.replace('|', "\\|"))
                             }
                             _ => md_text(cell),
                         })
@@ -853,7 +967,11 @@ mod tests {
             ),
         ];
         let found = read(&save, &calls);
-        assert_eq!(required(param(&found, "title"), Lang::En), "yes");
+        assert_eq!(required(param(&found, "title"), Lang::En), "yes (2 of 2)");
+        assert_eq!(
+            required(param(&found, "title"), Lang::Ko),
+            "예 (2건 중 2건)"
+        );
         assert_eq!(required(param(&found, "tag"), Lang::En), "no (1 of 2)");
         assert_eq!(required(param(&found, "draft"), Lang::En), "no (1 of 2)");
         assert_eq!(param(&found, "draft").place, Place::Query);
@@ -878,7 +996,7 @@ mod tests {
     }
 
     #[test]
-    fn a_path_slot_is_required_and_keeps_its_shape() {
+    fn a_path_slot_is_required_and_shows_only_an_id() {
         let item = structure("GET", "/api/items/{id0}");
         let calls = [
             call("GET", &format!("{BASE}/api/items/123456"), None, 200, "{}"),
@@ -889,8 +1007,42 @@ mod tests {
         assert_eq!(found.calls, 1);
         let slot = param(&found, "id0");
         assert_eq!(slot.place, Place::Path);
-        assert_eq!(slot.example, Example::Shape("number"));
+        assert_eq!(slot.example, Example::Shape("id"));
         assert_eq!(required(slot, Lang::En), "yes");
+        // A slot holding a user name or a slug is still only an id.
+        let user = structure("GET", "/api/users/{id0}");
+        let found = read(
+            &user,
+            &[call(
+                "GET",
+                &format!("{BASE}/api/users/kim.made-up"),
+                None,
+                200,
+                "{}",
+            )],
+        );
+        assert_eq!(param(&found, "id0").example, Example::Shape("id"));
+    }
+
+    #[test]
+    fn yes_says_how_many_calls_it_is_from_under_five() {
+        let save = structure("POST", "/api/save");
+        let calls: Vec<StoredRequest> = (0..5)
+            .map(|_| {
+                call(
+                    "POST",
+                    &format!("{BASE}/api/save"),
+                    Some(r#"{"a":1}"#),
+                    200,
+                    "{}",
+                )
+            })
+            .collect();
+        assert_eq!(
+            required(param(&read(&save, &calls[..4]), "a"), Lang::En),
+            "yes (4 of 4)"
+        );
+        assert_eq!(required(param(&read(&save, &calls), "a"), Lang::En), "yes");
     }
 
     #[test]
@@ -908,55 +1060,118 @@ mod tests {
             "client_secret",
             "authCode",
             "csrf",
+            "pw",
+            "userPw",
+            "pass",
+            "pin",
+            "addr1",
+            "nickname",
+            "hp",
+            "jumin",
+            "rrn",
+            "code",
+            "nonce",
         ] {
             assert_eq!(
-                example(name, &Value::String("plain".to_owned())),
+                example(Place::Query, name, &Value::String("plain".to_owned())),
                 Example::Masked,
                 "{name}"
             );
         }
         assert_eq!(
-            example("title", &Value::String("plain".to_owned())),
+            example(Place::Query, "sort", &Value::String("plain".to_owned())),
             Example::Text("plain".to_owned())
         );
     }
 
     #[test]
-    fn values_that_look_private_are_masked_and_ids_keep_their_shape() {
+    fn personal_text_never_reaches_an_example() {
         let text = |value: &str| Value::String(value.to_owned());
+        let cases = [
+            // Free text in a body or the query.
+            (Place::Body, "memo", text("call me after six")),
+            (Place::Body, "content", text("a made-up note")),
+            (Place::Query, "query", text("made up search words")),
+            (Place::Body, "title", text("plain")),
+            // A Korean name under a field that is not on the name list.
+            (Place::Body, "writer", text("\u{d64d}\u{ae38}\u{b3d9}")),
+            (Place::Query, "receiver", text("\u{d64d}\u{ae38}\u{b3d9}")),
+            // An address.
+            (Place::Body, "addr", text("12 Made-up Road")),
+            (Place::Query, "location", text("12 Made-up Road")),
+            // A short password under a name that does not say so.
+            (Place::Body, "pw", text("hunter22")),
+            (Place::Body, "value", text("hunter22")),
+            (Place::Body, "p", text("hunter22")),
+            // A 4 or 5 digit code.
+            (Place::Body, "code", text("4821")),
+            (Place::Query, "code", Value::from(48213)),
+            (Place::Body, "otp", Value::from(4821)),
+            (Place::Body, "v", text("4821")),
+        ];
+        for (place, name, value) in cases {
+            let shown = example(place, name, &value);
+            assert!(
+                matches!(shown, Example::None | Example::Masked),
+                "{name} = {value} showed {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_plain_values_are_shown() {
+        let text = |value: &str| Value::String(value.to_owned());
+        let shown = |place, name: &str, value: Value| example(place, name, &value);
         assert_eq!(
-            example("note", &text("someone@made-up.test")),
-            Example::Masked
+            shown(Place::Query, "sort", text("created_at")),
+            Example::Text("created_at".to_owned())
         );
-        assert_eq!(example("note", &text("010-1234-5678")), Example::Masked);
         assert_eq!(
-            example("note", &text("eyJhbGciOiJIUzI1NiJ9abcdefgh")),
-            Example::Masked
+            shown(Place::Body, "draft", Value::Bool(true)),
+            Example::Text("true".to_owned())
         );
         assert_eq!(
-            example("ref", &text("3f2b8c1e-0000-4000-8000-0123456789ab")),
-            Example::Shape("uuid")
+            shown(Place::Body, "next", Value::Null),
+            Example::Text("null".to_owned())
         );
         assert_eq!(
-            example("ref", &text("0123456789abcdef0123")),
-            Example::Shape("hex")
-        );
-        assert_eq!(example("jobId", &text("job-abc")), Example::Shape("id"));
-        assert_eq!(
-            example("page", &Value::from(3)),
+            shown(Place::Body, "page", Value::from(3)),
             Example::Text("3".to_owned())
+        );
+        // A word in a body is text someone may have typed.
+        assert_eq!(shown(Place::Body, "status", text("active")), Example::None);
+        // Too long, a space, or not starting with a letter.
+        assert_eq!(
+            shown(Place::Query, "tag", text("abcdefghijklmnopqrstuvwxy")),
+            Example::None
+        );
+        assert_eq!(shown(Place::Query, "tag", text("a b")), Example::None);
+        assert_eq!(shown(Place::Query, "tag", text("1abc")), Example::None);
+        assert_eq!(
+            shown(Place::Body, "count", Value::from(123456)),
+            Example::Shape("number")
         );
     }
 
     #[test]
-    fn a_long_example_is_cut_to_forty_characters() {
-        let long = "a made up sentence that runs on well past the forty character cut";
-        let Example::Text(cut) = example("title", &Value::String(long.to_owned())) else {
-            panic!("not text");
-        };
-        assert_eq!(cut.chars().count(), EXAMPLE_CHARS);
-        assert!(cut.ends_with('…'));
-        assert!(long.starts_with(cut.trim_end_matches('…')));
+    fn values_that_look_private_are_hidden_and_ids_keep_their_shape() {
+        let text = |value: &str| Value::String(value.to_owned());
+        let query = |name: &str, value: Value| example(Place::Query, name, &value);
+        assert_eq!(query("note", text("someone@made-up.test")), Example::None);
+        assert_eq!(query("note", text("010-1234-5678")), Example::None);
+        // Word-shaped but token-like: 4 or more digits.
+        assert_eq!(query("state", text("af3k29x8q71z")), Example::None);
+        assert_eq!(query("v", text("hunter2222")), Example::None);
+        assert_eq!(
+            query("ref", text("3f2b8c1e-0000-4000-8000-0123456789ab")),
+            Example::Shape("uuid")
+        );
+        assert_eq!(
+            query("ref", text("0123456789abcdef0123")),
+            Example::Shape("hex")
+        );
+        assert_eq!(query("jobId", text("job-abc")), Example::Shape("id"));
+        assert_eq!(query("userId", Value::from(12)), Example::Shape("number"));
     }
 
     #[test]
@@ -977,6 +1192,67 @@ mod tests {
             Example::Text("application/json".to_owned())
         );
         assert!(found.request.iter().all(|p| p.name != "accept-language"));
+        let mut odd = call("GET", &format!("{BASE}/api/me"), None, 200, "{}");
+        odd.request_headers.as_mut().unwrap().insert(
+            "content-type".to_owned(),
+            "text/plain; name=made-up person".to_owned(),
+        );
+        assert_eq!(
+            param(&read(&me, &[odd]), "content-type").example,
+            Example::None
+        );
+    }
+
+    #[test]
+    fn a_map_keyed_by_data_writes_the_key_as_a_slot() {
+        let me = structure("GET", "/api/me");
+        let answer = concat!(
+            r#"{"byEmail":{"someone@made-up.test":{"seen":true},"other@made-up.test":{"seen":false}},"#,
+            r#""byId":{"1234567":{"n":1},"7654321":{"n":2}},"#,
+            "\"byName\":{\"\u{d64d}\u{ae38}\u{b3d9}\":1},",
+            r#""a key with spaces":1,"v2":{"rev1":1}}"#
+        );
+        let found = read(
+            &me,
+            &[call("GET", &format!("{BASE}/api/me"), None, 200, answer)],
+        );
+        let paths: Vec<&str> = found
+            .response
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "byEmail.{key}.seen",
+                "byId.{key}.n",
+                "byName.{key}",
+                "{key}",
+                "v2.rev1"
+            ]
+        );
+        for data in ["someone@", "1234567", "\u{d64d}", "spaces"] {
+            assert!(paths.iter().all(|path| !path.contains(data)), "{data}");
+        }
+    }
+
+    #[test]
+    fn a_body_over_the_read_limit_is_not_read() {
+        let save = structure("POST", "/api/save");
+        let big = format!(r#"{{"pad":"{}"}}"#, "x".repeat(BODY_MAX));
+        let found = read(
+            &save,
+            &[call(
+                "POST",
+                &format!("{BASE}/api/save"),
+                Some(&big),
+                200,
+                &big,
+            )],
+        );
+        assert_eq!(found.unread_bodies, 1);
+        assert!(found.response.is_empty());
+        assert!(found.request.iter().all(|p| p.name != "pad"));
     }
 
     #[test]
@@ -1092,10 +1368,11 @@ mod tests {
             assert!(!html.contains(secret), "{secret} in the HTML");
         }
         assert!(
-            markdown.contains("| `title` | body | string | one call only | plain |"),
+            markdown.contains("| `title` | body | string | one call only |  |"),
             "{markdown}"
         );
-        assert!(html.contains("<td>plain</td>"));
+        assert!(!markdown.contains("plain"));
+        assert!(!html.contains("plain"));
     }
 
     #[test]
@@ -1148,7 +1425,7 @@ mod tests {
              | Name | Where | Type | Required | Example |\n\
              | --- | --- | --- | --- | --- |\n\
              | `content-type` | header | string | one call only | application/json |\n\
-             | `title` | body | string | one call only | one |\n\
+             | `title` | body | string | one call only |  |\n\
              | `user.email` | body | string | one call only | masked |\n\n\
              Response fields (status 201)\n\n\
              | Field | Type |\n\
@@ -1159,8 +1436,35 @@ mod tests {
     }
 
     #[test]
+    fn a_name_with_a_line_break_keeps_its_markdown_row_whole() {
+        let save = structure("POST", "/api/save");
+        let hosts = hosts(vec![save]);
+        let row = call(
+            "POST",
+            &format!("{BASE}/api/save?a%0Ab=1&made%60up%7Cname=2"),
+            None,
+            200,
+            "",
+        );
+        let tables = endpoint_tables(&hosts, &[row], Lang::En);
+        let markdown = markdown(&hosts, &tables, Lang::En);
+        assert!(markdown.contains("| `{key}` | query |"), "{markdown}");
+        assert!(
+            markdown.contains("| `made'up\\|name` | query |"),
+            "{markdown}"
+        );
+        assert!(
+            markdown
+                .lines()
+                .filter(|line| line.starts_with('|'))
+                .all(|line| line.ends_with('|')),
+            "{markdown}"
+        );
+    }
+
+    #[test]
     fn a_local_scan_tables_hold_nothing_of_another_project_or_tab() {
-        use crate::scan_report::{SiteCalls, api_hosts, api_report_input, api_shelf, site_call};
+        use crate::scan_report::{SiteCalls, api_hosts, api_report_input, api_shelf};
         use std::collections::HashSet;
         const LOCAL: &str = "http://127.0.0.1:8765/";
         let mut items = structure("POST", "/api/items");
@@ -1215,17 +1519,36 @@ mod tests {
                 9,
                 "http://localhost:3000/",
             ),
+            // The scan's tab before the scan started.
+            {
+                let mut row = at(
+                    call(
+                        "POST",
+                        "http://127.0.0.1:8766/api/items",
+                        Some(r#"{"early":true}"#),
+                        200,
+                        "{}",
+                    ),
+                    7,
+                    LOCAL,
+                );
+                row.started_at = 50;
+                row
+            },
         ];
         let tabs = HashSet::from([7]);
         let mut calls = SiteCalls::default();
         calls.read(&captured, LOCAL, 100, &tabs);
         let hosts = api_hosts(&api_shelf(&shelf, 100), &[], &calls, LOCAL);
         // What the app hands the tables: the scan's own calls only.
-        let rows: Vec<StoredRequest> = captured
-            .iter()
-            .filter(|row| site_call(row, LOCAL, 100, &tabs))
-            .cloned()
-            .collect();
+        let rows: Vec<StoredRequest> = rows_read(
+            &hosts,
+            captured.iter().filter(|row| scan_row(row, 100, &tabs)),
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+        assert_eq!(rows.len(), 1);
         let tables = endpoint_tables(&hosts, &rows, Lang::En);
         let markdown = markdown(&hosts, &tables, Lang::En);
         let mut input = api_report_input(
@@ -1248,6 +1571,7 @@ mod tests {
             "saved",
             "stray",
             "from-the-other-tab",
+            "early",
         ] {
             assert!(
                 !markdown.contains(other),
