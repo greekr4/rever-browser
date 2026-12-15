@@ -136,15 +136,44 @@ const PAGES_PER_PARENT: usize = 8;
 /// the shape's first explored page, before the rest of the shape is left out. A
 /// page that finds one starts the count again.
 const SHAPE_REPEATS: u8 = 2;
+/// [`SHAPE_REPEATS`] for sibling pages whose last segment is a plain word
+/// (`/tag/react`, `/tag/vite`). Pages right under `/` are no such group.
+const WORD_REPEATS: u8 = 4;
+/// Pages in a row of a host other than the target's that found no new endpoint
+/// before the rest of the host is left out. The target's host never closes.
+const HOST_REPEATS: u8 = 5;
 
-/// How the pages of one shape went: the shape is sampled, not walked.
+/// A kind of page group that is sampled, not walked ([`ScanRun::repeat_groups`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Group {
+    /// Pages of one shape: `/article/*`.
+    Items,
+    /// Plain word siblings under one parent: `/tag/`.
+    Words,
+    /// Pages of one host other than the target's.
+    Host,
+}
+
+impl Group {
+    /// Pages in a row that found no new endpoint before the group closes.
+    fn repeats(self) -> u8 {
+        match self {
+            Group::Items => SHAPE_REPEATS,
+            Group::Words => WORD_REPEATS,
+            Group::Host => HOST_REPEATS,
+        }
+    }
+}
+
+/// How the pages of one group went.
 #[derive(Debug, Default)]
 struct ShapeRun {
-    /// A page of the shape was explored.
+    /// A page of the group was explored.
     explored: bool,
-    /// Pages in a row since then that found no new endpoint.
+    /// Pages in a row that found no new endpoint: after the first explored one for
+    /// a shape, from the first for a host.
     repeats: u8,
-    /// The shape had its [`SHAPE_REPEATS`]: its other pages are left out.
+    /// The group had its [`Group::repeats`]: its other pages are left out.
     closed: bool,
 }
 /// The page budget a Red Team scan starts with when the dialog's field is empty. It
@@ -190,7 +219,8 @@ fn names_an_item(segment: &str) -> bool {
 /// under: its path, or its hash route when it has one, without the last segment
 /// (`/article/*` for `/article/how-to`). `None` for a top level page and for a last
 /// segment that names a screen ([`names_an_item`]): those always queue.
-fn parent_shape(url: &str) -> Option<String> {
+/// [`parent_group`] gives the parent of a screen as `/my/`.
+fn parent_group(url: &str) -> Option<String> {
     let key = shape_of(url)?;
     let rest = key.split_once("://")?.1;
     let page = &rest[rest.find('/')?..];
@@ -207,7 +237,19 @@ fn parent_shape(url: &str) -> Option<String> {
         )
     };
     let (parent, last) = tail.rsplit_once('/')?;
-    (!parent.is_empty() && names_an_item(last)).then(|| format!("{head}{parent}/*"))
+    (!parent.is_empty()).then(|| {
+        if names_an_item(last) {
+            format!("{head}{parent}/*")
+        } else {
+            format!("{head}{parent}/")
+        }
+    })
+}
+
+/// The shape of a page whose last segment names an item, under its parent:
+/// `/article/*`. `None` for a top level page and for a screen.
+fn parent_shape(url: &str) -> Option<String> {
+    parent_group(url).filter(|parent| parent.ends_with("/*"))
 }
 /// The longest an API scan reads the target's links before it starts, counted from
 /// when the target's tab opened; also how long the app waits for one read's answer.
@@ -957,10 +999,12 @@ pub struct ScanRun {
     left_out: std::collections::HashSet<String>,
     /// Pages left out under each parent that had its [`PAGES_PER_PARENT`].
     cut_parents: std::collections::BTreeMap<String, usize>,
-    /// The sampling of each page shape ([`SHAPE_REPEATS`]).
-    shapes: std::collections::HashMap<String, ShapeRun>,
+    /// The sampling of each page group ([`Group`]).
+    shapes: std::collections::HashMap<(Group, String), ShapeRun>,
     /// Pages left out of each shape that had its repeats.
     repeat_shapes: std::collections::BTreeMap<String, usize>,
+    /// Pages left out of each host that had its [`HOST_REPEATS`].
+    repeat_hosts: std::collections::BTreeMap<String, usize>,
     /// The shapes a tab was given a page of: their next pages wait behind new shapes.
     visited_shapes: std::collections::HashSet<String>,
     /// Calls new to the scan ([`novelty::novelty_key`]) each page sent, by page URL.
@@ -1090,6 +1134,7 @@ impl ScanRun {
             cut_parents: Default::default(),
             shapes: Default::default(),
             repeat_shapes: Default::default(),
+            repeat_hosts: Default::default(),
             visited_shapes: Default::default(),
             found: Default::default(),
             novel: Default::default(),
@@ -1573,47 +1618,68 @@ impl ScanRun {
         }
     }
 
-    /// The group whose pages [`SHAPE_REPEATS`] counts together: today the page's
-    /// shape ([`parent_shape`]).
-    fn repeat_group(url: &str) -> Option<String> {
-        parent_shape(url)
+    /// The groups `url` is sampled in: its shape or its plain word siblings, and its
+    /// host when that is not the target's.
+    fn repeat_groups(&self, url: &str) -> Vec<(Group, String)> {
+        let mut groups = Vec::new();
+        if let Some(parent) = parent_group(url) {
+            let kind = if parent.ends_with("/*") {
+                Group::Items
+            } else {
+                Group::Words
+            };
+            groups.push((kind, parent));
+        }
+        let host = |url: &str| url::Url::parse(url).ok()?.host_str().map(str::to_owned);
+        if let Some(own) = host(url)
+            && Some(&own) != host(&self.target).as_ref()
+        {
+            groups.push((Group::Host, own));
+        }
+        groups
     }
 
-    /// The page `url` was explored and its tab called `found` new endpoints. After
-    /// the first page of its shape, [`SHAPE_REPEATS`] pages in a row that found none
-    /// leave the rest of the shape out.
+    /// The page `url` was explored and its tab called `found` new endpoints. Each
+    /// group of the page ([`Self::repeat_groups`]) that had its [`Group::repeats`]
+    /// pages in a row that found none leaves the rest of its pages out.
     fn sample(&mut self, url: &str, found: u32) {
-        let Some(shape) = Self::repeat_group(url) else {
-            return;
+        for (group, key) in self.repeat_groups(url) {
+            let run = self.shapes.entry((group, key.clone())).or_default();
+            // A closed group stays closed: a page of it still running cannot reopen it.
+            if run.closed {
+                continue;
+            }
+            if group != Group::Host && !std::mem::replace(&mut run.explored, true) {
+                continue;
+            }
+            run.repeats = if found == 0 {
+                run.repeats.saturating_add(1)
+            } else {
+                0
+            };
+            if run.repeats < group.repeats() {
+                continue;
+            }
+            run.closed = true;
+            self.close_group(group, key);
+        }
+    }
+
+    /// Leave out the waiting pages of a group that had its repeats.
+    fn close_group(&mut self, group: Group, key: String) {
+        let repeats = group.repeats();
+        let (whose, event) = match group {
+            Group::Host => (format!("on {key}"), "host_sampled"),
+            Group::Items | Group::Words => (format!("of {key}"), "shape_sampled"),
         };
-        let run = self.shapes.entry(shape.clone()).or_default();
-        // A closed shape stays closed: a page of it still running cannot reopen it.
-        if run.closed {
-            return;
-        }
-        if !std::mem::replace(&mut run.explored, true) {
-            return;
-        }
-        run.repeats = if found == 0 {
-            run.repeats.saturating_add(1)
-        } else {
-            0
-        };
-        if run.repeats < SHAPE_REPEATS {
-            return;
-        }
-        run.closed = true;
         self.log(
             LineKind::Phase,
             format!(
-                "{SHAPE_REPEATS} pages of {shape} in a row found no new endpoint. Its other pages are left out"
+                "{repeats} pages {whose} in a row found no new endpoint. Its other pages are left out"
             ),
             None,
         );
-        self.record(
-            "shape_sampled",
-            json!({ "shape": shape, "repeats": SHAPE_REPEATS }),
-        );
+        self.record(event, json!({ "group": key, "repeats": repeats }));
         // The pages that wait without a tab leave the queue.
         let waiting = self.without_a_tab();
         let out: Vec<String> = self
@@ -1622,7 +1688,10 @@ impl ScanRun {
             .filter(|job| {
                 job.attempts == 0
                     && waiting(job)
-                    && Self::repeat_group(&job.url).as_ref() == Some(&shape)
+                    && self
+                        .repeat_groups(&job.url)
+                        .iter()
+                        .any(|(kind, of)| *kind == group && *of == key)
             })
             .map(|job| job.url.clone())
             .collect();
@@ -1631,28 +1700,34 @@ impl ScanRun {
         self.explore_queued = self.explore_queued.saturating_sub(out.len());
         for url in out {
             self.mark_tile(&url, TabStatus::Skipped, 0);
-            self.leave_out_repeat(shape.clone(), &url);
+            self.leave_out_repeat(group, key.clone(), &url);
         }
     }
 
-    /// Whether `url` belongs to a shape that had its repeats: then it is left out.
+    /// Whether `url` belongs to a group that had its repeats: then it is left out.
     fn repeat_shape(&mut self, url: &str) -> bool {
-        let Some(shape) = Self::repeat_group(url) else {
+        let closed = self.repeat_groups(url).into_iter().find(|(group, key)| {
+            self.shapes
+                .get(&(*group, key.clone()))
+                .is_some_and(|run| run.closed)
+        });
+        let Some((group, key)) = closed else {
             return false;
         };
-        if !self.shapes.get(&shape).is_some_and(|run| run.closed) {
-            return false;
-        }
-        self.leave_out_repeat(shape, url);
+        self.leave_out_repeat(group, key, url);
         true
     }
 
-    /// Count `url` as left out of `shape`, once per page shape.
-    fn leave_out_repeat(&mut self, shape: String, url: &str) {
-        if let Some(key) = shape_of(url)
-            && self.left_out.insert(key)
+    /// Count `url` as left out of the group `key`, once per page shape.
+    fn leave_out_repeat(&mut self, group: Group, key: String, url: &str) {
+        if let Some(page) = shape_of(url)
+            && self.left_out.insert(page)
         {
-            *self.repeat_shapes.entry(shape).or_default() += 1;
+            let counts = match group {
+                Group::Host => &mut self.repeat_hosts,
+                Group::Items | Group::Words => &mut self.repeat_shapes,
+            };
+            *counts.entry(key).or_default() += 1;
         }
     }
 
@@ -3395,6 +3470,9 @@ impl ScanRun {
         skipped.extend(self.repeat_shapes.iter().map(|(shape, count)| {
             format!("{count} page(s) of {shape} were left out: its pages found no new endpoint")
         }));
+        skipped.extend(self.repeat_hosts.iter().map(|(host, count)| {
+            format!("{count} page(s) on {host} were left out: its pages found no new endpoint")
+        }));
         for line in skipped {
             self.log(LineKind::Phase, line, None);
         }
@@ -3604,6 +3682,7 @@ impl ScanRun {
                     "parents": self.cut_parents,
                     "ledger_full": self.ledger_left_out,
                     "repeats": self.repeat_shapes,
+                    "hosts": self.repeat_hosts,
                 },
                 "summaries": summaries,
                 "findings": self.findings,
@@ -7588,6 +7667,53 @@ mod api_scan_tests {
         }
 
         #[test]
+        fn a_fruitless_other_host_closes_after_five_and_the_target_host_never_does() {
+            let mut scan = with_queued(&[]);
+            let other = |n: u32| format!("http://localhost:8099/p{n}");
+            let root = |n: u32| format!("{LAB}page{n}");
+            for n in 1..=7 {
+                scan.queue_page(other(n));
+                scan.queue_page(root(n));
+            }
+            for n in 1..=4 {
+                explored(&mut scan, &[(other(n), 0), (root(n), 0)]);
+            }
+            let before = queued(&scan).len();
+            explored(&mut scan, &[(other(5), 0), (root(5), 0)]);
+            assert_eq!(
+                (before, queued(&scan), scan.repeat_hosts.get("localhost")),
+                (7, vec![LAB.to_owned(), root(6), root(7)], Some(&2))
+            );
+            assert!(logged(
+                &scan,
+                "5 pages on localhost in a row found no new endpoint"
+            ));
+        }
+
+        #[test]
+        fn plain_word_siblings_close_after_four_and_start_again_on_a_new_endpoint() {
+            let words = [
+                "react", "vite", "rust", "go", "ruby", "java", "swift", "kotlin", "scala", "elm",
+            ];
+            let tags = words.map(|word| format!("{LAB}tag/{word}"));
+            let mut scan = with_queued(&tags);
+            let found = [1, 0, 0, 0, 1, 0, 0, 0];
+            for (tag, found) in tags.iter().zip(found) {
+                explored(&mut scan, &[(tag.clone(), found)]);
+            }
+            let open_after_a_reset = !closed(&scan, "/tag/");
+            explored(&mut scan, &[(tags[8].clone(), 0)]);
+            assert_eq!(
+                (
+                    open_after_a_reset,
+                    closed(&scan, "/tag/"),
+                    shape_left(&scan, "/tag/")
+                ),
+                (true, true, 0)
+            );
+        }
+
+        #[test]
         fn reads_do_not_count_as_actions() {
             let mut scan = exploring(8);
             let mut turn = live_turn(LAB);
@@ -8216,7 +8342,9 @@ mod api_scan_tests {
         }
 
         fn closed(scan: &ScanRun, shape: &str) -> bool {
-            scan.shapes.get(shape).is_some_and(|run| run.closed)
+            scan.shapes
+                .iter()
+                .any(|((_, key), run)| key == shape && run.closed)
         }
 
         fn shape_left(scan: &ScanRun, part: &str) -> usize {
