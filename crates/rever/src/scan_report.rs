@@ -16,7 +16,7 @@ use rever_analysis::endpoints::site_of;
 use rever_analysis::source_scan::{SourceFindings, SourceSecret, scan_sources};
 use rever_api_export::bundle::{ApiBundle, Auth, AuthMode, swept};
 use rever_cli_spec::cli_spec::{CliData, Record, describe_cli};
-use rever_cli_spec::shelf::{ShelfEndpoint, ShelfSite};
+use rever_cli_spec::shelf::{MAX_ENDPOINTS, ShelfEndpoint, ShelfSite};
 use rever_core::address::normalize_address;
 use rever_core::secret_scan::{PII_PATTERNS, SECRET_PATTERNS, is_sensitive_field, scan_request};
 use rever_core::sweep::{ABSENT_MARKER, is_sweep_path};
@@ -119,6 +119,7 @@ pub(crate) fn report_input(
         kind: ReportKind::RedTeam,
         mcp: None,
         source: None,
+        notes: Vec::new(),
     }
 }
 
@@ -181,6 +182,10 @@ pub(crate) enum Why {
 pub(crate) struct ApiHost {
     pub(crate) site: ShelfSite,
     pub(crate) why: Why,
+    /// Endpoints the scan saw on the host that have no shelf command, so no line in the
+    /// map and no tool in the export: the shelf keeps the newest [`MAX_ENDPOINTS`] of a
+    /// host, and a few templates do not join ([`joined`]).
+    pub(crate) uncommanded: usize,
 }
 
 /// The hosts an API scan's pages called.
@@ -213,10 +218,17 @@ pub(crate) fn api_hosts(
         } else {
             None
         };
+        let uncommanded = seen
+            .iter()
+            .filter(|ep| {
+                ep.origin == site.base_url && joined(std::slice::from_ref(*site), ep).is_none()
+            })
+            .count();
         match why {
             Some(why) => hosts.full.push(ApiHost {
                 site: (*site).clone(),
                 why,
+                uncommanded,
             }),
             None => hosts
                 .others
@@ -382,6 +394,7 @@ pub(crate) fn api_report_input(
         kind: ReportKind::ApiScan,
         mcp,
         source: None,
+        notes: Vec::new(),
     }
 }
 
@@ -622,16 +635,72 @@ fn hidden(path: &str, hide: bool) -> bool {
     hide && rever_core::traffic::is_framework_path(path)
 }
 
-/// How many page calls of the target's site (every host of it) "hide static" keeps out
-/// of the API scan that started at `since`.
-pub(crate) fn api_hidden(shelf: &[ShelfSite], target: &str, since: u64) -> usize {
+/// How many page calls "hide static" keeps out of the API scan that started at `since`:
+/// on every host of the target's site, including one left with nothing but framework
+/// files, and on every host of `hosts` with a section.
+pub(crate) fn api_hidden(shelf: &[ShelfSite], hosts: &ApiHosts, target: &str, since: u64) -> usize {
     let site = site_of(&normalize_address(target)).filter(|site| !site.is_empty());
     api_shelf(shelf, since, false)
         .iter()
-        .filter(|s| site.is_some() && site_of(&s.base_url) == site)
+        .filter(|s| {
+            (site.is_some() && site_of(&s.base_url) == site)
+                || hosts
+                    .full
+                    .iter()
+                    .any(|host| host.site.base_url == s.base_url)
+        })
         .flat_map(|s| &s.endpoints)
         .filter(|e| hidden(&e.command.path, true))
         .count()
+}
+
+/// What an API scan's map and report leave out, besides the hosts listed by name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct LeftOut {
+    /// Framework files "hide static" kept out ([`api_hidden`]).
+    pub(crate) hidden: usize,
+    /// Pages the scan did not queue, per parent path.
+    pub(crate) parents: Vec<(String, usize)>,
+    /// Pages the scan did not queue because its page ledger was full.
+    pub(crate) ledger_full: usize,
+}
+
+/// One sentence per thing an API scan's report leaves out, in `lang`: pages per parent,
+/// pages past a full ledger, hidden framework files and, per host, the endpoints with
+/// no command. `markdown` writes a parent path as a code span.
+pub(crate) fn report_notes(
+    hosts: &ApiHosts,
+    left_out: &LeftOut,
+    lang: Lang,
+    markdown: bool,
+) -> Vec<String> {
+    let t = |key: &'static str, n: usize| lang.t(key).replace("{n}", &n.to_string());
+    let mut notes: Vec<String> = left_out
+        .parents
+        .iter()
+        .map(|(parent, count)| {
+            let parent = if markdown {
+                format!("`{parent}`")
+            } else {
+                parent.clone()
+            };
+            t("apiScan.map.leftOutParent", *count).replace("{parent}", &parent)
+        })
+        .collect();
+    if left_out.ledger_full > 0 {
+        notes.push(t("apiScan.map.leftOutLedger", left_out.ledger_full));
+    }
+    if left_out.hidden > 0 {
+        notes.push(t("apiScan.map.hidden", left_out.hidden));
+    }
+    for host in hosts.full.iter().filter(|host| host.uncommanded > 0) {
+        notes.push(
+            t("apiScan.map.noCommand", host.uncommanded)
+                .replace("{host}", &host.site.title)
+                .replace("{max}", &MAX_ENDPOINTS.to_string()),
+        );
+    }
+    notes
 }
 
 /// Whether the shelf last saw `e` before the scan that started at `since`: the one rule
@@ -652,17 +721,22 @@ pub(crate) fn api_map_markdown(
     target: &str,
     since: u64,
     summaries: &Summaries,
-    hidden: usize,
+    left_out: &LeftOut,
     lang: Lang,
 ) -> String {
     let t = |key: &'static str, n: usize| lang.t(key).replace("{n}", &n.to_string());
-    let hidden_line = if hidden > 0 {
-        format!("{}\n\n", t("apiScan.map.hidden", hidden))
-    } else {
-        String::new()
-    };
+    let hidden_line: String = report_notes(hosts, left_out, lang, true)
+        .into_iter()
+        .map(|note| format!("{note}\n\n"))
+        .collect();
     let mut out = if hosts.full.is_empty() {
-        format!("{}{hidden_line}", lang.t("apiScan.map.none"))
+        // A scan that saw only framework files did see something.
+        let none = if left_out.hidden > 0 {
+            "apiScan.map.onlyHidden"
+        } else {
+            "apiScan.map.none"
+        };
+        format!("{}{hidden_line}", lang.t(none))
     } else {
         let total: usize = hosts
             .full
@@ -1042,7 +1116,7 @@ pub(crate) mod tests {
             ORIGIN,
             0,
             &Summaries::new(),
-            0,
+            &LeftOut::default(),
             Lang::En,
         );
         let leaked: Vec<&str> = raw
@@ -1268,7 +1342,10 @@ pub(crate) mod tests {
             assert_eq!(kept(files.clone()), ["/api/me"]);
             let all = api_shelf(&[site(ORIGIN, files.clone())], 100, false);
             assert_eq!(all[0].endpoints.len(), 3);
-            assert_eq!(api_hidden(&[site(ORIGIN, files)], ORIGIN, 100), 2);
+            assert_eq!(
+                api_hidden(&[site(ORIGIN, files)], &ApiHosts::default(), ORIGIN, 100),
+                2
+            );
             let page = |path: &str| ApiEndpoint {
                 last_seen: 100,
                 ..seen(ORIGIN, "GET", path)
@@ -1287,12 +1364,21 @@ pub(crate) mod tests {
             assert_eq!(seen_paths(false).len(), 2);
         }
 
+        /// What "hide static" kept out, and nothing else.
+        fn hidden(n: usize) -> LeftOut {
+            LeftOut {
+                hidden: n,
+                ..LeftOut::default()
+            }
+        }
+
         /// `site` as the one host of an API scan.
         fn one(site: &ShelfSite) -> ApiHosts {
             ApiHosts {
                 full: vec![ApiHost {
                     site: site.clone(),
                     why: Why::SameSite,
+                    uncommanded: 0,
                 }],
                 others: Vec::new(),
             }
@@ -1467,7 +1553,14 @@ pub(crate) mod tests {
         fn the_map_has_a_section_per_host_and_lists_the_rest_by_name() {
             let (shelf, captured) = four_hosts();
             let hosts = api_hosts(&shelf, &[], &captured, WWW);
-            let map = api_map_markdown(&hosts, WWW, 0, &Summaries::new(), 0, Lang::En);
+            let map = api_map_markdown(
+                &hosts,
+                WWW,
+                0,
+                &Summaries::new(),
+                &LeftOut::default(),
+                Lang::En,
+            );
             let at = |text: &str| map.find(text).unwrap_or_else(|| panic!("{text}\n{map}"));
             assert!(
                 map.starts_with("# API map of www.shop.test\n\n6 endpoint(s) on 3 host(s).\n\n"),
@@ -1495,7 +1588,14 @@ pub(crate) mod tests {
                 "{map}"
             );
             assert!(!map.contains("/beacon"), "{map}");
-            let korean = api_map_markdown(&hosts, WWW, 0, &Summaries::new(), 0, Lang::Ko);
+            let korean = api_map_markdown(
+                &hosts,
+                WWW,
+                0,
+                &Summaries::new(),
+                &LeftOut::default(),
+                Lang::Ko,
+            );
             for line in [
                 "호스트 3곳에서 엔드포인트 6개를 찾았습니다.",
                 "다른 사이트입니다. 스캔한 페이지가 이 호스트를 API로 호출했습니다.",
@@ -1519,13 +1619,98 @@ pub(crate) mod tests {
             )]
             .into_iter()
             .collect();
-            let map = api_map_markdown(&hosts, WWW, 0, &summaries, 0, Lang::En);
+            let map = api_map_markdown(&hosts, WWW, 0, &summaries, &LeftOut::default(), Lang::En);
             for line in [
                 "1 of the 3 endpoint(s) of api.shop.test summarized.",
                 "0 of the 2 endpoint(s) of pay.partner.test summarized.",
             ] {
                 assert!(map.contains(line), "{line}\n{map}");
             }
+        }
+
+        #[test]
+        fn notes_say_what_the_scan_left_out_in_the_app_language() {
+            let (shelf, captured) = four_hosts();
+            let seen = [
+                seen("https://api.shop.test", "GET", "/v1/me"),
+                seen("https://api.shop.test", "GET", "/v1/evicted"),
+            ];
+            let hosts = api_hosts(&shelf, &seen, &captured, WWW);
+            let left_out = LeftOut {
+                hidden: 4,
+                parents: vec![("/article/*".to_owned(), 13)],
+                ledger_full: 2,
+            };
+            assert_eq!(
+                report_notes(&hosts, &left_out, Lang::En, true),
+                [
+                    "13 page(s) under `/article/*` were left out.",
+                    "2 page(s) were left out: the page ledger was full.",
+                    "4 framework file(s) of this site are hidden. Turn off Hide static in the API \
+                     Map to list them in the next report.",
+                    "1 endpoint(s) the scan saw on api.shop.test have no command in this map or \
+                     the export. The Client shelf keeps the newest 200 of a host.",
+                ]
+            );
+            let korean = report_notes(&hosts, &left_out, Lang::Ko, false);
+            assert_eq!(korean[0], "/article/* 아래 페이지 13개를 넣지 않았습니다.");
+            assert_eq!(
+                korean[1],
+                "페이지 장부가 가득 차서 페이지 2개를 넣지 않았습니다."
+            );
+            let map = api_map_markdown(&hosts, WWW, 0, &Summaries::new(), &left_out, Lang::En);
+            assert!(
+                map.contains("6 endpoint(s) on 3 host(s).\n\n13 page(s) under `/article/*`"),
+                "{map}"
+            );
+        }
+
+        #[test]
+        fn hidden_files_count_on_every_host_with_a_section() {
+            let (mut shelf, captured) = four_hosts();
+            let framework = |path: &str| seen_at(path, 100);
+            // The target holds framework files only.
+            shelf[0].endpoints = vec![
+                framework("/_next/static/chunks/a.js"),
+                framework("/_next/data/b1/home.json"),
+            ];
+            shelf[1].endpoints.push(framework("/_next/static/b.js"));
+            shelf[2].endpoints.push(framework("/_next/data/b1/x.json"));
+            // A host listed by name only: its files are not this map's.
+            shelf[3].endpoints.push(framework("/_next/static/c.js"));
+            let read = api_shelf(&shelf, 0, true);
+            let hosts = api_hosts(&read, &[], &captured, WWW);
+            let titles: Vec<&str> = hosts
+                .full
+                .iter()
+                .map(|host| host.site.title.as_str())
+                .collect();
+            assert_eq!(titles, ["api.shop.test", "pay.partner.test"]);
+            assert_eq!(api_hidden(&shelf, &hosts, WWW, 0), 4);
+            // The other hosts still have their sections: not an empty scan.
+            let map = api_map_markdown(&hosts, WWW, 0, &Summaries::new(), &hidden(4), Lang::En);
+            assert!(map.contains("## api.shop.test"), "{map}");
+            assert!(map.contains("5 endpoint(s) on 2 host(s)."), "{map}");
+            assert!(!map.contains("No API endpoint"), "{map}");
+        }
+
+        #[test]
+        fn a_scan_of_only_framework_files_says_so() {
+            let map = api_map_markdown(
+                &ApiHosts::default(),
+                WWW,
+                0,
+                &Summaries::new(),
+                &hidden(2),
+                Lang::En,
+            );
+            assert!(
+                map.starts_with(
+                    "# API map\n\nThe scan saw only framework files. They are hidden.\n"
+                ),
+                "{map}"
+            );
+            assert!(map.contains("2 framework file(s)"), "{map}");
         }
 
         #[test]
@@ -1564,7 +1749,14 @@ pub(crate) mod tests {
                 kept_paths
             );
             // The report and the summary step read the same rows.
-            let input = api_report_input(ReportMeta::default(), ORIGIN, &seen, &shelf, None, 100);
+            let input = api_report_input(
+                ReportMeta::default(),
+                ORIGIN,
+                &seen,
+                &of(&shelf, ORIGIN),
+                None,
+                100,
+            );
             let rows: Vec<&str> = input
                 .endpoints
                 .iter()
@@ -1572,7 +1764,7 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(rows, kept_paths);
             let items = crate::scan_summary::items(&input.endpoints, &[]);
-            let asked: Vec<&str> = items.iter().map(|item| item.key.1.as_str()).collect();
+            let asked: Vec<&str> = items.iter().map(|item| item.key.2.as_str()).collect();
             assert_eq!(asked, kept_paths);
             // The export.
             let bundle = api_bundle(&shelf[0], &[], "rever test", &Record::new());
@@ -1582,13 +1774,23 @@ pub(crate) mod tests {
                 .map(|endpoint| endpoint.command.path.as_str())
                 .collect();
             assert_eq!(exported, kept_paths);
-            assert_eq!(api_hidden(&[site(ORIGIN, files)], ORIGIN, 100), 2);
+            assert_eq!(
+                api_hidden(&[site(ORIGIN, files)], &ApiHosts::default(), ORIGIN, 100),
+                2
+            );
         }
 
         #[test]
         fn the_map_counts_the_hidden_files_and_names_the_switch() {
             let shelf = site(ORIGIN, vec![seen_at("/api/me", 100)]);
-            let map = api_map_markdown(&one(&shelf), ORIGIN, 100, &Summaries::new(), 2, Lang::En);
+            let map = api_map_markdown(
+                &one(&shelf),
+                ORIGIN,
+                100,
+                &Summaries::new(),
+                &hidden(2),
+                Lang::En,
+            );
             assert!(
                 map.contains(
                     "2 framework file(s) of this site are hidden. Turn off Hide static in the \
@@ -1596,7 +1798,14 @@ pub(crate) mod tests {
                 ),
                 "{map}"
             );
-            let none = api_map_markdown(&one(&shelf), ORIGIN, 100, &Summaries::new(), 0, Lang::En);
+            let none = api_map_markdown(
+                &one(&shelf),
+                ORIGIN,
+                100,
+                &Summaries::new(),
+                &LeftOut::default(),
+                Lang::En,
+            );
             assert!(!none.contains("hidden"), "{none}");
         }
 
@@ -1615,7 +1824,7 @@ pub(crate) mod tests {
             )]
             .into_iter()
             .collect();
-            let map = api_map_markdown(&one(&shelf), ORIGIN, 100, &summaries, 3, Lang::Ko);
+            let map = api_map_markdown(&one(&shelf), ORIGIN, 100, &summaries, &hidden(3), Lang::Ko);
             for line in [
                 format!("# {} API 지도", shelf.title),
                 format!("{}의 엔드포인트 2개 중 1개를 요약했습니다.", shelf.title),
@@ -1795,7 +2004,14 @@ pub(crate) mod tests {
         #[test]
         fn the_map_lists_every_command_of_the_site() {
             let shelf = site(ORIGIN, vec![structure("GET", "/api/cart")]);
-            let map = api_map_markdown(&one(&shelf), ORIGIN, 0, &Summaries::new(), 0, Lang::En);
+            let map = api_map_markdown(
+                &one(&shelf),
+                ORIGIN,
+                0,
+                &Summaries::new(),
+                &LeftOut::default(),
+                Lang::En,
+            );
             assert!(
                 map.starts_with("# API map of 127.0.0.1:8780") && map.contains("GET /api/cart"),
                 "{map}"
@@ -1828,7 +2044,14 @@ pub(crate) mod tests {
             ]
             .into_iter()
             .collect();
-            let map = api_map_markdown(&one(&shelf), ORIGIN, 100, &summaries, 0, Lang::En);
+            let map = api_map_markdown(
+                &one(&shelf),
+                ORIGIN,
+                100,
+                &summaries,
+                &LeftOut::default(),
+                Lang::En,
+            );
             assert!(
                 map.contains(&format!(
                     "2 of the 3 endpoint(s) of {} summarized.",
@@ -1864,7 +2087,14 @@ pub(crate) mod tests {
             )]
             .into_iter()
             .collect();
-            let map = api_map_markdown(&one(&shelf), ORIGIN, 100, &summaries, 0, Lang::En);
+            let map = api_map_markdown(
+                &one(&shelf),
+                ORIGIN,
+                100,
+                &summaries,
+                &LeftOut::default(),
+                Lang::En,
+            );
             assert!(
                 map.contains(
                     r"- `GET /api/cart`: Reads \`x\` \[here\]\(http://made.up\) \<b\>now\</b\> \*a\*\_b\_."
@@ -1881,7 +2111,7 @@ pub(crate) mod tests {
                     ORIGIN,
                     0,
                     &Summaries::new(),
-                    0,
+                    &LeftOut::default(),
                     Lang::En
                 )
                 .contains("No API endpoint was seen")
@@ -1895,7 +2125,14 @@ pub(crate) mod tests {
                 ..seen_at("/api/me", 50)
             };
             let shelf = site(ORIGIN, vec![missing, seen_at("/api/cart", 100)]);
-            let map = api_map_markdown(&one(&shelf), ORIGIN, 100, &Summaries::new(), 0, Lang::En);
+            let map = api_map_markdown(
+                &one(&shelf),
+                ORIGIN,
+                100,
+                &Summaries::new(),
+                &LeftOut::default(),
+                Lang::En,
+            );
             let cart = map.find("GET /api/cart").expect("cart is listed");
             let heading = map
                 .find("## Seen in an earlier session")
@@ -1910,8 +2147,15 @@ pub(crate) mod tests {
         fn a_map_of_this_scan_only_has_no_earlier_group() {
             let shelf = site(ORIGIN, vec![seen_at("/api/cart", 100)]);
             assert!(
-                !api_map_markdown(&one(&shelf), ORIGIN, 100, &Summaries::new(), 0, Lang::En)
-                    .contains("earlier session")
+                !api_map_markdown(
+                    &one(&shelf),
+                    ORIGIN,
+                    100,
+                    &Summaries::new(),
+                    &LeftOut::default(),
+                    Lang::En
+                )
+                .contains("earlier session")
             );
         }
 
@@ -1951,8 +2195,14 @@ pub(crate) mod tests {
                 None,
                 100,
             );
-            let map =
-                api_map_markdown(&one(&shelf[0]), ORIGIN, 100, &Summaries::new(), 0, Lang::En);
+            let map = api_map_markdown(
+                &one(&shelf[0]),
+                ORIGIN,
+                100,
+                &Summaries::new(),
+                &LeftOut::default(),
+                Lang::En,
+            );
             assert_eq!(
                 input.endpoints[0].earlier_session,
                 map.contains("## Seen in an earlier session")

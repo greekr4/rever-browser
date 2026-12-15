@@ -101,6 +101,9 @@ pub struct ReportInput {
     /// What an API scan's static pass read from the page's scripts. `None` leaves the
     /// section out; a Red Team report ignores it.
     pub source: Option<SourceFindings>,
+    /// What the scan left out (pages, hidden files, endpoints with no command), one
+    /// sentence each in the report's language, shown under the overview.
+    pub notes: Vec<String>,
 }
 
 /// The findings that point at one endpoint.
@@ -309,7 +312,11 @@ fn overview(out: &mut String, input: &ReportInput, findings: &[&Finding]) {
             "<div class=\"tile\"><b>{value}</b><span>{label}</span></div>\n"
         ));
     }
-    out.push_str("</div>\n</section>\n");
+    out.push_str("</div>\n");
+    for note in &input.notes {
+        out.push_str(&format!("<p class=\"note\">{}</p>\n", esc(note)));
+    }
+    out.push_str("</section>\n");
 }
 
 fn endpoints(out: &mut String, input: &ReportInput, badges: &[Badge]) {

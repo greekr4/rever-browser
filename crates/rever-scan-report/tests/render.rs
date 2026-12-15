@@ -643,3 +643,14 @@ fn api_report_of_one_host_has_no_host_heading() {
     let html = render(&api_input(shop_rows()));
     assert!(!html.contains("<h3>"), "{html}");
 }
+
+#[test]
+fn api_report_shows_what_the_scan_left_out() {
+    let mut report = api_input(shop_rows());
+    report.notes = vec!["13 page(s) under /article/<b> were left out.".to_owned()];
+    let html = render(&report);
+    assert!(
+        html.contains("<p class=\"note\">13 page(s) under /article/&lt;b&gt; were left out.</p>"),
+        "{html}"
+    );
+}

@@ -575,13 +575,20 @@ impl Browser {
                 scan.since_ms,
                 scan.hide_static,
             );
+            let hosts = self.api_hosts(scan, scan.hide_static, cx);
             let mut input = crate::scan_report::api_report_input(
                 meta,
                 target,
                 &seen,
-                &self.api_hosts(scan, scan.hide_static, cx),
+                &hosts,
                 self.scan_mcp.clone(),
                 scan.since_ms,
+            );
+            input.notes = crate::scan_report::report_notes(
+                &hosts,
+                &self.api_left_out(scan, &hosts, cx),
+                self.lang,
+                false,
             );
             // The static pass runs at every API scan end, Explore or not. No model.
             // The rows are copied out first, so the network tap does not wait on the
@@ -805,21 +812,13 @@ impl Browser {
                 ),
                 // An API scan's Markdown report is its map.
                 ScanPurpose::ApiScan => {
-                    let hidden = if scan.hide_static {
-                        crate::scan_report::api_hidden(
-                            self.stores.client.read(cx).shelf().sites(),
-                            scan.target(),
-                            scan.since_ms,
-                        )
-                    } else {
-                        0
-                    };
+                    let hosts = self.api_hosts(&scan, scan.hide_static, cx);
                     Ok(crate::scan_report::api_map_markdown(
-                        &self.api_hosts(&scan, scan.hide_static, cx),
+                        &hosts,
                         scan.target(),
                         scan.since_ms,
                         &self.scan_summaries(&scan),
-                        hidden,
+                        &self.api_left_out(&scan, &hosts, cx),
                         self.lang,
                     ))
                 }
@@ -1206,6 +1205,32 @@ impl Browser {
                 .collect()
         };
         crate::scan_report::api_hosts(&shelf, &seen, &captured, scan.target())
+    }
+
+    /// What the API scan `scan` leaves out of its report: the pages it did not queue and
+    /// the framework files "hide static" kept out of `hosts`.
+    fn api_left_out(
+        &self,
+        scan: &crate::scan::ScanRun,
+        hosts: &crate::scan_report::ApiHosts,
+        cx: &Context<Self>,
+    ) -> crate::scan_report::LeftOut {
+        let (parents, ledger_full) = scan.pages_left_out();
+        let hidden = if scan.hide_static {
+            crate::scan_report::api_hidden(
+                self.stores.client.read(cx).shelf().sites(),
+                hosts,
+                scan.target(),
+                scan.since_ms,
+            )
+        } else {
+            0
+        };
+        crate::scan_report::LeftOut {
+            hidden,
+            parents,
+            ledger_full,
+        }
     }
 
     /// The API Map's "Hide static" switch as it is now.

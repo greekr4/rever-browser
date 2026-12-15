@@ -3412,6 +3412,12 @@ impl ScanRun {
         Some(path)
     }
 
+    /// The pages the scan left out of its queue: per parent path, and past a full ledger.
+    pub(crate) fn pages_left_out(&self) -> (Vec<(String, usize)>, usize) {
+        let parents = self.cut_parents.iter().map(|(p, n)| (p.clone(), *n));
+        (parents.collect(), self.ledger_left_out)
+    }
+
     /// Write the explore tools' claim decisions as `claim` events. `tab` joins them
     /// with the `tab` of a `tool_call`.
     pub fn record_claims(&mut self, events: Vec<rever_tools_browser::explore_share::ClaimEvent>) {

@@ -49,6 +49,21 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "last status {n}",
         "마지막 상태 {n}",
     ),
+    (
+        "apiScan.map.leftOutLedger",
+        "{n} page(s) were left out: the page ledger was full.",
+        "페이지 장부가 가득 차서 페이지 {n}개를 넣지 않았습니다.",
+    ),
+    (
+        "apiScan.map.leftOutParent",
+        "{n} page(s) under {parent} were left out.",
+        "{parent} 아래 페이지 {n}개를 넣지 않았습니다.",
+    ),
+    (
+        "apiScan.map.noCommand",
+        "{n} endpoint(s) the scan saw on {host} have no command in this map or the export. The Client shelf keeps the newest {max} of a host.",
+        "스캔이 {host}에서 본 엔드포인트 {n}개는 이 지도와 export에 명령이 없습니다. Client 보관함은 호스트마다 최근 {max}개만 둡니다.",
+    ),
     ("apiScan.map.noStatus", "no status", "상태 없음"),
     (
         "apiScan.map.none",
@@ -64,6 +79,11 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "apiScan.map.notCalled",
         "{n} endpoint(s). The scan did not call these.",
         "엔드포인트 {n}개입니다. 이번 스캔은 이 엔드포인트를 호출하지 않았습니다.",
+    ),
+    (
+        "apiScan.map.onlyHidden",
+        "# API map\n\nThe scan saw only framework files. They are hidden.\n",
+        "# API 지도\n\n스캔이 본 것은 프레임워크 파일뿐이며 숨겼습니다.\n",
     ),
     (
         "apiScan.map.others",
