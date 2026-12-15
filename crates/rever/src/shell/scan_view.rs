@@ -18,7 +18,8 @@ use super::redteam::{
 };
 use crate::app::{Browser, PageFrame};
 use crate::scan::{
-    Activity, ActivityTag, ScanAgent, ScanPurpose, TabStatus, clean_line, shown_agent,
+    Activity, ActivityTag, FRUITLESS_ACTIONS, ScanAgent, ScanPurpose, TabStatus, clean_line,
+    shown_agent,
 };
 
 /// How long a mark shows over the live view. The cursor glides to its point first.
@@ -263,9 +264,12 @@ fn chip_look(status: TabStatus, agent: Option<u32>) -> (String, u32, bool) {
     }
 }
 
-/// A bar of `actions` out of `cap` in `color`, with the count beside it.
-fn progress(actions: u8, cap: u8, color: gpui::Rgba, width: f32) -> gpui::Div {
-    let done = (f32::from(actions) / f32::from(cap.max(1))).min(1.0);
+/// A bar of the agent's page actions in a row that found no new endpoint, out of
+/// the [`FRUITLESS_ACTIONS`] that end its worker, in `color`, with its action and
+/// endpoint counts beside it.
+fn progress(agent: &ScanAgent, endpoints: u32, color: gpui::Rgba, width: f32) -> gpui::Div {
+    let done = (f32::from(agent.fruitless) / f32::from(FRUITLESS_ACTIONS)).min(1.0);
+    let count = |n: u32, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
     div()
         .flex()
         .items_center()
@@ -278,11 +282,11 @@ fn progress(actions: u8, cap: u8, color: gpui::Rgba, width: f32) -> gpui::Div {
                 .bg(rgb(CRT_EDGE))
                 .child(div().h_full().w(relative(done)).rounded(px(2.0)).bg(color)),
         )
-        .child(
-            div()
-                .text_color(rgb(CRT_DIM))
-                .child(format!("{actions} / {cap}")),
-        )
+        .child(div().text_color(rgb(CRT_DIM)).child(format!(
+            "{} and {}",
+            count(u32::from(agent.actions), "action"),
+            count(endpoints, "endpoint")
+        )))
 }
 
 /// A rail picture as a frame to draw.
@@ -546,8 +550,8 @@ impl Browser {
         };
         let action = agent.filter(|_| found.is_none()).map(|agent| {
             let bar = agent
-                .cap
-                .map(|cap| progress(agent.actions, cap, color, 120.0));
+                .endpoints
+                .map(|endpoints| progress(agent, endpoints, color, 120.0));
             div()
                 .flex()
                 .items_center()
@@ -988,8 +992,8 @@ impl Browser {
                         )
                         .children(
                             agent
-                                .cap
-                                .map(|cap| progress(agent.actions, cap, color, 80.0)),
+                                .endpoints
+                                .map(|endpoints| progress(agent, endpoints, color, 80.0)),
                         ),
                 )
         });
