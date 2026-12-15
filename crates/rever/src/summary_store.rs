@@ -168,7 +168,27 @@ impl Store {
             bytes += size;
             kept.push(entry);
         }
-        let text = serde_json::to_vec(&Book { entries: kept }).map_err(std::io::Error::other)?;
+        self.write(&Book { entries: kept })
+    }
+
+    /// Empty the store, as clearing all history does. It goes through the lock and the
+    /// temp file a save uses, so a save at the same moment cannot bring old entries
+    /// back half written. No file, or no folder, is nothing to clear.
+    pub(crate) fn clear(&self) -> std::io::Result<()> {
+        if !self.path.exists() {
+            return Ok(());
+        }
+        let _lock = Lock::take(&self.path)?;
+        self.sweep();
+        if !self.path.exists() {
+            return Ok(());
+        }
+        self.write(&Book::default())
+    }
+
+    /// Replace the file with `book`: a temp file renamed over it. Called under the lock.
+    fn write(&self, book: &Book) -> std::io::Result<()> {
+        let text = serde_json::to_vec(book).map_err(std::io::Error::other)?;
         let temp = self.path.with_extension(format!(
             "json.{}.{:?}.tmp",
             std::process::id(),
@@ -732,5 +752,55 @@ mod tests {
         assert!(!old.exists(), "an old temp file of the store goes");
         assert!(fresh.exists(), "a temp file of a write still running stays");
         assert!(other.exists(), "a file of another store stays");
+    }
+
+    #[test]
+    fn clearing_empties_the_store() {
+        let dir = Dir::new("clear");
+        let store = Store::new(&dir.0);
+        let items = vec![item(HOST, "/api/cart", "GET /api/cart")];
+        store
+            .save(&items, &said(&items, "Lists"), Lang::En, "v1", 5)
+            .unwrap();
+        store.clear().unwrap();
+        assert_eq!(store.reuse(items.clone(), Lang::En, "v1").0, items);
+        let text = std::fs::read_to_string(dir.0.join(FILE)).unwrap();
+        assert!(!text.contains("/api/cart"), "{text}");
+        let left: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            left,
+            [std::ffi::OsString::from(FILE)],
+            "no temp or lock file is left"
+        );
+    }
+
+    #[test]
+    fn clearing_without_a_file_or_a_folder_is_fine() {
+        let dir = Dir::new("clear-none");
+        Store::new(&dir.0).clear().unwrap();
+        assert!(!dir.0.join(FILE).exists(), "no file is made for nothing");
+        Store::new(&dir.0.join("gone")).clear().unwrap();
+    }
+
+    #[test]
+    fn a_save_after_a_clear_starts_from_empty() {
+        let dir = Dir::new("clear-save");
+        let store = Store::new(&dir.0);
+        let old = vec![item(HOST, "/api/old", "GET /api/old")];
+        store
+            .save(&old, &said(&old, "Old"), Lang::En, "v1", 5)
+            .unwrap();
+        store.clear().unwrap();
+        let new = vec![item(HOST, "/api/new", "GET /api/new")];
+        store
+            .save(&new, &said(&new, "New"), Lang::En, "v1", 6)
+            .unwrap();
+        let book: Book =
+            serde_json::from_str(&std::fs::read_to_string(dir.0.join(FILE)).unwrap()).unwrap();
+        assert_eq!(book.entries.len(), 1);
+        assert_eq!(book.entries[0].path, "/api/new");
     }
 }

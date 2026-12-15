@@ -19,6 +19,10 @@ use rever_ui_kit::theme::ThemeMode;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenUrl(pub String);
 
+/// All history was cleared from the history panel, after the user said yes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryCleared;
+
 /// `ui-monospace, monospace` in the stylesheet. GPUI resolves no generic families, and
 /// Menlo is the monospace font every macOS has.
 pub(crate) const MONO_FONT: &str = "Menlo";
