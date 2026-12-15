@@ -729,8 +729,13 @@ impl Browser {
         // The target's links are read once its page loaded, not at a fixed time.
         if let Some(slot) = scan.start_tab_unloaded() {
             let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
-            if slot_tab(&ids, &self.scan_slot_ids, slot).is_some_and(|id| self.engine.loaded(id)) {
+            if let Some(id) =
+                slot_tab(&ids, &self.scan_slot_ids, slot).filter(|id| self.engine.loaded(*id))
+            {
                 scan.start_page_loaded();
+                if let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) {
+                    scan.target_landed(&tab.url);
+                }
             }
         }
         // The HTML report's map: what the pages called while the scan ran. The shelf
@@ -739,6 +744,25 @@ impl Browser {
         if scan.running() {
             let arrivals = scan.endpoints.apply(&self.stores.traffic.lock().unwrap());
             scan.note_endpoints(arrivals.iter().map(|arrival| arrival.key.as_str()));
+            // Calls new to the scan count for the page that sent them (page shapes).
+            if scan.explores() {
+                let slots: std::collections::HashMap<u64, usize> = self
+                    .scan_slot_ids
+                    .iter()
+                    .filter_map(|(slot, id)| Some((self.engine.webview_u64(*id)?, *slot)))
+                    .collect();
+                let traffic = self.stores.traffic.lock().unwrap();
+                let calls = traffic.list(&ListFilter {
+                    since: Some(scan.since_ms),
+                    limit: Some(500),
+                    ..ListFilter::default()
+                });
+                // Oldest first: the order the calls were sent in.
+                for request in calls.into_iter().rev() {
+                    let slot = request.tab_id.and_then(|key| slots.get(&key).copied());
+                    scan.call_answered(slot, request);
+                }
+            }
             let traffic = self.stores.traffic.clone();
             self.stores
                 .client
@@ -1261,11 +1285,9 @@ impl Browser {
         hosts: &crate::scan_report::ApiHosts,
         cx: &Context<Self>,
     ) -> crate::scan_report::LeftOut {
-        let (parents, ledger_full) = scan.pages_left_out();
         crate::scan_report::LeftOut {
             hidden: self.api_framework_rows(scan, hosts, cx).len(),
-            parents,
-            ledger_full,
+            ..scan.pages_left_out()
         }
     }
 

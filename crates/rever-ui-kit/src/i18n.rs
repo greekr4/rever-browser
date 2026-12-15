@@ -60,6 +60,11 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "마지막 상태 {n}",
     ),
     (
+        "apiScan.map.leftOutHost",
+        "{n} page(s) on {host} were left out: its pages found no new endpoint.",
+        "{host} 페이지에서 새 엔드포인트가 나오지 않아 페이지 {n}개를 넣지 않았습니다.",
+    ),
+    (
         "apiScan.map.leftOutLedger",
         "{n} page(s) were left out: the page ledger was full.",
         "페이지 장부가 가득 차서 페이지 {n}개를 넣지 않았습니다.",
@@ -68,6 +73,16 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "apiScan.map.leftOutParent",
         "{n} page(s) under {parent} were left out.",
         "{parent} 아래 페이지 {n}개를 넣지 않았습니다.",
+    ),
+    (
+        "apiScan.map.leftOutShape",
+        "{n} page(s) of {shape} were left out: its pages found no new endpoint.",
+        "{shape} 페이지에서 새 엔드포인트가 나오지 않아 페이지 {n}개를 넣지 않았습니다.",
+    ),
+    (
+        "apiScan.map.leftUnfinished",
+        "{n} page(s) were left unfinished: new endpoints still came after {max} actions.",
+        "동작 {max}번 뒤에도 새 엔드포인트가 나와서 페이지 {n}개를 끝내지 못했습니다.",
     ),
     (
         "apiScan.map.noCommand",
