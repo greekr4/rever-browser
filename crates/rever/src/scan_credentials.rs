@@ -439,7 +439,7 @@ pub(crate) fn credentials<'a>(
                 }
             } else {
                 for text in texts.iter().filter(|text| value.contains(**text)) {
-                    offer(*text, 0, How::Header(name.to_ascii_lowercase()));
+                    offer(text, 0, How::Header(name.to_ascii_lowercase()));
                 }
             }
         }
