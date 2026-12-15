@@ -445,13 +445,19 @@ fn flatten(
 
 /// A key of a JSON map or a form as a table writes it: `{key}` when it looks like data
 /// and not a field name (an email, a user name, a phone number or an id used as a
-/// key): any non-ASCII character, `@`, whitespace, 4 or more digits, or more than 40
-/// characters.
+/// key): any non-ASCII character, `@`, whitespace, a first or last part of 4 or more
+/// digits (`2024`, `item_1234`), more than two thirds digits, or more than 40 characters. Digits
+/// inside a word keep a field name a name (`iso8601`, `rfc3339Time`, `y2024Total`).
 pub(crate) fn key_segment(key: &str) -> String {
+    let number = |part: &&str| part.len() >= 4 && part.chars().all(|c| c.is_ascii_digit());
+    let mut parts = key.split(|c: char| !c.is_ascii_alphanumeric());
+    let digits = key.chars().filter(char::is_ascii_digit).count();
     let data = !key.is_ascii()
         || key.contains('@')
         || key.contains(char::is_whitespace)
-        || key.chars().filter(char::is_ascii_digit).count() >= 4
+        || parts.next().as_ref().is_some_and(number)
+        || parts.next_back().as_ref().is_some_and(number)
+        || digits * 3 > key.len() * 2
         || key.len() > 40;
     if data {
         "{key}".to_owned()
@@ -1263,6 +1269,23 @@ mod tests {
             param(&read(&me, &[odd]), "content-type").example,
             Example::None
         );
+    }
+
+    #[test]
+    fn a_key_with_digits_is_a_slot_only_when_it_reads_as_a_number() {
+        for data in ["2024", "item_1234", "1234-a", "u1234567", "01012345678"] {
+            assert_eq!(key_segment(data), "{key}", "{data}");
+        }
+        for name in [
+            "iso8601",
+            "rfc3339Time",
+            "sha3_512",
+            "y2024Total",
+            "v2",
+            "item_12",
+        ] {
+            assert_eq!(key_segment(name), name);
+        }
     }
 
     #[test]

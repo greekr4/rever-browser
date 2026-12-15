@@ -65,8 +65,8 @@ pub struct StoredRequest {
     pub request_headers: Option<Headers>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_post_data: Option<String>,
-    /// Set when the request body was cut: at the engine's cap for a request it answered
-    /// itself, or dropped by the body budget. Only the API scan's parameter tables read
+    /// Set when the request body was cut: at [`MAX_BODY_CHARS`], at the engine's cap for a
+    /// request it answered itself, or dropped by the body budget. Only the API scan's parameter tables read
     /// it so far.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_post_data_truncated: Option<bool>,
@@ -252,6 +252,10 @@ impl TrafficStore {
     pub fn upsert(&mut self, mut patch: RequestPatch, now_ms: u64) {
         if patch.response_body.as_mut().is_some_and(cap_body) {
             patch.response_body_truncated = Some(true);
+        }
+        // One large upload must not empty the whole budget.
+        if patch.request_post_data.as_mut().is_some_and(cap_body) {
+            patch.request_post_data_truncated = Some(true);
         }
         if !self.entries.contains_key(&patch.request_id) {
             self.order.push_back(patch.request_id.clone());
@@ -964,14 +968,7 @@ mod tests {
         assert_eq!(store.total_body_bytes, 11);
         store.upsert(sent("a", "x".into()), 1);
         assert_eq!(store.total_body_bytes, 3);
-        // A sent body is kept whole, as before request bodies were counted.
-        store.upsert(sent("big", "a".repeat(MAX_BODY_CHARS + 10)), 1);
-        let big = store.get("big").unwrap();
-        assert_eq!(
-            big.request_post_data.as_ref().map(String::len),
-            Some(MAX_BODY_CHARS + 10)
-        );
-        assert_eq!(big.request_post_data_truncated, None);
+        store.upsert(sent("big", "a".repeat(MAX_BODY_CHARS)), 1);
         // Over the budget by request bodies alone: the oldest go, and say so.
         for n in 0..(MAX_TOTAL_BODY_BYTES / MAX_BODY_CHARS) {
             store.upsert(sent(&format!("fill-{n}"), "a".repeat(MAX_BODY_CHARS)), 1);
@@ -983,6 +980,48 @@ mod tests {
         assert_eq!(store.get("a").unwrap().request_post_data, None);
         store.clear();
         assert_eq!(store.total_body_bytes, 0);
+    }
+
+    #[test]
+    fn one_large_upload_is_cut_and_leaves_the_other_bodies() {
+        let mut store = TrafficStore::default();
+        for n in 0..4 {
+            let id = format!("row-{n}");
+            store.upsert(
+                RequestPatch {
+                    request_id: id.clone(),
+                    request_post_data: Some(format!(r#"{{"n":{n}}}"#)),
+                    ..RequestPatch::default()
+                },
+                1,
+            );
+            store.upsert(body(&id, "a".repeat(MAX_BODY_CHARS)), 1);
+        }
+        store.upsert(
+            RequestPatch {
+                request_id: "upload".to_owned(),
+                request_post_data: Some("b".repeat(60 * 1024 * 1024)),
+                ..RequestPatch::default()
+            },
+            1,
+        );
+        let upload = store.get("upload").unwrap();
+        assert_eq!(
+            upload.request_post_data.as_ref().map(String::len),
+            Some(MAX_BODY_CHARS)
+        );
+        assert_eq!(upload.request_post_data_truncated, Some(true));
+        for n in 0..4 {
+            let entry = store.get(&format!("row-{n}")).unwrap();
+            assert_eq!(
+                entry.response_body.as_ref().map(String::len),
+                Some(MAX_BODY_CHARS)
+            );
+            assert_eq!(
+                entry.request_post_data.as_deref(),
+                Some(format!(r#"{{"n":{n}}}"#).as_str())
+            );
+        }
     }
 
     #[test]
