@@ -848,11 +848,18 @@ pub(crate) struct LeftOut {
     pub(crate) parents: Vec<(String, usize)>,
     /// Pages the scan did not queue because its page ledger was full.
     pub(crate) ledger_full: usize,
+    /// Pages left out of each page group that found no new endpoint, by its key.
+    pub(crate) shapes: Vec<(String, usize)>,
+    /// Pages left out of each other host that found no new endpoint.
+    pub(crate) hosts: Vec<(String, usize)>,
+    /// Pages whose worker stopped at its action backstop, and that backstop.
+    pub(crate) unfinished: (usize, u8),
 }
 
 /// One sentence per thing an API scan's report leaves out, in `lang`: pages per parent,
-/// pages past a full ledger, hidden framework files and, per host, the endpoints with
-/// no command. `markdown` writes a parent path as a code span.
+/// pages past a full ledger, pages of a closed group or host, pages left unfinished,
+/// hidden framework files and, per host, the endpoints with no command. `markdown`
+/// writes a parent path or group as a code span.
 pub(crate) fn report_notes(
     hosts: &ApiHosts,
     left_out: &LeftOut,
@@ -860,21 +867,31 @@ pub(crate) fn report_notes(
     markdown: bool,
 ) -> Vec<String> {
     let t = |key: &'static str, n: usize| lang.t(key).replace("{n}", &n.to_string());
+    let path = |path: &str| {
+        let path = scrub(path);
+        if markdown { format!("`{path}`") } else { path }
+    };
     let mut notes: Vec<String> = left_out
         .parents
         .iter()
         .map(|(parent, count)| {
-            let parent = scrub(parent);
-            let parent = if markdown {
-                format!("`{parent}`")
-            } else {
-                parent
-            };
-            t("apiScan.map.leftOutParent", *count).replace("{parent}", &parent)
+            t("apiScan.map.leftOutParent", *count).replace("{parent}", &path(parent))
         })
         .collect();
     if left_out.ledger_full > 0 {
         notes.push(t("apiScan.map.leftOutLedger", left_out.ledger_full));
+    }
+    notes.extend(left_out.shapes.iter().map(|(shape, count)| {
+        t("apiScan.map.leftOutShape", *count).replace("{shape}", &path(shape))
+    }));
+    notes.extend(
+        left_out
+            .hosts
+            .iter()
+            .map(|(host, count)| t("apiScan.map.leftOutHost", *count).replace("{host}", host)),
+    );
+    if let (unfinished @ 1.., max) = left_out.unfinished {
+        notes.push(t("apiScan.map.leftUnfinished", unfinished).replace("{max}", &max.to_string()));
     }
     if left_out.hidden > 0 {
         notes.push(t("apiScan.map.hidden", left_out.hidden));
@@ -1952,7 +1969,7 @@ pub(crate) mod tests {
             let left_out = LeftOut {
                 hidden: 1,
                 parents: vec![("/reset?access_token=made-up-parent-token".to_owned(), 2)],
-                ledger_full: 0,
+                ..LeftOut::default()
             };
             let mut input = api_report_input(ReportMeta::default(), WWW, &[], &hosts, None, 0);
             input.notes = report_notes(&hosts, &left_out, Lang::En, false);
@@ -2102,6 +2119,7 @@ pub(crate) mod tests {
                 hidden: 4,
                 parents: vec![("/article/*".to_owned(), 13)],
                 ledger_full: 2,
+                ..LeftOut::default()
             };
             assert_eq!(
                 report_notes(&hosts, &left_out, Lang::En, true),
@@ -2123,6 +2141,36 @@ pub(crate) mod tests {
             assert!(
                 map.contains("6 endpoint(s) on 3 host(s).\n\n13 page(s) under `/article/*`"),
                 "{map}"
+            );
+        }
+
+        #[test]
+        fn notes_say_which_groups_hosts_and_pages_the_scan_closed_in_the_app_language() {
+            let (shelf, captured) = four_hosts();
+            let hosts = api_hosts(&shelf, &[], &captured, WWW);
+            let left_out = LeftOut {
+                shapes: vec![("/article/*".to_owned(), 5), ("/tag/".to_owned(), 3)],
+                hosts: vec![("blog.shop.test".to_owned(), 41)],
+                unfinished: (2, 100),
+                ..LeftOut::default()
+            };
+            assert_eq!(
+                report_notes(&hosts, &left_out, Lang::En, true),
+                [
+                    "5 page(s) of `/article/*` were left out: its pages found no new endpoint.",
+                    "3 page(s) of `/tag/` were left out: its pages found no new endpoint.",
+                    "41 page(s) on blog.shop.test were left out: its pages found no new endpoint.",
+                    "2 page(s) were left unfinished: new endpoints still came after 100 actions.",
+                ]
+            );
+            assert_eq!(
+                report_notes(&hosts, &left_out, Lang::Ko, false),
+                [
+                    "/article/* 페이지에서 새 엔드포인트가 나오지 않아 페이지 5개를 넣지 않았습니다.",
+                    "/tag/ 페이지에서 새 엔드포인트가 나오지 않아 페이지 3개를 넣지 않았습니다.",
+                    "blog.shop.test 페이지에서 새 엔드포인트가 나오지 않아 페이지 41개를 넣지 않았습니다.",
+                    "동작 100번 뒤에도 새 엔드포인트가 나와서 페이지 2개를 끝내지 못했습니다.",
+                ]
             );
         }
 

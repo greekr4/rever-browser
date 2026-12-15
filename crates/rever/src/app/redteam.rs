@@ -1243,11 +1243,9 @@ impl Browser {
         hosts: &crate::scan_report::ApiHosts,
         cx: &Context<Self>,
     ) -> crate::scan_report::LeftOut {
-        let (parents, ledger_full) = scan.pages_left_out();
         crate::scan_report::LeftOut {
             hidden: self.api_framework_rows(scan, hosts, cx).len(),
-            parents,
-            ledger_full,
+            ..scan.pages_left_out()
         }
     }
 

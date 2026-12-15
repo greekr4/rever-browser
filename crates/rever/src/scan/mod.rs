@@ -3767,10 +3767,20 @@ impl ScanRun {
         Some(path)
     }
 
-    /// The pages the scan left out of its queue: per parent path, and past a full ledger.
-    pub(crate) fn pages_left_out(&self) -> (Vec<(String, usize)>, usize) {
-        let parents = self.cut_parents.iter().map(|(p, n)| (p.clone(), *n));
-        (parents.collect(), self.ledger_left_out)
+    /// The pages the scan left out of its queue: per parent path, past a full ledger,
+    /// per closed page group and other host, and the pages left unfinished.
+    pub(crate) fn pages_left_out(&self) -> crate::scan_report::LeftOut {
+        let pairs = |counts: &std::collections::BTreeMap<String, usize>| {
+            counts.iter().map(|(key, n)| (key.clone(), *n)).collect()
+        };
+        crate::scan_report::LeftOut {
+            hidden: 0,
+            parents: pairs(&self.cut_parents),
+            ledger_full: self.ledger_left_out,
+            shapes: pairs(&self.repeat_shapes),
+            hosts: pairs(&self.repeat_hosts),
+            unfinished: (self.unfinished, EXPLORE_ACTION_BACKSTOP),
+        }
     }
 
     /// Write the explore tools' claim decisions as `claim` events. `tab` joins them
@@ -7826,6 +7836,7 @@ mod api_scan_tests {
                 &scan,
                 "5 pages on localhost in a row found no new endpoint"
             ));
+            assert_eq!(scan.pages_left_out().hosts, [("localhost".to_owned(), 2)]);
         }
 
         #[test]
