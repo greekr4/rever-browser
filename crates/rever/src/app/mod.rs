@@ -2221,12 +2221,62 @@ impl Browser {
                     this.scan = Some(crate::scan::ScanRun::ui_shot_agents(
                         "https://shop.test/",
                         &[(7, 8), (2, 2), (1, 0), (100, 154), (12, 1)],
+                        1,
                     ));
                     this.scan_view_due = true;
                     cx.notify();
                 });
                 settle(1500).await;
                 report_shot(&dir, "scan-agents.png");
+                // The cards' pictures of real pages: five still pages that paint once
+                // and never again, driven by a chat turn so they are painted.
+                let _ = this.update(cx, |this, cx| {
+                    let now = Instant::now();
+                    this.agent_busy = true;
+                    this.turn_started = Some(now);
+                    for n in 1..=5usize {
+                        let page = format!(
+                            "data:text/html,<body style='margin:0;background:rgb({},{},160);\
+                             font:bold 220px sans-serif;color:white'><title>T{n}</title>A{n}</body>",
+                            40 * n,
+                            200 - 30 * n
+                        );
+                        let Ok(url) = Url::parse(&page) else { continue };
+                        let Ok(id) = this.engine.open(url, PhysicalSize::new(800, 600)) else {
+                            continue;
+                        };
+                        let mut tab = Tab::new(id, SCAN_SPACE, page, "".into());
+                        tab.agent_acted = Some(now);
+                        this.tabs.push(tab);
+                        this.scan_tab_ids.push(id);
+                        this.scan_slot_ids.insert(this.tabs.len() - 1, id);
+                    }
+                    // Slots are the tabs' places in the strip, as a scan's are.
+                    let first = this.tabs.len() - 5;
+                    this.scan = Some(crate::scan::ScanRun::ui_shot_agents(
+                        "https://shop.test/",
+                        &[(0, 0), (0, 2), (0, 2), (0, 0), (0, 0)],
+                        first,
+                    ));
+                    this.scan_view_due = true;
+                    cx.notify();
+                });
+                settle(1500).await;
+                report_shot(&dir, "scan-thumbs-early.png");
+                settle(3000).await;
+                report_shot(&dir, "scan-thumbs-late.png");
+                // Away to the Client tab, which lets the pictures go, and back.
+                let _ = this.update(cx, |this, _| {
+                    this.client_tab_due = true;
+                    let _ = this.wake.unbounded_send(());
+                });
+                settle(1000).await;
+                let _ = this.update(cx, |this, _| {
+                    this.scan_view_due = true;
+                    let _ = this.wake.unbounded_send(());
+                });
+                settle(1500).await;
+                report_shot(&dir, "scan-thumbs-return.png");
                 let _ = this.update(cx, |_, cx| cx.quit());
             })
             .detach();
