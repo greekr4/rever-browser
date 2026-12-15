@@ -86,11 +86,13 @@ pub(crate) struct Item {
 
 /// The endpoints to summarize, one item each: the endpoints of this scan in report
 /// order, then those of an earlier session. When the bound is reached, the earlier
-/// ones are the ones left out. A framework file is never one, whatever a switch says.
+/// ones are the ones left out. A framework file or a preflight is never one.
 pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
     let (now, earlier): (Vec<&EndpointRow>, Vec<&EndpointRow>) = rows
         .iter()
-        .filter(|row| !row.framework && !rever_core::traffic::is_framework_path(&row.path))
+        .filter(|row| {
+            !row.framework && !crate::scan_report::hidden_endpoint(&row.method, &row.path)
+        })
         .partition(|row| !row.earlier_session);
     let mut keys = HashSet::new();
     now.into_iter()

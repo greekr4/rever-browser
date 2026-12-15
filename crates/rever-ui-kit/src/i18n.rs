@@ -46,8 +46,8 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "apiScan.map.hidden",
-        "{n} framework file(s) are left out of this map.",
-        "프레임워크 파일 {n}개는 이 지도에서 뺐습니다.",
+        "{n} framework file(s) and preflight (OPTIONS) call(s) are left out of this map.",
+        "프레임워크 파일과 사전 요청(OPTIONS) {n}개는 이 지도에서 뺐습니다.",
     ),
     (
         "apiScan.map.hostCount",
@@ -107,8 +107,8 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "apiScan.map.onlyHidden",
-        "# API map\n\nThe scan saw only framework files. They are hidden.\n",
-        "# API 지도\n\n스캔이 본 것은 프레임워크 파일뿐이며 숨겼습니다.\n",
+        "# API map\n\nThe scan saw only framework files and preflights. They are hidden.\n",
+        "# API 지도\n\n스캔이 본 것은 프레임워크 파일과 사전 요청뿐이며 숨겼습니다.\n",
     ),
     (
         "apiScan.map.others",
@@ -166,6 +166,11 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ("apiScan.params.oneCall", "one call only", "호출 1건뿐"),
     ("apiScan.params.or", " or ", " 또는 "),
     ("apiScan.params.path", "path", "경로"),
+    (
+        "apiScan.params.preflight",
+        "Preflight seen (OPTIONS)",
+        "사전 요청(OPTIONS)을 봤습니다",
+    ),
     ("apiScan.params.query", "query", "쿼리"),
     (
         "apiScan.params.request",
@@ -180,8 +185,8 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ("apiScan.params.yes", "yes", "예"),
     (
         "apiScan.report.frameworkFiles",
-        "Framework files ({n})",
-        "프레임워크 파일 ({n}개)",
+        "Framework files and preflights ({n})",
+        "프레임워크 파일과 사전 요청 ({n}개)",
     ),
     (
         "apimap.hiddenStatic",

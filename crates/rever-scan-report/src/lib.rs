@@ -120,7 +120,7 @@ pub struct ReportInput {
     /// sentence each in the report's language, shown under the overview.
     pub notes: Vec<String>,
     /// The label of the switch that shows the framework rows, in the report's
-    /// language, with `{n}` for their count. Empty means "Framework files ({n})".
+    /// language, with `{n}` for their count. Empty means "Framework files and preflights ({n})".
     pub framework_label: String,
 }
 
@@ -280,7 +280,7 @@ fn framework_switch(out: &mut String, input: &ReportInput) {
         return;
     }
     let label = match input.framework_label.as_str() {
-        "" => "Framework files ({n})",
+        "" => "Framework files and preflights ({n})",
         label => label,
     };
     out.push_str(&format!(

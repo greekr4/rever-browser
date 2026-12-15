@@ -122,23 +122,33 @@ pub(crate) fn calls_of<'a>(
     base_url: &str,
     captured: &'a [StoredRequest],
 ) -> Vec<&'a StoredRequest> {
-    let template: Vec<&str> = endpoint.command.path.split('/').collect();
     captured
         .iter()
-        .filter(|row| row.method.eq_ignore_ascii_case(&endpoint.command.method))
         .filter(|row| {
-            url::Url::parse(&row.url).is_ok_and(|url| {
-                let path: Vec<&str> = url.path().split('/').collect();
-                url.origin().ascii_serialization() == base_url
-                    && path.len() == template.len()
-                    && template
-                        .iter()
-                        .zip(&path)
-                        .all(|(t, p)| t == p || is_slot(t))
-            })
+            fits(
+                row,
+                &endpoint.command.method,
+                base_url,
+                &endpoint.command.path,
+            )
         })
         .take(CALLS_READ)
         .collect()
+}
+
+/// Whether `row` is a call of `method` on `base_url` whose path fits `template`.
+fn fits(row: &StoredRequest, method: &str, base_url: &str, template: &str) -> bool {
+    row.method.eq_ignore_ascii_case(method)
+        && url::Url::parse(&row.url).is_ok_and(|url| {
+            let path: Vec<&str> = url.path().split('/').collect();
+            let template: Vec<&str> = template.split('/').collect();
+            url.origin().ascii_serialization() == base_url
+                && path.len() == template.len()
+                && template
+                    .iter()
+                    .zip(&path)
+                    .all(|(t, p)| t == p || is_slot(t))
+        })
 }
 
 /// A path template's slot: `{id0}`.
@@ -600,12 +610,27 @@ pub(crate) fn endpoint_tables(hosts: &ApiHosts, captured: &[StoredRequest], lang
     for host in &hosts.full {
         for endpoint in &host.site.endpoints {
             let calls = calls_of(endpoint, &host.site.base_url, captured);
+            // The browser's CORS preflight of this call: its row is hidden, so the real
+            // call says it was seen.
+            let preflight = captured
+                .iter()
+                .any(|row| fits(row, "OPTIONS", &host.site.base_url, &endpoint.command.path));
             let key = (
                 host.site.title.clone(),
                 endpoint.command.method.clone(),
                 endpoint.command.path.clone(),
             );
-            out.insert(key, tables(&params(endpoint, &calls), lang));
+            let mut found = tables(&params(endpoint, &calls), lang);
+            if preflight && !endpoint.command.method.eq_ignore_ascii_case("OPTIONS") {
+                found.insert(
+                    0,
+                    Table {
+                        caption: lang.t("apiScan.params.preflight").to_owned(),
+                        ..Table::default()
+                    },
+                );
+            }
+            out.insert(key, found);
         }
     }
     out
@@ -1073,6 +1098,37 @@ mod tests {
             "{markdown}"
         );
         assert!(html.contains("<td>plain</td>"));
+    }
+
+    #[test]
+    fn the_real_call_of_a_preflight_is_marked() {
+        let save = structure("POST", "/api/save/{id0}");
+        let hosts = hosts(vec![save]);
+        let rows = [
+            call(
+                "POST",
+                &format!("{BASE}/api/save/12"),
+                Some("{}"),
+                200,
+                "{}",
+            ),
+            call("OPTIONS", &format!("{BASE}/api/save/12"), None, 204, ""),
+        ];
+        let tables = endpoint_tables(&hosts, &rows, Lang::En);
+        let found = &tables[&(
+            "api.made-up.test".to_owned(),
+            "POST".to_owned(),
+            "/api/save/{id0}".to_owned(),
+        )];
+        assert_eq!(found[0].caption, "Preflight seen (OPTIONS)");
+        assert!(found[0].head.is_empty());
+        let unmarked = endpoint_tables(&hosts, &rows[..1], Lang::Ko);
+        assert!(
+            unmarked
+                .values()
+                .flatten()
+                .all(|table| !table.caption.contains("OPTIONS"))
+        );
     }
 
     #[test]
