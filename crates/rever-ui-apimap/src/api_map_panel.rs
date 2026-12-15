@@ -433,6 +433,15 @@ pub struct HostGroup<'a> {
     pub hits: usize,
 }
 
+/// How many endpoints of `domain` "hide static" keeps out of the map.
+pub fn hidden_count(all: &[ApiEndpoint], domain: &str) -> usize {
+    all.iter()
+        .filter(|endpoint| {
+            domain_of(endpoint) == domain && rever_core::traffic::is_noise_asset(&endpoint.path)
+        })
+        .count()
+}
+
 /// hosts under the selected domain, busiest first
 pub fn hosts<'a>(endpoints: &'a [ApiEndpoint], domain: &str) -> Vec<HostGroup<'a>> {
     let mut groups: Vec<HostGroup<'a>> = Vec::new();
@@ -1531,7 +1540,7 @@ pub struct ApiMapPanel {
     /// Tree nodes the user opened (true) or folded (false), by node key.
     overrides: HashMap<String, bool>,
     /// Hide static-asset and data-json endpoints (`_next/data/*.json` and the
-    /// like), so only real API endpoints show. Off by default.
+    /// like), so only real API endpoints show. On unless the user turned it off.
     hide_static: bool,
     /// The host a Flow "N+" row opened: only its endpoints show, every one of them.
     flow_host: Option<String>,
@@ -1913,7 +1922,22 @@ impl Render for ApiMapPanel {
             window.request_animation_frame();
         }
         let domains = domains(&self.endpoints);
+        // What "hide static" keeps out, said in one line so nothing goes silently.
+        let all = if self.hide_static {
+            self.map.sorted()
+        } else {
+            Vec::new()
+        };
+        let hidden_text = |n: usize| {
+            self.lang
+                .t("apimap.hiddenStatic")
+                .replace("{n}", &grouped(n))
+        };
         let Some(domain) = pick_domain(self.picked.as_deref(), &domains) else {
+            let hidden = all
+                .iter()
+                .filter(|endpoint| rever_core::traffic::is_noise_asset(&endpoint.path))
+                .count();
             // `.panel-empty`
             return div()
                 .debug_selector(|| "apimap-empty".into())
@@ -1924,8 +1948,16 @@ impl Render for ApiMapPanel {
                 // `line-height: normal` of the system font at 11px.
                 .line_height(px(13.0))
                 .text_color(t.theme.text_dim)
-                .child(self.lang.t("apimap.empty"));
+                .child(self.lang.t("apimap.empty"))
+                .when(hidden > 0, |empty| {
+                    empty.child(
+                        div()
+                            .debug_selector(|| "apimap-hidden".into())
+                            .child(hidden_text(hidden)),
+                    )
+                });
         };
+        let hidden = hidden_count(&all, domain);
         let groups = hosts(&self.endpoints, domain);
         let calls: usize = groups.iter().map(|group| group.hits).sum();
         let chip = |text: String| {
@@ -1974,6 +2006,9 @@ impl Render for ApiMapPanel {
                 .child(self.domain_select(&domains, domain, &t, cx))
                 .child(chip(hosts_text))
                 .child(chip(calls_text))
+                .when(hidden > 0, |bar| {
+                    bar.child(chip(hidden_text(hidden)).debug_selector(|| "apimap-hidden".into()))
+                })
                 .when_some(
                     self.flow_host
                         .clone()
@@ -2604,6 +2639,23 @@ mod tests {
             endpoint("GET", "http://localhost:8777", "/fixtures", 2),
             endpoint("GET", "https://api.example.com", "/orders", 1),
         ]
+    }
+
+    #[test]
+    fn hidden_count_counts_the_framework_files_of_one_domain() {
+        let all = [
+            endpoint("GET", "https://www.a.test", "/_next/data/b1/home.json", 1),
+            endpoint(
+                "GET",
+                "https://www.a.test",
+                "/_next/static/chunks/main.js",
+                1,
+            ),
+            endpoint("GET", "https://api.a.test", "/api/me", 1),
+            endpoint("GET", "https://b.test", "/_next/data/b1/home.json", 1),
+        ];
+        assert_eq!(hidden_count(&all, "a.test"), 2);
+        assert_eq!(hidden_count(&all, "b.test"), 1);
     }
 
     #[test]
