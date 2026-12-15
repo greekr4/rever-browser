@@ -494,14 +494,12 @@ pub(crate) fn tables(params: &Params, lang: Lang) -> Vec<Table> {
     }
     let mut out = Vec::new();
     let more = |shown: usize, all: usize| {
-        (all > shown)
-            .then(|| {
-                format!(
-                    " {}",
-                    t("apiScan.params.more").replace("{n}", &(all - shown).to_string())
-                )
-            })
-            .unwrap_or_default()
+        if all > shown {
+            let n = (all - shown).to_string();
+            format!(" ({})", t("apiScan.params.more").replace("{n}", &n))
+        } else {
+            String::new()
+        }
     };
     if params.request.is_empty() {
         out.push(note(t("apiScan.params.noInput")));
@@ -1128,6 +1126,35 @@ mod tests {
                 .values()
                 .flatten()
                 .all(|table| !table.caption.contains("OPTIONS"))
+        );
+    }
+
+    #[test]
+    fn the_markdown_section_reads_as_tables() {
+        let save = structure("POST", "/api/save");
+        let hosts = hosts(vec![save]);
+        let row = call(
+            "POST",
+            &format!("{BASE}/api/save"),
+            Some(r#"{"title":"one","user":{"email":"someone@made-up.test"}}"#),
+            201,
+            r#"{"ok":true,"id":5}"#,
+        );
+        let tables = endpoint_tables(&hosts, &[row], Lang::En);
+        assert_eq!(
+            markdown(&hosts, &tables, Lang::En),
+            "\n## Parameters\n\n### api.made-up.test\n\n#### `POST /api/save`\n\n\
+             Request (captured calls: 1)\n\n\
+             | Name | Where | Type | Required | Example |\n\
+             | --- | --- | --- | --- | --- |\n\
+             | `content-type` | header | string | one call only | application/json |\n\
+             | `title` | body | string | one call only | one |\n\
+             | `user.email` | body | string | one call only | masked |\n\n\
+             Response fields (status 201)\n\n\
+             | Field | Type |\n\
+             | --- | --- |\n\
+             | `ok` | boolean |\n\
+             | `id` | number |\n"
         );
     }
 
