@@ -1269,6 +1269,21 @@ impl ScanRun {
         self.purpose == ScanPurpose::ApiScan && holds_write_fence(&self.target)
     }
 
+    /// What an API scan reports of its map: what the pages called
+    /// ([`crate::scan_report::scope_seen`]) without sweeps and framework files.
+    pub fn api_seen(&self) -> Vec<rever_ui_apimap::api_map_panel::ApiEndpoint> {
+        crate::scan_report::scope_seen(
+            crate::scan_report::api_seen(self.endpoints.sorted(), self.since_ms),
+            &self.site_calls,
+            &self.target,
+        )
+    }
+
+    /// The scan's map as [`Self::api_seen`] scopes it, framework files included.
+    pub fn api_seen_all(&self) -> Vec<rever_ui_apimap::api_map_panel::ApiEndpoint> {
+        crate::scan_report::scope_seen(self.endpoints.sorted(), &self.site_calls, &self.target)
+    }
+
     /// The API endpoints of the target's site the scan saw so far.
     pub fn site_endpoints(&self) -> usize {
         let site = rever_analysis::endpoints::site_of(&rever_core::address::normalize_address(
@@ -1276,7 +1291,7 @@ impl ScanRun {
         ));
         let mut seen = self.endpoints.sorted();
         if self.purpose == ScanPurpose::ApiScan {
-            seen = crate::scan_report::api_seen(seen, self.since_ms);
+            seen = self.api_seen();
         }
         seen.iter()
             .filter(|ep| site.is_some() && rever_analysis::endpoints::site_of(&ep.origin) == site)

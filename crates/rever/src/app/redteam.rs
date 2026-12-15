@@ -567,7 +567,7 @@ impl Browser {
                 now_ms(),
             );
             meta.intensity = "Read only".to_owned();
-            let seen = crate::scan_report::api_seen(scan.endpoints.sorted(), scan.since_ms);
+            let seen = scan.api_seen();
             let hosts = self.api_hosts(scan, cx);
             let mut input = crate::scan_report::api_report_input(
                 meta,
@@ -739,7 +739,7 @@ impl Browser {
         // The HTML report's map: what the pages called while the scan ran. The shelf
         // takes the calls in here too: the frame handler that feeds it stops while the
         // window is covered, and the capture's ring moves on.
-        if scan.running() {
+        if scan.running() && scan.purpose() == ScanPurpose::ApiScan {
             // What the site's pages called, read before the capture's ring moves on.
             scan.page_tabs.extend(
                 self.scan_tab_ids
@@ -761,6 +761,8 @@ impl Browser {
                 let (since, tabs) = (scan.since_ms, scan.page_tabs.clone());
                 scan.site_calls.read(rows, &target, since, &tabs);
             }
+        }
+        if scan.running() {
             let arrivals = scan.endpoints.apply(&self.stores.traffic.lock().unwrap());
             scan.note_endpoints(arrivals.iter().map(|arrival| arrival.key.as_str()));
             // Calls new to the scan count for the page that sent them (page shapes).
@@ -1122,7 +1124,7 @@ impl Browser {
         }
         let since = scan.since_ms;
         if !self.scan_summary.started(since) {
-            let seen = crate::scan_report::api_seen(scan.endpoints.sorted(), since);
+            let seen = scan.api_seen();
             let rows = crate::scan_report::api_report_input(
                 rever_scan_report::ReportMeta::default(),
                 scan.target(),
@@ -1212,14 +1214,15 @@ impl Browser {
     }
 
     /// The hosts of the API scan `scan` ([`crate::scan_report::api_hosts`]): only those
-    /// the pages of its target's site called while it ran ([`crate::scan::ScanRun::site_calls`]).
+    /// the pages of its target's site called ([`crate::scan::ScanRun::site_calls`], read
+    /// while the scan ran, rows the capture still held from before it included).
     fn api_hosts(
         &self,
         scan: &crate::scan::ScanRun,
         cx: &Context<Self>,
     ) -> crate::scan_report::ApiHosts {
         let shelf = self.api_shelf(scan, cx);
-        let seen = crate::scan_report::api_seen(scan.endpoints.sorted(), scan.since_ms);
+        let seen = scan.api_seen();
         crate::scan_report::api_hosts(&shelf, &seen, &scan.site_calls, scan.target())
     }
 
@@ -1233,7 +1236,7 @@ impl Browser {
     ) -> Vec<rever_scan_report::EndpointRow> {
         crate::scan_report::framework_rows(
             self.stores.client.read(cx).shelf().sites(),
-            &scan.endpoints.sorted(),
+            &scan.api_seen_all(),
             hosts,
             scan.target(),
             scan.since_ms,

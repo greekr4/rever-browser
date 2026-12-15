@@ -221,7 +221,13 @@ pub(crate) fn api_hosts(
         ep.origin == site.base_url && joined(std::slice::from_ref(site), ep).is_none()
     };
     for site in &used {
+        let called = calls.origin_called(&site.base_url);
         if same_site(target, &site.base_url) {
+            // A host of the site the pages never called is the user's older browsing,
+            // or on the user's own machine another project.
+            if !own_origin(target, &site.base_url) && !called {
+                continue;
+            }
             hosts.full.push(ApiHost {
                 site: (*site).clone(),
                 why: Why::SameSite,
@@ -229,7 +235,7 @@ pub(crate) fn api_hosts(
             });
             continue;
         }
-        if !calls.origin_called(&site.base_url) {
+        if !called {
             continue;
         }
         let site = ShelfSite {
@@ -274,10 +280,11 @@ pub(crate) fn api_hosts(
             Some((_, count)) => *count += n,
             None => others.push((host, n)),
         };
-    for ep in seen
-        .iter()
-        .filter(|ep| same_site(target, &ep.origin) && !listed(&ep.origin))
-    {
+    for ep in seen.iter().filter(|ep| {
+        same_site(target, &ep.origin)
+            && (own_origin(target, &ep.origin) || calls.origin_called(&ep.origin))
+            && !listed(&ep.origin)
+    }) {
         count(host_of(ep), 1);
     }
     // What the pages called of another domain that has no section and no line yet.
@@ -328,6 +335,11 @@ impl SiteCalls {
         since: u64,
         tabs: &HashSet<u64>,
     ) {
+        let rows: Vec<&StoredRequest> = rows.into_iter().collect();
+        // The capture's ring holds every row it will ever hand back: an id that left it
+        // never comes again.
+        let present: HashSet<&str> = rows.iter().map(|row| row.request_id.as_str()).collect();
+        self.read.retain(|id| present.contains(id.as_str()));
         for row in rows {
             if !self.read.insert(row.request_id.clone()) || !site_call(row, target, since, tabs) {
                 continue;
@@ -352,7 +364,7 @@ impl SiteCalls {
     }
 
     /// Whether the pages called `origin`.
-    fn origin_called(&self, origin: &str) -> bool {
+    pub(crate) fn origin_called(&self, origin: &str) -> bool {
         self.called.contains_key(origin)
     }
 
@@ -402,20 +414,71 @@ impl SiteCalls {
 }
 
 /// Whether `row` is a call of the pages of `target`'s site, for an API scan that started
-/// at `since` in the tabs `tabs` (the capture's tab ids): it went to a host of the site,
-/// it came from one of the scan's tabs during the scan, or its Origin or Referer is of
-/// the site. The user's other tabs call other sites, and those calls are not the scan's.
+/// at `since` in the tabs `tabs` (the capture's tab ids): it went to a host of the site
+/// ([`of_site`]), it came from one of the scan's tabs during the scan, or its Origin or
+/// Referer is of the site. A call the capture still holds from before the scan counts by
+/// the same rule. The user's other tabs call other sites, and those calls are not the
+/// scan's.
 pub(crate) fn site_call(
     row: &StoredRequest,
     target: &str,
     since: u64,
     tabs: &HashSet<u64>,
 ) -> bool {
-    same_site(target, &row.url)
+    of_site(target, &row.url)
         || (row.started_at >= since && row.tab_id.is_some_and(|tab| tabs.contains(&tab)))
         || ["origin", "referer"]
             .iter()
-            .any(|name| header(row, name).is_some_and(|value| same_site(target, value)))
+            .any(|name| header(row, name).is_some_and(|value| of_site(target, value)))
+}
+
+/// The origin of the scan target `target` (what was typed into the dialog).
+fn target_origin(target: &str) -> Option<String> {
+    url::Url::parse(&normalize_address(target))
+        .ok()
+        .map(|url| url.origin().ascii_serialization())
+}
+
+/// Whether `url` is of the scan target's own origin.
+fn own_origin(target: &str, url: &str) -> bool {
+    let origin = url::Url::parse(url)
+        .ok()
+        .map(|url| url.origin().ascii_serialization());
+    origin.is_some() && origin == target_origin(target)
+}
+
+/// Whether `url` is of the target's site as [`site_call`] reads it: [`same_site`], but
+/// for a target on the user's own machine only its own origin, because [`same_site`]
+/// folds every local port into one site and the other ports are the user's other
+/// projects. A page on one port and its API on another stay together through the tab
+/// clause of [`site_call`].
+fn of_site(target: &str, url: &str) -> bool {
+    let local = url::Url::parse(&normalize_address(target))
+        .ok()
+        .and_then(|url| url.host_str().map(site_of_host))
+        .is_some_and(|site| site == "localhost");
+    if local {
+        own_origin(target, url)
+    } else {
+        same_site(target, url)
+    }
+}
+
+/// Which seen endpoints (`seen`, the scan's map of the whole capture) an API scan of
+/// `target` reports: those of the target's own origin, of another host of its site the
+/// pages called, and of another domain only the paths the pages called.
+pub(crate) fn scope_seen(
+    seen: Vec<ApiEndpoint>,
+    calls: &SiteCalls,
+    target: &str,
+) -> Vec<ApiEndpoint> {
+    seen.into_iter()
+        .filter(|ep| {
+            own_origin(target, &ep.origin)
+                || (same_site(target, &ep.origin) && calls.origin_called(&ep.origin))
+                || calls.called(&ep.method, &ep.origin, &ep.path)
+        })
+        .collect()
 }
 
 /// Hashes of the credential values `row` sent: an Authorization header, or an API key
@@ -428,7 +491,10 @@ fn credential_hashes(row: &StoredRequest) -> Vec<u64> {
         .flatten()
         .filter(|(name, value)| {
             let name = name.to_ascii_lowercase();
-            !value.is_empty()
+            // A logged-out page sends "Bearer null" and the like to any host.
+            let token = value.rsplit(' ').next().unwrap_or_default();
+            token.len() >= 8
+                && !["null", "undefined", "false"].contains(&token.to_ascii_lowercase().as_str())
                 && (name == "authorization"
                     || name.contains("api-key")
                     || name.contains("apikey")
@@ -951,8 +1017,11 @@ pub(crate) fn framework_rows(
     target: &str,
     since: u64,
 ) -> Vec<EndpointRow> {
+    // `seen` is scoped ([`scope_seen`]): a host of the site the pages called is in it.
     let shown = |origin: &str| {
-        same_site(target, origin) || hosts.full.iter().any(|host| host.site.base_url == origin)
+        own_origin(target, origin)
+            || hosts.full.iter().any(|host| host.site.base_url == origin)
+            || seen.iter().any(|ep| ep.origin == origin)
     };
     let sites: Vec<ShelfSite> = page_calls(shelf, since)
         .into_iter()
@@ -1775,9 +1844,25 @@ pub(crate) mod tests {
             calls
         }
 
-        /// The hosts of an API scan of `target` that read `shelf` and no capture.
+        /// The hosts of an API scan of `target` that read `shelf`, every endpoint of which
+        /// the pages called.
         fn of(shelf: &[ShelfSite], target: &str) -> ApiHosts {
-            api_hosts(shelf, &[], &SiteCalls::default(), target)
+            let rows: Vec<StoredRequest> = shelf
+                .iter()
+                .flat_map(|site| {
+                    site.endpoints.iter().map(|e| StoredRequest {
+                        request_id: format!("{}{}", site.base_url, e.command.path),
+                        url: format!("{}{}", site.base_url, e.command.path),
+                        method: e.command.method.clone(),
+                        tab_id: Some(PAGE_TAB),
+                        started_at: 200,
+                        ..StoredRequest::default()
+                    })
+                })
+                .collect();
+            let mut calls = SiteCalls::default();
+            calls.read(&rows, target, 100, &HashSet::from([PAGE_TAB]));
+            api_hosts(shelf, &[], &calls, target)
         }
 
         /// A captured call `id` of `kind` to `url`, answered with `mime`.
@@ -1834,7 +1919,7 @@ pub(crate) mod tests {
                     vec![evidenced("POST", "/beacon", "m1")],
                 ),
             ];
-            let bearer = [("Authorization", "Bearer made-up")];
+            let bearer = [("Authorization", "Bearer made-up-token")];
             let json = "application/json";
             let captured = vec![
                 call("w1", "https://www.shop.test/home.json", "Fetch", json, &[]),
@@ -2059,7 +2144,7 @@ pub(crate) mod tests {
                     vec![evidenced("GET", "/api/feed", "t2")],
                 ),
             ];
-            let bearer = [("Authorization", "Bearer made-up")];
+            let bearer = [("Authorization", "Bearer made-up-token")];
             let json = "application/json";
             let captured = [
                 call(
@@ -2359,6 +2444,286 @@ pub(crate) mod tests {
             let folders = export_folders(&hosts, &captured, "sid=made-up", &root);
             let _ = std::fs::remove_dir_all(&root);
             assert_eq!(folders.len(), 1);
+        }
+
+        /// A captured call of `method` to `url` in `tab`, with `headers`.
+        fn tab_call(
+            id: &str,
+            method: &str,
+            url: &str,
+            tab: u64,
+            headers: &[(&str, &str)],
+        ) -> StoredRequest {
+            StoredRequest {
+                method: method.to_owned(),
+                tab_id: Some(tab),
+                started_at: 200,
+                ..call(id, url, "Fetch", "application/json", headers)
+            }
+        }
+
+        #[test]
+        fn a_local_target_keeps_its_api_port_and_leaves_the_other_projects_out() {
+            const LOCAL: &str = "http://127.0.0.1:8120/";
+            let shelf = vec![
+                site(
+                    "http://127.0.0.1:8120",
+                    vec![evidenced("GET", "/api/page", "t1")],
+                ),
+                site(
+                    "http://127.0.0.1:8080",
+                    vec![
+                        evidenced("GET", "/api/items", "t2"),
+                        evidenced("POST", "/api/items", "t3"),
+                    ],
+                ),
+                site(
+                    "http://localhost:3000",
+                    vec![
+                        evidenced("POST", "/api/save", "u1"),
+                        seen_at("/_next/static/chunks/x.js", 200),
+                    ],
+                ),
+            ];
+            let bearer = [("Authorization", "Bearer local-made-up-token")];
+            let captured = [
+                tab_call("t1", "GET", "http://127.0.0.1:8120/api/page", PAGE_TAB, &[]),
+                tab_call(
+                    "t2",
+                    "GET",
+                    "http://127.0.0.1:8080/api/items",
+                    PAGE_TAB,
+                    &bearer,
+                ),
+                tab_call(
+                    "t3",
+                    "POST",
+                    "http://127.0.0.1:8080/api/items",
+                    PAGE_TAB,
+                    &bearer,
+                ),
+                // The user's own tab on another local project, with its own page as Referer.
+                tab_call(
+                    "u1",
+                    "POST",
+                    "http://localhost:3000/api/save",
+                    9,
+                    &[
+                        ("Referer", "http://localhost:3000/"),
+                        ("Authorization", "Bearer other-made-up-token"),
+                    ],
+                ),
+                tab_call(
+                    "u2",
+                    "GET",
+                    "http://localhost:3000/_next/static/chunks/x.js",
+                    9,
+                    &[],
+                ),
+            ];
+            let mut calls = SiteCalls::default();
+            calls.read(&captured, LOCAL, 100, &HashSet::from([PAGE_TAB]));
+            let all = vec![
+                seen("http://127.0.0.1:8120", "GET", "/api/page"),
+                seen("http://127.0.0.1:8080", "GET", "/api/items"),
+                seen("http://localhost:3000", "POST", "/api/save"),
+                seen("http://localhost:3000", "GET", "/_next/static/chunks/x.js"),
+            ];
+            let seen = scope_seen(api_seen(all.clone(), 100), &calls, LOCAL);
+            let hosts = api_hosts(&api_shelf(&shelf, 100), &seen, &calls, LOCAL);
+            let full: Vec<(&str, Why)> = hosts
+                .full
+                .iter()
+                .map(|host| (host.site.title.as_str(), host.why))
+                .collect();
+            assert_eq!(
+                full,
+                [
+                    ("127.0.0.1:8080", Why::SameSite),
+                    ("127.0.0.1:8120", Why::SameSite)
+                ]
+            );
+            assert!(hosts.others.is_empty(), "{:?}", hosts.others);
+            let input = api_report_input(ReportMeta::default(), LOCAL, &seen, &hosts, None, 100);
+            let framework =
+                framework_rows(&shelf, &scope_seen(all, &calls, LOCAL), &hosts, LOCAL, 100);
+            let items = crate::scan_summary::items(&input.endpoints, &[]);
+            assert_eq!(items.len(), 3);
+            let map = api_map_markdown(
+                &hosts,
+                LOCAL,
+                100,
+                &Summaries::default(),
+                &LeftOut::default(),
+                Lang::En,
+            );
+            let html = rever_scan_report::render(&input);
+            let bundles: Vec<String> = hosts
+                .full
+                .iter()
+                .map(|host| {
+                    let bundle = api_bundle(&host.site, &captured, "rever test", &Record::new());
+                    let sign_in = export_sign_in(host, &captured, None);
+                    format!(
+                        "{}{sign_in:?}",
+                        serde_json::to_string(&bundle).expect("a bundle serializes")
+                    )
+                })
+                .collect();
+            for text in [map.as_str(), html.as_str()]
+                .into_iter()
+                .chain(bundles.iter().map(String::as_str))
+            {
+                assert!(!text.contains("3000"), "{text}");
+                assert!(!text.contains("other-made-up-token"), "{text}");
+            }
+            assert!(
+                input
+                    .endpoints
+                    .iter()
+                    .chain(&framework)
+                    .all(|row| !row.host.contains("3000"))
+            );
+        }
+
+        #[test]
+        fn a_host_of_the_site_the_pages_never_called_is_out() {
+            let shelf = vec![
+                site(
+                    "https://www.shop.test",
+                    vec![evidenced("GET", "/api/home", "w1")],
+                ),
+                // A subdomain the user browsed weeks ago.
+                site(
+                    "https://mail.shop.test",
+                    vec![evidenced("GET", "/api/inbox", "m1")],
+                ),
+            ];
+            let captured = [tab_call(
+                "w1",
+                "GET",
+                "https://www.shop.test/api/home",
+                PAGE_TAB,
+                &[],
+            )];
+            let calls = scan_calls(&captured);
+            let all = vec![
+                seen("https://www.shop.test", "GET", "/api/home"),
+                seen("https://mail.shop.test", "GET", "/api/inbox"),
+            ];
+            let seen = scope_seen(all, &calls, WWW);
+            assert_eq!(seen.len(), 1);
+            let hosts = api_hosts(&shelf, &seen, &calls, WWW);
+            let full: Vec<&str> = hosts
+                .full
+                .iter()
+                .map(|host| host.site.title.as_str())
+                .collect();
+            assert_eq!(full, ["www.shop.test"]);
+            assert!(hosts.others.is_empty());
+            let input = api_report_input(ReportMeta::default(), WWW, &seen, &hosts, None, 100);
+            assert!(
+                input
+                    .endpoints
+                    .iter()
+                    .all(|row| row.host == "www.shop.test")
+            );
+        }
+
+        #[test]
+        fn a_partner_path_only_the_user_tab_sent_is_not_a_row() {
+            let shelf = vec![
+                site(
+                    "https://api.shop.test",
+                    vec![evidenced("GET", "/v1/me", "s1")],
+                ),
+                site(
+                    "https://data.partner.test",
+                    vec![evidenced("GET", "/v2/items", "d1")],
+                ),
+            ];
+            let bearer = [("Authorization", "Bearer site-made-up-token")];
+            let captured = [
+                tab_call(
+                    "s1",
+                    "GET",
+                    "https://api.shop.test/v1/me",
+                    PAGE_TAB,
+                    &bearer,
+                ),
+                tab_call(
+                    "d1",
+                    "GET",
+                    "https://data.partner.test/v2/items",
+                    PAGE_TAB,
+                    &bearer,
+                ),
+                tab_call(
+                    "d2",
+                    "GET",
+                    "https://data.partner.test/v2/private",
+                    9,
+                    &bearer,
+                ),
+            ];
+            let calls = scan_calls(&captured);
+            let all = vec![
+                seen("https://data.partner.test", "GET", "/v2/items"),
+                seen("https://data.partner.test", "GET", "/v2/private"),
+            ];
+            let seen = scope_seen(all, &calls, WWW);
+            let paths: Vec<&str> = seen.iter().map(|ep| ep.path.as_str()).collect();
+            assert_eq!(paths, ["/v2/items"]);
+            let hosts = api_hosts(&shelf, &seen, &calls, WWW);
+            let input = api_report_input(ReportMeta::default(), WWW, &seen, &hosts, None, 100);
+            assert!(input.endpoints.iter().all(|row| row.path != "/v2/private"));
+        }
+
+        #[test]
+        fn a_placeholder_bearer_is_not_the_site_key() {
+            let null = [("Authorization", "Bearer null")];
+            let short = [("x-api-key", "abc")];
+            let captured = [
+                tab_call("s1", "GET", "https://api.shop.test/v1/me", PAGE_TAB, &null),
+                tab_call(
+                    "s2",
+                    "GET",
+                    "https://api.shop.test/v1/cart",
+                    PAGE_TAB,
+                    &short,
+                ),
+                tab_call(
+                    "c1",
+                    "GET",
+                    "https://chat.widget.test/v1/boot",
+                    PAGE_TAB,
+                    &null,
+                ),
+                tab_call(
+                    "c2",
+                    "GET",
+                    "https://chat.widget.test/v1/ping",
+                    PAGE_TAB,
+                    &short,
+                ),
+            ];
+            let calls = scan_calls(&captured);
+            assert!(calls.origin_called("https://chat.widget.test"));
+            assert!(!calls.carries_site_key("https://chat.widget.test"));
+        }
+
+        #[test]
+        fn read_ids_leave_with_the_ring() {
+            let captured = [
+                tab_call("r1", "GET", "https://www.shop.test/api/a", PAGE_TAB, &[]),
+                tab_call("r2", "GET", "https://www.shop.test/api/b", PAGE_TAB, &[]),
+            ];
+            let mut calls = scan_calls(&captured);
+            assert_eq!(calls.read.len(), 2);
+            calls.read(&captured[1..], WWW, 100, &HashSet::from([PAGE_TAB]));
+            assert_eq!(calls.read.len(), 1);
+            // What was learned stays.
+            assert!(calls.called("GET", "https://www.shop.test", "/api/a"));
         }
 
         #[test]
