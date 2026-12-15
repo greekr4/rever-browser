@@ -518,6 +518,28 @@ pub fn curve(from: (f32, f32), to: (f32, f32)) -> [(f32, f32); 4] {
     [from, (from.0 + dx, from.1), (to.0 - dx, to.1), to]
 }
 
+/// The drawn link: the [`curve`] while it stays shallow. A link that climbs more than
+/// twice its run turns into a rounded elbow whose upright sits halfway across, so the
+/// links of one parent to a far column share one trunk instead of a band of S curves.
+pub fn link_path(from: (f32, f32), to: (f32, f32)) -> Vec<[(f32, f32); 4]> {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    if dx <= 0.0 || dy.abs() <= 2.0 * dx {
+        return vec![curve(from, to)];
+    }
+    let (xm, s) = (from.0 + dx / 2.0, dy.signum());
+    let r = (dx / 2.0).min(8.0);
+    // 0.55 r places a cubic's control points on a quarter circle
+    let k = 0.55 * r;
+    let (a, b) = ((xm, from.1 + s * r), (xm, to.1 - s * r));
+    vec![
+        straight(from, (xm - r, from.1)),
+        [(xm - r, from.1), (xm - r + k, from.1), (xm, a.1 - s * k), a],
+        straight(a, b),
+        [b, (xm, b.1 + s * k), (xm + r - k, to.1), (xm + r, to.1)],
+        straight((xm + r, to.1), to),
+    ]
+}
+
 fn straight(from: (f32, f32), to: (f32, f32)) -> [(f32, f32); 4] {
     let at = |k: f32| (from.0 + (to.0 - from.0) * k, from.1 + (to.1 - from.1) * k);
     [from, at(1.0 / 3.0), at(2.0 / 3.0), to]
@@ -536,13 +558,13 @@ pub fn chain(layout: &TreeLayout, row: usize) -> Vec<[(f32, f32); 4]> {
         let n = &layout.nodes[i];
         let (left, right) = ((n.x, n.y), (n.x + n.w, n.y));
         if let Some(p) = prev {
-            out.push(curve(p, left));
+            out.extend(link_path(p, left));
             out.push(straight(left, right));
         }
         prev = Some(right);
     }
     if let Some(p) = prev {
-        out.push(curve(p, (layout.leaf_x, r.y)));
+        out.extend(link_path(p, (layout.leaf_x, r.y)));
     }
     out
 }
@@ -880,6 +902,27 @@ mod tests {
         assert_eq!(segs[6][3], (l.leaf_x, l.rows[row].y));
         assert!(segs.windows(2).all(|w| w[0][3] == w[1][0]));
         assert!(chain(&l, l.rows.len()).is_empty());
+    }
+
+    #[test]
+    fn steep_links_of_one_parent_share_one_upright() {
+        let from = (100.0, 500.0);
+        assert_eq!(
+            link_path(from, (140.0, 520.0)),
+            vec![curve(from, (140.0, 520.0))]
+        );
+        let (up, down) = (
+            link_path(from, (140.0, 100.0)),
+            link_path(from, (140.0, 900.0)),
+        );
+        for segs in [&up, &down] {
+            assert_eq!(segs.len(), 5);
+            assert!(segs.windows(2).all(|w| w[0][3] == w[1][0]));
+            // the upright runs at x 120, halfway across
+            assert!(segs[2].iter().all(|p| p.0 == 120.0));
+        }
+        assert_eq!((up[0][0], up[4][3]), (from, (140.0, 100.0)));
+        assert_eq!((down[0][0], down[4][3]), (from, (140.0, 900.0)));
     }
 
     #[test]
