@@ -808,7 +808,6 @@ pub(crate) fn source_rows(
     store: &TrafficStore,
     calls: &SiteCalls,
 ) -> Vec<StoredRequest> {
-    let site = site_of(&normalize_address(target)).filter(|site| !site.is_empty());
     let mut budget = SOURCE_TOTAL_BYTES;
     let mut cut = |text: &Option<String>| {
         let text = text.as_deref()?;
@@ -825,9 +824,7 @@ pub(crate) fn source_rows(
             ..ListFilter::default()
         })
         .into_iter()
-        .filter(|row| {
-            site.is_some() && site_of(&row.url) == site && scan_origin(target, calls, &row.url)
-        })
+        .filter(|row| same_site(target, &row.url) && scan_origin(target, calls, &row.url))
         .map(|row| StoredRequest {
             url: row.url.clone(),
             resource_type: row.resource_type.clone(),
@@ -852,13 +849,10 @@ pub(crate) fn api_source(
     seen: &[ApiEndpoint],
     calls: &SiteCalls,
 ) -> SourceFindings {
-    let typed = target;
-    let target = normalize_address(target);
-    let site = site_of(&target).filter(|site| !site.is_empty());
     let on_site = |url: &str| {
-        // `site_of` knows http(s) only; a socket's host is read the same way.
+        // A URL is read as http(s): a socket's host is read the same way.
         let url = url.replacen("ws", "http", usize::from(url.starts_with("ws")));
-        site.is_some() && site_of(&url) == site && scan_origin(typed, calls, &url)
+        same_site(target, &url) && scan_origin(target, calls, &url)
     };
     let mut scripts: Vec<&StoredRequest> = rows
         .iter()
@@ -1640,6 +1634,54 @@ pub(crate) mod tests {
             response_body: Some(body.to_owned()),
             ..StoredRequest::default()
         }
+    }
+
+    #[test]
+    fn found_in_source_holds_nothing_of_a_sibling_tenant() {
+        let target = "https://myapp.vercel.app/";
+        let rows = [
+            script_in(
+                "1",
+                "https://myapp.vercel.app/app.js",
+                "fetch('/api/mine');",
+                7,
+            ),
+            // Another customer's app on the same shared host, called by the scan's page.
+            script_in(
+                "2",
+                "https://other.vercel.app/widget.js",
+                "fetch('https://other.vercel.app/api/theirs');",
+                7,
+            ),
+        ];
+        let mut calls = SiteCalls::default();
+        calls.read(&rows, target, 100, &HashSet::from([7]));
+        assert!(calls.origin_called("https://other.vercel.app"));
+        let mut store = TrafficStore::default();
+        for (i, row) in rows.iter().enumerate() {
+            let patch = rever_core::traffic::RequestPatch {
+                request_id: row.request_id.clone(),
+                url: Some(row.url.clone()),
+                method: Some(row.method.clone()),
+                resource_type: Some(row.resource_type.clone()),
+                started_at: Some(row.started_at),
+                tab_id: row.tab_id,
+                response_body: row.response_body.clone(),
+                ..rever_core::traffic::RequestPatch::default()
+            };
+            store.upsert(patch, i as u64);
+        }
+        let kept = source_rows(target, &store, &calls);
+        let urls: Vec<&str> = kept.iter().map(|row| row.url.as_str()).collect();
+        assert_eq!(urls, ["https://myapp.vercel.app/app.js"]);
+        let found = api_source(target, &rows, &[], &calls);
+        let endpoints: Vec<&str> = found.endpoints.iter().map(|e| e.url.as_str()).collect();
+        assert!(
+            endpoints
+                .iter()
+                .all(|url| !url.contains("other.vercel.app")),
+            "{endpoints:?}"
+        );
     }
 
     #[test]
