@@ -259,29 +259,45 @@ pub(crate) fn api_hosts(
 
 /// Shared hosting suffixes the public suffix list Servo 0.9.0 bakes in lacks: each name
 /// under one is another customer's site, as under the list's own github.io or
-/// herokuapp.com.
-const SHARED_HOSTING: [&str; 7] = [
+/// herokuapp.com. The longest suffix a host ends with counts, so a Railway tenant of
+/// up.railway.app is not the site up.railway.app.
+const SHARED_HOSTING: [&str; 13] = [
     "amplifyapp.com",
+    "deno.dev",
     "fly.dev",
+    "myshopify.com",
     "netlify.app",
+    "ngrok-free.app",
+    "ngrok.app",
     "pages.dev",
     "railway.app",
+    "replit.app",
     "surge.sh",
+    "up.railway.app",
     "vercel.app",
 ];
 
 /// The site of `host`: its registrable domain by Servo's public suffix list and
 /// [`SHARED_HOSTING`], so a tenant of myapp.vercel.app or of user.github.io is a site of
-/// its own. An IP address, a one label host such as localhost, and a public suffix are
-/// their own site. A port never counts.
+/// its own. The user's own machine (localhost, 127.0.0.0/8 and [::1]) is one site.
+/// Another IP address, a one label host and a public suffix are their own site. A port
+/// never counts.
 fn site_of_host(host: &str) -> String {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok() || !host.contains('.') {
+    let ip = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>();
+    if host == "localhost" || ip.as_ref().is_ok_and(std::net::IpAddr::is_loopback) {
+        return "localhost".to_owned();
+    }
+    if ip.is_ok() || !host.contains('.') {
         return host;
     }
     if let Some(suffix) = SHARED_HOSTING
         .iter()
-        .find(|suffix| host.ends_with(&format!(".{suffix}")))
+        .filter(|suffix| host.ends_with(&format!(".{suffix}")))
+        .max_by_key(|suffix| suffix.len())
     {
         let tenant = host[..host.len() - suffix.len() - 1]
             .rsplit('.')
@@ -344,18 +360,16 @@ pub(crate) fn export_sign_in(
 }
 
 /// The sentence an export with Include my sign-in adds for the hosts of another domain
-/// (`unsigned`, by name) that it wrote without `secrets.json`. English, as the panel's
-/// log is.
-pub(crate) fn unsigned_note(unsigned: &[String]) -> Option<String> {
+/// (`unsigned`, by name) that it wrote without `secrets.json`, in `lang` as the notice
+/// it follows is.
+pub(crate) fn unsigned_note(unsigned: &[String], lang: Lang) -> Option<String> {
     match unsigned {
         [] => None,
-        [host] => Some(format!(
-            "Your sign-in was left out for {host}: it is not the scan target's site."
-        )),
-        hosts => Some(format!(
-            "Your sign-in was left out for {} hosts that are not the scan target's site.",
-            hosts.len()
-        )),
+        [host] => Some(lang.t("apiScan.export.unsignedOne").replace("{host}", host)),
+        hosts => Some(
+            lang.t("apiScan.export.unsignedMany")
+                .replace("{n}", &hosts.len().to_string()),
+        ),
     }
 }
 
@@ -1804,7 +1818,7 @@ pub(crate) mod tests {
                 None
             );
             assert_eq!(
-                unsigned_note(std::slice::from_ref(&partner.site.title)).as_deref(),
+                unsigned_note(std::slice::from_ref(&partner.site.title), Lang::En).as_deref(),
                 Some(
                     "Your sign-in was left out for pay.partner.test: it is not the scan target's site."
                 )
@@ -1837,7 +1851,33 @@ pub(crate) mod tests {
                 ("https://www.shop.co.kr/", "https://api.shop.co.kr", true),
                 ("https://www.shop.co.kr/", "https://other.co.kr", false),
                 ("https://www.shop.test/", "https://api.shop.test", true),
+                (
+                    "https://myapp.up.railway.app/",
+                    "https://other.up.railway.app",
+                    false,
+                ),
+                (
+                    "https://myapp.up.railway.app/",
+                    "https://api.myapp.up.railway.app",
+                    true,
+                ),
+                (
+                    "https://shop.myshopify.com/",
+                    "https://other.myshopify.com",
+                    false,
+                ),
+                (
+                    "https://a.ngrok-free.app/",
+                    "https://b.ngrok-free.app",
+                    false,
+                ),
+                ("https://a.deno.dev/", "https://b.deno.dev", false),
                 ("http://127.0.0.1:8780/", "http://127.0.0.1:9000", true),
+                // The user's own machine is one site, whatever name a page uses for it.
+                ("http://localhost:3000/", "http://127.0.0.1:8000", true),
+                ("http://localhost:3000/", "http://127.0.0.2:8000", true),
+                ("http://localhost:3000/", "http://[::1]:8000", true),
+                ("http://127.0.0.1:3000/", "http://10.0.0.1:8000", false),
             ] {
                 assert_eq!(same_site(target, origin), same, "{target} and {origin}");
             }
@@ -1890,6 +1930,22 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn the_sentence_about_hosts_without_sign_in_follows_the_notice_language() {
+            let hosts = ["a.partner.test".to_owned(), "b.partner.test".to_owned()];
+            assert_eq!(unsigned_note(&[], Lang::Ko), None);
+            assert_eq!(
+                unsigned_note(&hosts[..1], Lang::Ko).as_deref(),
+                Some(
+                    "a.partner.test에는 로그인 정보를 넣지 않았습니다. 스캔 대상과 다른 사이트입니다."
+                )
+            );
+            assert_eq!(
+                unsigned_note(&hosts, Lang::En).as_deref(),
+                Some("Your sign-in was left out for 2 hosts that are not the scan target's site.")
+            );
+        }
+
+        #[test]
         fn no_secret_value_reaches_the_report_the_map_or_the_notice() {
             let (shelf, captured) = four_hosts();
             let hosts = api_hosts(&shelf, &[], &captured, WWW);
@@ -1902,7 +1958,8 @@ pub(crate) mod tests {
             input.notes = report_notes(&hosts, &left_out, Lang::En, false);
             let html = rever_scan_report::render(&input);
             let map = api_map_markdown(&hosts, WWW, 0, &Summaries::default(), &left_out, Lang::En);
-            let note = unsigned_note(&["pay.partner.test".to_owned()]).unwrap_or_default();
+            let note =
+                unsigned_note(&["pay.partner.test".to_owned()], Lang::En).unwrap_or_default();
             for text in [&html, &map, &note] {
                 assert!(!text.contains("made-up"), "{text}");
             }
@@ -2051,7 +2108,7 @@ pub(crate) mod tests {
                 [
                     "13 page(s) under `/article/*` were left out.",
                     "2 page(s) were left out: the page ledger was full.",
-                    "4 framework file(s) the scan saw are hidden.",
+                    "4 framework file(s) are left out of this map.",
                     "1 endpoint(s) the scan saw on api.shop.test have no command in this map or \
                      the export. The Client shelf keeps the newest 200 of a host.",
                 ]
@@ -2143,11 +2200,13 @@ pub(crate) mod tests {
             input.framework_label = Lang::Ko.t("apiScan.report.frameworkFiles").to_owned();
             let html = rever_scan_report::render(&input);
             let switch = "<input type=\"checkbox\" id=\"show-fw\" class=\"fwbox\" \
-                          autocomplete=\"off\"><label for=\"show-fw\" class=\"fwlabel\">\
+                          autocomplete=\"off\" aria-controls=\"fw-rows\"><label for=\"show-fw\" class=\"fwlabel\">\
                           프레임워크 파일 (2개)</label>";
             assert!(html.contains(switch), "{html}");
             assert!(html.contains("#show-fw:not(:checked) ~ section .fw { display:none; }"));
-            let block = &html[html.find("<div class=\"fw\">").expect("a framework block")..];
+            let block = &html[html
+                .find("<div class=\"fw\" id=\"fw-rows\">")
+                .expect("a framework block")..];
             assert!(block.contains("/_next/data/b1/home.json"));
             assert!(block.contains("Seen in an earlier session."));
             // Counted nowhere: one endpoint, and it alone can be summarized.
@@ -2160,7 +2219,7 @@ pub(crate) mod tests {
             let map = api_map_markdown(&hosts, ORIGIN, 100, &Summaries::new(), &left_out, Lang::En);
             assert!(!map.contains("/_next/"), "{map}");
             assert!(
-                map.contains("2 framework file(s) the scan saw are hidden."),
+                map.contains("2 framework file(s) are left out of this map."),
                 "{map}"
             );
             let bundle = api_bundle(&hosts.full[0].site, &[], "rever test", &Record::new());
@@ -2273,7 +2332,7 @@ pub(crate) mod tests {
                 Lang::En,
             );
             assert!(
-                map.contains("2 framework file(s) the scan saw are hidden."),
+                map.contains("2 framework file(s) are left out of this map."),
                 "{map}"
             );
             let none = api_map_markdown(
@@ -2310,7 +2369,7 @@ pub(crate) mod tests {
                 "## 이전 세션에서 본 엔드포인트".to_owned(),
                 "엔드포인트 1개입니다. 이번 스캔은 이 엔드포인트를 호출하지 않았습니다.".to_owned(),
                 "마지막 상태 201".to_owned(),
-                "스캔이 본 프레임워크 파일 3개를 숨겼습니다.".to_owned(),
+                "프레임워크 파일 3개는 이 지도에서 뺐습니다.".to_owned(),
                 "- `GET /api/cart`: 장바구니를 읽습니다.".to_owned(),
             ] {
                 assert!(map.contains(&line), "{line}\n{map}");

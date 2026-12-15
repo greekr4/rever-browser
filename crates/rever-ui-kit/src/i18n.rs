@@ -15,6 +15,16 @@ pub enum Lang {
 /// Strings the Rust app added: the Electron dictionaries (`locales.rs`) never had them.
 const PORT_STRINGS: &[(&str, &str, &str)] = &[
     (
+        "apiScan.export.unsignedMany",
+        "Your sign-in was left out for {n} hosts that are not the scan target's site.",
+        "스캔 대상과 다른 사이트인 호스트 {n}곳에는 로그인 정보를 넣지 않았습니다.",
+    ),
+    (
+        "apiScan.export.unsignedOne",
+        "Your sign-in was left out for {host}: it is not the scan target's site.",
+        "{host}에는 로그인 정보를 넣지 않았습니다. 스캔 대상과 다른 사이트입니다.",
+    ),
+    (
         "apiScan.map.called",
         "{n} endpoint(s) called during the scan.",
         "스캔 중에 엔드포인트 {n}개를 호출했습니다.",
@@ -36,8 +46,8 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "apiScan.map.hidden",
-        "{n} framework file(s) the scan saw are hidden.",
-        "스캔이 본 프레임워크 파일 {n}개를 숨겼습니다.",
+        "{n} framework file(s) are left out of this map.",
+        "프레임워크 파일 {n}개는 이 지도에서 뺐습니다.",
     ),
     (
         "apiScan.map.hostCount",

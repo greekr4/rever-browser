@@ -272,7 +272,8 @@ fn framework_switch(out: &mut String, input: &ReportInput) {
         label => label,
     };
     out.push_str(&format!(
-        "<input type=\"checkbox\" id=\"show-fw\" class=\"fwbox\" autocomplete=\"off\">\
+        "<input type=\"checkbox\" id=\"show-fw\" class=\"fwbox\" autocomplete=\"off\" \
+         aria-controls=\"fw-rows\">\
          <label for=\"show-fw\" class=\"fwlabel\">{}</label>\n",
         esc(&label.replace("{n}", &n.to_string()))
     ));
@@ -375,7 +376,7 @@ fn endpoints(out: &mut String, input: &ReportInput, badges: &[Badge]) {
     out.push_str(&format!("<p class=\"note\">{note}{names_note}</p>\n"));
     cards(out, input, badges, false);
     if eps.iter().any(|ep| ep.framework) {
-        out.push_str("<div class=\"fw\">\n");
+        out.push_str("<div class=\"fw\" id=\"fw-rows\">\n");
         cards(out, input, badges, true);
         out.push_str("</div>\n");
     }

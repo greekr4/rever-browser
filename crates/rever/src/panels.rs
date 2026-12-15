@@ -86,9 +86,9 @@ fn open_storage(persist: bool) -> Rc<dyn Storage> {
     }
 }
 
-/// The API Map's "Hide static" switch: on unless the user turned it off. The map and
-/// the traffic view read it. An API scan's outputs do not: they always keep framework
-/// files out, and the HTML report has a switch of its own.
+/// The API Map's "Hide static" switch: on unless the user turned it off. Only the API
+/// Map reads it. An API scan's outputs do not: they always keep framework files out,
+/// and the HTML report has a switch of its own.
 pub(crate) fn hides_static(storage: &dyn Storage) -> bool {
     storage.get(APIMAP_HIDE_STATIC).as_deref() != Some("0")
 }

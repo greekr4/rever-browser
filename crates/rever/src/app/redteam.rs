@@ -1296,7 +1296,7 @@ impl Browser {
             .filter(|host| host.why != crate::scan_report::Why::SameSite)
             .map(|host| host.site.title.clone())
             .collect();
-        let note = crate::scan_report::unsigned_note(&unsigned);
+        let note = crate::scan_report::unsigned_note(&unsigned, self.lang);
         let asked: Vec<_> = hosts
             .into_iter()
             .zip(bundles)
