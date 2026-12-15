@@ -176,9 +176,11 @@ struct Counted {
     status: Option<u16>,
 }
 
-/// The largest answer [`EndpointMap::read_shapes`] reads: the rule needs field names
-/// only, and a bigger body has no shape and never folds.
-pub const SHAPE_BODY_CAP: usize = 256 * 1024;
+/// The most answers one [`EndpointMap::read_shapes`] parses, and the most bytes of
+/// them: the first draw after a long closed session reads its backlog over a few
+/// frames, not in one under the capture lock.
+const READ_ANSWERS: usize = 32;
+const READ_BYTES: usize = 2 * 1024 * 1024;
 
 /// The endpoints with value siblings folded ([`EndpointMap::folded`]).
 #[derive(Debug, Default)]
@@ -235,6 +237,8 @@ pub struct EndpointMap {
     /// By endpoint key, the path of the row it folded into. A fold stays while the map
     /// lives, so a row does not split when a sibling is dropped or answers otherwise.
     folds: HashMap<String, String>,
+    /// The last [`EndpointMap::read_shapes`] stopped at its budget with answers left.
+    more: bool,
 }
 
 impl EndpointMap {
@@ -275,8 +279,11 @@ impl EndpointMap {
             self.shapes.clear();
             self.pending.clear();
             self.folds.clear();
+            self.more = false;
         }
         self.counted.retain(|id, _| !gone(id));
+        // An answer that left the capture can no longer be read.
+        self.pending.retain(|id| !gone(id));
         let live = store.list(&ListFilter {
             limit: Some(MAX_ENTRIES),
             ..ListFilter::default()
@@ -409,12 +416,13 @@ impl EndpointMap {
 
 impl EndpointMap {
     /// Read the answers of the GET requests counted since the last call, one time each,
-    /// for their shape ([`answer_shape`]); a body over [`SHAPE_BODY_CAP`] is skipped.
-    /// A request without its answer yet waits. Whether a shape changed. Only a map made
-    /// with [`EndpointMap::folding`] has any to read.
+    /// for their shape ([`answer_shape`], which skips a large body), up to
+    /// [`READ_ANSWERS`] answers or [`READ_BYTES`] bytes a call
+    /// ([`EndpointMap::more_to_read`]). A request without its answer yet waits. Whether
+    /// a shape changed. Only a map made with [`EndpointMap::folding`] has any to read.
     pub fn read_shapes(&mut self, store: &TrafficStore) -> bool {
         let (counted, buckets, shapes) = (&self.counted, &self.buckets, &mut self.shapes);
-        let mut changed = false;
+        let (mut answers, mut bytes, mut changed) = (0, 0, false);
         self.pending.retain(|id| {
             let (Some(request), Some(counted)) = (store.get(id), counted.get(id)) else {
                 return false;
@@ -423,9 +431,14 @@ impl EndpointMap {
             else {
                 return true;
             };
-            if body.len() > SHAPE_BODY_CAP || !buckets.iter().any(|ep| ep.key == counted.key) {
+            if !buckets.iter().any(|ep| ep.key == counted.key) {
                 return false;
             }
+            if answers >= READ_ANSWERS || bytes >= READ_BYTES {
+                return true;
+            }
+            answers += 1;
+            bytes += body.len();
             if let Some(shape) = answer_shape(&request.method, Some(status), Some(body))
                 && shapes.get(&counted.key) != Some(&shape)
             {
@@ -434,7 +447,13 @@ impl EndpointMap {
             }
             false
         });
+        self.more = answers >= READ_ANSWERS || bytes >= READ_BYTES;
         changed
+    }
+
+    /// The last [`EndpointMap::read_shapes`] stopped at its budget: call it again.
+    pub fn more_to_read(&self) -> bool {
+        self.more
     }
 
     /// The endpoints with value siblings of one shape folded into one row, by the rule
@@ -1830,18 +1849,21 @@ impl ApiMapPanel {
 
     /// Read the new answers for their shapes ([`EndpointMap::read_shapes`]) and fold
     /// again when one changed. Called when the panel draws.
-    fn read_shapes(&mut self) {
+    /// Whether answers are left for the next frame ([`EndpointMap::more_to_read`]).
+    fn read_shapes(&mut self) -> bool {
         if !std::mem::take(&mut self.unread) {
-            return;
+            return false;
         }
         let Ok(store) = self.store.lock() else {
-            return;
+            return false;
         };
         let changed = self.map.read_shapes(&store);
         drop(store);
         if changed {
             self.rebuild();
         }
+        self.unread = self.map.more_to_read();
+        self.unread
     }
 
     /// The map's endpoints, most-called first, with the static/data-asset ones
@@ -2151,7 +2173,9 @@ impl ApiMapPanel {
 impl Render for ApiMapPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Tokens::resolve(self.theme_mode, window);
-        self.read_shapes();
+        if self.read_shapes() {
+            window.request_animation_frame();
+        }
         let now = Instant::now();
         self.prune(now);
         // frames only while something moves: an idle map draws none
@@ -3062,7 +3086,8 @@ mod tests {
 
     #[test]
     fn a_body_over_the_cap_has_no_shape_and_never_folds() {
-        let big = format!(r#"{{"tool":"a","pad":"{}"}}"#, "x".repeat(SHAPE_BODY_CAP));
+        let cap = rever_cli_spec::cli_spec::SHAPE_BODY_CAP;
+        let big = format!(r#"{{"tool":"a","pad":"{}"}}"#, "x".repeat(cap));
         let mut store = TrafficStore::default();
         for (n, name) in ["tool01", "tool02", "tool15"].iter().enumerate() {
             let url = format!("https://a.test/v1/tools/{name}/run");
@@ -3088,6 +3113,39 @@ mod tests {
         assert_eq!(folded_keys(&mut map).len(), 1);
         // Nothing is left to read.
         assert!(!map.read_shapes(&store));
+    }
+
+    #[test]
+    fn unread_ids_stay_bounded_while_the_panel_never_draws() {
+        let mut store = TrafficStore::default();
+        let mut map = EndpointMap::folding();
+        for n in 0..MAX_ENTRIES as u64 * 4 {
+            let url = format!("https://a.test/v1/items/{}", n % 7);
+            answered(&mut store, &format!("r{n}"), "GET", &url, 200, RUN, n + 1);
+            map.apply(&store);
+        }
+        assert!(map.pending.len() <= MAX_ENTRIES, "{}", map.pending.len());
+    }
+
+    #[test]
+    fn a_backlog_is_read_over_several_calls() {
+        let mut store = TrafficStore::default();
+        let mut map = EndpointMap::folding();
+        for n in 0..100u64 {
+            let url = format!("https://a.test/p{n}");
+            answered(&mut store, &format!("r{n}"), "GET", &url, 200, RUN, n + 1);
+        }
+        map.apply(&store);
+        map.read_shapes(&store);
+        assert!(map.more_to_read());
+        assert_eq!(map.pending.len(), 100 - READ_ANSWERS);
+        let mut calls = 1;
+        while map.more_to_read() {
+            map.read_shapes(&store);
+            calls += 1;
+        }
+        assert!(map.pending.is_empty());
+        assert_eq!(calls, 4);
     }
 
     #[test]
