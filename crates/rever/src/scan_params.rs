@@ -443,18 +443,37 @@ fn flatten(
     }
 }
 
+/// A UUID, as an id's value or key.
+static UUID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+        .expect("constant pattern")
+});
+
+/// Whether `text` is 16 or more hex characters: an id or a hash.
+fn long_hex(text: &str) -> bool {
+    text.len() >= 16 && text.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// A key of a JSON map or a form as a table writes it: `{key}` when it looks like data
 /// and not a field name (an email, a user name, a phone number or an id used as a
-/// key): any non-ASCII character, `@`, whitespace, a first or last part of 4 or more
-/// digits (`2024`, `item_1234`), more than two thirds digits, or more than 40 characters. Digits
-/// inside a word keep a field name a name (`iso8601`, `rfc3339Time`, `y2024Total`).
+/// key): any non-ASCII character, `@`, whitespace, a UUID or 16 or more hex characters,
+/// a run of 5 or more digits at either end (`user12345`), a first or last part of 4 or
+/// more digits (`2024`, `item_1234`), more than two thirds digits, or more than 40
+/// characters. Fewer digits inside a word keep a field name a name (`iso8601`,
+/// `rfc3339Time`, `y2024Total`).
 pub(crate) fn key_segment(key: &str) -> String {
     let number = |part: &&str| part.len() >= 4 && part.chars().all(|c| c.is_ascii_digit());
     let mut parts = key.split(|c: char| !c.is_ascii_alphanumeric());
     let digits = key.chars().filter(char::is_ascii_digit).count();
+    let leading = key.chars().take_while(char::is_ascii_digit).count();
+    let trailing = key.chars().rev().take_while(char::is_ascii_digit).count();
     let data = !key.is_ascii()
         || key.contains('@')
         || key.contains(char::is_whitespace)
+        || UUID.is_match(key)
+        || long_hex(key)
+        || leading >= 5
+        || trailing >= 5
         || parts.next().as_ref().is_some_and(number)
         || parts.next_back().as_ref().is_some_and(number)
         || digits * 3 > key.len() * 2
@@ -553,10 +572,6 @@ fn id_name(name: &str) -> bool {
 /// word with fewer than 4 digits.
 /// Anything else, every string of a body included, shows its type only.
 pub(crate) fn example(place: Place, name: &str, value: &Value) -> Example {
-    static UUID: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-            .expect("constant pattern")
-    });
     static WORD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_.:-]{0,23}$").expect("constant pattern"));
     static MIME: LazyLock<Regex> = LazyLock::new(|| {
@@ -593,7 +608,7 @@ pub(crate) fn example(place: Place, name: &str, value: &Value) -> Example {
             };
             if UUID.is_match(text) {
                 Example::Shape("uuid")
-            } else if text.len() >= 16 && text.chars().all(|c| c.is_ascii_hexdigit()) {
+            } else if long_hex(text) {
                 Example::Shape("hex")
             } else if text.len() >= 6 && text.chars().all(|c| c.is_ascii_digit()) {
                 Example::Shape("number")
@@ -1273,7 +1288,17 @@ mod tests {
 
     #[test]
     fn a_key_with_digits_is_a_slot_only_when_it_reads_as_a_number() {
-        for data in ["2024", "item_1234", "1234-a", "u1234567", "01012345678"] {
+        for data in [
+            "2024",
+            "item_1234",
+            "1234-a",
+            "u1234567",
+            "01012345678",
+            "3f2b8c1e-0000-4000-8000-0123456789ab",
+            "65a1f0c2e4b0a1b2c3d4e5f6",
+            "user12345",
+            "order98765",
+        ] {
             assert_eq!(key_segment(data), "{key}", "{data}");
         }
         for name in [
@@ -1281,6 +1306,7 @@ mod tests {
             "rfc3339Time",
             "sha3_512",
             "y2024Total",
+            "sha256",
             "v2",
             "item_12",
         ] {
