@@ -109,5 +109,9 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros"] }
+# The page side of a held request's body stream, for the tests of the engine's body read.
+ipc-channel = "0.23"
+net_traits = { package = "servo-net-traits", version = "=0.9.0" }
+parking_lot = "0.12"
 gpui = { workspace = true, features = ["test-support"] }
 rstest = "0.29"

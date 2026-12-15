@@ -1467,24 +1467,32 @@ mod tests {
     }
 
     /// A scan tab's beacon (sent with no tab), a `MERGE`, a form POST and a WebSocket
-    /// to a public host: the strict fence answers each with a 204 and records it.
+    /// to a public host: the strict fence answers each with a 204 and records it. A held
+    /// body over the cap is cut and marked, a Blob body is read, and a Modify rule's
+    /// answer to a navigation reaches the tap with its body.
     fn a_beacon_and_a_custom_method_are_held_under_the_strict_fence(page: &mut Headless) {
         use rever_scope::fence;
         let _serial = crate::intercept::fence_serial();
         // What the engine taps: a held write's body arrives under its captured id.
         // Each tapped request as its id and body, and each answer as its id and status.
-        static TAPPED: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
-        static ANSWERED: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
+        static TAPPED: Mutex<Vec<(String, Vec<u8>, bool)>> = Mutex::new(Vec::new());
+        static ANSWERED: Mutex<Vec<(String, u16, Vec<u8>)>> = Mutex::new(Vec::new());
         // Each answer's id and whether its headers still carry the held id.
         static ANSWER_ID: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
         net::tap::set_network_tap(|event| match event {
-            net::tap::NetworkTapEvent::Request { id, body, .. } => {
-                TAPPED.lock().unwrap().push((id, body));
+            net::tap::NetworkTapEvent::Request {
+                id,
+                body,
+                body_truncated,
+                ..
+            } => {
+                TAPPED.lock().unwrap().push((id, body, body_truncated));
             }
             net::tap::NetworkTapEvent::Response {
                 id,
                 status,
                 headers,
+                body,
                 ..
             } => {
                 ANSWER_ID.lock().unwrap().push((
@@ -1496,18 +1504,19 @@ mod tests {
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|(tapped, _)| *tapped == id);
+                    .any(|(tapped, ..)| *tapped == id);
                 ANSWERED
                     .lock()
                     .unwrap()
-                    .push((id, if first { status } else { 0 }));
+                    .push((id, if first { status } else { 0 }, body));
             }
             _ => {}
         });
         let notes = Rc::new(RefCell::new(Vec::new()));
         let noted = notes.clone();
+        let rules = Arc::new(rever_tools_debug::intercept::InterceptState::default());
         page.engine.on_resource_load(crate::intercept::on_load(
-            Arc::default(),
+            rules.clone(),
             crate::intercept::Held::default(),
             move |patch| noted.borrow_mut().push(patch),
         ));
@@ -1521,6 +1530,10 @@ mod tests {
             fetch('http://fence.test/save', { method: 'POST', headers: { 'content-type': \
             'application/json' }, body: JSON.stringify({ user: { name: 'made-up' }, items: \
             [{ id: 7 }] }) }).catch(function () {});\
+            fetch('http://fence.test/big', { method: 'POST', body: 'x'.repeat(1572864) })\
+            .catch(function () {});\
+            fetch('http://fence.test/blob', { method: 'POST', body: new Blob(['made-up blob']) \
+            }).catch(function () {});\
             new WebSocket('ws://fence.test/socket');\
             document.getElementById('f').submit();</script>",
         );
@@ -1542,29 +1555,33 @@ mod tests {
             })
         };
         let all_held = page.spin(held);
-        let save_id = || {
+        let id_of = |url: &str| {
             notes
                 .borrow()
                 .iter()
-                .find(|patch| patch.url.as_deref() == Some("http://fence.test/save"))
+                .find(|patch| patch.url.as_deref() == Some(url))
                 .map(|patch| patch.request_id.clone())
         };
-        let tapped_body = |id: &str| {
+        let save_id = || id_of("http://fence.test/save");
+        let tapped = |id: &str| {
             TAPPED
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|(tapped, _)| tapped == id)
-                .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
+                .find(|(tapped, ..)| tapped == id)
+                .map(|(_, body, cut)| (body.clone(), *cut))
         };
-        let answered = |id: &str| {
+        let tapped_body =
+            |id: &str| tapped(id).map(|(body, _)| String::from_utf8_lossy(&body).into_owned());
+        let answer_of = |id: &str| {
             ANSWERED
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|(answered, _)| answered == id)
-                .map(|(_, status)| *status)
+                .find(|(answered, ..)| answered == id)
+                .map(|(_, status, body)| (*status, body.clone()))
         };
+        let answered = |id: &str| answer_of(id).map(|(status, _)| status);
         let answer_has_id = |id: &str| {
             ANSWER_ID
                 .lock()
@@ -1573,9 +1590,33 @@ mod tests {
                 .find(|(answered, _)| answered == id)
                 .map(|(_, has)| *has)
         };
-        let body_tapped = page.spin(|_| save_id().is_some_and(|id| answered(&id).is_some()));
+        let body_tapped = page.spin(|_| {
+            ["save", "big", "blob"].iter().all(|path| {
+                id_of(&format!("http://fence.test/{path}"))
+                    .is_some_and(|id| answered(&id).is_some())
+            })
+        });
+        // The page that sent the Blob body still runs.
+        let alive = page.evaluate("1 + 1");
         let blocks = fence::get_fence_blocks();
         fence::release_strict_fence();
+        // A Modify rule answers a navigation with an attachment: the tap gets its body.
+        rules.set_rules(vec![rever_tools_debug::intercept::InterceptRule {
+            id: "file".to_owned(),
+            url_pattern: "http://modify.test/*".to_owned(),
+            mode: rever_tools_debug::intercept::Mode::Modify,
+            stage: rever_tools_debug::intercept::Stage::Request,
+            modify_headers: Some(vec![(
+                "content-disposition".to_owned(),
+                "attachment; filename=made-up.txt".to_owned(),
+            )]),
+            replace_body: Some("made-up file".to_owned()),
+        }]);
+        page.engine
+            .load(page.tab, Url::parse("http://modify.test/file").unwrap());
+        let file_id = || id_of("http://modify.test/file");
+        let file_answered = page.spin(|_| file_id().is_some_and(|id| answered(&id).is_some()));
+        rules.set_rules(Vec::new());
         page.engine.on_resource_load(|_, _| {});
         assert!(all_held, "held: {blocks:?}");
         let beacon_tab = notes
@@ -1592,6 +1633,24 @@ mod tests {
         assert_eq!(answered(&id), Some(204), "the 204 came before the body");
         // The id the app put on the answer is stripped from the Response the page gets.
         assert_eq!(answer_has_id(&id), Some(false));
+        // Over the cap: cut at it and marked, and still answered.
+        let big = id_of("http://fence.test/big").unwrap();
+        let (body, cut) = tapped(&big).unwrap();
+        assert_eq!(
+            (body.len(), cut),
+            (net::request_interceptor::HELD_BODY_MAX, true)
+        );
+        assert_eq!(answered(&big), Some(204));
+        // A Blob body is read like any other, and the page lives on.
+        let blob = id_of("http://fence.test/blob").unwrap();
+        assert_eq!(tapped_body(&blob).as_deref(), Some("made-up blob"));
+        assert_eq!(answered(&blob), Some(204));
+        assert_eq!(alive, "Ok(Number(2.0))");
+        assert!(file_answered, "the Modify answer never reached the tap");
+        assert_eq!(
+            answer_of(&file_id().unwrap()),
+            Some((200, b"made-up file".to_vec()))
+        );
     }
 
     fn cursor_none_is_reported(page: &mut Headless) {

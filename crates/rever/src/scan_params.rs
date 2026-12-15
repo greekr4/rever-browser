@@ -125,6 +125,8 @@ pub(crate) struct Params {
     pub(crate) request: Vec<Param>,
     /// Calls whose body is neither JSON nor a form, so it was not read.
     pub(crate) unread_bodies: usize,
+    /// Calls whose body was cut or is over [`BODY_MAX`], so it was not read.
+    pub(crate) cut_bodies: usize,
     /// The fields of the JSON answers, with their types.
     pub(crate) response: Vec<(String, Vec<&'static str>)>,
     pub(crate) statuses: Vec<u16>,
@@ -284,6 +286,11 @@ pub(crate) fn params(endpoint: &ShelfEndpoint, calls: &[&StoredRequest]) -> Para
             .filter(|body| !body.is_empty())
         {
             None => {}
+            Some(body)
+                if body.len() > BODY_MAX || call.request_post_data_truncated == Some(true) =>
+            {
+                out.cut_bodies += 1
+            }
             Some(body) => match read_body(body, content_type(call).as_deref()) {
                 Some(fields) => {
                     bodies += 1;
@@ -370,9 +377,6 @@ fn read_body(
     body: &str,
     content_type: Option<&str>,
 ) -> Option<Vec<(String, &'static str, Example)>> {
-    if body.len() > BODY_MAX {
-        return None;
-    }
     let mut fields = Vec::new();
     if let Ok(value) = serde_json::from_str::<Value>(body) {
         flatten("", &value, 0, &mut fields);
@@ -647,6 +651,11 @@ pub(crate) fn tables(params: &Params, lang: Lang) -> Vec<Table> {
     if params.unread_bodies > 0 {
         out.push(note(
             t("apiScan.params.notRead").replace("{n}", &params.unread_bodies.to_string()),
+        ));
+    }
+    if params.cut_bodies > 0 {
+        out.push(note(
+            t("apiScan.params.cut").replace("{n}", &params.cut_bodies.to_string()),
         ));
     }
     let status = match params.statuses.as_slice() {
@@ -1250,9 +1259,22 @@ mod tests {
                 &big,
             )],
         );
-        assert_eq!(found.unread_bodies, 1);
+        assert_eq!((found.cut_bodies, found.unread_bodies), (1, 0));
         assert!(found.response.is_empty());
         assert!(found.request.iter().all(|p| p.name != "pad"));
+        // A body the engine or the store cut says so, even under the limit.
+        let mut cut = call(
+            "POST",
+            &format!("{BASE}/api/save"),
+            Some(r#"{"a":"#),
+            200,
+            "{}",
+        );
+        cut.request_post_data_truncated = Some(true);
+        let found = read(&save, &[cut]);
+        assert_eq!((found.cut_bodies, found.unread_bodies), (1, 0));
+        assert!(tables(&found, Lang::En).iter().any(|table| table.caption
+            == "1 calls sent a body that was cut or is over 1 MiB. It was not read."));
     }
 
     #[test]

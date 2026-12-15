@@ -131,6 +131,11 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "# {host} API 지도",
     ),
     ("apiScan.params.body", "body", "본문"),
+    (
+        "apiScan.params.cut",
+        "{n} calls sent a body that was cut or is over 1 MiB. It was not read.",
+        "본문이 잘렸거나 1 MiB를 넘는 호출 {n}건은 읽지 않았습니다.",
+    ),
     ("apiScan.params.example", "Example", "예시"),
     ("apiScan.params.field", "Field", "필드"),
     ("apiScan.params.header", "header", "헤더"),

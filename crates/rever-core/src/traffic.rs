@@ -65,6 +65,10 @@ pub struct StoredRequest {
     pub request_headers: Option<Headers>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_post_data: Option<String>,
+    /// Set when the request body was cut: at [`MAX_BODY_CHARS`], at the engine's cap
+    /// for a request it answered itself, or dropped by the body budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_post_data_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_headers: Option<Headers>,
     /// Text as-is, or base64 when `response_body_base64` is set.
@@ -103,6 +107,7 @@ pub struct RequestPatch {
     pub encoded_data_length: Option<u64>,
     pub request_headers: Option<Headers>,
     pub request_post_data: Option<String>,
+    pub request_post_data_truncated: Option<bool>,
     pub response_headers: Option<Headers>,
     pub response_body: Option<String>,
     pub response_body_base64: Option<bool>,
@@ -247,6 +252,9 @@ impl TrafficStore {
         if patch.response_body.as_mut().is_some_and(cap_body) {
             patch.response_body_truncated = Some(true);
         }
+        if patch.request_post_data.as_mut().is_some_and(cap_body) {
+            patch.request_post_data_truncated = Some(true);
+        }
         if !self.entries.contains_key(&patch.request_id) {
             self.order.push_back(patch.request_id.clone());
         }
@@ -268,6 +276,12 @@ impl TrafficStore {
             self.total_body_bytes = self.total_body_bytes.saturating_sub(old) + body.len();
             entry.response_body = Some(body);
         }
+        // Request bodies count in the same budget.
+        if let Some(body) = patch.request_post_data {
+            let old = entry.request_post_data.as_ref().map_or(0, String::len);
+            self.total_body_bytes = self.total_body_bytes.saturating_sub(old) + body.len();
+            entry.request_post_data = Some(body);
+        }
         macro_rules! merge {
             ($($field:ident),*) => { $( if let Some(value) = patch.$field { entry.$field = value.into(); } )* };
         }
@@ -281,7 +295,7 @@ impl TrafficStore {
             mime_type,
             encoded_data_length,
             request_headers,
-            request_post_data,
+            request_post_data_truncated,
             response_headers,
             response_body_base64,
             response_body_truncated,
@@ -300,7 +314,8 @@ impl TrafficStore {
                 break;
             };
             if let Some(entry) = self.entries.remove(&oldest) {
-                let freed = entry.response_body.as_ref().map_or(0, String::len);
+                let freed = entry.response_body.as_ref().map_or(0, String::len)
+                    + entry.request_post_data.as_ref().map_or(0, String::len);
                 self.total_body_bytes = self.total_body_bytes.saturating_sub(freed);
             }
             // Free any WebSocket frames keyed by this request id — otherwise the
@@ -322,6 +337,10 @@ impl TrafficStore {
             if let Some(body) = entry.response_body.take_if(|body| !body.is_empty()) {
                 self.total_body_bytes = self.total_body_bytes.saturating_sub(body.len());
                 entry.response_body_truncated = Some(true);
+            }
+            if let Some(body) = entry.request_post_data.take_if(|body| !body.is_empty()) {
+                self.total_body_bytes = self.total_body_bytes.saturating_sub(body.len());
+                entry.request_post_data_truncated = Some(true);
             }
         }
     }
@@ -925,6 +944,39 @@ mod tests {
         assert_eq!(store.total_body_bytes, 4);
         store.upsert(body("b", "한글 ok".into()), 1);
         assert_eq!(store.total_body_bytes, 13);
+    }
+
+    #[test]
+    fn request_bodies_are_capped_and_count_in_the_budget() {
+        let mut store = TrafficStore::default();
+        let sent = |id: &str, text: String| RequestPatch {
+            request_id: id.to_owned(),
+            request_post_data: Some(text),
+            ..RequestPatch::default()
+        };
+        store.upsert(sent("a", "가나다".into()), 1);
+        store.upsert(body("a", "ok".into()), 1);
+        assert_eq!(store.total_body_bytes, 11);
+        store.upsert(sent("a", "x".into()), 1);
+        assert_eq!(store.total_body_bytes, 3);
+        store.upsert(sent("big", "a".repeat(MAX_BODY_CHARS + 10)), 1);
+        let big = store.get("big").unwrap();
+        assert_eq!(
+            big.request_post_data.as_ref().map(String::len),
+            Some(MAX_BODY_CHARS)
+        );
+        assert_eq!(big.request_post_data_truncated, Some(true));
+        // Past the budget the oldest request bodies go too, and say so.
+        for n in 0..(MAX_TOTAL_BODY_BYTES / MAX_BODY_CHARS + 1) {
+            store.upsert(sent(&format!("fill-{n}"), "a".repeat(MAX_BODY_CHARS)), 1);
+        }
+        assert!(store.total_body_bytes <= MAX_TOTAL_BODY_BYTES);
+        let big = store.get("big").unwrap();
+        assert_eq!(big.request_post_data, None);
+        assert_eq!(big.request_post_data_truncated, Some(true));
+        assert_eq!(store.get("a").unwrap().request_post_data, None);
+        store.clear();
+        assert_eq!(store.total_body_bytes, 0);
     }
 
     #[test]
