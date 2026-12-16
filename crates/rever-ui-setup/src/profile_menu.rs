@@ -9,6 +9,7 @@ use gpui::{
 };
 use rever_ui_kit::text_input::TextInput;
 
+use crate::browser_import_modal::{empty_import, import_error};
 use crate::host::{
     BrowserId, BrowserInfo, BrowserProfile, BrowserProfileInfo, ProfileKind, SetupHost,
 };
@@ -20,17 +21,20 @@ pub fn import_progress(profile_name: &str) -> String {
     format!("Importing {profile_name}…")
 }
 
-/// The line shown once an import has ended. `Err` is the rejected call's message.
+/// The line shown once an import has ended.
 pub fn import_message(profile_name: &str, result: Result<ImportProfileResult, String>) -> String {
-    match result {
-        Ok(result) if result.ok => format!(
-            "✓ {profile_name}: imported {}/{} cookies",
-            result.imported, result.total
-        ),
-        // `??`: an empty error stays empty.
-        Ok(result) => format!("⚠ {}", result.error.as_deref().unwrap_or("import failed")),
-        Err(message) => format!("⚠ {message}"),
-    }
+    let warning = match result {
+        Err(message) => import_error(Some(&message)),
+        Ok(result) if !result.ok => import_error(result.error.as_deref()),
+        Ok(result) if result.imported == 0 => empty_import(result.total),
+        Ok(result) => {
+            return format!(
+                "✓ {profile_name}: imported {}/{} cookies",
+                result.imported, result.total
+            );
+        }
+    };
+    format!("⚠ {warning}")
 }
 
 /// A failed import's line is drawn in the error color.
@@ -519,16 +523,37 @@ mod tests {
     }
 
     #[test]
+    fn zero_imports_show_a_warning_instead_of_a_checkmark() {
+        for (total, expected) in [
+            (0, "⚠ No cookies were found."),
+            (2, "⚠ No cookies could be imported."),
+        ] {
+            let result = ImportProfileResult {
+                ok: true,
+                total,
+                ..Default::default()
+            };
+            let message = import_message("Work", Ok(result));
+            assert!(is_warning(&message));
+            assert_eq!(message, expected);
+        }
+    }
+
+    #[test]
     fn failure_shows_warning_mark_and_error() {
         let message = import_message("태균", result(false, Some("Keychain access denied")));
         assert_eq!(message, "⚠ Keychain access denied");
         assert!(is_warning(&message));
+        for error in [None, Some(""), Some("private details")] {
+            assert_eq!(
+                import_message("Work", result(false, error)),
+                "⚠ Cookie import failed."
+            );
+        }
         assert_eq!(
-            import_message("태균", result(false, None)),
-            "⚠ import failed"
+            import_message("Work", Err("internal details\n/private/path".into())),
+            "⚠ Cookie import failed."
         );
-        // `??` keeps an empty error.
-        assert_eq!(import_message("태균", result(false, Some(""))), "⚠ ");
     }
 
     #[test]
