@@ -1,7 +1,7 @@
 //! Port of `src/main/mcp/tools/scan.ts` — `redteam_start`.
 //!
-//! Launch the deterministic Red Team pipeline (the one behind the Red Team
-//! popup): discovery → parallel per-tab worker agents → optional probe phase →
+//! Launch the deterministic Red Team pipeline (the one behind the Scan
+//! tab): discovery → parallel per-tab worker agents → optional probe phase →
 //! merged report. This is the ONLY way one agent command covers dozens of tabs
 //! — hand-orchestrating sub-agents per tab collides on the shared browser, so
 //! steer here instead of spawning Task sub-agents for site-wide sweeps.
@@ -108,7 +108,7 @@ impl Tool for RedteamStart {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "redteam_start",
-            "Launch a site-wide Red Team scan of one target URL: opens up to N same-site pages as background tabs, runs one inspecting agent per tab in parallel (read + dynamic exploration), then (at probe/redteam intensity) single-shot probes against the deduped endpoint set, and finishes with a merged Markdown report. By default the user confirms the run in the Red Team popup — active intensities are never started silently. Pass start:true to run the whole pipeline without a click; this is honoured ONLY for loopback targets (localhost/127.x/::1 — your own machine), matching the network fence, so the agent can self-drive local benchmarks. Non-loopback targets ignore start:true and still wait for the human click. Use this instead of spawning sub-agents per tab. Poll progress with finding_list / list_requests; the final report is exported by finding_export.",
+            "Launch a site-wide Red Team scan of one target URL: opens up to N same-site pages as background tabs, runs one inspecting agent per tab in parallel (read + dynamic exploration), then (at probe/redteam intensity) single-shot probes against the deduped endpoint set, and finishes with a merged Markdown report. By default the user confirms the run in the Scan tab — active intensities are never started silently. Pass start:true to run the whole pipeline without a click; this is honoured ONLY for loopback targets (localhost/127.x/::1 — your own machine), matching the network fence, so the agent can self-drive local benchmarks. Non-loopback targets ignore start:true and still wait for the human click. Use this instead of spawning sub-agents per tab. Poll progress with finding_list / list_requests; the final report is exported by finding_export.",
             schema(
                 json!({
                     "url": {
@@ -191,7 +191,7 @@ impl Tool for RedteamStart {
                 ""
             };
             ok(format!(
-                "scan armed ({intensity}) — the user confirms it in the Red Team popup; nothing runs until then{why}. \
+                "scan armed ({intensity}) — the user confirms it in the Scan tab; nothing runs until then{why}. \
                  Once running, findings appear via finding_add (poll finding_list) and the merged report is produced by finding_export at the end. Reply state: {}",
                 phase_of(&reply, "confirm")
             ))
@@ -268,7 +268,7 @@ mod tests {
         assert!(!is_error);
         assert_eq!(
             text,
-            "scan armed (readonly) — the user confirms it in the Red Team popup; nothing runs until then. Once running, findings appear via finding_add (poll finding_list) and the merged report is produced by finding_export at the end. Reply state: confirm"
+            "scan armed (readonly) — the user confirms it in the Scan tab; nothing runs until then. Once running, findings appear via finding_add (poll finding_list) and the merged report is produced by finding_export at the end. Reply state: confirm"
         );
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
@@ -289,7 +289,7 @@ mod tests {
         assert!(!is_error);
         assert_eq!(
             text,
-            "scan armed (redteam) — the user confirms it in the Red Team popup; nothing runs until then (start:true ignored — target is not loopback, so a human click is required). Once running, findings appear via finding_add (poll finding_list) and the merged report is produced by finding_export at the end. Reply state: confirm"
+            "scan armed (redteam) — the user confirms it in the Scan tab; nothing runs until then (start:true ignored — target is not loopback, so a human click is required). Once running, findings appear via finding_add (poll finding_list) and the merged report is produced by finding_export at the end. Reply state: confirm"
         );
         assert_eq!(
             seen.lock().unwrap()[0].1,

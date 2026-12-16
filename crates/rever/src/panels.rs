@@ -203,8 +203,9 @@ impl Views {
             this.commit_queue_edit(cx)
         })
         .detach();
-        let redteam_target =
-            cx.new(|cx| TextInput::new(lang.t("scan.bar.placeholder"), cx).ellipsis());
+        let redteam_target = cx.new(|cx| {
+            TextInput::new(crate::app::SCAN_TAB_LANG.t("scan.bar.placeholder"), cx).ellipsis()
+        });
         cx.subscribe(&redteam_target, |this, _, _: &Edited, cx| {
             this.scan_target_edited(cx)
         })

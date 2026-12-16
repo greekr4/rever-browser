@@ -373,7 +373,6 @@ impl Browser {
             self.toggle_chat(cx);
         }
         self.push_draft(draft, cx);
-        self.close_redteam(cx);
         // Activate the composer so the user can send or edit the draft at once.
         self.pending_focus = Some(self.views.composer.focus_handle(cx));
         cx.notify();

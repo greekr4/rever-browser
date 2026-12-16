@@ -446,7 +446,14 @@ impl Browser {
             .child(match tab.favicon.clone() {
                 Some(favicon) => img(favicon).size(px(16.0)).flex_none().into_any_element(),
                 None if tab.kind == TabKind::Client => icon("client", 16.0, dim).into_any_element(),
-                None if tab.kind == TabKind::Scan => icon("shield", 16.0, dim).into_any_element(),
+                None if tab.kind.is_scan() => div()
+                    .w(px(16.0))
+                    .flex_none()
+                    .font_family(super::redteam::MONO)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(gpui::rgb(super::redteam::CRT_GREEN))
+                    .child("❯")
+                    .into_any_element(),
                 None => icon("globe", 16.0, dim).into_any_element(),
             })
             // The title, unless the tab is too narrow and shows its favicon only.

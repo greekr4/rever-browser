@@ -2,12 +2,13 @@
 //! Port of `src/renderer/src/components/FloatingChips.tsx`.
 
 use gpui::{
-    AnyElement, AnyView, ClickEvent, Context, DragMoveEvent, FontWeight, MouseButton,
-    MouseDownEvent, div, prelude::*, px,
+    AnyElement, AnyView, ClickEvent, Context, DragMoveEvent, FontWeight, Hsla, MouseButton,
+    MouseDownEvent, div, prelude::*, px, rgb,
 };
 use rever_ui_kit::theme::Theme;
 
 use super::icon;
+use super::redteam::{CRT_GREEN, CRT_PANEL, MONO};
 use crate::app::{Browser, PANEL_GROUPS, panel_title_key};
 use crate::shell::palette::tool_items;
 
@@ -193,7 +194,13 @@ impl Browser {
             .into_any_element()
     }
 
-    pub(super) fn chip_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn chip_bar(
+        &self,
+        theme: &Theme,
+        dark: bool,
+        page_width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         // One flat list of (panel, group) so the width split can run across groups.
         let flat: Vec<(&'static str, usize)> = PANEL_GROUPS
             .iter()
@@ -209,27 +216,12 @@ impl Browser {
                 )
             })
             .collect();
-        // The chip bar is as wide as the page column above it.
-        let page_width = f32::from(self.page_bounds.get().size.width);
-        let fit = head_fit(page_width, &widths);
-        let mut visible: Vec<usize> = (0..fit).collect();
-        let mut overflow: Vec<usize> = (fit..flat.len()).collect();
-        // Keep the open panel in the bar even when it would otherwise overflow.
-        if let Some(open) = self.open_panel
-            && let Some(index) = flat.iter().position(|(panel, _)| *panel == open)
-            && overflow.contains(&index)
-        {
-            overflow.retain(|other| *other != index);
-            visible.push(index);
-        }
+        let open = flat
+            .iter()
+            .position(|(panel, _)| Some(*panel) == self.open_panel);
+        let (visible, overflow) = chip_split(page_width, &widths, open);
 
-        let mut bar = div()
-            .h(px(40.0))
-            .px(px(8.0))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(2.0))
+        let mut bar = chip_row()
             .bg(theme.bg_bar)
             .border_t_1()
             .border_color(theme.border);
@@ -257,27 +249,47 @@ impl Browser {
         // The visible "+" that surfaces the on-demand tools (Decoder, Scope, …).
         bar = bar.child(self.chip_more(theme, cx));
 
-        let hover = theme.chrome_hover;
+        let (green, fill, border, hover) = if dark {
+            let green = Hsla::from(rgb(CRT_GREEN));
+            let panel = Hsla::from(rgb(CRT_PANEL));
+            (
+                green,
+                panel.blend(green.opacity(0.07)),
+                panel.blend(green.opacity(0.32)),
+                panel.blend(green.opacity(0.16)),
+            )
+        } else {
+            let green = Hsla::from(rgb(0x15_80_3d));
+            let fill = Hsla::from(rgb(0xec_fd_f3));
+            (
+                green,
+                fill,
+                rgb(0x86_ef_ac).into(),
+                fill.blend(green.opacity(0.02)),
+            )
+        };
         bar.child(div().flex_1()).child(
-            // Red Team opens a scan dialog rather than a bottom panel.
             div()
-                .id("redteam")
+                .id("scan")
                 .h(px(28.0))
                 .px(px(10.0))
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(5.0))
-                .rounded(px(6.0))
+                .gap(px(6.0))
+                .rounded(px(4.0))
                 .border_1()
-                .border_color(theme.border_2)
+                .border_color(border)
+                .bg(fill)
+                .font_family(MONO)
+                .font_weight(FontWeight::BOLD)
                 .text_size(px(12.0))
-                .text_color(theme.status_error)
+                .text_color(green)
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_redteam(cx)))
-                .child(icon("redteam", 14.0, theme.status_error))
-                .child(self.lang.t("panel.redteam")),
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_scan_tab(cx)))
+                .child("❯ scan")
+                .child(div().flex_none().w(px(7.0)).h(px(13.0)).bg(green)),
         )
     }
 
@@ -443,6 +455,18 @@ impl Browser {
     }
 }
 
+// If even the fixed controls do not fit, keep the Scan button at the right edge.
+fn chip_row() -> gpui::Div {
+    div()
+        .h(px(40.0))
+        .px(px(8.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_end()
+        .gap(px(2.0))
+}
+
 /// Room a chip needs, over-estimated so a borderline one is moved to the overflow
 /// menu rather than clipped. Icon, gaps and padding are fixed; the label and the
 /// count badge vary. CJK glyphs are about twice as wide as Latin at this size.
@@ -460,42 +484,71 @@ fn chip_width_estimate(label: &str, count: usize) -> f32 {
     width
 }
 
-/// How many leading chips fit before the bar needs the overflow menu. All of them
-/// when they fit or the width is not known yet; otherwise as many as leave room for
-/// the "»" button, the always-visible "+" tools button, and the Red Team button.
-fn head_fit(page_width: f32, widths: &[f32]) -> usize {
-    // 8px padding each side; the Red Team button, the "+" tools button, and the
+/// Keep the open panel if it fits. The other chips take the remaining room in order.
+fn chip_split(page_width: f32, widths: &[f32], open: Option<usize>) -> (Vec<usize>, Vec<usize>) {
+    // 8px padding each side; the Scan button, the "+" tools button, and the
     // "»" overflow button share the rest of the right end.
     const BAR_PADDING: f32 = 16.0;
-    const RED_TEAM: f32 = 130.0;
+    const SCAN_BUTTON: f32 = 90.0;
     const MORE_BUTTON: f32 = 72.0;
     const OVERFLOW_BUTTON: f32 = 32.0;
     // 2px gap plus slack for the group rules, counted against every chip.
     const PER_CHIP: f32 = 15.0;
 
-    if page_width <= 1.0 {
-        return widths.len();
-    }
     let total: f32 = widths.iter().map(|width| width + PER_CHIP).sum();
-    if total <= page_width - BAR_PADDING - RED_TEAM - MORE_BUTTON {
-        return widths.len();
+    let available = page_width - BAR_PADDING - SCAN_BUTTON - MORE_BUTTON;
+    if page_width <= 1.0 || total <= available {
+        return ((0..widths.len()).collect(), Vec::new());
     }
-    let room = page_width - BAR_PADDING - RED_TEAM - MORE_BUTTON - OVERFLOW_BUTTON;
-    let mut used = 0.0;
-    let mut fit = 0;
-    for width in widths {
-        used += width + PER_CHIP;
-        if used > room {
-            break;
+
+    let mut room = available - OVERFLOW_BUTTON;
+    let pinned = open.filter(|&i| widths[i] + PER_CHIP <= room);
+    if let Some(i) = pinned {
+        room -= widths[i] + PER_CHIP;
+    }
+    (0..widths.len()).partition(|&i| {
+        if Some(i) == pinned {
+            return true;
         }
-        fit += 1;
-    }
-    fit
+        room -= widths[i] + PER_CHIP;
+        room >= 0.0
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn scan_setup_chip_keeps_the_right_edge_even_if_the_left_controls_overflow(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::{cell::Cell, rc::Rc};
+        let cx = cx.add_empty_window();
+        for width in [100.0, 420.0, 840.0] {
+            let bounds = Rc::new(Cell::new(gpui::Bounds::default()));
+            cx.draw(
+                gpui::point(px(0.), px(0.)),
+                gpui::size(px(width), px(40.)),
+                |_, _| {
+                    let cell = bounds.clone();
+                    chip_row()
+                        .w(px(width))
+                        .child(div().flex_none().w(px(480.)))
+                        .child(div().flex_1())
+                        .child(
+                            gpui::canvas(move |area, _, _| cell.set(area), |_, _, _, _| {})
+                                .flex_none()
+                                .w(px(80.))
+                                .h(px(28.)),
+                        )
+                        .into_any_element()
+                },
+            );
+            assert_eq!(bounds.get().right(), px(width - 8.0));
+            assert_eq!(bounds.get().size.width, px(80.));
+        }
+    }
 
     #[test]
     fn chip_numbers_get_comma_every_three_digits() {
@@ -508,21 +561,40 @@ mod tests {
     #[test]
     fn all_chips_fit_when_width_is_unknown_or_ample() {
         let widths = vec![80.0; 11];
-        assert_eq!(head_fit(0.0, &widths), 11);
-        assert_eq!(head_fit(4000.0, &widths), 11);
+        assert_eq!(chip_split(0.0, &widths, None).0.len(), 11);
+        assert_eq!(chip_split(4000.0, &widths, None).0.len(), 11);
+    }
+
+    #[test]
+    fn scan_setup_open_panel_does_not_push_other_chips_off_the_bar() {
+        let widths = [
+            chip_width_estimate("Traffic", 1234),
+            chip_width_estimate("API Map", 0),
+            chip_width_estimate("WS Repeater", 0),
+        ];
+        assert_eq!(chip_split(360.0, &widths, None).0, [0]);
+        assert_eq!(chip_split(360.0, &widths, Some(2)), (vec![2], vec![0, 1]));
+        for width in [240.0, 360.0, 420.0, 520.0, 840.0] {
+            for open in 0..widths.len() {
+                let (visible, overflow) = chip_split(width, &widths, Some(open));
+                let fixed = 16.0 + 90.0 + 72.0 + if overflow.is_empty() { 0.0 } else { 32.0 };
+                let used: f32 = visible.iter().map(|&i| widths[i] + 15.0).sum();
+                assert!(used + fixed <= width);
+                for i in 0..widths.len() {
+                    assert_ne!(visible.contains(&i), overflow.contains(&i));
+                }
+            }
+        }
     }
 
     #[test]
     fn narrow_bar_keeps_some_chips_and_leaves_the_rest_to_overflow() {
         let widths = vec![80.0; 11];
-        let fit = head_fit(600.0, &widths);
+        let fit = chip_split(600.0, &widths, None).0.len();
         assert!(fit > 0 && fit < 11, "expected a partial fit, got {fit}");
-        // Every chip that fits, plus the "»", "+" and Red Team buttons, stays within the bar.
-        let used = fit as f32 * (80.0 + 15.0) + 16.0 + 130.0 + 72.0 + 32.0;
-        assert!(
-            used <= 600.0 + 95.0,
-            "the fitted chips must not overflow the bar"
-        );
+        // Every chip that fits, plus the "»", "+" and Scan buttons, stays within the bar.
+        let used = fit as f32 * (80.0 + 15.0) + 16.0 + 90.0 + 72.0 + 32.0;
+        assert!(used <= 600.0, "the fitted chips must not overflow the bar");
     }
 
     #[test]

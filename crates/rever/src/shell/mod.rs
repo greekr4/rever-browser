@@ -265,10 +265,7 @@ impl Render for Browser {
                 .text_color(theme.text)
                 .text_size(px(13.0))
                 .font_family(".SystemUIFont")
-                .child(self.spaces_overview(&theme, window, cx))
-                // The scan's dialog stays over the grid: its stats, log and
-                // report buttons are how the scan is watched and stopped.
-                .children(self.redteam_dialog(&theme, cx));
+                .child(self.spaces_overview(&theme, window, cx));
             return self.shortcut_handlers(root, cx);
         }
         // Opening and closing the bottom panel slides to the new height, as the chat does.
@@ -297,19 +294,10 @@ impl Render for Browser {
         let page = match self.tabs[self.active].kind {
             TabKind::Web => self.page(&theme, cx),
             TabKind::Client => self.client_page(&theme),
-            TabKind::Scan => self.scan_page(cx),
+            TabKind::ScanSetup => self.scan_setup_page(&theme, cx),
+            TabKind::Scan => self.scan_page(&theme, cx),
         };
         let panel = shown_panel.map(|panel| self.panel(panel, &theme, cx).into_any_element());
-        let chip_bar = self.chip_bar(&theme, cx).into_any_element();
-        let page_box = panel_column(
-            page,
-            panel,
-            chip_bar,
-            panel_height,
-            panel_sliding,
-            self.panel_docked,
-            (self.tabs[self.active].kind == TabKind::Scan).then(|| self.watch_areas.clone()),
-        );
         // The chat panel takes what the user gave it, as far as the window allows.
         let window_width: f32 = window.viewport_size().width.into();
         // A sidebar takes its width from what the page and the chat share.
@@ -338,6 +326,18 @@ impl Render for Browser {
             }
         };
         self.chat_drawn = chat_width;
+        let chip_bar = self
+            .chip_bar(&theme, app_dark, window_width - chat_width, cx)
+            .into_any_element();
+        let page_box = panel_column(
+            page,
+            panel,
+            chip_bar,
+            panel_height,
+            panel_sliding,
+            self.panel_docked,
+            (self.tabs[self.active].kind == TabKind::Scan).then(|| self.watch_areas.clone()),
+        );
         // While it slides shut or open the panel keeps its open width and is clipped, so
         // its text does not rewrap at every frame; it moves like a drawer.
         let panel_width = match sliding_from {
@@ -442,8 +442,7 @@ impl Render for Browser {
                     // chat leaves itself out.
                     .when(!covers_page, |area| area.child(left))
                     .children(chat)
-                    .when(!covers_page, |area| area.child(handle))
-                    .children(self.redteam_dialog(&theme, cx)),
+                    .when(!covers_page, |area| area.child(handle)),
             )
             // Over everything: the agent's question whether a tool may run.
             .child(self.permission_prompt.clone())

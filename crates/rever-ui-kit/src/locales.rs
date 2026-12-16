@@ -814,7 +814,7 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("scan.panel.intensity.probe", "Access", "Access"),
     ("scan.panel.intensity.readonly", "Recon", "Recon"),
     ("scan.panel.intensity.redteam", "Red Team", "Red Team"),
-    ("scan.panel.log", "Activity log", "활동 로그"),
+    ("scan.panel.log", "Activity log", "Activity log"),
     ("scan.panel.no", "Cancel", "취소"),
     (
         "scan.panel.notExported",
@@ -822,11 +822,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "내보내지 못했습니다: {error}",
     ),
     ("scan.panel.pages", "pages", "페이지"),
-    ("scan.panel.report", "Report", "보고서 열기"),
+    ("scan.panel.report", "Open report", "Open report"),
     ("scan.panel.risk", "Risk", "Risk"),
     ("scan.panel.running", "Scanning…", "검사 중…"),
     ("scan.panel.save", "Save .md", ".md 저장"),
-    ("scan.panel.sendChat", "Send to chat", "채팅으로 보내기"),
+    ("scan.panel.sendChat", "Send to chat", "Send to chat"),
     (
         "scan.panel.signIn",
         "Include my sign-in",

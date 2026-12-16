@@ -872,7 +872,6 @@ impl Browser {
             && !self.spaces_open
             && !self.scan_log_full
             && (!self.chat_expanded || self.chat_collapsed)
-            && !self.redteam_open
             && self.palette.is_none()
             && self.decoder.is_none()
             && self.scope_editor.is_none()
@@ -903,7 +902,7 @@ impl Browser {
                 .is_some_and(|scan| scan.watch_running(tab))
     }
 
-    pub(super) fn scan_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn scan_page(&self, theme: &super::Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(scan) = self.scan.as_ref() else {
             return div()
                 .id("scan-page")
@@ -959,7 +958,7 @@ impl Browser {
             button
                 .border_color(rgb(CRT_EDGE))
                 .text_color(rgb(CRT_FG))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_redteam(cx)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_scan_tab(cx)))
                 .child("Results")
         };
         // The start: the target tab is read for pages before any agent starts.
@@ -1005,6 +1004,7 @@ impl Browser {
                     .text_color(rgb(if running { CRT_GREEN } else { CRT_DIM }))
                     .child(pill),
             )
+            .when(scan.fenced(), |row| row.child(self.fence_badge(theme)))
             .child(div().flex_1())
             .child(stat(
                 "Pages",

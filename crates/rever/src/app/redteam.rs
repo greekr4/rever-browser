@@ -17,7 +17,9 @@ use crate::engine::TabId;
 use crate::scan::ScanPurpose;
 
 use super::chat::model_names;
-use super::{Browser, SCAN_SPACE, Tab, TabKind, data_dir, is_web_url, now_ms, tool_registry};
+use super::{
+    Browser, SCAN_SPACE, SCAN_TAB_LANG, Tab, TabKind, data_dir, is_web_url, now_ms, tool_registry,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum TargetSource {
@@ -37,13 +39,83 @@ impl TargetSource {
         }
     }
 
+    fn follows(self, running: bool) -> bool {
+        matches!(self, Self::Page) && !running
+    }
+
     pub(super) fn page(self, tab: &Tab, running: bool) -> Option<&str> {
-        (matches!(self, Self::Page)
-            && !running
+        (self.follows(running)
             && tab.kind == TabKind::Web
             && tab.space != SCAN_SPACE
             && is_web_url(&tab.url))
         .then_some(tab.url.as_str())
+    }
+}
+
+/// The last page stays paired with its tab while setup or a local report is in front.
+pub(super) struct ScanTarget {
+    pub(super) source: TargetSource,
+    pub(super) page: Option<(TabId, String)>,
+    pub(super) ask: Option<String>,
+}
+
+impl ScanTarget {
+    pub(super) fn new(tab: &Tab) -> Self {
+        Self {
+            source: TargetSource::Page,
+            page: TargetSource::Page
+                .page(tab, false)
+                .map(|url| (tab.id, url.to_owned())),
+            ask: None,
+        }
+    }
+
+    pub(super) fn session_tab(&self, tabs: &[Tab], active: usize) -> Option<TabId> {
+        if let Some((id, _)) = &self.page
+            && tabs
+                .iter()
+                .any(|tab| tab.id == *id && TargetSource::Page.page(tab, false).is_some())
+        {
+            return Some(*id);
+        }
+        // The original page closed. Never copy the local report tab's session.
+        let front = &tabs[super::front_web_tab(tabs, active)?];
+        is_web_url(&front.url).then_some(front.id)
+    }
+
+    pub(super) fn visible_ask(&self, purpose: ScanPurpose) -> Option<&str> {
+        self.ask
+            .as_deref()
+            .filter(|_| purpose == ScanPurpose::ApiScan)
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        tab: &Tab,
+        active: TabId,
+        setup: bool,
+        running: bool,
+        field: &super::Entity<super::TextInput>,
+        cx: &mut App,
+    ) -> bool {
+        // A redirect can finish after the user has already switched to setup.
+        if tab.id != active && self.page.as_ref().is_none_or(|(id, _)| *id != tab.id) {
+            return false;
+        }
+        if TargetSource::Page.page(tab, false).is_some() {
+            self.page = Some((tab.id, tab.url.clone()));
+        } else if tab.id != active {
+            return false;
+        }
+        let Some((_, url)) = &self.page else {
+            return false;
+        };
+        if !setup || !self.source.follows(running) || field.read(cx).text() == url {
+            return false;
+        }
+        self.ask = None;
+        field.update(cx, |input, cx| input.set_text(url.clone(), cx));
+        true
     }
 }
 
@@ -139,8 +211,8 @@ fn lock_allow(allow: &ToolAllow) -> std::sync::MutexGuard<'_, Option<&'static [&
 }
 
 impl Browser {
-    /// Answer a RendererBridge request (only "scan:launch" is defined): arm the
-    /// Red Team dialog with the payload and open it; an autostart (loopback)
+    /// Answer a RendererBridge request (only "scan:launch" is defined): open the
+    /// Scan tab with the payload; an autostart (loopback)
     /// target begins the scan at once. Runs on the main thread.
     pub(super) fn answer_interface_ask(
         &mut self,
@@ -164,7 +236,7 @@ impl Browser {
             .get("intensity")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("readonly");
-        // Keep the dialog's vocabulary ("redteam"); start maps it to the
+        // Keep the setup page's vocabulary ("redteam"); start maps it to the
         // orchestrator's "full".
         let intensity = match intensity {
             "probe" => "probe",
@@ -188,11 +260,8 @@ impl Browser {
         if url.is_empty() {
             return Err("scan:launch without a url".to_owned());
         }
-        if self.redteam_pos == (0.0, 0.0) {
-            self.redteam_pos = (120.0, 90.0);
-        }
-        self.target_source = TargetSource::Launch;
-        self.scan_public_ask = None;
+        self.scan_target.source = TargetSource::Launch;
+        self.scan_target.ask = None;
         self.views
             .redteam_target
             .update(cx, |input, cx| input.set_text(url, cx));
@@ -207,7 +276,7 @@ impl Browser {
             self.scan_explore = explore;
         }
         self.redteam_pages = pages;
-        self.redteam_open = true;
+        self.open_scan_tab(cx);
         let phase = if autostart {
             if self.agent_busy {
                 return Err("an agent turn is already running — close it first".to_owned());
@@ -221,70 +290,71 @@ impl Browser {
         Ok(serde_json::json!({ "phase": phase }))
     }
 
-    /// Open the Red Team dialog, prefilling the target with the active page url.
-    pub fn open_redteam(&mut self, cx: &mut Context<Self>) {
-        if !self.redteam_open && !self.redteam_running {
-            self.target_source = TargetSource::Page;
-            self.scan_public_ask = None;
-        }
-        if self.redteam_pos == (0.0, 0.0) {
-            self.redteam_pos = (120.0, 90.0);
-        }
-        self.redteam_open = true;
+    /// The chip, command palette, Results and external launches share this route.
+    pub fn open_scan_tab(&mut self, cx: &mut Context<Self>) {
+        self.scan_view_due = Some(TabKind::for_scan(self.redteam_running));
         self.follow_scan_target(cx);
+        let _ = self.wake.unbounded_send(());
         cx.notify();
+    }
+
+    pub(crate) fn follows_page(&self) -> bool {
+        self.scan_target.source.follows(self.redteam_running)
     }
 
     pub(super) fn follow_scan_target(&mut self, cx: &mut Context<Self>) {
-        if self.redteam_open
-            && let Some(url) = self
-                .target_source
-                .page(&self.tabs[self.active], self.redteam_running)
-            && url != self.views.redteam_target.read(cx).text()
-        {
-            self.scan_public_ask = None;
-            self.views
-                .redteam_target
-                .update(cx, |input, cx| input.set_text(url.to_owned(), cx));
+        self.sync_scan_target(self.active, cx);
+    }
+
+    pub(super) fn sync_scan_target(&mut self, index: usize, cx: &mut Context<Self>) {
+        let setup = self.scan_view_due == Some(TabKind::ScanSetup)
+            || self.tabs.iter().any(|tab| tab.kind == TabKind::ScanSetup);
+        if self.scan_target.sync(
+            &self.tabs[index],
+            self.tabs[self.active].id,
+            setup,
+            self.redteam_running,
+            &self.views.redteam_target,
+            cx,
+        ) {
             cx.notify();
         }
+    }
+
+    pub(crate) fn visible_scan_ask(&self) -> Option<&str> {
+        self.scan_target.visible_ask(self.redteam_purpose)
     }
 
     pub(crate) fn scan_target_edited(&mut self, cx: &mut Context<Self>) {
-        self.target_source
+        self.scan_target
+            .source
             .edited(self.views.redteam_target.read(cx).text());
-        self.scan_public_ask = None;
+        self.scan_target.ask = None;
         cx.notify();
     }
 
-    pub fn close_redteam(&mut self, cx: &mut Context<Self>) {
-        self.redteam_open = false;
-        cx.notify();
+    pub(super) fn clear_scan_setup(&mut self, cx: &mut Context<Self>) {
+        self.scan_target.source = TargetSource::Page;
+        self.scan_target.ask = None;
+        self.redteam_notice = None;
+        self.scan_explore = true;
+        self.redteam_intensity = "redteam";
+        self.set_scan_purpose(ScanPurpose::default(), cx);
+        self.redteam_pages = crate::scan::default_pages(self.redteam_purpose);
+        self.views
+            .redteam_target
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.views
+            .redteam_pages
+            .update(cx, |input, cx| input.set_text("", cx));
     }
 
-    /// Move the dialog so the pointer keeps its grab offset within the header.
-    pub fn on_redteam_drag(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
-        if let Some((dx, dy)) = self.redteam_drag {
-            self.redteam_pos = (x - dx, y - dy);
-            cx.notify();
-        }
-    }
-
-    /// Widen the dialog while its bottom-right corner is dragged; its height follows
-    /// the content.
-    pub fn on_redteam_resize(&mut self, x: f32, cx: &mut Context<Self>) {
-        if let Some((sx, sw)) = self.redteam_size_drag {
-            self.redteam_w = (sw + (x - sx)).clamp(360.0, 1100.0);
-            cx.notify();
-        }
-    }
-
-    /// The dialog's Start: an API scan that would explore a public or lab target off
+    /// The setup page's Start: an API scan that would explore a public or lab target off
     /// loopback asks first, once for this scan. Every other scan starts.
     pub fn ask_or_start_redteam(&mut self, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
         if !self.redteam_running && asks_first(self.redteam_purpose, self.scan_explore, &target) {
-            self.scan_public_ask = Some(target);
+            self.scan_target.ask = Some(target);
             self.pending_focus = Some(self.scan_ask_focus.clone());
             cx.notify();
             return;
@@ -292,13 +362,13 @@ impl Browser {
         self.start_redteam(cx);
     }
 
-    /// The user's answer to the dialog's question: yes explores this scan's public
+    /// The user's answer to the setup page's question: yes explores this scan's public
     /// target, no keeps the watch only scan. A target edited since the question
     /// starts nothing.
     pub fn answer_public_ask(&mut self, yes: bool, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
         // The yes goes into this start only: nothing keeps it for another scan.
-        if let Some(confirmed) = answered(&mut self.scan_public_ask, yes, &target) {
+        if let Some(confirmed) = answered(&mut self.scan_target.ask, yes, &target) {
             self.start_scan(confirmed, cx);
         }
         cx.notify();
@@ -308,7 +378,7 @@ impl Browser {
     /// discovery → per-tab workers → probes → report), streaming into the
     /// dialog. Worker turns are their own CLI sessions. A public target is only
     /// watched: exploring it needs the user's answer ([`Self::answer_public_ask`]).
-    /// Pick what the dialog's scan is for. An empty page field shows the page budget
+    /// Pick what the setup page's scan is for. An empty page field shows the page budget
     /// that kind of scan starts with.
     pub(crate) fn set_scan_purpose(&mut self, purpose: ScanPurpose, cx: &mut Context<Self>) {
         self.redteam_purpose = purpose;
@@ -326,7 +396,7 @@ impl Browser {
     /// (`confirmed`), which only this scan gets.
     fn start_scan(&mut self, confirmed: bool, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
-        self.scan_public_ask = None;
+        self.scan_target.ask = None;
         // A finished scan stays on screen (its report); Start replaces it.
         if target.is_empty() || self.agent_busy || self.redteam_running {
             return;
@@ -377,7 +447,7 @@ impl Browser {
         let mut scan = crate::scan::ScanRun::new(
             &target,
             pages.unwrap_or(crate::scan::RED_TEAM_PAGES),
-            // "redteam" is the dialog's name for the orchestrator's "full".
+            // "redteam" is the setup page's name for the orchestrator's "full".
             crate::scan::orchestrator_intensity(self.redteam_intensity),
         );
         // Every session calls the tools through `revb`, so it gets their signatures
@@ -391,7 +461,7 @@ impl Browser {
     }
 
     /// The scan sessions' environment for the picked agent. False when GLM is
-    /// picked without a key. The dialog then says so once instead of every worker
+    /// picked without a key. The setup page then says so once instead of every worker
     /// failing the same way.
     fn set_scan_cli_env(&mut self, cx: &mut Context<Self>) -> bool {
         if self.redteam_agent != AcpAgentId::Glm {
@@ -465,20 +535,20 @@ impl Browser {
         self.ws_probed.clear();
         self.scan_export_notice = None;
         // The user's page, not the scan view of an earlier scan: its storage is copied.
-        self.scan_start_tab =
-            super::front_web_tab(&self.tabs, self.active).map(|index| self.tabs[index].id);
+        self.scan_start_tab = self.scan_target.session_tab(&self.tabs, self.active);
         self.scan = Some(scan);
         self.run_scan(cx);
     }
 
-    /// Show the new scan in the dialog and pump it once a second until it ends.
+    /// Show the new scan in the watch view and pump it once a second until it ends.
     fn run_scan(&mut self, cx: &mut Context<Self>) {
         let model = match &self.redteam_model {
             Some((id, _)) => format!("{:?} {id}", self.redteam_agent),
             None => format!("{:?} default", self.redteam_agent),
         };
         // The wake brings the pump, which shows the scan tab where a window is at hand.
-        self.scan_view_due = true;
+        self.scan_view_agent = None;
+        self.scan_view_due = Some(TabKind::Scan);
         let _ = self.wake.unbounded_send(());
         if let Some(scan) = self.scan.as_mut() {
             // The scan's map counts from here: a page loaded before it is not this scan's.
@@ -682,7 +752,7 @@ impl Browser {
     }
 
     /// `--ui-shot`: a finished scan of the seeded `api.shop.test` traffic with two
-    /// machine findings in the (temporary) data folder, and the dialog open on it.
+    /// machine findings in the (temporary) data folder, and report controls on the Scan tab.
     pub(super) fn seed_ui_shot_scan(&mut self, cx: &mut Context<Self>) {
         use rever_tools_redteam::findings::{MachineFinding, persist_machine_findings};
         let target = "https://api.shop.test/";
@@ -725,7 +795,6 @@ impl Browser {
         scan.stop();
         self.scan = Some(scan);
         self.redteam_running = true;
-        self.open_redteam(cx);
         self.views
             .redteam_target
             .update(cx, |input, cx| input.set_text(target, cx));
@@ -806,7 +875,8 @@ impl Browser {
             .take();
         let feed_open = scan.running()
             && scan.purpose() == ScanPurpose::ApiScan
-            && (self.scan_view_due || self.tabs.iter().any(|tab| tab.kind == super::TabKind::Scan));
+            && (self.scan_view_due == Some(TabKind::Scan)
+                || self.tabs.iter().any(|tab| tab.kind == TabKind::Scan));
         if feed_open {
             for mark in &taken {
                 self.remember_gesture(mark, cx);
@@ -1419,7 +1489,7 @@ impl Browser {
         let hosts = self.api_hosts(scan, cx).full;
         if hosts.is_empty() {
             self.scan_export_notice = Some(
-                self.lang
+                SCAN_TAB_LANG
                     .t("scan.panel.notExported")
                     .replace("{error}", "no API endpoint was seen"),
             );
@@ -1452,7 +1522,7 @@ impl Browser {
             .filter(|host| host.why != crate::scan_report::Why::SameSite)
             .map(|host| host.site.title.clone())
             .collect();
-        let note = crate::scan_report::unsigned_note(&unsigned, self.lang);
+        let note = crate::scan_report::unsigned_note(&unsigned, SCAN_TAB_LANG);
         let asked: Vec<_> = hosts
             .into_iter()
             .zip(bundles)
@@ -1527,7 +1597,7 @@ impl Browser {
             );
             if let Err(error) = export.write() {
                 self.scan_export_notice = Some(
-                    self.lang
+                    SCAN_TAB_LANG
                         .t("scan.panel.notExported")
                         .replace("{error}", &error.to_string()),
                 );
@@ -1558,8 +1628,7 @@ impl Browser {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = shown;
-        let saved = self
-            .lang
+        let saved = SCAN_TAB_LANG
             .t("scan.panel.exported")
             .replace("{path}", &dirs.join("\n"));
         self.scan_export_notice = Some(match note {
@@ -1692,7 +1761,7 @@ impl Browser {
     }
 }
 
-/// The scan dialog's model chip: the scan's own choice over the CLI's models.
+/// The Scan tab's model chip: the scan's own choice over the CLI's models.
 pub(super) fn scan_picker_props(browser: &WeakEntity<Browser>, cx: &App) -> ModelPickerProps {
     let (agent_id, (model_name, chip_name), running) = browser
         .read_with(cx, |this, _| {
@@ -1730,7 +1799,7 @@ pub(super) fn tab_position(tabs: &[TabId], id: TabId) -> Result<usize, String> {
         .ok_or_else(|| bridge::TAB_GONE.to_owned())
 }
 
-/// The answer to the dialog's question about `asked`, taken once: `Some(yes)` starts
+/// The answer to the setup page's question about `asked`, taken once: `Some(yes)` starts
 /// a scan of `target` with it. A target edited since the question starts nothing.
 pub(super) fn answered(asked: &mut Option<String>, yes: bool, target: &str) -> Option<bool> {
     let asked = asked.take()?;
