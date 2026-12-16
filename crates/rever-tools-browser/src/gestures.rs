@@ -128,15 +128,25 @@ async fn mark(
     kind: MarkKind,
     entry: &RefEntry,
 ) {
-    if !ctx
+    let marks = ctx.state::<ActionMarks>();
+    let measured_at = std::time::Instant::now();
+    let watching = marks.watching(tab.index);
+    let point = if watching {
+        snapshotter
+            .display_point_for_ref(tab.browser.as_ref(), r)
+            .await
+    } else if ctx
         .state::<crate::explore_share::ExploreShare>()
         .is_worker(tab.index)
     {
+        snapshotter.point_for_ref(tab.browser.as_ref(), r).await
+    } else {
         return;
-    }
-    let measured_at = std::time::Instant::now();
-    if let Ok(point) = snapshotter.point_for_ref(tab.browser.as_ref(), r).await {
-        ctx.state::<ActionMarks>().push(ActionMark {
+    };
+    if let Ok(point) = point
+        && (!watching || marks.watching(tab.index))
+    {
+        marks.push(ActionMark {
             tab: tab.index,
             kind,
             point,

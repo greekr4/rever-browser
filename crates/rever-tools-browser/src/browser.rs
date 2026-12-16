@@ -176,7 +176,12 @@ fn marked_tree(ctx: &ToolContext, tab: Option<usize>, snap: &SnapshotResult) -> 
     let tab = tab?;
     let share = ctx.state::<ExploreShare>();
     // The tab's ordinary snapshot already measured the viewport. No extra page call.
-    if snap.scroll_delta_y.abs() >= 1.0 && share.has_snapshot(tab) {
+    if snap.scroll_delta_y.abs() >= 1.0
+        && (share.has_snapshot(tab)
+            || ctx
+                .state::<crate::action_marks::ActionMarks>()
+                .watching(tab))
+    {
         use crate::action_marks::{ActionMark, ActionMarks, MarkKind};
         ctx.state::<ActionMarks>().push(ActionMark {
             tab,
@@ -1815,6 +1820,65 @@ mod tests {
                 assert_eq!(waited, 0);
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn red_team_watch_marks_only_its_tab_without_claims_or_scrolling() {
+        use crate::action_marks::{ActionMarks, MarkKind, page_changed, watch_tab};
+        let (_, [one, two], ctx) = background_tabs();
+        let marks = ctx.state::<ActionMarks>();
+        watch_tab(&ctx, 1);
+        assert!(!ctx.state::<ExploreShare>().active());
+        assert!(scan_tab_refusal(&ctx, None).is_none());
+        for index in [1, 2] {
+            call(&BrowserSnapshot, &ctx, json!({ "tab": index }))
+                .await
+                .unwrap();
+        }
+        let tab = Tab {
+            index: 1,
+            browser: one.clone(),
+        };
+        click_ref_in(
+            &ctx,
+            &Tab {
+                index: 2,
+                browser: two,
+            },
+            "r1",
+        )
+        .await
+        .unwrap();
+        assert!(marks.take().is_empty());
+        click_ref_in(&ctx, &tab, "r1").await.unwrap();
+        type_ref_in(&ctx, &tab, "r1", "private input", false)
+            .await
+            .unwrap();
+        let actions = marks.take();
+        assert_eq!(actions[0].kind, MarkKind::Click);
+        assert_eq!(actions[1].caption(), "Type ••••••••");
+        assert!(!format!("{actions:?}").contains("private input"));
+        assert_eq!(
+            one.calls()
+                .iter()
+                .filter(|call| call.contains(r#""action":"point","value":false"#))
+                .count(),
+            2
+        );
+
+        let mut page = button_page("https://b.test/", "Save");
+        page["meta"]["scrollY"] = json!(80);
+        *one.capture.lock().unwrap() = Some(page);
+        call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(marks.take()[0].kind, MarkKind::ScrollDown);
+        page_changed(&ctx, 1);
+        assert_eq!(marks.take()[0].kind, MarkKind::Page);
+        marks.stop_watching();
+        click_ref_in(&ctx, &tab, "r1").await.unwrap();
+        assert!(marks.take().is_empty());
+        assert!(ctx.state::<ExploreShare>().take_events().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

@@ -2182,7 +2182,7 @@ impl ScanRun {
     /// Do not drive the watch animation during backoff or while stopping.
     pub(crate) fn watch_running(&self, tab: usize) -> bool {
         self.phase == Phase::Workers
-            && self.explore
+            && (self.purpose == ScanPurpose::RedTeam || self.explore)
             && !self.stop
             && self.pause_until.is_none_or(|until| Instant::now() >= until)
             && self
@@ -6693,6 +6693,23 @@ mod api_scan_tests {
     }
 
     const TARGET: &str = "https://shop.example.test/";
+
+    #[test]
+    fn red_team_watch_follows_only_the_live_page_worker_without_exploring() {
+        let mut scan = ScanRun::new(TARGET, 1, "readonly");
+        scan.tab_opened(TARGET, Some(7));
+        scan.phase = Phase::Workers;
+        assert!(!scan.watch_running(7));
+        scan.pool.push(live_turn(TARGET));
+        assert!(scan.watch_running(7));
+        assert!(!scan.watch_running(8));
+        assert!(!scan.explores() && !scan.share.active());
+        scan.phase = Phase::ProbeWorkers;
+        assert!(!scan.watch_running(7));
+        scan.phase = Phase::Workers;
+        scan.pool[0].stopped = true;
+        assert!(!scan.watch_running(7));
+    }
 
     #[test]
     fn cursor_shots_keep_the_watched_worker_live_without_spawning_a_session() {

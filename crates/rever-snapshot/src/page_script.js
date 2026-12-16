@@ -697,7 +697,7 @@ function (command, arg) {
       if (!frame || !frame.isConnected) {
         return { error: 'the frame is no longer on the page — call browser_snapshot again' }
       }
-      const scrolled = scrollIntoViewIfNeeded(frame)
+      const scrolled = a.value !== false && scrollIntoViewIfNeeded(frame)
       const r = frame.getBoundingClientRect()
       const s = styleOf(frame)
       const off = frameOffset(frame)
@@ -726,7 +726,7 @@ function (command, arg) {
 
     switch (a.action) {
       case 'point': {
-        const scrolled = scrollIntoViewIfNeeded(el)
+        const scrolled = a.value !== false && scrollIntoViewIfNeeded(el)
         const r = el.getBoundingClientRect()
         const off = frameOffset(el)
         return {

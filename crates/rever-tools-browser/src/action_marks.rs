@@ -1,7 +1,7 @@
 //! Where a scan worker acted on its tab: the element's box in the page's CSS pixels,
 //! for the scan view to mark over the tab's picture. Nothing is drawn into the page.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 
 pub use rever_snapshot::snapshot::RefPoint;
@@ -51,11 +51,18 @@ impl ActionMark {
     }
 }
 
+/// Watch a Red Team tab without adding it to the API exploration ledger.
+pub fn watch_tab(ctx: &rever_tools_api::tool::ToolContext, tab: usize) {
+    crate::gestures::snapshotter_for(ctx, Some(tab)).reset_scroll();
+    crate::lock(&ctx.state::<ActionMarks>().watched).insert(tab);
+}
+
 /// The previous target belongs to the old document, even on a same-URL reload.
 pub fn page_changed(ctx: &rever_tools_api::tool::ToolContext, tab: usize) {
     if ctx
         .state::<crate::explore_share::ExploreShare>()
         .is_worker(tab)
+        || ctx.state::<ActionMarks>().watching(tab)
     {
         crate::gestures::snapshotter_for(ctx, Some(tab)).reset_scroll();
         ctx.state::<ActionMarks>().push(ActionMark {
@@ -79,14 +86,23 @@ pub fn stop_share(ctx: &rever_tools_api::tool::ToolContext) {
 
 /// The marks of the running scan's workers, taken by the app on each pump.
 #[derive(Debug, Default)]
-pub struct ActionMarks(Mutex<VecDeque<ActionMark>>);
+pub struct ActionMarks {
+    queue: Mutex<VecDeque<ActionMark>>,
+    watched: Mutex<HashSet<usize>>,
+}
 
 impl ActionMarks {
+    pub(crate) fn watching(&self, tab: usize) -> bool {
+        crate::lock(&self.watched).contains(&tab)
+    }
+
+    pub fn stop_watching(&self) {
+        crate::lock(&self.watched).clear();
+        crate::lock(&self.queue).clear();
+    }
+
     pub fn push(&self, mark: ActionMark) {
-        let mut marks = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut marks = crate::lock(&self.queue);
         marks.push_back(mark);
         while marks.len() > CAP {
             marks.pop_front();
@@ -95,10 +111,7 @@ impl ActionMarks {
 
     /// The marks since the last call, oldest first.
     pub fn take(&self) -> Vec<ActionMark> {
-        let mut marks = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut marks = crate::lock(&self.queue);
         marks.drain(..).collect()
     }
 }
