@@ -85,29 +85,59 @@ pub(crate) struct Item {
 
 #[cfg(test)]
 pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
-    report_items(&mut rows.to_vec(), captured)
+    report_items(&mut rows.to_vec(), captured, None)
+}
+
+/// Preserve fixed segments and :id. An extension is not part of the credential.
+fn mask_path(path: &mut String, masked: &HashSet<String>) {
+    // Work backwards so replacing a segment leaves earlier offsets intact.
+    let mut end = path.len();
+    while let Some(slash) = path[..end].rfind('/') {
+        let part = &path[slash + 1..end];
+        if masked.contains(part) {
+            path.replace_range(slash + 1..end, "{key}");
+        } else if let Some((stem, _)) = part.rsplit_once('.')
+            && masked.contains(stem)
+        {
+            path.replace_range(slash + 1..slash + 1 + stem.len(), "{key}");
+        }
+        end = slash;
+    }
 }
 
 /// The endpoints to summarize, one item each: the endpoints of this scan in report
 /// order, then those of an earlier session. When the bound is reached, the earlier
 /// ones are the ones left out. A framework file or a preflight is never one.
-pub(crate) fn report_items(rows: &mut [EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
+pub(crate) fn report_items(
+    rows: &mut [EndpointRow],
+    captured: &[StoredRequest],
+    log: Option<&mut crate::scan::RunLog>,
+) -> Vec<Item> {
+    let pending = log
+        .iter()
+        .flat_map(|log| log.pending_api.iter().map(|(_, _, key)| key.as_str()));
     let paths = rows
         .iter()
-        .flat_map(|r| r.path.split('/'))
+        .map(|row| row.path.as_str())
+        .chain(pending)
+        .flat_map(|path| path.split('/'))
         .filter(|s| s.len() > 40)
+        .flat_map(|s| [s, s.rsplit_once('.').map_or(s, |(stem, _)| stem)])
         .collect();
     let masked = crate::scan_credentials::summary_credentials(captured, &paths);
-    // Use the same safe path for the report lookup, stored key and prompt.
-    for row in rows.iter_mut() {
-        if row.path.split('/').any(|s| masked.contains(s)) {
-            row.path = row
-                .path
-                .split('/')
-                .map(|s| if masked.contains(s) { "{key}" } else { s })
-                .collect::<Vec<_>>()
-                .join("/");
+    if let Some(log) = log {
+        for (now, at, mut key) in std::mem::take(&mut log.pending_api) {
+            // Keys are METHOD scheme://host/path. Only the path is replaceable.
+            if let Some((start, _)) = key.match_indices('/').nth(2) {
+                let mut path = key.split_off(start);
+                mask_path(&mut path, &masked);
+                key.push_str(&path);
+            }
+            log.write(now, at, "api", serde_json::json!({"key":key}));
         }
+    }
+    for row in rows.iter_mut() {
+        mask_path(&mut row.path, &masked);
     }
     let (now, earlier): (Vec<&EndpointRow>, Vec<&EndpointRow>) = rows
         .iter()
@@ -220,15 +250,15 @@ fn response_shape(
     masked: &HashSet<String>,
 ) -> Option<String> {
     let shelf = row.shelf.as_ref()?;
-    // A missing or cut request may have supplied an echoed property name.
-    // In that case keep only the compiler's top-level pointers.
+    // Without the request, even a top-level pointer can be an echoed value.
     let evidence = shelf
         .example_request_id()
         .and_then(|id| captured.iter().find(|r| r.request_id == id))
-        .filter(|r| r.request_post_data_truncated != Some(true));
+        .filter(|r| r.request_post_data_truncated != Some(true))?;
     let body = evidence
-        .filter(|r| r.response_body_base64 != Some(true))
-        .and_then(|r| r.response_body.as_deref())
+        .response_body
+        .as_deref()
+        .filter(|_| evidence.response_body_base64 != Some(true))
         .and_then(|body| serde_json::from_str::<Value>(body).ok());
     match body {
         Some(body) => Some(shape(&body, 0, masked)),
@@ -243,7 +273,7 @@ fn response_shape(
                     }
                     let mut parts = pointer.trim_start_matches('/').split('/');
                     let top = summary_name(parts.next().unwrap_or_default(), masked);
-                    if evidence.is_some() && parts.any(|part| masked.contains(part)) {
+                    if parts.any(|part| masked.contains(part)) {
                         format!("/{top}/{{key}}")
                     } else {
                         format!("/{top}")

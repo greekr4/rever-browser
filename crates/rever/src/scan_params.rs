@@ -1622,17 +1622,64 @@ mod tests {
     }
 
     #[test]
+    fn scan_calls_log_distinct_paths_and_mask_only_known_values() {
+        let dir = crate::scan::Scratch::new("api-paths");
+        let mut live = TrafficStore::default();
+        let mut scan = watch(&mut live);
+        scan.open_run_log(dir.path(), "test");
+        let value = "q".repeat(12);
+        for (n, path) in [
+            "/api/orders/42",
+            "/api/cart",
+            &format!("/api/profile/{value}.json"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            live.upsert(live_call(n, path), 100);
+        }
+        let arrivals = scan
+            .capture
+            .lock()
+            .unwrap()
+            .observe(&live.list(&Default::default()), 100);
+        scan.note_endpoints(arrivals.iter().map(|a| a.key.as_str()));
+        // The credential is identified by a later request.
+        let mut later = live_call(3, "/api/account");
+        later.request_headers = Some(
+            [("authorization".into(), format!("Bearer {value}"))]
+                .into_iter()
+                .collect(),
+        );
+        live.upsert(later, 101);
+        let rows = freeze(&scan, &live);
+        crate::scan_summary::report_items(&mut [], &rows, scan.run_log.as_mut());
+        let text = std::fs::read_to_string(scan.close_run_log(0, 0).unwrap()).unwrap();
+        assert!(!text.contains(&value));
+        let keys: HashSet<_> = text
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .filter(|e| e["event"] == "api")
+            .map(|e| e["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(keys.len(), 3);
+        for path in ["/api/orders/:id", "/api/cart", "/api/profile/{key}.json"] {
+            assert!(keys.contains(&format!("GET {BASE}{path}")));
+        }
+    }
+
+    #[test]
     fn scan_calls_hide_unverifiable_names_and_path_values() {
-        let run = |letter: char, cut: bool| {
+        let run = |letter: char, cut: bool, suffix: &str| {
             let value = letter.to_string().repeat(12);
             let path = if cut {
                 "/api/profile".to_owned()
             } else {
-                format!("/api/{value}")
+                format!("/api/{value}{suffix}")
             };
             let mut hosts = hosts(vec![structure("POST", &path)]);
             hosts.full[0].site.endpoints[0].command.response_pointers =
-                vec![format!("/profile/{value}")];
+                vec![format!("/{value}"), format!("/profile/{value}")];
             let mut live = TrafficStore::default();
             let scan = watch(&mut live);
             let mut row = live_call(1, &path);
@@ -1651,15 +1698,11 @@ mod tests {
                         .collect(),
                 );
             }
-            row.response_body =
-                Some(serde_json::json!({"profile":{(value.clone()):true}}).to_string());
+            row.response_body = Some(
+                serde_json::json!({(value.clone()):true,"profile":{(value.clone()):true}})
+                    .to_string(),
+            );
             live.upsert(row, 100);
-            let arrivals = scan
-                .capture
-                .lock()
-                .unwrap()
-                .observe(&[live.get("1").unwrap()], 100);
-            let log = crate::scan::api_log_key(&arrivals[0].key);
             for n in 2..602 {
                 live.upsert(live_call(n, "/_next/static/page.js"), 101);
             }
@@ -1679,21 +1722,19 @@ mod tests {
             let prompt = crate::scan_summary::prompt(&items, Lang::En);
             assert!(!prompt.contains(&value));
             assert!(!items[0].key.2.contains(&value));
-            assert!(!log.contains(&value));
             if cut {
                 let old = crate::scan_summary::items(&input.endpoints, &[]);
                 assert!(!old[0].line.contains(&value));
-                assert!(items[0].line.contains("keys /profile"));
+                assert!(!items[0].line.contains("keys /profile"));
             }
             (
                 prompt,
                 items[0].key.clone(),
                 crate::summary_store::hash(&items[0].line),
-                log,
             )
         };
-        for cut in [true, false] {
-            assert!(run('q', cut) == run('z', cut));
+        for (cut, suffix) in [(true, ""), (false, ""), (false, ".json")] {
+            assert!(run('q', cut, suffix) == run('z', cut, suffix));
         }
     }
 
