@@ -1,4 +1,4 @@
-//! The toolbar (navigation, address bar with the bookmark star, IP badge, "⋮" menu) and
+//! The toolbar (navigation, address bar with the bookmark star, proxy chip, "⋮" menu) and
 //! the bookmark bar under it. The two read as one surface, as in App.tsx.
 
 use gpui::{ClickEvent, Context, div, prelude::*, px};
@@ -20,8 +20,6 @@ impl Browser {
             .child(self.omnibox(theme, cx).flex_1().mx(px(4.0)))
             .children(self.window_badge(theme))
             .child(self.proxy_button.clone())
-            .children(self.profile_menu.clone())
-            .child(self.ip_badge.clone())
             .child(self.menu.clone());
         div()
             .flex_none()

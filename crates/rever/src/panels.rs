@@ -1,7 +1,6 @@
 //! The panel crates' views and stores as this app holds them, and what they ask of
 //! the app: storage, script evaluation in the page, the egress IP, the page's sockets.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -21,12 +20,10 @@ use rever_ui_history::{HistoryCleared, OpenUrl};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::{Edited, Submitted, TextInput};
 use rever_ui_kit::theme::ThemeMode;
-use rever_ui_menus::ip_badge::{IpBadgeHost, IpResult};
 use rever_ui_repeater::repeater_panel::{RepeaterPanel, RepeaterSender};
 use rever_ui_repeater::text_area::TextArea;
 use rever_ui_repeater::ws_repeater_panel::WsRepeaterPanel;
 use rever_ui_repeater::{RepeaterRequestSpec, RepeaterResponse, RepeaterStore};
-use rever_ui_state::ip_visibility::IpVisibilityStore;
 use rever_ui_state::{FileStorage, MemoryStorage, Storage};
 use rever_ui_storage::cookies_panel::CookiesPanel;
 use rever_ui_traffic::detail_drawer::{DetailDrawer, DetailDrawerEvent};
@@ -64,9 +61,6 @@ const CLIENT_SHELF_DIR: &str = "client-shelf";
 
 /// How long the Client shelf waits for a response.
 const NATIVE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// What a widget shows for something the page engine cannot give it yet.
-const NOT_YET: &str = "not available yet";
 
 fn open_storage(persist: bool) -> Rc<dyn Storage> {
     if !persist {
@@ -786,39 +780,6 @@ impl WsHost for PageSockets {
                 error: Some(error),
                 ..SendOutcome::default()
             },
-        }
-    }
-}
-
-/// The IP badge's host: the egress IP lookup needs the tab's network session, which
-/// the engine does not expose yet; hiding the value is saved like the Electron setting.
-pub(crate) struct IpHost {
-    storage: Rc<dyn Storage>,
-    visibility: RefCell<IpVisibilityStore>,
-}
-
-impl IpHost {
-    pub fn new(storage: Rc<dyn Storage>) -> Self {
-        let visibility = RefCell::new(IpVisibilityStore::load(storage.as_ref()));
-        Self {
-            storage,
-            visibility,
-        }
-    }
-}
-
-impl IpBadgeHost for IpHost {
-    fn current_ip(&self, _: &mut App) -> Task<Result<IpResult, String>> {
-        Task::ready(Err(NOT_YET.to_owned()))
-    }
-
-    fn hidden(&self, _: &App) -> bool {
-        self.visibility.borrow().hidden()
-    }
-
-    fn toggle_hidden(&self, _: &mut App) {
-        if let Err(error) = self.visibility.borrow_mut().toggle(self.storage.as_ref()) {
-            eprintln!("rever: the IP badge setting was not saved: {error}");
         }
     }
 }

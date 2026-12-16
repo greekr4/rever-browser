@@ -45,7 +45,6 @@ use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::{Submitted, TextInput};
 use rever_ui_kit::theme::ThemeMode;
 use rever_ui_menus::app_menu::{AppMenu, AppMenuItem, AppMenuProps};
-use rever_ui_menus::ip_badge::IpBadge;
 use rever_ui_menus::ui::{Look, LookFn, fill};
 use rever_ui_setup::browser_import_modal::BrowserImportModal;
 use rever_ui_setup::host::SetupHost;
@@ -73,7 +72,7 @@ use crate::agent::ChatAgent;
 use crate::bridge;
 use crate::chat_agents::{self, PickerHost};
 use crate::engine::{Engine, EngineEvent, TabId};
-use crate::panels::{self, IpHost, Stores, Views};
+use crate::panels::{self, Stores, Views};
 
 pub(crate) use chat::{
     AGENT_STORAGE_KEY, ChatLine, Reveal, link_target, reveal_step, shows_end, stick_after_scroll,
@@ -1532,7 +1531,6 @@ pub(crate) struct Browser {
     /// The text fields and panels; made again when the language or the theme changes.
     pub views: Views,
     pub menu: Entity<AppMenu>,
-    pub ip_badge: Entity<IpBadge>,
     /// Set by the network tap's threads when the capture store changed.
     traffic_changed: Arc<AtomicBool>,
     /// When the workflows file last changed, as far as the Workflows panel has seen.
@@ -1762,6 +1760,8 @@ pub(crate) struct Browser {
     /// The offer to bring Chrome's logins over, once after the guide and from the menu.
     pub browser_import: Entity<BrowserImportModal>,
     /// The profiles, each a window of its own. Only the app's first window lists them.
+    // shortcut: its toolbar button is off screen on the owner's request, so the menu
+    // cannot be opened; give it a place (the ⋮ menu) before profiles are needed again.
     pub profile_menu: Option<Entity<ProfileMenu>>,
     /// Opens a window that goes through a proxy; in such a window, changes its proxy.
     pub proxy_button: Entity<ProxyButton>,
@@ -2836,10 +2836,6 @@ impl Browser {
             };
             cx.new(|_| BrowserImportModal::new(setup, storage, look.clone()))
         };
-        let ip_badge = {
-            let host = Rc::new(IpHost::new(stores.storage.clone()));
-            cx.new(|cx| IpBadge::new(host, look.clone(), cx))
-        };
         // The conversation the app was closed with comes back, and the rest is one
         // click away in the history menu.
         let chat_history = ChatHistory::load(stores.storage.as_ref());
@@ -3014,7 +3010,6 @@ impl Browser {
             storage_browser: tool_browser,
             views,
             menu,
-            ip_badge,
             traffic_changed,
             workflows_modified: None,
             eval_results: Rc::default(),
