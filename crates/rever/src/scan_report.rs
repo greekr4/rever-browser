@@ -418,13 +418,15 @@ pub(crate) struct SiteCalls {
 impl SiteCalls {
     /// Reads the rows of the capture not read before: what the pages of `target`'s
     /// site called, for a scan that started at `since` in the tabs `tabs`.
+    /// Returns whether another path or origin entered the scope.
     pub(crate) fn read<'a>(
         &mut self,
         rows: impl IntoIterator<Item = &'a StoredRequest>,
         target: &str,
         since: u64,
         tabs: &HashSet<u64>,
-    ) {
+    ) -> bool {
+        let mut scope_changed = false;
         let rows: Vec<&StoredRequest> = rows.into_iter().collect();
         // The capture's ring holds every row it will ever hand back: an id that left it
         // never comes again.
@@ -440,7 +442,8 @@ impl SiteCalls {
             let origin = url.origin().ascii_serialization();
             let method = row.method.to_ascii_uppercase();
             let path = rever_analysis::endpoint_template::template_path(url.path());
-            self.called
+            scope_changed |= self
+                .called
                 .entry(origin.clone())
                 .or_default()
                 .insert(format!("{method} {path}"));
@@ -451,6 +454,7 @@ impl SiteCalls {
                 self.other_keys.entry(origin).or_default().extend(keys);
             }
         }
+        scope_changed
     }
 
     /// Even a call too large to retain proves that a scan tab used its origin.
@@ -572,12 +576,14 @@ pub(crate) fn scope_seen(
     target: &str,
 ) -> Vec<ApiEndpoint> {
     seen.into_iter()
-        .filter(|ep| {
-            own_origin(target, &ep.origin)
-                || (same_site(target, &ep.origin) && calls.origin_called(&ep.origin))
-                || calls.called(&ep.method, &ep.origin, &ep.path)
-        })
+        .filter(|ep| in_scope(ep, calls, target))
         .collect()
+}
+
+pub(crate) fn in_scope(ep: &ApiEndpoint, calls: &SiteCalls, target: &str) -> bool {
+    own_origin(target, &ep.origin)
+        || (same_site(target, &ep.origin) && calls.origin_called(&ep.origin))
+        || calls.called(&ep.method, &ep.origin, &ep.path)
 }
 
 /// Hashes of the credential values `row` sent: an Authorization header, or an API key
@@ -796,20 +802,26 @@ fn page_calls(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
 /// ([`is_framework_path`]). The capture can still hold a Red Team sweep from before the
 /// scan.
 pub(crate) fn api_seen(seen: Vec<ApiEndpoint>, since: u64) -> Vec<ApiEndpoint> {
-    let mut seen = page_seen(seen, since);
-    seen.retain(|ep| !hidden_endpoint(&ep.method, &ep.path));
-    seen
+    seen.into_iter()
+        .filter(|ep| api_endpoint(ep, since))
+        .collect()
+}
+
+pub(crate) fn api_endpoint(ep: &ApiEndpoint, since: u64) -> bool {
+    page_endpoint(ep, since) && !hidden_endpoint(&ep.method, &ep.path)
 }
 
 /// What the pages called of `seen` during the API scan that started at `since`
 /// ([`page_call`]), framework files included.
 fn page_seen(seen: Vec<ApiEndpoint>, since: u64) -> Vec<ApiEndpoint> {
     seen.into_iter()
-        .filter(|ep| {
-            let swept = ep.method.eq_ignore_ascii_case("GET") && is_sweep_path(&ep.path);
-            page_call(&ep.path, swept, ep.last_seen, since)
-        })
+        .filter(|ep| page_endpoint(ep, since))
         .collect()
+}
+
+fn page_endpoint(ep: &ApiEndpoint, since: u64) -> bool {
+    let swept = ep.method.eq_ignore_ascii_case("GET") && is_sweep_path(&ep.path);
+    page_call(&ep.path, swept, ep.last_seen, since)
 }
 
 /// An API scan's report input. Its rows are the endpoints of each host of `hosts` with

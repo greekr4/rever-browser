@@ -788,6 +788,29 @@ struct Turn {
     text_seen: usize,
 }
 
+/// A sessionless worker for the watch preview and scan tests.
+fn live_turn(url: &str) -> Turn {
+    Turn {
+        session: None,
+        label: Some(short_tag(url)),
+        url: Some(url.to_owned()),
+        job: Some(Job::new(url.to_owned())),
+        outcome: TurnOutcome::default(),
+        failed: None,
+        done: false,
+        stopped: false,
+        started: Instant::now(),
+        limit: Some(EXPLORE_IDLE),
+        actions: 0,
+        calls: 0,
+        id: 1,
+        tokens: 0,
+        pending_calls: Vec::new(),
+        text_seen: 0,
+        pace: Pace::default(),
+    }
+}
+
 impl Turn {
     /// Spawn, send the prompt, and add the turn to the pool.
     #[allow(clippy::too_many_arguments)]
@@ -1009,6 +1032,8 @@ pub struct ScanRun {
     /// The API endpoints the pages called while the scan ran. It outlives the
     /// capture's ring, so endpoints of the first pages stay in the HTML report.
     pub capture: Arc<std::sync::Mutex<crate::scan_params::ScanCapture>>,
+    site_endpoint_count: usize,
+    site_map_len: usize,
     /// What the pages of the target's site called, read while the scan ran: an API
     /// scan's report holds only these hosts, and never the user's other browsing.
     pub site_calls: crate::scan_report::SiteCalls,
@@ -1021,6 +1046,8 @@ pub struct ScanRun {
     /// One tile per opened tab: what its worker is doing (the tab grid).
     pub tabs: Vec<ScanTab>,
     started: std::time::Instant,
+    /// Only the sessionless `--ui-shot` worker holds the watch clock still.
+    pub(crate) ui_shot_time: Option<Instant>,
     stop: bool,
     /// The API scan asked the app for the target's links.
     links_asked: bool,
@@ -1167,12 +1194,15 @@ impl ScanRun {
             api_tables: None,
             // Every endpoint the scan saw stays until its report and export are written.
             capture: Default::default(),
+            site_endpoint_count: 0,
+            site_map_len: 0,
             site_calls: crate::scan_report::SiteCalls::default(),
             since_ms: 0,
             log: Vec::new(),
             activity: ActivityLog::default(),
             tabs: Vec::new(),
             started: std::time::Instant::now(),
+            ui_shot_time: None,
             stop: false,
             links_asked: false,
             links_set: false,
@@ -1311,20 +1341,31 @@ impl ScanRun {
 
     /// The API endpoints of the target's site the scan saw so far.
     pub fn site_endpoints(&self) -> usize {
-        if let Some(n) = self.report_endpoints {
-            return n;
+        self.report_endpoints.unwrap_or(self.site_endpoint_count)
+    }
+
+    /// Refresh on traffic or scope changes, never on a cursor redraw.
+    pub(crate) fn refresh_site_endpoints(&mut self, changed: bool) {
+        let capture = self.capture.lock().unwrap();
+        let entries = capture.map.entries();
+        // A call may have been observed at eviction between two pumps.
+        if !changed && entries.len() == self.site_map_len {
+            return;
         }
+        self.site_map_len = entries.len();
         let site = rever_analysis::endpoints::site_of(&rever_core::address::normalize_address(
             &self.target,
         ));
-        let seen = if self.purpose == ScanPurpose::ApiScan {
-            self.api_seen()
-        } else {
-            self.capture.lock().unwrap().map.sorted()
-        };
-        seen.iter()
-            .filter(|ep| site.is_some() && rever_analysis::endpoints::site_of(&ep.origin) == site)
-            .count()
+        self.site_endpoint_count = entries
+            .iter()
+            .filter(|ep| {
+                site.is_some()
+                    && rever_analysis::endpoints::site_of(&ep.origin) == site
+                    && (self.purpose != ScanPurpose::ApiScan
+                        || (crate::scan_report::api_endpoint(ep, self.since_ms)
+                            && crate::scan_report::in_scope(ep, &self.site_calls, &self.target)))
+            })
+            .count();
     }
 
     /// The API scan's pages, as the app read the target's links: a JSON array of URLs
@@ -2149,9 +2190,41 @@ impl ScanRun {
         !matches!(self.phase, Phase::Done | Phase::Failed(_))
     }
 
+    /// Do not drive the watch animation during backoff or while stopping.
+    pub(crate) fn watch_running(&self, tab: usize) -> bool {
+        self.phase == Phase::Workers
+            && self.explore
+            && !self.stop
+            && self.pause_until.is_none_or(|until| Instant::now() >= until)
+            && self
+                .pool
+                .iter()
+                .any(|turn| !turn.done && !turn.stopped && self.tab_of_turn(turn) == Some(tab))
+    }
+
+    /// The last action stays on the agent card. Only the live caption tracks the gap
+    /// between a tool result and the next call.
+    pub(crate) fn thinking(&self, tab: usize) -> Option<&'static str> {
+        self.pool
+            .iter()
+            .any(|turn| {
+                !turn.done && turn.pending_calls.is_empty() && self.tab_of_turn(turn) == Some(tab)
+            })
+            .then(|| {
+                let step = self.display_elapsed().as_millis() / 275 % 4;
+                ["thinking", "thinking.", "thinking..", "thinking..."][step as usize]
+            })
+    }
+
+    fn display_elapsed(&self) -> Duration {
+        self.ui_shot_time
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(self.started)
+    }
+
     /// Seconds since the scan started (the dialog's live clock).
     pub fn elapsed_secs(&self) -> u32 {
-        self.started.elapsed().as_secs() as u32
+        self.display_elapsed().as_secs() as u32
     }
 
     /// "readonly" | "probe" | "full".
@@ -2720,7 +2793,7 @@ impl ScanRun {
     /// Returns actions the app must run.
     pub fn pump(&mut self, spawn: &mut Spawner, captured: &[CapturedRequest]) -> Vec<ScanAction> {
         let mut actions = Vec::new();
-        if !self.running() {
+        if !self.running() || self.ui_shot_time.is_some() {
             return actions;
         }
         // 1. Drain everyone. Events route into `self`, so each drained turn
@@ -2957,7 +3030,7 @@ impl ScanRun {
                     .lock()
                     .unwrap()
                     .map
-                    .sorted()
+                    .entries()
                     .iter()
                     .map(|ep| ep.count)
                     .sum();
@@ -3899,6 +3972,21 @@ impl ScanRun {
             })
             .collect();
         scan
+    }
+
+    /// Keep the first card live across pumps without running a scan or starting a session.
+    pub(crate) fn ui_shot_cursor(&mut self, now: Instant, action: Option<&str>) {
+        let agent = &mut self.agent_tabs[0];
+        self.phase = Phase::Workers;
+        self.started = now - Duration::from_secs(11);
+        self.ui_shot_time = Some(now);
+        self.tab_of.insert(agent.page.clone(), agent.tab);
+        let mut worker = live_turn(&agent.page);
+        if let Some(action) = action {
+            agent.action = Some(action.to_owned());
+            worker.pending_calls.push(Value::Null);
+        }
+        self.pool = vec![worker];
     }
 
     /// The pages the scan left out of its queue: per parent path, past a full ledger,
@@ -6615,6 +6703,23 @@ mod api_scan_tests {
 
     const TARGET: &str = "https://shop.example.test/";
 
+    #[test]
+    fn cursor_shots_keep_the_watched_worker_live_without_spawning_a_session() {
+        let mut scan = ScanRun::ui_shot_agents(TARGET, &[(1, 0), (0, 0)], 7);
+        let now = Instant::now();
+        let mut spawned = 0;
+        for action in [Some("clicking"), None, Some("typing")] {
+            scan.ui_shot_cursor(now, action);
+            assert!(pump(&mut scan, &mut spawned).is_empty());
+            assert!(scan.running() && scan.watch_running(7));
+            assert!(!scan.watch_running(8));
+            assert_eq!(scan.ui_shot_time, Some(now));
+            assert_eq!(shown_agent(&scan.agents(), None).unwrap().tab, 7);
+            assert_eq!(scan.thinking(7), action.is_none().then_some("thinking"));
+        }
+        assert_eq!(spawned, 0);
+    }
+
     /// Pumps `scan` with a spawner that counts the sessions it was asked for and
     /// starts none.
     fn pump(scan: &mut ScanRun, spawned: &mut usize) -> Vec<ScanAction> {
@@ -6907,31 +7012,6 @@ mod api_scan_tests {
             scan.tab_opened(LAB, Some(0));
             pump(&mut scan, &mut spawned);
             scan
-        }
-
-        /// A worker on `url` that has not ended.
-        fn live_turn(url: &str) -> Turn {
-            let mut turn = Turn {
-                session: None,
-                label: None,
-                url: Some(url.to_owned()),
-                job: Some(Job::new(url.to_owned())),
-                outcome: TurnOutcome::default(),
-                failed: None,
-                done: false,
-                stopped: false,
-                started: Instant::now(),
-                limit: Some(EXPLORE_IDLE),
-                actions: 0,
-                calls: 0,
-                id: 1,
-                tokens: 0,
-                pending_calls: Vec::new(),
-                text_seen: 0,
-                pace: Pace::default(),
-            };
-            turn.label = Some(short_tag(url));
-            turn
         }
 
         /// What one model call reports before its tool call: `input` tokens in.
@@ -9326,6 +9406,63 @@ mod api_scan_tests {
                 ),
                 (true, 1, Some(0), true)
             );
+        }
+
+        #[test]
+        fn the_header_reads_the_saved_count_until_the_next_map_update() {
+            use rever_core::traffic::{RequestPatch, TrafficStore};
+            let mut scan = ScanRun::api_scan(LAB, 8);
+            let mut store = TrafficStore::default();
+            store.upsert(
+                RequestPatch {
+                    request_id: "test".to_owned(),
+                    url: Some(format!("{LAB}api/widgets")),
+                    method: Some("GET".into()),
+                    resource_type: Some("XHR".into()),
+                    ..Default::default()
+                },
+                10,
+            );
+            scan.capture.lock().unwrap().map.apply(&store);
+            scan.refresh_site_endpoints(false);
+            assert_eq!(scan.site_endpoints(), 1);
+            scan.capture.lock().unwrap().map =
+                rever_ui_apimap::api_map_panel::EndpointMap::uncapped();
+            assert_eq!(scan.site_endpoints(), 1);
+            scan.refresh_site_endpoints(false);
+            assert_eq!(scan.site_endpoints(), 0);
+        }
+
+        #[test]
+        fn the_watch_caption_thinks_only_between_calls_of_a_live_worker() {
+            let mut scan = sharing(8);
+            let mut turn = live_turn(LAB);
+            let mut events = action("browser_click", LAB);
+            let result = events.pop().unwrap();
+            scan.apply_events(&mut turn, events);
+            scan.pool.push(turn);
+            assert!(scan.thinking(0).is_none());
+            let mut turn = scan.pool.pop().unwrap();
+            scan.apply_events(&mut turn, vec![result]);
+            scan.pool.push(turn);
+            assert!(scan.thinking(0).is_some());
+            scan.phase = Phase::Workers;
+            assert!(scan.watch_running(0));
+            assert!(!scan.watch_running(1));
+            scan.pause_until = Some(Instant::now() + Duration::from_secs(1));
+            assert!(!scan.watch_running(0));
+            scan.pause_until = None;
+            scan.stop = true;
+            assert!(!scan.watch_running(0));
+            scan.stop = false;
+            for phase in [Phase::Report, Phase::Done, Phase::Failed("test".into())] {
+                scan.phase = phase;
+                assert!(!scan.watch_running(0));
+            }
+            scan.phase = Phase::Workers;
+            scan.pool[0].done = true;
+            assert!(!scan.watch_running(0));
+            assert!(scan.thinking(0).is_none());
         }
 
         #[test]

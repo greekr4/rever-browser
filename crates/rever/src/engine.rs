@@ -90,6 +90,7 @@ pub struct TabId(pub u32);
 /// What happened inside the engine since the last [`Engine::pump`].
 pub enum EngineEvent {
     FrameReady(TabId),
+    LoadStarted(TabId),
     /// The page `opener` opened a window (`target="_blank"`, `window.open`): it is a
     /// new tab.
     Opened {
@@ -320,6 +321,12 @@ impl WebViewDelegate for Delegate {
     fn notify_favicon_changed(&self, webview: WebView) {
         if let Some(icon) = webview.favicon().and_then(|image| favicon_rgba(&image)) {
             self.push(EngineEvent::Favicon(self.tab, icon));
+        }
+    }
+
+    fn notify_load_status_changed(&self, _: WebView, status: servo::LoadStatus) {
+        if matches!(status, servo::LoadStatus::Started) {
+            self.push(EngineEvent::LoadStarted(self.tab));
         }
     }
 

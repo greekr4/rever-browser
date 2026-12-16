@@ -743,6 +743,7 @@ impl Browser {
                 }
             }
         }
+        let mut scope_changed = false;
         // The HTML report's map: what the pages called while the scan ran. The shelf
         // takes the calls in here too: the frame handler that feeds it stops while the
         // window is covered, and the capture's ring moves on.
@@ -763,7 +764,7 @@ impl Browser {
                     });
                     let target = scan.target().to_owned();
                     if scan.report_endpoints.is_none() {
-                        scan.site_calls.read(
+                        scope_changed = scan.site_calls.read(
                             rows.iter().copied(),
                             &target,
                             scan.since_ms,
@@ -775,6 +776,7 @@ impl Browser {
                     capture.map.apply(&store)
                 }
             };
+            scan.refresh_site_endpoints(scope_changed || !arrivals.is_empty());
             scan.note_endpoints(arrivals.iter().map(|arrival| arrival.key.as_str()));
             // Calls new to the scan count for the page that sent them (page shapes).
             if scan.explores() {

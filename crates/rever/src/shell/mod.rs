@@ -22,7 +22,7 @@ pub(crate) mod shortcuts;
 mod spaces;
 mod tab_strip;
 
-pub(crate) use scan_view::{SCAN_LOG_SHARE, ScanMark, keep_marks};
+pub(crate) use scan_view::{BrowserWindow, SCAN_LOG_SHARE, ScanMark, WatchAreas, keep_marks};
 pub(crate) use tab_strip::STRIP_HEIGHT;
 mod toolbar;
 
@@ -169,7 +169,11 @@ fn panel_column(
     panel_height: f32,
     sliding: bool,
     docked: bool,
+    watch: Option<std::rc::Rc<WatchAreas>>,
 ) -> Div {
+    if let Some(watch) = &watch {
+        watch.panel_top.set(None);
+    }
     let column = div().flex_1().min_h_0().relative().flex().flex_col();
     if docked {
         // A flex row under the page: the page shrinks to make room, as before.
@@ -211,6 +215,19 @@ fn panel_column(
                                 .when(sliding, |clip| clip.overflow_hidden())
                                 .shadow_lg()
                                 .occlude()
+                                // The wrapper moves while the panel inside stays at full height.
+                                .when_some(watch, |panel, watch| {
+                                    panel.child(
+                                        gpui::canvas(
+                                            move |bounds, _, _| {
+                                                watch.panel_top.set(Some(bounds.top()))
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                })
                                 .child(panel),
                         )
                     }),
@@ -291,6 +308,7 @@ impl Render for Browser {
             panel_height,
             panel_sliding,
             self.panel_docked,
+            (self.tabs[self.active].kind == TabKind::Scan).then(|| self.watch_areas.clone()),
         );
         // The chat panel takes what the user gave it, as far as the window allows.
         let window_width: f32 = window.viewport_size().width.into();
@@ -353,16 +371,18 @@ impl Render for Browser {
                 self.toolbar(&theme, cx).into_any_element()
             })
             .child(page_box);
-        let chat = div()
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .right_0()
-            .w(px(chat_width))
-            // Clipped only while it slides: the handle that resizes the panel reaches
-            // over its left edge, and clipped it was too thin to take hold of.
-            .when(sliding_from.is_some(), |chat| chat.overflow_hidden())
-            .child(self.chat_panel(&theme, panel_width, window, cx));
+        let chat = (chat_width > 0.0).then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(chat_width))
+                // Clipped only while it slides: the handle that resizes the panel reaches
+                // over its left edge, and clipped it was too thin to take hold of.
+                .when(sliding_from.is_some(), |chat| chat.overflow_hidden())
+                .child(self.chat_panel(&theme, panel_width, window, cx))
+        });
         // The handle on the border between the page and the chat: folds the chat away,
         // and stays at the window's edge to bring it back.
         let folded = self.chat_collapsed;
@@ -421,7 +441,7 @@ impl Render for Browser {
                     // A chat that covers the page leaves the page column out; a folded
                     // chat leaves itself out.
                     .when(!covers_page, |area| area.child(left))
-                    .when(chat_width > 0.0, |area| area.child(chat))
+                    .children(chat)
                     .when(!covers_page, |area| area.child(handle))
                     .children(self.redteam_dialog(&theme, cx)),
             )
@@ -456,7 +476,9 @@ mod panel_layout_tests {
     /// the webview's area, so a test can compare it with a panel open and closed.
     struct Harness {
         page_bounds: Rc<Cell<Bounds<Pixels>>>,
-        panel_open: bool,
+        panel_height: f32,
+        watch: Rc<WatchAreas>,
+        sliding: bool,
         docked: bool,
     }
 
@@ -468,17 +490,16 @@ mod panel_layout_tests {
                 .min_h_0()
                 .child(canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| {}).size_full())
                 .into_any_element();
-            let panel = self
-                .panel_open
-                .then(|| div().size_full().into_any_element());
+            let panel = (self.panel_height > 0.).then(|| div().size_full().into_any_element());
             let chip_bar = div().h(px(30.0)).flex_none().into_any_element();
             div().size_full().flex().flex_col().child(panel_column(
                 page,
                 panel,
                 chip_bar,
-                200.0,
-                false,
+                self.panel_height,
+                self.sliding,
                 self.docked,
+                Some(self.watch.clone()),
             ))
         }
     }
@@ -493,17 +514,42 @@ mod panel_layout_tests {
             let cell = cell.clone();
             move |_, _| Harness {
                 page_bounds: cell,
-                panel_open,
+                panel_height: 0.,
+                watch: Rc::default(),
+                sliding: false,
                 docked,
             }
         });
         cx.run_until_parked();
         view.update(cx, |harness, cx| {
-            harness.panel_open = panel_open;
+            harness.panel_height = if panel_open { 200. } else { 0. };
             cx.notify();
         });
         cx.run_until_parked();
         cell.get()
+    }
+
+    #[gpui::test]
+    fn the_watch_clip_follows_the_panel_top_until_the_last_closing_frame(cx: &mut TestAppContext) {
+        let watch = Rc::new(WatchAreas::default());
+        let page = Rc::new(Cell::new(Bounds::default()));
+        let (view, cx) = cx.add_window_view(|_, _| Harness {
+            page_bounds: page.clone(),
+            panel_height: 0.,
+            watch: watch.clone(),
+            sliding: true,
+            docked: false,
+        });
+        for (height, docked) in [(200., false), (80., false), (0., false), (200., true)] {
+            view.update(cx, |view, cx| {
+                view.panel_height = height;
+                view.docked = docked;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let top = (!docked && height > 0.).then(|| page.get().bottom() - px(height));
+            assert_eq!(watch.panel_top.get(), top);
+        }
     }
 
     #[gpui::test]

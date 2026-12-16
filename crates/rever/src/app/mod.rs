@@ -1556,6 +1556,7 @@ pub(crate) struct Browser {
     pub scan_log_agent: Option<u32>,
     /// Where the scan's workers acted lately, for the marks over the live view.
     pub scan_marks: Vec<crate::shell::ScanMark>,
+    pub watch_areas: Rc<crate::shell::WatchAreas>,
     /// What the running scan did to the chat panel.
     pub chat_fold: ChatFold,
     /// The scan's agents as of the last pump, read by the view and the paint rules.
@@ -2380,6 +2381,7 @@ impl Browser {
                     let now = Instant::now();
                     this.agent_busy = true;
                     this.turn_started = Some(now);
+                    let first = this.tabs.len();
                     for n in 1..=5usize {
                         let page = format!(
                             "data:text/html,<body style='margin:0;background:rgb({},{},160);\
@@ -2398,10 +2400,10 @@ impl Browser {
                         this.scan_slot_ids.insert(this.tabs.len() - 1, id);
                     }
                     // Slots are the tabs' places in the strip, as a scan's are.
-                    let first = this.tabs.len() - 5;
+                    let rows = [(0, 0), (0, 2), (0, 2), (0, 0), (0, 0)];
                     this.scan = Some(crate::scan::ScanRun::ui_shot_agents(
                         "https://shop.test/",
-                        &[(0, 0), (0, 2), (0, 2), (0, 0), (0, 0)],
+                        &rows[..this.tabs.len() - first],
                         first,
                     ));
                     this.scan_view_due = true;
@@ -2423,6 +2425,69 @@ impl Browser {
                 });
                 settle(1500).await;
                 report_shot(&dir, "scan-thumbs-return.png");
+                // Real controls on the watched page, at known CSS coordinates. Keep
+                // the earlier thumbnail samples on their original A1..A5 pages.
+                use rever_tools_browser::action_marks::{ActionMark, MarkKind, RefPoint};
+                let loaded = this.update(cx, |this, _| {
+                    let Some(id) = this.scan_view_tab() else { return false };
+                    let page = "data:text/html,<!doctype html><style>
+                        body{margin:32px;background:rgb(246,247,249);color:rgb(31,41,55);font:14px sans-serif}
+                        input,button{position:absolute;box-sizing:border-box;border-radius:6px;font:14px sans-serif}
+                        input{left:32px;top:108px;width:336px;height:36px;padding:10px;border:1px solid silver}
+                        button{left:236px;top:210px;width:132px;height:38px;border:0;color:white;background:rgb(59,130,246)}
+                        p{position:absolute;top:207px;color:slategray}
+                        </style><title>Catalog</title><h2>Product catalog</h2>
+                        <input placeholder='Search products'><p>Showing 12 of 48</p><button>Load more</button>";
+                    this.engine.load(id, Url::parse(page).unwrap());
+                    true
+                });
+                if !matches!(loaded, Ok(true)) {
+                    eprintln!("[ui-shot] No worker page opened for the cursor previews");
+                    let _ = this.update(cx, |_, cx| cx.quit());
+                    return;
+                }
+                settle(1500).await;
+                for (ms, name, action) in [
+                    (100, "travel", Some("clicking")),
+                    (620, "arrival", Some("clicking")),
+                    (2800, "idle", None),
+                    (1200, "type", Some("typing")),
+                ] {
+                    let _ = this.update(cx, |this, cx| {
+                        let now = Instant::now();
+                        let scan = this.scan.as_mut().unwrap();
+                        scan.ui_shot_cursor(now, action);
+                        this.redteam_running = scan.running();
+                        this.refresh_scan_agents();
+                        let tab = this.scan_agents[0].tab;
+                        let button = ActionMark {
+                            tab,
+                            kind: MarkKind::Click,
+                            point: RefPoint {
+                                x: 302., y: 229., left: 236., top: 210., width: 132., height: 38.,
+                            },
+                            label: "Load more".into(),
+                        };
+                        let field = ActionMark {
+                            tab,
+                            kind: MarkKind::Type,
+                            point: RefPoint {
+                                x: 200., y: 126., left: 32., top: 108., width: 336., height: 36.,
+                            },
+                            label: String::new(),
+                        };
+                        let (start, end) = if name == "type" { (button, field) } else { (field, button) };
+                        let at = now - Duration::from_millis(ms);
+                        let marks = &mut this.scan_marks;
+                        marks.clear();
+                        crate::shell::keep_marks(marks, vec![start], at - Duration::from_secs(2));
+                        crate::shell::keep_marks(marks, vec![end], at);
+                        cx.notify();
+                    });
+                    let _ = cx.update_window(shot_window, |_, window, _| window.refresh());
+                    settle(700).await;
+                    report_shot(&dir, &format!("scan-cursor-{name}.png"));
+                }
                 let _ = this.update(cx, |_, cx| cx.quit());
             })
             .detach();
@@ -2849,6 +2914,7 @@ impl Browser {
             scan_log_full: false,
             scan_log_agent: None,
             scan_marks: Vec::new(),
+            watch_areas: Rc::default(),
             chat_fold: ChatFold::Untouched,
             scan_agents: Vec::new(),
             scan_thumbs: Vec::new(),
@@ -3232,7 +3298,13 @@ impl Browser {
         let mut any_event = false;
         for event in self.engine.pump() {
             any_event = true;
+            if let EngineEvent::LoadStarted(id) | EngineEvent::Url(id, _) = &event
+                && let Some((&slot, _)) = self.scan_slot_ids.iter().find(|(_, tab)| *tab == id)
+            {
+                rever_tools_browser::action_marks::page_changed(&self.tool_context, slot);
+            }
             match event {
+                EngineEvent::LoadStarted(_) => {}
                 EngineEvent::FrameReady(tab) if tab == active => frame_ready = true,
                 EngineEvent::FrameReady(tab) => {
                     // Once a pump however many frames it built.

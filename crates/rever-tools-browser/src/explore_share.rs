@@ -128,6 +128,13 @@ impl ExploreShare {
             .is_some_and(|share| share.workers.contains(&tab))
     }
 
+    /// A snapshotter can outlive a scan. Its first reading in this scan is a baseline.
+    pub(crate) fn has_snapshot(&self, tab: Worker) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|share| share.seen.contains_key(&tab))
+    }
+
     /// The tab is one of the scan's. Nothing while stopped.
     pub fn add_worker(&self, tab: Worker) {
         if let Some(shared) = self.lock().as_mut() {

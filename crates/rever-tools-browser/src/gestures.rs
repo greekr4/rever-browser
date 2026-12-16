@@ -82,7 +82,7 @@ fn described(entry: &RefEntry) -> String {
 pub(crate) async fn click_ref_in(ctx: &ToolContext, tab: &Tab, r: &str) -> Result<String, String> {
     let snapshotter = snapshotter_for(ctx, Some(tab.index));
     let entry = entry_of(&snapshotter, r)?;
-    mark(ctx, tab, &snapshotter, r, MarkKind::Click, &entry, None).await;
+    mark(ctx, tab, &snapshotter, r, MarkKind::Click, &entry).await;
     snapshotter
         .act_on_ref(tab.browser.as_ref(), r, RefAction::Click)
         .await?;
@@ -100,16 +100,7 @@ pub(crate) async fn type_ref_in(
 ) -> Result<String, String> {
     let snapshotter = snapshotter_for(ctx, Some(tab.index));
     let entry = entry_of(&snapshotter, r)?;
-    mark(
-        ctx,
-        tab,
-        &snapshotter,
-        r,
-        MarkKind::Type,
-        &entry,
-        Some(text),
-    )
-    .await;
+    mark(ctx, tab, &snapshotter, r, MarkKind::Type, &entry).await;
     let browser = tab.browser.as_ref();
     snapshotter
         .act_on_ref(browser, r, RefAction::SetValue(text.to_owned()))
@@ -136,7 +127,6 @@ async fn mark(
     r: &str,
     kind: MarkKind,
     entry: &RefEntry,
-    typed: Option<&str>,
 ) {
     if !ctx
         .state::<crate::explore_share::ExploreShare>()
@@ -144,15 +134,17 @@ async fn mark(
     {
         return;
     }
-    let named = (!entry.name.is_empty()).then(|| described(entry));
     if let Ok(point) = snapshotter.point_for_ref(tab.browser.as_ref(), r).await {
         ctx.state::<ActionMarks>().push(ActionMark {
             tab: tab.index,
             kind,
             point,
-            label: described(entry),
-            typed: typed
-                .map(|typed| rever_core::secret_scan::typed_for_view(named.as_deref(), typed)),
+            // A field's name cannot tell us whether its value is safe to show.
+            label: if kind == MarkKind::Type {
+                crate::action_marks::TYPE_MASK.to_owned()
+            } else {
+                described(entry)
+            },
         });
     }
 }
