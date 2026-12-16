@@ -980,21 +980,21 @@ impl Browser {
             self.discoveries
                 .refresh(&snapshot, scan.activity.total - scan.activity.lines().len());
             for (line, arrival) in named {
+                let agent =
+                    super::discoveries::request_agent(arrival.tab_id, &self.scan_agents, |slot| {
+                        self.engine.webview_u64(*self.scan_slot_ids.get(&slot)?)
+                    });
                 if let Some(row) = snapshot
                     .iter()
                     .find(|row| row.request_id == arrival.request_id)
                 {
-                    let agent = self.scan_agents.iter().find_map(|agent| {
-                        let id = *self.scan_slot_ids.get(&agent.tab)?;
-                        (self.engine.webview_u64(id)? == row.tab_id?).then_some(agent.number)
-                    });
                     self.discoveries.add(line, &arrival.key, row, agent);
                 } else {
                     let row = rever_core::traffic::StoredRequest {
                         status: arrival.status,
                         ..Default::default()
                     };
-                    self.discoveries.add(line, &arrival.key, &row, None);
+                    self.discoveries.add(line, &arrival.key, &row, agent);
                 }
             }
         }
