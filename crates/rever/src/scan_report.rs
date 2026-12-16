@@ -3518,7 +3518,8 @@ pub(crate) mod tests {
             );
             // With the switch off one endpoint is counted, and it alone can be summarized.
             assert!(
-                html.contains("<b>0 / 1</b><span>Endpoints summarized</span>"),
+                html.contains("<b>1</b><span>Endpoints</span>")
+                    && !html.contains("Endpoints summarized"),
                 "{html}"
             );
             let left_out = hidden(framework_rows(&shelf, &saw, &hosts, ORIGIN, 100).len());
@@ -3589,7 +3590,8 @@ pub(crate) mod tests {
             assert!(block.contains("Seen in an earlier session."));
             // Counted nowhere: one endpoint, and it alone can be summarized.
             assert!(
-                html.contains("<b>0 / 1</b><span>Endpoints summarized</span>"),
+                html.contains("<b>1</b><span>Endpoints</span>")
+                    && !html.contains("Endpoints summarized"),
                 "{html}"
             );
             // The Markdown map and the export cannot switch: they leave them out.

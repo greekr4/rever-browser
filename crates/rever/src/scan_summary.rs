@@ -1480,7 +1480,7 @@ mod tests {
         let mut input = report(rows);
         apply(&mut input, &outcome);
         let html = rever_scan_report::render(&input);
-        assert!(html.contains("0 / 2</b><span>Endpoints summarized"));
+        assert!(!html.contains("Endpoints summarized"));
         assert!(html.contains("/api/cart") && html.contains("/api/me"));
         assert!(
             html.contains("No summaries. The summary step ended without one"),
@@ -1826,10 +1826,7 @@ mod tests {
         let mut input = report(rows.to_vec());
         apply(&mut input, &outcome);
         let html = rever_scan_report::render(&input);
-        assert!(
-            html.contains("0 / 2</b><span>Endpoints summarized"),
-            "{html}"
-        );
+        assert!(!html.contains("Endpoints summarized"), "{html}");
     }
 
     #[test]
