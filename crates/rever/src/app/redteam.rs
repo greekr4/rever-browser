@@ -1168,7 +1168,13 @@ impl Browser {
             scan.site_calls
                 .include_scan_map(&scan.capture.lock().unwrap().map.sorted());
             let seen = scan.api_seen();
-            let mut hosts = self.api_hosts(scan, cx);
+            let mut hosts = crate::scan_report::report_hosts(
+                self.api_shelf(scan, cx),
+                &seen,
+                &scan.site_calls,
+                scan.target(),
+                &captured,
+            );
             crate::scan_params::mark(&mut hosts, &captured, &seen);
             let mut input = crate::scan_report::api_report_input(
                 rever_scan_report::ReportMeta::default(),

@@ -147,12 +147,17 @@ pub(crate) fn command_for<'a>(
     methods
         .filter(|e| {
             let mut actual = path.split('/');
-            e.command.path.split('/').all(|t| {
+            e.command.path.split('/').enumerate().all(|(i, t)| {
                 actual.next().is_some_and(|p| {
                     t == p
                         || slot(t).is_some_and(|(_, suffix)| {
-                            p.strip_suffix(suffix)
-                                .is_some_and(|value| value == ":id" || looks_like_value(value))
+                            p.strip_suffix(suffix).is_some_and(|value| {
+                                value == ":id"
+                                    || looks_like_value(value)
+                                    || site.numbered_members.iter().any(|(name, at, member)| {
+                                        name == &e.command.name && *at == i && member == p
+                                    })
+                            })
                         })
                 })
             }) && actual.next().is_none()
@@ -244,6 +249,45 @@ pub(crate) struct ApiHosts {
     pub(crate) full: Vec<ApiHost>,
     /// Every other host, by name, with its endpoint count, the most first.
     pub(crate) others: Vec<(String, usize)>,
+}
+
+/// Complete only the report's copy of the shelf. The Client may not have
+/// refreshed at all before a call left the live capture.
+pub(crate) fn report_hosts(
+    mut shelf: Vec<ShelfSite>,
+    seen: &[ApiEndpoint],
+    calls: &SiteCalls,
+    target: &str,
+    captured: &[StoredRequest],
+) -> ApiHosts {
+    let samples: HashSet<_> = captured
+        .iter()
+        .filter(|r| {
+            rever_api_export::capture::is_api_call(r) && !hidden_endpoint(&r.method, &r.url)
+        })
+        .filter_map(rever_analysis::endpoints::endpoint_key)
+        .collect();
+    for ep in seen {
+        if !samples.contains(&ep.key)
+            || joined(&shelf, ep).is_some()
+            || (!same_site(target, &ep.origin) && !calls.carries_site_key(&ep.origin))
+        {
+            continue;
+        }
+        let site = match shelf.iter_mut().find(|s| s.base_url == ep.origin) {
+            Some(site) => site,
+            None => {
+                shelf.push(ShelfSite::new(&ep.origin, ep.last_seen));
+                shelf.last_mut().unwrap()
+            }
+        };
+        site.endpoints.push(ShelfEndpoint::report_only(
+            &ep.method,
+            &ep.path,
+            ep.last_seen,
+        ));
+    }
+    api_hosts(&shelf, seen, calls, target)
 }
 
 /// The hosts of an API scan of `target`, only those the pages of the target's site
@@ -740,6 +784,7 @@ fn page_calls(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
             title: site.title.clone(),
             base_url: site.base_url.clone(),
             updated_at: site.updated_at,
+            numbered_members: site.numbered_members.clone(),
             version: site.version,
             saved: Vec::new(),
         })
@@ -1883,6 +1928,7 @@ pub(crate) mod tests {
                 .map_or(base_url, |(_, host)| host)
                 .to_owned(),
             endpoints,
+            numbered_members: Default::default(),
             saved: Vec::new(),
             updated_at: 0,
         }

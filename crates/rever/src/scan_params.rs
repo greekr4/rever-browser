@@ -1487,11 +1487,7 @@ mod tests {
     fn scan_calls_outlive_six_hundred_files_and_are_read_once() {
         let mut live = TrafficStore::default();
         let scan = watch(&mut live);
-        let mut hosts = hosts(
-            (0..3)
-                .map(|n| structure("GET", &format!("/api/item{n}")))
-                .collect(),
-        );
+        let shelf = rever_cli_spec::shelf::Shelf::default();
 
         for n in 0..3 {
             live.upsert(live_call(n, &format!("/api/item{n}")), 100);
@@ -1502,14 +1498,35 @@ mod tests {
         assert!(live.get("0").is_none());
 
         let rows = freeze(&scan, &live);
-        mark(&mut hosts, &rows, &scan.api_seen());
+        let seen = scan.api_seen();
+        let mut hosts = crate::scan_report::report_hosts(
+            shelf.sites().to_vec(),
+            &seen,
+            &scan.site_calls,
+            BASE,
+            &rows,
+        );
+        mark(&mut hosts, &rows, &seen);
         let tables = endpoint_tables(&hosts, &rows, Lang::En);
         let map = markdown(&hosts, &tables, &vec![], Lang::En);
         for n in 0..3 {
             assert!(map.contains(&format!("field{n}")));
         }
-        let input =
-            crate::scan_report::api_report_input(Default::default(), BASE, &[], &hosts, None, 100);
+        let mut input = crate::scan_report::api_report_input(
+            Default::default(),
+            BASE,
+            &seen,
+            &hosts,
+            None,
+            100,
+        );
+        attach(&mut input.endpoints, &hosts, &tables);
+        let html = rever_scan_report::render(&input);
+        for n in 0..3 {
+            assert!(html.contains(&format!("field{n}")));
+        }
+        assert!(shelf.sites().is_empty());
+        assert_eq!(input.endpoints.len(), 3);
         assert!(input.endpoints.iter().all(|e| !e.earlier_session));
         assert_eq!(scan.api_seen().len(), 3);
     }
@@ -1678,6 +1695,76 @@ mod tests {
         for cut in [true, false] {
             assert!(run('q', cut) == run('z', cut));
         }
+    }
+
+    #[test]
+    fn scan_calls_use_only_compiler_confirmed_numbered_members() {
+        let mut live = TrafficStore::default();
+        let scan = watch(&mut live);
+        for (n, suffix) in ["", "/v4", "/v6", "/v8"].iter().enumerate() {
+            let mut row = live_call(n, &format!("/api/records{suffix}"));
+            row.response_body = None;
+            live.upsert(row, 100);
+        }
+        let rows = freeze(&scan, &live);
+        let mut shelf = rever_cli_spec::shelf::Shelf::default();
+        shelf.ingest(
+            &rows
+                .iter()
+                .map(rever_api_export::capture::captured_call)
+                .collect::<Vec<_>>(),
+            100,
+        );
+        let seen = scan.api_seen();
+        let mut hosts = crate::scan_report::report_hosts(
+            shelf.sites().to_vec(),
+            &seen,
+            &scan.site_calls,
+            BASE,
+            &rows,
+        );
+        mark(&mut hosts, &rows, &seen);
+        let site = &hosts.full[0].site;
+        assert!(command_for(site, "GET", "/api/records/v9").is_none());
+        assert!(
+            !serde_json::to_string(site)
+                .unwrap()
+                .contains("numberedMembers")
+        );
+        // A later scan may retain just one member. Use the compiler's
+        // decision even when its collection read is no longer available.
+        let one = rows.iter().find(|r| r.request_id == "1").unwrap();
+        let partial = crate::scan_report::report_hosts(
+            crate::scan_report::api_shelf(shelf.sites(), 100),
+            &seen,
+            &scan.site_calls,
+            BASE,
+            std::slice::from_ref(one),
+        );
+        assert!(
+            command_for(&partial.full[0].site, "GET", "/api/records/v4")
+                .is_some_and(|e| e.command.path == "/api/records/{id0}")
+        );
+        let groups = endpoint_calls(&hosts, &rows);
+        assert_eq!(
+            groups
+                .iter()
+                .find(|(_, e, _)| e.command.path == "/api/records/{id0}")
+                .unwrap()
+                .2
+                .len(),
+            3
+        );
+        let input = crate::scan_report::api_report_input(
+            Default::default(),
+            BASE,
+            &seen,
+            &hosts,
+            None,
+            100,
+        );
+        assert_eq!(input.endpoints.len(), 2);
+        assert!(input.endpoints.iter().all(|r| !r.earlier_session));
     }
 
     #[test]

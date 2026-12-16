@@ -67,6 +67,47 @@ pub struct ShelfEndpoint {
 }
 
 impl ShelfEndpoint {
+    /// A report-only row for an observed path with no compiled command. It
+    /// supplies the path flags but carries no captured fields or example.
+    pub fn report_only(method: &str, path: &str, last_seen: u64) -> Self {
+        let mut index = 0;
+        let path = path
+            .split('/')
+            .map(|part| {
+                if part != ":id" {
+                    return part.to_owned();
+                }
+                let slot = format!("{{id{index}}}");
+                index += 1;
+                slot
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        Self {
+            tag: tag_of(&path),
+            calls: 0,
+            last_seen,
+            last_status: 0,
+            shape: None,
+            command: CliCommand {
+                name: format!("{method} {path}"),
+                method: method.to_owned(),
+                params: path_params(&path),
+                path,
+                effect: CliEffect::Unknown,
+                desc: String::new(),
+                evidence_request_ids: Vec::new(),
+                fixed_headers: Record::default(),
+                headers: Record::default(),
+                session_headers: Vec::new(),
+                query: Record::default(),
+                body: None,
+                response_pointers: Vec::new(),
+                extract: None,
+            },
+        }
+    }
+
     /// The newest captured call of this endpoint, by its id in this session's capture.
     /// The capture may have dropped it since.
     pub fn example_request_id(&self) -> Option<&str> {
@@ -229,6 +270,10 @@ pub struct ShelfSite {
     /// `host[:port]`.
     pub title: String,
     pub endpoints: Vec<ShelfEndpoint>,
+    /// Session-only proof that a numbered segment belonged to a particular
+    /// command slot. No URLs or request bodies go into the saved site.
+    #[serde(skip)]
+    pub numbered_members: Vec<(String, usize, String)>,
     #[serde(default)]
     pub saved: Vec<SavedRequest>,
     /// Epoch milliseconds.
@@ -236,7 +281,7 @@ pub struct ShelfSite {
 }
 
 impl ShelfSite {
-    fn new(origin: &str, now: u64) -> Self {
+    pub fn new(origin: &str, now: u64) -> Self {
         Self {
             version: SHELF_VERSION,
             base_url: origin.to_owned(),
@@ -245,6 +290,7 @@ impl ShelfSite {
                 .map_or(origin, |(_, host)| host)
                 .to_owned(),
             endpoints: Vec::new(),
+            numbered_members: Default::default(),
             saved: Vec::new(),
             updated_at: now,
         }
@@ -282,7 +328,7 @@ impl ShelfSite {
     fn absorb(
         &mut self,
         mut command: CliCommand,
-        status: &HashMap<&str, u16>,
+        calls: &HashMap<&str, &CapturedCall>,
         shapes: &HashMap<String, String>,
         now: u64,
     ) {
@@ -294,11 +340,11 @@ impl ShelfSite {
             .cloned();
         let seen = u32::try_from(command.evidence_request_ids.len()).unwrap_or(u32::MAX);
         // Ids are only good for this session, so one is enough: the newest call.
-        let newest = command.evidence_request_ids.pop();
+        let evidence = std::mem::take(&mut command.evidence_request_ids);
+        let newest = evidence.last().cloned();
         let last_status = newest
             .as_deref()
-            .and_then(|id| status.get(id))
-            .copied()
+            .and_then(|id| calls.get(id)?.status)
             .filter(|status| *status != 0);
         command.evidence_request_ids = newest.into_iter().collect();
 
@@ -338,6 +384,41 @@ impl ShelfSite {
         endpoint.last_seen = now;
         endpoint.last_status = last_status.unwrap_or(endpoint.last_status);
         endpoint.describe();
+        // Only the compiler can put a v-number into a slot. Keep its decision
+        // before the shelf discards all but the newest evidence id.
+        let command = &endpoint.command;
+        if command.path.contains('{') {
+            for id in evidence {
+                let Some(call) = calls.get(id.as_str()).filter(|c| c.url.contains("/v")) else {
+                    continue;
+                };
+                let Ok(url) = Url::parse(&call.url) else {
+                    continue;
+                };
+                for (i, (slot, part)) in command
+                    .path
+                    .split('/')
+                    .zip(url.path().split('/'))
+                    .enumerate()
+                {
+                    if !slot.starts_with('{')
+                        || command.name.len() + part.len() > 256
+                        || !part
+                            .strip_prefix('v')
+                            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                    {
+                        continue;
+                    }
+                    let proof = (command.name.clone(), i, part.to_owned());
+                    if !self.numbered_members.contains(&proof) {
+                        if self.numbered_members.len() == MAX_ENDPOINTS {
+                            self.numbered_members.remove(0);
+                        }
+                        self.numbered_members.push(proof);
+                    }
+                }
+            }
+        }
     }
 
     /// Folds value siblings of one shape into one endpoint ([`fold_values`]): their
@@ -454,7 +535,9 @@ impl ShelfSite {
                 .enumerate()
                 .min_by_key(|(_, endpoint)| endpoint.last_seen)
                 .map_or(0, |(index, _)| index);
-            self.endpoints.remove(oldest);
+            let dropped = self.endpoints.remove(oldest);
+            self.numbered_members
+                .retain(|(name, ..)| *name != dropped.command.name);
         }
     }
 }
@@ -574,9 +657,9 @@ impl Shelf {
     /// Takes in captured calls the shelf has not seen. The caller passes each call once,
     /// and XHR and fetch calls only: every http(s) origin among them gets a site.
     pub fn ingest(&mut self, calls: &[CapturedCall], now: u64) -> ShelfChange {
-        let status: HashMap<&str, u16> = calls
+        let by_id: HashMap<&str, &CapturedCall> = calls
             .iter()
-            .filter_map(|call| Some((call.request_id.as_str(), call.status?)))
+            .map(|call| (call.request_id.as_str(), call))
             .collect();
         let mut origins: Vec<String> = Vec::new();
         for origin in calls.iter().filter_map(|call| http_origin(&call.url)) {
@@ -609,7 +692,7 @@ impl Shelf {
             };
             let site = &mut self.sites[index];
             for command in data.commands {
-                site.absorb(command, &status, &shapes, now);
+                site.absorb(command, &by_id, &shapes, now);
             }
             site.fold();
             site.trim();
