@@ -105,27 +105,30 @@ pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Ite
         .collect()
 }
 
-/// The log line that starts the step. It names how many endpoints are of this scan,
-/// the count its closing line gives, how many are of an earlier session and how many
-/// `reused` summaries an earlier scan left ([`crate::summary_store`]).
-pub(crate) fn start_line(items: &[Item], reused: usize) -> String {
-    if items.is_empty() && reused > 0 {
-        return format!("All {reused} summaries are reused from earlier scans");
-    }
-    let earlier = items.iter().filter(|item| item.earlier).count();
-    let now = items.len() - earlier;
-    let mut line = if earlier == 0 {
-        format!("Summarizing {now} endpoint(s) seen in this scan")
+/// Count before splitting the work by summary reuse.
+pub(crate) fn seen_now(items: &[Item]) -> usize {
+    items.iter().filter(|item| !item.earlier).count()
+}
+
+pub(crate) fn start_line(total: usize, now: usize, reused: usize) -> String {
+    let earlier = total - now;
+    let mut line = if reused == total && reused > 0 {
+        format!("All {reused} summaries are reused from earlier scans")
     } else {
-        format!(
-            "Summarizing {} endpoint(s). {now} were seen in this scan and {earlier} in an \
-             earlier session",
-            items.len()
-        )
+        let mut line = format!("Summarizing {} endpoint(s)", total - reused);
+        if reused > 0 {
+            line.push_str(&format!(
+                ". {reused} summaries are reused from earlier scans"
+            ));
+        }
+        line
     };
-    if reused > 0 {
+    if earlier == 0 && reused == 0 {
+        line.push_str(" seen in this scan");
+    } else {
+        let verb = if now == 1 { "was" } else { "were" };
         line.push_str(&format!(
-            ". {reused} summaries are reused from earlier scans"
+            ". {now} {verb} seen in this scan and {earlier} in an earlier session"
         ));
     }
     line
@@ -889,26 +892,24 @@ mod tests {
             row("POST", "/api/cart", false),
         ];
         assert_eq!(
-            start_line(&items(&rows, &[]), 0),
+            start_line(rows.len(), seen_now(&items(&rows, &[])), 0),
             "Summarizing 3 endpoint(s). 2 were seen in this scan and 1 in an earlier session"
         );
         assert_eq!(
-            start_line(&items(&rows[1..], &[]), 0),
+            start_line(2, seen_now(&items(&rows[1..], &[])), 0),
             "Summarizing 2 endpoint(s) seen in this scan"
         );
     }
 
     #[test]
     fn the_start_line_says_how_many_summaries_are_reused() {
-        let rows = [row("GET", "/api/cart", false)];
         assert_eq!(
-            start_line(&items(&rows, &[]), 348),
-            "Summarizing 1 endpoint(s) seen in this scan. 348 summaries are reused from \
-             earlier scans"
+            start_line(349, 11, 348),
+            "Summarizing 1 endpoint(s). 348 summaries are reused from earlier scans. 11 were seen in this scan and 338 in an earlier session"
         );
         assert_eq!(
-            start_line(&[], 2),
-            "All 2 summaries are reused from earlier scans"
+            start_line(2, 1, 2),
+            "All 2 summaries are reused from earlier scans. 1 was seen in this scan and 1 in an earlier session"
         );
     }
 

@@ -22,13 +22,6 @@ use super::{Browser, data_dir, now_ms, tool_registry};
 /// The tools a scan's workers may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
 type ToolAllow = std::sync::Mutex<Option<&'static [&'static str]>>;
 
-/// An API scan's report sections and the parameter tables of their endpoints.
-type ApiTables = (
-    crate::scan_report::ApiHosts,
-    crate::scan_params::Tables,
-    crate::scan_credentials::Credentials,
-);
-
 /// What an API scan holds while it runs and gives back when it ends.
 pub struct ScanHold {
     /// The scope the scan replaced.
@@ -417,7 +410,6 @@ impl Browser {
         self.scan_tab_ids.clear();
         self.scan_slot_ids.clear();
         self.ws_probed.clear();
-        self.scan_mcp = None;
         self.scan_export_notice = None;
         // The user's page, not the scan view of an earlier scan: its storage is copied.
         self.scan_start_tab =
@@ -549,24 +541,16 @@ impl Browser {
         .detach();
     }
 
-    /// The finished scan's HTML report: the endpoints it saw joined with the Client
-    /// shelf, and the findings of its site. No model call here: an API scan's
-    /// summaries were written before ([`Self::scan_summaries_ready`]).
-    fn scan_html(&self, scan: &crate::scan::ScanRun, cx: &Context<Self>) -> String {
-        rever_scan_report::render(&self.scan_report_input(scan, None, cx))
-    }
-
-    /// What [`Self::scan_html`] renders. An API scan's sections and parameter tables
-    /// are `built` when the caller has them already (the Markdown report read them).
+    /// The HTML report shares the API tables already built for Markdown.
     fn scan_report_input(
         &self,
         scan: &crate::scan::ScanRun,
-        built: Option<ApiTables>,
+        built: Option<crate::scan::ApiTables>,
         cx: &Context<Self>,
     ) -> rever_scan_report::ReportInput {
         use rever_scope::findings_scope::{filter_by_origin, resolve_export_scope};
         let target = scan.target();
-        if scan.purpose() == ScanPurpose::ApiScan {
+        if let Some((hosts, tables, credentials)) = built {
             let mut meta = crate::scan_report::report_meta(
                 target,
                 scan.intensity(),
@@ -577,13 +561,12 @@ impl Browser {
             );
             meta.intensity = "Read only".to_owned();
             let seen = scan.api_seen();
-            let (hosts, tables, credentials) = built.unwrap_or_else(|| self.api_tables(scan, cx));
             let mut input = crate::scan_report::api_report_input(
                 meta,
                 target,
                 &seen,
                 &hosts,
-                self.scan_mcp.clone(),
+                None,
                 scan.since_ms,
             );
             // The HTML holds the framework files behind its switch, whose label counts
@@ -699,14 +682,21 @@ impl Browser {
     /// Write the finished scan's HTML report next to the Markdown one and open it in a
     /// tab: a rever tab loads `file://` pages.
     pub fn open_report_html(&mut self, cx: &mut Context<Self>) {
-        let Some(scan) = self.scan.as_ref().filter(|scan| !scan.html.is_empty()) else {
+        let Some(scan) = self.scan.as_ref() else {
+            return;
+        };
+        let Some(input) = &scan.html_input else {
             return;
         };
         let prefix = match scan.purpose() {
             ScanPurpose::RedTeam => "redteam",
             ScanPurpose::ApiScan => "apiscan",
         };
-        match crate::shell::report::save_report_html(prefix, scan.target(), &scan.html) {
+        match crate::shell::report::save_report_html(
+            prefix,
+            scan.target(),
+            &rever_scan_report::render(input),
+        ) {
             Ok(path) => {
                 if let Ok(url) = Url::from_file_path(&path) {
                     self.open_tab_from_menu(url.as_str(), cx);
@@ -759,6 +749,7 @@ impl Browser {
         // The HTML report's map: what the pages called while the scan ran. The shelf
         // takes the calls in here too: the frame handler that feeds it stops while the
         // window is covered, and the capture's ring moves on.
+        let mut update_calls = false;
         if scan.running() && scan.purpose() == ScanPurpose::ApiScan {
             // What the site's pages called, read before the capture's ring moves on.
             scan.page_tabs.extend(
@@ -779,6 +770,8 @@ impl Browser {
                 });
                 let target = scan.target().to_owned();
                 let (since, tabs) = (scan.since_ms, scan.page_tabs.clone());
+                update_calls =
+                    scan.report_endpoints.is_none() && scan.kept.changed(&rows, since, &tabs);
                 scan.site_calls.read(rows, &target, since, &tabs);
             }
         }
@@ -808,6 +801,15 @@ impl Browser {
             self.stores
                 .client
                 .update(cx, |store, _| store.ingest(&traffic, now_ms()));
+            if update_calls {
+                let hosts = self.api_hosts(&scan, cx);
+                scan.kept.read(
+                    &hosts,
+                    &traffic.lock().unwrap(),
+                    scan.since_ms,
+                    &scan.page_tabs,
+                );
+            }
         }
         let scratch = data_dir().join("agent-scratch");
         let mcp = self
@@ -870,7 +872,7 @@ impl Browser {
             && self.scan_summaries_ready(&mut scan, cx)
         {
             // An API scan's sections and tables, read once for both reports.
-            let api = (scan.purpose() == ScanPurpose::ApiScan).then(|| self.api_tables(&scan, cx));
+            let api = scan.api_tables.take();
             let report = match &api {
                 None => rever_tools_redteam::findings::export_findings(
                     &self.tool_context,
@@ -898,7 +900,6 @@ impl Browser {
             actions.extend(scan.set_report(report));
             // Built at every scan end, findings or not: the owner reads this one.
             let input = self.scan_report_input(&scan, api, cx);
-            scan.html = rever_scan_report::render(&input);
             let summaries = input
                 .endpoints
                 .iter()
@@ -908,6 +909,7 @@ impl Browser {
                 .scan_summary
                 .outcome(scan.since_ms)
                 .map_or(0, |outcome| outcome.reused);
+            scan.html_input = Some(Box::new(input));
             scan.close_run_log(summaries, reused);
         }
         for action in actions {
@@ -987,13 +989,15 @@ impl Browser {
         // scan is back in place (open_report_window reads self.scan).
         let finished = was_running && !scan.running();
         if finished {
+            scan.kept = Default::default();
+            scan.api_tables = None;
             self.scan_start_tab = None;
             if self.chat_fold.leave(self.chat_collapsed, true) {
                 self.set_chat_folded(false);
             }
         }
         let finished_with_report = finished && !scan.report.is_empty();
-        let finished_with_html = finished && !scan.html.is_empty();
+        let finished_with_html = finished && scan.html_input.is_some();
         if !scan.running() {
             crate::agent::REDTEAM_SCAN.store(false, Ordering::Relaxed);
             self.release_scan_fence();
@@ -1155,35 +1159,47 @@ impl Browser {
         let since = scan.since_ms;
         if !self.scan_summary.started(since) {
             let seen = scan.api_seen();
-            let rows = crate::scan_report::api_report_input(
-                rever_scan_report::ReportMeta::default(),
-                scan.target(),
-                &seen,
-                &self.api_hosts(scan, cx),
-                None,
-                since,
-            )
-            .endpoints;
-            // Only the calls the response shapes are read from, copied out of the store.
-            let captured: Vec<rever_core::traffic::StoredRequest> = {
+            let mut hosts = self.api_hosts(scan, cx);
+            // Freeze the same calls for summaries, Markdown and HTML. Release
+            // the traffic lock before parsing bodies or looking up credentials.
+            let captured = {
                 let store = self
                     .stores
                     .traffic
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                rows.iter()
-                    .filter_map(|row| row.shelf.as_ref()?.example_request_id())
-                    .filter_map(|id| store.get(id).cloned())
-                    .collect()
+                scan.kept.read(&hosts, &store, since, &scan.page_tabs);
+                scan.kept.merged(&store, since, &scan.page_tabs)
             };
+            scan.kept.mark(&mut hosts, &captured);
+            scan.kept = Default::default();
+            let rows = crate::scan_report::api_report_input(
+                rever_scan_report::ReportMeta::default(),
+                scan.target(),
+                &seen,
+                &hosts,
+                None,
+                since,
+            )
+            .endpoints;
             let items = crate::scan_summary::items(&rows, &captured);
+            let now = crate::scan_summary::seen_now(&items);
+            let total = items.len();
+            scan.report_endpoints = Some(now);
+            let credentials = crate::scan_credentials::credentials(
+                &hosts,
+                &captured.iter().collect::<Vec<_>>(),
+                scan.target(),
+            );
+            let tables = crate::scan_params::endpoint_tables(&hosts, &captured, self.lang);
+            scan.api_tables = Some((hosts, tables, credentials));
             // The rows are the report's, scoped by its hosts: a summary of a host out
             // of this scan's scope is neither read nor written.
             self.scan_summary.lang = self.lang;
             self.scan_summary.store = Some(crate::summary_store::Store::new(&data_dir()));
             let (items, reused) = self.scan_summary.reuse(items);
             if (!items.is_empty() || !reused.is_empty()) && !self.scan_summary.stopped(since) {
-                scan.note(crate::scan_summary::start_line(&items, reused.len()));
+                scan.note(crate::scan_summary::start_line(total, now, reused.len()));
             }
             // The scan's own model, through the same CLI its workers ran on, in a
             // session without tools: the endpoint lines are the site's text.
@@ -1274,70 +1290,6 @@ impl Browser {
             hosts,
             scan.target(),
             scan.since_ms,
-        )
-    }
-
-    /// The sections of the API scan `scan` and their parameter tables.
-    fn api_tables(&self, scan: &crate::scan::ScanRun, cx: &Context<Self>) -> ApiTables {
-        let hosts = self.api_hosts(scan, cx);
-        let (tables, credentials) = self.api_param_tables(scan, &hosts);
-        (hosts, tables, credentials)
-    }
-
-    /// The parameter tables of the endpoints of `hosts` and the credentials their calls
-    /// sent, read from the capture: only the calls made in the scan's own tabs after it
-    /// started ([`crate::scan_params::scan_row`]). The rows the tables read are copied
-    /// out first, so the network tap does not wait on the traffic lock while they are
-    /// built. The credentials are traced in place under the lock: no body is copied,
-    /// and the search is bounded ([`crate::scan_credentials::TOTAL_SEARCHED`]).
-    fn api_param_tables(
-        &self,
-        scan: &crate::scan::ScanRun,
-        hosts: &crate::scan_report::ApiHosts,
-    ) -> (
-        crate::scan_params::Tables,
-        crate::scan_credentials::Credentials,
-    ) {
-        let (captured, credentials): (Vec<rever_core::traffic::StoredRequest>, _) = {
-            let store = self
-                .stores
-                .traffic
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let rows = hosts
-                .full
-                .iter()
-                .filter_map(|host| url::Url::parse(&host.site.base_url).ok())
-                .filter_map(|url| url.host_str().map(str::to_owned))
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .flat_map(|host| {
-                    store.list(&ListFilter {
-                        host: Some(host),
-                        limit: Some(500),
-                        ..ListFilter::default()
-                    })
-                })
-                .filter(|row| crate::scan_params::scan_row(row, scan.since_ms, &scan.page_tabs));
-            let captured = crate::scan_params::rows_read(hosts, rows)
-                .into_iter()
-                .cloned()
-                .collect();
-            let scan_rows: Vec<&rever_core::traffic::StoredRequest> = store
-                .list(&ListFilter {
-                    limit: Some(rever_core::traffic::MAX_ENTRIES),
-                    ..ListFilter::default()
-                })
-                .into_iter()
-                .filter(|row| crate::scan_params::scan_row(row, scan.since_ms, &scan.page_tabs))
-                .collect();
-            let credentials =
-                crate::scan_credentials::credentials(hosts, &scan_rows, scan.target());
-            (captured, credentials)
-        };
-        (
-            crate::scan_params::endpoint_tables(hosts, &captured, self.lang),
-            credentials,
         )
     }
 
@@ -1530,14 +1482,12 @@ impl Browser {
             None => saved,
         });
         // The report shows the attach commands once there are folders they point at.
-        self.scan_mcp = Some(rever_scan_report::McpInfo {
-            tools,
-            attach: attach.join("\n"),
-            writes: false,
-        });
-        if let Some(mut scan) = self.scan.take() {
-            scan.html = self.scan_html(&scan, cx);
-            self.scan = Some(scan);
+        if let Some(input) = self.scan.as_mut().and_then(|scan| scan.html_input.as_mut()) {
+            input.mcp = Some(rever_scan_report::McpInfo {
+                tools,
+                attach: attach.join("\n"),
+                writes: false,
+            });
         }
         cx.notify();
     }

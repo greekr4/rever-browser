@@ -933,6 +933,13 @@ impl StartReads {
     }
 }
 
+/// An API scan's report sections and the parameter tables of their endpoints.
+pub(crate) type ApiTables = (
+    crate::scan_report::ApiHosts,
+    crate::scan_params::Tables,
+    crate::scan_credentials::Credentials,
+);
+
 pub struct ScanRun {
     purpose: ScanPurpose,
     target: String,
@@ -982,8 +989,11 @@ pub struct ScanRun {
     /// next pump to hand them to the app for persistence.
     pending_machine_findings: Vec<MachineFinding>,
     pub report: String,
-    /// The HTML report the app builds with the Markdown one; empty until then.
-    pub html: String,
+    /// Final report data, so adding the MCP instructions never rereads the capture.
+    pub html_input: Option<Box<rever_scan_report::ReportInput>>,
+    pub kept: crate::scan_params::KeptCalls,
+    pub report_endpoints: Option<usize>,
+    pub api_tables: Option<ApiTables>,
     /// The API endpoints the pages called while the scan ran. It outlives the
     /// capture's ring, so endpoints of the first pages stay in the HTML report.
     pub endpoints: rever_ui_apimap::api_map_panel::EndpointMap,
@@ -1142,7 +1152,10 @@ impl ScanRun {
             sweep_pending: false,
             pending_machine_findings: Vec::new(),
             report: String::new(),
-            html: String::new(),
+            html_input: None,
+            kept: Default::default(),
+            report_endpoints: None,
+            api_tables: None,
             // Every endpoint the scan saw stays until its report and export are written.
             endpoints: rever_ui_apimap::api_map_panel::EndpointMap::uncapped(),
             site_calls: crate::scan_report::SiteCalls::default(),
@@ -1286,6 +1299,9 @@ impl ScanRun {
 
     /// The API endpoints of the target's site the scan saw so far.
     pub fn site_endpoints(&self) -> usize {
+        if let Some(n) = self.report_endpoints {
+            return n;
+        }
         let site = rever_analysis::endpoints::site_of(&rever_core::address::normalize_address(
             &self.target,
         ));

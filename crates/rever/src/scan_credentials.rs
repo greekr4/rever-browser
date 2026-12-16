@@ -5,8 +5,8 @@
 //! value first: a response of an endpoint in the report, a page file, a host outside
 //! the report, or nowhere.
 //!
-//! Read in the report step from rows the capture already holds, in place: no request,
-//! no copy of a body, and each body searched up to [`BODY_SEARCHED`] bytes and all of
+//! Read from the scan's retained and live rows without making requests.
+//! Each body is searched up to [`BODY_SEARCHED`] bytes and all of
 //! them up to [`TOTAL_SEARCHED`]. Whether a value is printed is decided by [`shown`]
 //! alone. A value never goes anywhere but the report and its Markdown map.
 
@@ -960,6 +960,7 @@ mod tests {
         ApiHosts {
             full: vec![ApiHost {
                 site: site(API, endpoints),
+                observed: None,
                 why: Why::SameSite,
                 uncommanded: 0,
             }],
@@ -1317,6 +1318,55 @@ mod tests {
         assert_eq!(only(&found).value, "made-up<b>\"&'key");
         assert!(html.contains("<td>made-up&lt;b&gt;&quot;&amp;&#39;key</td>"));
         assert!(!html.contains("made-up<b>"));
+    }
+
+    #[test]
+    fn scan_calls_recover_credentials_only_for_the_report() {
+        let (mut hosts, rows) = login_fixture();
+        let mut kept = crate::scan_params::KeptCalls::default();
+        let mut live = rever_core::traffic::TrafficStore::default();
+        for row in rows {
+            live.upsert(
+                rever_core::traffic::RequestPatch {
+                    request_id: row.request_id,
+                    tab_id: row.tab_id,
+                    url: Some(row.url),
+                    method: Some(row.method),
+                    resource_type: Some(row.resource_type),
+                    status: row.status,
+                    completed_at: row.completed_at,
+                    mime_type: row.mime_type,
+                    request_headers: row.request_headers,
+                    response_body: row.response_body,
+                    ..Default::default()
+                },
+                row.started_at,
+            );
+        }
+        let tabs = HashSet::from([1]);
+        kept.read(&hosts, &live, 1, &tabs);
+        live.clear();
+        let rows = kept.merged(&live, 1, &tabs);
+        assert!(only(&trace(&hosts, &rows)).value == TOKEN);
+        kept.mark(&mut hosts, &rows);
+        let input =
+            crate::scan_report::api_report_input(Default::default(), TARGET, &[], &hosts, None, 1);
+        let prompt = crate::scan_summary::prompt(
+            &crate::scan_summary::items(&input.endpoints, &rows),
+            Lang::En,
+        );
+        assert!(prompt.contains("response:"));
+        let bundle = serde_json::to_string(&crate::scan_report::api_bundle(
+            &hosts.full[0].site,
+            &rows,
+            "rever test",
+            &Default::default(),
+        ))
+        .unwrap();
+        for text in [prompt, bundle] {
+            assert!(!text.contains(TOKEN));
+            assert!(!DIGESTS.iter().any(|digest| text.contains(digest)));
+        }
     }
 
     #[test]
@@ -1702,6 +1752,7 @@ mod tests {
                 "https://api.other-made-up.test",
                 vec![structure("GET", "/v2/items")],
             ),
+            observed: None,
             why: Why::CalledAsApi,
             uncommanded: 0,
         });

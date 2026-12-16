@@ -210,10 +210,21 @@ pub(crate) enum Why {
 pub(crate) struct ApiHost {
     pub(crate) site: ShelfSite,
     pub(crate) why: Why,
+    /// Commands observed in the scan's own tabs when building the two reports.
+    pub(crate) observed: Option<HashSet<String>>,
     /// Endpoints the scan saw on the host that have no shelf command, so no line in the
     /// map and no tool in the export: the shelf keeps the newest [`MAX_ENDPOINTS`] of a
     /// host, and a few templates do not join ([`joined`]).
     pub(crate) uncommanded: usize,
+}
+
+impl ApiHost {
+    fn earlier(&self, endpoint: &ShelfEndpoint, since: u64) -> bool {
+        self.observed.as_ref().map_or_else(
+            || earlier_session(endpoint, since),
+            |called| !called.contains(&endpoint.command.name),
+        )
+    }
 }
 
 /// The hosts an API scan's pages called.
@@ -253,6 +264,7 @@ pub(crate) fn api_hosts(
             }
             hosts.full.push(ApiHost {
                 site: (*site).clone(),
+                observed: None,
                 why: Why::SameSite,
                 uncommanded: seen.iter().filter(|ep| unjoined(site, ep)).count(),
             });
@@ -281,6 +293,7 @@ pub(crate) fn api_hosts(
                 .count();
             hosts.full.push(ApiHost {
                 site,
+                observed: None,
                 why: Why::CalledAsApi,
                 uncommanded,
             });
@@ -788,7 +801,7 @@ pub(crate) fn api_report_input(
                     statuses,
                     shelf: Some(e.clone()),
                     summary: None,
-                    earlier_session: earlier_session(e, since),
+                    earlier_session: host.earlier(e, since),
                     framework: false,
                     params: Vec::new(),
                 }
@@ -1267,10 +1280,8 @@ fn host_section(out: &mut String, host: &ApiHost, since: u64, summaries: &Summar
         };
         format!("```\n{}\n```\n", describe_cli(&data, None))
     };
-    let (now, earlier): (Vec<&ShelfEndpoint>, Vec<&ShelfEndpoint>) = site
-        .endpoints
-        .iter()
-        .partition(|e| !earlier_session(e, since));
+    let (now, earlier): (Vec<&ShelfEndpoint>, Vec<&ShelfEndpoint>) =
+        site.endpoints.iter().partition(|e| !host.earlier(e, since));
     let summary = |e: &ShelfEndpoint| {
         let summary = summaries.get(&crate::scan_summary::key(
             &site.title,
@@ -1877,6 +1888,7 @@ pub(crate) mod tests {
         ApiHosts {
             full: vec![ApiHost {
                 site,
+                observed: None,
                 why: Why::SameSite,
                 uncommanded: 0,
             }],
@@ -2083,6 +2095,7 @@ pub(crate) mod tests {
             ApiHosts {
                 full: vec![ApiHost {
                     site: site.clone(),
+                    observed: None,
                     why: Why::SameSite,
                     uncommanded: 0,
                 }],
@@ -2914,7 +2927,11 @@ pub(crate) mod tests {
             let input = api_report_input(ReportMeta::default(), LOCAL, &seen, &hosts, None, 100);
             let items = crate::scan_summary::items(&input.endpoints, &[]);
             assert_eq!(
-                crate::scan_summary::start_line(&items, 0),
+                crate::scan_summary::start_line(
+                    items.len(),
+                    crate::scan_summary::seen_now(&items),
+                    0
+                ),
                 "Summarizing 3 endpoint(s). 2 were seen in this scan and 1 in an earlier session"
             );
             let mut origins: Vec<&str> = input

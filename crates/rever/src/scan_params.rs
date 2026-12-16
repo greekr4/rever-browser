@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::secret_scan::is_sensitive_field;
-use rever_core::traffic::StoredRequest;
+use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
 use rever_scan_report::{EndpointRow, Table};
 use rever_ui_kit::i18n::Lang;
 use serde_json::Value;
@@ -140,32 +140,265 @@ pub(crate) fn scan_row(row: &StoredRequest, since: u64, tabs: &HashSet<u64>) -> 
     row.started_at >= since && row.tab_id.is_some_and(|tab| tabs.contains(&tab))
 }
 
-/// The rows of `captured` that [`endpoint_tables`] reads for `hosts`: the calls of
-/// each endpoint and one of its preflights. The app copies only these out of the
-/// capture, and not every body of the hosts.
-pub(crate) fn rows_read<'a>(
-    hosts: &ApiHosts,
-    captured: impl IntoIterator<Item = &'a StoredRequest>,
+/// Per-scan budget for retained rows. Charge for the row, its strings and header
+/// entries, not just bodies. Never copy a stack or a binary response.
+const KEEP_BYTES: usize = 8 * 1024 * 1024;
+const KEEP_BODY: usize = 128 * 1024;
+const KEEP_ROWS: usize = 1024;
+
+#[derive(Default)]
+pub(crate) struct KeptCalls {
+    rows: Vec<StoredRequest>,
+    // Endpoint identities only, including those whose rows did not fit.
+    seen: HashSet<u64>,
+    revision: u64,
+}
+
+fn endpoint_id(base: &str, endpoint: &ShelfEndpoint) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::hash::DefaultHasher::new();
+    (base, &endpoint.command.method, &endpoint.command.path).hash(&mut hash);
+    hash.finish()
+}
+
+fn scan_rows<'a>(
+    store: &'a TrafficStore,
+    since: u64,
+    tabs: &HashSet<u64>,
 ) -> Vec<&'a StoredRequest> {
-    let index = Index::new(captured);
-    let mut out: Vec<&StoredRequest> = Vec::new();
-    for host in &hosts.full {
-        for endpoint in &host.site.endpoints {
-            let command = &endpoint.command;
-            let base = &host.site.base_url;
-            let preflight = index.calls("OPTIONS", base, &command.path);
-            for row in index
-                .calls(&command.method, base, &command.path)
-                .into_iter()
-                .chain(preflight.into_iter().take(1))
+    store
+        .list(&ListFilter {
+            limit: Some(MAX_ENTRIES),
+            ..Default::default()
+        })
+        .into_iter()
+        .filter(|row| scan_row(row, since, tabs))
+        .collect()
+}
+
+impl KeptCalls {
+    /// The shelf may already have been updated by another frame. Notice new
+    /// requests and late answers independently, without hashing any values.
+    pub(crate) fn changed(
+        &mut self,
+        rows: &[&StoredRequest],
+        since: u64,
+        tabs: &HashSet<u64>,
+    ) -> bool {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::hash::DefaultHasher::new();
+        for row in rows {
+            if scan_row(row, since, tabs)
+                && !crate::scan_report::hidden_endpoint(&row.method, &row.url)
             {
-                if !out.iter().any(|known| std::ptr::eq(*known, row)) {
-                    out.push(row);
+                (
+                    &row.request_id,
+                    row.status,
+                    row.completed_at,
+                    row.request_post_data.as_ref().map(String::len),
+                    row.response_body.as_ref().map(String::len),
+                )
+                    .hash(&mut hash);
+            }
+        }
+        let revision = hash.finish();
+        std::mem::replace(&mut self.revision, revision) != revision
+    }
+
+    /// Re-match the retained rows too: a new sibling can fold several previous
+    /// endpoints into a single template.
+    pub(crate) fn read(
+        &mut self,
+        hosts: &ApiHosts,
+        store: &TrafficStore,
+        since: u64,
+        tabs: &HashSet<u64>,
+    ) {
+        let live = scan_rows(store, since, tabs);
+        let ids: HashSet<_> = live.iter().map(|r| r.request_id.as_str()).collect();
+        let old = self
+            .rows
+            .iter()
+            .filter(|r| !ids.contains(r.request_id.as_str()));
+        let calls = endpoint_calls(hosts, live.into_iter().chain(old));
+        // Bound the identity set by the current shelf, even as its sites change.
+        self.seen = calls
+            .iter()
+            .filter_map(|(at, ep, rows)| {
+                let id = endpoint_id(&hosts.full[*at].site.base_url, ep);
+                (!rows.is_empty() || self.seen.contains(&id)).then_some(id)
+            })
+            .collect();
+        let mut budget = KEEP_BYTES;
+        let mut copied = HashSet::new();
+        let mut next = Vec::new();
+        // Reserve metadata for the first call of every endpoint before spending
+        // space on repeat calls or bodies.
+        for i in 0..CALLS_READ {
+            for (_, _, rows) in &calls {
+                if next.len() == KEEP_ROWS {
+                    break;
+                }
+                if let Some(row) = rows.get(i)
+                    && copied.insert(row.request_id.as_str())
+                    && let Some(saved) = copy_metadata(row, &mut budget)
+                {
+                    next.push((saved, *row));
                 }
             }
         }
+        let previous: HashMap<_, _> = self
+            .rows
+            .iter()
+            .map(|r| (r.request_id.as_str(), r))
+            .collect();
+        for (saved, row) in &mut next {
+            let old = previous.get(row.request_id.as_str()).copied();
+            copy_bodies(saved, row, old, KEEP_BODY, &mut budget);
+        }
+        next.sort_by_key(|(_, row)| std::cmp::Reverse(row.started_at));
+        self.rows = next.into_iter().map(|(row, _)| row).collect();
     }
-    out
+
+    /// Freeze the report before summarizing. Move kept calls out and supplement
+    /// them with live calls, preflights and page files for credential attribution.
+    pub(crate) fn merged(
+        &mut self,
+        store: &TrafficStore,
+        since: u64,
+        tabs: &HashSet<u64>,
+    ) -> Vec<StoredRequest> {
+        use crate::scan_credentials::{BODY_SEARCHED, TOTAL_SEARCHED};
+        let mut budget = TOTAL_SEARCHED;
+        let mut rows = std::mem::take(&mut self.rows);
+        let live = scan_rows(store, since, tabs);
+        let mut remaining: HashMap<_, _> =
+            live.iter().map(|r| (r.request_id.as_str(), *r)).collect();
+        // Restore larger bodies for the report's endpoints before spending the
+        // temporary budget on other rows such as page files.
+        for saved in &mut rows {
+            if let Some(row) = remaining.remove(saved.request_id.as_str()) {
+                copy_bodies(saved, row, None, BODY_SEARCHED, &mut budget);
+            }
+        }
+        for row in live {
+            if remaining.contains_key(row.request_id.as_str())
+                && let Some(mut copy) = copy_metadata(row, &mut budget)
+            {
+                copy_bodies(&mut copy, row, None, BODY_SEARCHED, &mut budget);
+                rows.push(copy);
+            }
+        }
+        rows.sort_by_key(|row| std::cmp::Reverse(row.started_at));
+        rows
+    }
+
+    pub(crate) fn mark(&self, hosts: &mut ApiHosts, rows: &[StoredRequest]) {
+        let index = Index::new(rows);
+        for host in &mut hosts.full {
+            let base = &host.site.base_url;
+            let mut observed = HashSet::new();
+            for ep in &mut host.site.endpoints {
+                let newest = index
+                    .all_calls(&ep.command.method, base, &ep.command.path)
+                    .next();
+                if self.seen.contains(&endpoint_id(base, ep)) || newest.is_some() {
+                    observed.insert(ep.command.name.clone());
+                }
+                // Only this report's copy of the command. A newer call in another
+                // tab must not displace the scan's response shape in the summary.
+                if let Some(row) = newest {
+                    ep.command.evidence_request_ids = vec![row.request_id.clone()];
+                }
+            }
+            host.observed = Some(observed);
+        }
+    }
+}
+
+fn copy_metadata(row: &StoredRequest, budget: &mut usize) -> Option<StoredRequest> {
+    let mut size = size_of::<StoredRequest>()
+        + row.url.len()
+        + row.request_id.len()
+        + row.method.len()
+        + row.resource_type.len()
+        + row.mime_type.as_ref().map_or(0, String::len);
+    for headers in [&row.request_headers, &row.response_headers]
+        .into_iter()
+        .flatten()
+    {
+        size += headers
+            .iter()
+            .map(|(k, v)| 128 + k.len() + v.len())
+            .sum::<usize>();
+    }
+    *budget = budget.checked_sub(size)?;
+    Some(StoredRequest {
+        request_id: row.request_id.clone(),
+        url: row.url.clone(),
+        method: row.method.clone(),
+        resource_type: row.resource_type.clone(),
+        started_at: row.started_at,
+        completed_at: row.completed_at,
+        tab_id: row.tab_id,
+        status: row.status,
+        mime_type: row.mime_type.clone(),
+        request_headers: row.request_headers.clone(),
+        response_headers: row.response_headers.clone(),
+        request_post_data_truncated: row.request_post_data_truncated,
+        response_body_truncated: row.response_body_truncated,
+        ..Default::default()
+    })
+}
+
+fn copy_bodies(
+    saved: &mut StoredRequest,
+    row: &StoredRequest,
+    old: Option<&StoredRequest>,
+    limit: usize,
+    budget: &mut usize,
+) {
+    let mut copy = |target: &mut Option<String>,
+                    cut: &mut Option<bool>,
+                    source: Option<(&String, Option<bool>)>| {
+        if let Some((text, truncated)) = source
+            && target.is_none()
+        {
+            if text.len() <= limit.min(*budget) {
+                *budget -= text.len();
+                *target = Some(text.clone());
+                *cut = truncated;
+            } else if limit == crate::scan_credentials::BODY_SEARCHED && *budget > 0 {
+                // The live credential search also reads prefixes of large page files.
+                let end = text.floor_char_boundary(limit.min(*budget));
+                *budget -= end;
+                *target = Some(text[..end].to_owned());
+                *cut = Some(true);
+            } else {
+                *cut = Some(true);
+            }
+        }
+    };
+    let mut sources = std::iter::once(row).chain(old);
+    copy(
+        &mut saved.request_post_data,
+        &mut saved.request_post_data_truncated,
+        sources
+            .clone()
+            .find_map(|r| Some((r.request_post_data.as_ref()?, r.request_post_data_truncated))),
+    );
+    copy(
+        &mut saved.response_body,
+        &mut saved.response_body_truncated,
+        sources.find_map(|r| {
+            Some((
+                r.response_body
+                    .as_ref()
+                    .filter(|_| r.response_body_base64 != Some(true))?,
+                r.response_body_truncated,
+            ))
+        }),
+    );
 }
 
 /// The calls of each endpoint of the hosts of `hosts` with a section in `captured`
@@ -219,6 +452,11 @@ impl<'a> Index<'a> {
     fn new(captured: impl IntoIterator<Item = &'a StoredRequest>) -> Self {
         let mut rows = Rows::new();
         for row in captured {
+            // A framework file can fit a broad path slot. Keep it available as
+            // a credential source, but never count it as an endpoint call.
+            if rever_core::traffic::is_framework_path(&row.url) {
+                continue;
+            }
             let Ok(url) = url::Url::parse(&row.url) else {
                 continue;
             };
@@ -327,6 +565,7 @@ pub(crate) fn params(endpoint: &ShelfEndpoint, calls: &[&StoredRequest]) -> Para
             .as_deref()
             .filter(|body| !body.is_empty())
         {
+            None if call.request_post_data_truncated == Some(true) => out.cut_bodies += 1,
             None => {}
             Some(body)
                 if body.len() > BODY_MAX || call.request_post_data_truncated == Some(true) =>
@@ -725,7 +964,7 @@ pub(crate) fn tables(params: &Params, lang: Lang) -> Vec<Table> {
         ..Table::default()
     };
     if params.calls == 0 {
-        return vec![note(t("apiScan.params.noCalls"))];
+        return vec![note(t("apiScan.params.notKept"))];
     }
     let mut out = Vec::new();
     let more = |shown: usize, all: usize| {
@@ -864,6 +1103,14 @@ pub(crate) fn endpoint_tables(hosts: &ApiHosts, captured: &[StoredRequest], lang
                 endpoint.command.path.clone(),
             );
             let mut found = tables(&params(endpoint, &calls), lang);
+            if calls.is_empty()
+                && host
+                    .observed
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(&command.name))
+            {
+                found[0].caption = lang.t("apiScan.params.notCalled").to_owned();
+            }
             if preflight && !endpoint.command.method.eq_ignore_ascii_case("OPTIONS") {
                 found.insert(
                     0,
@@ -1086,10 +1333,208 @@ mod tests {
         ApiHosts {
             full: vec![ApiHost {
                 site: site(BASE, endpoints),
+                observed: None,
                 why: Why::SameSite,
                 uncommanded: 0,
             }],
             others: Vec::new(),
+        }
+    }
+
+    fn live_call(n: usize, path: &str) -> rever_core::traffic::RequestPatch {
+        rever_core::traffic::RequestPatch {
+            request_id: n.to_string(),
+            method: Some("GET".into()),
+            url: Some(format!("{BASE}{path}?page={n}")),
+            tab_id: Some(7),
+            resource_type: Some("Fetch".into()),
+            status: Some(200),
+            mime_type: Some("application/json".into()),
+            response_body: Some(format!(r#"{{"field{n}":true}}"#)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scan_calls_outlive_six_hundred_files_and_are_read_once() {
+        let mut live = TrafficStore::default();
+        let mut kept = KeptCalls::default();
+        let mut hosts = hosts(
+            (0..3)
+                .map(|n| structure("GET", &format!("/api/item{n}")))
+                .collect(),
+        );
+        let tabs = HashSet::from([7]);
+        for n in 0..3 {
+            live.upsert(live_call(n, &format!("/api/item{n}")), 100);
+        }
+        kept.read(&hosts, &live, 100, &tabs);
+        kept.read(&hosts, &live, 100, &tabs);
+        assert_eq!(kept.rows.len(), 3);
+        for n in 3..603 {
+            live.upsert(live_call(n, &format!("/_next/static/{n}.js")), 101);
+        }
+        assert!(live.get("0").is_none());
+        kept.read(&hosts, &live, 100, &tabs);
+        let rows = kept.merged(&live, 100, &tabs);
+        kept.mark(&mut hosts, &rows);
+        let tables = endpoint_tables(&hosts, &rows, Lang::En);
+        let map = markdown(&hosts, &tables, &vec![], Lang::En);
+        for n in 0..3 {
+            assert!(map.contains(&format!("field{n}")));
+        }
+        let input =
+            crate::scan_report::api_report_input(Default::default(), BASE, &[], &hosts, None, 100);
+        assert!(input.endpoints.iter().all(|e| !e.earlier_session));
+        assert_eq!(crate::scan::ScanRun::api_scan(BASE, 1).kept.rows.len(), 0);
+    }
+
+    #[test]
+    fn scan_calls_keep_only_the_newest_of_each_section_endpoint() {
+        let mut live = TrafficStore::default();
+        let mut kept = KeptCalls::default();
+        let hosts = hosts(vec![structure("GET", "/api/{id0}")]);
+        for n in 0..=CALLS_READ {
+            live.upsert(live_call(n, &format!("/api/{n}")), 100);
+        }
+        let mut outside = live_call(30, "/api/outside");
+        outside.tab_id = Some(8);
+        live.upsert(outside, 101);
+        live.upsert(live_call(31, "/api/before"), 99);
+        live.upsert(live_call(32, "/_next/static/file.js"), 101);
+        live.upsert(live_call(33, "/other"), 101);
+        kept.read(&hosts, &live, 100, &HashSet::from([7]));
+        assert_eq!(kept.rows.len(), CALLS_READ);
+        assert!(
+            kept.rows
+                .iter()
+                .all(|r| (1..=CALLS_READ).contains(&r.request_id.parse().unwrap()))
+        );
+    }
+
+    #[test]
+    fn scan_calls_merge_once_and_ignore_framework_files_even_under_a_slot() {
+        let mut live = TrafficStore::default();
+        let mut kept = KeptCalls::default();
+        let mut hosts = hosts(vec![structure("GET", "/{id0}/static/{id1}")]);
+        let tabs = HashSet::from([7]);
+        live.upsert(live_call(1, "/_next/static/file.js"), 101);
+        kept.read(&hosts, &live, 100, &tabs);
+        assert!(kept.rows.is_empty());
+        assert!(kept.seen.is_empty());
+        live.upsert(live_call(2, "/api/static/2"), 102);
+        assert!(kept.changed(&scan_rows(&live, 100, &tabs), 100, &tabs));
+        assert!(!kept.changed(&scan_rows(&live, 100, &tabs), 100, &tabs));
+        kept.read(&hosts, &live, 100, &tabs);
+        live.upsert(live_call(3, "/api/static/3"), 103);
+        let rows = kept.merged(&live, 100, &tabs);
+        kept.mark(&mut hosts, &rows);
+        let calls = endpoint_calls(&hosts, &rows);
+        assert_eq!(calls[0].2.len(), 2);
+        assert_eq!(calls[0].2[0].request_id, "3");
+        assert!(kept.rows.is_empty());
+    }
+
+    #[test]
+    fn scan_calls_share_the_byte_limit_and_preserve_each_endpoints_first_row() {
+        let mut live = TrafficStore::default();
+        let mut kept = KeptCalls::default();
+        let count = KEEP_BYTES / KEEP_BODY + 10;
+        let hosts = hosts(
+            (0..count)
+                .map(|n| {
+                    let path = format!("/api/group{n}");
+                    let mut row = live_call(n, &path);
+                    row.response_body = Some("a".repeat(KEEP_BODY));
+                    live.upsert(row, 101);
+                    structure("GET", &path)
+                })
+                .collect(),
+        );
+        kept.read(&hosts, &live, 100, &HashSet::from([7]));
+        assert_eq!(kept.rows.len(), count);
+        let bytes = kept
+            .rows
+            .iter()
+            .map(|r| r.response_body.as_ref().map_or(0, String::len))
+            .sum::<usize>();
+        assert!(bytes > KEEP_BYTES / 2 && bytes < KEEP_BYTES);
+    }
+
+    #[test]
+    fn scan_calls_keep_an_answer_that_the_live_body_budget_dropped() {
+        let mut live = TrafficStore::default();
+        let mut kept = KeptCalls::default();
+        let hosts = hosts(vec![structure("GET", "/api/a")]);
+        let tabs = HashSet::from([7]);
+        live.upsert(live_call(1, "/api/a"), 101);
+        kept.read(&hosts, &live, 100, &tabs);
+        live.clear();
+        let mut row = live_call(1, "/api/a");
+        row.response_body = None;
+        row.response_body_truncated = Some(true);
+        live.upsert(row, 101);
+        kept.read(&hosts, &live, 100, &tabs);
+        let rows = kept.merged(&live, 100, &tabs);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].response_body.is_some());
+    }
+
+    #[test]
+    fn scan_calls_respect_the_byte_budget_and_distinguish_a_missed_call() {
+        let mut live = TrafficStore::default();
+        let mut kept = KeptCalls::default();
+        let mut hosts = hosts(vec![
+            structure("GET", "/api/old"),
+            structure("GET", "/api/current"),
+        ]);
+        let mut row = live_call(0, "/api/current");
+        row.response_body = Some("x".repeat(KEEP_BODY + 1));
+        live.upsert(row, 101);
+        kept.read(&hosts, &live, 100, &HashSet::from([7]));
+        assert!(kept.rows[0].response_body.is_none());
+        assert!(kept.rows[0].response_body_truncated == Some(true));
+        let mut kept = KeptCalls::default();
+        live.clear();
+        let mut huge = live_call(2, "/api/current");
+        huge.request_headers = Some(
+            [("large".to_owned(), "x".repeat(KEEP_BYTES))]
+                .into_iter()
+                .collect(),
+        );
+        live.upsert(huge, 103);
+        kept.read(&hosts, &live, 100, &HashSet::from([7]));
+        assert!(kept.rows.is_empty());
+        live.clear();
+        kept.mark(&mut hosts, &[]);
+        for (lang, old, missed) in [
+            (
+                Lang::En,
+                "This scan did not call this endpoint.",
+                "This scan called this endpoint.",
+            ),
+            (
+                Lang::Ko,
+                "이번 스캔에서는 호출되지 않았습니다.",
+                "이번 스캔에서 호출됐지만",
+            ),
+        ] {
+            let tables = endpoint_tables(&hosts, &[], lang);
+            let map = markdown(&hosts, &tables, &vec![], lang);
+            let mut input = crate::scan_report::api_report_input(
+                Default::default(),
+                BASE,
+                &[],
+                &hosts,
+                None,
+                100,
+            );
+            assert!(input.endpoints[0].earlier_session && !input.endpoints[1].earlier_session);
+            attach(&mut input.endpoints, &hosts, &tables);
+            let html = rever_scan_report::render(&input);
+            for report in [html, map] {
+                assert!(report.contains(old) && report.contains(missed));
+            }
         }
     }
 
@@ -1832,13 +2277,11 @@ mod tests {
         calls.read(&captured, LOCAL, 100, &tabs);
         let hosts = api_hosts(&api_shelf(&shelf, 100), &[], &calls, LOCAL);
         // What the app hands the tables: the scan's own calls only.
-        let rows: Vec<StoredRequest> = rows_read(
-            &hosts,
-            captured.iter().filter(|row| scan_row(row, 100, &tabs)),
-        )
-        .into_iter()
-        .cloned()
-        .collect();
+        let rows: Vec<StoredRequest> = captured
+            .iter()
+            .filter(|row| scan_row(row, 100, &tabs))
+            .cloned()
+            .collect();
         assert_eq!(rows.len(), 1);
         let tables = endpoint_tables(&hosts, &rows, Lang::En);
         let markdown = markdown(&hosts, &tables, &Vec::new(), Lang::En);

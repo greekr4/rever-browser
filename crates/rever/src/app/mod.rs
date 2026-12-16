@@ -1595,9 +1595,6 @@ pub(crate) struct Browser {
     pub scan_sign_in: bool,
     /// What the last export of the API scan did, shown under its buttons.
     pub scan_export_notice: Option<String>,
-    /// The MCP export of the finished API scan, once it was written: its report
-    /// shows the attach command.
-    pub scan_mcp: Option<rever_scan_report::McpInfo>,
     /// The scan dialog's model chip.
     pub scan_model_picker: Entity<ModelPicker>,
     /// The running (or just-finished) scan orchestrator, when there is one.
@@ -2899,7 +2896,6 @@ impl Browser {
             scan_ask_focus: cx.focus_handle(),
             scan_sign_in: false,
             scan_export_notice: None,
-            scan_mcp: None,
             model_store,
             chat_agent,
             chat_model,

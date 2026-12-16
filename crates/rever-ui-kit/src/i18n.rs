@@ -237,14 +237,19 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "JSON 응답 없음",
     ),
     (
-        "apiScan.params.noCalls",
-        "No captured call of this endpoint is left to read.",
-        "이 엔드포인트의 캡처 호출이 남아 있지 않습니다.",
-    ),
-    (
         "apiScan.params.noInput",
         "The captured calls sent no input.",
         "캡처한 호출에 보낸 입력이 없습니다.",
+    ),
+    (
+        "apiScan.params.notCalled",
+        "This scan did not call this endpoint. It is listed from an earlier scan.",
+        "이번 스캔에서는 호출되지 않았습니다. 이전 스캔에서 본 엔드포인트입니다.",
+    ),
+    (
+        "apiScan.params.notKept",
+        "This scan called this endpoint. No calls were retained.",
+        "이번 스캔에서 호출됐지만 호출 내용을 보관하지 못했습니다.",
     ),
     (
         "apiScan.params.notRead",
