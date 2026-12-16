@@ -16,7 +16,7 @@ use gpui::{
     deferred, div, linear_color_stop, linear_gradient, point, prelude::*, px, quad, relative, rgb,
     rgba, size,
 };
-use rever_analysis::endpoints::{EndpointSummary, site_of, summarize_endpoints};
+use rever_analysis::endpoints::{API_TYPES, endpoint_parts, site_of};
 use rever_cli_spec::cli_spec::{answer_shape, fold_values};
 use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
 use rever_ui_kit::i18n::Lang;
@@ -292,53 +292,66 @@ impl EndpointMap {
         let mut arrivals = Vec::new();
         // Oldest first: the order the requests arrived in.
         for request in live.into_iter().rev() {
-            if !self.counted.contains_key(&request.request_id) {
-                // None for anything but an XHR/Fetch request with a readable URL.
-                let Some(summary) = summarize_endpoints(std::iter::once(request)).pop() else {
-                    continue;
-                };
-                let key = self.count(request, summary);
-                arrivals.push(Arrival {
-                    key: key.clone(),
-                    status: request.status,
-                });
-                if self.folding && request.method.eq_ignore_ascii_case("GET") {
-                    self.pending.push(request.request_id.clone());
-                }
-                let counted = Counted { key, status: None };
-                self.counted.insert(request.request_id.clone(), counted);
-            }
-            let Some(counted) = self.counted.get_mut(&request.request_id) else {
-                continue;
-            };
-            // The store's `response` event: seen once per status the request reports.
-            if counted.status == request.status {
-                continue;
-            }
-            let before = std::mem::replace(&mut counted.status, request.status);
-            // The bucket may have been dropped since the request was counted.
-            let Some(bucket) = self.buckets.iter_mut().find(|ep| ep.key == counted.key) else {
-                continue;
-            };
-            // a request that reports another status moves its one call there
-            if let Some(old) = before {
-                for entry in bucket.status_counts.iter_mut().filter(|e| e.0 == old) {
-                    entry.1 = entry.1.saturating_sub(1);
-                }
-                bucket.status_counts.retain(|entry| entry.1 > 0);
-            }
-            let Some(status) = request.status else {
-                continue;
-            };
-            if !bucket.statuses.contains(&status) {
-                bucket.statuses.push(status);
-            }
-            match bucket.status_counts.iter_mut().find(|e| e.0 == status) {
-                Some(entry) => entry.1 += 1,
-                None => bucket.status_counts.push((status, 1)),
+            if API_TYPES.contains(&request.resource_type.as_str())
+                || self.counted.contains_key(&request.request_id)
+            {
+                self.observe(request, &mut arrivals);
             }
         }
         arrivals
+    }
+
+    /// The caller selects API requests. A scan can also record a
+    /// request at eviction when it was never visible during a UI update.
+    pub fn observe(&mut self, request: &StoredRequest, arrivals: &mut Vec<Arrival>) {
+        if !self.counted.contains_key(&request.request_id) {
+            let Some((origin, path)) = endpoint_parts(request) else {
+                return;
+            };
+            let key = self.count(request, origin, path);
+            arrivals.push(Arrival {
+                key: key.clone(),
+                status: request.status,
+            });
+            if self.folding && request.method.eq_ignore_ascii_case("GET") {
+                self.pending.push(request.request_id.clone());
+            }
+            let counted = Counted { key, status: None };
+            self.counted.insert(request.request_id.clone(), counted);
+        }
+        let Some(counted) = self.counted.get_mut(&request.request_id) else {
+            return;
+        };
+        // The store's `response` event: seen once per status the request reports.
+        if counted.status == request.status {
+            return;
+        }
+        let before = std::mem::replace(&mut counted.status, request.status);
+        // The bucket may have been dropped since the request was counted.
+        let Some(bucket) = self.buckets.iter_mut().find(|ep| ep.key == counted.key) else {
+            return;
+        };
+        // a request that reports another status moves its one call there
+        if let Some(old) = before {
+            for entry in bucket.status_counts.iter_mut().filter(|e| e.0 == old) {
+                entry.1 = entry.1.saturating_sub(1);
+            }
+            bucket.status_counts.retain(|entry| entry.1 > 0);
+        }
+        let Some(status) = request.status else {
+            return;
+        };
+        if !bucket.statuses.contains(&status) {
+            bucket.statuses.push(status);
+        }
+        match bucket.status_counts.iter_mut().find(|e| e.0 == status) {
+            Some(entry) => entry.1 += 1,
+            None => bucket.status_counts.push((status, 1)),
+        }
+    }
+
+    pub fn forget_request(&mut self, id: &str) {
+        self.counted.remove(id);
     }
 
     /// Start counting from now: the requests the capture holds already are never
@@ -360,8 +373,8 @@ impl EndpointMap {
     }
 
     /// Count `request` into its bucket and return the bucket's key.
-    fn count(&mut self, request: &StoredRequest, summary: EndpointSummary) -> String {
-        let key = format!("{} {}{}", summary.method, summary.origin, summary.path);
+    fn count(&mut self, request: &StoredRequest, origin: String, path: String) -> String {
+        let key = format!("{} {origin}{path}", request.method);
         match self.buckets.iter_mut().find(|ep| ep.key == key) {
             Some(hit) => {
                 hit.count += 1;
@@ -369,16 +382,16 @@ impl EndpointMap {
                 hit.last_seen = request.started_at;
             }
             None => {
-                let lower = summary.path.to_ascii_lowercase();
+                let lower = path.to_ascii_lowercase();
                 self.buckets.push(ApiEndpoint {
                     key: key.clone(),
                     // The summaries carry no host; `host_of` derives it from the origin,
                     // as the component does for endpoints captured before `host` existed.
                     host: String::new(),
                     auth: AUTH_HINTS.iter().any(|hint| lower.contains(hint)),
-                    origin: summary.origin,
-                    path: summary.path,
-                    method: summary.method,
+                    origin,
+                    path,
+                    method: request.method.clone(),
                     count: 1,
                     last_request_id: request.request_id.clone(),
                     last_seen: request.started_at,

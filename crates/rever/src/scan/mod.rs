@@ -938,6 +938,7 @@ pub(crate) type ApiTables = (
     crate::scan_report::ApiHosts,
     crate::scan_params::Tables,
     crate::scan_credentials::Credentials,
+    Box<rever_scan_report::ReportInput>,
 );
 
 pub struct ScanRun {
@@ -991,17 +992,14 @@ pub struct ScanRun {
     pub report: String,
     /// Final report data, so adding the MCP instructions never rereads the capture.
     pub html_input: Option<Box<rever_scan_report::ReportInput>>,
-    pub kept: crate::scan_params::KeptCalls,
     pub report_endpoints: Option<usize>,
     pub api_tables: Option<ApiTables>,
     /// The API endpoints the pages called while the scan ran. It outlives the
     /// capture's ring, so endpoints of the first pages stay in the HTML report.
-    pub endpoints: rever_ui_apimap::api_map_panel::EndpointMap,
+    pub capture: Arc<std::sync::Mutex<crate::scan_params::ScanCapture>>,
     /// What the pages of the target's site called, read while the scan ran: an API
     /// scan's report holds only these hosts, and never the user's other browsing.
     pub site_calls: crate::scan_report::SiteCalls,
-    /// The capture's ids of the scan's tabs, kept after the tabs close.
-    pub page_tabs: std::collections::HashSet<u64>,
     /// Epoch milliseconds the API scan started at: a page call recorded before it may
     /// be a Red Team sweep's (`scan_report::api_shelf`). 0 for a Red Team scan.
     pub since_ms: u64,
@@ -1153,13 +1151,11 @@ impl ScanRun {
             pending_machine_findings: Vec::new(),
             report: String::new(),
             html_input: None,
-            kept: Default::default(),
             report_endpoints: None,
             api_tables: None,
             // Every endpoint the scan saw stays until its report and export are written.
-            endpoints: rever_ui_apimap::api_map_panel::EndpointMap::uncapped(),
+            capture: Default::default(),
             site_calls: crate::scan_report::SiteCalls::default(),
-            page_tabs: std::collections::HashSet::new(),
             since_ms: 0,
             log: Vec::new(),
             activity: ActivityLog::default(),
@@ -1286,7 +1282,7 @@ impl ScanRun {
     /// ([`crate::scan_report::scope_seen`]) without sweeps and framework files.
     pub fn api_seen(&self) -> Vec<rever_ui_apimap::api_map_panel::ApiEndpoint> {
         crate::scan_report::scope_seen(
-            crate::scan_report::api_seen(self.endpoints.sorted(), self.since_ms),
+            crate::scan_report::api_seen(self.capture.lock().unwrap().map.sorted(), self.since_ms),
             &self.site_calls,
             &self.target,
         )
@@ -1294,7 +1290,11 @@ impl ScanRun {
 
     /// The scan's map as [`Self::api_seen`] scopes it, framework files included.
     pub fn api_seen_all(&self) -> Vec<rever_ui_apimap::api_map_panel::ApiEndpoint> {
-        crate::scan_report::scope_seen(self.endpoints.sorted(), &self.site_calls, &self.target)
+        crate::scan_report::scope_seen(
+            self.capture.lock().unwrap().map.sorted(),
+            &self.site_calls,
+            &self.target,
+        )
     }
 
     /// The API endpoints of the target's site the scan saw so far.
@@ -1305,10 +1305,11 @@ impl ScanRun {
         let site = rever_analysis::endpoints::site_of(&rever_core::address::normalize_address(
             &self.target,
         ));
-        let mut seen = self.endpoints.sorted();
-        if self.purpose == ScanPurpose::ApiScan {
-            seen = self.api_seen();
-        }
+        let seen = if self.purpose == ScanPurpose::ApiScan {
+            self.api_seen()
+        } else {
+            self.capture.lock().unwrap().map.sorted()
+        };
         seen.iter()
             .filter(|ep| site.is_some() && rever_analysis::endpoints::site_of(&ep.origin) == site)
             .count()
@@ -2939,7 +2940,15 @@ impl ScanRun {
                     self.fill_slots(captured);
                     actions.append(&mut self.explore_actions);
                 }
-                let calls = self.endpoints.sorted().iter().map(|ep| ep.count).sum();
+                let calls = self
+                    .capture
+                    .lock()
+                    .unwrap()
+                    .map
+                    .sorted()
+                    .iter()
+                    .map(|ep| ep.count)
+                    .sum();
                 if self.pool.is_empty()
                     && self.queue.is_empty()
                     && self.loading.is_empty()
@@ -3642,6 +3651,7 @@ impl ScanRun {
     /// The app wrote the report ([`ScanAction::ExportReport`]): the scan ends with
     /// it, well or badly. Either way its tabs are the app's to close.
     pub fn set_report(&mut self, report: Result<String, String>) -> Vec<ScanAction> {
+        self.capture.lock().unwrap().finish();
         match report {
             Ok(report) => {
                 self.report = if self.tools_unavailable {
@@ -8510,7 +8520,7 @@ mod api_scan_tests {
         #[test]
         fn a_scan_s_endpoint_map_has_no_cap() {
             let scan = ScanRun::api_scan(LAB, None);
-            assert!(scan.endpoints.is_uncapped());
+            assert!(scan.capture.lock().unwrap().map.is_uncapped());
         }
 
         #[test]

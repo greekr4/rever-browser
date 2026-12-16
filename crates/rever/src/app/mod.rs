@@ -3251,6 +3251,9 @@ impl Browser {
                     let (space, shown) = popup_place(opener.map(|tab| tab.space), self.space);
                     if space == SCAN_SPACE {
                         self.scan_tab_ids.push(id);
+                        if let (Some(scan), Some(key)) = (&self.scan, self.engine.webview_u64(id)) {
+                            scan.capture.lock().unwrap().tabs.insert(key);
+                        }
                     }
                     self.tabs
                         .push(Tab::new(id, space, String::new(), "".into()));
@@ -4714,6 +4717,9 @@ impl Browser {
                             if scan_tab {
                                 self.scan_tab_ids.push(id);
                                 if let Some(key) = self.engine.webview_u64(id) {
+                                    if let Some(scan)=&self.scan {
+                                        scan.capture.lock().unwrap().tabs.insert(key);
+                                    }
                                     rever_scope::fence::add_scan_tab(key);
                                 }
                             }

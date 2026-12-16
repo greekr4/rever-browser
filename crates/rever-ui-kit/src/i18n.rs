@@ -243,8 +243,8 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "apiScan.params.notCalled",
-        "This scan did not call this endpoint. It is listed from an earlier scan.",
-        "이번 스캔에서는 호출되지 않았습니다. 이전 스캔에서 본 엔드포인트입니다.",
+        "This scan did not call this endpoint. It is listed from an earlier session.",
+        "이번 스캔에서는 호출되지 않았습니다. 이전 세션에서 본 엔드포인트입니다.",
     ),
     (
         "apiScan.params.notKept",

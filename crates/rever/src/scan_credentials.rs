@@ -1353,7 +1353,9 @@ mod tests {
     #[test]
     fn scan_calls_recover_credentials_only_for_the_report() {
         let (mut hosts, rows) = login_fixture();
-        let mut kept = crate::scan_params::KeptCalls::default();
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::scan_params::ScanCapture::default(),
+        ));
         let mut live = rever_core::traffic::TrafficStore::default();
         for row in rows {
             live.upsert(
@@ -1374,11 +1376,12 @@ mod tests {
             );
         }
         let tabs = HashSet::from([1]);
-        kept.read(&hosts, &live, 1, &tabs);
+        capture.lock().unwrap().tabs = tabs.clone();
+        crate::scan_params::ScanCapture::attach(&capture, &mut live, 1);
         live.clear();
-        let rows = kept.merged(&live, 1, &tabs);
+        let rows = capture.lock().unwrap().finish().merged(&[], 1, &tabs);
         assert!(only(&trace(&hosts, &rows)).value == TOKEN);
-        kept.mark(&mut hosts, &rows);
+        crate::scan_params::mark(&mut hosts, &rows, &[]);
         let input =
             crate::scan_report::api_report_input(Default::default(), TARGET, &[], &hosts, None, 1);
         let prompt = crate::scan_summary::prompt(
