@@ -403,6 +403,21 @@ pub(crate) struct WatchAreas {
     picture: Cell<Bounds<Pixels>>,
     page: Cell<(f32, f32)>,
     dots: Cell<Bounds<Pixels>>,
+    pub(super) panel_top: Cell<Option<Pixels>>,
+}
+
+impl WatchAreas {
+    /// Only the paint mask shrinks. CSS coordinates still map to the whole picture.
+    fn clip(&self, mut bounds: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+        if let Some(top) = self.panel_top.get() {
+            bounds.size.height = bounds.size.height.min(top - bounds.top());
+        }
+        (bounds.size.width > px(0.) && bounds.size.height > px(0.)).then_some(bounds)
+    }
+
+    fn can_animate(&self, cursor: bool) -> bool {
+        (cursor && self.clip(self.picture.get()).is_some()) || self.clip(self.dots.get()).is_some()
+    }
 }
 
 /// Notifying a nested GPUI view also invalidates its ancestors. Keep the watch
@@ -434,11 +449,9 @@ impl Render for BrowserWindow {
                 let Some(scan) = browser.scan.as_ref() else {
                     return;
                 };
-                let area = browser.watch_areas.picture.get();
-                if area.size.width <= px(0.) || area.size.height <= px(0.) {
-                    return;
-                }
-                let page = browser.watch_areas.page.get();
+                let areas = &browser.watch_areas;
+                let area = areas.picture.get();
+                let page = areas.page.get();
                 let live = browser.watch_running(tab);
                 let thinking = live.then(|| scan.thinking(tab)).flatten();
                 let shot_time = scan.ui_shot_time;
@@ -447,26 +460,29 @@ impl Render for BrowserWindow {
                 let age = mark
                     .as_ref()
                     .map(|mark| now.saturating_duration_since(mark.at));
+                let dots = areas.dots.get();
                 if let Some(label) = thinking
                     && window.is_visible()
                     && window.is_window_active()
+                    && let Some(bounds) = areas.clip(dots)
                 {
-                    let dots = browser.watch_areas.dots.get();
-                    for i in 0..label.len().saturating_sub("thinking".len()) {
-                        let dot = point(
-                            dots.left() + px(3. + 7. * i as f32),
-                            dots.center().y + px(3.),
-                        );
-                        if dot.x + px(2.) <= dots.right() {
+                    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                        for i in 0..label.len().saturating_sub("thinking".len()) {
+                            let dot = point(
+                                dots.left() + px(3. + 7. * i as f32),
+                                dots.center().y + px(3.),
+                            );
                             window.paint_quad(gpui::fill(
                                 Bounds::new(dot, size(px(2.), px(2.))),
                                 rgb(CRT_FG),
                             ));
                         }
-                    }
+                    });
                 }
-                if let Some(mark) = mark {
-                    window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
+                if let Some(mark) = mark
+                    && let Some(bounds) = areas.clip(area)
+                {
+                    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                         paint_mark(window, cx, &mark, area, page, now, live);
                     });
                 } else if thinking.is_none() {
@@ -477,7 +493,9 @@ impl Render for BrowserWindow {
                     schedule_frame(age, tab, window, cx, move |cx| {
                         view.upgrade().is_some_and(|view| {
                             let browser = view.read(cx);
-                            browser.watch_exposed(cx) && browser.watch_running(tab)
+                            browser.watch_exposed(cx)
+                                && browser.watch_running(tab)
+                                && browser.watch_areas.can_animate(age.is_some())
                         })
                     });
                 }
@@ -1639,6 +1657,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_floating_panel_clips_the_picture_and_dots_without_rescaling_the_page() {
+        let areas = WatchAreas::default();
+        let picture = area(10., 100., 400., 200.);
+        let dots = area(40., 310., 24., 16.);
+        areas.picture.set(picture);
+        areas.dots.set(dots);
+        areas.panel_top.set(Some(px(318.)));
+        assert_eq!(areas.clip(dots), Some(area(40., 310., 24., 8.)));
+        assert_eq!(areas.clip(picture), Some(picture));
+        areas.panel_top.set(Some(px(200.)));
+        assert_eq!(areas.clip(picture), Some(area(10., 100., 400., 100.)));
+        assert_eq!(areas.clip(dots), None);
+        assert_eq!(areas.picture.get(), picture);
+        assert!(areas.can_animate(true));
+        assert!(!areas.can_animate(false));
+        areas.panel_top.set(Some(px(100.)));
+        assert_eq!(areas.clip(picture), None);
+        assert!(!areas.can_animate(true));
+        areas.panel_top.set(None);
+        assert_eq!(areas.clip(picture), Some(picture));
+        assert!(areas.can_animate(false));
+    }
+
     #[gpui::test]
     fn idle_wakes_recheck_activity_visibility_and_the_worker(cx: &mut gpui::TestAppContext) {
         use std::{cell::Cell, rc::Rc};
@@ -1651,6 +1693,7 @@ mod tests {
         }
         struct Watch {
             base: gpui::Entity<Base>,
+            areas: Rc<WatchAreas>,
             cursor: bool,
             shown: bool,
             live: Rc<Cell<bool>>,
@@ -1661,13 +1704,16 @@ mod tests {
                 let live = self.live.clone();
                 let paints = self.paints.clone();
                 let age = self.cursor.then_some(MARK_LIFE);
+                let areas = self.areas.clone();
                 watch_stack(self.base.clone()).when(self.shown, |view| {
                     view.child(
                         canvas(
                             |_, _, _| {},
                             move |_, _, window, cx| {
                                 paints.set(paints.get() + 1);
-                                schedule_frame(age, 1, window, cx, move |_| live.get());
+                                schedule_frame(age, 1, window, cx, move |_| {
+                                    live.get() && areas.can_animate(age.is_some())
+                                });
                             },
                         )
                         .absolute()
@@ -1679,7 +1725,11 @@ mod tests {
         let live = Rc::new(Cell::new(true));
         let paints = Rc::new(Cell::new(0));
         let renders = Rc::new(Cell::new(0));
+        let areas = Rc::new(WatchAreas::default());
+        areas.picture.set(area(10., 100., 400., 200.));
+        areas.dots.set(area(40., 310., 24., 16.));
         let (view, cx) = cx.add_window_view(|_, cx| Watch {
+            areas: areas.clone(),
             base: cx.new(|_| Base(renders.clone())),
             cursor: true,
             shown: true,
@@ -1703,6 +1753,16 @@ mod tests {
         view.update(cx, |view, cx| view.base.update(cx, |_, cx| cx.notify()));
         cx.run_until_parked();
         assert!(renders.get() > before);
+        areas.panel_top.set(Some(px(200.)));
+        assert_eq!(tick(cx), 1);
+        // Cover the rest between scheduling and the timer firing.
+        areas.panel_top.set(Some(px(100.)));
+        assert_eq!(tick(cx), 0);
+        view.update(cx, |_, cx| cx.notify());
+        assert_eq!(tick(cx), 0);
+        areas.panel_top.set(None);
+        view.update(cx, |_, cx| cx.notify());
+        assert_eq!(tick(cx), 1);
         live.set(false);
         assert_eq!(tick(cx), 0);
         live.set(true);

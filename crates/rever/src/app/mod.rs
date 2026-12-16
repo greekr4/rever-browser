@@ -2384,6 +2384,7 @@ impl Browser {
                     let now = Instant::now();
                     this.agent_busy = true;
                     this.turn_started = Some(now);
+                    let first = this.tabs.len();
                     for n in 1..=5usize {
                         let page = format!(
                             "data:text/html,<body style='margin:0;background:rgb({},{},160);\
@@ -2402,10 +2403,10 @@ impl Browser {
                         this.scan_slot_ids.insert(this.tabs.len() - 1, id);
                     }
                     // Slots are the tabs' places in the strip, as a scan's are.
-                    let first = this.tabs.len() - 5;
+                    let rows = [(0, 0), (0, 2), (0, 2), (0, 0), (0, 0)];
                     this.scan = Some(crate::scan::ScanRun::ui_shot_agents(
                         "https://shop.test/",
-                        &[(0, 0), (0, 2), (0, 2), (0, 0), (0, 0)],
+                        &rows[..this.tabs.len() - first],
                         first,
                     ));
                     this.scan_view_due = true;
@@ -2430,7 +2431,8 @@ impl Browser {
                 // Real controls on the watched page, at known CSS coordinates. Keep
                 // the earlier thumbnail samples on their original A1..A5 pages.
                 use rever_tools_browser::action_marks::{ActionMark, MarkKind, RefPoint};
-                let _ = this.update(cx, |this, _| {
+                let loaded = this.update(cx, |this, _| {
+                    let Some(id) = this.scan_view_tab() else { return false };
                     let page = "data:text/html,<!doctype html><style>
                         body{margin:32px;background:rgb(246,247,249);color:rgb(31,41,55);font:14px sans-serif}
                         input,button{position:absolute;box-sizing:border-box;border-radius:6px;font:14px sans-serif}
@@ -2439,8 +2441,14 @@ impl Browser {
                         p{position:absolute;top:207px;color:slategray}
                         </style><title>Catalog</title><h2>Product catalog</h2>
                         <input placeholder='Search products'><p>Showing 12 of 48</p><button>Load more</button>";
-                    this.engine.load(this.scan_view_tab().unwrap(), Url::parse(page).unwrap());
+                    this.engine.load(id, Url::parse(page).unwrap());
+                    true
                 });
+                if !matches!(loaded, Ok(true)) {
+                    eprintln!("[ui-shot] No worker page opened for the cursor previews");
+                    let _ = this.update(cx, |_, cx| cx.quit());
+                    return;
+                }
                 settle(1500).await;
                 for (ms, name, action) in [
                     (100, "travel", Some("clicking")),
