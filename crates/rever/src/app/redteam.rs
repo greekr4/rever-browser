@@ -56,6 +56,7 @@ impl TargetSource {
 pub(super) struct ScanTarget {
     pub(super) source: TargetSource,
     pub(super) page: Option<(TabId, String)>,
+    pending_page: Option<TabId>,
     pub(super) ask: Option<String>,
 }
 
@@ -66,6 +67,7 @@ impl ScanTarget {
             page: TargetSource::Page
                 .page(tab, false)
                 .map(|url| (tab.id, url.to_owned())),
+            pending_page: None,
             ask: None,
         }
     }
@@ -89,6 +91,27 @@ impl ScanTarget {
             .filter(|_| purpose == ScanPurpose::ApiScan)
     }
 
+    pub(super) fn edited(&mut self, text: &str) {
+        self.pending_page = None;
+        self.source.edited(text);
+        self.ask = None;
+    }
+
+    pub(super) fn open_from(
+        &mut self,
+        tab: &Tab,
+        running: bool,
+        field: &super::Entity<super::TextInput>,
+        cx: &mut App,
+    ) {
+        // An explicit request can replace a typed or launched target. A popup
+        // may still be blank until its first URL arrives behind setup.
+        if !running && tab.kind == TabKind::Web && tab.space != SCAN_SPACE {
+            self.pending_page = Some(tab.id);
+        }
+        self.sync(tab, tab.id, true, running, field, cx);
+    }
+
     pub(super) fn sync(
         &mut self,
         tab: &Tab,
@@ -99,10 +122,19 @@ impl ScanTarget {
         cx: &mut App,
     ) -> bool {
         // A redirect can finish after the user has already switched to setup.
-        if tab.id != active && self.page.as_ref().is_none_or(|(id, _)| *id != tab.id) {
+        let requested = self.pending_page == Some(tab.id);
+        if requested && !matches!(tab.url.as_str(), "" | "about:blank") {
+            self.pending_page = None;
+        } else if tab.id != active && self.page.as_ref().is_none_or(|(id, _)| *id != tab.id) {
             return false;
         }
         if TargetSource::Page.page(tab, false).is_some() {
+            if requested && !running {
+                self.source = TargetSource::Page;
+            }
+            if tab.id == active {
+                self.pending_page = None;
+            }
             self.page = Some((tab.id, tab.url.clone()));
         } else if tab.id != active {
             return false;
@@ -261,6 +293,7 @@ impl Browser {
             return Err("scan:launch without a url".to_owned());
         }
         self.scan_target.source = TargetSource::Launch;
+        self.scan_target.pending_page = None;
         self.scan_target.ask = None;
         self.views
             .redteam_target
@@ -276,7 +309,7 @@ impl Browser {
             self.scan_explore = explore;
         }
         self.redteam_pages = pages;
-        self.open_scan_tab(cx);
+        self.queue_scan_tab(cx);
         let phase = if autostart {
             if self.agent_busy {
                 return Err("an agent turn is already running — close it first".to_owned());
@@ -290,10 +323,19 @@ impl Browser {
         Ok(serde_json::json!({ "phase": phase }))
     }
 
-    /// The chip, command palette, Results and external launches share this route.
+    /// The chip and palette use the current page. Results comes from the watch tab.
     pub fn open_scan_tab(&mut self, cx: &mut Context<Self>) {
+        self.scan_target.open_from(
+            &self.tabs[self.active],
+            self.redteam_running,
+            &self.views.redteam_target,
+            cx,
+        );
+        self.queue_scan_tab(cx);
+    }
+
+    fn queue_scan_tab(&mut self, cx: &mut Context<Self>) {
         self.scan_view_due = Some(TabKind::for_scan(self.redteam_running));
-        self.follow_scan_target(cx);
         let _ = self.wake.unbounded_send(());
         cx.notify();
     }
@@ -327,13 +369,12 @@ impl Browser {
 
     pub(crate) fn scan_target_edited(&mut self, cx: &mut Context<Self>) {
         self.scan_target
-            .source
             .edited(self.views.redteam_target.read(cx).text());
-        self.scan_target.ask = None;
         cx.notify();
     }
 
     pub(super) fn clear_scan_setup(&mut self, cx: &mut Context<Self>) {
+        self.scan_target.pending_page = None;
         self.scan_target.source = TargetSource::Page;
         self.scan_target.ask = None;
         self.redteam_notice = None;
@@ -542,6 +583,7 @@ impl Browser {
 
     /// Show the new scan in the watch view and pump it once a second until it ends.
     fn run_scan(&mut self, cx: &mut Context<Self>) {
+        self.scan_target.pending_page = None;
         let model = match &self.redteam_model {
             Some((id, _)) => format!("{:?} {id}", self.redteam_agent),
             None => format!("{:?} default", self.redteam_agent),
