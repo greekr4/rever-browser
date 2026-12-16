@@ -3,20 +3,28 @@
 //! stays readable while the dialog is closed. Content is a snapshot: reports
 //! are final when they land.
 
+use crate::scan::{ScanPurpose, ScanRun};
 use gpui::{
     ClipboardItem, Context, FontWeight, Render, WeakEntity, Window, div, prelude::*, px, rgb,
 };
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 
-/// Write the report to `~/Downloads/redteam-<host>-<date>-<time>.md` and return the
-/// path (the Electron app "saved" via a browser download; this is the desktop
-/// equivalent). Shared by the report window and the Red Team dialog.
+/// The title key and Markdown filename prefix for the finished scan.
+pub(crate) fn report_identity(purpose: ScanPurpose) -> (&'static str, &'static str) {
+    match purpose {
+        ScanPurpose::ApiScan => ("scan.report.apiTitle", "api-scan"),
+        ScanPurpose::RedTeam => ("scan.report.title", "redteam"),
+    }
+}
+
 pub(crate) fn save_report_markdown(
+    purpose: ScanPurpose,
     target: &str,
     report: &str,
 ) -> std::io::Result<std::path::PathBuf> {
-    save_report("redteam", target, "md", report)
+    let (_, prefix) = report_identity(purpose);
+    save_report(prefix, target, "md", report)
 }
 
 /// A scan's HTML report, as `~/Downloads/<prefix>-<host>-<date>-<time>.html`.
@@ -95,6 +103,7 @@ fn write_new(
 }
 
 pub struct ReportWindow {
+    purpose: ScanPurpose,
     target: String,
     report: String,
     findings: u32,
@@ -109,31 +118,21 @@ pub struct ReportWindow {
 
 impl ReportWindow {
     pub fn new(
-        target: &str,
-        findings: u32,
-        fenced: bool,
-        report: &str,
+        scan: &ScanRun,
         lang: Lang,
         theme_mode: ThemeMode,
         browser: WeakEntity<crate::app::Browser>,
     ) -> Self {
         Self {
-            target: target.to_owned(),
-            report: report.to_owned(),
-            findings,
-            fenced,
+            purpose: scan.purpose(),
+            target: scan.target().to_owned(),
+            report: scan.report.clone(),
+            findings: scan.findings,
+            fenced: scan.fenced(),
             lang,
             theme_mode,
             browser,
         }
-    }
-
-    /// Refresh what an already-open window shows (a new scan finished).
-    pub fn set(&mut self, target: &str, findings: u32, fenced: bool, report: &str) {
-        self.target = target.to_owned();
-        self.findings = findings;
-        self.fenced = fenced;
-        self.report = report.to_owned();
     }
 }
 
@@ -200,7 +199,9 @@ impl Render for ReportWindow {
             .child(
                 btn("report-save", lang.t("scan.panel.save")).on_click(cx.listener(
                     |this, _: &gpui::ClickEvent, _, _| {
-                        if let Ok(path) = save_report_markdown(&this.target, &this.report) {
+                        if let Ok(path) =
+                            save_report_markdown(this.purpose, &this.target, &this.report)
+                        {
                             #[cfg(target_os = "macos")]
                             std::process::Command::new("open")
                                 .arg("-R")
@@ -273,6 +274,20 @@ impl Render for ReportWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_title_and_save_prefix_follow_the_finished_scan() {
+        use crate::scan::ScanPurpose::{ApiScan, RedTeam};
+
+        let identity = |purpose, lang: Lang| {
+            let (title, prefix) = report_identity(purpose);
+            (lang.t(title), prefix)
+        };
+        assert_eq!(identity(ApiScan, Lang::En), ("API Scan Report", "api-scan"));
+        assert_eq!(identity(ApiScan, Lang::Ko), ("API 스캔 보고서", "api-scan"));
+        assert_eq!(identity(RedTeam, Lang::En), ("Red Team Report", "redteam"));
+        assert_eq!(identity(RedTeam, Lang::Ko), ("레드팀 보고서", "redteam"));
+    }
 
     #[test]
     fn write_new_never_overwrites_an_earlier_report() {
