@@ -872,7 +872,6 @@ impl Browser {
             && !self.spaces_open
             && !self.scan_log_full
             && (!self.chat_expanded || self.chat_collapsed)
-            && !self.redteam_open
             && self.palette.is_none()
             && self.decoder.is_none()
             && self.scope_editor.is_none()
@@ -959,7 +958,7 @@ impl Browser {
             button
                 .border_color(rgb(CRT_EDGE))
                 .text_color(rgb(CRT_FG))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_redteam(cx)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_scan_tab(cx)))
                 .child("Results")
         };
         // The start: the target tab is read for pages before any agent starts.

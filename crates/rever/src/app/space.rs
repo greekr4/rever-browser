@@ -80,7 +80,7 @@ impl Browser {
         let shown = self.tabs.get(self.active).map(|tab| tab.id);
         for index in (0..self.tabs.len()).rev() {
             if self.tabs[index].space == space {
-                self.drop_tab(index, window);
+                self.drop_tab(index, window, cx);
             }
         }
         self.spaces.retain(|entry| entry.id != space);

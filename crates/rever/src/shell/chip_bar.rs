@@ -2,12 +2,13 @@
 //! Port of `src/renderer/src/components/FloatingChips.tsx`.
 
 use gpui::{
-    AnyElement, AnyView, ClickEvent, Context, DragMoveEvent, FontWeight, MouseButton,
-    MouseDownEvent, div, prelude::*, px,
+    AnyElement, AnyView, ClickEvent, Context, DragMoveEvent, FontWeight, Hsla, MouseButton,
+    MouseDownEvent, div, prelude::*, px, rgb,
 };
 use rever_ui_kit::theme::Theme;
 
 use super::icon;
+use super::redteam::{CRT_GREEN, CRT_PANEL, MONO};
 use crate::app::{Browser, PANEL_GROUPS, panel_title_key};
 use crate::shell::palette::tool_items;
 
@@ -257,27 +258,31 @@ impl Browser {
         // The visible "+" that surfaces the on-demand tools (Decoder, Scope, …).
         bar = bar.child(self.chip_more(theme, cx));
 
-        let hover = theme.chrome_hover;
+        let green = Hsla::from(rgb(CRT_GREEN));
+        let panel = Hsla::from(rgb(CRT_PANEL));
+        let hover = panel.blend(green.opacity(0.16));
         bar.child(div().flex_1()).child(
-            // Red Team opens a scan dialog rather than a bottom panel.
             div()
-                .id("redteam")
+                .id("scan")
                 .h(px(28.0))
                 .px(px(10.0))
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(5.0))
-                .rounded(px(6.0))
+                .gap(px(6.0))
+                .rounded(px(4.0))
                 .border_1()
-                .border_color(theme.border_2)
+                .border_color(panel.blend(green.opacity(0.32)))
+                .bg(panel.blend(green.opacity(0.07)))
+                .font_family(MONO)
+                .font_weight(FontWeight::BOLD)
                 .text_size(px(12.0))
-                .text_color(theme.status_error)
+                .text_color(green)
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_redteam(cx)))
-                .child(icon("redteam", 14.0, theme.status_error))
-                .child(self.lang.t("panel.redteam")),
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_scan_tab(cx)))
+                .child("❯ scan")
+                .child(div().flex_none().w(px(7.0)).h(px(13.0)).bg(green)),
         )
     }
 
@@ -462,12 +467,12 @@ fn chip_width_estimate(label: &str, count: usize) -> f32 {
 
 /// How many leading chips fit before the bar needs the overflow menu. All of them
 /// when they fit or the width is not known yet; otherwise as many as leave room for
-/// the "»" button, the always-visible "+" tools button, and the Red Team button.
+/// the "»" button, the always-visible "+" tools button, and the Scan button.
 fn head_fit(page_width: f32, widths: &[f32]) -> usize {
-    // 8px padding each side; the Red Team button, the "+" tools button, and the
+    // 8px padding each side; the Scan button, the "+" tools button, and the
     // "»" overflow button share the rest of the right end.
     const BAR_PADDING: f32 = 16.0;
-    const RED_TEAM: f32 = 130.0;
+    const SCAN_BUTTON: f32 = 90.0;
     const MORE_BUTTON: f32 = 72.0;
     const OVERFLOW_BUTTON: f32 = 32.0;
     // 2px gap plus slack for the group rules, counted against every chip.
@@ -477,10 +482,10 @@ fn head_fit(page_width: f32, widths: &[f32]) -> usize {
         return widths.len();
     }
     let total: f32 = widths.iter().map(|width| width + PER_CHIP).sum();
-    if total <= page_width - BAR_PADDING - RED_TEAM - MORE_BUTTON {
+    if total <= page_width - BAR_PADDING - SCAN_BUTTON - MORE_BUTTON {
         return widths.len();
     }
-    let room = page_width - BAR_PADDING - RED_TEAM - MORE_BUTTON - OVERFLOW_BUTTON;
+    let room = page_width - BAR_PADDING - SCAN_BUTTON - MORE_BUTTON - OVERFLOW_BUTTON;
     let mut used = 0.0;
     let mut fit = 0;
     for width in widths {
@@ -517,8 +522,8 @@ mod tests {
         let widths = vec![80.0; 11];
         let fit = head_fit(600.0, &widths);
         assert!(fit > 0 && fit < 11, "expected a partial fit, got {fit}");
-        // Every chip that fits, plus the "»", "+" and Red Team buttons, stays within the bar.
-        let used = fit as f32 * (80.0 + 15.0) + 16.0 + 130.0 + 72.0 + 32.0;
+        // Every chip that fits, plus the "»", "+" and Scan buttons, stays within the bar.
+        let used = fit as f32 * (80.0 + 15.0) + 16.0 + 90.0 + 72.0 + 32.0;
         assert!(
             used <= 600.0 + 95.0,
             "the fitted chips must not overflow the bar"

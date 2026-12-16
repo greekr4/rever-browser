@@ -35,8 +35,8 @@ pub(crate) enum PaletteAction {
     OpenCollaborator,
     /// Flip the Traffic panel's "in-scope only" filter.
     ToggleScopeFilter,
-    /// Open the Red Team scan dialog.
-    OpenRedteam,
+    /// Open the Scan tab.
+    OpenScan,
     /// Open the Client page over the page area.
     OpenClient,
 }
@@ -126,9 +126,9 @@ pub(crate) fn all_items(lang: Lang) -> Vec<PaletteItem> {
         keywords: "scope filter traffic in-scope",
     });
     items.push(PaletteItem {
-        action: PaletteAction::OpenRedteam,
-        label: lang.t("panel.redteam").to_owned(),
-        keywords: "red team scan attack",
+        action: PaletteAction::OpenScan,
+        label: "Scan".to_owned(),
+        keywords: "redteam red team api scan attack",
     });
     items
 }

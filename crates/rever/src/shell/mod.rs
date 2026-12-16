@@ -265,10 +265,7 @@ impl Render for Browser {
                 .text_color(theme.text)
                 .text_size(px(13.0))
                 .font_family(".SystemUIFont")
-                .child(self.spaces_overview(&theme, window, cx))
-                // The scan's dialog stays over the grid: its stats, log and
-                // report buttons are how the scan is watched and stopped.
-                .children(self.redteam_dialog(&theme, cx));
+                .child(self.spaces_overview(&theme, window, cx));
             return self.shortcut_handlers(root, cx);
         }
         // Opening and closing the bottom panel slides to the new height, as the chat does.
@@ -297,6 +294,7 @@ impl Render for Browser {
         let page = match self.tabs[self.active].kind {
             TabKind::Web => self.page(&theme, cx),
             TabKind::Client => self.client_page(&theme),
+            TabKind::ScanSetup => self.scan_setup_page(&theme, cx),
             TabKind::Scan => self.scan_page(cx),
         };
         let panel = shown_panel.map(|panel| self.panel(panel, &theme, cx).into_any_element());
@@ -442,8 +440,7 @@ impl Render for Browser {
                     // chat leaves itself out.
                     .when(!covers_page, |area| area.child(left))
                     .children(chat)
-                    .when(!covers_page, |area| area.child(handle))
-                    .children(self.redteam_dialog(&theme, cx)),
+                    .when(!covers_page, |area| area.child(handle)),
             )
             // Over everything: the agent's question whether a tool may run.
             .child(self.permission_prompt.clone())

@@ -728,9 +728,36 @@ pub(crate) enum TabKind {
     /// The Client shelf, drawn by the app. It has no page in the engine and no
     /// address, so the engine calls and the saved session pass it by.
     Client,
+    /// The setup and results page of the single Scan tab.
+    ScanSetup,
     /// The running or last scan, drawn by the app: the page of one of its agents and
     /// what the scan does. Its page tabs live in [`SCAN_SPACE`].
     Scan,
+}
+
+impl TabKind {
+    pub(crate) fn is_scan(self) -> bool {
+        matches!(self, Self::ScanSetup | Self::Scan)
+    }
+}
+
+/// Setup, watch and results keep the same reserved tab id and space.
+fn scan_tab(
+    tabs: &mut Vec<Tab>,
+    space: SpaceId,
+    kind: TabKind,
+    reserve: impl FnOnce() -> TabId,
+) -> usize {
+    debug_assert!(kind.is_scan());
+    let index = tabs
+        .iter()
+        .position(|tab| tab.kind.is_scan())
+        .unwrap_or_else(|| {
+            tabs.push(Tab::scan(reserve(), space));
+            tabs.len() - 1
+        });
+    tabs[index].kind = kind;
+    index
 }
 
 pub(crate) struct Tab {
@@ -780,11 +807,11 @@ impl Tab {
         }
     }
 
-    /// The scan view tab, titled after the scan. `id` is a reserved one with no page.
-    fn scan(id: TabId, space: SpaceId, title: &str) -> Self {
+    /// The Scan tab. `id` is a reserved one with no page.
+    fn scan(id: TabId, space: SpaceId) -> Self {
         Self {
             kind: TabKind::Scan,
-            ..Self::new(id, space, String::new(), title.to_owned().into())
+            ..Self::new(id, space, String::new(), "Scan".into())
         }
     }
 
@@ -1530,20 +1557,16 @@ pub(crate) struct Browser {
     pub panel_docked: bool,
     /// While the panel's top edge is dragged: (pointer y at start, height at start).
     pub panel_drag: Option<(f32, f32)>,
-    /// The Red Team scan dialog (a movable popup) is open.
-    pub redteam_open: bool,
+    /// The last HTTP(S) address actually shown, even when an internal tab is in front.
+    last_page_url: String,
     target_source: redteam::TargetSource,
     /// Chosen scan intensity: "readonly" | "probe" | "redteam".
     pub redteam_intensity: &'static str,
     /// Max same-site pages the scan opens.
     pub redteam_pages: Option<u32>,
-    /// Top-left of the dialog in window pixels.
-    pub redteam_pos: (f32, f32),
-    /// While the header is dragged: the (pointer - pos) offset held constant.
-    pub redteam_drag: Option<(f32, f32)>,
-    /// A scan turn is streaming into the dialog (not the chat panel).
+    /// A run is in progress on the Scan tab.
     pub redteam_running: bool,
-    /// The activity log section of the dialog is expanded.
+    /// The activity log section of the Scan tab is expanded.
     pub redteam_log_open: bool,
     /// The activity log's scroll position, kept at the newest line while running.
     pub redteam_log_scroll: gpui::ScrollHandle,
@@ -1553,8 +1576,8 @@ pub(crate) struct Browser {
     pub redteam_log_stick: bool,
     /// The scan report's own window, when one is open.
     pub redteam_report_win: Option<gpui::WindowHandle<crate::shell::report::ReportWindow>>,
-    /// A scan just started: show the scan view tab once a window is at hand.
-    pub scan_view_due: bool,
+    /// Show setup or watch on the next pump with a window.
+    scan_view_due: Option<TabKind>,
     /// The agent the scan view shows large, as the user picked it.
     pub scan_view_agent: Option<u32>,
     /// The scan view's activity log: its scroll, whether it follows the newest line,
@@ -1591,7 +1614,7 @@ pub(crate) struct Browser {
     pub redteam_cli_env: Vec<(&'static str, String)>,
     /// A one-line reason the last Start did not start (a locale key).
     pub redteam_notice: Option<&'static str>,
-    /// What the next scan is for: the dialog's Purpose row.
+    /// What the next scan is for: the setup page's Purpose row.
     pub redteam_purpose: crate::scan::ScanPurpose,
     /// What an API scan holds while it runs. Given back at its end.
     pub scan_fence: Option<crate::app::redteam::ScanHold>,
@@ -1601,16 +1624,16 @@ pub(crate) struct Browser {
     /// The next API scan explores its pages with model workers. Always on: only an
     /// agent's `explore: false` turns it off, for one scan.
     pub scan_explore: bool,
-    /// The public target the dialog asks about before its API scan starts, while
+    /// The public target the setup page asks about before its API scan starts, while
     /// the user has not answered.
     pub scan_public_ask: Option<String>,
-    /// Takes y, n and Enter while the dialog asks.
+    /// Takes y, n and Enter while the setup page asks.
     pub scan_ask_focus: FocusHandle,
     /// The API scan's export carries the user's sign-in (`secrets.json`).
     pub scan_sign_in: bool,
     /// What the last export of the API scan did, shown under its buttons.
     pub scan_export_notice: Option<String>,
-    /// The scan dialog's model chip.
+    /// The Scan tab's model chip.
     pub scan_model_picker: Entity<ModelPicker>,
     /// The running (or just-finished) scan orchestrator, when there is one.
     pub scan: Option<crate::scan::ScanRun>,
@@ -1626,10 +1649,6 @@ pub(crate) struct Browser {
     /// The tab the scan was told it has at each index, so a page an explore worker's
     /// tab takes next is loaded only while that tab is still at that index.
     pub scan_slot_ids: std::collections::HashMap<usize, TabId>,
-    /// Dialog width; the bottom-right corner drags it. The height follows the content.
-    pub redteam_w: f32,
-    /// While the corner is dragged: (pointer x, width) at start.
-    pub redteam_size_drag: Option<(f32, f32)>,
     /// The `<select>` whose option list is open over the page.
     pub select: Option<SelectElement>,
     /// An open `prompt()` dialog: the page can't type into the system prompt, so
@@ -1899,6 +1918,10 @@ impl Browser {
             tabs.push(tab);
         }
         let url = tabs[active].url.clone();
+        let last_page_url = redteam::TargetSource::Page
+            .page(&tabs[active], false)
+            .unwrap_or_default()
+            .to_owned();
         // The space shown is the one of the tab shown.
         let space = tabs[active].space;
 
@@ -1956,7 +1979,7 @@ impl Browser {
                     rever_scope::match_replace::set_rules(ui_shot_match_replace_rules());
                 });
                 for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
-                    // (a) The chip bar with the "+ 더보기" button.
+                    // (a) The chip bar with the terminal Scan button in both themes.
                     let _ = this.update(cx, |this, cx| {
                         this.theme_mode = mode;
                         this.spaces_open = false;
@@ -2348,43 +2371,63 @@ impl Browser {
                     this.spaces_open = false;
                     cx.notify();
                 });
-                // The Red Team dialog in its Green CRT skin (banner + config rows).
+                // Scan setup in the page area and a long typed target at both widths.
                 let _ = this.update(cx, |this, cx| {
                     this.theme_mode = ThemeMode::Dark;
                     this.rebuild_views(cx);
-                    this.open_redteam(cx);
+                    this.set_chat_folded(true);
+                    this.last_page_url = "https://shop.test/products".to_owned();
+                    this.open_scan_tab(cx);
                 });
-                settle(900).await;
-                report_shot(&dir, "redteam-crt.png");
-                // A report address long enough to reach the pages field at both widths.
-                let width = this.update(cx, |this, cx| {
-                    this.views.redteam_target.update(cx, |input, cx| {
-                        input.set_text("file:///Users/example/Downloads/apiscan-127.0.0.1-2026-12-16-113000.html", cx)
+                let size = cx.update_window(shot_window, |_, window, _| window.viewport_size()).ok();
+                for (suffix, width) in [("default", None), ("narrow", Some(420.0))] {
+                    if let Some(width) = width {
+                        let _ = cx.update_window(shot_window, |_, window, _| {
+                            window.resize(gpui::size(gpui::px(width), gpui::px(820.0)))
+                        });
+                        let _ = this.update(cx, |this, cx| {
+                            this.target_source = redteam::TargetSource::Page;
+                            this.open_scan_tab(cx);
+                        });
+                    }
+                    settle(1900).await;
+                    report_shot(&dir, &format!("scan-setup-{suffix}.png"));
+                    if width.is_none() {
+                        report_shot(&dir, "redteam-crt.png");
+                    }
+                    let _ = this.update(cx, |this, cx| {
+                        this.views.redteam_target.update(cx, |input, cx| {
+                            input.set_text("file:///Users/example/Downloads/apiscan-127.0.0.1-2026-12-16-113000.html", cx)
+                        });
+                        this.target_source = redteam::TargetSource::Typed;
                     });
-                    this.target_source = redteam::TargetSource::Typed;
-                    this.redteam_w
-                }).unwrap();
-                for (name, purpose) in [
-                    ("api", crate::scan::ScanPurpose::ApiScan),
-                    ("redteam", crate::scan::ScanPurpose::RedTeam),
-                ] {
-                    for (suffix, w) in [("default", width), ("narrow", 360.0)] {
+                    for (name, purpose) in [
+                        ("api", crate::scan::ScanPurpose::ApiScan),
+                        ("redteam", crate::scan::ScanPurpose::RedTeam),
+                    ] {
                         let _ = this.update(cx, |this, cx| {
                             this.set_scan_purpose(purpose, cx);
-                            this.redteam_w = w;
                             cx.notify();
                         });
                         settle(500).await;
                         report_shot(&dir, &format!("scan-target-{name}-{suffix}.png"));
                     }
                 }
-                let _ = this.update(cx, |this, _| this.redteam_w = width);
+                if let Some(size) = size {
+                    let _ = cx.update_window(shot_window, |_, window, _| window.resize(size));
+                }
                 // The HTML report: a scan over the seeded API traffic ends, and the
                 // end opens the report window and the HTML report tab by itself. Then
-                // the buttons in the dialog and the window, and the tab. Run with HOME
+                // the buttons in setup and the window, and the tab. Run with HOME
                 // set to a temp folder: the end writes into ~/Downloads.
                 let _ = this.update(cx, |this, cx| this.seed_ui_shot_scan(cx));
                 settle(2000).await;
+                let report_tab = this.update(cx, |this, cx| {
+                    let id = this.active_id();
+                    this.open_scan_tab(cx);
+                    id
+                }).ok();
+                settle(600).await;
                 report_shot(&dir, "report-html-dialog.png");
                 let title = this
                     .update(cx, |this, _| this.lang.t("scan.report.title").to_owned())
@@ -2394,9 +2437,10 @@ impl Browser {
                     Ok(()) => println!("[ui-shot] {}", path.display()),
                     Err(error) => eprintln!("[ui-shot] report-html-window.png: {error}"),
                 }
-                let _ = this.update(cx, |this, cx| {
-                    this.redteam_open = false;
-                    this.set_open_panel(None, cx);
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Some(index) = this.tabs.iter().position(|tab| Some(tab.id) == report_tab) {
+                        this.select_tab(index, window, cx);
+                    }
                 });
                 settle(5000).await;
                 report_shot(&dir, "report-html-tab.png");
@@ -2407,7 +2451,7 @@ impl Browser {
                         &[(7, 8), (2, 2), (1, 0), (100, 154), (12, 1)],
                         1,
                     ));
-                    this.scan_view_due = true;
+                    this.scan_view_due = Some(TabKind::Scan);
                     cx.notify();
                 });
                 settle(1500).await;
@@ -2443,7 +2487,7 @@ impl Browser {
                         &rows[..this.tabs.len() - first],
                         first,
                     ));
-                    this.scan_view_due = true;
+                    this.scan_view_due = Some(TabKind::Scan);
                     cx.notify();
                 });
                 settle(1500).await;
@@ -2457,7 +2501,7 @@ impl Browser {
                 });
                 settle(1000).await;
                 let _ = this.update(cx, |this, _| {
-                    this.scan_view_due = true;
+                    this.scan_view_due = Some(TabKind::Scan);
                     let _ = this.wake.unbounded_send(());
                 });
                 settle(1500).await;
@@ -2658,7 +2702,7 @@ impl Browser {
                 .unwrap_or(Look { theme_mode, lang })
             })
         };
-        // The Red Team dialog is a fixed dark CRT skin, so its model chip is drawn
+        // The Scan tab is a fixed dark CRT skin, so its model chip is drawn
         // dark whatever the app theme is; on a light theme it had read as faint
         // grey on the black panel.
         let scan_look: LookFn = {
@@ -2830,7 +2874,7 @@ impl Browser {
             }
         })
         .detach();
-        // The Red Team dialog's own model chip; the scan's CLI sessions run on it.
+        // The Scan tab's own model chip; the scan's CLI sessions run on it.
         let scan_model_picker = cx.new(|cx| {
             let this = this.clone();
             let host = Rc::new(PickerHost {
@@ -2972,19 +3016,17 @@ impl Browser {
             panel_height: 320.0,
             panel_docked,
             panel_drag: None,
-            redteam_open: false,
+            last_page_url,
             target_source: redteam::TargetSource::Page,
             // The panel always runs the full scan; there is no mode picker.
             redteam_intensity: "redteam",
             redteam_pages: crate::scan::default_pages(crate::scan::ScanPurpose::default()),
-            redteam_pos: (0.0, 0.0),
-            redteam_drag: None,
             redteam_running: false,
             redteam_log_open: true,
             redteam_log_scroll: gpui::ScrollHandle::new(),
             redteam_log_stick: true,
             redteam_report_win: None,
-            scan_view_due: false,
+            scan_view_due: None,
             scan_view_agent: None,
             scan_feed: new_scan_feed(),
             feed_start: Cell::new((0, None)),
@@ -3007,8 +3049,6 @@ impl Browser {
             scan_tab_ids: Vec::new(),
             scan_start_tab: None,
             scan_slot_ids: std::collections::HashMap::new(),
-            redteam_w: 720.0,
-            redteam_size_drag: None,
             select: None,
             prompt: None,
             context_menu: None,
@@ -3635,9 +3675,8 @@ impl Browser {
             // As below: a notify from here does not by itself schedule a frame.
             window.refresh();
         }
-        if self.scan_view_due {
-            self.scan_view_due = false;
-            self.show_scan_view(window, cx);
+        if let Some(kind) = self.scan_view_due.take() {
+            self.show_scan_tab(kind, window, cx);
             // As above: a notify from here does not by itself schedule a frame.
             window.refresh();
         }
@@ -3735,7 +3774,7 @@ impl Browser {
         };
         if self.tabs[self.active].kind == TabKind::Web {
             self.engine.load(self.active_id(), url);
-        } else if self.tabs[self.active].kind == TabKind::Scan {
+        } else if self.tabs[self.active].kind.is_scan() {
             // The scan view stays: the address opens in a tab of its own.
             self.open_tab_from_menu(url.as_str(), cx);
         } else {
@@ -3928,7 +3967,7 @@ impl Browser {
             // The only tab of its space: the space closes with it.
             return self.close_space(self.tabs[index].space, window, cx);
         };
-        self.drop_tab(index, window);
+        self.drop_tab(index, window, cx);
         // Closing the shown tab shows its neighbour in the space; closing another one
         // keeps the shown tab. Positions after `index` moved down by one.
         let keep = if index == self.active {
@@ -3953,7 +3992,7 @@ impl Browser {
             frame.release(window);
         }
         for index in scan_tabs_to_drop(&self.tabs, ids) {
-            self.drop_tab(index, window);
+            self.drop_tab(index, window, cx);
         }
         match self.tabs.iter().position(|tab| Some(tab.id) == shown) {
             Some(index) => self.active = index,
@@ -3966,8 +4005,15 @@ impl Browser {
     }
 
     /// Take the tab at `index` out of the list and end its page.
-    fn drop_tab(&mut self, index: usize, window: &mut Window) {
-        let tab = self.tabs.remove(index);
+    fn drop_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut tab = self.tabs.remove(index);
+        if tab.kind.is_scan() {
+            // Start can be followed by Close before the pump shows the watch page.
+            if self.scan_view_due.take() == Some(TabKind::Scan) {
+                tab.kind = TabKind::Scan;
+            }
+            self.clear_scan_setup(cx);
+        }
         drop_thumbs(&mut self.scan_thumbs, |id| id == tab.id);
         // Closing the Scan tab leaves its view: a panel it folded opens again now, not
         // when the scan has written its report.
@@ -4252,7 +4298,7 @@ impl Browser {
             OpenSequencer => self.open_sequencer(cx),
             OpenCollaborator => self.open_collaborator(cx),
             ToggleScopeFilter => self.toggle_scope_filter(cx),
-            OpenRedteam => self.open_redteam(cx),
+            OpenScan => self.open_scan_tab(cx),
             OpenClient => self.open_client(cx),
         }
     }
@@ -4265,32 +4311,19 @@ impl Browser {
         cx.notify();
     }
 
-    /// Show the Client tab: the one that is open, in whichever space, or a new one at
-    /// the end of this space's tabs. The pages keep running in their own tabs, so
-    /// their API calls still reach the shelf.
-    /// Show the scan view tab: the one that is open, titled after the scan, or a new
-    /// one at the end of this space's tabs. The scan dialog steps aside for it.
-    fn show_scan_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = match self.scan.as_ref().map(crate::scan::ScanRun::purpose) {
-            Some(crate::scan::ScanPurpose::RedTeam) => "Red Team",
-            _ => "API Scan",
-        };
-        self.scan_view_agent = None;
-        self.redteam_open = false;
-        let index = match self.tabs.iter().position(|tab| tab.kind == TabKind::Scan) {
-            Some(index) => {
-                self.tabs[index].title = title.into();
-                index
-            }
-            None => {
-                self.tabs
-                    .push(Tab::scan(self.engine.reserve(), self.space, title));
-                self.tabs.len() - 1
-            }
-        };
+    fn show_scan_tab(&mut self, kind: TabKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.spaces_open {
+            self.close_spaces(window, cx);
+        }
+        self.chat_expanded = false;
+        self.set_open_panel(None, cx);
+        let index = scan_tab(&mut self.tabs, self.space, kind, || self.engine.reserve());
         self.select_tab(index, window, cx);
     }
 
+    /// Show the Client tab: the one that is open, in whichever space, or a new one at
+    /// the end of this space's tabs. The pages keep running in their own tabs, so
+    /// their API calls still reach the shelf.
     fn show_client_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open = self.tabs.iter().position(|tab| tab.kind == TabKind::Client);
         let index = open.unwrap_or_else(|| {
@@ -5235,6 +5268,55 @@ mod tests {
     }
 
     #[test]
+    fn scan_setup_focus_start_and_results_share_one_tab() {
+        let mut tabs = vec![web_tab(1, "https://shop.test/")];
+        let index = scan_tab(&mut tabs, SpaceId(1), TabKind::ScanSetup, || TabId(2));
+        assert_eq!(index, 1);
+        for kind in [TabKind::ScanSetup, TabKind::Scan, TabKind::ScanSetup] {
+            let picked = scan_tab(&mut tabs, SpaceId(2), kind, || panic!("duplicate scan tab"));
+            assert_eq!(picked, index);
+            assert_eq!(tabs.len(), 2);
+            let tab = &tabs[picked];
+            assert_eq!((tab.id, tab.space, tab.kind), (TabId(2), SpaceId(1), kind));
+            assert_eq!(tab.title.as_ref(), "Scan");
+            assert!(tab.dormant());
+        }
+    }
+
+    #[test]
+    fn scan_setup_follows_the_last_page_and_preserves_an_edit_across_switches() {
+        let mut tabs = vec![
+            web_tab(1, "https://shop.test/"),
+            web_tab(2, "https://other.test/"),
+        ];
+        let setup = scan_tab(&mut tabs, SpaceId(1), TabKind::ScanSetup, || TabId(3));
+        let mut source = redteam::TargetSource::Page;
+        let mut target = "";
+        for index in [0, setup] {
+            target = source.page(&tabs[index], false).unwrap_or(target);
+        }
+        assert_eq!(target, "https://shop.test/");
+        target = "https://typed.test/";
+        source.edited(target);
+        for index in [1, setup] {
+            target = source.page(&tabs[index], false).unwrap_or(target);
+        }
+        assert_eq!(target, "https://typed.test/");
+    }
+
+    #[test]
+    fn scan_setup_is_never_restored_and_closes_without_a_run() {
+        let mut tabs = vec![web_tab(1, "https://shop.test/")];
+        let index = scan_tab(&mut tabs, SpaceId(1), TabKind::ScanSetup, || TabId(2));
+        let (pages, active) = start_pages(None, Some(&session_json(&tabs, index)));
+        assert_eq!((pages.len(), active), (1, 0));
+        assert_eq!(pages[0].0.as_str(), "https://shop.test/");
+        let closed = tabs.remove(index);
+        assert!(!stop_scan_with(&closed, None));
+        assert!(!tabs.iter().any(|tab| tab.kind.is_scan()));
+    }
+
+    #[test]
     fn scan_target_follows_switches_and_navigation_until_edited() {
         let mut source = redteam::TargetSource::Page;
         let a = web_tab(1, "http://localhost:3000/");
@@ -5302,7 +5384,7 @@ mod tests {
     fn scan_target_ignores_non_pages_and_running_or_external_scans() {
         let source = redteam::TargetSource::Page;
         for tab in [
-            Tab::scan(TabId(1), SpaceId(1), "API Scan"),
+            Tab::scan(TabId(1), SpaceId(1)),
             Tab::client(TabId(2), SpaceId(1)),
             web_tab(3, ""),
             web_tab(4, "about:blank"),
@@ -6024,7 +6106,7 @@ mod tests {
         };
         vec![
             web_tab(1, "https://a.test/"),
-            Tab::scan(TabId(2), SpaceId(1), "API Scan"),
+            Tab::scan(TabId(2), SpaceId(1)),
             scan_page(3),
             scan_page(4),
         ]
@@ -6032,7 +6114,7 @@ mod tests {
 
     #[test]
     fn the_scan_view_tab_has_no_page_to_wake_paint_or_put_to_sleep() {
-        let tab = Tab::scan(TabId(7), SpaceId(1), "Red Team");
+        let tab = Tab::scan(TabId(7), SpaceId(1));
         assert_eq!(
             (
                 tab.kind,
@@ -6040,7 +6122,7 @@ mod tests {
                 tab.title.as_ref(),
                 tab.dormant()
             ),
-            (TabKind::Scan, "", "Red Team", true)
+            (TabKind::Scan, "", "Scan", true)
         );
     }
 

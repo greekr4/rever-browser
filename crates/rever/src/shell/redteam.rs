@@ -1,16 +1,12 @@
-//! The Red Team scan dialog — a movable popup ported from the renderer's
-//! `ScanPopup.tsx`: pick a target, page budget and intensity, then Start hands
-//! the run to the scan orchestrator. While it runs the config rows collapse to
-//! a stats line (pages / findings / elapsed); the finished report opens in its
-//! own window (`shell::report`), with Copy / Save / Send-to-chat here.
+//! Setup and results in the Scan tab. The watch page takes over during a run.
 //!
 //! The panel wears a fixed "Green CRT" terminal skin (black ground, green
 //! phosphor, DOS monospace, an ASCII `REVER / REDTEAM` banner that types in
 //! line by line when a scan starts). The skin stays dark in both themes.
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, DragMoveEvent, FontWeight, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, ScrollEvent, div, prelude::*, px, relative, rgb,
+    Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, FontWeight, Hsla, KeyDownEvent,
+    ScrollEvent, div, prelude::*, px, relative, rgb,
 };
 use std::time::Duration;
 
@@ -19,16 +15,10 @@ use rever_ui_kit::theme::Theme;
 use crate::app::Browser;
 use crate::scan::ScanPurpose;
 
-/// Marker for the dialog's header move-drag.
-struct RedteamDrag;
-
-/// Marker for the dialog's bottom-right resize-drag.
-struct RedteamResize;
-
 // ── Terminal skin ─────────────────────────────────────────────────────────
 // Sampled from a macOS Terminal reference: a soft dark charcoal background
 // (not pure black), light-grey body text, and a modern green prompt rather
-// than a neon one. Fixed light-on-dark; the dialog stays dark in both themes.
+// than a neon one. Fixed light-on-dark; the page stays dark in both themes.
 pub(super) const CRT_BG: u32 = 0x14_19_1e; // terminal background, soft dark charcoal
 pub(super) const CRT_PANEL: u32 = 0x11_16_1b; // log box, a hair below the background
 pub(super) const CRT_PANEL_2: u32 = 0x20_27_2f; // selected chip fill, a step lighter
@@ -141,19 +131,14 @@ fn banner(visible: usize, api: bool) -> Div {
     col
 }
 
-/// The dialog's place in the window area. It does not grow with its content: it is
-/// 560px tall, or only as tall as the space under its top when that is shorter, so
-/// its bottom rows never run past the window. The log takes the height under the
-/// config rows and scrolls there.
-fn dialog_frame(rx: f32, ry: f32, w: f32) -> Div {
+fn setup_column() -> Div {
     div()
-        .absolute()
-        .left(px(rx))
-        .top(px(ry))
-        .w(px(w))
-        .bottom(px(8.0))
-        .max_h(px(560.0))
-        .min_h(px(200.0))
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w_full()
+        .max_w(px(680.0))
+        .gap(px(14.0))
 }
 
 /// The intensity an API scan of `target` works at, for its Risk row. Model workers
@@ -188,28 +173,13 @@ impl Browser {
         }
     }
 
-    pub(super) fn redteam_dialog(
-        &self,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !self.redteam_open {
-            return None;
-        }
+    pub(super) fn scan_setup_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.lang;
-        let (rx, ry) = self.redteam_pos;
         let hover = rgb(CRT_HOVER);
-        let running = self.redteam_running;
         let scan = self.scan.as_ref();
-        // Non-loopback target: the fence held the active probes off, so a zero count
-        // means "fenced", not "clean". Surfaced as a header badge and a notice.
         let fenced = scan.is_some_and(|scan| scan.fenced());
         let findings = scan.map_or(0, |scan| scan.findings);
-        // The dialog wears the purpose of the scan on screen, or of the next one.
-        let api = match scan.filter(|_| running) {
-            Some(scan) => scan.purpose() == ScanPurpose::ApiScan,
-            None => self.redteam_purpose == ScanPurpose::ApiScan,
-        };
+        let api = self.redteam_purpose == ScanPurpose::ApiScan;
 
         // An API scan's risk is the level of what it does to the target it would scan.
         let intensity = if api {
@@ -240,135 +210,7 @@ impl Browser {
                 .child(label.to_owned())
         };
 
-        // CRT titlebar: the green "rever redteam" identity, a running badge,
-        // and the close button. The whole bar is the drag grip.
-        let header = div()
-            .id("redteam-header")
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(8.0))
-            .bg(rgb(CRT_PANEL_2))
-            .border_b_1()
-            .border_color(rgb(CRT_EDGE))
-            .font_family(MONO)
-            .cursor(gpui::CursorStyle::OpenHand)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, _| {
-                    this.redteam_drag = Some((
-                        f32::from(event.position.x) - this.redteam_pos.0,
-                        f32::from(event.position.y) - this.redteam_pos.1,
-                    ));
-                }),
-            )
-            .on_drag(RedteamDrag, |_, _, _, cx| cx.new(|_| gpui::Empty))
-            .child(
-                div()
-                    .flex_1()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(CRT_GREEN))
-                    .child(if api {
-                        "▌ rever api scan"
-                    } else {
-                        "▌ rever redteam"
-                    }),
-            )
-            .when(running, |header| {
-                header.child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(CRT_GREEN))
-                        .child(format!("◉ {}", lang.t("scan.panel.running"))),
-                )
-            })
-            .when(fenced, |header| {
-                header.child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .text_size(px(10.0))
-                        .border_1()
-                        .border_color(theme.status_warn)
-                        .text_color(theme.status_warn)
-                        .child(format!("🛡 {}", lang.t("scan.panel.fenced"))),
-                )
-            })
-            .child(
-                div()
-                    .id("redteam-close")
-                    .px(px(6.0))
-                    .rounded(px(4.0))
-                    .text_color(rgb(CRT_DIM))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_redteam(cx)))
-                    .child("✕"),
-            );
-
-        // ── Config (idle or after a finished run) / stats (while running) ──────
-        let top: AnyElement = if running {
-            let (pages_seen, limit, findings, elapsed) =
-                scan.map_or((0, self.redteam_pages, 0, 0), |scan| {
-                    let count = if api {
-                        scan.site_endpoints() as u32
-                    } else {
-                        scan.findings
-                    };
-                    (scan.pages_seen(), scan.pages(), count, scan.elapsed_secs())
-                });
-            let stat = |dim: &str, value: String| {
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(4.0))
-                    .child(div().text_color(rgb(CRT_DIM)).child(dim.to_owned()))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(CRT_GREEN))
-                            .child(value),
-                    )
-            };
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(14.0))
-                .font_family(MONO)
-                .child(stat(
-                    lang.t("scan.panel.pages"),
-                    crate::scan::pages_label(pages_seen, limit),
-                ))
-                .child(stat(
-                    lang.t(if api {
-                        "scan.panel.endpoints"
-                    } else {
-                        "scan.panel.findings"
-                    }),
-                    findings.to_string(),
-                ))
-                .child(div().text_color(rgb(CRT_DIM)).child(mmss(elapsed)))
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .id("redteam-stop")
-                        .px(px(12.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(rgb(CRT_VULN))
-                        .text_color(rgb(CRT_VULN))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop_redteam(cx)))
-                        .child(format!("■ {}", lang.t("scan.panel.stop"))),
-                )
-                .into_any_element()
-        } else {
+        let top = {
             let target_row =
                 div()
                     .flex()
@@ -416,6 +258,7 @@ impl Browser {
             // a local or lab target on the chip's model.
             let intensity_row = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
                 .child(
@@ -500,6 +343,14 @@ impl Browser {
                 .gap(px(10.0))
                 .child(purpose_row)
                 .child(target_row)
+                .when(self.follows_page(), |column| {
+                    column.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(CRT_DIM))
+                            .child("Target follows the last page tab you looked at."),
+                    )
+                })
                 .child(intensity_row)
                 .child(risk_row)
                 .children(
@@ -510,86 +361,83 @@ impl Browser {
         };
 
         // ── The finished report: open it in its own window, or hand it over ───
-        let actions: Option<AnyElement> = if !running {
-            scan.map(|scan| {
-                if scan.purpose() == ScanPurpose::ApiScan {
-                    return self.api_scan_actions(cx);
-                }
-                if scan.report.is_empty() {
-                    return div()
-                        .text_color(rgb(CRT_DIM))
-                        .child(lang.t("scan.report.empty"))
-                        .into_any_element();
-                }
-                let report = scan.report.clone();
-                let copy_text = report.clone();
-                let draft_text = report.clone();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .pt(px(2.0))
-                    .child(
-                        div()
-                            .id("redteam-report")
-                            .px(px(12.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(CRT_GREEN))
-                            .text_color(rgb(CRT_BG))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .hover(move |s| s.opacity(0.9))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.open_report_window(cx)
-                            }))
-                            .child(lang.t("scan.panel.report")),
-                    )
-                    .child(
-                        action_btn("redteam-copy", lang.t("scan.panel.copy")).on_click(
-                            cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    copy_text.clone(),
-                                ));
-                            }),
-                        ),
-                    )
-                    .child(
-                        action_btn("redteam-save", lang.t("scan.panel.save")).on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, _| {
-                                if let Some(scan) = this.scan.as_ref()
-                                    && let Ok(path) = crate::shell::report::save_report_markdown(
-                                        scan.target(),
-                                        &scan.report,
-                                    )
-                                {
-                                    #[cfg(target_os = "macos")]
-                                    std::process::Command::new("open")
-                                        .arg("-R")
-                                        .arg(&path)
-                                        .spawn()
-                                        .ok();
-                                }
-                            }),
-                        ),
-                    )
-                    .child(
-                        action_btn("redteam-html", lang.t("scan.panel.html")).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.open_report_html(cx)),
-                        ),
-                    )
-                    .child(
-                        action_btn("redteam-send", lang.t("scan.panel.sendChat")).on_click(
-                            cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.send_report_to_chat(&draft_text, window, cx);
-                            }),
-                        ),
-                    )
-                    .into_any_element()
-            })
-        } else {
-            None
-        };
+        let actions: Option<AnyElement> = scan.map(|scan| {
+            if scan.purpose() == ScanPurpose::ApiScan {
+                return self.api_scan_actions(cx);
+            }
+            if scan.report.is_empty() {
+                return div()
+                    .text_color(rgb(CRT_DIM))
+                    .child(lang.t("scan.report.empty"))
+                    .into_any_element();
+            }
+            let report = scan.report.clone();
+            let copy_text = report.clone();
+            let draft_text = report.clone();
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .pt(px(2.0))
+                .child(
+                    div()
+                        .id("redteam-report")
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(CRT_GREEN))
+                        .text_color(rgb(CRT_BG))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(move |s| s.opacity(0.9))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.open_report_window(cx)),
+                        )
+                        .child(lang.t("scan.panel.report")),
+                )
+                .child(
+                    action_btn("redteam-copy", lang.t("scan.panel.copy")).on_click(cx.listener(
+                        move |_, _: &ClickEvent, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                copy_text.clone(),
+                            ));
+                        },
+                    )),
+                )
+                .child(
+                    action_btn("redteam-save", lang.t("scan.panel.save")).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, _| {
+                            if let Some(scan) = this.scan.as_ref()
+                                && let Ok(path) = crate::shell::report::save_report_markdown(
+                                    scan.target(),
+                                    &scan.report,
+                                )
+                            {
+                                #[cfg(target_os = "macos")]
+                                std::process::Command::new("open")
+                                    .arg("-R")
+                                    .arg(&path)
+                                    .spawn()
+                                    .ok();
+                            }
+                        },
+                    )),
+                )
+                .child(
+                    action_btn("redteam-html", lang.t("scan.panel.html")).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.open_report_html(cx)),
+                    ),
+                )
+                .child(
+                    action_btn("redteam-send", lang.t("scan.panel.sendChat")).on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.send_report_to_chat(&draft_text, window, cx);
+                        }),
+                    ),
+                )
+                .into_any_element()
+        });
 
         // ── Terminal-style activity log, collapsible like the TS popup ─────────
         // Green-phosphor palette, fixed dark regardless of theme.
@@ -604,8 +452,6 @@ impl Browser {
             .map(|_| {
                 div()
                     .id("redteam-log")
-                    // Fills the space left under the config rows and scrolls
-                    // within it, so the dialog's height stays fixed.
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -637,9 +483,7 @@ impl Browser {
                 div()
                     .flex()
                     .flex_col()
-                    // Takes the remaining dialog height; the log box inside gives way.
-                    .flex_1()
-                    .min_h_0()
+                    .flex_none()
                     .gap(px(4.0))
                     .child(
                         div()
@@ -664,101 +508,101 @@ impl Browser {
                                     .child(format!("({log_count})")),
                             ),
                     )
-                    .when(log_open, |section| section.child(body))
+                    .when(log_open, |section| section.h(px(220.0)).child(body))
             });
 
         // A public or lab target off loopback asks once before its API scan, as prompt
         // lines in the log box: y explores, n or Enter keeps the watch only scan.
-        let ask_section: Option<AnyElement> = self
-            .scan_public_ask
-            .as_deref()
-            .filter(|_| api && !running)
-            .map(|asked| {
-                let host = url::Url::parse(&rever_core::address::normalize_address(asked))
-                    .ok()
-                    .and_then(|url| url.host_str().map(str::to_owned))
-                    .unwrap_or_else(|| asked.to_owned());
-                let (host_key, explore_key) = ask_keys(asked);
-                let line = |glyph: &'static str| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(div().flex_none().text_color(rgb(CRT_DIM)).child(mmss(0)))
-                        .child(div().flex_none().text_color(rgb(CRT_GREEN)).child(glyph))
-                };
-                let key = |id: &'static str, label: &'static str, yes: bool| {
-                    div()
-                        .id(id)
+        let ask_section: Option<AnyElement> =
+            self.scan_public_ask
+                .as_deref()
+                .filter(|_| api)
+                .map(|asked| {
+                    let host = url::Url::parse(&rever_core::address::normalize_address(asked))
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_owned))
+                        .unwrap_or_else(|| asked.to_owned());
+                    let (host_key, explore_key) = ask_keys(asked);
+                    let line = |glyph: &'static str| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().flex_none().text_color(rgb(CRT_DIM)).child(mmss(0)))
+                            .child(div().flex_none().text_color(rgb(CRT_GREEN)).child(glyph))
+                    };
+                    let key = |id: &'static str, label: &'static str, yes: bool| {
+                        div()
+                            .id(id)
+                            .flex_none()
+                            .px(px(5.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(rgb(if yes { CRT_GREEN } else { CRT_EDGE }))
+                            .text_color(rgb(if yes { CRT_GREEN } else { CRT_FG }))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.answer_public_ask(yes, cx)
+                            }))
+                            .child(label)
+                    };
+                    let caret = div()
                         .flex_none()
-                        .px(px(5.0))
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(rgb(if yes { CRT_GREEN } else { CRT_EDGE }))
-                        .text_color(rgb(if yes { CRT_GREEN } else { CRT_FG }))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.answer_public_ask(yes, cx)
+                        .text_color(rgb(CRT_GREEN))
+                        .child("█")
+                        .with_animation(
+                            "scan-ask-cursor",
+                            Animation::new(Duration::from_millis(1060)).repeat(),
+                            |el, delta| el.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
+                        );
+                    div()
+                        .id("scan-ask")
+                        .track_focus(&self.scan_ask_focus)
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            if event.keystroke.modifiers.modified() {
+                                return;
+                            }
+                            match event.keystroke.key.as_str() {
+                                "y" => this.answer_public_ask(true, cx),
+                                "n" | "enter" => this.answer_public_ask(false, cx),
+                                _ => return,
+                            }
+                            cx.stop_propagation();
                         }))
-                        .child(label)
-                };
-                let caret = div()
-                    .flex_none()
-                    .text_color(rgb(CRT_GREEN))
-                    .child("█")
-                    .with_animation(
-                        "scan-ask-cursor",
-                        Animation::new(Duration::from_millis(1060)).repeat(),
-                        |el, delta| el.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
-                    );
-                div()
-                    .id("scan-ask")
-                    .track_focus(&self.scan_ask_focus)
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.modifiers.modified() {
-                            return;
-                        }
-                        match event.keystroke.key.as_str() {
-                            "y" => this.answer_public_ask(true, cx),
-                            "n" | "enter" => this.answer_public_ask(false, cx),
-                            _ => return,
-                        }
-                        cx.stop_propagation();
-                    }))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(CRT_PANEL))
-                    .text_size(px(11.0))
-                    .child(
-                        line("»").child(
-                            div()
-                                .text_color(rgb(CRT_FG))
-                                .child(lang.t(host_key).replace("{host}", &host)),
-                        ),
-                    )
-                    .child(
-                        line("$").items_start().child(
-                            div()
-                                .flex_1()
-                                .text_color(rgb(CRT_FG))
-                                .line_height(relative(1.4))
-                                .child(lang.t(explore_key)),
-                        ),
-                    )
-                    .child(
-                        line("$")
-                            .child(key("scan-ask-yes", "y", true))
-                            .child(lang.t("scan.ask.yes"))
-                            .child(key("scan-ask-no", "n", false))
-                            .child(lang.t("scan.ask.no"))
-                            .child(caret),
-                    )
-                    .into_any_element()
-            });
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(CRT_PANEL))
+                        .text_size(px(11.0))
+                        .child(
+                            line("»").child(
+                                div()
+                                    .text_color(rgb(CRT_FG))
+                                    .child(lang.t(host_key).replace("{host}", &host)),
+                            ),
+                        )
+                        .child(
+                            line("$").items_start().child(
+                                div()
+                                    .flex_1()
+                                    .text_color(rgb(CRT_FG))
+                                    .line_height(relative(1.4))
+                                    .child(lang.t(explore_key)),
+                            ),
+                        )
+                        .child(
+                            line("$")
+                                .child(key("scan-ask-yes", "y", true))
+                                .child(lang.t("scan.ask.yes"))
+                                .child(key("scan-ask-no", "n", false))
+                                .child(lang.t("scan.ask.no"))
+                                .child(caret),
+                        )
+                        .into_any_element()
+                });
         // The question stands where the log would.
         let log_section = if ask_section.is_some() {
             ask_section
@@ -766,11 +610,7 @@ impl Browser {
             log_section.map(IntoElement::into_any_element)
         };
 
-        // The banner heads the terminal screen and types in line by line on
-        // open (a one-shot ~1.6s reveal, self-driven by the animation frame
-        // request). The animation state is keyed by the element id, so it plays
-        // once each time the dialog is opened and then stands fully printed;
-        // reopening the dialog replays it.
+        // The banner types in once when setup is shown.
         let total = BANNER_R.len() + BANNER_RT.len();
         let banner_el: AnyElement = banner(total, api)
             .with_animation(
@@ -808,80 +648,31 @@ impl Browser {
                     .into_any_element()
             });
 
-        let dialog = dialog_frame(rx, ry, self.redteam_w)
-            .occlude()
+        div()
+            .id("scan-setup")
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .bg(rgb(CRT_BG))
             .flex()
             .flex_col()
-            .bg(rgb(CRT_BG))
-            .border_1()
-            .border_color(rgb(CRT_EDGE))
-            .rounded(px(8.0))
-            .shadow_lg()
+            .items_center()
+            .overflow_y_scroll()
             .text_size(px(12.0))
-            .text_color(rgb(CRT_FG))
             .font_family(MONO)
-            .on_drag_move(
-                cx.listener(|this, event: &DragMoveEvent<RedteamDrag>, _, cx| {
-                    this.on_redteam_drag(
-                        f32::from(event.event.position.x),
-                        f32::from(event.event.position.y),
-                        cx,
-                    )
-                }),
-            )
-            .on_drag_move(
-                cx.listener(|this, event: &DragMoveEvent<RedteamResize>, _, cx| {
-                    this.on_redteam_resize(f32::from(event.event.position.x), cx);
-                }),
-            )
-            .child(header)
+            .text_color(rgb(CRT_FG))
+            .px(px(18.0))
+            .pt(px(26.0))
+            .pb(px(14.0))
             .child(
-                div()
-                    .id("redteam-body")
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .p(px(12.0))
-                    // The banner and the config rows keep their size and the
-                    // activity log below scrolls. Only a dialog too short for them
-                    // scrolls them too, so the last row is never cut off.
-                    .child(
-                        div()
-                            .id("redteam-head")
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(banner_el)
-                            .child(top)
-                            .children(fence_notice)
-                            .children(actions),
-                    )
+                setup_column()
+                    .child(banner_el)
+                    .child(top)
+                    .children(fence_notice)
+                    .children(actions)
                     .children(log_section),
             )
-            // Bottom-right corner: drag to resize the width; the height is fixed.
-            .child(
-                div()
-                    .id("redteam-resize")
-                    .absolute()
-                    .bottom_0()
-                    .right_0()
-                    .w(px(14.0))
-                    .h(px(14.0))
-                    .cursor(gpui::CursorStyle::ResizeUpLeftDownRight)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _, _| {
-                            this.redteam_size_drag =
-                                Some((f32::from(event.position.x), this.redteam_w));
-                        }),
-                    )
-                    .on_drag(RedteamResize, |_, _, _, cx| cx.new(|_| gpui::Empty)),
-            );
-        Some(dialog.into_any_element())
+            .into_any_element()
     }
     /// What a finished API scan offers: its HTML report, the two exports and its map,
     /// the sign-in choice for the exports, and what the last export did.
@@ -1094,33 +885,38 @@ mod tests {
 
     use super::*;
 
-    /// A window area of a given height with the dialog frame at (40, 90).
     struct Area {
-        height: f32,
-        dialog: Rc<Cell<Bounds<Pixels>>>,
+        width: f32,
+        column: Rc<Cell<Bounds<Pixels>>>,
     }
 
     impl Render for Area {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let cell = self.dialog.clone();
-            div().relative().w(px(1000.0)).h(px(self.height)).child(
-                dialog_frame(40.0, 90.0, 720.0).child(
-                    canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| {})
-                        .absolute()
-                        .size_full(),
-                ),
-            )
+            let cell = self.column.clone();
+            div()
+                .w(px(self.width))
+                .flex()
+                .flex_col()
+                .items_center()
+                .px(px(18.0))
+                .child(
+                    setup_column().relative().h(px(40.0)).child(
+                        canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    ),
+                )
         }
     }
 
-    fn dialog_bounds(cx: &mut TestAppContext, height: f32) -> Bounds<Pixels> {
-        let dialog = Rc::new(Cell::new(Bounds::default()));
+    fn setup_bounds(cx: &mut TestAppContext, width: f32) -> Bounds<Pixels> {
+        let column = Rc::new(Cell::new(Bounds::default()));
         let (_, cx) = cx.add_window_view({
-            let dialog = dialog.clone();
-            move |_, _| Area { height, dialog }
+            let column = column.clone();
+            move |_, _| Area { width, column }
         });
         cx.run_until_parked();
-        dialog.get()
+        column.get()
     }
 
     #[test]
@@ -1171,17 +967,17 @@ mod tests {
     }
 
     #[gpui::test]
-    fn dialog_is_560_tall_in_a_tall_area(cx: &mut TestAppContext) {
-        let bounds = dialog_bounds(cx, 900.0);
-        assert_eq!(f32::from(bounds.origin.y), 90.0);
-        assert_eq!(f32::from(bounds.size.height), 560.0);
+    fn scan_setup_centres_the_column_in_a_wide_tab(cx: &mut TestAppContext) {
+        let bounds = setup_bounds(cx, 1000.0);
+        assert_eq!(f32::from(bounds.origin.x), 160.0);
+        assert_eq!(f32::from(bounds.size.width), 680.0);
     }
 
     #[gpui::test]
-    fn dialog_ends_inside_a_short_area(cx: &mut TestAppContext) {
-        let bounds = dialog_bounds(cx, 500.0);
-        assert_eq!(f32::from(bounds.origin.y), 90.0);
-        assert_eq!(f32::from(bounds.bottom()), 492.0);
+    fn scan_setup_fits_a_narrow_tab(cx: &mut TestAppContext) {
+        let bounds = setup_bounds(cx, 360.0);
+        assert_eq!(f32::from(bounds.origin.x), 18.0);
+        assert_eq!(f32::from(bounds.size.width), 324.0);
     }
 
     #[test]
