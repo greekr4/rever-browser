@@ -1374,9 +1374,27 @@ impl Snapshotter {
     /// gesture so they inherit the frame-offset handling rather than re-deriving
     /// coordinates that would be wrong inside an iframe.
     pub async fn point_for_ref(&self, browser: &dyn Browser, r: &str) -> Result<RefPoint, String> {
+        self.measure_ref(browser, r, Value::Null).await
+    }
+
+    /// Read the current box without scrolling the target or any parent frame.
+    pub async fn display_point_for_ref(
+        &self,
+        browser: &dyn Browser,
+        r: &str,
+    ) -> Result<RefPoint, String> {
+        self.measure_ref(browser, r, Value::Bool(false)).await
+    }
+
+    async fn measure_ref(
+        &self,
+        browser: &dyn Browser,
+        r: &str,
+        scroll: Value,
+    ) -> Result<RefPoint, String> {
         let (chain, target) = self.target(r)?;
         let mut point: RefPoint =
-            script_result(run_action(browser, &chain, target, "point", Value::Null).await?)?;
+            script_result(run_action(browser, &chain, target, "point", scroll.clone()).await?)?;
         // An other-origin frame's document measures from its own corner: add where
         // each frame on the way sits in the document around it.
         // shortcut: the frame is scrolled into view, not the element's place in it;
@@ -1384,7 +1402,14 @@ impl Snapshotter {
         for depth in 0..chain.len() {
             let frame = json!({ "frame": chain[depth] });
             let origin: RefPoint = script_result(
-                run_action(browser, &chain[..depth], frame, "frameOrigin", Value::Null).await?,
+                run_action(
+                    browser,
+                    &chain[..depth],
+                    frame,
+                    "frameOrigin",
+                    scroll.clone(),
+                )
+                .await?,
             )?;
             point.scrolled |= origin.scrolled;
             point.x += origin.x;
@@ -2248,6 +2273,40 @@ mod tests {
             ])
         );
         assert_eq!(result.stats.frames_unreachable, 1);
+    }
+
+    #[test]
+    fn display_measurements_leave_the_target_and_parent_frame_in_place() {
+        let (top, inside) = page_with_foreign_frame();
+        let browser =
+            FakeBrowser::with_captures([top]).with_actions([json!({ "ok": { "x": 20, "y": 30 } })]);
+        browser.frame_captures.lock().unwrap().push_back(inside);
+        browser
+            .frame_actions
+            .lock()
+            .unwrap()
+            .push_back(json!({ "ok": { "x": 3, "y": 4 } }));
+        let snapshotter = snapshotter();
+        snap(&snapshotter, &browser, false);
+        let point = block_on(snapshotter.display_point_for_ref(&browser, "f1r1")).unwrap();
+        assert_eq!((point.x, point.y), (23.0, 34.0));
+        assert!(
+            browser
+                .calls()
+                .last()
+                .unwrap()
+                .contains(r#""action":"frameOrigin","value":false"#)
+        );
+        assert!(
+            browser
+                .frame_calls
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .1
+                .contains(r#""action":"point","value":false"#)
+        );
     }
 
     #[test]

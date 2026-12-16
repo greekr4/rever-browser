@@ -913,7 +913,6 @@ impl Browser {
             .state::<rever_tools_browser::action_marks::ActionMarks>()
             .take();
         let feed_open = scan.running()
-            && scan.purpose() == ScanPurpose::ApiScan
             && (self.scan_view_due == Some(TabKind::Scan)
                 || self.tabs.iter().any(|tab| tab.kind == TabKind::Scan));
         if feed_open {
@@ -1019,10 +1018,16 @@ impl Browser {
                     super::discoveries::request_agent(arrival.tab_id, &self.scan_agents, |slot| {
                         self.engine.webview_u64(*self.scan_slot_ids.get(&slot)?)
                     });
+                if scan.purpose() == ScanPurpose::RedTeam && agent.is_none() {
+                    continue;
+                }
                 if let Some(row) = snapshot
                     .iter()
                     .find(|row| row.request_id == arrival.request_id)
                 {
+                    if row.started_at < scan.since_ms || row.tab_id != arrival.tab_id {
+                        continue;
+                    }
                     self.discoveries.add(line, &arrival.key, row, agent);
                 } else {
                     let row = rever_core::traffic::StoredRequest {
@@ -1175,7 +1180,13 @@ impl Browser {
         let finished = was_running && !scan.running();
         if finished {
             self.follow_scan_target(cx);
-            if scan.purpose() == ScanPurpose::ApiScan {
+            if scan.purpose() == ScanPurpose::RedTeam {
+                self.tool_context
+                    .state::<rever_tools_browser::action_marks::ActionMarks>()
+                    .stop_watching();
+                self.discoveries
+                    .prune(u64::MAX, |image| cx.drop_image(image, None));
+            } else {
                 self.discoveries
                     .prune(u64::MAX, |image| cx.drop_image(image, None));
             }
@@ -1701,10 +1712,17 @@ impl Browser {
         let opened = opened_tab(&ids, opened);
         if let Ok((tab, id)) = opened {
             self.scan_slot_ids.insert(tab, id);
-            // An exploring scan claims and marks for its own tabs only.
-            self.tool_context
-                .state::<rever_tools_browser::explore_share::ExploreShare>()
-                .add_worker(tab);
+            if self
+                .scan
+                .as_ref()
+                .is_some_and(|scan| scan.running() && scan.purpose() == ScanPurpose::RedTeam)
+            {
+                rever_tools_browser::action_marks::watch_tab(&self.tool_context, tab);
+            } else {
+                self.tool_context
+                    .state::<rever_tools_browser::explore_share::ExploreShare>()
+                    .add_worker(tab);
+            }
         }
         if let Some(scan) = self.scan.as_mut() {
             scan.tab_opened(url, opened.as_ref().ok().map(|&(tab, _)| tab));

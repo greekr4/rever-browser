@@ -1235,7 +1235,7 @@ impl Browser {
         scan: &crate::scan::ScanRun,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let live = !self.scan_log_full && scan.purpose() == ScanPurpose::ApiScan;
+        let live = !self.scan_log_full;
         let lines = scan.activity.lines();
         let removed = scan.activity.total - lines.len();
         let filtered = self.scan_log_agent.map(|agent| {
