@@ -119,6 +119,8 @@ impl Card {
 pub(crate) struct Discoveries {
     /// Indexed by the log's absolute line number, independent of its ring offset.
     pub cards: BTreeMap<usize, Card>,
+    /// Absolute lines that lost a picture since the last live feed layout.
+    pub resized: std::cell::RefCell<Vec<usize>>,
     recent: VecDeque<usize>,
     pending: HashMap<String, usize>,
     pub(super) frames: BTreeMap<u32, EvidenceFrame>,
@@ -189,8 +191,9 @@ impl Discoveries {
         if self.recent.len() > KEEP
             && let Some(old) = self.recent.pop_front()
             && let Some(card) = self.cards.get_mut(&old)
+            && card.picture.take().is_some()
         {
-            card.picture = None;
+            self.resized.get_mut().push(old);
         }
     }
 
@@ -203,11 +206,12 @@ impl Discoveries {
         {
             self.cards.pop_first();
         }
+        if self.cards.len() != previous {
+            self.resized.get_mut().retain(|n| *n > removed);
+            self.pending.retain(|_, n| *n > removed);
+        }
         if self.pending.is_empty() {
             return;
-        }
-        if self.cards.len() != previous {
-            self.pending.retain(|_, n| *n > removed);
         }
         for row in rows {
             if let Some(line) = self.pending.get(&row.request_id)
@@ -317,6 +321,14 @@ impl Browser {
         if shots.len() == KEEP
             && let Some(old) = shots.pop_front()
         {
+            for line in &self.discoveries.recent {
+                if let Some(card) = self.discoveries.cards.get_mut(line)
+                    && card.picture == Some(old.image.id)
+                {
+                    card.picture = None;
+                    self.discoveries.resized.get_mut().push(*line);
+                }
+            }
             cx.drop_image(old.image, None);
         }
         shots.push_back(Shot {
@@ -495,6 +507,7 @@ mod tests {
             feed.add(n, "GET https://b.test/items", &row, Some(1));
         }
         assert!(feed.cards[&1].picture.is_none());
+        assert_eq!(feed.resized.take(), [1]);
         assert_eq!(feed.cards[&2].picture, feed.cards[&31].picture);
         assert!(feed.cards[&31].picture.is_some());
         assert_eq!(feed.shots.len(), 1);

@@ -1435,6 +1435,12 @@ fn ui_shot_intruder_rows() -> Vec<crate::shell::intruder::IntruderRow> {
     ]
 }
 
+fn new_scan_feed() -> gpui::ListState {
+    // After a resize or filter reset the rows above the viewport have zero
+    // measured height. Keep one picture row ahead of the wheel.
+    gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(140.))
+}
+
 pub(crate) struct Browser {
     pub engine: Engine,
     pub tabs: Vec<Tab>,
@@ -2980,7 +2986,7 @@ impl Browser {
             redteam_report_win: None,
             scan_view_due: false,
             scan_view_agent: None,
-            scan_feed: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(0.)),
+            scan_feed: new_scan_feed(),
             feed_start: Cell::new((0, None)),
             discoveries: Default::default(),
             scan_activity_scroll: gpui::UniformListScrollHandle::new(),
@@ -5165,6 +5171,64 @@ mod tests {
     };
 
     const LONG: Duration = Duration::from_secs(3600);
+
+    #[gpui::test]
+    fn mixed_feed_scrolls_to_first_row_and_follows_new_picture_after_resize_and_filter(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{ScrollDelta, ScrollEvent, div, list, point, prelude::*, px, size};
+        struct Feed(gpui::ListState);
+        impl Render for Feed {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |i, _, _| {
+                    div()
+                        .h(px(if i % 6 == 0 { 137. } else { 17. }))
+                        .w_full()
+                        .into_any_element()
+                })
+                .size_full()
+            }
+        }
+        let cx = cx.add_empty_window();
+        let state = new_scan_feed();
+        let view = cx.update(|_, cx| cx.new(|_| Feed(state.clone())));
+        let draw = |cx: &mut gpui::VisualTestContext, width| {
+            cx.draw(point(px(0.), px(0.)), size(px(width), px(200.)), |_, _| {
+                view.clone().into_any_element()
+            });
+        };
+        state.reset(180);
+        state.set_follow_mode(gpui::FollowMode::Tail);
+        draw(cx, 720.);
+        for count in [180, 90] {
+            if count == 90 {
+                // Switching the agent filter resets the list at the same width.
+                state.reset(count);
+                state.set_follow_mode(gpui::FollowMode::Tail);
+            }
+            draw(cx, 480.);
+            assert!(state.logical_scroll_top().item_ix > 0);
+            for delta in [110., -110.] {
+                for _ in 0..count / 2 {
+                    cx.simulate_event(ScrollEvent {
+                        position: point(px(50.), px(100.)),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                        ..Default::default()
+                    });
+                    draw(cx, 480.);
+                }
+                if delta > 0. {
+                    assert_eq!(state.logical_scroll_top().item_ix, 0);
+                    assert_eq!(state.bounds_for_item(0).unwrap().top(), px(0.));
+                }
+            }
+            state.splice(count..count, 1);
+            draw(cx, 480.);
+            let picture = state.bounds_for_item(count).unwrap();
+            assert_eq!(picture.size.height, px(137.));
+            assert_eq!(picture.bottom(), px(200.));
+        }
+    }
 
     fn web_tab(id: u32, url: &str) -> Tab {
         Tab::new(TabId(id), SpaceId(1), url.to_owned(), "".into())

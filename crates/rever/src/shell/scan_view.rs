@@ -399,6 +399,7 @@ fn paint_mark(
 const PASTE_LIFE: Duration = Duration::from_millis(900);
 
 struct Paste {
+    line: usize,
     start: Instant,
     image: std::sync::Weak<gpui::RenderImage>,
     // Republished only by rows actually painted, with the list's scroll mask.
@@ -419,9 +420,10 @@ fn paste_frame(mut bounds: Bounds<Pixels>, age: Duration) -> (Bounds<Pixels>, f3
         cubic_bezier(t / 0.22, 0.2, 0.9, 0.3, 1.2)
     };
     let remaining = 1. - progress;
-    let extra = bounds.size.map(|length| length * (0.12 * remaining));
+    // Grow down from the top edge. 4% of 110px plus the 2px border
+    // fits the bottom margin without moving either neighbouring line.
+    let extra = bounds.size.map(|length| length * (0.04 * remaining));
     bounds.origin.x -= extra.width / 2.;
-    bounds.origin.y -= extra.height / 2. + px(6. * remaining);
     bounds.size.width += extra.width;
     bounds.size.height += extra.height;
     let glow = if age.is_zero() {
@@ -466,6 +468,7 @@ fn paint_paste(
 // Live rows reserve the final picture size once. During the effect the sibling
 // canvas draws the pixels, so a frame never invalidates the cached Browser.
 fn pasted_picture(
+    line: usize,
     image: std::sync::Arc<gpui::RenderImage>,
     start: Instant,
     areas: std::rc::Rc<WatchAreas>,
@@ -485,12 +488,15 @@ fn pasted_picture(
                     && areas.clip(mask.intersect(&bounds)).is_some())
             {
                 let mut pastes = areas.pastes.borrow_mut();
-                if let Some(old) = pastes.iter_mut().find(|p| p.start == start) {
+                if let Some(old) = pastes.iter_mut().find(|p| p.line == line) {
+                    old.start = start;
+                    old.image = std::sync::Arc::downgrade(&image);
                     old.placement = Some((bounds, mask));
                     return;
                 }
                 if fixture || after.is_some_and(|last| start >= last) {
                     pastes.push(Paste {
+                        line,
                         start,
                         image: std::sync::Arc::downgrade(&image),
                         placement: Some((bounds, mask)),
@@ -1303,11 +1309,14 @@ impl Browser {
             .begin_feed(live && self.watch_exposed(cx), Instant::now());
         let rows = if live {
             let state = &self.scan_feed;
+            let mut resized = self.discoveries.resized.borrow_mut();
             let (last, filter) = self.feed_start.replace((removed, self.scan_log_agent));
             if filter != self.scan_log_agent
                 || removed < last
                 || (removed != last && filter.is_some())
             {
+                // Reset discards all measurements, including rows that lost pictures.
+                resized.clear();
                 state.reset(count);
                 state.set_follow_mode(gpui::FollowMode::Tail);
             } else {
@@ -1317,6 +1326,16 @@ impl Browser {
                 let old = state.item_count();
                 if count > old {
                     state.splice(old..old, count - old);
+                }
+                for line in resized.drain(..) {
+                    if let Some(index) = line.checked_sub(removed + 1)
+                        && let Some(row) = filtered
+                            .as_ref()
+                            .map_or(Some(index), |rows| rows.binary_search(&index).ok())
+                        && row < count
+                    {
+                        state.remeasure_items(row..row + 1);
+                    }
                 }
             }
             gpui::list(
@@ -1329,10 +1348,12 @@ impl Browser {
                     let Some(line) = scan.activity.lines().get(index) else {
                         return div().into_any_element();
                     };
-                    let api = this.discoveries.cards.get(&(removed + index + 1));
+                    let absolute = removed + index + 1;
+                    let api = this.discoveries.cards.get(&absolute);
                     let picture = api.and_then(|card| {
                         let shot = this.discoveries.picture(card)?;
                         Some(pasted_picture(
+                            absolute,
                             shot.image.clone(),
                             card.created,
                             this.watch_areas.clone(),
@@ -2024,7 +2045,13 @@ mod tests {
     fn paste_settles_before_its_glow_and_hidden_arrivals_are_static() {
         let bounds = area(30., 60., 176., 110.);
         let (start, opacity, glow) = paste_frame(bounds, Duration::ZERO);
-        assert!(start.size.width > bounds.size.width && start.top() < bounds.top());
+        assert!(start.size.width > bounds.size.width);
+        for ms in 0..=220 {
+            let (frame, _, glow) = paste_frame(bounds, Duration::from_millis(ms));
+            let edge = frame.dilate(px(1. + glow));
+            assert!(edge.top() > bounds.top() - px(3.));
+            assert!(edge.bottom() < bounds.bottom() + px(7.));
+        }
         assert_eq!((opacity, glow), (0., 1.));
         let (settled, opacity, glow) = paste_frame(bounds, Duration::from_millis(220));
         assert_eq!((settled, opacity), (bounds, 1.));
@@ -2055,13 +2082,16 @@ mod tests {
             fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
                 self.renders.set(self.renders.get() + 1);
                 let after = self.areas.begin_feed(true, self.start);
-                pasted_picture(
-                    self.image.clone(),
-                    self.start,
-                    self.areas.clone(),
-                    after,
-                    false,
-                )
+                div().flex().flex_col().children((1..=2).map(|line| {
+                    pasted_picture(
+                        line,
+                        self.image.clone(),
+                        self.start,
+                        self.areas.clone(),
+                        after,
+                        false,
+                    )
+                }))
             }
         }
         struct Watch {
@@ -2105,6 +2135,7 @@ mod tests {
         cx.run_until_parked();
         let before = renders.get();
         assert!(before > 0);
+        assert_eq!(areas.pastes.borrow().len(), 2);
         for ms in [70, 220, 600, 900] {
             now.set(start + Duration::from_millis(ms));
             assert!(cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
