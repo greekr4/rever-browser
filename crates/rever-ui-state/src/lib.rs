@@ -10,7 +10,6 @@ pub mod chat_draft;
 pub mod chat_history;
 pub mod constants;
 pub mod format_json;
-pub mod ip_visibility;
 pub mod navigation_request;
 pub mod notify;
 pub mod scan_mode;

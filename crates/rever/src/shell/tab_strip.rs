@@ -295,7 +295,6 @@ impl Browser {
                         .child(div().flex_1())
                         .children(self.window_badge(theme))
                         .child(self.proxy_button.clone())
-                        .children(self.profile_menu.clone())
                         .child(self.menu.clone()),
                 )
                 .child(
@@ -320,19 +319,6 @@ impl Browser {
                 .children(tabs)
                 .child(new_tab),
         );
-        if everything {
-            bar = bar.child(
-                div()
-                    .h(px(STRIP_HEIGHT))
-                    .px(px(8.0))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(self.ip_badge.clone()),
-            );
-        }
         bar
     }
 

@@ -1,8 +1,7 @@
 //! Opens this crate's views alone with fixture data. See rever_ui_kit::preview.
 //!
-//! The toolbar holds four IP badges (shown, hidden, failed, still loading) and the ⋮
-//! menu, open. The page area holds a composer card with two chip selects (the second
-//! one open) and the bot-check button with its menu open. The copy confirmation fires
+//! The toolbar holds the ⋮ menu, open. The page area holds a composer card with two
+//! chip selects (the second one open) and the bot-check button with its menu open. The copy confirmation fires
 //! every 1.7 seconds and page notices keep arriving, so a capture shows them at almost
 //! any moment (the confirmation is faint in the last 0.3 seconds of each round). The
 //! line at the top of the page area names the last thing a widget asked the host to do.
@@ -11,14 +10,13 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{App, Context, Entity, SharedString, Task, Window, div, prelude::*, px};
+use gpui::{App, Context, Entity, SharedString, Window, div, prelude::*, px};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 use rever_ui_menus::app_menu::{AppMenu, AppMenuItem, AppMenuProps};
 use rever_ui_menus::bot_check_button::BotCheckButton;
 use rever_ui_menus::chip_select::{ChipOption, ChipSelect, ChipSelectProps};
 use rever_ui_menus::copy_toast::{CopyToast, ElementCopied, Rect};
-use rever_ui_menus::ip_badge::{IpBadge, IpBadgeHost, IpResult};
 use rever_ui_menus::page_event_toast::{Download, PageEvent, PageEventToast};
 use rever_ui_menus::ui::{Look, LookFn};
 
@@ -32,30 +30,6 @@ const PICKED: Rect = Rect {
     width: 240.0,
     height: 44.0,
 };
-
-/// Stands in for `window.rev.getCurrentIp` and the IP visibility store.
-struct FakeIp {
-    /// `None` never answers, which leaves the badge loading.
-    answer: Option<Result<IpResult, String>>,
-    hidden: Cell<bool>,
-}
-
-impl IpBadgeHost for FakeIp {
-    fn current_ip(&self, cx: &mut App) -> Task<Result<IpResult, String>> {
-        match self.answer.clone() {
-            Some(answer) => Task::ready(answer),
-            None => cx.spawn(async |_| std::future::pending().await),
-        }
-    }
-
-    fn hidden(&self, _: &App) -> bool {
-        self.hidden.get()
-    }
-
-    fn toggle_hidden(&self, _: &mut App) {
-        self.hidden.set(!self.hidden.get());
-    }
-}
 
 fn notices() -> Vec<PageEvent> {
     let download = |id, filename: &str, state: &str| PageEvent::Download {
@@ -81,7 +55,6 @@ fn notices() -> Vec<PageEvent> {
 struct Preview {
     look: Rc<Cell<Look>>,
     last: Rc<RefCell<String>>,
-    badges: Vec<Entity<IpBadge>>,
     menu: Entity<AppMenu>,
     permission: Entity<ChipSelect>,
     profile: Entity<ChipSelect>,
@@ -109,31 +82,6 @@ impl Preview {
                 cx.notify(preview);
             }
         };
-
-        let ip = |ip: &str| {
-            Some(Ok(IpResult {
-                ip: Some(ip.to_owned()),
-                error: None,
-            }))
-        };
-        let badges = [
-            (ip("203.0.113.42"), false),
-            (ip("203.0.113.42"), true),
-            (
-                Some(Err("net::ERR_PROXY_CONNECTION_FAILED".to_owned())),
-                false,
-            ),
-            (None, false),
-        ]
-        .into_iter()
-        .map(|(answer, hidden)| {
-            let host = Rc::new(FakeIp {
-                answer,
-                hidden: Cell::new(hidden),
-            });
-            cx.new(|cx| IpBadge::new(host, look_fn.clone(), cx))
-        })
-        .collect();
 
         let menu = cx.new(|cx| {
             let (look, say) = (look.clone(), say.clone());
@@ -330,7 +278,6 @@ impl Preview {
         Self {
             look,
             last,
-            badges,
             menu,
             permission,
             profile,
@@ -363,8 +310,6 @@ impl Render for Preview {
             .bg(theme.chrome_toolbar)
             .border_b_1()
             .border_color(theme.border)
-            .child(label("IpBadge: shown / hidden / failed / loading"))
-            .children(self.badges.iter().cloned())
             .child(div().flex_1())
             .child(label("AppMenu"))
             .child(self.menu.clone());
