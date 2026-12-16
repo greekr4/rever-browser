@@ -280,8 +280,12 @@ impl Browser {
             Some("api" | "apiScan" | "api_scan") => ScanPurpose::ApiScan,
             _ => ScanPurpose::RedTeam,
         };
-        // A Red Team launch without pages takes 20. An API Scan has no limit.
+        // A Red Team launch without pages takes 20 on an external host, and no cap
+        // ("all") on a trusted one (loopback, lab, or verified-owned). An API Scan
+        // has no limit either way.
+        let trusted = crate::scan::redteam_default_pages(&url).is_none();
         let pages = match purpose {
+            ScanPurpose::RedTeam if trusted => pages,
             ScanPurpose::RedTeam => pages.or(Some(20)),
             ScanPurpose::ApiScan => pages,
         };
@@ -370,6 +374,8 @@ impl Browser {
     pub(crate) fn scan_target_edited(&mut self, cx: &mut Context<Self>) {
         self.scan_target
             .edited(self.views.redteam_target.read(cx).text());
+        // The page budget and the trust badge depend on the target's host.
+        self.refresh_pages_placeholder(cx);
         cx.notify();
     }
 
@@ -423,10 +429,7 @@ impl Browser {
     /// that kind of scan starts with.
     pub(crate) fn set_scan_purpose(&mut self, purpose: ScanPurpose, cx: &mut Context<Self>) {
         self.redteam_purpose = purpose;
-        let pages = crate::scan::pages_placeholder(purpose);
-        self.views
-            .redteam_pages
-            .update(cx, |input, cx| input.set_placeholder(pages, cx));
+        self.refresh_pages_placeholder(cx);
     }
 
     pub fn start_redteam(&mut self, cx: &mut Context<Self>) {
@@ -451,7 +454,10 @@ impl Browser {
             .parse::<u32>()
             .ok()
             .map(|pages| pages.clamp(1, 200))
-            .or_else(|| crate::scan::default_pages(self.redteam_purpose));
+            .or_else(|| match self.redteam_purpose {
+                ScanPurpose::RedTeam => crate::scan::redteam_default_pages(&target),
+                ScanPurpose::ApiScan => crate::scan::default_pages(self.redteam_purpose),
+            });
         self.redteam_pages = pages;
         self.redteam_notice = None;
         self.redteam_cli_env = Vec::new();
@@ -1966,6 +1972,154 @@ fn load_outcome(
 /// (`scan_tab`), and none for a tab anybody else opens.
 pub(super) fn session_source(scan_tab: bool, start: Option<TabId>) -> Option<TabId> {
     start.filter(|_| scan_tab)
+}
+
+/// An open ownership-verification challenge for one external host. The user
+/// publishes [`Self::token`] on the host (a file or a DNS TXT record) and the app
+/// does a plain read to confirm it before trusting the host.
+#[derive(Clone, Debug)]
+pub struct TrustVerify {
+    /// The exact-host key being verified (hostname, with its port if given).
+    pub host: String,
+    /// The random token the user must publish.
+    pub token: String,
+    /// Which proof the user is publishing.
+    pub method: rever_scope::owned::VerifyMethod,
+    /// Where the last check got to.
+    pub status: VerifyStatus,
+}
+
+/// The state of the open challenge's last check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifyStatus {
+    /// Not checked yet.
+    Idle,
+    /// A read is in flight.
+    Checking,
+    /// The read worked but the token was not there yet.
+    NotFound,
+    /// The read itself failed.
+    Failed(String),
+}
+
+impl Browser {
+    /// Open the verification card for the current external target: pick its exact
+    /// host and show a fresh token. Nothing happens when the target has no host.
+    pub fn open_trust_verify(&mut self, cx: &mut Context<Self>) {
+        let target = self.views.redteam_target.read(cx).text().trim().to_owned();
+        let Some(host) = rever_scope::owned::owned_key(&target) else {
+            return;
+        };
+        self.trust_verify = Some(TrustVerify {
+            host,
+            token: rever_scope::owned::new_challenge_token(),
+            method: rever_scope::owned::VerifyMethod::WellKnown,
+            status: VerifyStatus::Idle,
+        });
+        cx.notify();
+    }
+
+    pub fn close_trust_verify(&mut self, cx: &mut Context<Self>) {
+        self.trust_verify = None;
+        cx.notify();
+    }
+
+    pub fn set_verify_method(
+        &mut self,
+        method: rever_scope::owned::VerifyMethod,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(verify) = self.trust_verify.as_mut() {
+            verify.method = method;
+            verify.status = VerifyStatus::Idle;
+        }
+        cx.notify();
+    }
+
+    /// Fetch the published proof and, on a match, add the host to the verified set.
+    /// The read runs off the UI thread; the result updates the card.
+    pub fn check_trust_verify(&mut self, cx: &mut Context<Self>) {
+        let Some(verify) = self.trust_verify.clone() else {
+            return;
+        };
+        if verify.status == VerifyStatus::Checking {
+            return;
+        }
+        if let Some(open) = self.trust_verify.as_mut() {
+            open.status = VerifyStatus::Checking;
+        }
+        cx.notify();
+        let (host, token, method) = (verify.host.clone(), verify.token.clone(), verify.method);
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { crate::trusted_hosts::verify(&host, &token, method) })
+                .await;
+            let _ = this.update(cx, |this, cx| this.finish_trust_verify(&outcome, cx));
+        })
+        .detach();
+    }
+
+    fn finish_trust_verify(
+        &mut self,
+        outcome: &crate::trusted_hosts::VerifyOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::trusted_hosts::VerifyOutcome;
+        // The card may have been closed, or its host changed, while the read ran.
+        let Some(verify) = self.trust_verify.as_mut() else {
+            return;
+        };
+        match outcome {
+            VerifyOutcome::Verified => {
+                let (host, method) = (verify.host.clone(), verify.method);
+                if rever_scope::owned::OwnedHostStore::new(&data_dir())
+                    .add(&host, method, now_ms())
+                    .is_ok()
+                {
+                    self.trust_verify = None;
+                    self.refresh_pages_placeholder(cx);
+                } else {
+                    verify.status =
+                        VerifyStatus::Failed("could not save the verified host".to_owned());
+                }
+            }
+            VerifyOutcome::TokenNotFound => verify.status = VerifyStatus::NotFound,
+            VerifyOutcome::Failed(error) => verify.status = VerifyStatus::Failed(error.clone()),
+        }
+        cx.notify();
+    }
+
+    /// Drop a verified-owned host, re-fencing it.
+    pub fn remove_trusted_host(&mut self, host: String, cx: &mut Context<Self>) {
+        let _ = rever_scope::owned::OwnedHostStore::new(&data_dir()).remove(&host);
+        self.refresh_pages_placeholder(cx);
+        cx.notify();
+    }
+
+    /// The verified-owned hosts, newest first.
+    pub fn trusted_hosts(&self) -> Vec<rever_scope::owned::OwnedHost> {
+        rever_scope::owned::OwnedHostStore::new(&data_dir()).list()
+    }
+
+    /// The trust tier of the current target, for the panel's badge.
+    pub fn target_trust_tier(&self, cx: &Context<Self>) -> rever_scope::fence::TrustTier {
+        let target = self.views.redteam_target.read(cx).text().trim().to_owned();
+        rever_scope::fence::trust_tier(&rever_core::address::normalize_address(&target))
+    }
+
+    /// Set the Pages placeholder to the budget the current target and purpose start
+    /// with: `all` for a trusted Red Team target, the number otherwise.
+    pub(super) fn refresh_pages_placeholder(&mut self, cx: &mut Context<Self>) {
+        let target = self.views.redteam_target.read(cx).text().trim().to_owned();
+        let placeholder = match self.redteam_purpose {
+            ScanPurpose::RedTeam => crate::scan::redteam_pages_placeholder(&target),
+            ScanPurpose::ApiScan => crate::scan::pages_placeholder(self.redteam_purpose),
+        };
+        self.views
+            .redteam_pages
+            .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+    }
 }
 
 #[cfg(test)]

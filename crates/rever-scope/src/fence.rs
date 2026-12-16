@@ -65,6 +65,12 @@ struct State {
     // lab_target tool. Stored as scope_key()s so loopback-style entries are
     // port-specific; a bare host opens all its ports. Opt-in and off by default.
     lab_hosts: Vec<String>,
+    // Verified-owned hosts: externally hosted sites the user has PROVEN they own
+    // by passing the ownership-verification challenge (crate::owned). Loaded from
+    // disk at startup and matched by EXACT host (owned_key), never folded to the
+    // registrable domain. is_lab_host folds these in, so the fence and every
+    // probe treat a verified host exactly as a lab host. Off by default.
+    owned_hosts: Vec<String>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -73,6 +79,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     scan_tabs: Vec::new(),
     blocks: VecDeque::new(),
     lab_hosts: Vec::new(),
+    owned_hosts: Vec::new(),
 });
 
 /// Loopback = your own machine, so mutating it during a red-team scan is safe and
@@ -113,8 +120,19 @@ pub fn clear_lab_hosts() {
     lock(&STATE).lab_hosts.clear();
 }
 
-/// Whether `url`'s host was marked a disposable lab target (fence steps aside).
+/// Whether `url`'s host is a disposable target the fence steps aside for: a host
+/// marked this session via the lab_target tool, OR a verified-owned host the user
+/// proved they control ([`is_verified_owned_host`]). Folding the two means every
+/// probe and send-gate that already gates on a lab host treats a verified-owned
+/// host identically, with no extra probe types and no change to the throttles.
 pub fn is_lab_host(url: &str) -> bool {
+    is_session_lab_host(url) || is_verified_owned_host(url)
+}
+
+/// A host marked a lab target for this session only, via the lab_target tool
+/// (scope_key match, so subdomains are included). Does not include verified-owned
+/// hosts; [`is_lab_host`] is the combined check the fence uses.
+pub fn is_session_lab_host(url: &str) -> bool {
     let state = lock(&STATE);
     if state.lab_hosts.is_empty() {
         return false;
@@ -124,6 +142,62 @@ pub fn is_lab_host(url: &str) -> bool {
     };
     let bare = key.split(':').next().unwrap_or("");
     state.lab_hosts.contains(&key) || (bare != key && state.lab_hosts.iter().any(|h| h == bare))
+}
+
+/// Replace the in-memory verified-owned-host list (exact-host keys from
+/// [`crate::owned::owned_key`]). The persistent store owns the file and calls
+/// this to keep the fence in step; it is not the public add/remove path.
+pub fn set_owned_hosts<S: AsRef<str>>(hosts: &[S]) {
+    lock(&STATE).owned_hosts = hosts.iter().map(|h| h.as_ref().to_string()).collect();
+}
+
+pub fn get_owned_hosts() -> Vec<String> {
+    lock(&STATE).owned_hosts.clone()
+}
+
+pub fn clear_owned_hosts() {
+    lock(&STATE).owned_hosts.clear();
+}
+
+/// Whether `url`'s EXACT host (hostname plus any port, never the registrable
+/// domain) is in the verified-owned set. A bare stored host covers all its ports.
+pub fn is_verified_owned_host(url: &str) -> bool {
+    let state = lock(&STATE);
+    if state.owned_hosts.is_empty() {
+        return false;
+    }
+    let Some(key) = crate::owned::owned_key(url) else {
+        return false;
+    };
+    let bare = key.split(':').next().unwrap_or("");
+    state.owned_hosts.contains(&key) || (bare != key && state.owned_hosts.iter().any(|h| h == bare))
+}
+
+/// The trust tier of `url`, for the panel's badge. Loopback and lab (session)
+/// and verified-owned hosts all let the fence step aside; an external host does
+/// not until the user proves they own it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustTier {
+    /// The user's own machine (localhost / 127.x / ::1): active probes by default.
+    Loopback,
+    /// A host proven owned via the verification challenge.
+    VerifiedOwned,
+    /// A host marked a lab target for this session via the lab_target tool.
+    Lab,
+    /// An external host that is none of the above: active probes are held off.
+    External,
+}
+
+pub fn trust_tier(url: &str) -> TrustTier {
+    if is_loopback_host(url) {
+        TrustTier::Loopback
+    } else if is_verified_owned_host(url) {
+        TrustTier::VerifiedOwned
+    } else if is_session_lab_host(url) {
+        TrustTier::Lab
+    } else {
+        TrustTier::External
+    }
 }
 
 const MUTATION_METHODS: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
@@ -335,6 +409,7 @@ mod tests {
             release_strict_fence();
         }
         clear_lab_hosts();
+        clear_owned_hosts();
         crate::scope::clear_scope();
     }
 
@@ -355,6 +430,29 @@ mod tests {
         for m in ["GET", "HEAD", "OPTIONS"] {
             assert_eq!(fence_reason(m, "https://x.test/api/items"), None);
         }
+    }
+
+    #[test]
+    fn trust_tier_names_the_set_a_host_is_in() {
+        let _clean = isolated(reset);
+        assert_eq!(trust_tier("http://localhost:3000/"), TrustTier::Loopback);
+        assert_eq!(trust_tier("http://127.0.0.1:8099/"), TrustTier::Loopback);
+        // External until marked or verified.
+        assert_eq!(
+            trust_tier("https://staging.example.com/"),
+            TrustTier::External
+        );
+        // A session lab mark reads as Lab; a verified host reads as VerifiedOwned
+        // and wins over a session mark of the same host.
+        set_lab_hosts(&["staging.example.com"]);
+        assert_eq!(trust_tier("https://staging.example.com/"), TrustTier::Lab);
+        set_owned_hosts(&["staging.example.com"]);
+        assert_eq!(
+            trust_tier("https://staging.example.com/"),
+            TrustTier::VerifiedOwned
+        );
+        // Loopback always wins.
+        assert_eq!(trust_tier("http://localhost/"), TrustTier::Loopback);
     }
 
     #[test]

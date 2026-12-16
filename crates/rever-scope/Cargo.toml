@@ -14,3 +14,5 @@ regex = "1"
 url = "2"
 # Decodes a path and query the way the server reads them.
 percent-encoding = "2"
+# Unguessable ownership-verification challenge tokens (crate::owned).
+getrandom = "0.3"
