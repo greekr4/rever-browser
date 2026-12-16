@@ -2120,6 +2120,25 @@ impl ScanRun {
         !matches!(self.phase, Phase::Done | Phase::Failed(_))
     }
 
+    /// Do not drive the watch animation during backoff or while stopping.
+    pub(crate) fn watch_running(&self) -> bool {
+        self.running() && !self.stop && self.pause_until.is_none_or(|until| Instant::now() >= until)
+    }
+
+    /// The last action stays on the agent card. Only the live caption tracks the gap
+    /// between a tool result and the next call.
+    pub(crate) fn thinking(&self, tab: usize) -> Option<&'static str> {
+        self.pool
+            .iter()
+            .any(|turn| {
+                !turn.done && turn.pending_calls.is_empty() && self.tab_of_turn(turn) == Some(tab)
+            })
+            .then(|| {
+                let step = self.started.elapsed().as_millis() / 275 % 4;
+                ["thinking", "thinking.", "thinking..", "thinking..."][step as usize]
+            })
+    }
+
     /// Seconds since the scan started (the dialog's live clock).
     pub fn elapsed_secs(&self) -> u32 {
         self.started.elapsed().as_secs() as u32
@@ -9282,6 +9301,25 @@ mod api_scan_tests {
                 ),
                 (true, 1, Some(0), true)
             );
+        }
+
+        #[test]
+        fn the_watch_caption_thinks_only_between_calls_of_a_live_worker() {
+            let mut scan = sharing(8);
+            let mut turn = live_turn(LAB);
+            let mut events = action("browser_click", LAB);
+            let result = events.pop().unwrap();
+            scan.apply_events(&mut turn, events);
+            scan.pool.push(turn);
+            assert!(scan.thinking(0).is_none());
+            let mut turn = scan.pool.pop().unwrap();
+            scan.apply_events(&mut turn, vec![result]);
+            scan.pool.push(turn);
+            assert!(scan.thinking(0).is_some());
+            scan.pause_until = Some(Instant::now() + Duration::from_secs(1));
+            assert!(!scan.watch_running());
+            scan.pool[0].done = true;
+            assert!(scan.thinking(0).is_none());
         }
 
         #[test]

@@ -2426,6 +2426,34 @@ impl Browser {
                 });
                 settle(1500).await;
                 report_shot(&dir, "scan-thumbs-return.png");
+                // The same gesture at three ages on the first still page.
+                for (ms, name) in [(110, "travel"), (550, "arrival"), (2000, "idle")] {
+                    let _ = this.update(cx, |this, cx| {
+                        use rever_tools_browser::action_marks::{ActionMark, MarkKind, RefPoint};
+                        let Some(agent) = this.scan_agents.first() else {
+                            return;
+                        };
+                        let tap = |x, y| ActionMark {
+                            tab: agent.tab,
+                            kind: MarkKind::Click,
+                            point: RefPoint {
+                                x, y, left: x - 44.0, top: y - 12.0,
+                                width: 88.0, height: 24.0,
+                            },
+                            label: "Load more".into(),
+                            typed: None,
+                        };
+                        let at = Instant::now() - Duration::from_millis(ms);
+                        this.scan_marks.clear();
+                        let marks = &mut this.scan_marks;
+                        let from = at - Duration::from_secs(1);
+                        crate::shell::keep_marks(marks, vec![tap(65.0, 95.0)], from);
+                        crate::shell::keep_marks(marks, vec![tap(305.0, 210.0)], at);
+                        cx.notify();
+                    });
+                    settle(100).await;
+                    report_shot(&dir, &format!("scan-cursor-{name}.png"));
+                }
                 let _ = this.update(cx, |_, cx| cx.quit());
             })
             .detach();

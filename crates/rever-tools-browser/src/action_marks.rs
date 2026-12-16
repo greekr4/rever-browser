@@ -13,6 +13,8 @@ const CAP: usize = 32;
 pub enum MarkKind {
     Click,
     Type,
+    ScrollUp,
+    ScrollDown,
 }
 
 /// One action of a worker on its tab.
@@ -21,7 +23,7 @@ pub struct ActionMark {
     /// The tab's `browser_tabs` index.
     pub tab: usize,
     pub kind: MarkKind,
-    /// The element's box and the point acted on, in the page's CSS pixels.
+    /// The element's box and point in CSS pixels. Scrolls supply the viewport centre.
     pub point: RefPoint,
     /// The element as `role "name"`.
     pub label: String,
