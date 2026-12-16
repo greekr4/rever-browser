@@ -5111,6 +5111,45 @@ mod tests {
     }
 
     #[test]
+    fn scan_target_follows_the_neighbour_and_a_popup_as_its_url_changes() {
+        let source = redteam::TargetSource::Page;
+        let tabs = [web_tab(1, "https://a.test/"), web_tab(2, "https://b.test/")];
+        let next =
+            space_rules::neighbour_after_close(&tabs.each_ref().map(|t| t.space), 0).unwrap();
+        assert_eq!(source.page(&tabs[next], false), Some("https://b.test/"));
+
+        let (space, shown) = popup_place(Some(tabs[next].space), SpaceId(2));
+        assert!(shown);
+        let mut popup = Tab::new(TabId(3), space, String::new(), "".into());
+        assert_eq!(source.page(&popup, false), None);
+        // An initial load, a redirect, replaceState, back and forward reuse the same tab.
+        for url in [
+            "https://a.test/",
+            "https://b.test/",
+            "https://b.test/new",
+            "https://a.test/",
+            "https://b.test/new",
+        ] {
+            popup.url = url.to_owned();
+            assert_eq!(source.page(&popup, false), Some(url));
+        }
+    }
+
+    #[test]
+    fn scan_target_catches_up_at_scan_end_only_when_following() {
+        let mut tab = web_tab(1, "https://a.test/");
+        let mut typed = redteam::TargetSource::Page;
+        typed.edited("manual");
+        let page = redteam::TargetSource::Page;
+        assert_eq!(page.page(&tab, false), Some("https://a.test/"));
+        tab.url = "https://b.test/".to_owned();
+        assert_eq!(page.page(&tab, true), None);
+        assert_eq!(page.page(&tab, false), Some("https://b.test/"));
+        assert_eq!(typed.page(&tab, false), None);
+        assert_eq!(redteam::TargetSource::Launch.page(&tab, false), None);
+    }
+
+    #[test]
     fn scan_target_ignores_non_pages_and_running_or_external_scans() {
         let source = redteam::TargetSource::Page;
         for tab in [

@@ -1031,6 +1031,7 @@ impl Browser {
         // scan is back in place (open_report_window reads self.scan).
         let finished = was_running && !scan.running();
         if finished {
+            self.follow_scan_target(cx);
             if scan.purpose() == ScanPurpose::ApiScan {
                 self.stores.traffic.lock().unwrap().observe_evictions(None);
                 scan.capture.lock().unwrap().finish();
