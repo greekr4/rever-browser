@@ -13,6 +13,17 @@ use super::{
 const KEEP: usize = 30;
 const WINDOW_MS: u64 = 3000;
 
+pub(super) fn request_agent(
+    tab: Option<u64>,
+    agents: &[crate::scan::ScanAgent],
+    webview: impl Fn(usize) -> Option<u64>,
+) -> Option<u32> {
+    let tab = tab?;
+    agents
+        .iter()
+        .find_map(|agent| (webview(agent.tab)? == tab).then_some(agent.number))
+}
+
 // A rail frame can lag behind a paint by half a second. Only a successful
 // capture of the most recent paint can supply coordinates for a new gesture.
 type Viewport = (u32, u32, f32);
@@ -170,7 +181,7 @@ impl Discoveries {
         let picture = self.pair(row.tab_id, row.started_at).map(|s| s.image.id);
         let mut card = Card {
             created: Instant::now(),
-            number: picture.and(number),
+            number,
             endpoint: endpoint
                 .split(['?', '#'])
                 .next()
@@ -741,19 +752,51 @@ mod tests {
     }
 
     #[test]
-    fn only_paired_discoveries_identify_an_agent() {
+    fn a_paired_discovery_keeps_its_picture_and_agent() {
         let mut feed = Discoveries::default();
         feed.shots.push_back(shot(2, 100));
-        let mut row = StoredRequest {
+        let row = StoredRequest {
             tab_id: Some(2),
             started_at: 105,
             ..Default::default()
         };
         feed.add(1, "PATCH https://b.test/items", &row, Some(3));
-        row.started_at = 4000;
-        feed.add(2, "PATCH https://b.test/items", &row, Some(3));
         assert_eq!(feed.cards[&1].number, Some(3));
-        assert_eq!(feed.cards[&2].number, None);
-        assert_eq!(feed.cards[&2].endpoint.as_str(), "PATCH /items");
+        assert!(feed.picture(&feed.cards[&1]).is_some());
+        assert_eq!(feed.cards[&1].endpoint.as_str(), "PATCH /items");
+    }
+
+    fn unpaired_agent(method: &str, tab_id: u64) -> Option<u32> {
+        let agents =
+            crate::scan::ScanRun::ui_shot_agents("https://b.test/", &[(0, 0); 2], 5).agents();
+        let row = StoredRequest {
+            method: method.into(),
+            tab_id: Some(tab_id),
+            ..Default::default()
+        };
+        let number = request_agent(row.tab_id, &agents, |slot| match slot {
+            5 => Some(41),
+            6 => Some(73),
+            _ => None,
+        });
+        let mut feed = Discoveries::default();
+        feed.add(1, &format!("{method} https://b.test/items"), &row, number);
+        assert!(feed.picture(&feed.cards[&1]).is_none());
+        feed.cards[&1].number
+    }
+
+    #[test]
+    fn unpaired_get_shows_the_agent_assigned_to_the_tab() {
+        assert_eq!(unpaired_agent("GET", 73), Some(2));
+    }
+
+    #[test]
+    fn unpaired_options_shows_the_agent_assigned_to_the_tab() {
+        assert_eq!(unpaired_agent("OPTIONS", 73), Some(2));
+    }
+
+    #[test]
+    fn unassigned_tab_has_no_agent() {
+        assert_eq!(unpaired_agent("GET", 99), None);
     }
 }
