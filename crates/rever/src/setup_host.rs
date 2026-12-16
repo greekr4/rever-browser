@@ -13,7 +13,7 @@ use gpui::{App, Task, WeakEntity, prelude::*};
 use rever_tools_api::tool::Browser as PageBrowser;
 use rever_ui_setup::host::{
     AgentHealth, BrowserId, BrowserImportOptions, BrowserImportResult, BrowserInfo, BrowserProfile,
-    BrowserProfileInfo, KeyProvider, ProfileKind, SetupHost,
+    KeyProvider, ProfileKind, SetupHost,
 };
 use rever_ui_setup::profiles::DEFAULT_PROFILE_ID;
 use rever_ui_state::Storage;
@@ -29,7 +29,9 @@ use crate::profile_windows::{
     Profiles, WindowSpec, ephemeral_folder, leave_cookies, open_window, proxy_uri,
     restart_with_proxy, this_window,
 };
-use crate::storage_host::{chrome_installed, import_chrome, read_chrome};
+use crate::storage_host::{
+    browser_by_id, import_browser, installed_browsers, profile_infos, read_browser,
+};
 
 /// Whether this user is past the first run: an agent was picked or the guide skipped,
 /// here or before the guide existed. A self-check run never shows it.
@@ -46,6 +48,17 @@ fn same_shape<T: Serialize, U: DeserializeOwned + Default>(value: T) -> U {
     serde_json::to_value(value)
         .and_then(serde_json::from_value)
         .unwrap_or_default()
+}
+
+/// The setup UI's id for a browser the cookie importer reads.
+fn browser_id(browser: rever_cookie_import::Browser) -> Option<BrowserId> {
+    same_shape::<_, Option<BrowserId>>(browser.id())
+}
+
+/// The cookie importer's browser for a setup UI id; Firefox and Safari are not read yet.
+fn import_kind(id: BrowserId) -> Result<rever_cookie_import::Browser, String> {
+    let id: String = same_shape(id);
+    browser_by_id(&id)
 }
 
 pub(crate) struct SetupBridge {
@@ -133,15 +146,17 @@ impl SetupHost for SetupBridge {
     }
 
     fn browsers(&self, _: &mut App) -> Task<Vec<BrowserInfo>> {
-        let chrome = chrome_installed().then(|| BrowserInfo {
-            id: BrowserId::Chrome,
-            name: "Chrome".to_owned(),
-            profiles: vec![BrowserProfileInfo {
-                id: "Default".to_owned(),
-                name: "Default".to_owned(),
-            }],
-        });
-        Task::ready(chrome.into_iter().collect())
+        let browsers = installed_browsers()
+            .iter()
+            .filter_map(|installed| {
+                Some(BrowserInfo {
+                    id: browser_id(installed.browser)?,
+                    name: installed.browser.name().to_owned(),
+                    profiles: same_shape(profile_infos(installed)),
+                })
+            })
+            .collect();
+        Task::ready(browsers)
     }
 
     fn browser_import(
@@ -149,9 +164,10 @@ impl SetupHost for SetupBridge {
         opts: BrowserImportOptions,
         cx: &mut App,
     ) -> Task<Result<BrowserImportResult, String>> {
-        if opts.browser != BrowserId::Chrome {
-            return Task::ready(Err("only Chrome can be imported yet".to_owned()));
-        }
+        let browser = match import_kind(opts.browser) {
+            Ok(browser) => browser,
+            Err(error) => return Task::ready(Err(error)),
+        };
         // Into a new profile: its window has its own jar, so the cookies wait in its
         // folder and the window opens once they are there.
         let waiting = (opts.shared != Some(true))
@@ -162,7 +178,8 @@ impl SetupHost for SetupBridge {
             let app = std::env::current_exe().map_err(|error| error.to_string());
             return cx.background_spawn(async move {
                 let hosts = opts.hosts.filter(|hosts| !hosts.is_empty());
-                let (cookies, mut result) = read_chrome(opts.profile.as_deref(), hosts.as_deref())?;
+                let (cookies, mut result) =
+                    read_browser(browser, opts.profile.as_deref(), hosts.as_deref())?;
                 leave_cookies(&spec.folder, &cookies)?;
                 open_window(&app?, &spec)?;
                 result.imported = cookies.len() as u64;
@@ -171,7 +188,7 @@ impl SetupHost for SetupBridge {
         }
         let page = self.page.clone();
         cx.background_spawn(async move {
-            import_chrome(page, opts.profile, opts.hosts)
+            import_browser(page, browser, opts.profile, opts.hosts)
                 .await
                 .map(same_shape)
         })

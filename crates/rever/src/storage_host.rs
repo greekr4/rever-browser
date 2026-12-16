@@ -1,5 +1,5 @@
 //! The storage panel's [`StorageHost`], backed by the engine. Only the cookie
-//! surface (list/set/delete) and the Chrome cookie import are wired — that is
+//! surface (list/set/delete) and the browser cookie import are wired — that is
 //! the ported feature; the localStorage / persistence / downloads / dialog tabs
 //! of the panel are not plumbed yet and return defaults or "not yet".
 //!
@@ -48,35 +48,64 @@ fn cookie_url(domain: &str, path: &str) -> String {
     format!("https://{host}{path}")
 }
 
-/// Whether this Mac has a Chrome whose cookies can be read.
-pub(crate) fn chrome_installed() -> bool {
-    std::env::var_os("HOME").is_some_and(|home| {
-        std::path::Path::new(&home)
-            .join("Library/Application Support/Google/Chrome/Default/Cookies")
-            .exists()
-    })
+/// The browsers on this Mac whose cookies can be read, each with its profiles.
+pub(crate) fn installed_browsers() -> Vec<rever_cookie_import::Installed> {
+    std::env::var_os("HOME")
+        .map(|home| rever_cookie_import::installed(std::path::Path::new(&home)))
+        .unwrap_or_default()
 }
 
-/// Copy Chrome's cookies into the engine's jar. Reading Chrome's key makes macOS
+/// The UI's profile entries for one installed browser.
+pub(crate) fn profile_infos(installed: &rever_cookie_import::Installed) -> Vec<BrowserProfileInfo> {
+    installed
+        .profiles
+        .iter()
+        .map(|profile| BrowserProfileInfo {
+            id: profile.dir.clone(),
+            name: profile.name.clone(),
+        })
+        .collect()
+}
+
+/// The browser the UI asked for by id, or the error line it shows.
+pub(crate) fn browser_by_id(id: &str) -> Result<rever_cookie_import::Browser, String> {
+    rever_cookie_import::Browser::from_id(id).ok_or_else(|| UNSUPPORTED_BROWSER.to_owned())
+}
+
+/// The error line the import views show for a browser that cannot be read yet.
+pub(crate) const UNSUPPORTED_BROWSER: &str = "import.unsupportedBrowser";
+
+/// Copy a browser's cookies into the engine's jar. Reading its key makes macOS
 /// ask for the Keychain.
-pub(crate) async fn import_chrome(
-    browser: Arc<dyn Browser>,
+pub(crate) async fn import_browser(
+    page: Arc<dyn Browser>,
+    browser: rever_cookie_import::Browser,
     profile: Option<String>,
     hosts: Option<Vec<String>>,
 ) -> Result<BrowserImportResult, String> {
-    let (cookies, mut result) = read_chrome(profile.as_deref(), hosts.as_deref())?;
-    result.imported = store_cookies(browser.as_ref(), &cookies).await;
-    result.skipped = cookies.len() as u64 - result.imported;
+    let (cookies, mut result) = read_browser(browser, profile.as_deref(), hosts.as_deref())?;
+    result.imported = store_cookies(page.as_ref(), &cookies).await;
+    result.skipped += cookies.len() as u64 - result.imported;
     Ok(result)
 }
 
-/// Chrome's cookies, decrypted, and the counts an import reports; `imported` is for
-/// whoever stores them to fill in.
-pub(crate) fn read_chrome(
+/// A browser's cookies, decrypted, and the counts an import reports; `imported` is
+/// for whoever stores them to fill in. An error's first line is the code the UI
+/// translates, the second the detail.
+pub(crate) fn read_browser(
+    browser: rever_cookie_import::Browser,
     profile: Option<&str>,
     hosts: Option<&[String]>,
 ) -> Result<(Vec<Cookie>, BrowserImportResult), String> {
-    let summary = rever_cookie_import::import_chrome_macos(profile, hosts)?;
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    let summary = rever_cookie_import::import(
+        std::path::Path::new(&home),
+        browser,
+        profile,
+        hosts,
+        &rever_cookie_import::Keychain,
+    )
+    .map_err(|error| format!("{}\n{error}", error.code()))?;
     let cookies = summary
         .cookies
         .into_iter()
@@ -88,13 +117,13 @@ pub(crate) fn read_chrome(
             expires: c.expires,
             http_only: c.http_only,
             secure: c.secure,
-            same_site: None,
+            same_site: c.same_site.map(str::to_owned),
         })
         .collect();
     let result = BrowserImportResult {
         ok: true,
         imported: 0,
-        skipped: 0,
+        skipped: summary.expired,
         undecryptable: summary.undecryptable,
         total: summary.total,
         error: None,
@@ -102,12 +131,25 @@ pub(crate) fn read_chrome(
     Ok((cookies, result))
 }
 
-/// Put the cookies in the engine's jar; returns how many it took.
+/// The cookie as `set_cookie` takes it for an import, and the URL it is set from.
+/// A browser's `host_key` without a leading dot is a host-only cookie: it must
+/// reach the engine without a Domain attribute, or the engine widens it to every
+/// subdomain and drops `__Host-` cookies outright.
+fn import_target(cookie: &Cookie) -> (String, Cookie) {
+    let url = cookie_url(&cookie.domain, &cookie.path);
+    let mut cookie = cookie.clone();
+    if !cookie.domain.starts_with('.') {
+        cookie.domain.clear();
+    }
+    (url, cookie)
+}
+
+/// Put imported cookies in the engine's jar; returns how many it took.
 pub(crate) async fn store_cookies(browser: &dyn Browser, cookies: &[Cookie]) -> u64 {
     let mut stored = 0;
     for cookie in cookies {
-        let url = cookie_url(&cookie.domain, &cookie.path);
-        if browser.set_cookie(&url, cookie.clone()).await.is_ok() {
+        let (url, cookie) = import_target(cookie);
+        if browser.set_cookie(&url, cookie).await.is_ok() {
             stored += 1;
         }
     }
@@ -204,16 +246,15 @@ impl StorageHost for StorageBridge {
     }
 
     fn browsers(&self, _: &mut App) -> Call<Vec<BrowserInfo>> {
-        // Profiles beyond Default are not enumerated yet.
-        let chrome = chrome_installed().then(|| BrowserInfo {
-            id: "chrome".to_owned(),
-            name: "Chrome".to_owned(),
-            profiles: vec![BrowserProfileInfo {
-                id: "Default".to_owned(),
-                name: "Default".to_owned(),
-            }],
-        });
-        Task::ready(Ok(chrome.into_iter().collect()))
+        let browsers = installed_browsers()
+            .iter()
+            .map(|installed| BrowserInfo {
+                id: installed.browser.id().to_owned(),
+                name: installed.browser.name().to_owned(),
+                profiles: profile_infos(installed),
+            })
+            .collect();
+        Task::ready(Ok(browsers))
     }
 
     fn browser_import(
@@ -221,14 +262,13 @@ impl StorageHost for StorageBridge {
         options: BrowserImportOptions,
         cx: &mut App,
     ) -> Call<BrowserImportResult> {
-        if options.browser != "chrome" {
-            return Task::ready(Err(format!(
-                "only Chrome import is supported yet, not \"{}\"",
-                options.browser
-            )));
-        }
-        cx.background_spawn(import_chrome(
+        let browser = match browser_by_id(&options.browser) {
+            Ok(browser) => browser,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        cx.background_spawn(import_browser(
             self.browser.clone(),
+            browser,
             options.profile,
             options.hosts,
         ))
@@ -252,5 +292,48 @@ impl StorageHost for StorageBridge {
 
     fn clear_dialog_history(&self, _: &mut App) -> Call<bool> {
         Task::ready(Err(NOT_YET.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn imported(domain: &str, name: &str) -> Cookie {
+        Cookie {
+            name: name.to_owned(),
+            value: "v".to_owned(),
+            domain: domain.to_owned(),
+            path: "/".to_owned(),
+            secure: true,
+            ..Cookie::default()
+        }
+    }
+
+    #[test]
+    fn host_only_cookies_reach_the_engine_without_a_domain() {
+        let (url, cookie) = import_target(&imported("github.com", "__Host-user_session"));
+        assert_eq!(url, "https://github.com/");
+        assert_eq!(cookie.domain, "");
+        assert_eq!(cookie.name, "__Host-user_session");
+    }
+
+    #[test]
+    fn domain_cookies_keep_their_domain() {
+        let (url, cookie) = import_target(&imported(".example.test", "sid"));
+        assert_eq!(url, "https://example.test/");
+        assert_eq!(cookie.domain, ".example.test");
+    }
+
+    #[test]
+    fn unknown_browser_ids_get_the_unsupported_code() {
+        assert_eq!(
+            browser_by_id("firefox"),
+            Err(UNSUPPORTED_BROWSER.to_owned())
+        );
+        assert_eq!(
+            browser_by_id("brave"),
+            Ok(rever_cookie_import::Browser::Brave)
+        );
     }
 }

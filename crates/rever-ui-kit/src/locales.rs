@@ -246,12 +246,12 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "{n}개는 복호화할 수 없어 건너뛰었습니다",
     ),
     ("import.browser", "Browser", "브라우저"),
-    (
-        "import.chromeOnly",
-        "Only Chrome is supported.",
-        "Chrome만 지원합니다.",
-    ),
     ("import.close", "Done", "완료"),
+    (
+        "import.dbUnreadable",
+        "The cookie file could not be read. Quit the browser and try again.",
+        "쿠키 파일을 읽지 못했습니다. 브라우저를 끄고 다시 시도해 주세요.",
+    ),
     (
         "import.done",
         "Imported {n} cookies",
@@ -267,16 +267,66 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "Cookie import failed.",
         "쿠키 가져오기에 실패했습니다.",
     ),
+    (
+        "import.keyNotFound",
+        "The browser's key is not in the Keychain. Open the browser once and try again.",
+        "Keychain에 브라우저 키가 없습니다. 브라우저를 한 번 연 뒤 다시 시도해 주세요.",
+    ),
+    (
+        "import.keychainDenied",
+        "Keychain access was not allowed. Allow it and try again.",
+        "Keychain 접근이 허용되지 않았습니다. 허용한 뒤 다시 시도해 주세요.",
+    ),
     ("import.later", "Not now", "나중에"),
+    (
+        "import.noProfile",
+        "This profile has no cookies to import.",
+        "이 프로필에는 가져올 쿠키가 없습니다.",
+    ),
     (
         "import.none",
         "No supported browser found.",
         "가져올 수 있는 브라우저가 없습니다.",
     ),
     (
+        "import.notInstalled",
+        "This browser is not installed.",
+        "이 브라우저는 설치되어 있지 않습니다.",
+    ),
+    (
         "import.nothingImported",
         "No cookies could be imported.",
         "가져올 수 있는 쿠키가 없습니다.",
+    ),
+    (
+        "import.privacyDenied",
+        "macOS blocked access to the browser's cookies. Turn on Rever Browser in Full Disk Access, then quit and reopen Rever.",
+        "macOS가 브라우저 쿠키 접근을 막았습니다. 전체 디스크 접근 권한에서 Rever Browser를 켠 뒤 앱을 다시 열어 주세요.",
+    ),
+    (
+        "import.privacySettings",
+        "Open System Settings",
+        "시스템 설정 열기",
+    ),
+    (
+        "import.privacyStep1",
+        "Press Open System Settings.",
+        "시스템 설정 열기를 누릅니다.",
+    ),
+    (
+        "import.privacyStep2",
+        "Turn on Rever Browser in Full Disk Access. If it is not listed add it with the + button.",
+        "전체 디스크 접근 권한에서 Rever Browser를 켭니다. 목록에 없으면 + 버튼으로 추가합니다.",
+    ),
+    (
+        "import.privacyStep3",
+        "Reopen Rever Browser and press Try again.",
+        "Rever Browser를 다시 연 뒤 다시 시도를 누릅니다.",
+    ),
+    (
+        "import.privacyTitle",
+        "Rever Browser needs permission to read {browser} data",
+        "{browser} 데이터를 읽을 권한이 필요합니다",
     ),
     ("import.profile", "Profile", "프로필"),
     (
@@ -289,6 +339,7 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "Importing {name}…",
         "{name}에서 가져오는 중…",
     ),
+    ("import.retry", "Try again", "다시 시도"),
     ("import.run", "Import", "가져오기"),
     (
         "import.running",
@@ -304,6 +355,16 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "import.unreadable",
         "No cookies could be read.",
         "읽을 수 있는 쿠키가 없습니다.",
+    ),
+    (
+        "import.unsupportedBrowser",
+        "Only Chromium browsers can be imported yet.",
+        "아직은 Chromium 계열 브라우저만 가져올 수 있습니다.",
+    ),
+    (
+        "import.unsupportedDb",
+        "This browser version stores cookies in a format rever cannot read yet.",
+        "이 브라우저 버전의 쿠키 형식은 아직 읽을 수 없습니다.",
     ),
     (
         "ip.errorTitle",
