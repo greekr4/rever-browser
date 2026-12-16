@@ -83,10 +83,42 @@ pub(crate) struct Item {
     pub(crate) earlier: bool,
 }
 
+#[cfg(test)]
+pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
+    report_items(&mut rows.to_vec(), captured)
+}
+
+/// Preserve fixed segments and :id. An extension is not part of the credential.
+fn mask_path(path: &mut String, masked: &HashSet<String>) {
+    // Work backwards so replacing a segment leaves earlier offsets intact.
+    let mut end = path.len();
+    while let Some(slash) = path[..end].rfind('/') {
+        let part = &path[slash + 1..end];
+        if masked.contains(part) {
+            path.replace_range(slash + 1..end, "{key}");
+        } else if let Some((stem, _)) = part.rsplit_once('.')
+            && masked.contains(stem)
+        {
+            path.replace_range(slash + 1..slash + 1 + stem.len(), "{key}");
+        }
+        end = slash;
+    }
+}
+
 /// The endpoints to summarize, one item each: the endpoints of this scan in report
 /// order, then those of an earlier session. When the bound is reached, the earlier
 /// ones are the ones left out. A framework file or a preflight is never one.
-pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
+pub(crate) fn report_items(rows: &mut [EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
+    let paths = rows
+        .iter()
+        .flat_map(|row| row.path.split('/'))
+        .filter(|s| s.len() > 40)
+        .flat_map(|s| [s, s.rsplit_once('.').map_or(s, |(stem, _)| stem)])
+        .collect();
+    let masked = crate::scan_credentials::summary_credentials(captured, &paths);
+    for row in rows.iter_mut() {
+        mask_path(&mut row.path, &masked);
+    }
     let (now, earlier): (Vec<&EndpointRow>, Vec<&EndpointRow>) = rows
         .iter()
         .filter(|row| {
@@ -99,33 +131,36 @@ pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Ite
         .filter(|row| keys.insert(key(&row.host, &row.method, &row.path)))
         .map(|row| Item {
             key: key(&row.host, &row.method, &row.path),
-            line: line(row, captured),
+            line: line(row, captured, &masked),
             earlier: row.earlier_session,
         })
         .collect()
 }
 
-/// The log line that starts the step. It names how many endpoints are of this scan,
-/// the count its closing line gives, how many are of an earlier session and how many
-/// `reused` summaries an earlier scan left ([`crate::summary_store`]).
-pub(crate) fn start_line(items: &[Item], reused: usize) -> String {
-    if items.is_empty() && reused > 0 {
-        return format!("All {reused} summaries are reused from earlier scans");
-    }
-    let earlier = items.iter().filter(|item| item.earlier).count();
-    let now = items.len() - earlier;
-    let mut line = if earlier == 0 {
-        format!("Summarizing {now} endpoint(s) seen in this scan")
+/// Count before splitting the work by summary reuse.
+pub(crate) fn seen_now(items: &[Item]) -> usize {
+    items.iter().filter(|item| !item.earlier).count()
+}
+
+pub(crate) fn start_line(total: usize, now: usize, reused: usize) -> String {
+    let earlier = total - now;
+    let mut line = if reused == total && reused > 0 {
+        format!("All {reused} summaries are reused from earlier scans")
     } else {
-        format!(
-            "Summarizing {} endpoint(s). {now} were seen in this scan and {earlier} in an \
-             earlier session",
-            items.len()
-        )
+        let mut line = format!("Summarizing {} endpoint(s)", total - reused);
+        if reused > 0 {
+            line.push_str(&format!(
+                ". {reused} summaries are reused from earlier scans"
+            ));
+        }
+        line
     };
-    if reused > 0 {
+    if earlier == 0 && reused == 0 {
+        line.push_str(" seen in this scan");
+    } else {
+        let verb = if now == 1 { "was" } else { "were" };
         line.push_str(&format!(
-            ". {reused} summaries are reused from earlier scans"
+            ". {now} {verb} seen in this scan and {earlier} in an earlier session"
         ));
     }
     line
@@ -133,7 +168,7 @@ pub(crate) fn start_line(items: &[Item], reused: usize) -> String {
 
 /// `POST /api/cart/{id0} | path: id0 | json body: qty | effect: write | status: 200 |
 /// response: {ok: boolean}`, masked the way the report masks a URL.
-fn line(row: &EndpointRow, captured: &[StoredRequest]) -> String {
+fn line(row: &EndpointRow, captured: &[StoredRequest], masked: &HashSet<String>) -> String {
     let mut parts = vec![format!("{} {}", row.method.to_ascii_uppercase(), row.path)];
     if let Some(shelf) = &row.shelf {
         let c = &shelf.command;
@@ -141,7 +176,7 @@ fn line(row: &EndpointRow, captured: &[StoredRequest]) -> String {
             (!fields.is_empty()).then(|| {
                 // A name that looks like data goes as a slot, not to the model.
                 let mut names: Vec<String> = Vec::new();
-                for name in fields.keys().map(|name| key_segment(name)) {
+                for name in fields.keys().map(|name| summary_name(name, masked)) {
                     if !names.contains(&name) {
                         names.push(name);
                     }
@@ -157,7 +192,14 @@ fn line(row: &EndpointRow, captured: &[StoredRequest]) -> String {
         }
         parts.extend(names("header", &c.headers));
         if !c.session_headers.is_empty() {
-            parts.push(format!("session header: {}", c.session_headers.join(", ")));
+            parts.push(format!(
+                "session header: {}",
+                c.session_headers
+                    .iter()
+                    .map(|name| summary_name(name, masked))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         parts.push(format!("effect: {}", c.effect));
     }
@@ -168,36 +210,64 @@ fn line(row: &EndpointRow, captured: &[StoredRequest]) -> String {
         let statuses: Vec<String> = statuses.iter().map(u16::to_string).collect();
         parts.push(format!("status: {}", statuses.join(", ")));
     }
-    parts.extend(response_shape(row, captured).map(|shape| format!("response: {shape}")));
+    parts.extend(response_shape(row, captured, masked).map(|shape| format!("response: {shape}")));
     scrub(&parts.join(" | ")).chars().take(LINE_CHARS).collect()
+}
+
+fn summary_name(name: &str, masked: &HashSet<String>) -> String {
+    if masked.contains(name) {
+        "{key}".to_owned()
+    } else {
+        key_segment(name)
+    }
 }
 
 /// The keys and types of the endpoint's newest captured JSON response, or else the
 /// response keys the compiler kept. Never a value.
-fn response_shape(row: &EndpointRow, captured: &[StoredRequest]) -> Option<String> {
+fn response_shape(
+    row: &EndpointRow,
+    captured: &[StoredRequest],
+    masked: &HashSet<String>,
+) -> Option<String> {
     let shelf = row.shelf.as_ref()?;
-    let body = shelf
+    // Without the request, even a top-level pointer can be an echoed value.
+    let evidence = shelf
         .example_request_id()
         .and_then(|id| captured.iter().find(|r| r.request_id == id))
-        .filter(|r| r.response_body_base64 != Some(true))
-        .and_then(|r| r.response_body.as_deref())
+        .filter(|r| r.request_post_data_truncated != Some(true))?;
+    let body = evidence
+        .response_body
+        .as_deref()
+        .filter(|_| evidence.response_body_base64 != Some(true))
         .and_then(|body| serde_json::from_str::<Value>(body).ok());
     match body {
-        Some(body) => Some(shape(&body, 0)),
+        Some(body) => Some(shape(&body, 0, masked)),
         None => {
             let pointers = &shelf.command.response_pointers;
-            let keys: Vec<&str> = pointers
+            let mut keys: Vec<String> = pointers
                 .iter()
                 .take(SHAPE_KEYS)
-                .map(String::as_str)
+                .map(|pointer| {
+                    if masked.contains(pointer.trim_start_matches('/')) {
+                        return "/{key}".to_owned();
+                    }
+                    let mut parts = pointer.trim_start_matches('/').split('/');
+                    let top = summary_name(parts.next().unwrap_or_default(), masked);
+                    if parts.any(|part| masked.contains(part)) {
+                        format!("/{top}/{{key}}")
+                    } else {
+                        format!("/{top}")
+                    }
+                })
                 .collect();
+            keys.sort_by_key(|key| key.contains("{key}"));
             (!keys.is_empty()).then(|| format!("keys {}", keys.join(", ")))
         }
     }
 }
 
 /// `{items: [{id: number}], total: number}`: three levels deep at most.
-fn shape(value: &Value, depth: usize) -> String {
+fn shape(value: &Value, depth: usize, masked: &HashSet<String>) -> String {
     match value {
         Value::Object(_) if depth >= 3 => "object".to_owned(),
         Value::Object(map) => {
@@ -206,8 +276,12 @@ fn shape(value: &Value, depth: usize) -> String {
             let mut names: Vec<String> = Vec::new();
             let mut parts: Vec<String> = Vec::new();
             let mut more = false;
-            for (name, value) in map {
-                let name = key_segment(name);
+            // A sorted object may move an echoed name when a credential
+            // rotates. Keep those slots last so its line stays stable.
+            let plain = map.iter().filter(|(key, _)| !masked.contains(*key));
+            let slots = map.iter().filter(|(key, _)| masked.contains(*key));
+            for (name, value) in plain.chain(slots) {
+                let name = summary_name(name, masked);
                 if names.contains(&name) {
                     continue;
                 }
@@ -215,7 +289,7 @@ fn shape(value: &Value, depth: usize) -> String {
                     more = true;
                     break;
                 }
-                parts.push(format!("{name}: {}", shape(value, depth + 1)));
+                parts.push(format!("{name}: {}", shape(value, depth + 1, masked)));
                 names.push(name);
             }
             if more {
@@ -225,7 +299,7 @@ fn shape(value: &Value, depth: usize) -> String {
         }
         Value::Array(_) if depth >= 3 => "array".to_owned(),
         Value::Array(items) => match items.first() {
-            Some(first) => format!("[{}]", shape(first, depth + 1)),
+            Some(first) => format!("[{}]", shape(first, depth + 1, masked)),
             None => "[]".to_owned(),
         },
         Value::String(_) => "string".to_owned(),
@@ -889,26 +963,24 @@ mod tests {
             row("POST", "/api/cart", false),
         ];
         assert_eq!(
-            start_line(&items(&rows, &[]), 0),
+            start_line(rows.len(), seen_now(&items(&rows, &[])), 0),
             "Summarizing 3 endpoint(s). 2 were seen in this scan and 1 in an earlier session"
         );
         assert_eq!(
-            start_line(&items(&rows[1..], &[]), 0),
+            start_line(2, seen_now(&items(&rows[1..], &[])), 0),
             "Summarizing 2 endpoint(s) seen in this scan"
         );
     }
 
     #[test]
     fn the_start_line_says_how_many_summaries_are_reused() {
-        let rows = [row("GET", "/api/cart", false)];
         assert_eq!(
-            start_line(&items(&rows, &[]), 348),
-            "Summarizing 1 endpoint(s) seen in this scan. 348 summaries are reused from \
-             earlier scans"
+            start_line(349, 11, 348),
+            "Summarizing 1 endpoint(s). 348 summaries are reused from earlier scans. 11 were seen in this scan and 338 in an earlier session"
         );
         assert_eq!(
-            start_line(&[], 2),
-            "All 2 summaries are reused from earlier scans"
+            start_line(2, 1, 2),
+            "All 2 summaries are reused from earlier scans. 1 was seen in this scan and 1 in an earlier session"
         );
     }
 

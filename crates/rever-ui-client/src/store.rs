@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use rever_api_export::capture::{captured_call, is_api_call};
 use rever_cli_spec::cli_spec::CapturedCall;
 use rever_cli_spec::shelf::{SavedRequest, Shelf, ShelfEndpoint, ShelfRequest, ShelfSite};
-use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
+use rever_core::traffic::{StoredRequest, TrafficStore};
 
 use crate::shelf_files::ShelfFiles;
 
@@ -161,15 +161,11 @@ impl ClientStore {
     }
 
     /// The answered API calls of the capture this store has not handed out before.
-    fn new_calls(&mut self, traffic: &TrafficStore) -> Vec<CapturedCall> {
-        let filter = ListFilter {
-            limit: Some(MAX_ENTRIES),
-            ..ListFilter::default()
-        };
-        // The store lists newest first; the compiler reads calls in capture order.
-        let answered: Vec<&StoredRequest> = traffic
-            .list(&filter)
-            .into_iter()
+    fn new_calls(&mut self, rows: &[std::sync::Arc<StoredRequest>]) -> Vec<CapturedCall> {
+        // Live snapshots are newest first. The compiler reads capture order.
+        let answered: Vec<&StoredRequest> = rows
+            .iter()
+            .map(std::sync::Arc::as_ref)
             .rev()
             .filter(|row| is_api_call(row) && row.status.is_some())
             .collect();
@@ -186,14 +182,14 @@ impl ClientStore {
     /// Takes the capture's new API calls in and writes the sites that changed. A call
     /// counts once it has an answer. True when the shelf changed.
     pub fn ingest(&mut self, traffic: &Mutex<TrafficStore>, now: u64) -> bool {
-        let calls = {
-            // A poisoned lock means a capture thread died mid-write: keep what is shown.
+        let snapshot = {
             let Ok(traffic) = traffic.lock() else {
                 return false;
             };
-            self.new_calls(&traffic)
-            // The capture is free again before the shelf is compiled and written.
+            traffic.live_snapshot()
         };
+        let calls = self.new_calls(&snapshot);
+        drop(snapshot);
         if calls.is_empty() {
             return false;
         }

@@ -20,7 +20,9 @@ use rever_cli_spec::shelf::{MAX_ENDPOINTS, ShelfEndpoint, ShelfSite};
 use rever_core::address::normalize_address;
 use rever_core::secret_scan::{PII_PATTERNS, SECRET_PATTERNS, is_sensitive_field, scan_request};
 use rever_core::sweep::{ABSENT_MARKER, is_sweep_path};
-use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore, is_framework_path};
+#[cfg(test)]
+use rever_core::traffic::{ListFilter, TrafficStore};
+use rever_core::traffic::{StoredRequest, is_framework_path};
 use rever_scan_report::{EndpointRow, McpInfo, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
@@ -128,45 +130,58 @@ pub(crate) fn report_input(
     }
 }
 
-/// The shelf's structure for a map row: same origin, method and path template, else
-/// a shelf template whose slot takes the row's segment there when that segment is an
-/// id or looks like a value: the shelf folds value siblings (`/tools/{id0}/run`) the
-/// map lists one by one (`/tools/tool01/run`).
-/// shortcut: the shelf and the map template ids by slightly different rules, so a few
-/// rows find no structure and show calls and statuses only; share one rule to fix it.
-fn joined<'a>(shelf: &'a [ShelfSite], ep: &ApiEndpoint) -> Option<&'a ShelfEndpoint> {
-    let site = shelf.iter().find(|site| site.base_url == ep.origin)?;
+/// Resolve each raw call or map path to one command. An exact path wins,
+/// followed by the most specific matching template (including its suffix).
+pub(crate) fn command_for<'a>(
+    site: &'a ShelfSite,
+    method: &str,
+    path: &str,
+) -> Option<&'a ShelfEndpoint> {
     let methods = site
         .endpoints
         .iter()
-        .filter(|e| e.command.method.eq_ignore_ascii_case(&ep.method));
-    let segs: Vec<&str> = ep.path.split('/').collect();
-    let fits = |e: &&ShelfEndpoint| {
-        let template: Vec<&str> = e.command.path.split('/').collect();
-        template.len() == segs.len()
-            && template.iter().zip(&segs).all(|(t, p)| {
-                t == p
-                    || (t.starts_with('{')
-                        && t.ends_with('}')
-                        && (*p == ":id" || looks_like_value(p)))
-            })
-    };
+        .filter(|e| e.command.method.eq_ignore_ascii_case(method));
+    if let Some(exact) = methods.clone().find(|e| e.command.path == path) {
+        return Some(exact);
+    }
     methods
-        .clone()
-        .find(|e| colon_ids(&e.command.path) == ep.path)
-        .or_else(|| methods.clone().find(fits))
+        .filter(|e| {
+            let mut actual = path.split('/');
+            e.command.path.split('/').enumerate().all(|(i, t)| {
+                actual.next().is_some_and(|p| {
+                    t == p
+                        || slot(t).is_some_and(|(_, suffix)| {
+                            p.strip_suffix(suffix).is_some_and(|value| {
+                                value == ":id"
+                                    || looks_like_value(value)
+                                    || site.numbered_members.iter().any(|(name, at, member)| {
+                                        name == &e.command.name && *at == i && member == p
+                                    })
+                            })
+                        })
+                })
+            }) && actual.next().is_none()
+        })
+        .max_by_key(|e| {
+            e.command
+                .path
+                .split('/')
+                .fold((0, 0), |(fixed, bytes), segment| match slot(segment) {
+                    None => (fixed + 1, bytes),
+                    Some((_, suffix)) => (fixed, bytes + suffix.len()),
+                })
+        })
 }
 
-/// `/a/{id0}/b` the way the map writes it: `/a/:id/b`.
-fn colon_ids(path: &str) -> String {
-    let segs = path.split('/').map(|seg| {
-        if seg.starts_with("{id") && seg.ends_with('}') {
-            ":id"
-        } else {
-            seg
-        }
-    });
-    segs.collect::<Vec<_>>().join("/")
+/// A path slot's name and its required suffix, e.g. {id0}.json.
+pub(crate) fn slot(segment: &str) -> Option<(&str, &str)> {
+    let (name, suffix) = segment.strip_prefix('{')?.split_once('}')?;
+    Some((name, suffix))
+}
+
+fn joined<'a>(shelf: &'a [ShelfSite], ep: &ApiEndpoint) -> Option<&'a ShelfEndpoint> {
+    let site = shelf.iter().find(|site| site.base_url == ep.origin)?;
+    command_for(site, &ep.method, &ep.path)
 }
 
 fn shelf_rows(shelf: &[ShelfSite], target: &str) -> Vec<EndpointRow> {
@@ -210,10 +225,20 @@ pub(crate) enum Why {
 pub(crate) struct ApiHost {
     pub(crate) site: ShelfSite,
     pub(crate) why: Why,
-    /// Endpoints the scan saw on the host that have no shelf command, so no line in the
-    /// map and no tool in the export: the shelf keeps the newest [`MAX_ENDPOINTS`] of a
-    /// host, and a few templates do not join ([`joined`]).
+    /// Commands observed in the scan's own tabs when building the two reports.
+    pub(crate) observed: Option<HashSet<String>>,
+    /// Endpoints seen on this host without an exportable command, including
+    /// those added only to build report tables.
     pub(crate) uncommanded: usize,
+}
+
+impl ApiHost {
+    fn earlier(&self, endpoint: &ShelfEndpoint, since: u64) -> bool {
+        self.observed.as_ref().map_or_else(
+            || earlier_session(endpoint, since),
+            |called| !called.contains(&endpoint.command.name),
+        )
+    }
 }
 
 /// The hosts an API scan's pages called.
@@ -223,6 +248,45 @@ pub(crate) struct ApiHosts {
     pub(crate) full: Vec<ApiHost>,
     /// Every other host, by name, with its endpoint count, the most first.
     pub(crate) others: Vec<(String, usize)>,
+}
+
+/// Complete only the report's copy of the shelf. The Client may not have
+/// refreshed at all before a call left the live capture.
+pub(crate) fn report_hosts(
+    mut shelf: Vec<ShelfSite>,
+    seen: &[ApiEndpoint],
+    calls: &SiteCalls,
+    target: &str,
+    captured: &[StoredRequest],
+) -> ApiHosts {
+    let samples: HashSet<_> = captured
+        .iter()
+        .filter(|r| {
+            rever_api_export::capture::is_api_call(r) && !hidden_endpoint(&r.method, &r.url)
+        })
+        .filter_map(rever_analysis::endpoints::endpoint_key)
+        .collect();
+    for ep in seen {
+        if !samples.contains(&ep.key)
+            || joined(&shelf, ep).is_some()
+            || (!same_site(target, &ep.origin) && !calls.carries_site_key(&ep.origin))
+        {
+            continue;
+        }
+        let site = match shelf.iter_mut().find(|s| s.base_url == ep.origin) {
+            Some(site) => site,
+            None => {
+                shelf.push(ShelfSite::new(&ep.origin, ep.last_seen));
+                shelf.last_mut().unwrap()
+            }
+        };
+        site.endpoints.push(ShelfEndpoint::report_only(
+            &ep.method,
+            &ep.path,
+            ep.last_seen,
+        ));
+    }
+    api_hosts(&shelf, seen, calls, target)
 }
 
 /// The hosts of an API scan of `target`, only those the pages of the target's site
@@ -241,7 +305,8 @@ pub(crate) fn api_hosts(
     let used: Vec<&ShelfSite> = shelf.iter().filter(|s| !s.endpoints.is_empty()).collect();
     let mut hosts = ApiHosts::default();
     let unjoined = |site: &ShelfSite, ep: &ApiEndpoint| {
-        ep.origin == site.base_url && joined(std::slice::from_ref(site), ep).is_none()
+        ep.origin == site.base_url
+            && joined(std::slice::from_ref(site), ep).is_none_or(|e| e.report_only)
     };
     for site in &used {
         let called = calls.origin_called(&site.base_url);
@@ -253,6 +318,7 @@ pub(crate) fn api_hosts(
             }
             hosts.full.push(ApiHost {
                 site: (*site).clone(),
+                observed: None,
                 why: Why::SameSite,
                 uncommanded: seen.iter().filter(|ep| unjoined(site, ep)).count(),
             });
@@ -265,7 +331,7 @@ pub(crate) fn api_hosts(
             endpoints: site
                 .endpoints
                 .iter()
-                .filter(|e| calls.shelf_called(&site.base_url, e))
+                .filter(|e| calls.shelf_called(site, e))
                 .cloned()
                 .collect(),
             ..(*site).clone()
@@ -281,6 +347,7 @@ pub(crate) fn api_hosts(
                 .count();
             hosts.full.push(ApiHost {
                 site,
+                observed: None,
                 why: Why::CalledAsApi,
                 uncommanded,
             });
@@ -390,6 +457,16 @@ impl SiteCalls {
         scope_changed
     }
 
+    /// Even a call too large to retain proves that a scan tab used its origin.
+    pub(crate) fn include_scan_map(&mut self, endpoints: &[ApiEndpoint]) {
+        for ep in endpoints {
+            self.called
+                .entry(ep.origin.clone())
+                .or_default()
+                .insert(format!("{} {}", ep.method.to_ascii_uppercase(), ep.path));
+        }
+    }
+
     /// Whether the pages called `origin`.
     pub(crate) fn origin_called(&self, origin: &str) -> bool {
         self.called.contains_key(origin)
@@ -402,21 +479,11 @@ impl SiteCalls {
         })
     }
 
-    /// Whether the pages called the shelf endpoint `endpoint` of `origin`: a slot of its
-    /// template (`{id0}`) takes any segment.
-    fn shelf_called(&self, origin: &str, endpoint: &ShelfEndpoint) -> bool {
-        let method = endpoint.command.method.to_ascii_uppercase();
-        let template: Vec<&str> = endpoint.command.path.split('/').collect();
-        self.called.get(origin).is_some_and(|called| {
+    fn shelf_called(&self, site: &ShelfSite, endpoint: &ShelfEndpoint) -> bool {
+        self.called.get(&site.base_url).is_some_and(|called| {
             called.iter().any(|key| {
-                key.split_once(' ').is_some_and(|(m, path)| {
-                    let path: Vec<&str> = path.split('/').collect();
-                    m == method
-                        && path.len() == template.len()
-                        && template
-                            .iter()
-                            .zip(&path)
-                            .all(|(t, p)| t == p || (t.starts_with('{') && t.ends_with('}')))
+                key.split_once(' ').is_some_and(|(method, path)| {
+                    command_for(site, method, path).is_some_and(|e| std::ptr::eq(e, endpoint))
                 })
             })
         })
@@ -720,7 +787,12 @@ fn page_calls(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
                 .filter(|e| page_call(&e.command.path, swept(&e.command), e.last_seen, since))
                 .cloned()
                 .collect(),
-            ..site.clone()
+            title: site.title.clone(),
+            base_url: site.base_url.clone(),
+            updated_at: site.updated_at,
+            numbered_members: site.numbered_members.clone(),
+            version: site.version,
+            saved: Vec::new(),
         })
         .collect()
 }
@@ -769,14 +841,20 @@ pub(crate) fn api_report_input(
         .iter()
         .flat_map(|host| {
             let site = &host.site;
+            // Resolve each call just once, even when the shelf has many siblings.
+            let mut by_command = std::collections::HashMap::<_, Vec<_>>::new();
+            for ep in seen.iter().filter(|ep| ep.origin == site.base_url) {
+                if let Some(e) = command_for(site, &ep.method, &ep.path) {
+                    by_command
+                        .entry((&e.command.method, &e.command.path))
+                        .or_default()
+                        .push(ep);
+                }
+            }
             site.endpoints.iter().map(move |e| {
-                // A folded endpoint has one map row for each value it was called with.
-                let saw: Vec<&ApiEndpoint> = seen
-                    .iter()
-                    .filter(|ep| {
-                        joined(std::slice::from_ref(site), ep).is_some_and(|j| std::ptr::eq(j, e))
-                    })
-                    .collect();
+                let saw = by_command
+                    .remove(&(&e.command.method, &e.command.path))
+                    .unwrap_or_default();
                 let mut statuses: Vec<u16> = Vec::new();
                 for status in saw.iter().flat_map(|ep| &ep.statuses) {
                     if !statuses.contains(status) {
@@ -800,7 +878,7 @@ pub(crate) fn api_report_input(
                     statuses,
                     shelf: Some(e.clone()),
                     summary: None,
-                    earlier_session: earlier_session(e, since),
+                    earlier_session: host.earlier(e, since),
                     framework: false,
                     params: Vec::new(),
                 }
@@ -850,12 +928,12 @@ const SOURCE_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Bytes of all bodies the static pass reads, so a report stays quick to build.
 const SOURCE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
-/// The target site's captured rows the static pass reads, copied out of `store` with
+/// The target site's captured rows the static pass reads, copied from the snapshot with
 /// each body cut to [`SOURCE_BODY_BYTES`] and all of them to [`SOURCE_TOTAL_BYTES`], so
 /// the traffic lock is not held while the pass scans.
 pub(crate) fn source_rows(
     target: &str,
-    store: &TrafficStore,
+    snapshot: &[std::sync::Arc<StoredRequest>],
     calls: &SiteCalls,
 ) -> Vec<StoredRequest> {
     let mut budget = SOURCE_TOTAL_BYTES;
@@ -868,12 +946,8 @@ pub(crate) fn source_rows(
         budget -= end;
         Some(text[..end].to_owned())
     };
-    store
-        .list(&ListFilter {
-            limit: Some(500),
-            ..ListFilter::default()
-        })
-        .into_iter()
+    snapshot
+        .iter()
         .filter(|row| same_site(target, &row.url) && scan_origin(target, calls, &row.url))
         .map(|row| StoredRequest {
             url: row.url.clone(),
@@ -1217,6 +1291,7 @@ fn earlier_session(e: &ShelfEndpoint, since: u64) -> bool {
 /// status. An endpoint with a summary is listed with it. The other hosts end the map,
 /// by name and endpoint count. `left_out` is what the scan kept out.
 pub(crate) fn api_map_markdown(
+    rows: &[EndpointRow],
     hosts: &ApiHosts,
     target: &str,
     since: u64,
@@ -1229,7 +1304,11 @@ pub(crate) fn api_map_markdown(
         .into_iter()
         .map(|note| format!("{note}\n\n"))
         .collect();
-    let mut out = if hosts.full.is_empty() {
+    let extra: Vec<_> = rows
+        .iter()
+        .filter(|row| row.shelf.is_none() && !row.framework && !row.earlier_session)
+        .collect();
+    let mut out = if hosts.full.is_empty() && extra.is_empty() {
         // A scan that saw only framework files did see something.
         let none = if left_out.hidden > 0 {
             "apiScan.map.onlyHidden"
@@ -1238,20 +1317,32 @@ pub(crate) fn api_map_markdown(
         };
         format!("{}{hidden_line}", lang.t(none))
     } else {
-        let total: usize = hosts
+        let total = extra.len()
+            + hosts
+                .full
+                .iter()
+                .map(|host| host.site.endpoints.len())
+                .sum::<usize>();
+        let host_count = hosts
             .full
             .iter()
-            .map(|host| host.site.endpoints.len())
-            .sum();
+            .map(|h| &h.site.title)
+            .chain(extra.iter().map(|r| &r.host))
+            .collect::<HashSet<_>>()
+            .len();
         format!(
             "{}\n\n{}\n\n{hidden_line}",
             lang.t("apiScan.map.title")
                 .replace("{host}", &target_host(target)),
-            t("apiScan.map.count", total).replace("{hosts}", &hosts.full.len().to_string()),
+            t("apiScan.map.count", total).replace("{hosts}", &host_count.to_string()),
         )
     };
     for host in &hosts.full {
         host_section(&mut out, host, since, summaries, lang);
+    }
+    for row in extra {
+        let path = scrub(&format!("{} {}{}", row.method, row.host, row.path)).replace('`', "%60");
+        out.push_str(&format!("\n- `{path}`\n"));
     }
     if !hosts.others.is_empty() {
         out.push_str(&format!("\n{}\n\n", lang.t("apiScan.map.others")));
@@ -1274,15 +1365,20 @@ fn host_section(out: &mut String, host: &ApiHost, since: u64, summaries: &Summar
             site: rever_cli_spec::cli_spec::slug_site(&site.title),
             title: site.title.clone(),
             base_url: site.base_url.clone(),
-            commands: endpoints.iter().map(|e| e.command.clone()).collect(),
+            commands: endpoints
+                .iter()
+                .filter(|e| !e.report_only)
+                .map(|e| e.command.clone())
+                .collect(),
             writes: false,
         };
+        if data.commands.is_empty() {
+            return String::new();
+        }
         format!("```\n{}\n```\n", describe_cli(&data, None))
     };
-    let (now, earlier): (Vec<&ShelfEndpoint>, Vec<&ShelfEndpoint>) = site
-        .endpoints
-        .iter()
-        .partition(|e| !earlier_session(e, since));
+    let (now, earlier): (Vec<&ShelfEndpoint>, Vec<&ShelfEndpoint>) =
+        site.endpoints.iter().partition(|e| !host.earlier(e, since));
     let summary = |e: &ShelfEndpoint| {
         let summary = summaries.get(&crate::scan_summary::key(
             &site.title,
@@ -1452,6 +1548,17 @@ pub(crate) mod tests {
 
     use super::*;
 
+    fn api_map_markdown(
+        hosts: &ApiHosts,
+        target: &str,
+        since: u64,
+        summaries: &Summaries,
+        left_out: &LeftOut,
+        lang: Lang,
+    ) -> String {
+        super::api_map_markdown(&[], hosts, target, since, summaries, left_out, lang)
+    }
+
     #[test]
     fn api_source_marks_unsent_calls_drops_static_files_and_masks_secrets() {
         use rever_core::traffic::RequestPatch;
@@ -1494,7 +1601,7 @@ pub(crate) mod tests {
         let calls = store_calls(target, &store);
         let found = api_source(
             target,
-            &source_rows(target, &store, &calls),
+            &source_rows(target, &store.live_snapshot(), &calls),
             &[seen("http://127.0.0.1:8120", "GET", "/api/users")],
             &calls,
         );
@@ -1608,7 +1715,12 @@ pub(crate) mod tests {
         );
         let target = "http://127.0.0.1:8120/";
         let calls = store_calls(target, &store);
-        let found = api_source(target, &source_rows(target, &store, &calls), &[], &calls);
+        let found = api_source(
+            target,
+            &source_rows(target, &store.live_snapshot(), &calls),
+            &[],
+            &calls,
+        );
         assert!(!found.secrets.is_empty() && !found.comment_params.is_empty());
         let meta = report_meta(target, "full", 1, 60, false, 0);
         let mut input = api_report_input(meta, target, &[], &ApiHosts::default(), None, 0);
@@ -1721,7 +1833,7 @@ pub(crate) mod tests {
             };
             store.upsert(patch, i as u64);
         }
-        let kept = source_rows(target, &store, &calls);
+        let kept = source_rows(target, &store.live_snapshot(), &calls);
         let urls: Vec<&str> = kept.iter().map(|row| row.url.as_str()).collect();
         assert_eq!(urls, ["https://myapp.vercel.app/app.js"]);
         let found = api_source(target, &rows, &[], &calls);
@@ -1768,7 +1880,7 @@ pub(crate) mod tests {
             };
             store.upsert(patch, i as u64);
         }
-        let kept = source_rows(target, &store, &calls);
+        let kept = source_rows(target, &store.live_snapshot(), &calls);
         let urls: Vec<&str> = kept.iter().map(|row| row.url.as_str()).collect();
         assert_eq!(urls, ["http://127.0.0.1:8765/app.js"]);
         let found = api_source(target, &kept, &[], &calls);
@@ -1801,6 +1913,7 @@ pub(crate) mod tests {
 
     pub(crate) fn structure(method: &str, path: &str) -> ShelfEndpoint {
         ShelfEndpoint {
+            report_only: false,
             command: CliCommand {
                 fixed_headers: Default::default(),
                 name: path.to_owned(),
@@ -1835,6 +1948,7 @@ pub(crate) mod tests {
                 .map_or(base_url, |(_, host)| host)
                 .to_owned(),
             endpoints,
+            numbered_members: Default::default(),
             saved: Vec::new(),
             updated_at: 0,
         }
@@ -1851,6 +1965,29 @@ pub(crate) mod tests {
             Vec::new(),
             String::new(),
         )
+    }
+
+    #[test]
+    fn scan_calls_warn_about_the_temporary_endpoint_in_both_reports() {
+        let shelf = [site(
+            ORIGIN,
+            vec![
+                structure("GET", "/real"),
+                ShelfEndpoint::report_only("GET", "/temporary", 1),
+            ],
+        )];
+        let seen = [
+            seen(ORIGIN, "GET", "/real"),
+            seen(ORIGIN, "GET", "/temporary"),
+        ];
+        let hosts = api_hosts(&shelf, &seen, &SiteCalls::default(), ORIGIN);
+        let left = LeftOut::default();
+        let mut input = api_report_input(ReportMeta::default(), ORIGIN, &seen, &hosts, None, 0);
+        input.notes = report_notes(&hosts, &left, Lang::En, false);
+        let map = api_map_markdown(&hosts, ORIGIN, 0, &Summaries::new(), &left, Lang::En);
+        let notice = "1 endpoint(s) the scan saw on 127.0.0.1:8780 have no command";
+        assert!(map.contains(notice));
+        assert!(rever_scan_report::render(&input).contains(notice));
     }
 
     #[test]
@@ -1889,6 +2026,7 @@ pub(crate) mod tests {
         ApiHosts {
             full: vec![ApiHost {
                 site,
+                observed: None,
                 why: Why::SameSite,
                 uncommanded: 0,
             }],
@@ -2095,6 +2233,7 @@ pub(crate) mod tests {
             ApiHosts {
                 full: vec![ApiHost {
                     site: site.clone(),
+                    observed: None,
                     why: Why::SameSite,
                     uncommanded: 0,
                 }],
@@ -2926,7 +3065,11 @@ pub(crate) mod tests {
             let input = api_report_input(ReportMeta::default(), LOCAL, &seen, &hosts, None, 100);
             let items = crate::scan_summary::items(&input.endpoints, &[]);
             assert_eq!(
-                crate::scan_summary::start_line(&items, 0),
+                crate::scan_summary::start_line(
+                    items.len(),
+                    crate::scan_summary::seen_now(&items),
+                    0
+                ),
                 "Summarizing 3 endpoint(s). 2 were seen in this scan and 1 in an earlier session"
             );
             let mut origins: Vec<&str> = input

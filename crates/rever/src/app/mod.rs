@@ -1596,9 +1596,6 @@ pub(crate) struct Browser {
     pub scan_sign_in: bool,
     /// What the last export of the API scan did, shown under its buttons.
     pub scan_export_notice: Option<String>,
-    /// The MCP export of the finished API scan, once it was written: its report
-    /// shows the attach command.
-    pub scan_mcp: Option<rever_scan_report::McpInfo>,
     /// The scan dialog's model chip.
     pub scan_model_picker: Entity<ModelPicker>,
     /// The running (or just-finished) scan orchestrator, when there is one.
@@ -2965,7 +2962,6 @@ impl Browser {
             scan_ask_focus: cx.focus_handle(),
             scan_sign_in: false,
             scan_export_notice: None,
-            scan_mcp: None,
             model_store,
             chat_agent,
             chat_model,
@@ -3327,6 +3323,9 @@ impl Browser {
                     let (space, shown) = popup_place(opener.map(|tab| tab.space), self.space);
                     if space == SCAN_SPACE {
                         self.scan_tab_ids.push(id);
+                        if let (Some(scan), Some(key)) = (&self.scan, self.engine.webview_u64(id)) {
+                            scan.capture.lock().unwrap().tabs.insert(key);
+                        }
                     }
                     self.tabs
                         .push(Tab::new(id, space, String::new(), "".into()));
@@ -4790,6 +4789,9 @@ impl Browser {
                             if scan_tab {
                                 self.scan_tab_ids.push(id);
                                 if let Some(key) = self.engine.webview_u64(id) {
+                                    if let Some(scan)=&self.scan {
+                                        scan.capture.lock().unwrap().tabs.insert(key);
+                                    }
                                     rever_scope::fence::add_scan_tab(key);
                                 }
                             }

@@ -5,8 +5,8 @@
 //! value first: a response of an endpoint in the report, a page file, a host outside
 //! the report, or nowhere.
 //!
-//! Read in the report step from rows the capture already holds, in place: no request,
-//! no copy of a body, and each body searched up to [`BODY_SEARCHED`] bytes and all of
+//! Read from the scan's retained and live rows without making requests.
+//! Each body is searched up to [`BODY_SEARCHED`] bytes and all of
 //! them up to [`TOTAL_SEARCHED`]. Whether a value is printed is decided by [`shown`]
 //! alone. A value never goes anywhere but the report and its Markdown map.
 
@@ -227,6 +227,39 @@ pub(crate) struct Credential {
 /// The credentials of each host with a section, by its title, in the order of
 /// [`ApiHosts::full`]. A host whose calls sent none is left out.
 pub(crate) type Credentials = Vec<(String, Vec<Credential>)>;
+
+/// Compare names that could pass key_segment and any longer path segments. This set
+/// never leaves summary construction. Include rotated values and Set-Cookie,
+/// even when only the newest value is displayed in the report.
+pub(crate) fn summary_credentials(
+    rows: &[StoredRequest],
+    paths: &HashSet<&str>,
+) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for row in rows {
+        let mut budget = BODY_SEARCHED;
+        for (.., value) in sent(row, &mut budget) {
+            if value.len() <= 40 || paths.contains(value.as_str()) {
+                names.insert(value);
+            }
+        }
+        for (name, header) in row.response_headers.iter().flatten() {
+            if name.eq_ignore_ascii_case("set-cookie") {
+                for line in header.lines() {
+                    if let Some((key, value)) =
+                        line.split(';').next().unwrap_or_default().split_once('=')
+                        && credential_name(key.trim())
+                        && real_value(value.trim())
+                        && (value.trim().len() <= 40 || paths.contains(value.trim()))
+                    {
+                        names.insert(value.trim().to_owned());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
 
 /// What `row` sent as a credential: where, under which name, the Authorization
 /// scheme, and the value. A request body is parsed only within `budget`, which it
@@ -960,6 +993,7 @@ mod tests {
         ApiHosts {
             full: vec![ApiHost {
                 site: site(API, endpoints),
+                observed: None,
                 why: Why::SameSite,
                 uncommanded: 0,
             }],
@@ -1317,6 +1351,58 @@ mod tests {
         assert_eq!(only(&found).value, "made-up<b>\"&'key");
         assert!(html.contains("<td>made-up&lt;b&gt;&quot;&amp;&#39;key</td>"));
         assert!(!html.contains("made-up<b>"));
+    }
+
+    #[test]
+    fn scan_calls_recover_credentials_only_for_the_report() {
+        let (mut hosts, rows) = login_fixture();
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::scan_params::ScanCapture::default(),
+        ));
+        let mut live = rever_core::traffic::TrafficStore::default();
+        for row in rows {
+            live.upsert(
+                rever_core::traffic::RequestPatch {
+                    request_id: row.request_id,
+                    tab_id: row.tab_id,
+                    url: Some(row.url),
+                    method: Some(row.method),
+                    resource_type: Some(row.resource_type),
+                    status: row.status,
+                    completed_at: row.completed_at,
+                    mime_type: row.mime_type,
+                    request_headers: row.request_headers,
+                    response_body: row.response_body,
+                    ..Default::default()
+                },
+                row.started_at,
+            );
+        }
+        let tabs = HashSet::from([1]);
+        capture.lock().unwrap().tabs = tabs.clone();
+        crate::scan_params::ScanCapture::attach(&capture, &mut live, 1);
+        live.clear();
+        let rows = capture.lock().unwrap().finish().merged(&[], 1, &tabs);
+        assert!(only(&trace(&hosts, &rows)).value == TOKEN);
+        crate::scan_params::mark(&mut hosts, &rows, &[]);
+        let input =
+            crate::scan_report::api_report_input(Default::default(), TARGET, &[], &hosts, None, 1);
+        let prompt = crate::scan_summary::prompt(
+            &crate::scan_summary::items(&input.endpoints, &rows),
+            Lang::En,
+        );
+        assert!(prompt.contains("response:"));
+        let bundle = serde_json::to_string(&crate::scan_report::api_bundle(
+            &hosts.full[0].site,
+            &rows,
+            "rever test",
+            &Default::default(),
+        ))
+        .unwrap();
+        for text in [prompt, bundle] {
+            assert!(!text.contains(TOKEN));
+            assert!(!DIGESTS.iter().any(|digest| text.contains(digest)));
+        }
     }
 
     #[test]
@@ -1702,6 +1788,7 @@ mod tests {
                 "https://api.other-made-up.test",
                 vec![structure("GET", "/v2/items")],
             ),
+            observed: None,
             why: Why::CalledAsApi,
             uncommanded: 0,
         });
