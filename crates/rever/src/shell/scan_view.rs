@@ -756,10 +756,7 @@ impl Browser {
             button
                 .border_color(rgb(CRT_EDGE))
                 .text_color(rgb(CRT_FG))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.redteam_open = true;
-                    cx.notify();
-                }))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_redteam(cx)))
                 .child("Results")
         };
         // The start: the target tab is read for pages before any agent starts.

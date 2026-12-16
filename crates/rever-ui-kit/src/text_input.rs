@@ -41,6 +41,11 @@ pub struct Submitted(pub String);
 
 impl EventEmitter<Submitted> for TextInput {}
 
+/// A user edit, including paste or IME composition. `set_text` does not emit this.
+pub struct Edited;
+
+impl EventEmitter<Edited> for TextInput {}
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
@@ -51,6 +56,8 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    ellipsis: bool,
+    scroll_x: Pixels,
 }
 
 impl TextInput {
@@ -65,7 +72,15 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            ellipsis: false,
+            scroll_x: px(0.),
         }
+    }
+
+    /// Shorten only the unfocused preview. While editing, follow the caret.
+    pub fn ellipsis(mut self) -> Self {
+        self.ellipsis = true;
+        self
     }
 
     pub fn text(&self) -> &str {
@@ -225,7 +240,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -354,6 +369,7 @@ impl EntityInputHandler for TextInput {
                 .into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
+        cx.emit(Edited);
         cx.notify();
     }
 
@@ -382,7 +398,7 @@ impl EntityInputHandler for TextInput {
             self.marked_range = None;
         }
         self.selected_range = marked_selection(range.start, new_text, new_selected_range_utf16);
-
+        cx.emit(Edited);
         cx.notify();
     }
 
@@ -395,15 +411,10 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
+        let left = bounds.left() - self.scroll_x;
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + last_layout.x_for_index(range.end),
-                bounds.bottom(),
-            ),
+            point(left + last_layout.x_for_index(range.start), bounds.top()),
+            point(left + last_layout.x_for_index(range.end), bounds.bottom()),
         ))
     }
 
@@ -422,7 +433,12 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.content {
             return Some(0);
         }
-        let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
+        let x = if self.ellipsis {
+            line_point.x + self.scroll_x
+        } else {
+            point.x - line_point.x
+        };
+        let utf8_index = last_layout.index_for_x(x)?;
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -433,6 +449,8 @@ struct TextElement {
 
 struct PrepaintState {
     line: Option<ShapedLine>,
+    preview: Option<ShapedLine>,
+    scroll_x: Pixels,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
 }
@@ -525,12 +543,35 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
+        let mut preview = None;
+        let mut scroll_x = px(0.);
+        if input.ellipsis {
+            let width = bounds.size.width;
+            if input.focus_handle.is_focused(window) && !input.content.is_empty() {
+                scroll_x = input
+                    .scroll_x
+                    .min(cursor_pos)
+                    .max(cursor_pos + px(2.) - width)
+                    .min((line.width + px(2.) - width).max(px(0.)));
+            } else if line.width > width {
+                let system = window.text_system();
+                let (text, runs) = system.line_wrapper(style.font(), font_size).truncate_line(
+                    line.text.clone(),
+                    width,
+                    "…",
+                    &runs,
+                    gpui::TruncateFrom::End,
+                );
+                preview = Some(system.shape_line(text, font_size, &runs, None));
+            }
+        }
+        let left = bounds.left() - scroll_x;
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
+                        point(left + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
                     gpui::blue(),
@@ -540,14 +581,8 @@ impl Element for TextElement {
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom(),
-                        ),
+                        point(left + line.x_for_index(selected_range.start), bounds.top()),
+                        point(left + line.x_for_index(selected_range.end), bounds.bottom()),
                     ),
                     rgba(0x3311ff30),
                 )),
@@ -556,6 +591,8 @@ impl Element for TextElement {
         };
         PrepaintState {
             line: Some(line),
+            preview,
+            scroll_x,
             cursor,
             selection,
         }
@@ -577,19 +614,25 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
+        if prepaint.preview.is_none()
+            && let Some(selection) = prepaint.selection.take()
+        {
             window.paint_quad(selection)
         }
         let line = prepaint.line.take().unwrap();
-        line.paint(
-            bounds.origin,
-            window.line_height(),
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        )
-        .unwrap();
+        prepaint
+            .preview
+            .as_ref()
+            .unwrap_or(&line)
+            .paint(
+                point(bounds.left() - prepaint.scroll_x, bounds.top()),
+                window.line_height(),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .unwrap();
 
         if focus_handle.is_focused(window)
             && let Some(cursor) = prepaint.cursor.take()
@@ -600,6 +643,7 @@ impl Element for TextElement {
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.scroll_x = prepaint.scroll_x;
         });
     }
 }
@@ -608,6 +652,7 @@ impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
+            .when(self.ellipsis, |field| field.overflow_hidden())
             .key_context("TextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -711,6 +756,31 @@ pub fn bind_keys(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn scan_target_keeps_the_full_line_for_editing_and_copying(cx: &mut gpui::TestAppContext) {
+        cx.update(bind_keys);
+        let (field, cx) = cx.add_window_view(|_, cx| TextInput::new("", cx).ellipsis());
+        let url = format!("file:///tmp/{}.html", "report".repeat(100));
+        field.update(cx, |input, cx| input.set_text(url.clone(), cx));
+        cx.run_until_parked();
+        field.read_with(cx, |input, _| {
+            assert_eq!(input.last_layout.as_ref().unwrap().text.as_ref(), url);
+            assert_eq!(input.scroll_x, px(0.));
+        });
+        field.update_in(cx, |input, window, cx| {
+            window.focus(&input.focus_handle, cx)
+        });
+        cx.simulate_keystrokes("end");
+        assert!(field.read_with(cx, |input, _| input.scroll_x > px(0.)));
+        cx.simulate_keystrokes("cmd-a cmd-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(url)
+        );
+        cx.simulate_input("new");
+        assert!(field.read_with(cx, |input, _| input.text() == "new"));
+    }
 
     #[test]
     fn deleting_composing_hangul_keeps_selection_within_text() {

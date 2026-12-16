@@ -19,7 +19,7 @@ use rever_ui_history::history::HistoryStore;
 use rever_ui_history::history_panel::HistoryPanel;
 use rever_ui_history::{HistoryCleared, OpenUrl};
 use rever_ui_kit::i18n::Lang;
-use rever_ui_kit::text_input::{Submitted, TextInput};
+use rever_ui_kit::text_input::{Edited, Submitted, TextInput};
 use rever_ui_kit::theme::ThemeMode;
 use rever_ui_menus::ip_badge::{IpBadgeHost, IpResult};
 use rever_ui_repeater::repeater_panel::{RepeaterPanel, RepeaterSender};
@@ -203,7 +203,12 @@ impl Views {
             this.commit_queue_edit(cx)
         })
         .detach();
-        let redteam_target = cx.new(|cx| TextInput::new(lang.t("scan.bar.placeholder"), cx));
+        let redteam_target =
+            cx.new(|cx| TextInput::new(lang.t("scan.bar.placeholder"), cx).ellipsis());
+        cx.subscribe(&redteam_target, |this, _, _: &Edited, cx| {
+            this.scan_target_edited(cx)
+        })
+        .detach();
         cx.subscribe(&redteam_target, |this, _, _: &Submitted, cx| {
             this.ask_or_start_redteam(cx)
         })
