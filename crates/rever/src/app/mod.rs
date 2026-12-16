@@ -2013,6 +2013,20 @@ impl Browser {
                         .import_requests(ui_shot_requests());
                     rever_scope::match_replace::set_rules(ui_shot_match_replace_rules());
                 });
+                // The browser import offer. The run's HOME decides which browsers it
+                // finds: an empty one shows what a Mac without Full Disk Access sees.
+                for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+                    let _ = this.update(cx, |this, cx| {
+                        this.theme_mode = mode;
+                        this.rebuild_views(cx);
+                        this.open_browser_import(cx);
+                    });
+                    settle(1000).await;
+                    report_shot(&dir, &format!("import-{suffix}.png"));
+                    let _ = this.update(cx, |this, cx| {
+                        this.browser_import.update(cx, |modal, cx| modal.close(cx));
+                    });
+                }
                 for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
                     // (a) The chip bar with the terminal Scan button in both themes.
                     let _ = this.update(cx, |this, cx| {
