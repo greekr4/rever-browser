@@ -164,6 +164,8 @@ pub struct ApiEndpoint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Arrival {
     pub request_id: String,
+    /// The request may leave the traffic store before the live feed reads it.
+    pub tab_id: Option<u64>,
     /// The endpoint's [`ApiEndpoint::key`].
     pub key: String,
     pub status: Option<u16>,
@@ -312,6 +314,7 @@ impl EndpointMap {
             let key = self.count(request, origin, path);
             arrivals.push(Arrival {
                 request_id: request.request_id.clone(),
+                tab_id: request.tab_id,
                 key: key.clone(),
                 status: request.status,
             });
@@ -2816,19 +2819,22 @@ mod tests {
     fn apply_returns_only_requests_counted_for_the_first_time() {
         let mut store = TrafficStore::default();
         let mut map = EndpointMap::default();
-        store.upsert(fetch("a", "https://a.test/x"), 1);
+        let mut request = fetch("a", "https://a.test/x");
+        request.tab_id = Some(73);
+        store.upsert(request, 1);
         store.upsert(status("a", 200), 1);
         store.upsert(fetch("b", "https://a.test/y"), 2);
-        let arrived = |id: &str, key: &str, status: Option<u16>| Arrival {
+        let arrived = |id: &str, key: &str, status: Option<u16>, tab_id| Arrival {
             request_id: id.into(),
             key: key.into(),
             status,
+            tab_id,
         };
         assert_eq!(
             map.apply(&store),
             [
-                arrived("a", "GET https://a.test/x", Some(200)),
-                arrived("b", "GET https://a.test/y", None),
+                arrived("a", "GET https://a.test/x", Some(200), Some(73)),
+                arrived("b", "GET https://a.test/y", None, None),
             ]
         );
         // A status arriving later is no new call.
@@ -2837,7 +2843,7 @@ mod tests {
         store.upsert(fetch("c", "https://a.test/x"), 4);
         assert_eq!(
             map.apply(&store),
-            [arrived("c", "GET https://a.test/x", None)]
+            [arrived("c", "GET https://a.test/x", None, None)]
         );
     }
 
