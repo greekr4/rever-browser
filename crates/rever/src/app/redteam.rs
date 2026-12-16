@@ -660,13 +660,21 @@ impl Browser {
         if scan.report.is_empty() {
             return;
         }
-        let target = scan.target().to_owned();
-        let findings = scan.findings;
-        let fenced = scan.fenced();
-        let report = scan.report.clone();
+        let (title_key, _) = crate::shell::report::report_identity(scan.purpose());
+        let title = self.lang.t(title_key);
+        let browser = cx.weak_entity();
+        let report = || {
+            crate::shell::report::ReportWindow::new(
+                scan,
+                self.lang,
+                self.theme_mode,
+                browser.clone(),
+            )
+        };
         if let Some(handle) = self.redteam_report_win {
             let refreshed = handle.update(cx, |view, window, cx| {
-                view.set(&target, findings, fenced, &report);
+                *view = report();
+                window.set_window_title(title);
                 if !crate::shot::OFFSCREEN.load(Ordering::Relaxed) {
                     window.activate_window();
                 }
@@ -676,9 +684,7 @@ impl Browser {
                 return;
             }
         }
-        let lang = self.lang;
-        let mode = self.theme_mode;
-        let browser = cx.weak_entity();
+        let report = report();
         let offscreen = crate::shot::OFFSCREEN.load(Ordering::Relaxed);
         let bounds = if offscreen {
             Bounds {
@@ -693,19 +699,13 @@ impl Browser {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 focus: !offscreen,
                 titlebar: Some(TitlebarOptions {
-                    title: Some(lang.t("scan.report.title").into()),
+                    title: Some(title.into()),
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),
                 ..Default::default()
             },
-            move |_, cx| {
-                cx.new(|_| {
-                    crate::shell::report::ReportWindow::new(
-                        &target, findings, fenced, &report, lang, mode, browser,
-                    )
-                })
-            },
+            move |_, cx| cx.new(|_| report),
         );
         // Since GPUI 0.3 the window opens on the next turn of the run loop.
         cx.spawn(async move |this, cx| {

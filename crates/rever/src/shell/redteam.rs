@@ -424,6 +424,7 @@ impl Browser {
                         move |this, _: &ClickEvent, _, _| {
                             if let Some(scan) = this.scan.as_ref()
                                 && let Ok(path) = crate::shell::report::save_report_markdown(
+                                    scan.purpose(),
                                     scan.target(),
                                     &scan.report,
                                 )

@@ -906,6 +906,7 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("scan.panel.stop", "Stop", "중지"),
     ("scan.panel.target", "Target", "Target"),
     ("scan.panel.yes", "Start", "시작"),
+    ("scan.report.apiTitle", "API Scan Report", "API 스캔 보고서"),
     (
         "scan.report.empty",
         "(report is empty)",
