@@ -87,6 +87,7 @@ pub(crate) struct Item {
 /// order, then those of an earlier session. When the bound is reached, the earlier
 /// ones are the ones left out. A framework file or a preflight is never one.
 pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
+    let masked = crate::scan_credentials::summary_credentials(captured);
     let (now, earlier): (Vec<&EndpointRow>, Vec<&EndpointRow>) = rows
         .iter()
         .filter(|row| {
@@ -99,7 +100,7 @@ pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Ite
         .filter(|row| keys.insert(key(&row.host, &row.method, &row.path)))
         .map(|row| Item {
             key: key(&row.host, &row.method, &row.path),
-            line: line(row, captured),
+            line: line(row, captured, &masked),
             earlier: row.earlier_session,
         })
         .collect()
@@ -136,7 +137,7 @@ pub(crate) fn start_line(total: usize, now: usize, reused: usize) -> String {
 
 /// `POST /api/cart/{id0} | path: id0 | json body: qty | effect: write | status: 200 |
 /// response: {ok: boolean}`, masked the way the report masks a URL.
-fn line(row: &EndpointRow, captured: &[StoredRequest]) -> String {
+fn line(row: &EndpointRow, captured: &[StoredRequest], masked: &HashSet<String>) -> String {
     let mut parts = vec![format!("{} {}", row.method.to_ascii_uppercase(), row.path)];
     if let Some(shelf) = &row.shelf {
         let c = &shelf.command;
@@ -144,7 +145,7 @@ fn line(row: &EndpointRow, captured: &[StoredRequest]) -> String {
             (!fields.is_empty()).then(|| {
                 // A name that looks like data goes as a slot, not to the model.
                 let mut names: Vec<String> = Vec::new();
-                for name in fields.keys().map(|name| key_segment(name)) {
+                for name in fields.keys().map(|name| summary_name(name, masked)) {
                     if !names.contains(&name) {
                         names.push(name);
                     }
@@ -160,7 +161,14 @@ fn line(row: &EndpointRow, captured: &[StoredRequest]) -> String {
         }
         parts.extend(names("header", &c.headers));
         if !c.session_headers.is_empty() {
-            parts.push(format!("session header: {}", c.session_headers.join(", ")));
+            parts.push(format!(
+                "session header: {}",
+                c.session_headers
+                    .iter()
+                    .map(|name| summary_name(name, masked))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         parts.push(format!("effect: {}", c.effect));
     }
@@ -171,13 +179,25 @@ fn line(row: &EndpointRow, captured: &[StoredRequest]) -> String {
         let statuses: Vec<String> = statuses.iter().map(u16::to_string).collect();
         parts.push(format!("status: {}", statuses.join(", ")));
     }
-    parts.extend(response_shape(row, captured).map(|shape| format!("response: {shape}")));
+    parts.extend(response_shape(row, captured, masked).map(|shape| format!("response: {shape}")));
     scrub(&parts.join(" | ")).chars().take(LINE_CHARS).collect()
+}
+
+fn summary_name(name: &str, masked: &HashSet<String>) -> String {
+    if masked.contains(name) {
+        "{key}".to_owned()
+    } else {
+        key_segment(name)
+    }
 }
 
 /// The keys and types of the endpoint's newest captured JSON response, or else the
 /// response keys the compiler kept. Never a value.
-fn response_shape(row: &EndpointRow, captured: &[StoredRequest]) -> Option<String> {
+fn response_shape(
+    row: &EndpointRow,
+    captured: &[StoredRequest],
+    masked: &HashSet<String>,
+) -> Option<String> {
     let shelf = row.shelf.as_ref()?;
     let body = shelf
         .example_request_id()
@@ -186,21 +206,31 @@ fn response_shape(row: &EndpointRow, captured: &[StoredRequest]) -> Option<Strin
         .and_then(|r| r.response_body.as_deref())
         .and_then(|body| serde_json::from_str::<Value>(body).ok());
     match body {
-        Some(body) => Some(shape(&body, 0)),
+        Some(body) => Some(shape(&body, 0, masked)),
         None => {
             let pointers = &shelf.command.response_pointers;
-            let keys: Vec<&str> = pointers
+            let mut keys: Vec<String> = pointers
                 .iter()
                 .take(SHAPE_KEYS)
-                .map(String::as_str)
+                .map(|pointer| {
+                    if masked.contains(pointer.trim_start_matches('/')) {
+                        return "/{key}".to_owned();
+                    }
+                    pointer
+                        .split('/')
+                        .map(|part| summary_name(part, masked))
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
                 .collect();
+            keys.sort_by_key(|key| key.contains("{key}"));
             (!keys.is_empty()).then(|| format!("keys {}", keys.join(", ")))
         }
     }
 }
 
 /// `{items: [{id: number}], total: number}`: three levels deep at most.
-fn shape(value: &Value, depth: usize) -> String {
+fn shape(value: &Value, depth: usize, masked: &HashSet<String>) -> String {
     match value {
         Value::Object(_) if depth >= 3 => "object".to_owned(),
         Value::Object(map) => {
@@ -209,8 +239,12 @@ fn shape(value: &Value, depth: usize) -> String {
             let mut names: Vec<String> = Vec::new();
             let mut parts: Vec<String> = Vec::new();
             let mut more = false;
-            for (name, value) in map {
-                let name = key_segment(name);
+            // A sorted object may move an echoed name when a credential
+            // rotates. Keep those slots last so its line stays stable.
+            let plain = map.iter().filter(|(key, _)| !masked.contains(*key));
+            let slots = map.iter().filter(|(key, _)| masked.contains(*key));
+            for (name, value) in plain.chain(slots) {
+                let name = summary_name(name, masked);
                 if names.contains(&name) {
                     continue;
                 }
@@ -218,7 +252,7 @@ fn shape(value: &Value, depth: usize) -> String {
                     more = true;
                     break;
                 }
-                parts.push(format!("{name}: {}", shape(value, depth + 1)));
+                parts.push(format!("{name}: {}", shape(value, depth + 1, masked)));
                 names.push(name);
             }
             if more {
@@ -228,7 +262,7 @@ fn shape(value: &Value, depth: usize) -> String {
         }
         Value::Array(_) if depth >= 3 => "array".to_owned(),
         Value::Array(items) => match items.first() {
-            Some(first) => format!("[{}]", shape(first, depth + 1)),
+            Some(first) => format!("[{}]", shape(first, depth + 1, masked)),
             None => "[]".to_owned(),
         },
         Value::String(_) => "string".to_owned(),

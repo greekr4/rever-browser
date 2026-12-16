@@ -228,6 +228,36 @@ pub(crate) struct Credential {
 /// [`ApiHosts::full`]. A host whose calls sent none is left out.
 pub(crate) type Credentials = Vec<(String, Vec<Credential>)>;
 
+/// Only names that could otherwise pass key_segment need comparison. This set
+/// never leaves summary construction. Include rotated values and Set-Cookie,
+/// even when only the newest value is displayed in the report.
+pub(crate) fn summary_credentials(rows: &[StoredRequest]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for row in rows {
+        let mut budget = BODY_SEARCHED;
+        for (.., value) in sent(row, &mut budget) {
+            if value.len() <= 40 {
+                names.insert(value);
+            }
+        }
+        for (name, header) in row.response_headers.iter().flatten() {
+            if name.eq_ignore_ascii_case("set-cookie") {
+                for line in header.lines() {
+                    if let Some((key, value)) =
+                        line.split(';').next().unwrap_or_default().split_once('=')
+                        && credential_name(key.trim())
+                        && real_value(value.trim())
+                        && value.trim().len() <= 40
+                    {
+                        names.insert(value.trim().to_owned());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
 /// What `row` sent as a credential: where, under which name, the Authorization
 /// scheme, and the value. A request body is parsed only within `budget`, which it
 /// takes from.
