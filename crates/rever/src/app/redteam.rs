@@ -600,15 +600,12 @@ impl Browser {
                     .traffic
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if scan.purpose() == ScanPurpose::ApiScan {
-                    crate::scan_params::ScanCapture::attach(
-                        &scan.capture,
-                        &mut traffic,
-                        scan.since_ms,
-                    );
-                } else {
-                    scan.capture.lock().unwrap().map.skip_present(&traffic);
-                }
+                crate::scan_params::ScanCapture::attach(
+                    &scan.capture,
+                    &mut traffic,
+                    scan.since_ms,
+                    scan.purpose(),
+                );
             }
             let model = if scan.purpose() == ScanPurpose::ApiScan && !scan.explores() {
                 "none".to_owned()
@@ -935,30 +932,26 @@ impl Browser {
             arrivals = {
                 let store = self.stores.traffic.lock().unwrap();
                 let mut capture = scan.capture.lock().unwrap();
-                if scan.purpose() == ScanPurpose::ApiScan {
-                    capture.tabs.extend(
-                        self.scan_tab_ids
-                            .iter()
-                            .chain(self.scan_slot_ids.values())
-                            .filter_map(|id| self.engine.webview_u64(*id)),
-                    );
-                    let rows = store.list(&ListFilter {
-                        limit: Some(rever_core::traffic::MAX_ENTRIES),
-                        ..Default::default()
-                    });
+                capture.tabs.extend(
+                    self.scan_tab_ids
+                        .iter()
+                        .chain(self.scan_slot_ids.values())
+                        .filter_map(|id| self.engine.webview_u64(*id)),
+                );
+                let rows = store.list(&ListFilter {
+                    limit: Some(rever_core::traffic::MAX_ENTRIES),
+                    ..Default::default()
+                });
+                if scan.purpose() == ScanPurpose::ApiScan && scan.report_endpoints.is_none() {
                     let target = scan.target().to_owned();
-                    if scan.report_endpoints.is_none() {
-                        scope_changed = scan.site_calls.read(
-                            rows.iter().copied(),
-                            &target,
-                            scan.since_ms,
-                            &capture.tabs,
-                        );
-                    }
-                    capture.observe(&rows, scan.since_ms)
-                } else {
-                    capture.map.apply(&store)
+                    scope_changed = scan.site_calls.read(
+                        rows.iter().copied(),
+                        &target,
+                        scan.since_ms,
+                        &capture.tabs,
+                    );
                 }
+                capture.observe(&rows, scan.since_ms)
             };
             scan.refresh_site_endpoints(scope_changed || !arrivals.is_empty());
             named = scan.note_endpoints(&arrivals);
@@ -1185,9 +1178,9 @@ impl Browser {
             if scan.purpose() == ScanPurpose::ApiScan {
                 self.discoveries
                     .prune(u64::MAX, |image| cx.drop_image(image, None));
-                self.stores.traffic.lock().unwrap().observe_evictions(None);
-                scan.capture.lock().unwrap().finish();
             }
+            self.stores.traffic.lock().unwrap().observe_evictions(None);
+            scan.capture.lock().unwrap().finish();
             scan.api_tables = None;
             self.scan_start_tab = None;
             if self.chat_fold.leave(self.chat_collapsed, true) {

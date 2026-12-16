@@ -1380,7 +1380,12 @@ mod tests {
         }
         let tabs = HashSet::from([1]);
         capture.lock().unwrap().tabs = tabs.clone();
-        crate::scan_params::ScanCapture::attach(&capture, &mut live, 1);
+        crate::scan_params::ScanCapture::attach(
+            &capture,
+            &mut live,
+            1,
+            crate::scan::ScanPurpose::ApiScan,
+        );
         live.clear();
         let rows = capture.lock().unwrap().finish().merged(&[], 1, &tabs);
         assert!(only(&trace(&hosts, &rows)).value == TOKEN);
