@@ -7,6 +7,7 @@
 //! JavaScript's `string.length` does, so the limits cut where the TypeScript cuts.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -205,10 +206,15 @@ struct PendingExtraHeaders {
     headers: Headers,
 }
 
+/// Called before a live row (true) or just a body (false) leaves the ring.
+/// The observer runs synchronously and must not reenter the store.
+pub type EvictionObserver = Box<dyn Fn(Arc<StoredRequest>, bool) + Send + Sync>;
+
 #[derive(Default)]
 pub struct TrafficStore {
+    before_eviction: Option<EvictionObserver>,
     order: VecDeque<String>,
-    entries: HashMap<String, StoredRequest>,
+    entries: HashMap<String, Arc<StoredRequest>>,
     // In UTF-16 code units, like the per-body cap.
     total_body_bytes: usize,
     ws_frames: HashMap<String, VecDeque<WsFrame>>,
@@ -225,6 +231,20 @@ pub struct TrafficStore {
 }
 
 impl TrafficStore {
+    pub fn observe_evictions(&mut self, observer: Option<EvictionObserver>) {
+        self.before_eviction = observer;
+    }
+
+    /// Take references under the traffic lock. Copy and inspect bodies after
+    /// releasing it. Only a concurrent patch needs copy-on-write.
+    pub fn live_snapshot(&self) -> Vec<Arc<StoredRequest>> {
+        self.order
+            .iter()
+            .rev()
+            .filter_map(|id| self.entries.get(id).cloned())
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.order.len()
     }
@@ -236,11 +256,19 @@ impl TrafficStore {
     pub fn get(&self, request_id: &str) -> Option<&StoredRequest> {
         self.entries
             .get(request_id)
+            .map(Arc::as_ref)
             .or_else(|| self.imported.get(request_id))
     }
 
     /// Drops the live capture; console logs, exceptions and imports stay.
     pub fn clear(&mut self) {
+        if let Some(observe) = &self.before_eviction {
+            for id in &self.order {
+                if let Some(row) = self.entries.remove(id) {
+                    observe(row, true);
+                }
+            }
+        }
         self.order.clear();
         self.entries.clear();
         self.ws_frames.clear();
@@ -263,12 +291,15 @@ impl TrafficStore {
         let entry = self
             .entries
             .entry(patch.request_id.clone())
-            .or_insert_with(|| StoredRequest {
-                request_id: patch.request_id.clone(),
-                resource_type: "Other".into(),
-                started_at: now_ms,
-                ..StoredRequest::default()
+            .or_insert_with(|| {
+                Arc::new(StoredRequest {
+                    request_id: patch.request_id.clone(),
+                    resource_type: "Other".into(),
+                    started_at: now_ms,
+                    ..StoredRequest::default()
+                })
             });
+        let entry = Arc::make_mut(entry);
         if let Some(url) = patch.url {
             entry.host = host_of(&url);
             entry.url = url;
@@ -319,6 +350,9 @@ impl TrafficStore {
                 let freed = entry.response_body.as_ref().map_or(0, String::len)
                     + entry.request_post_data.as_ref().map_or(0, String::len);
                 self.total_body_bytes = self.total_body_bytes.saturating_sub(freed);
+                if let Some(observe) = &self.before_eviction {
+                    observe(entry, true);
+                }
             }
             // Free any WebSocket frames keyed by this request id — otherwise the
             // frame map grows forever as requests churn through the ring buffer.
@@ -338,6 +372,18 @@ impl TrafficStore {
                 let Some(entry) = self.entries.get_mut(id) else {
                     continue;
                 };
+                let body = if requests {
+                    &entry.request_post_data
+                } else {
+                    &entry.response_body
+                };
+                if body.as_ref().is_none_or(String::is_empty) {
+                    continue;
+                }
+                if let Some(observe) = &self.before_eviction {
+                    observe(Arc::clone(entry), false);
+                }
+                let entry = Arc::make_mut(entry);
                 let (body, truncated) = if requests {
                     (
                         &mut entry.request_post_data,
@@ -504,7 +550,7 @@ impl TrafficStore {
         // stale block just expires via the cap.
         if let Some(existing) = self.entries.get_mut(request_id)
             && existing.status.is_none_or(|status| status == status_code)
-            && let Some(headers) = &mut existing.response_headers
+            && let Some(headers) = &mut Arc::make_mut(existing).response_headers
         {
             headers.extend(extra_headers);
             return;
@@ -580,9 +626,9 @@ fn cap_body(body: &mut String) -> bool {
     over
 }
 
-fn scan<'a>(
+fn scan<'a, T: std::borrow::Borrow<StoredRequest>>(
     ids: &VecDeque<String>,
-    store: &'a HashMap<String, StoredRequest>,
+    store: &'a HashMap<String, T>,
     filter: &ListFilter,
     limit: usize,
 ) -> Vec<&'a StoredRequest> {
@@ -600,7 +646,7 @@ fn scan<'a>(
         if result.len() >= limit {
             break;
         }
-        let Some(entry) = store.get(id) else {
+        let Some(entry) = store.get(id).map(|r| r.borrow()) else {
             continue;
         };
         if filter

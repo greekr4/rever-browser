@@ -22,15 +22,16 @@ fn origin_of(url: &Url) -> String {
     url.origin().ascii_serialization()
 }
 
+/// The map's origin and path after the caller has selected the API requests.
+pub fn endpoint_parts(r: &StoredRequest) -> Option<(String, String)> {
+    let u = Url::parse(&r.url).ok()?;
+    Some((origin_of(&u), template_path(u.path())))
+}
+
 /// `METHOD origin/templated-path`, or None for an unparsable URL.
 pub fn endpoint_key(r: &StoredRequest) -> Option<String> {
-    let u = Url::parse(&r.url).ok()?;
-    Some(format!(
-        "{} {}{}",
-        r.method,
-        origin_of(&u),
-        template_path(u.path())
-    ))
+    let (origin, path) = endpoint_parts(r)?;
+    Some(format!("{} {origin}{path}", r.method))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -55,11 +56,9 @@ pub fn summarize_endpoints<'a>(
         if !is_api_type(&r.resource_type) {
             continue;
         }
-        let Ok(u) = Url::parse(&r.url) else {
+        let Some((origin, path)) = endpoint_parts(r) else {
             continue;
         };
-        let path = template_path(u.path());
-        let origin = origin_of(&u);
         let at = *by_key
             .entry(format!("{} {origin}{path}", r.method))
             .or_insert(eps.len());

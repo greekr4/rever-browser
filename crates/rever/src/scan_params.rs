@@ -10,19 +10,21 @@
 //! shape and not its value, and every other value (every string of a body included)
 //! shows its type only. A key of a JSON map that looks like data is written `{key}`.
 
+use rever_ui_apimap::api_map_panel::{ApiEndpoint, Arrival, EndpointMap};
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use regex::Regex;
+use rever_api_export::capture::is_api_call;
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::secret_scan::is_sensitive_field;
-use rever_core::traffic::StoredRequest;
+use rever_core::traffic::{StoredRequest, TrafficStore};
 use rever_scan_report::{EndpointRow, Table};
 use rever_ui_kit::i18n::Lang;
 use serde_json::Value;
 
 use crate::scan_credentials::{Credentials, cookies, credential_name, real_value, shown};
-use crate::scan_report::{ApiHosts, scrub};
+use crate::scan_report::{ApiHosts, command_for, scrub, slot};
 
 /// The newest calls of one endpoint a table reads.
 pub(crate) const CALLS_READ: usize = 20;
@@ -140,32 +142,355 @@ pub(crate) fn scan_row(row: &StoredRequest, since: u64, tabs: &HashSet<u64>) -> 
     row.started_at >= since && row.tab_id.is_some_and(|tab| tabs.contains(&tab))
 }
 
-/// The rows of `captured` that [`endpoint_tables`] reads for `hosts`: the calls of
-/// each endpoint and one of its preflights. The app copies only these out of the
-/// capture, and not every body of the hosts.
-pub(crate) fn rows_read<'a>(
-    hosts: &ApiHosts,
-    captured: impl IntoIterator<Item = &'a StoredRequest>,
-) -> Vec<&'a StoredRequest> {
-    let index = Index::new(captured);
-    let mut out: Vec<&StoredRequest> = Vec::new();
-    for host in &hosts.full {
-        for endpoint in &host.site.endpoints {
-            let command = &endpoint.command;
-            let base = &host.site.base_url;
-            let preflight = index.calls("OPTIONS", base, &command.path);
-            for row in index
-                .calls(&command.method, base, &command.path)
-                .into_iter()
-                .chain(preflight.into_iter().take(1))
-            {
-                if !out.iter().any(|known| std::ptr::eq(*known, row)) {
-                    out.push(row);
+/// Per-scan budget for retained rows. Charge for the row, its strings and header
+/// entries, not just bodies. Never copy a stack or a binary response.
+const KEEP_BYTES: usize = 8 * 1024 * 1024;
+const KEEP_BODY: usize = 128 * 1024;
+const KEEP_ROWS: usize = 1024;
+
+/// Owned by a single run. The traffic store holds only a weak reference.
+pub(crate) struct ScanCapture {
+    pub map: EndpointMap,
+    pub tabs: HashSet<u64>,
+    kept: KeptCalls,
+    active: bool,
+}
+
+impl Default for ScanCapture {
+    fn default() -> Self {
+        Self {
+            map: EndpointMap::uncapped(),
+            tabs: HashSet::new(),
+            kept: KeptCalls::default(),
+            active: false,
+        }
+    }
+}
+
+impl ScanCapture {
+    pub(crate) fn attach(capture: &Arc<Mutex<Self>>, store: &mut TrafficStore, since: u64) {
+        capture.lock().unwrap().active = true;
+        let weak = Arc::downgrade(capture);
+        store.observe_evictions(Some(Box::new(move |row, leaving| {
+            let Some(capture) = weak.upgrade() else {
+                return;
+            };
+            let mut capture = capture.lock().unwrap();
+            if !capture.active {
+                return;
+            }
+            let eligible = scan_row(&row, since, &capture.tabs) && is_api_call(&row);
+            if leaving {
+                if eligible {
+                    capture.map.observe(&row, &mut Vec::new());
+                }
+                capture.map.forget_request(&row.request_id);
+            }
+            if eligible {
+                capture.kept.keep(row);
+            }
+        })));
+    }
+
+    pub(crate) fn observe(&mut self, rows: &[&StoredRequest], since: u64) -> Vec<Arrival> {
+        let mut arrivals = Vec::new();
+        if self.active {
+            for row in rows.iter().rev() {
+                if scan_row(row, since, &self.tabs) && is_api_call(row) {
+                    self.map.observe(row, &mut arrivals);
                 }
             }
         }
+        arrivals
     }
-    out
+
+    pub(crate) fn finish(&mut self) -> KeptCalls {
+        self.active = false;
+        std::mem::take(&mut self.kept)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct KeptCalls {
+    rows: std::collections::VecDeque<Sample>,
+    bytes: usize,
+}
+
+struct Sample {
+    group: u64,
+    size: usize,
+    row: StoredRequest,
+}
+
+impl KeptCalls {
+    /// Eviction normally happens once per call. A body can leave before the
+    /// metadata, so merge a later eviction of that same request by id.
+    fn keep(&mut self, row: Arc<StoredRequest>) {
+        use std::hash::{Hash, Hasher};
+        if crate::scan_report::hidden_endpoint(&row.method, &row.url) {
+            return;
+        }
+        let Some((origin, path)) = rever_analysis::endpoints::endpoint_parts(&row) else {
+            return;
+        };
+        // Group ids before a shelf command exists. Final assignment uses the
+        // latest shelf and can fold more siblings into one command.
+        let mut hash = std::hash::DefaultHasher::new();
+        (origin, row.method.to_ascii_uppercase(), path).hash(&mut hash);
+        let group = hash.finish();
+        let size = metadata_size(&row);
+        if size > KEEP_BYTES || (size > KEEP_BODY && Arc::strong_count(&row) > 1) {
+            return;
+        }
+        let old = self
+            .rows
+            .iter()
+            .position(|s| s.row.request_id == row.request_id)
+            .and_then(|i| self.rows.remove(i));
+        if let Some(old) = &old {
+            self.bytes -= old.size;
+        }
+        let count = self.rows.iter().filter(|s| s.group == group).count();
+        if count >= CALLS_READ {
+            let i = self.rows.iter().position(|s| s.group == group).unwrap();
+            self.bytes -= self.rows.remove(i).unwrap().size;
+        }
+        if self.rows.len() == KEEP_ROWS {
+            self.bytes -= self.rows.pop_front().unwrap().size;
+        }
+        // Keep a row for a new endpoint even if older bodies filled the budget.
+        if self.bytes + size > KEEP_BYTES {
+            for sample in &mut self.rows {
+                for (body, cut) in [
+                    (
+                        &mut sample.row.response_body,
+                        &mut sample.row.response_body_truncated,
+                    ),
+                    (
+                        &mut sample.row.request_post_data,
+                        &mut sample.row.request_post_data_truncated,
+                    ),
+                ] {
+                    if let Some(text) = body.take() {
+                        self.bytes -= text.len();
+                        sample.size -= text.len();
+                        *cut = Some(true);
+                    }
+                    if self.bytes + size <= KEEP_BYTES {
+                        break;
+                    }
+                }
+                if self.bytes + size <= KEEP_BYTES {
+                    break;
+                }
+            }
+        }
+        let mut budget = KEEP_BYTES - self.bytes;
+        if size > budget {
+            return;
+        }
+        // On FIFO eviction we normally own the row. Move its data instead of
+        // copying it under the lock. A shared row can only cost a bounded copy.
+        let mut saved = match Arc::try_unwrap(row) {
+            Ok(mut owned) => {
+                budget -= size;
+                owned.initiator_stack = None;
+                owned.initiator_type = None;
+                owned.initiator_url = None;
+                owned.response_body_error = None;
+                owned.host = String::new();
+                if owned.response_body_base64 == Some(true) {
+                    owned.response_body = None;
+                }
+                for (body, cut) in [
+                    (
+                        &mut owned.request_post_data,
+                        &mut owned.request_post_data_truncated,
+                    ),
+                    (&mut owned.response_body, &mut owned.response_body_truncated),
+                ] {
+                    if let Some(text) = body {
+                        if text.len() <= KEEP_BODY.min(budget) {
+                            text.shrink_to_fit();
+                            budget -= text.len();
+                        } else {
+                            *body = None;
+                            *cut = Some(true);
+                        }
+                    }
+                }
+                owned
+            }
+            Err(shared) => {
+                let Some(mut saved) = copy_metadata(&shared, &mut budget) else {
+                    return;
+                };
+                copy_bodies(&mut saved, &shared, KEEP_BODY, &mut budget);
+                saved
+            }
+        };
+        if let Some(previous) = old {
+            copy_bodies(&mut saved, &previous.row, KEEP_BODY, &mut budget);
+        }
+        let size = KEEP_BYTES - self.bytes - budget;
+        self.bytes += size;
+        self.rows.push_back(Sample {
+            group,
+            size,
+            row: saved,
+        });
+    }
+
+    /// Consume the eviction samples and supplement them from a frozen live
+    /// snapshot. This runs after the traffic lock has been released.
+    pub(crate) fn merged(
+        self,
+        live: &[Arc<StoredRequest>],
+        since: u64,
+        tabs: &HashSet<u64>,
+    ) -> Vec<StoredRequest> {
+        use crate::scan_credentials::{BODY_SEARCHED, TOTAL_SEARCHED};
+        let mut budget = TOTAL_SEARCHED;
+        let mut kept: Vec<_> = self.rows.into_iter().rev().map(|s| s.row).collect();
+        let mut live: Vec<_> = live
+            .iter()
+            .map(Arc::as_ref)
+            .filter(|r| scan_row(r, since, tabs))
+            .collect();
+        live.sort_by_key(|r| !is_api_call(r));
+        let mut rows = Vec::new();
+        // Reserve metadata before large page files or answers can consume the budget.
+        let mut extra = Vec::new();
+        for row in live {
+            if let Some(copy) = copy_metadata(row, &mut budget) {
+                extra.push((copy, row));
+            }
+        }
+        for (mut copy, row) in extra {
+            copy_bodies(&mut copy, row, BODY_SEARCHED, &mut budget);
+            // The response body may have left before the status, headers or
+            // finish time arrived. Move only bodies missing from the live row.
+            if let Some(i) = kept.iter().position(|s| s.request_id == row.request_id) {
+                let saved = kept.remove(i);
+                if row.request_post_data.is_none() && saved.request_post_data.is_some() {
+                    copy.request_post_data = saved.request_post_data;
+                    copy.request_post_data_truncated = saved.request_post_data_truncated;
+                }
+                if row.response_body.is_none() && saved.response_body.is_some() {
+                    copy.response_body = saved.response_body;
+                    copy.response_body_truncated = saved.response_body_truncated;
+                }
+            }
+            rows.push(copy);
+        }
+        rows.extend(kept);
+        rows.sort_by_key(|row| std::cmp::Reverse(row.started_at));
+        rows
+    }
+}
+
+pub(crate) fn mark(hosts: &mut ApiHosts, rows: &[StoredRequest], seen: &[ApiEndpoint]) {
+    let index = Index::new(hosts, rows);
+    for host in &mut hosts.full {
+        let base = &host.site.base_url;
+        let mut observed: HashSet<_> = seen
+            .iter()
+            .filter(|r| r.origin == *base)
+            .filter_map(|r| command_for(&host.site, &r.method, &r.path))
+            .map(|ep| ep.command.name.clone())
+            .collect();
+        for ep in &mut host.site.endpoints {
+            let newest = index
+                .all_calls(&ep.command.method, base, &ep.command.path)
+                .next();
+            // Only the report's command copy supplies the summary's evidence.
+            ep.command.evidence_request_ids.clear();
+            if let Some(row) = newest {
+                ep.command.evidence_request_ids.push(row.request_id.clone());
+                observed.insert(ep.command.name.clone());
+            }
+        }
+        host.observed = Some(observed);
+    }
+}
+
+fn metadata_size(row: &StoredRequest) -> usize {
+    let mut size = size_of::<StoredRequest>()
+        + row.url.len()
+        + row.request_id.len()
+        + row.method.len()
+        + row.resource_type.len()
+        + row.mime_type.as_ref().map_or(0, String::len);
+    for headers in [&row.request_headers, &row.response_headers]
+        .into_iter()
+        .flatten()
+    {
+        size += headers
+            .iter()
+            .map(|(k, v)| 128 + k.len() + v.len())
+            .sum::<usize>();
+    }
+    size
+}
+
+fn copy_metadata(row: &StoredRequest, budget: &mut usize) -> Option<StoredRequest> {
+    *budget = budget.checked_sub(metadata_size(row))?;
+    Some(StoredRequest {
+        request_id: row.request_id.clone(),
+        url: row.url.clone(),
+        method: row.method.clone(),
+        resource_type: row.resource_type.clone(),
+        started_at: row.started_at,
+        completed_at: row.completed_at,
+        tab_id: row.tab_id,
+        status: row.status,
+        mime_type: row.mime_type.clone(),
+        request_headers: row.request_headers.clone(),
+        response_headers: row.response_headers.clone(),
+        request_post_data_truncated: row.request_post_data_truncated,
+        response_body_truncated: row.response_body_truncated,
+        ..Default::default()
+    })
+}
+
+fn copy_bodies(saved: &mut StoredRequest, row: &StoredRequest, limit: usize, budget: &mut usize) {
+    let mut copy = |target: &mut Option<String>,
+                    cut: &mut Option<bool>,
+                    source: Option<(&String, Option<bool>)>| {
+        if let Some((text, truncated)) = source
+            && target.is_none()
+        {
+            if text.len() <= limit.min(*budget) {
+                *budget -= text.len();
+                *target = Some(text.clone());
+                *cut = truncated;
+            } else if limit == crate::scan_credentials::BODY_SEARCHED && *budget > 0 {
+                // The live credential search also reads prefixes of large page files.
+                let end = text.floor_char_boundary(limit.min(*budget));
+                *budget -= end;
+                *target = Some(text[..end].to_owned());
+                *cut = Some(true);
+            } else {
+                *cut = Some(true);
+            }
+        }
+    };
+    copy(
+        &mut saved.request_post_data,
+        &mut saved.request_post_data_truncated,
+        row.request_post_data
+            .as_ref()
+            .map(|s| (s, row.request_post_data_truncated)),
+    );
+    if row.response_body_base64 != Some(true) {
+        copy(
+            &mut saved.response_body,
+            &mut saved.response_body_truncated,
+            row.response_body
+                .as_ref()
+                .map(|s| (s, row.response_body_truncated)),
+        );
+    }
 }
 
 /// The calls of each endpoint of the hosts of `hosts` with a section in `captured`
@@ -175,7 +500,7 @@ pub(crate) fn endpoint_calls<'a, 'h>(
     hosts: &'h ApiHosts,
     captured: impl IntoIterator<Item = &'a StoredRequest>,
 ) -> Vec<(usize, &'h ShelfEndpoint, Vec<&'a StoredRequest>)> {
-    let index = Index::new(captured);
+    let index = Index::new(hosts, captured);
     let mut out = Vec::new();
     for (at, host) in hosts.full.iter().enumerate() {
         for endpoint in &host.site.endpoints {
@@ -194,7 +519,7 @@ pub(crate) fn endpoint_of<'a, 'h>(
     hosts: &'h ApiHosts,
     captured: impl IntoIterator<Item = &'a StoredRequest>,
 ) -> HashMap<&'a str, (usize, &'h ShelfEndpoint)> {
-    let index = Index::new(captured);
+    let index = Index::new(hosts, captured);
     let mut out = HashMap::new();
     for (at, host) in hosts.full.iter().enumerate() {
         for endpoint in &host.site.endpoints {
@@ -207,63 +532,80 @@ pub(crate) fn endpoint_of<'a, 'h>(
     out
 }
 
-/// The captured rows by origin and method, each URL parsed once.
+/// Assign once per call, even when multiple templates could match.
+#[derive(Default)]
 struct Index<'a> {
-    rows: Rows<'a>,
+    rows: HashMap<(String, String, String), Vec<&'a StoredRequest>>,
+    preflight: HashSet<(String, String, String)>,
 }
 
-/// The rows of each origin and method, with the segments of their paths.
-type Rows<'a> = HashMap<(String, String), Vec<(Vec<String>, &'a StoredRequest)>>;
-
 impl<'a> Index<'a> {
-    fn new(captured: impl IntoIterator<Item = &'a StoredRequest>) -> Self {
-        let mut rows = Rows::new();
+    fn new(hosts: &ApiHosts, captured: impl IntoIterator<Item = &'a StoredRequest>) -> Self {
+        let mut index = Self::default();
         for row in captured {
+            let options = row.method.eq_ignore_ascii_case("OPTIONS");
+            if rever_core::traffic::is_framework_path(&row.url) || (!options && !is_api_call(row)) {
+                continue;
+            }
             let Ok(url) = url::Url::parse(&row.url) else {
                 continue;
             };
-            let path = url.path().split('/').map(str::to_owned).collect();
-            rows.entry((
-                url.origin().ascii_serialization(),
-                row.method.to_ascii_uppercase(),
-            ))
-            .or_default()
-            .push((path, row));
+            let origin = url.origin().ascii_serialization();
+            let Some(host) = hosts.full.iter().find(|h| h.site.base_url == origin) else {
+                continue;
+            };
+            if options {
+                let method = row
+                    .request_headers
+                    .iter()
+                    .flatten()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("access-control-request-method"))
+                    .map(|(_, v)| v.as_str());
+                for ep in &host.site.endpoints {
+                    let c = &ep.command;
+                    if method.is_none_or(|m| m.eq_ignore_ascii_case(&c.method))
+                        && command_for(&host.site, &c.method, url.path())
+                            .is_some_and(|matched| std::ptr::eq(ep, matched))
+                    {
+                        index
+                            .preflight
+                            .insert((origin.clone(), c.method.clone(), c.path.clone()));
+                    }
+                }
+            } else if let Some(ep) = command_for(&host.site, &row.method, url.path()) {
+                let c = &ep.command;
+                index
+                    .rows
+                    .entry((origin, c.method.to_ascii_uppercase(), c.path.clone()))
+                    .or_default()
+                    .push(row);
+            }
         }
-        Self { rows }
+        index
     }
 
-    /// The calls of `method` on `base_url` whose path fits `template`, newest first, at
-    /// most [`CALLS_READ`].
     fn calls(&self, method: &str, base_url: &str, template: &str) -> Vec<&'a StoredRequest> {
         self.all_calls(method, base_url, template)
             .take(CALLS_READ)
             .collect()
     }
 
-    /// Every call of `method` on `base_url` whose path fits `template`, newest first.
     fn all_calls(
         &self,
         method: &str,
         base_url: &str,
         template: &str,
     ) -> impl Iterator<Item = &'a StoredRequest> {
-        let template: Vec<&str> = template.split('/').collect();
         self.rows
-            .get(&(base_url.to_owned(), method.to_ascii_uppercase()))
+            .get(&(
+                base_url.to_owned(),
+                method.to_ascii_uppercase(),
+                template.to_owned(),
+            ))
             .into_iter()
             .flatten()
-            .filter(move |(path, _)| {
-                path.len() == template.len()
-                    && template.iter().zip(path).all(|(t, p)| t == p || is_slot(t))
-            })
-            .map(|(_, row)| *row)
+            .copied()
     }
-}
-
-/// A path template's slot: `{id0}`.
-fn is_slot(segment: &str) -> bool {
-    segment.starts_with('{') && segment.ends_with('}')
 }
 
 /// What `calls` (newest first) of `endpoint` sent and answered.
@@ -287,10 +629,10 @@ pub(crate) fn params(endpoint: &ShelfEndpoint, calls: &[&StoredRequest]) -> Para
     for call in calls {
         let mut sent: Vec<(Place, String, &'static str, Example)> = Vec::new();
         if let Ok(url) = url::Url::parse(&call.url) {
-            for (slot, value) in template.iter().zip(url.path().split('/')) {
-                if is_slot(slot) {
-                    let name = slot.trim_matches(['{', '}']).to_owned();
-                    let value = scalar(value);
+            for (part, value) in template.iter().zip(url.path().split('/')) {
+                if let Some((name, suffix)) = slot(part) {
+                    let name = name.to_owned();
+                    let value = scalar(value.strip_suffix(suffix).unwrap_or(value));
                     sent.push((
                         Place::Path,
                         name.clone(),
@@ -327,6 +669,7 @@ pub(crate) fn params(endpoint: &ShelfEndpoint, calls: &[&StoredRequest]) -> Para
             .as_deref()
             .filter(|body| !body.is_empty())
         {
+            None if call.request_post_data_truncated == Some(true) => out.cut_bodies += 1,
             None => {}
             Some(body)
                 if body.len() > BODY_MAX || call.request_post_data_truncated == Some(true) =>
@@ -725,7 +1068,7 @@ pub(crate) fn tables(params: &Params, lang: Lang) -> Vec<Table> {
         ..Table::default()
     };
     if params.calls == 0 {
-        return vec![note(t("apiScan.params.noCalls"))];
+        return vec![note(t("apiScan.params.notKept"))];
     }
     let mut out = Vec::new();
     let more = |shown: usize, all: usize| {
@@ -848,22 +1191,32 @@ pub(crate) type Tables = HashMap<(String, String, String), Vec<Table>>;
 
 pub(crate) fn endpoint_tables(hosts: &ApiHosts, captured: &[StoredRequest], lang: Lang) -> Tables {
     let mut out = Tables::new();
-    let index = Index::new(captured);
+    let index = Index::new(hosts, captured);
     for host in &hosts.full {
         for endpoint in &host.site.endpoints {
             let command = &endpoint.command;
             let calls = index.calls(&command.method, &host.site.base_url, &command.path);
             // The browser's CORS preflight of this call: its row is hidden, so the real
             // call says it was seen.
-            let preflight = !index
-                .calls("OPTIONS", &host.site.base_url, &command.path)
-                .is_empty();
+            let preflight = index.preflight.contains(&(
+                host.site.base_url.clone(),
+                command.method.clone(),
+                command.path.clone(),
+            ));
             let key = (
                 host.site.title.clone(),
                 endpoint.command.method.clone(),
                 endpoint.command.path.clone(),
             );
             let mut found = tables(&params(endpoint, &calls), lang);
+            if calls.is_empty()
+                && host
+                    .observed
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(&command.name))
+            {
+                found[0].caption = lang.t("apiScan.params.notCalled").to_owned();
+            }
             if preflight && !endpoint.command.method.eq_ignore_ascii_case("OPTIONS") {
                 found.insert(
                     0,
@@ -900,6 +1253,11 @@ pub(crate) fn attach(rows: &mut [EndpointRow], hosts: &ApiHosts, tables: &Tables
         );
         if let Some(found) = tables.get(&key) {
             row.params = found.clone();
+        }
+        // The HTML uses a shelf entry for its command lists and last status.
+        // Without one it shows the observed status and keeps the tables.
+        if endpoint.report_only {
+            row.shelf = None;
         }
     }
 }
@@ -1055,7 +1413,13 @@ mod tests {
         base_url: &str,
         captured: &'a [StoredRequest],
     ) -> Vec<&'a StoredRequest> {
-        Index::new(captured).calls(&endpoint.command.method, base_url, &endpoint.command.path)
+        let mut group = hosts(vec![endpoint.clone()]);
+        group.full[0].site.base_url = base_url.to_owned();
+        Index::new(&group, captured).calls(
+            &endpoint.command.method,
+            base_url,
+            &endpoint.command.path,
+        )
     }
 
     /// A captured call of `method` to `url` with `body`, answered `status` with `answer`.
@@ -1073,6 +1437,7 @@ mod tests {
             url: url.to_owned(),
             host: "api.made-up.test".to_owned(),
             method: method.to_owned(),
+            resource_type: "Fetch".to_owned(),
             request_headers: Some(headers),
             request_post_data: body.map(str::to_owned),
             status: Some(status),
@@ -1086,10 +1451,716 @@ mod tests {
         ApiHosts {
             full: vec![ApiHost {
                 site: site(BASE, endpoints),
+                observed: None,
                 why: Why::SameSite,
                 uncommanded: 0,
             }],
             others: Vec::new(),
+        }
+    }
+
+    fn live_call(n: usize, path: &str) -> rever_core::traffic::RequestPatch {
+        rever_core::traffic::RequestPatch {
+            request_id: n.to_string(),
+            method: Some("GET".into()),
+            url: Some(format!("{BASE}{path}?page={n}")),
+            tab_id: Some(7),
+            resource_type: Some("Fetch".into()),
+            status: Some(200),
+            mime_type: Some("application/json".into()),
+            response_body: Some(format!(r#"{{"field{n}":true}}"#)),
+            ..Default::default()
+        }
+    }
+
+    fn watch(live: &mut TrafficStore) -> crate::scan::ScanRun {
+        let mut scan = crate::scan::ScanRun::api_scan(BASE, 1);
+        scan.since_ms = 100;
+        scan.capture.lock().unwrap().tabs.insert(7);
+        ScanCapture::attach(&scan.capture, live, 100);
+        scan
+    }
+
+    fn freeze(scan: &crate::scan::ScanRun, live: &TrafficStore) -> Vec<StoredRequest> {
+        let snapshot = live.live_snapshot();
+        let mut capture = scan.capture.lock().unwrap();
+        capture.observe(&snapshot.iter().map(Arc::as_ref).collect::<Vec<_>>(), 100);
+        capture.finish().merged(&snapshot, 100, &capture.tabs)
+    }
+
+    #[test]
+    fn scan_calls_outlive_six_hundred_files_and_are_read_once() {
+        let mut live = TrafficStore::default();
+        let scan = watch(&mut live);
+        let shelf = rever_cli_spec::shelf::Shelf::default();
+
+        for n in 0..3 {
+            live.upsert(live_call(n, &format!("/api/item{n}")), 100);
+        }
+        for n in 3..603 {
+            live.upsert(live_call(n, &format!("/_next/static/{n}.js")), 101);
+        }
+        assert!(live.get("0").is_none());
+
+        let rows = freeze(&scan, &live);
+        let seen = scan.api_seen();
+        let mut hosts = crate::scan_report::report_hosts(
+            shelf.sites().to_vec(),
+            &seen,
+            &scan.site_calls,
+            BASE,
+            &rows,
+        );
+        mark(&mut hosts, &rows, &seen);
+        let tables = endpoint_tables(&hosts, &rows, Lang::En);
+        let map = markdown(&hosts, &tables, &vec![], Lang::En);
+        for n in 0..3 {
+            assert!(map.contains(&format!("field{n}")));
+        }
+        let mut input = crate::scan_report::api_report_input(
+            Default::default(),
+            BASE,
+            &seen,
+            &hosts,
+            None,
+            100,
+        );
+        let commands = crate::scan_report::api_map_markdown(
+            &input.endpoints,
+            &hosts,
+            BASE,
+            100,
+            &Default::default(),
+            &Default::default(),
+            Lang::En,
+        );
+        attach(&mut input.endpoints, &hosts, &tables);
+        let html = rever_scan_report::render(&input);
+        let exported = crate::scan_report::api_hosts(shelf.sites(), &seen, &scan.site_calls, BASE);
+        let advertised: Vec<_> = input
+            .endpoints
+            .iter()
+            .filter_map(|e| e.shelf.as_ref())
+            .collect();
+        let actual: Vec<_> = exported
+            .full
+            .iter()
+            .flat_map(|h| &h.site.endpoints)
+            .collect();
+        assert!(advertised == actual && actual.is_empty());
+        assert_eq!(html.matches("No command was compiled").count(), 2);
+        assert!(!commands.contains("```"));
+        assert_eq!(html.matches("Last status 200.").count(), 3);
+        for n in 0..3 {
+            assert!(html.contains(&format!("field{n}")));
+        }
+        assert!(shelf.sites().is_empty());
+        assert_eq!(input.endpoints.len(), 3);
+        assert!(input.endpoints.iter().all(|e| !e.earlier_session));
+        assert_eq!(scan.api_seen().len(), 3);
+    }
+
+    #[test]
+    fn scan_calls_choose_one_command_and_require_the_slot_suffix() {
+        let mut hosts = hosts(vec![
+            structure("GET", "/users/{id0}"),
+            structure("GET", "/users/me"),
+            structure("GET", "/kits/{id0}.json"),
+        ]);
+        let mut live = TrafficStore::default();
+        for (n, path) in [
+            "/users/me",
+            "/users/list",
+            "/kits/KIT-1.json",
+            "/kits/KIT-2.txt",
+        ]
+        .iter()
+        .enumerate()
+        {
+            live.upsert(live_call(n, path), 100);
+        }
+        let mut doc = live_call(4, "/users/45");
+        doc.resource_type = Some("Document".into());
+        live.upsert(doc, 100);
+        let scan = watch(&mut live);
+        live.clear();
+        let rows = freeze(&scan, &live);
+        mark(&mut hosts, &rows, &scan.api_seen());
+        let groups = endpoint_calls(&hosts, &rows);
+        assert!(groups[0].2.is_empty());
+        assert_eq!(groups[1].2.len(), 1);
+        assert_eq!(groups[2].2.len(), 1);
+        assert_eq!(
+            param(&params(groups[2].1, &groups[2].2), "id0").place,
+            Place::Path
+        );
+        let assigned = endpoint_of(&hosts, &rows);
+        assert_eq!(assigned["0"].1.command.path, "/users/me");
+        assert_eq!(assigned["2"].1.command.path, "/kits/{id0}.json");
+        let input =
+            crate::scan_report::api_report_input(Default::default(), BASE, &[], &hosts, None, 100);
+        assert!(input.endpoints[0].earlier_session);
+        assert!(!input.endpoints[1].earlier_session && !input.endpoints[2].earlier_session);
+    }
+
+    #[test]
+    fn scan_calls_mask_echoed_names_before_line_hashing() {
+        let run = |letter: char, fallback: bool| {
+            let value = letter.to_string().repeat(12);
+            let mut hosts = hosts(vec![structure("GET", "/api/profile")]);
+            let mut live = TrafficStore::default();
+            let mut row = live_call(1, "/api/profile");
+            row.request_headers = Some(
+                [("authorization".to_owned(), format!("Bearer {value}"))]
+                    .into_iter()
+                    .collect(),
+            );
+            let mut profile = serde_json::Map::new();
+            profile.insert(value.clone(), Value::Bool(true));
+            profile.insert("status".to_owned(), Value::Bool(false));
+            profile.sort_keys();
+            row.response_body =
+                (!fallback).then(|| serde_json::json!({"profile":profile}).to_string());
+            hosts.full[0].site.endpoints[0].command.response_pointers =
+                vec![format!("/profile/{value}")];
+            let scan = watch(&mut live);
+
+            live.upsert(row, 100);
+
+            for n in 2..602 {
+                live.upsert(live_call(n, "/_next/static/page.js"), 101);
+            }
+            let rows = freeze(&scan, &live);
+            mark(&mut hosts, &rows, &scan.api_seen());
+            let input = crate::scan_report::api_report_input(
+                Default::default(),
+                BASE,
+                &[],
+                &hosts,
+                None,
+                100,
+            );
+            let items = crate::scan_summary::items(&input.endpoints, &rows);
+            assert!(!crate::scan_summary::prompt(&items, Lang::En).contains(&value));
+            assert!(items[0].line.contains("{key}"));
+            crate::summary_store::hash(&items[0].line)
+        };
+        for fallback in [false, true] {
+            assert!(run('q', fallback) == run('z', fallback));
+        }
+    }
+
+    #[test]
+    fn scan_calls_log_distinct_paths_before_the_report() {
+        let dir = crate::scan::Scratch::new("api-paths");
+        let mut live = TrafficStore::default();
+        let mut scan = watch(&mut live);
+        scan.open_run_log(dir.path(), "test");
+        for (n, path) in ["/api/orders/42", "/api/cart"].iter().enumerate() {
+            live.upsert(live_call(n, path), 100);
+        }
+        let arrivals = scan
+            .capture
+            .lock()
+            .unwrap()
+            .observe(&live.list(&Default::default()), 100);
+        scan.note_endpoints(arrivals.iter().map(|a| a.key.as_str()));
+        // Read the open file without preparing a report or closing the log.
+        let file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let text = std::fs::read_to_string(file.path()).unwrap();
+        let keys: HashSet<_> = text
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .filter(|e| e["event"] == "api")
+            .map(|e| e["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(keys.len(), 2);
+        for path in ["/api/orders/:id", "/api/cart"] {
+            assert!(keys.contains(&format!("GET {BASE}{path}")));
+        }
+    }
+
+    #[test]
+    fn scan_calls_hide_unverifiable_names_and_path_values() {
+        let run = |letter: char, cut: bool, suffix: &str| {
+            let value = letter.to_string().repeat(12);
+            let path = if cut {
+                "/api/profile".to_owned()
+            } else {
+                format!("/api/{value}{suffix}")
+            };
+            let mut hosts = hosts(vec![structure("POST", &path)]);
+            hosts.full[0].site.endpoints[0].command.response_pointers =
+                vec![format!("/{value}"), format!("/profile/{value}")];
+            let mut live = TrafficStore::default();
+            let scan = watch(&mut live);
+            let mut row = live_call(1, &path);
+            row.method = Some("POST".into());
+            if cut {
+                row.request_post_data = Some(
+                    serde_json::json!({
+                        "padding":"x".repeat(KEEP_BODY), "access_token":value
+                    })
+                    .to_string(),
+                );
+            } else {
+                row.request_headers = Some(
+                    [("authorization".into(), format!("Bearer {value}"))]
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            row.response_body = Some(
+                serde_json::json!({(value.clone()):true,"profile":{(value.clone()):true}})
+                    .to_string(),
+            );
+            live.upsert(row, 100);
+            for n in 2..602 {
+                live.upsert(live_call(n, "/_next/static/page.js"), 101);
+            }
+            let rows = freeze(&scan, &live);
+            let seen = scan.api_seen();
+            mark(&mut hosts, &rows, &seen);
+            let input = crate::scan_report::api_report_input(
+                Default::default(),
+                BASE,
+                &seen,
+                &hosts,
+                None,
+                100,
+            );
+            let items = crate::scan_summary::items(&input.endpoints, &rows);
+            assert_eq!(items.len(), 1);
+            let prompt = crate::scan_summary::prompt(&items, Lang::En);
+            assert!(!prompt.contains(&value));
+            assert!(!items[0].key.2.contains(&value));
+            if cut {
+                let old = crate::scan_summary::items(&input.endpoints, &[]);
+                assert!(!old[0].line.contains(&value));
+                assert!(!items[0].line.contains("keys /profile"));
+            }
+            (
+                prompt,
+                items[0].key.clone(),
+                crate::summary_store::hash(&items[0].line),
+            )
+        };
+        for (cut, suffix) in [(true, ""), (false, ""), (false, ".json")] {
+            assert!(run('q', cut, suffix) == run('z', cut, suffix));
+        }
+    }
+
+    #[test]
+    fn scan_calls_use_only_compiler_confirmed_numbered_members() {
+        let mut live = TrafficStore::default();
+        let scan = watch(&mut live);
+        for (n, suffix) in ["", "/v4", "/v6", "/v8"].iter().enumerate() {
+            let mut row = live_call(n, &format!("/api/records{suffix}"));
+            row.response_body = None;
+            live.upsert(row, 100);
+        }
+        let rows = freeze(&scan, &live);
+        let mut shelf = rever_cli_spec::shelf::Shelf::default();
+        shelf.ingest(
+            &rows
+                .iter()
+                .map(rever_api_export::capture::captured_call)
+                .collect::<Vec<_>>(),
+            100,
+        );
+        let seen = scan.api_seen();
+        let mut hosts = crate::scan_report::report_hosts(
+            shelf.sites().to_vec(),
+            &seen,
+            &scan.site_calls,
+            BASE,
+            &rows,
+        );
+        mark(&mut hosts, &rows, &seen);
+        let site = &hosts.full[0].site;
+        assert!(command_for(site, "GET", "/api/records/v9").is_none());
+        let saved = serde_json::to_string(site).unwrap();
+        assert!(!saved.contains("numberedMembers"));
+        let restarted: rever_cli_spec::shelf::ShelfSite = serde_json::from_str(&saved).unwrap();
+        assert!(command_for(&restarted, "GET", "/api/records/v4").is_none());
+        // A later scan may retain just one member. Use the compiler's
+        // decision even when its collection read is no longer available.
+        let one = rows.iter().find(|r| r.request_id == "1").unwrap();
+        let partial = crate::scan_report::report_hosts(
+            crate::scan_report::api_shelf(shelf.sites(), 100),
+            &seen,
+            &scan.site_calls,
+            BASE,
+            std::slice::from_ref(one),
+        );
+        assert!(
+            command_for(&partial.full[0].site, "GET", "/api/records/v4")
+                .is_some_and(|e| e.command.path == "/api/records/{id0}")
+        );
+        let groups = endpoint_calls(&hosts, &rows);
+        assert_eq!(
+            groups
+                .iter()
+                .find(|(_, e, _)| e.command.path == "/api/records/{id0}")
+                .unwrap()
+                .2
+                .len(),
+            3
+        );
+        let input = crate::scan_report::api_report_input(
+            Default::default(),
+            BASE,
+            &seen,
+            &hosts,
+            None,
+            100,
+        );
+        assert_eq!(input.endpoints.len(), 2);
+        assert!(input.endpoints.iter().all(|r| !r.earlier_session));
+    }
+
+    #[test]
+    fn scan_calls_keep_only_the_newest_of_each_section_endpoint() {
+        let mut live = TrafficStore::default();
+        let scan = watch(&mut live);
+        for n in 0..=CALLS_READ {
+            live.upsert(live_call(n, &format!("/api/{n}")), 100);
+        }
+        let mut outside = live_call(30, "/api/outside");
+        outside.tab_id = Some(8);
+        live.upsert(outside, 101);
+        live.upsert(live_call(31, "/api/before"), 99);
+        live.upsert(live_call(32, "/_next/static/file.js"), 101);
+        let mut doc = live_call(33, "/api/doc");
+        doc.resource_type = Some("Document".into());
+        live.upsert(doc, 101);
+        live.clear();
+        let rows = freeze(&scan, &live);
+        assert_eq!(rows.len(), CALLS_READ);
+        assert!(
+            rows.iter()
+                .all(|r| (1..=CALLS_READ).contains(&r.request_id.parse().unwrap()))
+        );
+        let seen = scan.api_seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].count, CALLS_READ + 1);
+    }
+
+    #[test]
+    fn scan_calls_record_eligible_streams_even_when_the_sample_does_not_fit() {
+        let mut live = TrafficStore::default();
+        let scan = watch(&mut live);
+        let mut row = live_call(1, "/api/stream");
+        row.resource_type = Some("EventSource".to_owned());
+        row.mime_type = Some("text/event-stream".to_owned());
+        row.response_headers = Some(
+            [("large".to_owned(), "x".repeat(KEEP_BYTES))]
+                .into_iter()
+                .collect(),
+        );
+        live.upsert(row, 101);
+        live.clear();
+        assert!(freeze(&scan, &live).is_empty());
+        assert_eq!(scan.api_seen().len(), 1);
+    }
+
+    #[test]
+    fn scan_calls_scope_the_live_map_and_freeze_it_before_summaries() {
+        let mut live = TrafficStore::default();
+        let scan = watch(&mut live);
+        let mut foreign = live_call(1, "/api/not-ours");
+        foreign.tab_id = Some(8);
+        foreign.status = None;
+        live.upsert(foreign, 101);
+        live.upsert(live_call(2, "/api/ours"), 101);
+        let mut foreign = live_call(3, "/api/ours");
+        foreign.tab_id = Some(8);
+        foreign.status = Some(404);
+        live.upsert(foreign, 102);
+        let rows = freeze(&scan, &live);
+        assert_eq!(rows.len(), 1);
+        live.upsert(live_call(4, "/api/late"), 103);
+        live.clear();
+        let seen = scan.api_seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].statuses, [200]);
+        assert_eq!(seen[0].count, 1);
+        let input = crate::scan_report::api_report_input(
+            Default::default(),
+            BASE,
+            &seen,
+            &ApiHosts::default(),
+            None,
+            100,
+        );
+        let items = crate::scan_summary::items(&input.endpoints, &rows);
+        assert_eq!(crate::scan_summary::seen_now(&items), 1);
+        let map = crate::scan_report::api_map_markdown(
+            &input.endpoints,
+            &ApiHosts::default(),
+            BASE,
+            100,
+            &Default::default(),
+            &Default::default(),
+            Lang::En,
+        );
+        assert!(map.contains("1 endpoint(s) on 1 host(s)"));
+        assert!(map.contains("/api/ours") && !map.contains("not-ours") && !map.contains("late"));
+    }
+
+    #[test]
+    fn scan_calls_fold_after_eviction_and_do_not_double_count_rows_already_read() {
+        let mut live = TrafficStore::default();
+        let scan = watch(&mut live);
+        for n in 1..=3 {
+            live.upsert(live_call(n, &format!("/api/tool{n}")), 100);
+        }
+        let snapshot = live.live_snapshot();
+        scan.capture
+            .lock()
+            .unwrap()
+            .observe(&snapshot.iter().map(Arc::as_ref).collect::<Vec<_>>(), 100);
+        drop(snapshot);
+        for n in 4..604 {
+            live.upsert(live_call(n, "/_next/static/page.js"), 101);
+        }
+        let rows = freeze(&scan, &live);
+        let mut hosts = hosts(vec![structure("GET", "/api/{id0}")]);
+        let seen = scan.api_seen();
+        mark(&mut hosts, &rows, &seen);
+        let input = crate::scan_report::api_report_input(
+            Default::default(),
+            BASE,
+            &seen,
+            &hosts,
+            None,
+            100,
+        );
+        assert_eq!(input.endpoints.len(), 1);
+        assert_eq!(input.endpoints[0].calls, 3);
+        assert_eq!(endpoint_calls(&hosts, &rows)[0].2.len(), 3);
+        assert_eq!(
+            crate::scan_summary::seen_now(&crate::scan_summary::items(&input.endpoints, &rows)),
+            1
+        );
+    }
+
+    #[test]
+    fn scan_calls_merge_once_and_ignore_framework_files_even_under_a_slot() {
+        let mut live = TrafficStore::default();
+        let scan = watch(&mut live);
+        let hosts = hosts(vec![structure("GET", "/{id0}/static/{id1}")]);
+        live.upsert(live_call(1, "/_next/static/1"), 101);
+        live.upsert(live_call(2, "/app1/static/2"), 102);
+        live.clear();
+        live.upsert(live_call(3, "/app1/static/3"), 103);
+        let rows = freeze(&scan, &live);
+        let calls = endpoint_calls(&hosts, &rows);
+        assert_eq!(calls[0].2.len(), 2);
+        assert_eq!(calls[0].2[0].request_id, "3");
+    }
+
+    fn charged(row: &StoredRequest) -> usize {
+        metadata_size(row)
+            + row.request_post_data.as_ref().map_or(0, String::len)
+            + row.response_body.as_ref().map_or(0, String::len)
+    }
+
+    #[test]
+    fn scan_calls_share_the_byte_limit_and_preserve_each_endpoints_first_row() {
+        let mut live = TrafficStore::default();
+        let scan = watch(&mut live);
+        let count = KEEP_BYTES / KEEP_BODY + 10;
+        for n in 0..count {
+            let mut row = live_call(n, &format!("/api/group{n}"));
+            row.request_headers =
+                Some([("sent".to_owned(), "x".repeat(200))].into_iter().collect());
+            row.response_headers = Some(
+                [("received".to_owned(), "y".repeat(300))]
+                    .into_iter()
+                    .collect(),
+            );
+            row.request_post_data = Some("q".repeat(KEEP_BODY));
+            row.response_body = Some("a".repeat(KEEP_BODY));
+            live.upsert(row, 101);
+        }
+        live.clear();
+        let rows = freeze(&scan, &live);
+        assert_eq!(rows.len(), count);
+        let bytes = rows.iter().map(charged).sum::<usize>();
+        assert!(bytes > KEEP_BYTES / 2 && bytes <= KEEP_BYTES);
+        let r = &rows[0];
+        assert_eq!(
+            metadata_size(r),
+            size_of::<StoredRequest>()
+                + r.url.len()
+                + r.request_id.len()
+                + 3
+                + 5
+                + 16
+                + 2 * 128
+                + 4
+                + 8
+                + 200
+                + 300
+        );
+    }
+
+    #[test]
+    fn scan_calls_respect_the_report_budget() {
+        let mut live = TrafficStore::default();
+        let scan = watch(&mut live);
+        for n in 0..12 {
+            let mut row = live_call(n, "/api/answer");
+            row.response_body = Some("a".repeat(crate::scan_credentials::BODY_SEARCHED));
+            live.upsert(row, 101);
+        }
+        let rows = freeze(&scan, &live);
+        assert_eq!(
+            rows.iter().map(charged).sum::<usize>(),
+            crate::scan_credentials::TOTAL_SEARCHED
+        );
+        assert!(rows.last().unwrap().response_body.is_none());
+    }
+
+    #[test]
+    fn scan_calls_keep_an_answer_that_the_live_body_budget_dropped() {
+        let mut live = TrafficStore::default();
+        let scan = watch(&mut live);
+        live.upsert(live_call(1, "/api/a"), 101);
+        use rever_core::traffic::{MAX_BODY_CHARS, MAX_TOTAL_BODY_BYTES, RequestPatch};
+        for n in 0..MAX_TOTAL_BODY_BYTES / MAX_BODY_CHARS {
+            live.upsert(
+                RequestPatch {
+                    request_id: format!("file{n}"),
+                    response_body: Some("x".repeat(MAX_BODY_CHARS)),
+                    ..Default::default()
+                },
+                102,
+            );
+        }
+        assert!(live.get("1").unwrap().response_body.is_none());
+        live.upsert(
+            RequestPatch {
+                request_id: "1".into(),
+                status: Some(201),
+                completed_at: Some(103),
+                response_headers: Some(
+                    [("content-type".into(), "application/json".into())]
+                        .into_iter()
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+            103,
+        );
+        let rows = freeze(&scan, &live);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].response_body.is_some());
+        assert_eq!(rows[0].completed_at, Some(103));
+        assert_eq!(rows[0].status, Some(201));
+        assert!(rows[0].response_headers.is_some());
+    }
+
+    #[test]
+    fn scan_calls_release_samples_after_stop_failure_and_replacement() {
+        let mut live = TrafficStore::default();
+        for failed in [false, true] {
+            let mut scan = watch(&mut live);
+            live.upsert(live_call(1, "/api/a"), 101);
+            live.clear();
+            assert!(!scan.capture.lock().unwrap().kept.rows.is_empty());
+            if failed {
+                scan.set_report(Err("failed".to_owned()));
+            } else {
+                scan.stop();
+                scan.set_report(Ok("done".to_owned()));
+            }
+            live.upsert(live_call(2, "/api/b"), 101);
+            live.clear();
+            assert!(scan.capture.lock().unwrap().kept.rows.is_empty());
+        }
+        let mut scan = watch(&mut live);
+        let previous = Arc::downgrade(&scan.capture);
+        live.upsert(live_call(3, "/api/c"), 101);
+        live.clear();
+        scan = watch(&mut live);
+        assert!(previous.upgrade().is_none());
+        assert!(freeze(&scan, &live).is_empty());
+    }
+
+    #[test]
+    fn scan_calls_bound_rows_over_repeated_rollovers() {
+        let mut live = TrafficStore::default();
+        let scan = watch(&mut live);
+        for n in 0..1600 {
+            live.upsert(live_call(n, &format!("/api/group{n}")), 100 + n as u64);
+        }
+        live.clear();
+        let rows = freeze(&scan, &live);
+        assert_eq!(rows.len(), KEEP_ROWS);
+        assert_eq!(rows[0].request_id, "1599");
+        assert_eq!(scan.api_seen().len(), 1600);
+    }
+
+    #[test]
+    fn scan_calls_respect_the_byte_budget_and_distinguish_a_missed_call() {
+        let mut live = TrafficStore::default();
+        let scan = watch(&mut live);
+        let mut hosts = hosts(vec![
+            structure("GET", "/api/old"),
+            structure("GET", "/api/current"),
+        ]);
+        let mut row = live_call(0, "/api/current");
+        row.response_body = Some("x".repeat(KEEP_BODY + 1));
+        live.upsert(row, 101);
+        live.clear();
+        let rows = freeze(&scan, &live);
+        assert!(rows[0].response_body.is_none());
+        assert!(rows[0].response_body_truncated == Some(true));
+        let scan = watch(&mut live);
+        let mut huge = live_call(2, "/api/current");
+        huge.request_headers = Some(
+            [("large".to_owned(), "x".repeat(KEEP_BYTES))]
+                .into_iter()
+                .collect(),
+        );
+        live.upsert(huge, 103);
+        live.clear();
+        assert!(freeze(&scan, &live).is_empty());
+        mark(&mut hosts, &[], &scan.api_seen());
+        for (lang, old, missed) in [
+            (
+                Lang::En,
+                "It is listed from an earlier session.",
+                "This scan called this endpoint.",
+            ),
+            (
+                Lang::Ko,
+                "이전 세션에서 본 엔드포인트입니다.",
+                "이번 스캔에서 호출됐지만",
+            ),
+        ] {
+            let tables = endpoint_tables(&hosts, &[], lang);
+            let map = markdown(&hosts, &tables, &vec![], lang);
+            let mut input = crate::scan_report::api_report_input(
+                Default::default(),
+                BASE,
+                &[],
+                &hosts,
+                None,
+                100,
+            );
+            assert!(input.endpoints[0].earlier_session && !input.endpoints[1].earlier_session);
+            attach(&mut input.endpoints, &hosts, &tables);
+            let html = rever_scan_report::render(&input);
+            for report in [html, map] {
+                assert!(report.contains(old) && report.contains(missed));
+            }
         }
     }
 
@@ -1832,13 +2903,11 @@ mod tests {
         calls.read(&captured, LOCAL, 100, &tabs);
         let hosts = api_hosts(&api_shelf(&shelf, 100), &[], &calls, LOCAL);
         // What the app hands the tables: the scan's own calls only.
-        let rows: Vec<StoredRequest> = rows_read(
-            &hosts,
-            captured.iter().filter(|row| scan_row(row, 100, &tabs)),
-        )
-        .into_iter()
-        .cloned()
-        .collect();
+        let rows: Vec<StoredRequest> = captured
+            .iter()
+            .filter(|row| scan_row(row, 100, &tabs))
+            .cloned()
+            .collect();
         assert_eq!(rows.len(), 1);
         let tables = endpoint_tables(&hosts, &rows, Lang::En);
         let markdown = markdown(&hosts, &tables, &Vec::new(), Lang::En);
