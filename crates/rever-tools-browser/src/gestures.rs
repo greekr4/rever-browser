@@ -134,12 +134,14 @@ async fn mark(
     {
         return;
     }
+    let measured_at = std::time::Instant::now();
     if let Ok(point) = snapshotter.point_for_ref(tab.browser.as_ref(), r).await {
         ctx.state::<ActionMarks>().push(ActionMark {
             tab: tab.index,
             kind,
             point,
             at_ms: now_ms(),
+            measured_at,
             scroll_delta_y: 0.,
             action_caption: {
                 let name = utf16_prefix(&entry.name, 40);

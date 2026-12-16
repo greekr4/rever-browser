@@ -2472,10 +2472,12 @@ impl Browser {
                             tab,
                             kind: MarkKind::Click,
                             point: RefPoint {
+                                scrolled: false,
                                 x: 302., y: 229., left: 236., top: 210., width: 132., height: 38.,
                             },
                             label: "Load more".into(),
                             at_ms: 1000,
+                            measured_at: std::time::Instant::now(),
                             scroll_delta_y: 0.,
                             action_caption: "Click Load more".into(),
                         };
@@ -2483,15 +2485,16 @@ impl Browser {
                             tab,
                             kind: MarkKind::Type,
                             point: RefPoint {
+                                scrolled: false,
                                 x: 200., y: 126., left: 32., top: 108., width: 336., height: 36.,
                             },
                             label: String::new(),
                             at_ms: 2000,
+                            measured_at: std::time::Instant::now(),
                             scroll_delta_y: 0.,
                             action_caption: "Type in Search products".into(),
                         };
                         if name == "cards" {
-                            this.scan_log_share = 0.62;
                             this.scan_feed.reset(0);
                             this.feed_start.set((0, None));
                             this.remember_gesture(&button, cx);
@@ -3133,6 +3136,7 @@ impl Browser {
         {
             self.scan_thumbs.retain(|(id, _)| *id != before);
             self.scan_thumbs.push((before, frame));
+            self.discoveries.published(&self.engine, before);
         }
         self.update_painting();
         self.capture(window);
@@ -3336,12 +3340,23 @@ impl Browser {
         // A turn or scan that ends in this pump still needs its last redraw.
         let was_busy = self.agent_busy || self.scan.is_some();
         let mut any_event = false;
+        let track_frames =
+            !self.scan_slot_ids.is_empty() && self.tabs.iter().any(|tab| tab.kind == TabKind::Scan);
         for event in self.engine.pump() {
             any_event = true;
             if let EngineEvent::LoadStarted(id) | EngineEvent::Url(id, _) = &event
                 && let Some((&slot, _)) = self.scan_slot_ids.iter().find(|(_, tab)| *tab == id)
             {
+                self.discoveries.frames.remove(&id.0);
                 rever_tools_browser::action_marks::page_changed(&self.tool_context, slot);
+            }
+            if track_frames
+                && let EngineEvent::FrameReady(id) = &event
+                && self.scan_slot_ids.values().any(|tab| tab == id)
+            {
+                self.discoveries
+                    .frames
+                    .insert(id.0, discoveries::EvidenceFrame::Ready);
             }
             match event {
                 EngineEvent::LoadStarted(_) => {}
@@ -3495,7 +3510,11 @@ impl Browser {
             take,
             &mut self.scan_thumbs,
             &mut self.scan_thumbs_wanted,
-            |tab| Self::thumb_of(engine, tab),
+            |tab| {
+                let frame = Self::thumb_of(engine, tab)?;
+                self.discoveries.published(engine, tab);
+                Some(frame)
+            },
             |tab| engine.painting(tab),
         );
         self.wake_for_thumbs(cx);
@@ -3634,7 +3653,9 @@ impl Browser {
     }
 
     fn show_frame(&mut self, frame: PageFrame, window: &mut Window) {
-        self.tabs[self.active].frame_source = Some(self.shown_page());
+        let source = self.shown_page();
+        self.discoveries.published(&self.engine, source);
+        self.tabs[self.active].frame_source = Some(source);
         if let Some(old) = self.tabs[self.active].frame.replace(frame) {
             old.release(window);
         }
@@ -3907,8 +3928,15 @@ impl Browser {
         drop_thumbs(&mut self.scan_thumbs, |id| id == tab.id);
         // Closing the Scan tab leaves its view: a panel it folded opens again now, not
         // when the scan has written its report.
-        if tab.kind == TabKind::Scan && self.chat_fold.leave(self.chat_collapsed, false) {
-            self.set_chat_folded(false);
+        if tab.kind == TabKind::Scan {
+            self.discoveries.clear(|image| {
+                let _ = window.drop_image(image);
+            });
+            self.scan_feed.reset(0);
+            self.feed_start.set((0, None));
+            if self.chat_fold.leave(self.chat_collapsed, false) {
+                self.set_chat_folded(false);
+            }
         }
         // The scan stops and writes what it found; the wake brings its pump.
         if stop_scan_with(&tab, self.scan.as_mut()) {

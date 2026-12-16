@@ -192,6 +192,7 @@ fn marked_tree(ctx: &ToolContext, tab: Option<usize>, snap: &SnapshotResult) -> 
             },
             label: String::new(),
             at_ms: 0,
+            measured_at: std::time::Instant::now(),
             scroll_delta_y: snap.scroll_delta_y,
             action_caption: String::new(),
         });

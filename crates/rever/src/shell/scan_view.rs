@@ -1124,7 +1124,7 @@ impl Browser {
             }
             gpui::list(
                 state.clone(),
-                cx.processor(move |this, row: usize, window, cx| {
+                cx.processor(move |this, row: usize, _, cx| {
                     let index = filtered.as_ref().map_or(row, |indices| indices[row]);
                     let Some(scan) = this.scan.as_ref() else {
                         return div().into_any_element();
@@ -1133,13 +1133,7 @@ impl Browser {
                         return div().into_any_element();
                     };
                     if let Some(card) = this.discoveries.cards.get(&(removed + index + 1)) {
-                        discovery_row(
-                            line.at,
-                            card,
-                            this.discoveries.picture(card),
-                            scan.ui_shot_time.is_none(),
-                            window,
-                        )
+                        discovery_row(line.at, card, this.discoveries.picture(card))
                     } else {
                         activity_row(index, line, cx)
                     }
@@ -1211,23 +1205,12 @@ fn discovery_row(
     at: u32,
     card: &crate::app::discoveries::Card,
     shot: Option<&crate::app::discoveries::Shot>,
-    animate: bool,
-    window: &gpui::Window,
 ) -> AnyElement {
     use crate::app::discoveries::{NEUTRAL, method_color};
     let color = rgb(method_color(&card.method));
     let dim = rgb(NEUTRAL);
-    let age = if animate {
-        card.created.elapsed().as_secs_f32()
-    } else {
-        1.1
-    };
-    if age < 1.1 && window.is_visible() {
-        window.request_animation_frame();
-    }
-    let slide = (1. - age / 0.3).max(0.).powi(3);
-    let flash = (1. - age / 1.1).max(0.);
-    let bg = Hsla::from(rgb(0x0d1318)).blend(Hsla::from(rgb(0x16321f)).opacity(flash));
+    // A steady accent keeps card arrivals from scheduling Browser redraws.
+    let bg = rgb(0x101c19);
     let time = div().flex_none().text_color(dim).child(mmss(at));
     let agent = card
         .agent
@@ -1293,14 +1276,12 @@ fn discovery_row(
     let mut card_box = div()
         .flex()
         .relative()
-        .top(px(slide * 8.))
-        .opacity(1. - slide)
         .items_center()
         .gap(px(12.))
         .w_full()
         .overflow_hidden()
         .px(px(10.))
-        .py(px(8.))
+        .py(px(4.))
         .rounded(px(4.))
         .bg(bg)
         .border_1()
@@ -1314,18 +1295,19 @@ fn discovery_row(
                 .w(px(3.))
                 .bg(color),
         );
-    if let Some(shot) = shot
-        && let Some(image) = &shot.image
-    {
+    if let Some(shot) = shot {
+        let image = &shot.image;
+        let size = image.size(0);
+        let shape = (size.width.0 as u32, size.height.0 as u32);
         card_box = card_box.child(
             div()
-                .w(px(112.))
-                .h(px(70.))
+                .w(px(shape.0 as f32 / 2.))
+                .h(px(shape.1 as f32 / 2.))
                 .flex_none()
                 .rounded(px(3.))
                 .overflow_hidden()
                 .bg(rgb(CRT_BG))
-                .child(picture(Some(PageFrame::Image(image.clone())), (224, 140))),
+                .child(picture(Some(PageFrame::Image(image.clone())), shape)),
         );
         body = body
             .child(
@@ -1353,7 +1335,7 @@ fn discovery_row(
     div()
         .w_full()
         .px(px(12.))
-        .py(px(3.))
+        .py(px(2.))
         .overflow_hidden()
         .child(card_box.child(body))
         .into_any_element()
@@ -1660,6 +1642,7 @@ mod tests {
             tab,
             kind,
             point: rever_tools_browser::action_marks::RefPoint {
+                scrolled: false,
                 x: 100.0,
                 y: 50.0,
                 left: 80.0,
@@ -1669,6 +1652,7 @@ mod tests {
             },
             label: label.to_owned(),
             at_ms: 0,
+            measured_at: std::time::Instant::now(),
             scroll_delta_y: 0.,
             action_caption: String::new(),
         }
@@ -1901,6 +1885,32 @@ mod tests {
         areas.panel_top.set(None);
         assert_eq!(areas.clip(picture), Some(picture));
         assert!(areas.can_animate(false));
+    }
+
+    #[gpui::test]
+    fn a_new_card_requests_no_browser_frames(cx: &mut gpui::TestAppContext) {
+        use std::rc::Rc;
+        struct Base(Rc<Cell<usize>>, crate::app::discoveries::Discoveries);
+        impl Render for Base {
+            fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                discovery_row(1, &self.1.cards[&1], None)
+            }
+        }
+        let renders = Rc::new(Cell::new(0));
+        let mut feed = crate::app::discoveries::Discoveries::default();
+        feed.add(1, "GET https://b.test/items", &Default::default(), Some(1));
+        let (_, cx) = cx.add_window_view(|_, _| Base(renders.clone(), feed));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let before = renders.get();
+        assert!(before > 0);
+        for _ in 0..4 {
+            cx.executor().advance_clock(Duration::from_millis(300));
+            assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+            cx.run_until_parked();
+        }
+        assert_eq!(renders.get(), before);
     }
 
     #[gpui::test]

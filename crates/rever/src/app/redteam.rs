@@ -458,7 +458,7 @@ impl Browser {
         // A new scan starts pinned to the newest line.
         self.redteam_log_stick = true;
         self.redteam_log_scroll.scroll_to_bottom();
-        self.discoveries.clear(cx);
+        self.discoveries.clear(|image| cx.drop_image(image, None));
         self.scan_feed.reset(0);
         self.scan_feed.set_follow_mode(gpui::FollowMode::Tail);
         self.feed_start.set((0, None));
@@ -751,18 +751,23 @@ impl Browser {
             .tool_context
             .state::<rever_tools_browser::action_marks::ActionMarks>()
             .take();
-        if scan.running() && scan.purpose() == ScanPurpose::ApiScan {
+        let feed_open = scan.running()
+            && scan.purpose() == ScanPurpose::ApiScan
+            && (self.scan_view_due || self.tabs.iter().any(|tab| tab.kind == super::TabKind::Scan));
+        if feed_open {
             for mark in &taken {
                 self.remember_gesture(mark, cx);
             }
         }
         crate::shell::keep_marks(&mut self.scan_marks, taken, std::time::Instant::now());
         let mut scope_changed = false;
+        let arrivals;
+        let mut named = Vec::new();
         // The HTML report's map: what the pages called while the scan ran. The shelf
         // takes the calls in here too: the frame handler that feeds it stops while the
         // window is covered, and the capture's ring moves on.
         if scan.running() {
-            let arrivals = {
+            arrivals = {
                 let store = self.stores.traffic.lock().unwrap();
                 let mut capture = scan.capture.lock().unwrap();
                 if scan.purpose() == ScanPurpose::ApiScan {
@@ -791,21 +796,7 @@ impl Browser {
                 }
             };
             scan.refresh_site_endpoints(scope_changed || !arrivals.is_empty());
-            let named = scan.note_endpoints(&arrivals);
-            if scan.purpose() == ScanPurpose::ApiScan && scan.ui_shot_time.is_none() {
-                let store = self.stores.traffic.lock().unwrap();
-                self.discoveries
-                    .refresh(&store, scan.activity.total - scan.activity.lines().len());
-                for (line, arrival) in named {
-                    if let Some(row) = store.get(&arrival.request_id) {
-                        let agent = self.scan_agents.iter().find_map(|agent| {
-                            let id = *self.scan_slot_ids.get(&agent.tab)?;
-                            (self.engine.webview_u64(id)? == row.tab_id?).then_some(agent.number)
-                        });
-                        self.discoveries.add(line, &arrival.key, row, agent);
-                    }
-                }
-            }
+            named = scan.note_endpoints(&arrivals);
             // Calls new to the scan count for the page that sent them (page shapes).
             if scan.explores() {
                 let slots: std::collections::HashMap<u64, usize> = self
@@ -860,6 +851,30 @@ impl Browser {
         // What the store holds: for the discovery scope follow-up, and so each
         // probe is told the id of the request it works on.
         let snapshot = self.stores.traffic.lock().unwrap().live_snapshot();
+        // Reuse these Arc handles after releasing the capture lock. All URL and
+        // response parsing for cards happens here, never on the capture thread.
+        if feed_open && scan.ui_shot_time.is_none() {
+            self.discoveries
+                .refresh(&snapshot, scan.activity.total - scan.activity.lines().len());
+            for (line, arrival) in named {
+                if let Some(row) = snapshot
+                    .iter()
+                    .find(|row| row.request_id == arrival.request_id)
+                {
+                    let agent = self.scan_agents.iter().find_map(|agent| {
+                        let id = *self.scan_slot_ids.get(&agent.tab)?;
+                        (self.engine.webview_u64(id)? == row.tab_id?).then_some(agent.number)
+                    });
+                    self.discoveries.add(line, &arrival.key, row, agent);
+                } else {
+                    let row = rever_core::traffic::StoredRequest {
+                        status: arrival.status,
+                        ..Default::default()
+                    };
+                    self.discoveries.add(line, &arrival.key, &row, None);
+                }
+            }
+        }
         let captured: Vec<crate::scan::CapturedRequest> = snapshot
             .iter()
             .map(|r| crate::scan::CapturedRequest::from(r.as_ref()))
