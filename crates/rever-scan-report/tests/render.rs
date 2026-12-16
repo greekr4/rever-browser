@@ -18,6 +18,7 @@ fn shelf(method: &str, path: &str, desc: &str) -> ShelfEndpoint {
     .filter(|_| path.contains("{id0}"))
     .collect();
     ShelfEndpoint {
+        report_only: false,
         command: CliCommand {
             fixed_headers: Default::default(),
             name: format!("{method} {path}"),

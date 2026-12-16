@@ -53,6 +53,9 @@ pub struct SavedRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShelfEndpoint {
+    /// A temporary table source, never an exportable command.
+    #[serde(skip)]
+    pub report_only: bool,
     pub command: CliCommand,
     /// The group it is listed under, e.g. "users".
     pub tag: String,
@@ -84,6 +87,7 @@ impl ShelfEndpoint {
             .collect::<Vec<_>>()
             .join("/");
         Self {
+            report_only: true,
             tag: tag_of(&path),
             calls: 0,
             last_seen,
@@ -368,6 +372,7 @@ impl ShelfSite {
                     command.name.push_str("-x");
                 }
                 self.endpoints.push(ShelfEndpoint {
+                    report_only: false,
                     tag: tag_of(&command.path),
                     calls: seen,
                     last_status: 0,

@@ -1254,6 +1254,11 @@ pub(crate) fn attach(rows: &mut [EndpointRow], hosts: &ApiHosts, tables: &Tables
         if let Some(found) = tables.get(&key) {
             row.params = found.clone();
         }
+        // The HTML uses a shelf entry for its command lists and last status.
+        // Without one it shows the observed status and keeps the tables.
+        if endpoint.report_only {
+            row.shelf = None;
+        }
     }
 }
 
@@ -1520,8 +1525,32 @@ mod tests {
             None,
             100,
         );
+        let commands = crate::scan_report::api_map_markdown(
+            &input.endpoints,
+            &hosts,
+            BASE,
+            100,
+            &Default::default(),
+            &Default::default(),
+            Lang::En,
+        );
         attach(&mut input.endpoints, &hosts, &tables);
         let html = rever_scan_report::render(&input);
+        let exported = crate::scan_report::api_hosts(shelf.sites(), &seen, &scan.site_calls, BASE);
+        let advertised: Vec<_> = input
+            .endpoints
+            .iter()
+            .filter_map(|e| e.shelf.as_ref())
+            .collect();
+        let actual: Vec<_> = exported
+            .full
+            .iter()
+            .flat_map(|h| &h.site.endpoints)
+            .collect();
+        assert!(advertised == actual && actual.is_empty());
+        assert_eq!(html.matches("No command was compiled").count(), 2);
+        assert!(!commands.contains("```"));
+        assert_eq!(html.matches("Last status 200.").count(), 3);
         for n in 0..3 {
             assert!(html.contains(&format!("field{n}")));
         }
@@ -1767,11 +1796,10 @@ mod tests {
         mark(&mut hosts, &rows, &seen);
         let site = &hosts.full[0].site;
         assert!(command_for(site, "GET", "/api/records/v9").is_none());
-        assert!(
-            !serde_json::to_string(site)
-                .unwrap()
-                .contains("numberedMembers")
-        );
+        let saved = serde_json::to_string(site).unwrap();
+        assert!(!saved.contains("numberedMembers"));
+        let restarted: rever_cli_spec::shelf::ShelfSite = serde_json::from_str(&saved).unwrap();
+        assert!(command_for(&restarted, "GET", "/api/records/v4").is_none());
         // A later scan may retain just one member. Use the compiler's
         // decision even when its collection read is no longer available.
         let one = rows.iter().find(|r| r.request_id == "1").unwrap();

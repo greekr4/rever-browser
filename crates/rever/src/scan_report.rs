@@ -1365,9 +1365,16 @@ fn host_section(out: &mut String, host: &ApiHost, since: u64, summaries: &Summar
             site: rever_cli_spec::cli_spec::slug_site(&site.title),
             title: site.title.clone(),
             base_url: site.base_url.clone(),
-            commands: endpoints.iter().map(|e| e.command.clone()).collect(),
+            commands: endpoints
+                .iter()
+                .filter(|e| !e.report_only)
+                .map(|e| e.command.clone())
+                .collect(),
             writes: false,
         };
+        if data.commands.is_empty() {
+            return String::new();
+        }
         format!("```\n{}\n```\n", describe_cli(&data, None))
     };
     let (now, earlier): (Vec<&ShelfEndpoint>, Vec<&ShelfEndpoint>) =
@@ -1906,6 +1913,7 @@ pub(crate) mod tests {
 
     pub(crate) fn structure(method: &str, path: &str) -> ShelfEndpoint {
         ShelfEndpoint {
+            report_only: false,
             command: CliCommand {
                 fixed_headers: Default::default(),
                 name: path.to_owned(),
