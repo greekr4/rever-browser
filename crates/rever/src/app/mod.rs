@@ -97,6 +97,9 @@ pub(crate) const DEFAULT_URL: &str = "https://github.com/greekr4/rever-browser";
 /// What the "+" button opens, as in TabBar.tsx.
 const NEW_TAB_URL: &str = "https://www.google.com";
 
+/// The terminal uses English even when other panels and reports are localized.
+pub(crate) const SCAN_TAB_LANG: Lang = Lang::En;
+
 /// The bottom panels, in display order, split into the groups the chip bar draws
 /// a thin rule between. All of them show as tabs; the rest fold into the "»"
 /// overflow menu only when the window is too narrow to hold them.
@@ -2737,13 +2740,10 @@ impl Browser {
         // The Scan tab is a fixed dark CRT skin, so its model chip is drawn
         // dark whatever the app theme is; on a light theme it had read as faint
         // grey on the black panel.
-        let scan_look: LookFn = {
-            let this = this.clone();
-            Rc::new(move |cx| Look {
-                theme_mode: ThemeMode::Dark,
-                lang: this.read_with(cx, |this, _| this.lang).unwrap_or(lang),
-            })
-        };
+        let scan_look: LookFn = Rc::new(|_| Look {
+            theme_mode: ThemeMode::Dark,
+            lang: SCAN_TAB_LANG,
+        });
         // shortcut: the approvals are not written to the audit log yet; connect
         // `ApprovalAuditStore` when the log's panel is ported.
         let permissions = Rc::new(RefCell::new(PermissionStore::new(ChatRules, |_| {})));
@@ -3899,6 +3899,10 @@ impl Browser {
             .tabs
             .get(self.active)
             .is_some_and(|left| left.kind == TabKind::Scan);
+        // A full-width chat would hide setup, including a pending confirmation.
+        if self.tabs[index].kind.is_scan() {
+            self.chat_expanded = false;
+        }
         let to_scan = self.tabs[index].kind == TabKind::Scan;
         if to_scan && !leaving_scan {
             self.want_all_thumbs(cx);
@@ -5363,6 +5367,22 @@ mod tests {
         });
     }
 
+    #[test]
+    fn scan_setup_falls_back_to_the_front_web_page_only_after_the_source_closes() {
+        let mut tabs = vec![
+            web_tab(1, "https://shop.test/a"),
+            web_tab(2, "https://shop.test/b"),
+            Tab::scan(TabId(3), SpaceId(1)),
+        ];
+        let target = redteam::ScanTarget::new(&tabs[1]);
+        assert_eq!(target.session_tab(&tabs, 0), Some(TabId(2)));
+        tabs.remove(1);
+        assert_eq!(target.session_tab(&tabs, 1), Some(TabId(1)));
+        tabs.push(web_tab(4, "file:///tmp/report.html"));
+        assert_eq!(target.session_tab(&tabs, 2), None);
+        assert_eq!(target.session_tab(&tabs, 1), None);
+    }
+
     #[gpui::test]
     fn scan_setup_reopening_from_the_html_report_uses_the_site_session(
         cx: &mut gpui::TestAppContext,
@@ -5380,8 +5400,8 @@ mod tests {
             assert_eq!(watch, setup);
             assert_eq!(front_web_tab(&tabs, setup), Some(1));
             assert_eq!(field.read(cx).text(), tabs[0].url);
-            assert_eq!(target.session_tab(&tabs), Some(tabs[0].id));
-            assert_eq!(target.session_tab(&tabs[1..]), None);
+            assert_eq!(target.session_tab(&tabs, setup), Some(tabs[0].id));
+            assert_eq!(target.session_tab(&tabs[1..], setup - 1), None);
         });
     }
 

@@ -216,17 +216,10 @@ impl Browser {
                 )
             })
             .collect();
-        let fit = head_fit(page_width, &widths);
-        let mut visible: Vec<usize> = (0..fit).collect();
-        let mut overflow: Vec<usize> = (fit..flat.len()).collect();
-        // Keep the open panel in the bar even when it would otherwise overflow.
-        if let Some(open) = self.open_panel
-            && let Some(index) = flat.iter().position(|(panel, _)| *panel == open)
-            && overflow.contains(&index)
-        {
-            overflow.retain(|other| *other != index);
-            visible.push(index);
-        }
+        let open = flat
+            .iter()
+            .position(|(panel, _)| Some(*panel) == self.open_panel);
+        let (visible, overflow) = chip_split(page_width, &widths, open);
 
         let mut bar = chip_row()
             .bg(theme.bg_bar)
@@ -491,10 +484,8 @@ fn chip_width_estimate(label: &str, count: usize) -> f32 {
     width
 }
 
-/// How many leading chips fit before the bar needs the overflow menu. All of them
-/// when they fit or the width is not known yet; otherwise as many as leave room for
-/// the "»" button, the always-visible "+" tools button, and the Scan button.
-fn head_fit(page_width: f32, widths: &[f32]) -> usize {
+/// Keep the open panel if it fits. The other chips take the remaining room in order.
+fn chip_split(page_width: f32, widths: &[f32], open: Option<usize>) -> (Vec<usize>, Vec<usize>) {
     // 8px padding each side; the Scan button, the "+" tools button, and the
     // "»" overflow button share the rest of the right end.
     const BAR_PADDING: f32 = 16.0;
@@ -504,24 +495,24 @@ fn head_fit(page_width: f32, widths: &[f32]) -> usize {
     // 2px gap plus slack for the group rules, counted against every chip.
     const PER_CHIP: f32 = 15.0;
 
-    if page_width <= 1.0 {
-        return widths.len();
-    }
     let total: f32 = widths.iter().map(|width| width + PER_CHIP).sum();
-    if total <= page_width - BAR_PADDING - SCAN_BUTTON - MORE_BUTTON {
-        return widths.len();
+    let available = page_width - BAR_PADDING - SCAN_BUTTON - MORE_BUTTON;
+    if page_width <= 1.0 || total <= available {
+        return ((0..widths.len()).collect(), Vec::new());
     }
-    let room = page_width - BAR_PADDING - SCAN_BUTTON - MORE_BUTTON - OVERFLOW_BUTTON;
-    let mut used = 0.0;
-    let mut fit = 0;
-    for width in widths {
-        used += width + PER_CHIP;
-        if used > room {
-            break;
+
+    let mut room = available - OVERFLOW_BUTTON;
+    let pinned = open.filter(|&i| widths[i] + PER_CHIP <= room);
+    if let Some(i) = pinned {
+        room -= widths[i] + PER_CHIP;
+    }
+    (0..widths.len()).partition(|&i| {
+        if Some(i) == pinned {
+            return true;
         }
-        fit += 1;
-    }
-    fit
+        room -= widths[i] + PER_CHIP;
+        room >= 0.0
+    })
 }
 
 #[cfg(test)]
@@ -570,21 +561,40 @@ mod tests {
     #[test]
     fn all_chips_fit_when_width_is_unknown_or_ample() {
         let widths = vec![80.0; 11];
-        assert_eq!(head_fit(0.0, &widths), 11);
-        assert_eq!(head_fit(4000.0, &widths), 11);
+        assert_eq!(chip_split(0.0, &widths, None).0.len(), 11);
+        assert_eq!(chip_split(4000.0, &widths, None).0.len(), 11);
+    }
+
+    #[test]
+    fn scan_setup_open_panel_does_not_push_other_chips_off_the_bar() {
+        let widths = [
+            chip_width_estimate("Traffic", 1234),
+            chip_width_estimate("API Map", 0),
+            chip_width_estimate("WS Repeater", 0),
+        ];
+        assert_eq!(chip_split(360.0, &widths, None).0, [0]);
+        assert_eq!(chip_split(360.0, &widths, Some(2)), (vec![2], vec![0, 1]));
+        for width in [240.0, 360.0, 420.0, 520.0, 840.0] {
+            for open in 0..widths.len() {
+                let (visible, overflow) = chip_split(width, &widths, Some(open));
+                let fixed = 16.0 + 90.0 + 72.0 + if overflow.is_empty() { 0.0 } else { 32.0 };
+                let used: f32 = visible.iter().map(|&i| widths[i] + 15.0).sum();
+                assert!(used + fixed <= width);
+                for i in 0..widths.len() {
+                    assert_ne!(visible.contains(&i), overflow.contains(&i));
+                }
+            }
+        }
     }
 
     #[test]
     fn narrow_bar_keeps_some_chips_and_leaves_the_rest_to_overflow() {
         let widths = vec![80.0; 11];
-        let fit = head_fit(600.0, &widths);
+        let fit = chip_split(600.0, &widths, None).0.len();
         assert!(fit > 0 && fit < 11, "expected a partial fit, got {fit}");
         // Every chip that fits, plus the "»", "+" and Scan buttons, stays within the bar.
         let used = fit as f32 * (80.0 + 15.0) + 16.0 + 90.0 + 72.0 + 32.0;
-        assert!(
-            used <= 600.0 + 95.0,
-            "the fitted chips must not overflow the bar"
-        );
+        assert!(used <= 600.0, "the fitted chips must not overflow the bar");
     }
 
     #[test]

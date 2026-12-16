@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use rever_ui_kit::theme::Theme;
 
-use crate::app::Browser;
+use crate::app::{Browser, SCAN_TAB_LANG};
 use crate::scan::ScanPurpose;
 
 // ── Terminal skin ─────────────────────────────────────────────────────────
@@ -182,11 +182,11 @@ impl Browser {
             .border_1()
             .border_color(theme.status_warn)
             .text_color(theme.status_warn)
-            .child(format!("🛡 {}", self.lang.t("scan.panel.fenced")))
+            .child(format!("🛡 {}", SCAN_TAB_LANG.t("scan.panel.fenced")))
     }
 
     pub(super) fn scan_setup_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let lang = self.lang;
+        let lang = SCAN_TAB_LANG;
         let hover = rgb(CRT_HOVER);
         let scan = self.scan.as_ref();
         let fenced = scan.is_some_and(|scan| scan.fenced());
@@ -682,7 +682,7 @@ impl Browser {
     /// What a finished API scan offers: its HTML report, the two exports and its map,
     /// the sign-in choice for the exports, and what the last export did.
     fn api_scan_actions(&self, cx: &Context<Self>) -> AnyElement {
-        let lang = self.lang;
+        let lang = SCAN_TAB_LANG;
         let hover = rgb(CRT_HOVER);
         let button = |id: &'static str, key: &'static str| {
             div()
@@ -913,6 +913,29 @@ mod tests {
         });
         cx.run_until_parked();
         column.get()
+    }
+
+    #[test]
+    fn scan_setup_results_labels_are_english_in_both_languages() {
+        use rever_ui_kit::i18n::Lang;
+        for (key, label) in [
+            ("scan.panel.report", "Open report"),
+            ("scan.panel.sendChat", "Send to chat"),
+            ("scan.panel.log", "Activity log"),
+        ] {
+            assert_eq!(Lang::Ko.t(key), Lang::En.t(key));
+            assert_eq!(SCAN_TAB_LANG.t(key), label);
+        }
+        // These translations are still used by the separate report window.
+        for (key, label) in [
+            ("scan.panel.fenced", "Safety fence on"),
+            ("scan.panel.copy", "Copy"),
+            ("scan.panel.save", "Save .md"),
+            ("scan.panel.html", "HTML report"),
+        ] {
+            assert_eq!(SCAN_TAB_LANG.t(key), label);
+            assert_ne!(Lang::Ko.t(key), label);
+        }
     }
 
     #[test]

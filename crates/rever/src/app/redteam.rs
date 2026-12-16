@@ -17,7 +17,9 @@ use crate::engine::TabId;
 use crate::scan::ScanPurpose;
 
 use super::chat::model_names;
-use super::{Browser, SCAN_SPACE, Tab, TabKind, data_dir, is_web_url, now_ms, tool_registry};
+use super::{
+    Browser, SCAN_SPACE, SCAN_TAB_LANG, Tab, TabKind, data_dir, is_web_url, now_ms, tool_registry,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum TargetSource {
@@ -68,11 +70,17 @@ impl ScanTarget {
         }
     }
 
-    pub(super) fn session_tab(&self, tabs: &[Tab]) -> Option<TabId> {
-        let (id, _) = self.page.as_ref()?;
-        tabs.iter()
-            .find(|tab| tab.id == *id && TargetSource::Page.page(tab, false).is_some())
-            .map(|tab| tab.id)
+    pub(super) fn session_tab(&self, tabs: &[Tab], active: usize) -> Option<TabId> {
+        if let Some((id, _)) = &self.page
+            && tabs
+                .iter()
+                .any(|tab| tab.id == *id && TargetSource::Page.page(tab, false).is_some())
+        {
+            return Some(*id);
+        }
+        // The original page closed. Never copy the local report tab's session.
+        let front = &tabs[super::front_web_tab(tabs, active)?];
+        is_web_url(&front.url).then_some(front.id)
     }
 
     pub(super) fn visible_ask(&self, purpose: ScanPurpose) -> Option<&str> {
@@ -527,7 +535,7 @@ impl Browser {
         self.ws_probed.clear();
         self.scan_export_notice = None;
         // The user's page, not the scan view of an earlier scan: its storage is copied.
-        self.scan_start_tab = self.scan_target.session_tab(&self.tabs);
+        self.scan_start_tab = self.scan_target.session_tab(&self.tabs, self.active);
         self.scan = Some(scan);
         self.run_scan(cx);
     }
@@ -1481,7 +1489,7 @@ impl Browser {
         let hosts = self.api_hosts(scan, cx).full;
         if hosts.is_empty() {
             self.scan_export_notice = Some(
-                self.lang
+                SCAN_TAB_LANG
                     .t("scan.panel.notExported")
                     .replace("{error}", "no API endpoint was seen"),
             );
@@ -1514,7 +1522,7 @@ impl Browser {
             .filter(|host| host.why != crate::scan_report::Why::SameSite)
             .map(|host| host.site.title.clone())
             .collect();
-        let note = crate::scan_report::unsigned_note(&unsigned, self.lang);
+        let note = crate::scan_report::unsigned_note(&unsigned, SCAN_TAB_LANG);
         let asked: Vec<_> = hosts
             .into_iter()
             .zip(bundles)
@@ -1589,7 +1597,7 @@ impl Browser {
             );
             if let Err(error) = export.write() {
                 self.scan_export_notice = Some(
-                    self.lang
+                    SCAN_TAB_LANG
                         .t("scan.panel.notExported")
                         .replace("{error}", &error.to_string()),
                 );
@@ -1620,8 +1628,7 @@ impl Browser {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = shown;
-        let saved = self
-            .lang
+        let saved = SCAN_TAB_LANG
             .t("scan.panel.exported")
             .replace("{path}", &dirs.join("\n"));
         self.scan_export_notice = Some(match note {
