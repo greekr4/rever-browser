@@ -458,6 +458,10 @@ impl Browser {
         // A new scan starts pinned to the newest line.
         self.redteam_log_stick = true;
         self.redteam_log_scroll.scroll_to_bottom();
+        self.discoveries.clear(cx);
+        self.scan_feed.reset(0);
+        self.scan_feed.set_follow_mode(gpui::FollowMode::Tail);
+        self.feed_start.set((0, None));
         self.scan_activity_stick = true;
         self.scan_log_agent = None;
         // A 1s tick. It moves the stats row's clock between scan events, and it is what
@@ -743,6 +747,16 @@ impl Browser {
                 }
             }
         }
+        let taken = self
+            .tool_context
+            .state::<rever_tools_browser::action_marks::ActionMarks>()
+            .take();
+        if scan.running() && scan.purpose() == ScanPurpose::ApiScan {
+            for mark in &taken {
+                self.remember_gesture(mark, cx);
+            }
+        }
+        crate::shell::keep_marks(&mut self.scan_marks, taken, std::time::Instant::now());
         let mut scope_changed = false;
         // The HTML report's map: what the pages called while the scan ran. The shelf
         // takes the calls in here too: the frame handler that feeds it stops while the
@@ -777,7 +791,21 @@ impl Browser {
                 }
             };
             scan.refresh_site_endpoints(scope_changed || !arrivals.is_empty());
-            scan.note_endpoints(arrivals.iter().map(|arrival| arrival.key.as_str()));
+            let named = scan.note_endpoints(&arrivals);
+            if scan.purpose() == ScanPurpose::ApiScan && scan.ui_shot_time.is_none() {
+                let store = self.stores.traffic.lock().unwrap();
+                self.discoveries
+                    .refresh(&store, scan.activity.total - scan.activity.lines().len());
+                for (line, arrival) in named {
+                    if let Some(row) = store.get(&arrival.request_id) {
+                        let agent = self.scan_agents.iter().find_map(|agent| {
+                            let id = *self.scan_slot_ids.get(&agent.tab)?;
+                            (self.engine.webview_u64(id)? == row.tab_id?).then_some(agent.number)
+                        });
+                        self.discoveries.add(line, &arrival.key, row, agent);
+                    }
+                }
+            }
             // Calls new to the scan count for the page that sent them (page shapes).
             if scan.explores() {
                 let slots: std::collections::HashMap<u64, usize> = self
@@ -842,11 +870,6 @@ impl Browser {
                 .state::<rever_tools_browser::explore_share::ExploreShare>()
                 .take_events(),
         );
-        let taken = self
-            .tool_context
-            .state::<rever_tools_browser::action_marks::ActionMarks>()
-            .take();
-        crate::shell::keep_marks(&mut self.scan_marks, taken, std::time::Instant::now());
         let mut actions = scan.pump(&mut spawn, &captured);
         // The report is the app's to write (it holds the findings), and writing it
         // ends the scan: what the scan asks for after that is asked for right here.
@@ -979,6 +1002,8 @@ impl Browser {
         let finished = was_running && !scan.running();
         if finished {
             if scan.purpose() == ScanPurpose::ApiScan {
+                self.discoveries
+                    .prune(u64::MAX, |image| cx.drop_image(image, None));
                 self.stores.traffic.lock().unwrap().observe_evictions(None);
                 scan.capture.lock().unwrap().finish();
             }

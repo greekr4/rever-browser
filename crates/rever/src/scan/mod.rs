@@ -40,6 +40,7 @@ mod probes;
 mod prompts;
 mod run_log;
 
+pub(crate) use activity::endpoint as activity_endpoint;
 pub use activity::{Activity, ActivityLog, Tag as ActivityTag, clean as clean_line};
 pub(crate) use endpoints::{CapturedRequest, ws_candidates};
 pub(crate) use probes::{ProbeOutcomes, run_probes};
@@ -4072,17 +4073,25 @@ impl ScanRun {
         turn.text_seen = turn.outcome.final_text.len();
     }
 
-    /// Name the endpoints the pages called for the first time since the last call:
-    /// `api` events, a few at a time and a count of the rest. `keys` are
-    /// [`rever_ui_apimap::api_map_panel::Arrival::key`]s.
-    pub fn note_endpoints<'k>(&mut self, keys: impl IntoIterator<Item = &'k str>) {
-        let (named, more) = self.activity.new_endpoints(keys);
+    /// Log first sightings and return only the named lines for the live feed.
+    pub fn note_endpoints<'a>(
+        &mut self,
+        arrivals: &'a [rever_ui_apimap::api_map_panel::Arrival],
+    ) -> Vec<(usize, &'a rever_ui_apimap::api_map_panel::Arrival)> {
+        let (named, more) = self
+            .activity
+            .new_endpoints(arrivals.iter().map(|a| a.key.as_str()));
+        let mut lines = Vec::with_capacity(named.len());
         for key in named {
             self.record("api", json!({ "key": key }));
+            if let Some(first) = arrivals.iter().find(|a| a.key == key) {
+                lines.push((self.activity.total, first));
+            }
         }
         if more > 0 {
             self.record("api", json!({ "more": more }));
         }
+        lines
     }
 
     /// Number the next session and log its `worker_start`: its `mission` (explore,

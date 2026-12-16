@@ -1035,8 +1035,25 @@ impl Browser {
         scan: &crate::scan::ScanRun,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let shown = shown_lines(scan.activity.lines(), self.scan_log_agent);
-        let count = shown.len();
+        let live = !self.scan_log_full && scan.purpose() == ScanPurpose::ApiScan;
+        let lines = scan.activity.lines();
+        let removed = scan.activity.total - lines.len();
+        let filtered = self.scan_log_agent.map(|agent| {
+            if !live {
+                return shown_lines(lines, Some(agent));
+            }
+            lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, line)| {
+                    let number = line
+                        .agent
+                        .or_else(|| self.discoveries.cards.get(&(removed + i + 1))?.number);
+                    (number == Some(agent)).then_some(i)
+                })
+                .collect::<Vec<_>>()
+        });
+        let count = filtered.as_ref().map_or(lines.len(), Vec::len);
         let hover = rgb(CRT_HOVER);
         let filter = self.scan_log_agent.map(|agent| {
             div()
@@ -1087,38 +1104,86 @@ impl Browser {
             .children(filter)
             .child(div().flex_1())
             .child(toggle);
-        let rows = uniform_list(
-            "scan-activity",
-            count,
-            cx.processor(move |this, range: Range<usize>, _, cx| {
-                let Some(scan) = this.scan.as_ref() else {
-                    return Vec::new();
-                };
-                let lines = scan.activity.lines();
-                range
-                    .filter_map(|row| {
-                        let index = *shown.get(row)?;
-                        Some(activity_row(index, lines.get(index)?, cx))
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .track_scroll(&self.scan_activity_scroll)
-        // The user's own scroll latches following off (any upward move) or back on
-        // (reaching the bottom): the pump only pins while it is on.
-        .on_scroll(cx.listener(|this, event: &ScrollEvent, window, _| {
-            let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
-            let base = this.scan_activity_scroll.0.borrow().base_handle.clone();
-            this.scan_activity_stick = crate::app::stick_after_scroll(
-                base.offset().y.into(),
-                base.max_offset().y.into(),
-                dy,
-                this.scan_activity_stick,
-            );
-        }));
+        let rows = if live {
+            let state = &self.scan_feed;
+            let (last, filter) = self.feed_start.replace((removed, self.scan_log_agent));
+            if filter != self.scan_log_agent
+                || removed < last
+                || (removed != last && filter.is_some())
+            {
+                state.reset(count);
+                state.set_follow_mode(gpui::FollowMode::Tail);
+            } else {
+                if removed > last {
+                    state.splice(0..(removed - last).min(state.item_count()), 0);
+                }
+                let old = state.item_count();
+                if count > old {
+                    state.splice(old..old, count - old);
+                }
+            }
+            gpui::list(
+                state.clone(),
+                cx.processor(move |this, row: usize, window, cx| {
+                    let index = filtered.as_ref().map_or(row, |indices| indices[row]);
+                    let Some(scan) = this.scan.as_ref() else {
+                        return div().into_any_element();
+                    };
+                    let Some(line) = scan.activity.lines().get(index) else {
+                        return div().into_any_element();
+                    };
+                    if let Some(card) = this.discoveries.cards.get(&(removed + index + 1)) {
+                        discovery_row(
+                            line.at,
+                            card,
+                            this.discoveries.picture(card),
+                            scan.ui_shot_time.is_none(),
+                            window,
+                        )
+                    } else {
+                        activity_row(index, line, cx)
+                    }
+                }),
+            )
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .into_any_element()
+        } else {
+            uniform_list(
+                "scan-activity",
+                count,
+                cx.processor(move |this, range: Range<usize>, _, cx| {
+                    let Some(scan) = this.scan.as_ref() else {
+                        return Vec::new();
+                    };
+                    let lines = scan.activity.lines();
+                    range
+                        .filter_map(|row| {
+                            let index = filtered.as_ref().map_or(row, |indices| indices[row]);
+                            Some(activity_row(index, lines.get(index)?, cx))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .track_scroll(&self.scan_activity_scroll)
+            // The user's own scroll latches following off (any upward move) or back on
+            // (reaching the bottom): the pump only pins while it is on.
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, _| {
+                let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
+                let base = this.scan_activity_scroll.0.borrow().base_handle.clone();
+                this.scan_activity_stick = crate::app::stick_after_scroll(
+                    base.offset().y.into(),
+                    base.max_offset().y.into(),
+                    dy,
+                    this.scan_activity_stick,
+                );
+            }))
+            .into_any_element()
+        };
         div()
             .id("scan-view-log")
             .flex()
@@ -1138,6 +1203,160 @@ impl Browser {
             })
             .child(rows)
     }
+}
+
+/// Live discovery rows are built from the event snapshot, never the endpoint store.
+/// The enclosing Browser is cached by watch_stack during cursor and thinking ticks.
+fn discovery_row(
+    at: u32,
+    card: &crate::app::discoveries::Card,
+    shot: Option<&crate::app::discoveries::Shot>,
+    animate: bool,
+    window: &gpui::Window,
+) -> AnyElement {
+    use crate::app::discoveries::{NEUTRAL, method_color};
+    let color = rgb(method_color(&card.method));
+    let dim = rgb(NEUTRAL);
+    let age = if animate {
+        card.created.elapsed().as_secs_f32()
+    } else {
+        1.1
+    };
+    if age < 1.1 && window.is_visible() {
+        window.request_animation_frame();
+    }
+    let slide = (1. - age / 0.3).max(0.).powi(3);
+    let flash = (1. - age / 1.1).max(0.);
+    let bg = Hsla::from(rgb(0x0d1318)).blend(Hsla::from(rgb(0x16321f)).opacity(flash));
+    let time = div().flex_none().text_color(dim).child(mmss(at));
+    let agent = card
+        .agent
+        .clone()
+        .map(|label| div().flex_none().text_color(dim).child(label));
+    let row = || {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .min_w_0()
+            .whitespace_nowrap()
+    };
+    let details = row()
+        .child(
+            div()
+                .flex_none()
+                .px(px(6.))
+                .rounded(px(3.))
+                .bg(color)
+                .text_color(rgb(CRT_BG))
+                .font_weight(FontWeight::BOLD)
+                .child(card.method.clone()),
+        )
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(0xe6edf3))
+                        .child(card.path.clone()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(dim)
+                        .child(card.query.clone()),
+                ),
+        )
+        .child({
+            let status = match card.status {
+                Some(200..=299) => rgb(0x22c55e),
+                Some(300..=499) => rgb(0xf59e0b),
+                Some(_) => rgb(0xef4444),
+                None => dim,
+            };
+            div()
+                .flex_none()
+                .px(px(5.))
+                .border_1()
+                .rounded(px(3.))
+                .border_color(status)
+                .text_color(status)
+                .child(card.status_text.clone())
+        });
+    let mut body = div().flex().flex_col().flex_1().min_w_0().gap(px(5.));
+    let mut card_box = div()
+        .flex()
+        .relative()
+        .top(px(slide * 8.))
+        .opacity(1. - slide)
+        .items_center()
+        .gap(px(12.))
+        .w_full()
+        .overflow_hidden()
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(4.))
+        .bg(bg)
+        .border_1()
+        .border_color(rgb(0x1f2a33))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(3.))
+                .bg(color),
+        );
+    if let Some(shot) = shot
+        && let Some(image) = &shot.image
+    {
+        card_box = card_box.child(
+            div()
+                .w(px(112.))
+                .h(px(70.))
+                .flex_none()
+                .rounded(px(3.))
+                .overflow_hidden()
+                .bg(rgb(CRT_BG))
+                .child(picture(Some(PageFrame::Image(image.clone())), (224, 140))),
+        );
+        body = body
+            .child(
+                row()
+                    .child(time)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(0x22c55e))
+                            .child(shot.caption.clone()),
+                    )
+                    .children(agent),
+            )
+            .child(details);
+    } else {
+        body = body.child(row().child(time).child(details.flex_1()).children(agent));
+    }
+    body = body.children(
+        card.shape
+            .clone()
+            .map(|shape| div().truncate().text_color(dim).child(shape)),
+    );
+    div()
+        .w_full()
+        .px(px(12.))
+        .py(px(3.))
+        .overflow_hidden()
+        .child(card_box.child(body))
+        .into_any_element()
 }
 
 /// One line of the activity log, on one row: time, tag, agent and text. The text
@@ -1449,6 +1668,9 @@ mod tests {
                 height: 20.0,
             },
             label: label.to_owned(),
+            at_ms: 0,
+            scroll_delta_y: 0.,
+            action_caption: String::new(),
         }
     }
 

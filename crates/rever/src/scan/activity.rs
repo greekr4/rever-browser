@@ -71,6 +71,8 @@ pub(super) struct Scene<'a> {
 #[derive(Debug, Default)]
 pub struct ActivityLog {
     lines: VecDeque<Activity>,
+    /// Stable line numbers even as the ring evicts old lines.
+    pub(crate) total: usize,
     /// A worker's agent and the second it started.
     workers: HashMap<String, (Option<u32>, u32)>,
     /// The label of the last action a tab claimed, for its next click or typing.
@@ -142,7 +144,8 @@ impl ActivityLog {
         (named, more)
     }
 
-    fn push(&mut self, at: u32, tag: Tag, agent: Option<u32>, text: &str) {
+    pub(crate) fn push(&mut self, at: u32, tag: Tag, agent: Option<u32>, text: &str) {
+        self.total += 1;
         self.lines.push_back(Activity {
             at,
             tag,
@@ -356,7 +359,7 @@ fn worker_end(fields: &Value, started: Option<u32>, scene: &Scene) -> String {
 }
 
 /// `GET https://h.test/api/items/{id}` as `GET /api/items/{id}`.
-fn endpoint(key: &str) -> String {
+pub(crate) fn endpoint(key: &str) -> String {
     match key.split_once(' ') {
         Some((method, url)) => format!("{method} {}", short_page(url)),
         None => key.to_owned(),

@@ -88,6 +88,7 @@ use space::{SCAN_SPACE, Space, SpaceId};
 
 mod agent;
 mod chat;
+pub(crate) mod discoveries;
 mod redteam;
 mod space;
 mod tools;
@@ -741,6 +742,8 @@ pub(crate) struct Tab {
     pub url: String,
     /// The latest page frame.
     pub frame: Option<PageFrame>,
+    // The watched agent can change before its first frame has arrived.
+    frame_source: Option<TabId>,
     /// The page's icon, in the same layout.
     pub favicon: Option<Arc<RenderImage>>,
     /// When the tab was last shown or driven by a tool.
@@ -761,6 +764,7 @@ impl Tab {
             title,
             url,
             frame: None,
+            frame_source: None,
             favicon: None,
             used: Instant::now(),
             asleep: false,
@@ -1549,6 +1553,9 @@ pub(crate) struct Browser {
     /// The scan view's activity log: its scroll, whether it follows the newest line,
     /// its share of the centre's height, whether it takes the whole centre, and the
     /// agent it shows alone.
+    pub scan_feed: gpui::ListState,
+    pub feed_start: Cell<(usize, Option<u32>)>,
+    pub discoveries: discoveries::Discoveries,
     pub scan_activity_scroll: gpui::UniformListScrollHandle,
     pub scan_activity_stick: bool,
     pub scan_log_share: f32,
@@ -2452,6 +2459,7 @@ impl Browser {
                     (620, "arrival", Some("clicking")),
                     (2800, "idle", None),
                     (1200, "type", Some("typing")),
+                    (2800, "cards", None),
                 ] {
                     let _ = this.update(cx, |this, cx| {
                         let now = Instant::now();
@@ -2467,6 +2475,9 @@ impl Browser {
                                 x: 302., y: 229., left: 236., top: 210., width: 132., height: 38.,
                             },
                             label: "Load more".into(),
+                            at_ms: 1000,
+                            scroll_delta_y: 0.,
+                            action_caption: "Click Load more".into(),
                         };
                         let field = ActionMark {
                             tab,
@@ -2475,7 +2486,33 @@ impl Browser {
                                 x: 200., y: 126., left: 32., top: 108., width: 336., height: 36.,
                             },
                             label: String::new(),
+                            at_ms: 2000,
+                            scroll_delta_y: 0.,
+                            action_caption: "Type in Search products".into(),
                         };
+                        if name == "cards" {
+                            this.scan_log_share = 0.62;
+                            this.scan_feed.reset(0);
+                            this.feed_start.set((0, None));
+                            this.remember_gesture(&button, cx);
+                            this.remember_gesture(&field, cx);
+                            let tab_id = this.scan_agent_tab(tab).and_then(|id| this.engine.webview_u64(id));
+                            let log = &mut this.scan.as_mut().unwrap().activity;
+                            for (at, method, path, query, start, status, body) in [
+                                (5, "GET", "/api/products", "?page=2&limit=12", 1050, 200, r#"{"items":[],"total":48,"next":3}"#),
+                                (8, "POST", "/api/search", "", 2100, 201, r#"{"results":[],"count":0}"#),
+                                (10, "GET", "/api/categories", "?locale=en", 5500, 200, r#"{"categories":[]}"#),
+                            ] {
+                                let row = traffic::StoredRequest {
+                                    url: format!("https://shop.test{path}{query}"),
+                                    started_at: start, tab_id, status: Some(status),
+                                    response_body: Some(body.into()), ..Default::default()
+                                };
+                                log.push(at, crate::scan::ActivityTag::Api, None, &format!("{method} {path}"));
+                                this.discoveries.add(log.total, &format!("{method} https://shop.test{path}"), &row, Some(1));
+                            }
+                            this.scan_feed.set_follow_mode(gpui::FollowMode::Tail);
+                        }
                         let (start, end) = if name == "type" { (button, field) } else { (field, button) };
                         let at = now - Duration::from_millis(ms);
                         let marks = &mut this.scan_marks;
@@ -2908,6 +2945,9 @@ impl Browser {
             redteam_report_win: None,
             scan_view_due: false,
             scan_view_agent: None,
+            scan_feed: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(0.)),
+            feed_start: Cell::new((0, None)),
+            discoveries: Default::default(),
             scan_activity_scroll: gpui::UniformListScrollHandle::new(),
             scan_activity_stick: true,
             scan_log_share: crate::shell::SCAN_LOG_SHARE,
@@ -3594,6 +3634,7 @@ impl Browser {
     }
 
     fn show_frame(&mut self, frame: PageFrame, window: &mut Window) {
+        self.tabs[self.active].frame_source = Some(self.shown_page());
         if let Some(old) = self.tabs[self.active].frame.replace(frame) {
             old.release(window);
         }
