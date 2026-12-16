@@ -5332,6 +5332,94 @@ mod tests {
     }
 
     #[gpui::test]
+    fn scan_target_explicit_open_replaces_an_old_pin_but_switching_does_not(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let field = cx.new(|cx| TextInput::new("", cx));
+            let site = web_tab(1, "https://shop.test/");
+            let mut setup = Tab::scan(TabId(2), SpaceId(1));
+            setup.kind = TabKind::ScanSetup;
+            let mut page = web_tab(3, "http://127.0.0.1:3000/cart?q=1#items");
+            page.space = SpaceId(2);
+            for source in [redteam::TargetSource::Typed, redteam::TargetSource::Launch] {
+                let mut target = redteam::ScanTarget::new(&site);
+                target.source = source;
+                field.update(cx, |input, cx| input.set_text("pinned", cx));
+                target.ask = Some("pinned".to_owned());
+                for tab in [&page, &setup] {
+                    target.sync(tab, tab.id, true, false, &field, cx);
+                }
+                target.open_from(&setup, false, &field, cx);
+                target.open_from(&web_tab(4, "file:///report.html"), false, &field, cx);
+                target.open_from(&page, true, &field, cx);
+                assert_eq!(field.read(cx).text(), "pinned");
+                assert_eq!(target.ask.as_deref(), Some("pinned"));
+                target.open_from(&page, false, &field, cx);
+                assert_eq!(field.read(cx).text(), page.url);
+                assert!(target.ask.is_none());
+                target.sync(&site, site.id, true, false, &field, cx);
+                assert_eq!(field.read(cx).text(), site.url);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn scan_target_open_before_the_first_url_follows_only_that_popup(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let field = cx.new(|cx| TextInput::new("", cx));
+            let site = web_tab(1, "https://shop.test/");
+            let mut popup = web_tab(2, "");
+            let setup = TabId(3);
+            let mut target = redteam::ScanTarget::new(&site);
+            target.open_from(&popup, false, &field, cx);
+            popup.url = "about:blank".into();
+            target.sync(&popup, setup, true, false, &field, cx);
+            let other = web_tab(4, "https://other.test/");
+            target.sync(&other, setup, true, false, &field, cx);
+            assert_eq!(field.read(cx).text(), site.url);
+            target.ask = Some(site.url.clone());
+            popup.url = "https://new.test/".into();
+            target.sync(&popup, setup, true, false, &field, cx);
+            assert_eq!(field.read(cx).text(), popup.url);
+            assert!(target.ask.is_none());
+            assert_eq!(target.session_tab(&[site, popup], 0), Some(TabId(2)));
+        });
+    }
+
+    #[gpui::test]
+    fn scan_target_late_url_respects_newer_input_and_page_choices(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let field = cx.new(|cx| TextInput::new("", cx));
+            let blank = web_tab(1, "about:blank");
+            let loaded = web_tab(1, "https://late.test/");
+            let page = web_tab(2, "https://other.test/");
+            let setup = TabId(3);
+            let mut target = redteam::ScanTarget::new(&blank);
+            target.source = redteam::TargetSource::Launch;
+            field.update(cx, |input, cx| input.set_text("external", cx));
+            target.open_from(&blank, false, &field, cx);
+            assert_eq!(field.read(cx).text(), "external");
+            target.sync(&loaded, setup, true, false, &field, cx);
+            assert_eq!(field.read(cx).text(), loaded.url);
+
+            let mut target = redteam::ScanTarget::new(&page);
+            target.open_from(&blank, false, &field, cx);
+            field.update(cx, |input, cx| input.set_text("manual", cx));
+            target.edited("manual");
+            target.sync(&loaded, setup, true, false, &field, cx);
+            assert_eq!(field.read(cx).text(), "manual");
+            target.open_from(&page, false, &field, cx);
+            target.open_from(&blank, false, &field, cx);
+            target.sync(&page, page.id, true, false, &field, cx);
+            target.sync(&loaded, setup, true, false, &field, cx);
+            assert_eq!(field.read(cx).text(), page.url);
+        });
+    }
+
+    #[gpui::test]
     fn scan_setup_redirect_updates_only_the_followed_page_and_cancels_the_ask(
         cx: &mut gpui::TestAppContext,
     ) {
