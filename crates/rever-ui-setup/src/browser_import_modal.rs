@@ -51,42 +51,48 @@ pub struct ImportOutcome {
     pub text: String,
 }
 
-/// Host diagnostics may contain private paths. Show only known messages.
-pub(super) fn import_error(error: Option<&str>) -> &'static str {
-    match error.map(str::trim) {
-        Some("only Chrome can be imported yet") => "Only Chrome is supported.",
-        Some("Keychain access denied") => "Keychain access denied",
-        Some("profile already exists") => "profile already exists",
-        Some("IPC channel closed") => "IPC channel closed",
-        _ => "Cookie import failed.",
+/// Keep the host's first line short enough for either import view.
+pub(super) fn import_error(error: Option<&str>, lang: Lang) -> String {
+    let line = error
+        .and_then(|message| message.split(['\r', '\n']).next())
+        .unwrap_or_default()
+        .trim();
+    match line {
+        "" => return lang.t("import.failed").to_owned(),
+        "only Chrome can be imported yet" => return lang.t("import.chromeOnly").to_owned(),
+        _ => {}
     }
+    let mut text = line.to_owned();
+    if let Some(home) = std::env::home_dir()
+        && let Some(home) = home.to_str().filter(|path| path.len() > 1)
+    {
+        text = text.replace(home, "~");
+    }
+    text.chars().take(160).collect()
 }
 
-pub(super) fn empty_import(total: u64) -> &'static str {
+pub(super) fn empty_import(total: u64, lang: Lang) -> &'static str {
     if total == 0 {
-        "No cookies were found."
+        lang.t("import.empty")
     } else {
-        "No cookies could be imported."
+        lang.t("import.nothingImported")
     }
 }
 
 pub fn import_outcome(result: Result<BrowserImportResult, String>, lang: Lang) -> ImportOutcome {
-    let failure = |reason: &str| ImportOutcome {
-        ok: false,
-        text: reason.to_owned(),
-    };
+    let failure = |text| ImportOutcome { ok: false, text };
     let result = match result {
         Ok(result) => result,
-        Err(message) => return failure(import_error(Some(&message))),
+        Err(message) => return failure(import_error(Some(&message), lang)),
     };
     if !result.ok {
-        return failure(import_error(result.error.as_deref()));
+        return failure(import_error(result.error.as_deref(), lang));
     }
     if result.imported == 0 {
         if result.undecryptable > 0 && result.undecryptable == result.total {
-            return failure("No cookies could be read.");
+            return failure(lang.t("import.unreadable").to_owned());
         }
-        return failure(empty_import(result.total));
+        return failure(empty_import(result.total, lang).to_owned());
     }
     let mut text = fill(
         lang.t("import.done"),
@@ -203,6 +209,7 @@ impl BrowserImportModal {
         self.result = None;
         self.open_select = None;
         cx.notify();
+        let lang = (self.look)(cx).lang;
         let imported = self.host.browser_import(
             BrowserImportOptions {
                 browser,
@@ -213,7 +220,7 @@ impl BrowserImportModal {
             cx,
         );
         cx.spawn(async move |this, cx| {
-            let outcome = import_outcome(imported.await, Lang::En);
+            let outcome = import_outcome(imported.await, lang);
             let _ = this.update(cx, |this, cx| {
                 this.result = Some(outcome);
                 this.busy = false;
@@ -541,10 +548,20 @@ mod tests {
 
     #[test]
     fn zero_imports_distinguish_an_empty_source_from_skipped_items() {
-        for (total, unreadable, reason) in [
-            (0, 0, "No cookies were found."),
-            (4, 0, "No cookies could be imported."),
-            (4, 4, "No cookies could be read."),
+        for (total, unreadable, en, ko) in [
+            (0, 0, "No cookies were found.", "쿠키를 찾지 못했습니다."),
+            (
+                4,
+                0,
+                "No cookies could be imported.",
+                "가져올 수 있는 쿠키가 없습니다.",
+            ),
+            (
+                4,
+                4,
+                "No cookies could be read.",
+                "읽을 수 있는 쿠키가 없습니다.",
+            ),
         ] {
             let result = BrowserImportResult {
                 ok: true,
@@ -552,21 +569,47 @@ mod tests {
                 undecryptable: unreadable,
                 ..Default::default()
             };
-            let outcome = import_outcome(Ok(result), Lang::En);
-            assert!(!outcome.ok);
-            assert_eq!(outcome.text, reason);
+            for (lang, reason) in [(Lang::En, en), (Lang::Ko, ko)] {
+                let outcome = import_outcome(Ok(result.clone()), lang);
+                assert!(!outcome.ok);
+                assert_eq!(outcome.text, reason);
+            }
         }
     }
 
     #[test]
-    fn rejected_import_never_displays_raw_diagnostics() {
-        for message in ["", "  ", "internal details\n/private/path"] {
-            let outcome = import_outcome(Err(message.into()), Lang::En);
-            assert!(!outcome.ok);
-            assert_eq!(outcome.text, "Cookie import failed.");
+    fn import_errors_use_the_first_line_and_shorten_the_home_directory() {
+        let home = std::env::home_dir().unwrap();
+        let error = format!("  Cannot read {}/Work  \r\nMore details", home.display());
+        let outcome = import_outcome(Err(error), Lang::En);
+        assert!(!outcome.ok);
+        assert_eq!(outcome.text, "Cannot read ~/Work");
+        let long = "가".repeat(161);
+        let error = format!("{}/{}", home.display(), long);
+        assert_eq!(
+            import_outcome(Err(error), Lang::Ko).text,
+            format!("~/{}", "가".repeat(158))
+        );
+    }
+
+    #[test]
+    fn unsupported_browser_and_blank_errors_follow_the_ui_language() {
+        for (lang, unsupported, fallback) in [
+            (
+                Lang::En,
+                "Only Chrome is supported.",
+                "Cookie import failed.",
+            ),
+            (
+                Lang::Ko,
+                "Chrome만 지원합니다.",
+                "쿠키 가져오기에 실패했습니다.",
+            ),
+        ] {
+            let error = "only Chrome can be imported yet".to_owned();
+            assert_eq!(import_outcome(Err(error), lang).text, unsupported);
+            assert_eq!(import_outcome(Err("  \nmore".into()), lang).text, fallback);
         }
-        let unsupported = import_outcome(Err("only Chrome can be imported yet".into()), Lang::Ko);
-        assert_eq!(unsupported.text, "Only Chrome is supported.");
     }
 
     #[test]
@@ -593,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn failure_shows_a_known_reason_or_a_safe_default() {
+    fn failure_preserves_the_host_reason_unless_empty() {
         let failed = |error: Option<&str>| {
             import_outcome(
                 Ok(BrowserImportResult {
@@ -612,7 +655,8 @@ mod tests {
                 text: "Keychain access denied".to_owned()
             }
         );
-        for error in [None, Some(""), Some("private details")] {
+        assert_eq!(failed(Some("  Busy  \nDetails")).text, "Busy");
+        for error in [None, Some(""), Some("   ")] {
             assert_eq!(failed(error).text, "Cookie import failed.");
         }
     }
@@ -833,8 +877,18 @@ mod view_tests {
             ..Default::default()
         }));
         let (modal, _, cx) = modal(&fixture, cx);
+        modal.update(cx, |modal, _| {
+            modal.look = Rc::new(|cx| crate::ui::Look {
+                lang: Lang::Ko,
+                ..look()(cx)
+            });
+        });
         click("import-run", cx);
-        assert!(modal.read_with(cx, |modal, _| modal.result().is_some_and(|r| !r.ok)));
+        modal.read_with(cx, |modal, _| {
+            let result = modal.result().unwrap();
+            assert!(!result.ok);
+            assert_eq!(result.text, "쿠키를 찾지 못했습니다.");
+        });
         assert!(cx.debug_bounds("import-result").is_some());
         assert!(cx.debug_bounds("import-run").is_some());
     }

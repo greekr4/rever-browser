@@ -246,11 +246,26 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "{n}개는 복호화할 수 없어 건너뛰었습니다",
     ),
     ("import.browser", "Browser", "브라우저"),
+    (
+        "import.chromeOnly",
+        "Only Chrome is supported.",
+        "Chrome만 지원합니다.",
+    ),
     ("import.close", "Done", "완료"),
     (
         "import.done",
         "Imported {n} cookies",
         "쿠키 {n}개를 가져왔습니다",
+    ),
+    (
+        "import.empty",
+        "No cookies were found.",
+        "쿠키를 찾지 못했습니다.",
+    ),
+    (
+        "import.failed",
+        "Cookie import failed.",
+        "쿠키 가져오기에 실패했습니다.",
     ),
     ("import.later", "Not now", "나중에"),
     (
@@ -258,17 +273,37 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "No supported browser found.",
         "가져올 수 있는 브라우저가 없습니다.",
     ),
+    (
+        "import.nothingImported",
+        "No cookies could be imported.",
+        "가져올 수 있는 쿠키가 없습니다.",
+    ),
     ("import.profile", "Profile", "프로필"),
+    (
+        "import.profileDone",
+        "{name}: imported {n}/{total} cookies",
+        "{name}에서 쿠키 {total}개 중 {n}개를 가져왔습니다.",
+    ),
+    (
+        "import.profileRunning",
+        "Importing {name}…",
+        "{name}에서 가져오는 중…",
+    ),
     ("import.run", "Import", "가져오기"),
     (
         "import.running",
         "Waiting for Keychain approval…",
-        "키체인 승인 대기 중…",
+        "Keychain 승인 대기 중…",
     ),
     (
         "import.title",
         "Import from your browser",
         "기존 브라우저에서 가져오기",
+    ),
+    (
+        "import.unreadable",
+        "No cookies could be read.",
+        "읽을 수 있는 쿠키가 없습니다.",
     ),
     (
         "ip.errorTitle",

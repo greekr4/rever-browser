@@ -7,6 +7,7 @@ use gpui::{
     AnyElement, Context, Entity, MouseButton, MouseDownEvent, Subscription, Window, deferred, div,
     prelude::*, px, rgba, svg,
 };
+use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::TextInput;
 
 use crate::browser_import_modal::{empty_import, import_error};
@@ -14,24 +15,35 @@ use crate::host::{
     BrowserId, BrowserInfo, BrowserProfile, BrowserProfileInfo, ProfileKind, SetupHost,
 };
 use crate::profiles::{DEFAULT_PROFILE_ID, ImportProfileResult, ProfilesStore};
-use crate::ui::{LookFn, MONO, Tokens, Z_MENU, clickable, field_box, named, shadow, text, tooltip};
+use crate::ui::{
+    LookFn, MONO, Tokens, Z_MENU, clickable, field_box, fill, named, shadow, text, tooltip,
+};
 
 /// The line shown while an import runs.
-pub fn import_progress(profile_name: &str) -> String {
-    format!("Importing {profile_name}…")
+pub fn import_progress(profile_name: &str, lang: Lang) -> String {
+    fill(lang.t("import.profileRunning"), &[("name", profile_name)])
 }
 
 /// The line shown once an import has ended.
-pub fn import_message(profile_name: &str, result: Result<ImportProfileResult, String>) -> String {
+pub fn import_message(
+    profile_name: &str,
+    result: Result<ImportProfileResult, String>,
+    lang: Lang,
+) -> String {
     let warning = match result {
-        Err(message) => import_error(Some(&message)),
-        Ok(result) if !result.ok => import_error(result.error.as_deref()),
-        Ok(result) if result.imported == 0 => empty_import(result.total),
+        Err(message) => import_error(Some(&message), lang),
+        Ok(result) if !result.ok => import_error(result.error.as_deref(), lang),
+        Ok(result) if result.imported == 0 => empty_import(result.total, lang).to_owned(),
         Ok(result) => {
-            return format!(
-                "✓ {profile_name}: imported {}/{} cookies",
-                result.imported, result.total
+            let summary = fill(
+                lang.t("import.profileDone"),
+                &[
+                    ("n", &result.imported.to_string()),
+                    ("total", &result.total.to_string()),
+                    ("name", profile_name),
+                ],
             );
+            return format!("✓ {summary}");
         }
     };
     format!("⚠ {warning}")
@@ -174,14 +186,15 @@ impl ProfileMenu {
         profile: &BrowserProfileInfo,
         cx: &mut Context<Self>,
     ) {
-        self.import_msg = Some(import_progress(&profile.name));
+        let lang = (self.look)(cx).lang;
+        self.import_msg = Some(import_progress(&profile.name, lang));
         cx.notify();
         let imported = self.store.update(cx, |store, cx| {
             store.import_from_browser(browser, profile, cx)
         });
         let name = profile.name.clone();
         cx.spawn(async move |this, cx| {
-            let message = import_message(&name, imported.await);
+            let message = import_message(&name, imported.await, lang);
             let _ = this.update(cx, |this, cx| {
                 this.import_msg = Some(message);
                 cx.notify();
@@ -511,15 +524,28 @@ mod tests {
 
     #[test]
     fn shows_progress_with_profile_name_while_importing() {
-        assert_eq!(import_progress("태균"), "Importing 태균…");
-        assert!(!is_warning(&import_progress("태균")));
+        assert_eq!(import_progress("태균", Lang::En), "Importing 태균…");
+        assert!(!is_warning(&import_progress("태균", Lang::En)));
     }
 
     #[test]
     fn success_shows_imported_and_total_counts() {
-        let message = import_message("태균", result(true, None));
+        let message = import_message("태균", result(true, None), Lang::En);
         assert_eq!(message, "✓ 태균: imported 118/120 cookies");
         assert!(!is_warning(&message));
+    }
+
+    #[test]
+    fn profile_import_uses_the_selected_language() {
+        assert_eq!(import_progress("Work", Lang::Ko), "Work에서 가져오는 중…");
+        assert_eq!(
+            import_message("Work", result(true, None), Lang::Ko),
+            "✓ Work에서 쿠키 120개 중 118개를 가져왔습니다."
+        );
+        assert_eq!(
+            import_message("Work", result(false, None), Lang::Ko),
+            "⚠ 쿠키 가져오기에 실패했습니다."
+        );
     }
 
     #[test]
@@ -533,7 +559,7 @@ mod tests {
                 total,
                 ..Default::default()
             };
-            let message = import_message("Work", Ok(result));
+            let message = import_message("Work", Ok(result), Lang::En);
             assert!(is_warning(&message));
             assert_eq!(message, expected);
         }
@@ -541,24 +567,32 @@ mod tests {
 
     #[test]
     fn failure_shows_warning_mark_and_error() {
-        let message = import_message("태균", result(false, Some("Keychain access denied")));
+        let message = import_message(
+            "태균",
+            result(false, Some("Keychain access denied")),
+            Lang::En,
+        );
         assert_eq!(message, "⚠ Keychain access denied");
         assert!(is_warning(&message));
-        for error in [None, Some(""), Some("private details")] {
+        for error in [None, Some(""), Some("   ")] {
             assert_eq!(
-                import_message("Work", result(false, error)),
+                import_message("Work", result(false, error), Lang::En),
                 "⚠ Cookie import failed."
             );
         }
         assert_eq!(
-            import_message("Work", Err("internal details\n/private/path".into())),
-            "⚠ Cookie import failed."
+            import_message(
+                "Work",
+                Err("  Browser unavailable  \nDetails".into()),
+                Lang::En
+            ),
+            "⚠ Browser unavailable"
         );
     }
 
     #[test]
     fn failed_call_shows_its_message_as_warning() {
-        let message = import_message("태균", Err("profile already exists".to_owned()));
+        let message = import_message("태균", Err("profile already exists".to_owned()), Lang::En);
         assert_eq!(message, "⚠ profile already exists");
         assert!(is_warning(&message));
     }
