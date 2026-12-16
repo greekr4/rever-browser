@@ -42,7 +42,7 @@ impl TargetSource {
             && !running
             && tab.kind == TabKind::Web
             && tab.space != SCAN_SPACE
-            && (is_web_url(&tab.url) || tab.url.starts_with("file://")))
+            && is_web_url(&tab.url))
         .then_some(tab.url.as_str())
     }
 }

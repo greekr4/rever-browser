@@ -5150,6 +5150,15 @@ mod tests {
     }
 
     #[test]
+    fn scan_target_keeps_the_site_when_the_finished_scan_opens_its_report() {
+        let source = redteam::TargetSource::Page;
+        let site = web_tab(1, "http://127.0.0.1:3000/");
+        let report = web_tab(2, "file:///Users/example/Downloads/apiscan-127.0.0.1.html");
+        let target = source.page(&site, false).unwrap();
+        assert_eq!(source.page(&report, false).unwrap_or(target), site.url);
+    }
+
+    #[test]
     fn scan_target_ignores_non_pages_and_running_or_external_scans() {
         let source = redteam::TargetSource::Page;
         for tab in [
@@ -5158,14 +5167,15 @@ mod tests {
             web_tab(3, ""),
             web_tab(4, "about:blank"),
             web_tab(5, "rever://settings"),
+            web_tab(6, "file:///tmp/report.html"),
             Tab {
                 space: SCAN_SPACE,
-                ..web_tab(6, "https://worker.test/")
+                ..web_tab(7, "https://worker.test/")
             },
         ] {
             assert_eq!(source.page(&tab, false), None);
         }
-        let tab = web_tab(6, "file:///tmp/report.html");
+        let tab = web_tab(8, "https://a.test/");
         assert_eq!(source.page(&tab, false), Some(tab.url.as_str()));
         assert_eq!(source.page(&tab, true), None);
         let mut launch = redteam::TargetSource::Launch;
