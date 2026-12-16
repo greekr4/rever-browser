@@ -156,6 +156,8 @@ pub struct BrowserImportModal {
     look: LookFn,
     /// `useBrowserImport`'s `open`.
     open: bool,
+    /// On a Mac an empty browser list almost always means Full Disk Access is off.
+    mac: bool,
     /// Whether the last render showed the modal: the browsers are listed anew each time
     /// it appears.
     shown: bool,
@@ -175,6 +177,7 @@ impl BrowserImportModal {
         Self {
             // `navigator.userAgent.includes('Mac')`
             open: initially_open(storage.as_ref(), cfg!(target_os = "macos")),
+            mac: cfg!(target_os = "macos"),
             host,
             storage,
             look,
@@ -228,7 +231,7 @@ impl BrowserImportModal {
         .detach();
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
+    pub fn close(&mut self, cx: &mut Context<Self>) {
         // A failed write only means the offer comes back on the next start.
         let _ = self.storage.set(OFFERED_KEY, "1");
         self.open = false;
@@ -307,14 +310,17 @@ fn field(label: &'static str, tokens: &Tokens) -> gpui::Div {
         .child(label)
 }
 
-/// The steps shown when macOS privacy protection refused the cookies file:
-/// Full Disk Access is the one setting that lets an app read another app's data
-/// and that the user can add an app to by hand.
+/// The steps shown when macOS privacy protection hid the browsers or refused the
+/// cookies file: Full Disk Access is the one setting that lets an app read another
+/// app's data and that the user can add an app to by hand. `retry` runs again what
+/// was refused.
 fn privacy_guide(
-    browser: &str,
+    title: String,
+    note: Option<&'static str>,
     busy: bool,
     tokens: &Tokens,
     lang: Lang,
+    retry: fn(&mut BrowserImportModal, &mut Context<BrowserImportModal>),
     cx: &mut Context<BrowserImportModal>,
 ) -> gpui::Div {
     let warn = tokens.theme.status_warn;
@@ -340,7 +346,7 @@ fn privacy_guide(
             div()
                 .font_weight(FontWeight::BOLD)
                 .text_color(warn)
-                .child(fill(lang.t("import.privacyTitle"), &[("browser", browser)])),
+                .child(title),
         )
         .children(
             steps
@@ -348,6 +354,7 @@ fn privacy_guide(
                 .enumerate()
                 .map(|(i, key)| div().child(format!("{}. {}", i + 1, lang.t(key)))),
         )
+        .children(note.map(|key| div().text_color(tokens.theme.text_2).child(lang.t(key))))
         .child(
             div()
                 .flex()
@@ -364,10 +371,12 @@ fn privacy_guide(
                     .on_click(|_, _, cx| cx.open_url(FULL_DISK_ACCESS_URL)),
                 )
                 .child(
-                    link_button("import-retry", lang.t("import.retry"), busy, tokens)
-                        .when(!busy, |button| {
-                            button.on_click(cx.listener(|this, _, _, cx| this.run(cx)))
-                        }),
+                    link_button("import-retry", lang.t("import.retry"), busy, tokens).when(
+                        !busy,
+                        |button| {
+                            button.on_click(cx.listener(move |this, _, _, cx| retry(this, cx)))
+                        },
+                    ),
                 ),
         )
 }
@@ -407,7 +416,17 @@ impl Render for BrowserImportModal {
 
         let selected = self.selected().cloned();
         let mut list: Option<AnyElement> = None;
-        let fields = if none_found {
+        let fields = if none_found && self.mac {
+            privacy_guide(
+                lang.t("import.noneTitle").to_owned(),
+                Some("import.noneNote"),
+                busy,
+                &tokens,
+                lang,
+                Self::appeared,
+                cx,
+            )
+        } else if none_found {
             div()
                 .mt(px(16.0))
                 .text_size(px(12.0))
@@ -495,7 +514,9 @@ impl Render for BrowserImportModal {
                 let browser = self
                     .selected()
                     .map_or("Chrome", |browser| browser.name.as_str());
-                return privacy_guide(browser, busy, &tokens, lang, cx).into_any_element();
+                let title = fill(lang.t("import.privacyTitle"), &[("browser", browser)]);
+                return privacy_guide(title, None, busy, &tokens, lang, Self::run, cx)
+                    .into_any_element();
             }
             div()
                 .debug_selector(|| "import-result".into())
@@ -886,9 +907,25 @@ mod view_tests {
         Rc<Cell<usize>>,
         &'a mut VisualTestContext,
     ) {
+        modal_on(fixture, true, cx)
+    }
+
+    /// [`modal`] on a Mac or on another platform.
+    fn modal_on<'a>(
+        fixture: &Fixture,
+        mac: bool,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<BrowserImportModal>,
+        Rc<Cell<usize>>,
+        &'a mut VisualTestContext,
+    ) {
         let (host, storage) = (fixture.host.clone(), fixture.storage.clone());
-        let (modal, presses, cx) =
-            stage(cx, move |_| BrowserImportModal::new(host, storage, look()));
+        let (modal, presses, cx) = stage(cx, move |_| {
+            let mut modal = BrowserImportModal::new(host, storage, look());
+            modal.mac = mac;
+            modal
+        });
         modal.update(cx, |modal, cx| modal.open(cx));
         cx.run_until_parked();
         (modal, presses, cx)
@@ -1148,15 +1185,37 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn no_browsers_shows_only_empty_text_and_no_import_button(cx: &mut TestAppContext) {
+    fn no_browsers_off_mac_shows_only_empty_text_and_no_import_button(cx: &mut TestAppContext) {
         let fixture = fixture(Vec::new());
-        let (modal, _, cx) = modal(&fixture, cx);
+        let (modal, _, cx) = modal_on(&fixture, false, cx);
         assert!(cx.debug_bounds("import-browser").is_none());
         assert!(cx.debug_bounds("import-run").is_none());
+        assert!(cx.debug_bounds("import-privacy-settings").is_none());
         modal.update(cx, |modal, cx| modal.run(cx));
         cx.run_until_parked();
         assert_eq!(fixture.host.calls(), ["browsers"]);
         click("import-close", cx);
         assert!(!modal.read_with(cx, |modal, _| modal.is_open()));
+    }
+
+    #[gpui::test]
+    fn no_browsers_on_mac_shows_the_full_disk_access_guide(cx: &mut TestAppContext) {
+        let fixture = fixture(Vec::new());
+        let (modal, _, cx) = modal(&fixture, cx);
+        assert!(cx.debug_bounds("import-run").is_none());
+        click("import-privacy-settings", cx);
+        assert_eq!(cx.opened_url().as_deref(), Some(FULL_DISK_ACCESS_URL));
+        // With access on, Try again lists the browsers again and the form comes back.
+        *fixture.host.browsers.borrow_mut() = two_browsers();
+        click("import-retry", cx);
+        let listed = fixture
+            .host
+            .calls()
+            .iter()
+            .filter(|call| *call == "browsers")
+            .count();
+        assert_eq!(listed, 2);
+        assert!(cx.debug_bounds("import-run").is_some());
+        assert!(modal.read_with(cx, |modal, _| modal.selected().is_some()));
     }
 }

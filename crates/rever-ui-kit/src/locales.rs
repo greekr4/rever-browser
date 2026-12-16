@@ -289,6 +289,16 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "가져올 수 있는 브라우저가 없습니다.",
     ),
     (
+        "import.noneNote",
+        "If no browser is installed the list stays empty even with access on.",
+        "설치된 브라우저가 없으면 권한을 켜도 목록이 비어 있습니다.",
+    ),
+    (
+        "import.noneTitle",
+        "Rever Browser needs Full Disk Access to find your other browsers",
+        "다른 브라우저를 찾으려면 Rever Browser에 전체 디스크 접근 권한이 필요합니다",
+    ),
+    (
         "import.notInstalled",
         "This browser is not installed.",
         "이 브라우저는 설치되어 있지 않습니다.",
@@ -320,8 +330,8 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "import.privacyStep3",
-        "Reopen Rever Browser and press Try again.",
-        "Rever Browser를 다시 연 뒤 다시 시도를 누릅니다.",
+        "Quit Rever Browser and open it again. Then press Try again.",
+        "Rever Browser를 완전히 종료했다가 다시 엽니다. 그다음 다시 시도를 누릅니다.",
     ),
     (
         "import.privacyTitle",
