@@ -386,6 +386,24 @@ fn red_team_report_keeps_the_findings_section_and_has_no_export() {
 }
 
 #[test]
+fn footer_and_summary_count_match_the_visible_report() {
+    let red_team = render(&input(shop_rows(), ""));
+    assert!(red_team.contains("No captured value is in this file."));
+    assert!(!red_team.contains("Endpoints summarized"));
+
+    let mut api = api_input(shop_rows());
+    let html = render(&api);
+    assert!(!html.contains("Endpoints summarized"));
+    assert!(!html.contains("No captured value is in this file."));
+    assert!(!html.contains("live credentials"));
+    api.notice = Some("Contains live credentials. Do not share <this>.".into());
+    let html = render(&api);
+    let footer = html.split_once("<footer>").unwrap().1;
+    assert!(footer.contains("Contains live credentials. Do not share &lt;this&gt;."));
+    assert!(!footer.contains("No captured value"));
+}
+
+#[test]
 fn api_report_ends_with_the_export_sections_and_has_no_findings() {
     let html = render(&api_input(shop_rows()));
     assert!(html.contains("<section id=\"cli\">\n<h2>CLI export</h2>"));
