@@ -902,7 +902,7 @@ impl Browser {
                 .is_some_and(|scan| scan.watch_running(tab))
     }
 
-    pub(super) fn scan_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn scan_page(&self, theme: &super::Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(scan) = self.scan.as_ref() else {
             return div()
                 .id("scan-page")
@@ -1004,6 +1004,7 @@ impl Browser {
                     .text_color(rgb(if running { CRT_GREEN } else { CRT_DIM }))
                     .child(pill),
             )
+            .when(scan.fenced(), |row| row.child(self.fence_badge(theme)))
             .child(div().flex_1())
             .child(stat(
                 "Pages",

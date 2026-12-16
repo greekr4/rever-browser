@@ -480,6 +480,60 @@ mod tests {
     }
 
     #[test]
+    fn scan_setup_closing_results_or_its_space_releases_pictures_and_resets_the_feed() {
+        use crate::app::{
+            SpaceId, Tab, TabKind, new_scan_feed, scan_tab, stop_scan_with, take_tab,
+        };
+        for whole_space in [false, true] {
+            let space = SpaceId(1);
+            let mut tabs = vec![
+                Tab::client(TabId(1), space),
+                Tab::client(TabId(2), SpaceId(2)),
+            ];
+            let watch = scan_tab(&mut tabs, space, TabKind::Scan, || TabId(3));
+            let mut discoveries = Discoveries::default();
+            discoveries.shots.push_back(shot(2, 100));
+            let picture = Arc::downgrade(&discoveries.shots[0].image);
+            discoveries.add(
+                1,
+                "GET https://b.test/items",
+                &StoredRequest {
+                    tab_id: Some(2),
+                    started_at: 105,
+                    ..Default::default()
+                },
+                Some(1),
+            );
+            let feed = new_scan_feed();
+            feed.reset(1);
+            let start = std::cell::Cell::new((42, Some(1)));
+            let results = scan_tab(&mut tabs, space, TabKind::for_scan(false), || panic!());
+            assert_eq!(watch, results);
+            let indices = if whole_space {
+                rever_ui_state::spaces::tabs_of(
+                    &tabs.iter().map(|t| t.space).collect::<Vec<_>>(),
+                    space,
+                )
+            } else {
+                vec![results]
+            };
+            let mut dropped = 0;
+            for index in indices.into_iter().rev() {
+                let tab = take_tab(&mut tabs, index, &mut discoveries, &feed, &start, |_| {
+                    dropped += 1
+                });
+                assert!(!stop_scan_with(&tab, None));
+            }
+            assert_eq!(dropped, 1);
+            assert!(picture.upgrade().is_none());
+            assert!(discoveries.cards.is_empty());
+            assert_eq!(feed.item_count(), 0);
+            assert_eq!(start.get(), (0, None));
+            assert_eq!(tabs.len(), if whole_space { 1 } else { 2 });
+        }
+    }
+
+    #[test]
     fn last_action_on_the_request_tab_before_start_only() {
         let mut feed = Discoveries::default();
         feed.shots

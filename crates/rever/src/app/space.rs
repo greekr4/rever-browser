@@ -78,10 +78,11 @@ impl Browser {
             return;
         }
         let shown = self.tabs.get(self.active).map(|tab| tab.id);
-        for index in (0..self.tabs.len()).rev() {
-            if self.tabs[index].space == space {
-                self.drop_tab(index, window, cx);
-            }
+        for index in space_rules::tabs_of(&self.tab_spaces(), space)
+            .into_iter()
+            .rev()
+        {
+            self.drop_tab(index, window, cx);
         }
         self.spaces.retain(|entry| entry.id != space);
         if let Some(at) = self.space_shots.iter().position(|(of, _)| *of == space) {

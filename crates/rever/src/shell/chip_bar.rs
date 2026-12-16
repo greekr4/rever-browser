@@ -194,7 +194,13 @@ impl Browser {
             .into_any_element()
     }
 
-    pub(super) fn chip_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn chip_bar(
+        &self,
+        theme: &Theme,
+        dark: bool,
+        page_width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         // One flat list of (panel, group) so the width split can run across groups.
         let flat: Vec<(&'static str, usize)> = PANEL_GROUPS
             .iter()
@@ -210,8 +216,6 @@ impl Browser {
                 )
             })
             .collect();
-        // The chip bar is as wide as the page column above it.
-        let page_width = f32::from(self.page_bounds.get().size.width);
         let fit = head_fit(page_width, &widths);
         let mut visible: Vec<usize> = (0..fit).collect();
         let mut overflow: Vec<usize> = (fit..flat.len()).collect();
@@ -224,13 +228,7 @@ impl Browser {
             visible.push(index);
         }
 
-        let mut bar = div()
-            .h(px(40.0))
-            .px(px(8.0))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(2.0))
+        let mut bar = chip_row()
             .bg(theme.bg_bar)
             .border_t_1()
             .border_color(theme.border);
@@ -258,9 +256,25 @@ impl Browser {
         // The visible "+" that surfaces the on-demand tools (Decoder, Scope, …).
         bar = bar.child(self.chip_more(theme, cx));
 
-        let green = Hsla::from(rgb(CRT_GREEN));
-        let panel = Hsla::from(rgb(CRT_PANEL));
-        let hover = panel.blend(green.opacity(0.16));
+        let (green, fill, border, hover) = if dark {
+            let green = Hsla::from(rgb(CRT_GREEN));
+            let panel = Hsla::from(rgb(CRT_PANEL));
+            (
+                green,
+                panel.blend(green.opacity(0.07)),
+                panel.blend(green.opacity(0.32)),
+                panel.blend(green.opacity(0.16)),
+            )
+        } else {
+            let green = Hsla::from(rgb(0x15_80_3d));
+            let fill = Hsla::from(rgb(0xec_fd_f3));
+            (
+                green,
+                fill,
+                rgb(0x86_ef_ac).into(),
+                fill.blend(green.opacity(0.02)),
+            )
+        };
         bar.child(div().flex_1()).child(
             div()
                 .id("scan")
@@ -272,8 +286,8 @@ impl Browser {
                 .gap(px(6.0))
                 .rounded(px(4.0))
                 .border_1()
-                .border_color(panel.blend(green.opacity(0.32)))
-                .bg(panel.blend(green.opacity(0.07)))
+                .border_color(border)
+                .bg(fill)
                 .font_family(MONO)
                 .font_weight(FontWeight::BOLD)
                 .text_size(px(12.0))
@@ -448,6 +462,18 @@ impl Browser {
     }
 }
 
+// If even the fixed controls do not fit, keep the Scan button at the right edge.
+fn chip_row() -> gpui::Div {
+    div()
+        .h(px(40.0))
+        .px(px(8.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_end()
+        .gap(px(2.0))
+}
+
 /// Room a chip needs, over-estimated so a borderline one is moved to the overflow
 /// menu rather than clipped. Icon, gaps and padding are fixed; the label and the
 /// count badge vary. CJK glyphs are about twice as wide as Latin at this size.
@@ -501,6 +527,37 @@ fn head_fit(page_width: f32, widths: &[f32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn scan_setup_chip_keeps_the_right_edge_even_if_the_left_controls_overflow(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::{cell::Cell, rc::Rc};
+        let cx = cx.add_empty_window();
+        for width in [100.0, 420.0, 840.0] {
+            let bounds = Rc::new(Cell::new(gpui::Bounds::default()));
+            cx.draw(
+                gpui::point(px(0.), px(0.)),
+                gpui::size(px(width), px(40.)),
+                |_, _| {
+                    let cell = bounds.clone();
+                    chip_row()
+                        .w(px(width))
+                        .child(div().flex_none().w(px(480.)))
+                        .child(div().flex_1())
+                        .child(
+                            gpui::canvas(move |area, _, _| cell.set(area), |_, _, _, _| {})
+                                .flex_none()
+                                .w(px(80.))
+                                .h(px(28.)),
+                        )
+                        .into_any_element()
+                },
+            );
+            assert_eq!(bounds.get().right(), px(width - 8.0));
+            assert_eq!(bounds.get().size.width, px(80.));
+        }
+    }
 
     #[test]
     fn chip_numbers_get_comma_every_three_digits() {

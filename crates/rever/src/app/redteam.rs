@@ -50,6 +50,67 @@ impl TargetSource {
     }
 }
 
+/// The last page stays paired with its tab while setup or a local report is in front.
+pub(super) struct ScanTarget {
+    pub(super) source: TargetSource,
+    pub(super) page: Option<(TabId, String)>,
+    pub(super) ask: Option<String>,
+}
+
+impl ScanTarget {
+    pub(super) fn new(tab: &Tab) -> Self {
+        Self {
+            source: TargetSource::Page,
+            page: TargetSource::Page
+                .page(tab, false)
+                .map(|url| (tab.id, url.to_owned())),
+            ask: None,
+        }
+    }
+
+    pub(super) fn session_tab(&self, tabs: &[Tab]) -> Option<TabId> {
+        let (id, _) = self.page.as_ref()?;
+        tabs.iter()
+            .find(|tab| tab.id == *id && TargetSource::Page.page(tab, false).is_some())
+            .map(|tab| tab.id)
+    }
+
+    pub(super) fn visible_ask(&self, purpose: ScanPurpose) -> Option<&str> {
+        self.ask
+            .as_deref()
+            .filter(|_| purpose == ScanPurpose::ApiScan)
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        tab: &Tab,
+        active: TabId,
+        setup: bool,
+        running: bool,
+        field: &super::Entity<super::TextInput>,
+        cx: &mut App,
+    ) -> bool {
+        // A redirect can finish after the user has already switched to setup.
+        if tab.id != active && self.page.as_ref().is_none_or(|(id, _)| *id != tab.id) {
+            return false;
+        }
+        if TargetSource::Page.page(tab, false).is_some() {
+            self.page = Some((tab.id, tab.url.clone()));
+        } else if tab.id != active {
+            return false;
+        }
+        let Some((_, url)) = &self.page else {
+            return false;
+        };
+        if !setup || !self.source.follows(running) || field.read(cx).text() == url {
+            return false;
+        }
+        self.ask = None;
+        field.update(cx, |input, cx| input.set_text(url.clone(), cx));
+        true
+    }
+}
+
 /// The tools a scan's workers may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
 type ToolAllow = std::sync::Mutex<Option<&'static [&'static str]>>;
 
@@ -191,8 +252,8 @@ impl Browser {
         if url.is_empty() {
             return Err("scan:launch without a url".to_owned());
         }
-        self.target_source = TargetSource::Launch;
-        self.scan_public_ask = None;
+        self.scan_target.source = TargetSource::Launch;
+        self.scan_target.ask = None;
         self.views
             .redteam_target
             .update(cx, |input, cx| input.set_text(url, cx));
@@ -223,50 +284,50 @@ impl Browser {
 
     /// The chip, command palette, Results and external launches share this route.
     pub fn open_scan_tab(&mut self, cx: &mut Context<Self>) {
-        self.scan_view_due = Some(if self.redteam_running {
-            TabKind::Scan
-        } else {
-            TabKind::ScanSetup
-        });
+        self.scan_view_due = Some(TabKind::for_scan(self.redteam_running));
         self.follow_scan_target(cx);
         let _ = self.wake.unbounded_send(());
         cx.notify();
     }
 
     pub(crate) fn follows_page(&self) -> bool {
-        self.target_source.follows(self.redteam_running)
+        self.scan_target.source.follows(self.redteam_running)
     }
 
     pub(super) fn follow_scan_target(&mut self, cx: &mut Context<Self>) {
-        let active = &self.tabs[self.active];
-        if TargetSource::Page.page(active, false).is_some() {
-            self.last_page_url.clone_from(&active.url);
-        } else if self.scan_view_due != Some(TabKind::ScanSetup) {
-            return;
-        }
-        if self.follows_page()
-            && (self.scan_view_due == Some(TabKind::ScanSetup)
-                || self.tabs.iter().any(|tab| tab.kind == TabKind::ScanSetup))
-            && self.last_page_url != self.views.redteam_target.read(cx).text()
-        {
-            self.scan_public_ask = None;
-            self.views.redteam_target.update(cx, |input, cx| {
-                input.set_text(self.last_page_url.clone(), cx)
-            });
+        self.sync_scan_target(self.active, cx);
+    }
+
+    pub(super) fn sync_scan_target(&mut self, index: usize, cx: &mut Context<Self>) {
+        let setup = self.scan_view_due == Some(TabKind::ScanSetup)
+            || self.tabs.iter().any(|tab| tab.kind == TabKind::ScanSetup);
+        if self.scan_target.sync(
+            &self.tabs[index],
+            self.tabs[self.active].id,
+            setup,
+            self.redteam_running,
+            &self.views.redteam_target,
+            cx,
+        ) {
             cx.notify();
         }
     }
 
+    pub(crate) fn visible_scan_ask(&self) -> Option<&str> {
+        self.scan_target.visible_ask(self.redteam_purpose)
+    }
+
     pub(crate) fn scan_target_edited(&mut self, cx: &mut Context<Self>) {
-        self.target_source
+        self.scan_target
+            .source
             .edited(self.views.redteam_target.read(cx).text());
-        self.scan_public_ask = None;
+        self.scan_target.ask = None;
         cx.notify();
     }
 
     pub(super) fn clear_scan_setup(&mut self, cx: &mut Context<Self>) {
-        self.target_source = TargetSource::Page;
-        self.scan_public_ask = None;
+        self.scan_target.source = TargetSource::Page;
+        self.scan_target.ask = None;
         self.redteam_notice = None;
         self.scan_explore = true;
         self.redteam_intensity = "redteam";
@@ -285,7 +346,7 @@ impl Browser {
     pub fn ask_or_start_redteam(&mut self, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
         if !self.redteam_running && asks_first(self.redteam_purpose, self.scan_explore, &target) {
-            self.scan_public_ask = Some(target);
+            self.scan_target.ask = Some(target);
             self.pending_focus = Some(self.scan_ask_focus.clone());
             cx.notify();
             return;
@@ -299,7 +360,7 @@ impl Browser {
     pub fn answer_public_ask(&mut self, yes: bool, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
         // The yes goes into this start only: nothing keeps it for another scan.
-        if let Some(confirmed) = answered(&mut self.scan_public_ask, yes, &target) {
+        if let Some(confirmed) = answered(&mut self.scan_target.ask, yes, &target) {
             self.start_scan(confirmed, cx);
         }
         cx.notify();
@@ -327,7 +388,7 @@ impl Browser {
     /// (`confirmed`), which only this scan gets.
     fn start_scan(&mut self, confirmed: bool, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
-        self.scan_public_ask = None;
+        self.scan_target.ask = None;
         // A finished scan stays on screen (its report); Start replaces it.
         if target.is_empty() || self.agent_busy || self.redteam_running {
             return;
@@ -466,8 +527,7 @@ impl Browser {
         self.ws_probed.clear();
         self.scan_export_notice = None;
         // The user's page, not the scan view of an earlier scan: its storage is copied.
-        self.scan_start_tab =
-            super::front_web_tab(&self.tabs, self.active).map(|index| self.tabs[index].id);
+        self.scan_start_tab = self.scan_target.session_tab(&self.tabs);
         self.scan = Some(scan);
         self.run_scan(cx);
     }

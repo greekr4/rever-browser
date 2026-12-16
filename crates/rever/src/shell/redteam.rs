@@ -173,6 +173,18 @@ impl Browser {
         }
     }
 
+    pub(super) fn fence_badge(&self, theme: &Theme) -> Div {
+        div()
+            .px(px(6.0))
+            .py(px(1.0))
+            .rounded(px(4.0))
+            .text_size(px(10.0))
+            .border_1()
+            .border_color(theme.status_warn)
+            .text_color(theme.status_warn)
+            .child(format!("🛡 {}", self.lang.t("scan.panel.fenced")))
+    }
+
     pub(super) fn scan_setup_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.lang;
         let hover = rgb(CRT_HOVER);
@@ -280,6 +292,7 @@ impl Browser {
                 .child(self.scan_model_picker.clone());
             let risk_row = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
                 .child(
@@ -293,7 +306,8 @@ impl Browser {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(risk_color)
                         .child(lang.t(risk_key)),
-                );
+                )
+                .when(fenced, |row| row.child(self.fence_badge(theme)));
 
             // Two buttons side by side, one per purpose. The labels are names and stay
             // in English in every language.
@@ -439,17 +453,12 @@ impl Browser {
                 .into_any_element()
         });
 
-        // ── Terminal-style activity log, collapsible like the TS popup ─────────
-        // Green-phosphor palette, fixed dark regardless of theme.
-        let lines = scan.map(log_rows).unwrap_or_default();
+        let ask = self.visible_scan_ask();
         let log_open = self.redteam_log_open;
         let log_count = scan.map_or(0, |scan| scan.log.len());
-        // Auto-follow is decided when new lines arrive (see the scan pump in
-        // app.rs), never here: pinning on every repaint would fight the user's
-        // scroll, since the typing caret repaints continuously.
-        let log_section = scan
-            .filter(|scan| !scan.log.is_empty())
-            .map(|_| {
+        let log_body = scan
+            .filter(|_| ask.is_none() && log_open && log_count != 0)
+            .map(|scan| {
                 div()
                     .id("redteam-log")
                     .flex_1()
@@ -477,132 +486,120 @@ impl Browser {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .children(lines)
-            })
-            .map(|body| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .id("redteam-log-toggle")
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(CRT_DIM))
-                            .cursor_pointer()
-                            .hover(move |s| s.opacity(0.8))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.redteam_log_open = !this.redteam_log_open;
-                                cx.notify();
-                            }))
-                            .child(if log_open { "▾" } else { "▸" })
-                            .child(lang.t("scan.panel.log"))
-                            .child(
-                                div()
-                                    .text_color(rgb(CRT_DIM))
-                                    .child(format!("({log_count})")),
-                            ),
-                    )
-                    .when(log_open, |section| section.h(px(220.0)).child(body))
+                    .children(log_rows(scan))
             });
+        let log_section = (ask.is_none() && log_count != 0).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .id("redteam-log-toggle")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(CRT_DIM))
+                        .cursor_pointer()
+                        .hover(move |s| s.opacity(0.8))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.redteam_log_open = !this.redteam_log_open;
+                            cx.notify();
+                        }))
+                        .child(if log_open { "▾" } else { "▸" })
+                        .child(lang.t("scan.panel.log"))
+                        .child(
+                            div()
+                                .text_color(rgb(CRT_DIM))
+                                .child(format!("({log_count})")),
+                        ),
+                )
+                .when_some(log_body, |section, body| section.h(px(220.0)).child(body))
+        });
 
         // A public or lab target off loopback asks once before its API scan, as prompt
         // lines in the log box: y explores, n or Enter keeps the watch only scan.
-        let ask_section: Option<AnyElement> =
-            self.scan_public_ask
-                .as_deref()
-                .filter(|_| api)
-                .map(|asked| {
-                    let host = url::Url::parse(&rever_core::address::normalize_address(asked))
-                        .ok()
-                        .and_then(|url| url.host_str().map(str::to_owned))
-                        .unwrap_or_else(|| asked.to_owned());
-                    let (host_key, explore_key) = ask_keys(asked);
-                    let line = |glyph: &'static str| {
+        let ask_section: Option<AnyElement> = ask.map(|asked| {
+            let host = url::Url::parse(&rever_core::address::normalize_address(asked))
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .unwrap_or_else(|| asked.to_owned());
+            let (host_key, explore_key) = ask_keys(asked);
+            let line = |glyph: &'static str| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().flex_none().text_color(rgb(CRT_DIM)).child(mmss(0)))
+                    .child(div().flex_none().text_color(rgb(CRT_GREEN)).child(glyph))
+            };
+            let key = |id: &'static str, label: &'static str, yes: bool| {
+                div()
+                    .id(id)
+                    .flex_none()
+                    .px(px(5.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb(if yes { CRT_GREEN } else { CRT_EDGE }))
+                    .text_color(rgb(if yes { CRT_GREEN } else { CRT_FG }))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.answer_public_ask(yes, cx)
+                    }))
+                    .child(label)
+            };
+            let caret = div().flex_none().text_color(rgb(CRT_GREEN)).child("█");
+            div()
+                .id("scan-ask")
+                .track_focus(&self.scan_ask_focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.modifiers.modified() {
+                        return;
+                    }
+                    match event.keystroke.key.as_str() {
+                        "y" => this.answer_public_ask(true, cx),
+                        "n" | "enter" => this.answer_public_ask(false, cx),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                }))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(rgb(CRT_PANEL))
+                .text_size(px(11.0))
+                .child(
+                    line("»").child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().flex_none().text_color(rgb(CRT_DIM)).child(mmss(0)))
-                            .child(div().flex_none().text_color(rgb(CRT_GREEN)).child(glyph))
-                    };
-                    let key = |id: &'static str, label: &'static str, yes: bool| {
+                            .text_color(rgb(CRT_FG))
+                            .child(lang.t(host_key).replace("{host}", &host)),
+                    ),
+                )
+                .child(
+                    line("$").items_start().child(
                         div()
-                            .id(id)
-                            .flex_none()
-                            .px(px(5.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(rgb(if yes { CRT_GREEN } else { CRT_EDGE }))
-                            .text_color(rgb(if yes { CRT_GREEN } else { CRT_FG }))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.answer_public_ask(yes, cx)
-                            }))
-                            .child(label)
-                    };
-                    let caret = div()
-                        .flex_none()
-                        .text_color(rgb(CRT_GREEN))
-                        .child("█")
-                        .with_animation(
-                            "scan-ask-cursor",
-                            Animation::new(Duration::from_millis(1060)).repeat(),
-                            |el, delta| el.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
-                        );
-                    div()
-                        .id("scan-ask")
-                        .track_focus(&self.scan_ask_focus)
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if event.keystroke.modifiers.modified() {
-                                return;
-                            }
-                            match event.keystroke.key.as_str() {
-                                "y" => this.answer_public_ask(true, cx),
-                                "n" | "enter" => this.answer_public_ask(false, cx),
-                                _ => return,
-                            }
-                            cx.stop_propagation();
-                        }))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .p(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(rgb(CRT_PANEL))
-                        .text_size(px(11.0))
-                        .child(
-                            line("»").child(
-                                div()
-                                    .text_color(rgb(CRT_FG))
-                                    .child(lang.t(host_key).replace("{host}", &host)),
-                            ),
-                        )
-                        .child(
-                            line("$").items_start().child(
-                                div()
-                                    .flex_1()
-                                    .text_color(rgb(CRT_FG))
-                                    .line_height(relative(1.4))
-                                    .child(lang.t(explore_key)),
-                            ),
-                        )
-                        .child(
-                            line("$")
-                                .child(key("scan-ask-yes", "y", true))
-                                .child(lang.t("scan.ask.yes"))
-                                .child(key("scan-ask-no", "n", false))
-                                .child(lang.t("scan.ask.no"))
-                                .child(caret),
-                        )
-                        .into_any_element()
-                });
+                            .flex_1()
+                            .text_color(rgb(CRT_FG))
+                            .line_height(relative(1.4))
+                            .child(lang.t(explore_key)),
+                    ),
+                )
+                .child(
+                    line("$")
+                        .child(key("scan-ask-yes", "y", true))
+                        .child(lang.t("scan.ask.yes"))
+                        .child(key("scan-ask-no", "n", false))
+                        .child(lang.t("scan.ask.no"))
+                        .child(caret),
+                )
+                .into_any_element()
+        });
         // The question stands where the log would.
         let log_section = if ask_section.is_some() {
             ask_section
@@ -612,13 +609,21 @@ impl Browser {
 
         // The banner types in once when setup is shown.
         let total = BANNER_R.len() + BANNER_RT.len();
-        let banner_el: AnyElement = banner(total, api)
-            .with_animation(
-                "redteam-banner",
-                Animation::new(Duration::from_millis(1600)),
-                move |_, delta| banner(((delta * total as f32).ceil() as usize).max(1), api),
-            )
-            .into_any_element();
+        let duration = Duration::from_millis(1600);
+        let banner_el = if self
+            .scan_banner_started
+            .is_some_and(|at| at.elapsed() < duration)
+        {
+            banner(total, api)
+                .with_animation(
+                    "redteam-banner",
+                    Animation::new(duration),
+                    move |_, delta| banner(((delta * total as f32).ceil() as usize).max(1), api),
+                )
+                .into_any_element()
+        } else {
+            banner(total, api).into_any_element()
+        };
 
         // Fenced run with nothing found: say plainly that 0 is "fenced off", not clean.
         let red_team_scan = scan.is_some_and(|scan| scan.purpose() == ScanPurpose::RedTeam);
@@ -770,7 +775,7 @@ fn line_tag(agent: Option<u32>, tab: Option<&str>) -> (String, u32) {
 }
 
 /// The scan log as terminal lines: every line but the newest whole, then the newest
-/// typing in at the `$` prompt with a blinking caret.
+/// typing in at the `$` prompt with a steady caret.
 pub(super) fn log_rows(scan: &crate::scan::ScanRun) -> Vec<AnyElement> {
     let mut lines: Vec<AnyElement> = Vec::new();
     let n = scan.log.len();
@@ -832,17 +837,8 @@ pub(super) fn log_rows(scan: &crate::scan::ScanRun) -> Vec<AnyElement> {
     // char by char (~0.3s, the one-shot reveal the banner uses, keyed by
     // its index so it plays once). When the next line arrives this one
     // joins the history above and the new line types at the prompt, like
-    // pressing enter in a terminal. A block caret blinks at the typing
-    // end; with no lines yet the prompt just blinks on its own.
-    let caret = div()
-        .flex_none()
-        .text_color(rgb(CRT_GREEN))
-        .child("█")
-        .with_animation(
-            "redteam-cursor",
-            Animation::new(Duration::from_millis(1060)).repeat(),
-            |el, delta| el.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
-        );
+    // pressing enter in a terminal. The block caret stays steady.
+    let caret = div().flex_none().text_color(rgb(CRT_GREEN)).child("█");
     let mut prompt = div()
         .flex()
         .items_center()

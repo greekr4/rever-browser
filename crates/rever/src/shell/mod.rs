@@ -295,19 +295,9 @@ impl Render for Browser {
             TabKind::Web => self.page(&theme, cx),
             TabKind::Client => self.client_page(&theme),
             TabKind::ScanSetup => self.scan_setup_page(&theme, cx),
-            TabKind::Scan => self.scan_page(cx),
+            TabKind::Scan => self.scan_page(&theme, cx),
         };
         let panel = shown_panel.map(|panel| self.panel(panel, &theme, cx).into_any_element());
-        let chip_bar = self.chip_bar(&theme, cx).into_any_element();
-        let page_box = panel_column(
-            page,
-            panel,
-            chip_bar,
-            panel_height,
-            panel_sliding,
-            self.panel_docked,
-            (self.tabs[self.active].kind == TabKind::Scan).then(|| self.watch_areas.clone()),
-        );
         // The chat panel takes what the user gave it, as far as the window allows.
         let window_width: f32 = window.viewport_size().width.into();
         // A sidebar takes its width from what the page and the chat share.
@@ -336,6 +326,18 @@ impl Render for Browser {
             }
         };
         self.chat_drawn = chat_width;
+        let chip_bar = self
+            .chip_bar(&theme, app_dark, window_width - chat_width, cx)
+            .into_any_element();
+        let page_box = panel_column(
+            page,
+            panel,
+            chip_bar,
+            panel_height,
+            panel_sliding,
+            self.panel_docked,
+            (self.tabs[self.active].kind == TabKind::Scan).then(|| self.watch_areas.clone()),
+        );
         // While it slides shut or open the panel keeps its open width and is clipped, so
         // its text does not rewrap at every frame; it moves like a drawer.
         let panel_width = match sliding_from {
