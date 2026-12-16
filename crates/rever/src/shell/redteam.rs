@@ -379,7 +379,13 @@ impl Browser {
                             .text_color(rgb(CRT_DIM))
                             .child(lang.t("scan.panel.target")),
                     )
-                    .child(div().flex_1().child(self.views.redteam_target.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(self.views.redteam_target.clone()),
+                    )
                     .child(
                         div()
                             .text_color(rgb(CRT_DIM))

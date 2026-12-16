@@ -1526,6 +1526,7 @@ pub(crate) struct Browser {
     pub panel_drag: Option<(f32, f32)>,
     /// The Red Team scan dialog (a movable popup) is open.
     pub redteam_open: bool,
+    target_source: redteam::TargetSource,
     /// Chosen scan intensity: "readonly" | "probe" | "redteam".
     pub redteam_intensity: &'static str,
     /// Max same-site pages the scan opens.
@@ -2349,6 +2350,29 @@ impl Browser {
                 });
                 settle(900).await;
                 report_shot(&dir, "redteam-crt.png");
+                // A report address long enough to reach the pages field at both widths.
+                let width = this.update(cx, |this, cx| {
+                    this.views.redteam_target.update(cx, |input, cx| {
+                        input.set_text("file:///Users/example/Downloads/apiscan-127.0.0.1-2026-12-16-113000.html", cx)
+                    });
+                    this.target_source = redteam::TargetSource::Typed;
+                    this.redteam_w
+                }).unwrap();
+                for (name, purpose) in [
+                    ("api", crate::scan::ScanPurpose::ApiScan),
+                    ("redteam", crate::scan::ScanPurpose::RedTeam),
+                ] {
+                    for (suffix, w) in [("default", width), ("narrow", 360.0)] {
+                        let _ = this.update(cx, |this, cx| {
+                            this.set_scan_purpose(purpose, cx);
+                            this.redteam_w = w;
+                            cx.notify();
+                        });
+                        settle(500).await;
+                        report_shot(&dir, &format!("scan-target-{name}-{suffix}.png"));
+                    }
+                }
+                let _ = this.update(cx, |this, _| this.redteam_w = width);
                 // The HTML report: a scan over the seeded API traffic ends, and the
                 // end opens the report window and the HTML report tab by itself. Then
                 // the buttons in the dialog and the window, and the tab. Run with HOME
@@ -2943,6 +2967,7 @@ impl Browser {
             panel_docked,
             panel_drag: None,
             redteam_open: false,
+            target_source: redteam::TargetSource::Page,
             // The panel always runs the full scan; there is no mode picker.
             redteam_intensity: "redteam",
             redteam_pages: crate::scan::default_pages(crate::scan::ScanPurpose::default()),
@@ -3454,6 +3479,9 @@ impl Browser {
                         history.push(entry);
                         cx.notify();
                     });
+                    if tab.id == active {
+                        self.follow_scan_target(cx);
+                    }
                 }
                 EngineEvent::Memory(report) => {
                     self.page_memory = report;
@@ -3707,6 +3735,7 @@ impl Browser {
         } else {
             // An address typed on the Client tab turns that tab into the page.
             self.tabs[self.active].become_page(&url);
+            self.follow_scan_target(cx);
             self.wake_tab(self.active);
             // The page was not drawn under the Client tab: its area is measured again.
             self.page_bounds.set(Bounds::default());
@@ -3818,6 +3847,7 @@ impl Browser {
             }
         }
         self.active = index;
+        self.follow_scan_target(cx);
         // The preedit drawn over the tab being left belongs to that page.
         self.preedit.hide();
         // The tab's space becomes the one shown, and remembers this tab.
@@ -4403,9 +4433,10 @@ impl Browser {
     }
 
     /// The panels take language and theme when they are made, so a change makes them
-    /// again; what was typed in the address bar and the composer is carried over.
+    /// again. Keep the address bar, scan target and composer text.
     fn rebuild_views(&mut self, cx: &mut Context<Self>) {
         let address = self.views.address.read(cx).text().to_owned();
+        let target = self.views.redteam_target.read(cx).text().to_owned();
         let draft = self.views.composer.read(cx).text().to_owned();
         self.views = Views::new(
             &self.stores,
@@ -4418,6 +4449,9 @@ impl Browser {
         self.views
             .address
             .update(cx, |input, cx| input.set_text(address, cx));
+        self.views
+            .redteam_target
+            .update(cx, |input, cx| input.set_text(target, cx));
         self.views
             .composer
             .update(cx, |input, cx| input.set_text(draft, cx));
@@ -5134,6 +5168,95 @@ mod tests {
 
     fn web_tab(id: u32, url: &str) -> Tab {
         Tab::new(TabId(id), SpaceId(1), url.to_owned(), "".into())
+    }
+
+    #[test]
+    fn scan_target_follows_switches_and_navigation_until_edited() {
+        let mut source = redteam::TargetSource::Page;
+        let a = web_tab(1, "http://localhost:3000/");
+        let mut b = web_tab(2, "https://b.test/");
+        assert_eq!(source.page(&a, false), Some("http://localhost:3000/"));
+        assert_eq!(source.page(&b, false), Some("https://b.test/"));
+        b.url.push_str("next");
+        assert_eq!(source.page(&b, false), Some("https://b.test/next"));
+        // Even an edit that restores the original address pins the field.
+        source.edited(&b.url);
+        assert_eq!(source.page(&a, false), None);
+        source.edited("");
+        assert_eq!(source.page(&a, false), Some(a.url.as_str()));
+    }
+
+    #[test]
+    fn scan_target_follows_the_neighbour_and_a_popup_as_its_url_changes() {
+        let source = redteam::TargetSource::Page;
+        let tabs = [web_tab(1, "https://a.test/"), web_tab(2, "https://b.test/")];
+        let next =
+            space_rules::neighbour_after_close(&tabs.each_ref().map(|t| t.space), 0).unwrap();
+        assert_eq!(source.page(&tabs[next], false), Some("https://b.test/"));
+
+        let (space, shown) = popup_place(Some(tabs[next].space), SpaceId(2));
+        assert!(shown);
+        let mut popup = Tab::new(TabId(3), space, String::new(), "".into());
+        assert_eq!(source.page(&popup, false), None);
+        // An initial load, a redirect, replaceState, back and forward reuse the same tab.
+        for url in [
+            "https://a.test/",
+            "https://b.test/",
+            "https://b.test/new",
+            "https://a.test/",
+            "https://b.test/new",
+        ] {
+            popup.url = url.to_owned();
+            assert_eq!(source.page(&popup, false), Some(url));
+        }
+    }
+
+    #[test]
+    fn scan_target_catches_up_at_scan_end_only_when_following() {
+        let mut tab = web_tab(1, "https://a.test/");
+        let mut typed = redteam::TargetSource::Page;
+        typed.edited("manual");
+        let page = redteam::TargetSource::Page;
+        assert_eq!(page.page(&tab, false), Some("https://a.test/"));
+        tab.url = "https://b.test/".to_owned();
+        assert_eq!(page.page(&tab, true), None);
+        assert_eq!(page.page(&tab, false), Some("https://b.test/"));
+        assert_eq!(typed.page(&tab, false), None);
+        assert_eq!(redteam::TargetSource::Launch.page(&tab, false), None);
+    }
+
+    #[test]
+    fn scan_target_keeps_the_site_when_the_finished_scan_opens_its_report() {
+        let source = redteam::TargetSource::Page;
+        let site = web_tab(1, "http://127.0.0.1:3000/");
+        let report = web_tab(2, "file:///Users/example/Downloads/apiscan-127.0.0.1.html");
+        let target = source.page(&site, false).unwrap();
+        assert_eq!(source.page(&report, false).unwrap_or(target), site.url);
+    }
+
+    #[test]
+    fn scan_target_ignores_non_pages_and_running_or_external_scans() {
+        let source = redteam::TargetSource::Page;
+        for tab in [
+            Tab::scan(TabId(1), SpaceId(1), "API Scan"),
+            Tab::client(TabId(2), SpaceId(1)),
+            web_tab(3, ""),
+            web_tab(4, "about:blank"),
+            web_tab(5, "rever://settings"),
+            web_tab(6, "file:///tmp/report.html"),
+            Tab {
+                space: SCAN_SPACE,
+                ..web_tab(7, "https://worker.test/")
+            },
+        ] {
+            assert_eq!(source.page(&tab, false), None);
+        }
+        let tab = web_tab(8, "https://a.test/");
+        assert_eq!(source.page(&tab, false), Some(tab.url.as_str()));
+        assert_eq!(source.page(&tab, true), None);
+        let mut launch = redteam::TargetSource::Launch;
+        launch.edited("");
+        assert_eq!(launch.page(&tab, false), None);
     }
 
     /// A page tab, the Client tab, a page tab: the first page tab was used last.

@@ -17,7 +17,35 @@ use crate::engine::TabId;
 use crate::scan::ScanPurpose;
 
 use super::chat::model_names;
-use super::{Browser, data_dir, now_ms, tool_registry};
+use super::{Browser, SCAN_SPACE, Tab, TabKind, data_dir, is_web_url, now_ms, tool_registry};
+
+#[derive(Clone, Copy)]
+pub(super) enum TargetSource {
+    Page,
+    Typed,
+    Launch,
+}
+
+impl TargetSource {
+    pub(super) fn edited(&mut self, text: &str) {
+        if !matches!(self, Self::Launch) {
+            *self = if text.is_empty() {
+                Self::Page
+            } else {
+                Self::Typed
+            };
+        }
+    }
+
+    pub(super) fn page(self, tab: &Tab, running: bool) -> Option<&str> {
+        (matches!(self, Self::Page)
+            && !running
+            && tab.kind == TabKind::Web
+            && tab.space != SCAN_SPACE
+            && is_web_url(&tab.url))
+        .then_some(tab.url.as_str())
+    }
+}
 
 /// The tools a scan's workers may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
 type ToolAllow = std::sync::Mutex<Option<&'static [&'static str]>>;
@@ -163,6 +191,8 @@ impl Browser {
         if self.redteam_pos == (0.0, 0.0) {
             self.redteam_pos = (120.0, 90.0);
         }
+        self.target_source = TargetSource::Launch;
+        self.scan_public_ask = None;
         self.views
             .redteam_target
             .update(cx, |input, cx| input.set_text(url, cx));
@@ -193,14 +223,37 @@ impl Browser {
 
     /// Open the Red Team dialog, prefilling the target with the active page url.
     pub fn open_redteam(&mut self, cx: &mut Context<Self>) {
-        let url = self.tabs[self.active].url.clone();
-        self.views
-            .redteam_target
-            .update(cx, |input, cx| input.set_text(url, cx));
+        if !self.redteam_open && !self.redteam_running {
+            self.target_source = TargetSource::Page;
+            self.scan_public_ask = None;
+        }
         if self.redteam_pos == (0.0, 0.0) {
             self.redteam_pos = (120.0, 90.0);
         }
         self.redteam_open = true;
+        self.follow_scan_target(cx);
+        cx.notify();
+    }
+
+    pub(super) fn follow_scan_target(&mut self, cx: &mut Context<Self>) {
+        if self.redteam_open
+            && let Some(url) = self
+                .target_source
+                .page(&self.tabs[self.active], self.redteam_running)
+            && url != self.views.redteam_target.read(cx).text()
+        {
+            self.scan_public_ask = None;
+            self.views
+                .redteam_target
+                .update(cx, |input, cx| input.set_text(url.to_owned(), cx));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn scan_target_edited(&mut self, cx: &mut Context<Self>) {
+        self.target_source
+            .edited(self.views.redteam_target.read(cx).text());
+        self.scan_public_ask = None;
         cx.notify();
     }
 
@@ -1016,6 +1069,7 @@ impl Browser {
         // scan is back in place (open_report_window reads self.scan).
         let finished = was_running && !scan.running();
         if finished {
+            self.follow_scan_target(cx);
             if scan.purpose() == ScanPurpose::ApiScan {
                 self.discoveries
                     .prune(u64::MAX, |image| cx.drop_image(image, None));
