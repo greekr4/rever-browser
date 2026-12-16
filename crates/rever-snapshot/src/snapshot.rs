@@ -1077,6 +1077,8 @@ pub struct SnapshotOptions {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct RefPoint {
+    /// Measuring the target requested a scroll, so the previous frame is stale.
+    pub scrolled: bool,
     pub x: f64,
     pub y: f64,
     pub left: f64,
@@ -1384,6 +1386,7 @@ impl Snapshotter {
             let origin: RefPoint = script_result(
                 run_action(browser, &chain[..depth], frame, "frameOrigin", Value::Null).await?,
             )?;
+            point.scrolled |= origin.scrolled;
             point.x += origin.x;
             point.y += origin.y;
             point.left += origin.x;
@@ -3298,6 +3301,7 @@ mod tests {
         assert_eq!(run["scrolledInFrame"], json!(false));
         // A box below the fold is scrolled to before it is measured.
         assert_eq!(run["scrolledOffscreen"], json!(true));
+        assert_eq!(reply("offscreenPoint")["ok"]["scrolled"], json!(true));
         assert_eq!(reply("focus"), json!({ "ok": true }));
         assert_eq!(run["focused"], json!("INPUT"));
         assert_eq!(reply("setValue"), json!({ "ok": true }));

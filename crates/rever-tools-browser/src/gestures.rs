@@ -134,11 +134,15 @@ async fn mark(
     {
         return;
     }
+    let measured_at = std::time::Instant::now();
     if let Ok(point) = snapshotter.point_for_ref(tab.browser.as_ref(), r).await {
         ctx.state::<ActionMarks>().push(ActionMark {
             tab: tab.index,
             kind,
             point,
+            at_ms: now_ms(),
+            measured_at,
+            scroll_delta_y: 0.,
             // A field's name cannot tell us whether its value is safe to show.
             label: if kind == MarkKind::Type {
                 crate::action_marks::TYPE_MASK.to_owned()

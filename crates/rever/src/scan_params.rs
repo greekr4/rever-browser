@@ -1664,7 +1664,7 @@ mod tests {
             .lock()
             .unwrap()
             .observe(&live.list(&Default::default()), 100);
-        scan.note_endpoints(arrivals.iter().map(|a| a.key.as_str()));
+        scan.note_endpoints(&arrivals);
         // Read the open file without preparing a report or closing the log.
         let file = std::fs::read_dir(dir.path())
             .unwrap()

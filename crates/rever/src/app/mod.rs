@@ -88,6 +88,7 @@ use space::{SCAN_SPACE, Space, SpaceId};
 
 mod agent;
 mod chat;
+pub(crate) mod discoveries;
 mod redteam;
 mod space;
 mod tools;
@@ -741,6 +742,8 @@ pub(crate) struct Tab {
     pub url: String,
     /// The latest page frame.
     pub frame: Option<PageFrame>,
+    // The watched agent can change before its first frame has arrived.
+    frame_source: Option<TabId>,
     /// The page's icon, in the same layout.
     pub favicon: Option<Arc<RenderImage>>,
     /// When the tab was last shown or driven by a tool.
@@ -761,6 +764,7 @@ impl Tab {
             title,
             url,
             frame: None,
+            frame_source: None,
             favicon: None,
             used: Instant::now(),
             asleep: false,
@@ -1431,6 +1435,12 @@ fn ui_shot_intruder_rows() -> Vec<crate::shell::intruder::IntruderRow> {
     ]
 }
 
+fn new_scan_feed() -> gpui::ListState {
+    // After a resize or filter reset the rows above the viewport have zero
+    // measured height. Keep one picture row ahead of the wheel.
+    gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(140.))
+}
+
 pub(crate) struct Browser {
     pub engine: Engine,
     pub tabs: Vec<Tab>,
@@ -1550,6 +1560,9 @@ pub(crate) struct Browser {
     /// The scan view's activity log: its scroll, whether it follows the newest line,
     /// its share of the centre's height, whether it takes the whole centre, and the
     /// agent it shows alone.
+    pub scan_feed: gpui::ListState,
+    pub feed_start: Cell<(usize, Option<u32>)>,
+    pub discoveries: discoveries::Discoveries,
     pub scan_activity_scroll: gpui::UniformListScrollHandle,
     pub scan_activity_stick: bool,
     pub scan_log_share: f32,
@@ -2476,6 +2489,8 @@ impl Browser {
                     (620, "arrival", Some("clicking")),
                     (2800, "idle", None),
                     (1200, "type", Some("typing")),
+                    (2800, "paste", None),
+                    (2800, "cards", None),
                 ] {
                     let _ = this.update(cx, |this, cx| {
                         let now = Instant::now();
@@ -2488,18 +2503,56 @@ impl Browser {
                             tab,
                             kind: MarkKind::Click,
                             point: RefPoint {
+                                scrolled: false,
                                 x: 302., y: 229., left: 236., top: 210., width: 132., height: 38.,
                             },
                             label: "Load more".into(),
+                            at_ms: 1000,
+                            measured_at: std::time::Instant::now(),
+                            scroll_delta_y: 0.,
                         };
                         let field = ActionMark {
                             tab,
                             kind: MarkKind::Type,
                             point: RefPoint {
+                                scrolled: false,
                                 x: 200., y: 126., left: 32., top: 108., width: 336., height: 36.,
                             },
                             label: String::new(),
+                            at_ms: 2000,
+                            measured_at: std::time::Instant::now(),
+                            scroll_delta_y: 0.,
                         };
+                        if name == "paste" {
+                            use crate::scan::ActivityTag;
+                            this.scan_feed.reset(0);
+                            this.feed_start.set((0, None));
+                            this.remember_gesture(&button, cx);
+                            let tab_id = this.scan_agent_tab(tab).and_then(|id| this.engine.webview_u64(id));
+                            let log = &mut this.scan.as_mut().unwrap().activity;
+                            *log = Default::default();
+                            log.push(5, ActivityTag::Tool, Some(1), r#"Click button "Load more""#);
+                            for (at, method, path, query, start, status, body) in [
+                                (5, "GET", "/api/products", "?page=2&limit=12", 1050, 200, r#"{"items":[],"total":48,"next":3}"#),
+                                (9, "POST", "/api/search", "", 5500, 201, r#"{"results":[],"count":0}"#),
+                            ] {
+                                let row = traffic::StoredRequest {
+                                    url: format!("https://shop.test{path}{query}"),
+                                    started_at: start, tab_id, status: Some(status),
+                                    response_body: Some(body.into()), ..Default::default()
+                                };
+                                log.push(at, ActivityTag::Api, None, &format!("{method} {path}"));
+                                this.discoveries.add(log.total, &format!("{method} https://shop.test{path}"), &row, Some(1));
+                            }
+                            log.push(10, ActivityTag::Tool, Some(1), "Scroll down");
+                            this.scan_feed.set_follow_mode(gpui::FollowMode::Tail);
+                        }
+                        if matches!(name, "paste" | "cards") {
+                            let age = if name == "paste" { 40 } else { 1000 };
+                            if let Some(row) = this.discoveries.cards.get_mut(&2) {
+                                row.created = now - Duration::from_millis(age);
+                            }
+                        }
                         let (start, end) = if name == "type" { (button, field) } else { (field, button) };
                         let at = now - Duration::from_millis(ms);
                         let marks = &mut this.scan_marks;
@@ -2933,13 +2986,16 @@ impl Browser {
             redteam_report_win: None,
             scan_view_due: false,
             scan_view_agent: None,
+            scan_feed: new_scan_feed(),
+            feed_start: Cell::new((0, None)),
+            discoveries: Default::default(),
             scan_activity_scroll: gpui::UniformListScrollHandle::new(),
             scan_activity_stick: true,
             scan_log_share: crate::shell::SCAN_LOG_SHARE,
             scan_log_full: false,
             scan_log_agent: None,
             scan_marks: Vec::new(),
-            watch_areas: Rc::default(),
+            watch_areas: crate::shell::WatchAreas::for_window(window),
             chat_fold: ChatFold::Untouched,
             scan_agents: Vec::new(),
             scan_thumbs: Vec::new(),
@@ -3118,6 +3174,7 @@ impl Browser {
         {
             self.scan_thumbs.retain(|(id, _)| *id != before);
             self.scan_thumbs.push((before, frame));
+            self.discoveries.published(&self.engine, before);
         }
         self.update_painting();
         self.capture(window);
@@ -3321,12 +3378,23 @@ impl Browser {
         // A turn or scan that ends in this pump still needs its last redraw.
         let was_busy = self.agent_busy || self.scan.is_some();
         let mut any_event = false;
+        let track_frames =
+            !self.scan_slot_ids.is_empty() && self.tabs.iter().any(|tab| tab.kind == TabKind::Scan);
         for event in self.engine.pump() {
             any_event = true;
             if let EngineEvent::LoadStarted(id) | EngineEvent::Url(id, _) = &event
                 && let Some((&slot, _)) = self.scan_slot_ids.iter().find(|(_, tab)| *tab == id)
             {
+                self.discoveries.frames.remove(&id.0);
                 rever_tools_browser::action_marks::page_changed(&self.tool_context, slot);
+            }
+            if track_frames
+                && let EngineEvent::FrameReady(id) = &event
+                && self.scan_slot_ids.values().any(|tab| tab == id)
+            {
+                self.discoveries
+                    .frames
+                    .insert(id.0, discoveries::EvidenceFrame::Ready);
             }
             match event {
                 EngineEvent::LoadStarted(_) => {}
@@ -3483,7 +3551,11 @@ impl Browser {
             take,
             &mut self.scan_thumbs,
             &mut self.scan_thumbs_wanted,
-            |tab| Self::thumb_of(engine, tab),
+            |tab| {
+                let frame = Self::thumb_of(engine, tab)?;
+                self.discoveries.published(engine, tab);
+                Some(frame)
+            },
             |tab| engine.painting(tab),
         );
         self.wake_for_thumbs(cx);
@@ -3622,6 +3694,9 @@ impl Browser {
     }
 
     fn show_frame(&mut self, frame: PageFrame, window: &mut Window) {
+        let source = self.shown_page();
+        self.discoveries.published(&self.engine, source);
+        self.tabs[self.active].frame_source = Some(source);
         if let Some(old) = self.tabs[self.active].frame.replace(frame) {
             old.release(window);
         }
@@ -3896,8 +3971,15 @@ impl Browser {
         drop_thumbs(&mut self.scan_thumbs, |id| id == tab.id);
         // Closing the Scan tab leaves its view: a panel it folded opens again now, not
         // when the scan has written its report.
-        if tab.kind == TabKind::Scan && self.chat_fold.leave(self.chat_collapsed, false) {
-            self.set_chat_folded(false);
+        if tab.kind == TabKind::Scan {
+            self.discoveries.clear(|image| {
+                let _ = window.drop_image(image);
+            });
+            self.scan_feed.reset(0);
+            self.feed_start.set((0, None));
+            if self.chat_fold.leave(self.chat_collapsed, false) {
+                self.set_chat_folded(false);
+            }
         }
         // The scan stops and writes what it found; the wake brings its pump.
         if stop_scan_with(&tab, self.scan.as_mut()) {
@@ -5089,6 +5171,64 @@ mod tests {
     };
 
     const LONG: Duration = Duration::from_secs(3600);
+
+    #[gpui::test]
+    fn mixed_feed_scrolls_to_first_row_and_follows_new_picture_after_resize_and_filter(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{ScrollDelta, ScrollEvent, div, list, point, prelude::*, px, size};
+        struct Feed(gpui::ListState);
+        impl Render for Feed {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |i, _, _| {
+                    div()
+                        .h(px(if i % 6 == 0 { 137. } else { 17. }))
+                        .w_full()
+                        .into_any_element()
+                })
+                .size_full()
+            }
+        }
+        let cx = cx.add_empty_window();
+        let state = new_scan_feed();
+        let view = cx.update(|_, cx| cx.new(|_| Feed(state.clone())));
+        let draw = |cx: &mut gpui::VisualTestContext, width| {
+            cx.draw(point(px(0.), px(0.)), size(px(width), px(200.)), |_, _| {
+                view.clone().into_any_element()
+            });
+        };
+        state.reset(180);
+        state.set_follow_mode(gpui::FollowMode::Tail);
+        draw(cx, 720.);
+        for count in [180, 90] {
+            if count == 90 {
+                // Switching the agent filter resets the list at the same width.
+                state.reset(count);
+                state.set_follow_mode(gpui::FollowMode::Tail);
+            }
+            draw(cx, 480.);
+            assert!(state.logical_scroll_top().item_ix > 0);
+            for delta in [110., -110.] {
+                for _ in 0..count / 2 {
+                    cx.simulate_event(ScrollEvent {
+                        position: point(px(50.), px(100.)),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                        ..Default::default()
+                    });
+                    draw(cx, 480.);
+                }
+                if delta > 0. {
+                    assert_eq!(state.logical_scroll_top().item_ix, 0);
+                    assert_eq!(state.bounds_for_item(0).unwrap().top(), px(0.));
+                }
+            }
+            state.splice(count..count, 1);
+            draw(cx, 480.);
+            let picture = state.bounds_for_item(count).unwrap();
+            assert_eq!(picture.size.height, px(137.));
+            assert_eq!(picture.bottom(), px(200.));
+        }
+    }
 
     fn web_tab(id: u32, url: &str) -> Tab {
         Tab::new(TabId(id), SpaceId(1), url.to_owned(), "".into())

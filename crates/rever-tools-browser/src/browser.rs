@@ -191,6 +191,9 @@ fn marked_tree(ctx: &ToolContext, tab: Option<usize>, snap: &SnapshotResult) -> 
                 ..Default::default()
             },
             label: String::new(),
+            at_ms: 0,
+            measured_at: std::time::Instant::now(),
+            scroll_delta_y: snap.scroll_delta_y,
         });
     }
     let snapshotter = snapshotter_for(ctx, Some(tab));
@@ -1930,6 +1933,7 @@ mod tests {
                 .unwrap();
             let marks = ctx.state::<ActionMarks>().take();
             assert!(!format!("{marks:?}").contains("blue plum"));
+            assert!(marks[0].at_ms > 0);
             assert_eq!(marks[0].label, "••••••••", "{name}");
             assert_eq!(marks[0].caption(), "Type ••••••••", "{name}");
         }

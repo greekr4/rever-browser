@@ -685,6 +685,7 @@ function (command, arg) {
     const inPage = { top: r.top + off.y, left: r.left + off.x, bottom: r.bottom + off.y, right: r.right + off.x }
     if (outside(r, viewOf(el)) || outside(inPage, window)) {
       el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' })
+      return true
     }
   }
 
@@ -696,12 +697,13 @@ function (command, arg) {
       if (!frame || !frame.isConnected) {
         return { error: 'the frame is no longer on the page — call browser_snapshot again' }
       }
-      scrollIntoViewIfNeeded(frame)
+      const scrolled = scrollIntoViewIfNeeded(frame)
       const r = frame.getBoundingClientRect()
       const s = styleOf(frame)
       const off = frameOffset(frame)
       return {
         ok: {
+          scrolled,
           x: r.left + num(s.borderLeftWidth) + num(s.paddingLeft) + off.x,
           y: r.top + num(s.borderTopWidth) + num(s.paddingTop) + off.y
         }
@@ -724,11 +726,12 @@ function (command, arg) {
 
     switch (a.action) {
       case 'point': {
-        scrollIntoViewIfNeeded(el)
+        const scrolled = scrollIntoViewIfNeeded(el)
         const r = el.getBoundingClientRect()
         const off = frameOffset(el)
         return {
           ok: {
+            scrolled,
             x: r.left + r.width / 2 + off.x, y: r.top + r.height / 2 + off.y,
             left: r.left + off.x, top: r.top + off.y, width: r.width, height: r.height
           }

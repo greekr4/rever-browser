@@ -281,7 +281,7 @@ out.point = act({ ref: 'r1' }, 'point')
 out.scrolledVisible = buy.scrolled === true
 out.framePoint = act({ ref: 'r2' }, 'point')
 out.scrolledInFrame = payNow.scrolled === true
-act({ ref: 'r6' }, 'point')
+out.offscreenPoint = act({ ref: 'r6' }, 'point')
 out.scrolledOffscreen = farBelow.scrolled === true
 out.focus = act({ ref: 'r3' }, 'focus')
 out.focused = doc.activeElement && doc.activeElement.tagName
