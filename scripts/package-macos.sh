@@ -72,6 +72,21 @@ otool -L "$binary" | awk 'NR > 1 { print $1 }' | grep -v -e '^/System/' -e '^/us
     fi
   done
 
+# The old SDK on the build machine makes macOS draw the old, small window buttons.
+if vtool=$(xcrun --find vtool 2>/dev/null); then
+  minos=$("$vtool" -show-build "$binary" | awk '
+    $1 == "minos" { minos = $2 }
+    $1 == "sdk" {
+      split($2, sdk, ".")
+      if (sdk[1] < 26 || (sdk[1] == 26 && sdk[2] < 2)) print minos
+    }')
+  if [ -n "$minos" ]; then
+    "$vtool" -set-build-version macos "$minos" 26.2 -replace -output "$binary" "$binary"
+  fi
+else
+  echo "package-macos: vtool not found, skipping SDK stamp" >&2
+fi
+
 # Changing the load paths broke the signatures; Apple Silicon runs nothing unsigned.
 # The hardened runtime (--options runtime) blocks JIT, so the JS engine needs the
 # entitlements; sign before the dmg is built so it carries the signed app.
