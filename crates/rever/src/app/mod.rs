@@ -2426,31 +2426,60 @@ impl Browser {
                 });
                 settle(1500).await;
                 report_shot(&dir, "scan-thumbs-return.png");
-                // The same gesture at three ages on the first still page.
-                for (ms, name) in [(110, "travel"), (550, "arrival"), (2000, "idle")] {
+                // Real controls on the watched page, at known CSS coordinates. Keep
+                // the earlier thumbnail samples on their original A1..A5 pages.
+                use rever_tools_browser::action_marks::{ActionMark, MarkKind, RefPoint};
+                let _ = this.update(cx, |this, _| {
+                    let page = "data:text/html,<!doctype html><style>
+                        body{margin:32px;background:rgb(246,247,249);color:rgb(31,41,55);font:14px sans-serif}
+                        input,button{position:absolute;box-sizing:border-box;border-radius:6px;font:14px sans-serif}
+                        input{left:32px;top:108px;width:336px;height:36px;padding:10px;border:1px solid silver}
+                        button{left:236px;top:210px;width:132px;height:38px;border:0;color:white;background:rgb(59,130,246)}
+                        p{position:absolute;top:207px;color:slategray}
+                        </style><title>Catalog</title><h2>Product catalog</h2>
+                        <input placeholder='Search products'><p>Showing 12 of 48</p><button>Load more</button>";
+                    this.engine.load(this.scan_view_tab().unwrap(), Url::parse(page).unwrap());
+                });
+                settle(1500).await;
+                for (ms, name, action) in [
+                    (100, "travel", Some("clicking")),
+                    (620, "arrival", Some("clicking")),
+                    (2800, "idle", None),
+                    (1200, "type", Some("typing")),
+                ] {
                     let _ = this.update(cx, |this, cx| {
-                        use rever_tools_browser::action_marks::{ActionMark, MarkKind, RefPoint};
-                        let Some(agent) = this.scan_agents.first() else {
-                            return;
-                        };
-                        let tap = |x, y| ActionMark {
-                            tab: agent.tab,
+                        let now = Instant::now();
+                        let scan = this.scan.as_mut().unwrap();
+                        scan.ui_shot_cursor(now, action);
+                        this.redteam_running = scan.running();
+                        this.refresh_scan_agents();
+                        let tab = this.scan_agents[0].tab;
+                        let button = ActionMark {
+                            tab,
                             kind: MarkKind::Click,
                             point: RefPoint {
-                                x, y, left: x - 44.0, top: y - 12.0,
-                                width: 88.0, height: 24.0,
+                                x: 302., y: 229., left: 236., top: 210., width: 132., height: 38.,
                             },
                             label: "Load more".into(),
                         };
-                        let at = Instant::now() - Duration::from_millis(ms);
-                        this.scan_marks.clear();
+                        let field = ActionMark {
+                            tab,
+                            kind: MarkKind::Type,
+                            point: RefPoint {
+                                x: 200., y: 126., left: 32., top: 108., width: 336., height: 36.,
+                            },
+                            label: String::new(),
+                        };
+                        let (start, end) = if name == "type" { (button, field) } else { (field, button) };
+                        let at = now - Duration::from_millis(ms);
                         let marks = &mut this.scan_marks;
-                        let from = at - Duration::from_secs(1);
-                        crate::shell::keep_marks(marks, vec![tap(65.0, 95.0)], from);
-                        crate::shell::keep_marks(marks, vec![tap(305.0, 210.0)], at);
+                        marks.clear();
+                        crate::shell::keep_marks(marks, vec![start], at - Duration::from_secs(2));
+                        crate::shell::keep_marks(marks, vec![end], at);
                         cx.notify();
                     });
-                    settle(100).await;
+                    let _ = cx.update_window(shot_window, |_, window, _| window.refresh());
+                    settle(700).await;
                     report_shot(&dir, &format!("scan-cursor-{name}.png"));
                 }
                 let _ = this.update(cx, |_, cx| cx.quit());

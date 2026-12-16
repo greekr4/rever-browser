@@ -776,6 +776,29 @@ struct Turn {
     text_seen: usize,
 }
 
+/// A sessionless worker for the watch preview and scan tests.
+fn live_turn(url: &str) -> Turn {
+    Turn {
+        session: None,
+        label: Some(short_tag(url)),
+        url: Some(url.to_owned()),
+        job: Some(Job::new(url.to_owned())),
+        outcome: TurnOutcome::default(),
+        failed: None,
+        done: false,
+        stopped: false,
+        started: Instant::now(),
+        limit: Some(EXPLORE_IDLE),
+        actions: 0,
+        calls: 0,
+        id: 1,
+        tokens: 0,
+        pending_calls: Vec::new(),
+        text_seen: 0,
+        pace: Pace::default(),
+    }
+}
+
 impl Turn {
     /// Spawn, send the prompt, and add the turn to the pool.
     #[allow(clippy::too_many_arguments)]
@@ -1002,6 +1025,8 @@ pub struct ScanRun {
     /// One tile per opened tab: what its worker is doing (the tab grid).
     pub tabs: Vec<ScanTab>,
     started: std::time::Instant,
+    /// Only the sessionless `--ui-shot` worker holds the watch clock still.
+    pub(crate) ui_shot_time: Option<Instant>,
     stop: bool,
     /// The API scan asked the app for the target's links.
     links_asked: bool,
@@ -1154,6 +1179,7 @@ impl ScanRun {
             activity: ActivityLog::default(),
             tabs: Vec::new(),
             started: std::time::Instant::now(),
+            ui_shot_time: None,
             stop: false,
             links_asked: false,
             links_set: false,
@@ -2153,14 +2179,20 @@ impl ScanRun {
                 !turn.done && turn.pending_calls.is_empty() && self.tab_of_turn(turn) == Some(tab)
             })
             .then(|| {
-                let step = self.started.elapsed().as_millis() / 275 % 4;
+                let step = self.display_elapsed().as_millis() / 275 % 4;
                 ["thinking", "thinking.", "thinking..", "thinking..."][step as usize]
             })
     }
 
+    fn display_elapsed(&self) -> Duration {
+        self.ui_shot_time
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(self.started)
+    }
+
     /// Seconds since the scan started (the dialog's live clock).
     pub fn elapsed_secs(&self) -> u32 {
-        self.started.elapsed().as_secs() as u32
+        self.display_elapsed().as_secs() as u32
     }
 
     /// "readonly" | "probe" | "full".
@@ -2729,7 +2761,7 @@ impl ScanRun {
     /// Returns actions the app must run.
     pub fn pump(&mut self, spawn: &mut Spawner, captured: &[CapturedRequest]) -> Vec<ScanAction> {
         let mut actions = Vec::new();
-        if !self.running() {
+        if !self.running() || self.ui_shot_time.is_some() {
             return actions;
         }
         // 1. Drain everyone. Events route into `self`, so each drained turn
@@ -3899,6 +3931,21 @@ impl ScanRun {
             })
             .collect();
         scan
+    }
+
+    /// Keep the first card live across pumps without running a scan or starting a session.
+    pub(crate) fn ui_shot_cursor(&mut self, now: Instant, action: Option<&str>) {
+        let agent = &mut self.agent_tabs[0];
+        self.phase = Phase::Workers;
+        self.started = now - Duration::from_secs(11);
+        self.ui_shot_time = Some(now);
+        self.tab_of.insert(agent.page.clone(), agent.tab);
+        let mut worker = live_turn(&agent.page);
+        if let Some(action) = action {
+            agent.action = Some(action.to_owned());
+            worker.pending_calls.push(Value::Null);
+        }
+        self.pool = vec![worker];
     }
 
     /// The pages the scan left out of its queue: per parent path, past a full ledger,
@@ -6609,6 +6656,23 @@ mod api_scan_tests {
 
     const TARGET: &str = "https://shop.example.test/";
 
+    #[test]
+    fn cursor_shots_keep_the_watched_worker_live_without_spawning_a_session() {
+        let mut scan = ScanRun::ui_shot_agents(TARGET, &[(1, 0), (0, 0)], 7);
+        let now = Instant::now();
+        let mut spawned = 0;
+        for action in [Some("clicking"), None, Some("typing")] {
+            scan.ui_shot_cursor(now, action);
+            assert!(pump(&mut scan, &mut spawned).is_empty());
+            assert!(scan.running() && scan.watch_running(7));
+            assert!(!scan.watch_running(8));
+            assert_eq!(scan.ui_shot_time, Some(now));
+            assert_eq!(shown_agent(&scan.agents(), None).unwrap().tab, 7);
+            assert_eq!(scan.thinking(7), action.is_none().then_some("thinking"));
+        }
+        assert_eq!(spawned, 0);
+    }
+
     /// Pumps `scan` with a spawner that counts the sessions it was asked for and
     /// starts none.
     fn pump(scan: &mut ScanRun, spawned: &mut usize) -> Vec<ScanAction> {
@@ -6901,31 +6965,6 @@ mod api_scan_tests {
             scan.tab_opened(LAB, Some(0));
             pump(&mut scan, &mut spawned);
             scan
-        }
-
-        /// A worker on `url` that has not ended.
-        fn live_turn(url: &str) -> Turn {
-            let mut turn = Turn {
-                session: None,
-                label: None,
-                url: Some(url.to_owned()),
-                job: Some(Job::new(url.to_owned())),
-                outcome: TurnOutcome::default(),
-                failed: None,
-                done: false,
-                stopped: false,
-                started: Instant::now(),
-                limit: Some(EXPLORE_IDLE),
-                actions: 0,
-                calls: 0,
-                id: 1,
-                tokens: 0,
-                pending_calls: Vec::new(),
-                text_seen: 0,
-                pace: Pace::default(),
-            };
-            turn.label = Some(short_tag(url));
-            turn
         }
 
         /// What one model call reports before its tool call: `input` tokens in.

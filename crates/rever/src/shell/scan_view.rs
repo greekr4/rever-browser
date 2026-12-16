@@ -382,6 +382,7 @@ fn marks_over(
     scale: f32,
     worker: Option<(usize, gpui::WeakEntity<Browser>)>,
     thinking: bool,
+    shot_time: Option<Instant>,
 ) -> gpui::Canvas<()> {
     canvas(
         |_, _, _| {},
@@ -390,7 +391,7 @@ fn marks_over(
             if area.size.width <= px(0.) || area.size.height <= px(0.) {
                 return;
             }
-            let now = Instant::now();
+            let now = shot_time.unwrap_or_else(Instant::now);
             let mut age = MARK_LIFE;
             if let Some(mark) = mark {
                 age = now.saturating_duration_since(mark.at);
@@ -401,7 +402,9 @@ fn marks_over(
             } else if !thinking {
                 return;
             }
-            if let Some((tab, browser)) = worker {
+            if shot_time.is_none()
+                && let Some((tab, browser)) = worker
+            {
                 schedule_frame(age, tab, window, cx, move |cx| {
                     browser
                         .upgrade()
@@ -721,6 +724,7 @@ impl Browser {
             self.engine.scale() * page.map_or(1.0, |id| self.engine.page_zoom(id)),
             worker.map(|agent| (agent.tab, cx.weak_entity())),
             thinking.is_some(),
+            scan.ui_shot_time,
         );
         let label = match agent {
             Some(agent) if found.is_some() => div()
