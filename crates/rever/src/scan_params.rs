@@ -362,14 +362,25 @@ impl KeptCalls {
         // Reserve metadata before large page files or answers can consume the budget.
         let mut extra = Vec::new();
         for row in live {
-            if let Some(saved) = kept.iter_mut().find(|s| s.request_id == row.request_id) {
-                copy_bodies(saved, row, BODY_SEARCHED, &mut budget);
-            } else if let Some(copy) = copy_metadata(row, &mut budget) {
+            if let Some(copy) = copy_metadata(row, &mut budget) {
                 extra.push((copy, row));
             }
         }
         for (mut copy, row) in extra {
             copy_bodies(&mut copy, row, BODY_SEARCHED, &mut budget);
+            // The response body may have left before the status, headers or
+            // finish time arrived. Move only bodies missing from the live row.
+            if let Some(i) = kept.iter().position(|s| s.request_id == row.request_id) {
+                let saved = kept.remove(i);
+                if row.request_post_data.is_none() && saved.request_post_data.is_some() {
+                    copy.request_post_data = saved.request_post_data;
+                    copy.request_post_data_truncated = saved.request_post_data_truncated;
+                }
+                if row.response_body.is_none() && saved.response_body.is_some() {
+                    copy.response_body = saved.response_body;
+                    copy.response_body_truncated = saved.response_body_truncated;
+                }
+            }
             rows.push(copy);
         }
         rows.extend(kept);
@@ -1802,14 +1813,38 @@ mod tests {
         let mut live = TrafficStore::default();
         let scan = watch(&mut live);
         live.upsert(live_call(1, "/api/a"), 101);
-        live.clear();
-        let mut row = live_call(1, "/api/a");
-        row.response_body = None;
-        row.response_body_truncated = Some(true);
-        live.upsert(row, 101);
+        use rever_core::traffic::{MAX_BODY_CHARS, MAX_TOTAL_BODY_BYTES, RequestPatch};
+        for n in 0..MAX_TOTAL_BODY_BYTES / MAX_BODY_CHARS {
+            live.upsert(
+                RequestPatch {
+                    request_id: format!("file{n}"),
+                    response_body: Some("x".repeat(MAX_BODY_CHARS)),
+                    ..Default::default()
+                },
+                102,
+            );
+        }
+        assert!(live.get("1").unwrap().response_body.is_none());
+        live.upsert(
+            RequestPatch {
+                request_id: "1".into(),
+                status: Some(201),
+                completed_at: Some(103),
+                response_headers: Some(
+                    [("content-type".into(), "application/json".into())]
+                        .into_iter()
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+            103,
+        );
         let rows = freeze(&scan, &live);
         assert_eq!(rows.len(), 1);
         assert!(rows[0].response_body.is_some());
+        assert_eq!(rows[0].completed_at, Some(103));
+        assert_eq!(rows[0].status, Some(201));
+        assert!(rows[0].response_headers.is_some());
     }
 
     #[test]
