@@ -143,15 +143,6 @@ async fn mark(
             at_ms: now_ms(),
             measured_at,
             scroll_delta_y: 0.,
-            action_caption: {
-                let name = utf16_prefix(&entry.name, 40);
-                match (kind, name.is_empty()) {
-                    (MarkKind::Type, true) => "Type in field".to_owned(),
-                    (MarkKind::Type, false) => format!("Type in {name}"),
-                    (_, true) => "Click".to_owned(),
-                    (_, false) => format!("Click {name}"),
-                }
-            },
             // A field's name cannot tell us whether its value is safe to show.
             label: if kind == MarkKind::Type {
                 crate::action_marks::TYPE_MASK.to_owned()

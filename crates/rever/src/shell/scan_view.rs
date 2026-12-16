@@ -2,7 +2,7 @@
 //! header with the target and the counts, the page of one agent large and live, and
 //! the scan log under it. The page is shown only: no input reaches it from here.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -396,10 +396,124 @@ fn paint_mark(
     paint_arrow(window, cursor, press, 1. - 0.55 * breath);
 }
 
+const PASTE_LIFE: Duration = Duration::from_millis(900);
+
+struct Paste {
+    start: Instant,
+    image: std::sync::Weak<gpui::RenderImage>,
+    // Republished only by rows actually painted, with the list's scroll mask.
+    placement: Option<(Bounds<Pixels>, Bounds<Pixels>)>,
+}
+
+fn paste_frame(mut bounds: Bounds<Pixels>, age: Duration) -> (Bounds<Pixels>, f32, f32) {
+    use rever_ui_chat::ui::cubic_bezier;
+    if age >= PASTE_LIFE {
+        return (bounds, 1., 0.);
+    }
+    let t = age.as_secs_f32();
+    let progress = if age.is_zero() {
+        0.
+    } else if t >= 0.22 {
+        1.
+    } else {
+        cubic_bezier(t / 0.22, 0.2, 0.9, 0.3, 1.2)
+    };
+    let remaining = 1. - progress;
+    let extra = bounds.size.map(|length| length * (0.12 * remaining));
+    bounds.origin.x -= extra.width / 2.;
+    bounds.origin.y -= extra.height / 2. + px(6. * remaining);
+    bounds.size.width += extra.width;
+    bounds.size.height += extra.height;
+    let glow = if age.is_zero() {
+        1.
+    } else {
+        1. - cubic_bezier(t / 0.9, 0., 0., 0.58, 1.)
+    };
+    (bounds, progress.clamp(0., 1.), glow)
+}
+
+fn paint_paste(
+    window: &mut gpui::Window,
+    bounds: Bounds<Pixels>,
+    image: std::sync::Arc<gpui::RenderImage>,
+    age: Duration,
+) {
+    let (bounds, opacity, glow) = paste_frame(bounds, age);
+    let corners = gpui::Corners::all(px(3.));
+    if glow > 0. {
+        let shadow =
+            gpui::BoxShadow::new(px(0.), px(0.), tint(0x22c55e, glow * 0.55)).blur_radius(px(18.));
+        window.paint_drop_shadows(bounds, corners, &[shadow]);
+    }
+    let border = px(1. + glow);
+    window.paint_quad(quad(
+        bounds.dilate(border),
+        px(3.),
+        rgb(CRT_BG),
+        border,
+        Hsla::from(rgb(0x30363d)).blend(tint(0x22c55e, glow)),
+        BorderStyle::Solid,
+    ));
+    let _ = window.paint_image(bounds, bounds, corners, image, 0, false);
+    if opacity < 1. {
+        window.paint_quad(gpui::fill(
+            bounds.dilate(border),
+            tint(CRT_PANEL, 1. - opacity),
+        ));
+    }
+}
+
+// Live rows reserve the final picture size once. During the effect the sibling
+// canvas draws the pixels, so a frame never invalidates the cached Browser.
+fn pasted_picture(
+    image: std::sync::Arc<gpui::RenderImage>,
+    start: Instant,
+    areas: std::rc::Rc<WatchAreas>,
+    after: Option<Instant>,
+    fixture: bool,
+) -> gpui::Canvas<()> {
+    let dimensions = image.size(0);
+    let height = 176. * dimensions.height.0 as f32 / dimensions.width.0 as f32;
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let mask = window.content_mask().bounds;
+            if fixture
+                || (window.is_visible()
+                    && start.elapsed() < PASTE_LIFE
+                    && after.is_some()
+                    && areas.clip(mask.intersect(&bounds)).is_some())
+            {
+                let mut pastes = areas.pastes.borrow_mut();
+                if let Some(old) = pastes.iter_mut().find(|p| p.start == start) {
+                    old.placement = Some((bounds, mask));
+                    return;
+                }
+                if fixture || after.is_some_and(|last| start >= last) {
+                    pastes.push(Paste {
+                        start,
+                        image: std::sync::Arc::downgrade(&image),
+                        placement: Some((bounds, mask)),
+                    });
+                    return;
+                }
+            }
+            paint_paste(window, bounds, image, PASTE_LIFE);
+        },
+    )
+    .w(px(176.))
+    .h(px(height))
+    .mt(px(3.))
+    .mb(px(7.))
+    .flex_none()
+}
+
 /// The live picture and caption publish their actual positions during layout.
 /// GPUI reuses these bounds with the browser's cached draw commands.
 #[derive(Default)]
 pub(crate) struct WatchAreas {
+    pastes: RefCell<Vec<Paste>>,
+    last_feed: Cell<Option<Instant>>,
     picture: Cell<Bounds<Pixels>>,
     page: Cell<(f32, f32)>,
     dots: Cell<Bounds<Pixels>>,
@@ -407,6 +521,81 @@ pub(crate) struct WatchAreas {
 }
 
 impl WatchAreas {
+    pub(crate) fn for_window(window: &gpui::Window) -> std::rc::Rc<Self> {
+        let areas = std::rc::Rc::new(Self::default());
+        let weak = std::rc::Rc::downgrade(&areas);
+        window
+            .observe_window_visibility(move |_, _, _| {
+                if let Some(areas) = weak.upgrade() {
+                    areas.hide_feed();
+                }
+            })
+            .detach();
+        areas
+    }
+
+    fn hide_feed(&self) {
+        self.last_feed.set(None);
+    }
+
+    // An image already in the log when the feed becomes visible is settled.
+    fn begin_feed(&self, exposed: bool, now: Instant) -> Option<Instant> {
+        let last = self.last_feed.replace(exposed.then_some(now));
+        let mut pastes = self.pastes.borrow_mut();
+        if !exposed || last.is_none() {
+            pastes.clear();
+            return None;
+        }
+        for p in pastes.iter_mut() {
+            p.placement = None;
+        }
+        last
+    }
+
+    fn paint_pastes(
+        &self,
+        now: Instant,
+        fixture: bool,
+        window: &mut gpui::Window,
+        exposed: impl FnOnce(&gpui::App) -> bool + 'static,
+    ) {
+        let mut running = false;
+        self.pastes.borrow_mut().retain(|p| {
+            let Some((bounds, mask)) = p.placement else {
+                return false;
+            };
+            let Some(image) = p.image.upgrade() else {
+                return false;
+            };
+            let Some(clip) = self.clip(mask) else {
+                return false;
+            };
+            if !clip.intersects(&bounds) {
+                return false;
+            }
+            let age = if fixture || self.last_feed.get().is_some() {
+                now.saturating_duration_since(p.start)
+            } else {
+                PASTE_LIFE
+            };
+            window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+                paint_paste(window, bounds, image, age);
+            });
+            running |= age < PASTE_LIFE;
+            // Keep the final pixels over the cached placeholder until the next
+            // real feed render replaces it with a static picture.
+            true
+        });
+        if running && !fixture && window.is_visible() {
+            let root = window.current_view();
+            window.on_next_frame(move |window, cx| {
+                if window.is_visible() && exposed(cx) {
+                    cx.notify(root);
+                }
+            });
+        }
+    }
+
     /// Only the paint mask shrinks. CSS coordinates still map to the whole picture.
     fn clip(&self, mut bounds: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
         if let Some(top) = self.panel_top.get() {
@@ -435,6 +624,7 @@ impl Render for BrowserWindow {
     fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
         let browser = self.0.read(cx);
         if !browser.watch_exposed(cx) {
+            browser.watch_areas.hide_feed();
             return self.0.clone().into_any_element();
         }
         let view = self.0.clone();
@@ -442,20 +632,27 @@ impl Render for BrowserWindow {
             |_, _, _| {},
             move |_, _, window, cx| {
                 let browser = view.read(cx);
-                let Some(agent) = shown_agent(&browser.scan_agents, browser.scan_view_agent) else {
-                    return;
-                };
-                let tab = agent.tab;
                 let Some(scan) = browser.scan.as_ref() else {
                     return;
                 };
                 let areas = &browser.watch_areas;
+                let shot_time = scan.ui_shot_time;
+                let now = shot_time.unwrap_or_else(Instant::now);
+                if !areas.pastes.borrow().is_empty() {
+                    let weak = view.downgrade();
+                    areas.paint_pastes(now, shot_time.is_some(), window, move |cx| {
+                        weak.upgrade()
+                            .is_some_and(|view| view.read(cx).watch_exposed(cx))
+                    });
+                }
+                let Some(agent) = shown_agent(&browser.scan_agents, browser.scan_view_agent) else {
+                    return;
+                };
+                let tab = agent.tab;
                 let area = areas.picture.get();
                 let page = areas.page.get();
                 let live = browser.watch_running(tab);
                 let thinking = live.then(|| scan.thinking(tab)).flatten();
-                let shot_time = scan.ui_shot_time;
-                let now = shot_time.unwrap_or_else(Instant::now);
                 let mark = watched_mark(&browser.scan_marks, tab).cloned();
                 let age = mark
                     .as_ref()
@@ -1104,6 +1301,9 @@ impl Browser {
             .children(filter)
             .child(div().flex_1())
             .child(toggle);
+        let after = self
+            .watch_areas
+            .begin_feed(live && self.watch_exposed(cx), Instant::now());
         let rows = if live {
             let state = &self.scan_feed;
             let (last, filter) = self.feed_start.replace((removed, self.scan_log_agent));
@@ -1132,11 +1332,18 @@ impl Browser {
                     let Some(line) = scan.activity.lines().get(index) else {
                         return div().into_any_element();
                     };
-                    if let Some(card) = this.discoveries.cards.get(&(removed + index + 1)) {
-                        discovery_row(line.at, card, this.discoveries.picture(card))
-                    } else {
-                        activity_row(index, line, cx)
-                    }
+                    let api = this.discoveries.cards.get(&(removed + index + 1));
+                    let picture = api.and_then(|card| {
+                        let shot = this.discoveries.picture(card)?;
+                        Some(pasted_picture(
+                            shot.image.clone(),
+                            card.created,
+                            this.watch_areas.clone(),
+                            after,
+                            scan.ui_shot_time.is_some(),
+                        ))
+                    });
+                    activity_row(index, line, api, picture, cx)
                 }),
             )
             .flex_1()
@@ -1155,7 +1362,7 @@ impl Browser {
                     range
                         .filter_map(|row| {
                             let index = filtered.as_ref().map_or(row, |indices| indices[row]);
-                            Some(activity_row(index, lines.get(index)?, cx))
+                            Some(activity_row(index, lines.get(index)?, None, None, cx))
                         })
                         .collect::<Vec<_>>()
                 }),
@@ -1199,157 +1406,76 @@ impl Browser {
     }
 }
 
-/// Live discovery rows are built from the event snapshot, never the endpoint store.
-/// The enclosing Browser is cached by watch_stack during cursor and thinking ticks.
-fn discovery_row(
-    at: u32,
-    card: &crate::app::discoveries::Card,
-    shot: Option<&crate::app::discoveries::Shot>,
-) -> AnyElement {
-    use crate::app::discoveries::{NEUTRAL, method_color};
-    let color = rgb(method_color(&card.method));
-    let dim = rgb(NEUTRAL);
-    // A steady accent keeps card arrivals from scheduling Browser redraws.
-    let bg = rgb(0x101c19);
-    let time = div().flex_none().text_color(dim).child(mmss(at));
-    let agent = card
-        .agent
-        .clone()
-        .map(|label| div().flex_none().text_color(dim).child(label));
-    let row = || {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .w_full()
-            .min_w_0()
-            .whitespace_nowrap()
+fn discovery_text(api: &crate::app::discoveries::Card) -> gpui::Div {
+    let status = match api.status {
+        Some(200..=299) => rgb(0x22c55e),
+        Some(300..=499) => rgb(0xf59e0b),
+        Some(_) => rgb(0xef4444),
+        None => rgb(CRT_DIM),
     };
-    let details = row()
+    div()
+        .flex()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .h(px(17.))
+        .overflow_hidden()
         .child(
             div()
-                .flex_none()
-                .px(px(6.))
-                .rounded(px(3.))
-                .bg(color)
-                .text_color(rgb(CRT_BG))
-                .font_weight(FontWeight::BOLD)
-                .child(card.method.clone()),
-        )
-        .child(
-            div()
-                .flex()
                 .min_w_0()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(rgb(0xe6edf3))
-                        .child(card.path.clone()),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(dim)
-                        .child(card.query.clone()),
-                ),
+                .truncate()
+                .text_color(rgb(CRT_FG))
+                .child(api.endpoint.clone()),
         )
-        .child({
-            let status = match card.status {
-                Some(200..=299) => rgb(0x22c55e),
-                Some(300..=499) => rgb(0xf59e0b),
-                Some(_) => rgb(0xef4444),
-                None => dim,
-            };
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(rgb(0x8b949e))
+                .child(api.query.clone()),
+        )
+        .child(
             div()
                 .flex_none()
+                .ml(px(10.))
                 .px(px(5.))
-                .border_1()
                 .rounded(px(3.))
+                .text_size(px(10.))
+                .line_height(px(13.))
+                .border_1()
                 .border_color(status)
                 .text_color(status)
-                .child(card.status_text.clone())
-        });
-    let mut body = div().flex().flex_col().flex_1().min_w_0().gap(px(5.));
-    let mut card_box = div()
-        .flex()
-        .relative()
-        .items_center()
-        .gap(px(12.))
-        .w_full()
-        .overflow_hidden()
-        .px(px(10.))
-        .py(px(4.))
-        .rounded(px(4.))
-        .bg(bg)
-        .border_1()
-        .border_color(rgb(0x1f2a33))
-        .child(
+                .child(api.status_text.clone()),
+        )
+        .children(api.shape.clone().map(|shape| {
             div()
-                .absolute()
-                .left_0()
-                .top_0()
-                .bottom_0()
-                .w(px(3.))
-                .bg(color),
-        );
-    if let Some(shot) = shot {
-        let image = &shot.image;
-        let size = image.size(0);
-        let shape = (size.width.0 as u32, size.height.0 as u32);
-        card_box = card_box.child(
-            div()
-                .w(px(shape.0 as f32 / 2.))
-                .h(px(shape.1 as f32 / 2.))
-                .flex_none()
-                .rounded(px(3.))
-                .overflow_hidden()
-                .bg(rgb(CRT_BG))
-                .child(picture(Some(PageFrame::Image(image.clone())), shape)),
-        );
-        body = body
-            .child(
-                row()
-                    .child(time)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(rgb(0x22c55e))
-                            .child(shot.caption.clone()),
-                    )
-                    .children(agent),
-            )
-            .child(details);
-    } else {
-        body = body.child(row().child(time).child(details.flex_1()).children(agent));
-    }
-    body = body.children(
-        card.shape
-            .clone()
-            .map(|shape| div().truncate().text_color(dim).child(shape)),
-    );
-    div()
-        .w_full()
-        .px(px(12.))
-        .py(px(2.))
-        .overflow_hidden()
-        .child(card_box.child(body))
-        .into_any_element()
+                .ml(px(10.))
+                .min_w_0()
+                .truncate()
+                .text_color(rgb(0x8b949e))
+                .child(shape)
+        }))
 }
 
 /// One line of the activity log, on one row: time, tag, agent and text. The text
 /// is the scan's own, already scrubbed, shown as plain text. A click on the agent
 /// shows that agent's lines alone.
-fn activity_row(index: usize, line: &Activity, cx: &mut Context<Browser>) -> AnyElement {
+fn activity_row(
+    index: usize,
+    line: &Activity,
+    api: Option<&crate::app::discoveries::Card>,
+    picture: Option<gpui::Canvas<()>>,
+    cx: &mut Context<Browser>,
+) -> AnyElement {
+    let agent = api.map_or(line.agent, |card| card.number);
     div()
         .flex()
-        .items_center()
+        .when_else(
+            picture.is_some(),
+            |row| row.items_start(),
+            |row| row.items_center().h(px(17.)),
+        )
         .gap(px(6.0))
-        .h(px(17.0))
         .px(px(12.0))
         .whitespace_nowrap()
         .overflow_hidden()
@@ -1366,7 +1492,10 @@ fn activity_row(index: usize, line: &Activity, cx: &mut Context<Browser>) -> Any
                 .text_color(rgb(tag_color(line.tag)))
                 .child(line.tag.label()),
         )
-        .when_some(line.agent, |row, agent| {
+        .when(api.is_some() && agent.is_none(), |row| {
+            row.child(div().flex_none().w(px(24.)))
+        })
+        .when_some(agent, |row, agent| {
             row.child(
                 div()
                     .id(("scan-log-agent", index))
@@ -1382,14 +1511,22 @@ fn activity_row(index: usize, line: &Activity, cx: &mut Context<Browser>) -> Any
                     })),
             )
         })
-        .child(
+        .child(if let Some(api) = api {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(discovery_text(api))
+                .children(picture)
+        } else {
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_color(rgb(CRT_FG))
-                .child(line.text.clone()),
-        )
+                .child(line.text.clone())
+        })
         .into_any_element()
 }
 
@@ -1654,7 +1791,6 @@ mod tests {
             at_ms: 0,
             measured_at: std::time::Instant::now(),
             scroll_delta_y: 0.,
-            action_caption: String::new(),
         }
     }
 
@@ -1887,30 +2023,98 @@ mod tests {
         assert!(areas.can_animate(false));
     }
 
+    #[test]
+    fn paste_settles_before_its_glow_and_hidden_arrivals_are_static() {
+        let bounds = area(30., 60., 176., 110.);
+        let (start, opacity, glow) = paste_frame(bounds, Duration::ZERO);
+        assert!(start.size.width > bounds.size.width && start.top() < bounds.top());
+        assert_eq!((opacity, glow), (0., 1.));
+        let (settled, opacity, glow) = paste_frame(bounds, Duration::from_millis(220));
+        assert_eq!((settled, opacity), (bounds, 1.));
+        assert!(glow > 0. && glow < 1.);
+        assert_eq!(paste_frame(bounds, PASTE_LIFE), (bounds, 1., 0.));
+        let areas = WatchAreas::default();
+        let now = Instant::now();
+        assert!(
+            !areas
+                .begin_feed(true, now)
+                .is_some_and(|after| after <= now)
+        );
+        assert_eq!(areas.begin_feed(true, now), Some(now));
+        areas.hide_feed();
+        assert_eq!(areas.begin_feed(true, now), None);
+    }
+
     #[gpui::test]
-    fn a_new_card_requests_no_browser_frames(cx: &mut gpui::TestAppContext) {
-        use std::rc::Rc;
-        struct Base(Rc<Cell<usize>>, crate::app::discoveries::Discoveries);
+    fn paste_frames_reuse_the_browser_and_stop_after_the_glow(cx: &mut gpui::TestAppContext) {
+        use std::{rc::Rc, sync::Arc};
+        struct Base {
+            renders: Rc<Cell<usize>>,
+            areas: Rc<WatchAreas>,
+            start: Instant,
+            image: Arc<gpui::RenderImage>,
+        }
         impl Render for Base {
             fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
-                self.0.set(self.0.get() + 1);
-                discovery_row(1, &self.1.cards[&1], None)
+                self.renders.set(self.renders.get() + 1);
+                let after = self.areas.begin_feed(true, self.start);
+                pasted_picture(
+                    self.image.clone(),
+                    self.start,
+                    self.areas.clone(),
+                    after,
+                    false,
+                )
             }
         }
+        struct Watch {
+            base: gpui::Entity<Base>,
+            areas: Rc<WatchAreas>,
+            now: Rc<Cell<Instant>>,
+        }
+        impl Render for Watch {
+            fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+                let areas = self.areas.clone();
+                let now = self.now.get();
+                watch_stack(self.base.clone()).child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            areas.paint_pastes(now, false, window, |_| true);
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            }
+        }
+        let start = Instant::now();
+        let areas = Rc::new(WatchAreas::default());
+        areas.begin_feed(true, start);
         let renders = Rc::new(Cell::new(0));
-        let mut feed = crate::app::discoveries::Discoveries::default();
-        feed.add(1, "GET https://b.test/items", &Default::default(), Some(1));
-        let (_, cx) = cx.add_window_view(|_, _| Base(renders.clone(), feed));
-        cx.update(|window, _| window.activate_window());
+        let now = Rc::new(Cell::new(start));
+        let (_, cx) = cx.add_window_view(|_, cx| Watch {
+            base: cx.new(|_| Base {
+                renders: renders.clone(),
+                areas: areas.clone(),
+                start,
+                image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+                    image::RgbaImage::new(224, 140),
+                )])),
+            }),
+            areas: areas.clone(),
+            now: now.clone(),
+        });
         cx.run_until_parked();
         let before = renders.get();
         assert!(before > 0);
-        for _ in 0..4 {
-            cx.executor().advance_clock(Duration::from_millis(300));
-            assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+        for ms in [70, 220, 600, 900] {
+            now.set(start + Duration::from_millis(ms));
+            assert!(cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
             cx.run_until_parked();
+            assert_eq!(renders.get(), before);
         }
-        assert_eq!(renders.get(), before);
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
     }
 
     #[gpui::test]

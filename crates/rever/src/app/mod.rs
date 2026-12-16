@@ -2459,6 +2459,7 @@ impl Browser {
                     (620, "arrival", Some("clicking")),
                     (2800, "idle", None),
                     (1200, "type", Some("typing")),
+                    (2800, "paste", None),
                     (2800, "cards", None),
                 ] {
                     let _ = this.update(cx, |this, cx| {
@@ -2479,7 +2480,6 @@ impl Browser {
                             at_ms: 1000,
                             measured_at: std::time::Instant::now(),
                             scroll_delta_y: 0.,
-                            action_caption: "Click Load more".into(),
                         };
                         let field = ActionMark {
                             tab,
@@ -2492,29 +2492,36 @@ impl Browser {
                             at_ms: 2000,
                             measured_at: std::time::Instant::now(),
                             scroll_delta_y: 0.,
-                            action_caption: "Type in Search products".into(),
                         };
-                        if name == "cards" {
+                        if name == "paste" {
+                            use crate::scan::ActivityTag;
                             this.scan_feed.reset(0);
                             this.feed_start.set((0, None));
                             this.remember_gesture(&button, cx);
-                            this.remember_gesture(&field, cx);
                             let tab_id = this.scan_agent_tab(tab).and_then(|id| this.engine.webview_u64(id));
                             let log = &mut this.scan.as_mut().unwrap().activity;
+                            *log = Default::default();
+                            log.push(5, ActivityTag::Tool, Some(1), r#"Click button "Load more""#);
                             for (at, method, path, query, start, status, body) in [
                                 (5, "GET", "/api/products", "?page=2&limit=12", 1050, 200, r#"{"items":[],"total":48,"next":3}"#),
-                                (8, "POST", "/api/search", "", 2100, 201, r#"{"results":[],"count":0}"#),
-                                (10, "GET", "/api/categories", "?locale=en", 5500, 200, r#"{"categories":[]}"#),
+                                (9, "POST", "/api/search", "", 5500, 201, r#"{"results":[],"count":0}"#),
                             ] {
                                 let row = traffic::StoredRequest {
                                     url: format!("https://shop.test{path}{query}"),
                                     started_at: start, tab_id, status: Some(status),
                                     response_body: Some(body.into()), ..Default::default()
                                 };
-                                log.push(at, crate::scan::ActivityTag::Api, None, &format!("{method} {path}"));
+                                log.push(at, ActivityTag::Api, None, &format!("{method} {path}"));
                                 this.discoveries.add(log.total, &format!("{method} https://shop.test{path}"), &row, Some(1));
                             }
+                            log.push(10, ActivityTag::Tool, Some(1), "Scroll down");
                             this.scan_feed.set_follow_mode(gpui::FollowMode::Tail);
+                        }
+                        if matches!(name, "paste" | "cards") {
+                            let age = if name == "paste" { 40 } else { 1000 };
+                            if let Some(row) = this.discoveries.cards.get_mut(&2) {
+                                row.created = now - Duration::from_millis(age);
+                            }
                         }
                         let (start, end) = if name == "type" { (button, field) } else { (field, button) };
                         let at = now - Duration::from_millis(ms);
@@ -2957,7 +2964,7 @@ impl Browser {
             scan_log_full: false,
             scan_log_agent: None,
             scan_marks: Vec::new(),
-            watch_areas: Rc::default(),
+            watch_areas: crate::shell::WatchAreas::for_window(window),
             chat_fold: ChatFold::Untouched,
             scan_agents: Vec::new(),
             scan_thumbs: Vec::new(),

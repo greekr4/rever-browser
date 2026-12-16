@@ -36,8 +36,6 @@ pub struct ActionMark {
     pub measured_at: std::time::Instant,
     /// Existing viewport measurement, used to keep field masks in place.
     pub scroll_delta_y: f64,
-    /// Only the action and accessible name, never the text entered.
-    pub action_caption: String,
 }
 
 impl ActionMark {
@@ -68,7 +66,6 @@ pub fn page_changed(ctx: &rever_tools_api::tool::ToolContext, tab: usize) {
             at_ms: 0,
             measured_at: std::time::Instant::now(),
             scroll_delta_y: 0.,
-            action_caption: String::new(),
         });
     }
 }
@@ -119,7 +116,6 @@ mod tests {
             at_ms: 0,
             measured_at: std::time::Instant::now(),
             scroll_delta_y: 0.,
-            action_caption: String::new(),
         }
     }
 

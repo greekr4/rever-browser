@@ -12,16 +12,6 @@ use super::{
 
 const KEEP: usize = 30;
 const WINDOW_MS: u64 = 3000;
-pub(crate) const NEUTRAL: u32 = 0x8b949e;
-
-pub(crate) fn method_color(method: &str) -> u32 {
-    match method {
-        "GET" => 0x22c55e,
-        "POST" => 0xf59e0b,
-        "DELETE" => 0xef4444,
-        _ => NEUTRAL,
-    }
-}
 
 // A rail frame can lag behind a paint by half a second. Only a successful
 // capture of the most recent paint can supply coordinates for a new gesture.
@@ -59,16 +49,14 @@ fn viewport(engine: &Engine, id: TabId) -> Option<Viewport> {
 pub(crate) struct Shot {
     tab: Option<u64>,
     at: u64,
-    pub caption: SharedString,
     pub image: Arc<RenderImage>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Card {
-    pub agent: Option<SharedString>,
+    pub created: Instant,
     pub number: Option<u32>,
-    pub method: SharedString,
-    pub path: SharedString,
+    pub endpoint: SharedString,
     pub query: SharedString,
     pub status: Option<u16>,
     pub status_text: SharedString,
@@ -177,13 +165,11 @@ impl Discoveries {
 
     pub(crate) fn add(&mut self, line: usize, key: &str, row: &StoredRequest, number: Option<u32>) {
         let endpoint = crate::scan::clean_line(&crate::scan::activity_endpoint(key));
-        let (method, path) = endpoint.split_once(' ').unwrap_or(("", &endpoint));
         let picture = self.pair(row.tab_id, row.started_at).map(|s| s.image.id);
         let mut card = Card {
-            number,
-            agent: number.map(|n| format!("agent {n}").into()),
-            method: method.to_owned().into(),
-            path: path
+            created: Instant::now(),
+            number: picture.and(number),
+            endpoint: endpoint
                 .split(['?', '#'])
                 .next()
                 .unwrap_or_default()
@@ -336,7 +322,6 @@ impl Browser {
         shots.push_back(Shot {
             tab: Some(tab),
             at: mark.at_ms,
-            caption: crate::scan::clean_line(&mark.action_caption).into(),
             image,
         });
     }
@@ -478,7 +463,6 @@ mod tests {
         Shot {
             tab: Some(tab),
             at,
-            caption: "Click Load more".into(),
             image: Arc::new(RenderImage::new(vec![Frame::new(RgbaImage::new(1, 1))])),
         }
     }
@@ -587,7 +571,6 @@ mod tests {
             measured_at: std::time::Instant::now(),
             scroll_delta_y: 0.,
             label: String::new(),
-            action_caption: "Type in Search".into(),
             point: rever_tools_browser::action_marks::RefPoint {
                 scrolled: false,
                 x: 56.,
@@ -691,8 +674,19 @@ mod tests {
     }
 
     #[test]
-    fn unrecognised_method_uses_neutral_badge() {
-        assert_eq!(method_color("PATCH"), NEUTRAL);
-        assert_ne!(method_color("POST"), NEUTRAL);
+    fn only_paired_discoveries_identify_an_agent() {
+        let mut feed = Discoveries::default();
+        feed.shots.push_back(shot(2, 100));
+        let mut row = StoredRequest {
+            tab_id: Some(2),
+            started_at: 105,
+            ..Default::default()
+        };
+        feed.add(1, "PATCH https://b.test/items", &row, Some(3));
+        row.started_at = 4000;
+        feed.add(2, "PATCH https://b.test/items", &row, Some(3));
+        assert_eq!(feed.cards[&1].number, Some(3));
+        assert_eq!(feed.cards[&2].number, None);
+        assert_eq!(feed.cards[&2].endpoint.as_str(), "PATCH /items");
     }
 }
