@@ -192,7 +192,10 @@ fn main() {
                     }),
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| Browser::new(launch, window, cx)),
+                |window, cx| {
+                    let browser = cx.new(|cx| Browser::new(launch, window, cx));
+                    cx.new(|_| shell::BrowserWindow(browser))
+                },
             );
             // Since GPUI 0.3 the window opens on the next turn of the run loop.
             cx.spawn(async move |cx| {

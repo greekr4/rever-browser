@@ -22,7 +22,7 @@ pub(crate) mod shortcuts;
 mod spaces;
 mod tab_strip;
 
-pub(crate) use scan_view::{SCAN_LOG_SHARE, ScanMark, keep_marks};
+pub(crate) use scan_view::{BrowserWindow, SCAN_LOG_SHARE, ScanMark, WatchAreas, keep_marks};
 pub(crate) use tab_strip::STRIP_HEIGHT;
 mod toolbar;
 
@@ -280,7 +280,7 @@ impl Render for Browser {
         let page = match self.tabs[self.active].kind {
             TabKind::Web => self.page(&theme, cx),
             TabKind::Client => self.client_page(&theme),
-            TabKind::Scan => self.scan_page(window.is_visible() && window.is_window_active(), cx),
+            TabKind::Scan => self.scan_page(cx),
         };
         let panel = shown_panel.map(|panel| self.panel(panel, &theme, cx).into_any_element());
         let chip_bar = self.chip_bar(&theme, cx).into_any_element();
@@ -353,16 +353,18 @@ impl Render for Browser {
                 self.toolbar(&theme, cx).into_any_element()
             })
             .child(page_box);
-        let chat = div()
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .right_0()
-            .w(px(chat_width))
-            // Clipped only while it slides: the handle that resizes the panel reaches
-            // over its left edge, and clipped it was too thin to take hold of.
-            .when(sliding_from.is_some(), |chat| chat.overflow_hidden())
-            .child(self.chat_panel(&theme, panel_width, window, cx));
+        let chat = (chat_width > 0.0).then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(chat_width))
+                // Clipped only while it slides: the handle that resizes the panel reaches
+                // over its left edge, and clipped it was too thin to take hold of.
+                .when(sliding_from.is_some(), |chat| chat.overflow_hidden())
+                .child(self.chat_panel(&theme, panel_width, window, cx))
+        });
         // The handle on the border between the page and the chat: folds the chat away,
         // and stays at the window's edge to bring it back.
         let folded = self.chat_collapsed;
@@ -421,7 +423,7 @@ impl Render for Browser {
                     // A chat that covers the page leaves the page column out; a folded
                     // chat leaves itself out.
                     .when(!covers_page, |area| area.child(left))
-                    .when(chat_width > 0.0, |area| area.child(chat))
+                    .children(chat)
                     .when(!covers_page, |area| area.child(handle))
                     .children(self.redteam_dialog(&theme, cx)),
             )

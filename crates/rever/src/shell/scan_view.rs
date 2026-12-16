@@ -2,6 +2,7 @@
 //! header with the target and the counts, the page of one agent large and live, and
 //! the scan log under it. The page is shown only: no input reaches it from here.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,15 @@ fn glide(age: Duration) -> f32 {
 }
 
 impl ScanMark {
+    fn press_and_ripple(&self, now: Instant) -> Option<(f32, f32)> {
+        match self.kind {
+            MarkKind::Click | MarkKind::Type | MarkKind::Page => {
+                arrival(now.saturating_duration_since(self.at))
+            }
+            MarkKind::ScrollUp | MarkKind::ScrollDown => None,
+        }
+    }
+
     fn position(&self, now: Instant) -> (f32, f32) {
         let (x, y) = self.point;
         let (a, b) = self.from.unwrap_or((x, y));
@@ -58,11 +68,23 @@ fn watched_mark(marks: &[ScanMark], tab: usize) -> Option<&ScanMark> {
 
 pub(crate) fn keep_marks(kept: &mut Vec<ScanMark>, taken: Vec<ActionMark>, now: Instant) {
     for mark in taken {
+        // Navigation invalidates the element, not the pointer's motion or arrival.
+        if mark.kind == MarkKind::Page {
+            if let Some(old) = kept.iter_mut().find(|old| old.tab == mark.tab) {
+                if matches!(old.kind, MarkKind::ScrollUp | MarkKind::ScrollDown) {
+                    old.at = now - MARK_LIFE;
+                }
+                old.kind = MarkKind::Page;
+                old.caption = "".into();
+                old.rect = (0., 0., 0., 0.);
+            }
+            continue;
+        }
         let old = watched_mark(kept, mark.tab);
         // Measuring a target can scroll it into view before the next snapshot.
         if matches!(mark.kind, MarkKind::ScrollUp | MarkKind::ScrollDown)
             && old.is_some_and(|old| {
-                matches!(old.kind, MarkKind::Click | MarkKind::Type)
+                matches!(old.kind, MarkKind::Click | MarkKind::Type | MarkKind::Page)
                     && now.saturating_duration_since(old.at) < MARK_LIFE
             })
         {
@@ -72,13 +94,10 @@ pub(crate) fn keep_marks(kept: &mut Vec<ScanMark>, taken: Vec<ActionMark>, now: 
         kept.retain(|old| old.tab != mark.tab);
         let p = mark.point;
         let target = (p.x as f32, p.y as f32);
-        let point = match mark.kind {
-            MarkKind::Click | MarkKind::Type => target,
-            MarkKind::Page => {
-                let Some(point) = from else { continue };
-                point
-            }
-            MarkKind::ScrollUp | MarkKind::ScrollDown => from.unwrap_or(target),
+        let point = if matches!(mark.kind, MarkKind::ScrollUp | MarkKind::ScrollDown) {
+            from.unwrap_or(target)
+        } else {
+            target
         };
         kept.push(ScanMark {
             tab: mark.tab,
@@ -87,11 +106,7 @@ pub(crate) fn keep_marks(kept: &mut Vec<ScanMark>, taken: Vec<ActionMark>, now: 
             point,
             from,
             caption: clean_line(&mark.caption()).into(),
-            at: if mark.kind == MarkKind::Page {
-                now - MARK_LIFE
-            } else {
-                now
-            },
+            at: now,
         });
     }
     let over = kept.len().saturating_sub(MARK_CAP);
@@ -126,13 +141,18 @@ fn trail_alpha(age: Duration) -> f32 {
     0.8 * MARK_LIFE.saturating_sub(age).as_secs_f32() / MARK_LIFE.as_secs_f32()
 }
 
-fn frame_delay(running: bool, visible: bool, active: bool, age: Duration) -> Option<Duration> {
+fn frame_delay(
+    running: bool,
+    visible: bool,
+    active: bool,
+    age: Option<Duration>,
+) -> Option<Duration> {
     if !running || !visible {
         None
-    } else if age < MARK_LIFE {
+    } else if age.is_some_and(|age| age < MARK_LIFE) {
         Some(Duration::ZERO)
     } else {
-        active.then_some(Duration::from_millis(60))
+        active.then_some(Duration::from_millis(if age.is_some() { 60 } else { 275 }))
     }
 }
 
@@ -153,7 +173,7 @@ fn page_box(area: Bounds<Pixels>, page: (f32, f32), rect: (f32, f32, f32, f32)) 
 // The timer belongs to the painted canvas. Dropping it (hidden tab, full log,
 // pause or end) cancels its one outstanding wake, even if another view redraws.
 fn schedule_frame(
-    age: Duration,
+    age: Option<Duration>,
     tab: usize,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
@@ -341,18 +361,6 @@ fn paint_mark(
                     ));
                 }
             }
-            if let Some((scale, t)) = arrival(age) {
-                press = scale;
-                let r = px(6. + 32. * t * (2. - t));
-                window.paint_quad(quad(
-                    Bounds::new(point(cursor.x - r, cursor.y - r), size(r * 2., r * 2.)),
-                    r,
-                    transparent_black(),
-                    px(2.),
-                    tint(CRT_GREEN, 1. - t),
-                    BorderStyle::Solid,
-                ));
-            }
             let above = target.top() - px(22.);
             point(
                 target.left(),
@@ -364,6 +372,18 @@ fn paint_mark(
             )
         }
     };
+    if let Some((scale, t)) = mark.press_and_ripple(now) {
+        press = scale;
+        let r = px(6. + 32. * t * (2. - t));
+        window.paint_quad(quad(
+            Bounds::new(point(cursor.x - r, cursor.y - r), size(r * 2., r * 2.)),
+            r,
+            transparent_black(),
+            px(2.),
+            tint(CRT_GREEN, 1. - t),
+            BorderStyle::Solid,
+        ));
+    }
     if alpha > 0. && !mark.caption.is_empty() {
         paint_chip(window, cx, area, chip, mark.caption.clone(), alpha);
     }
@@ -376,44 +396,100 @@ fn paint_mark(
     paint_arrow(window, cursor, press, 1. - 0.55 * breath);
 }
 
-fn marks_over(
-    mark: Option<ScanMark>,
-    shape: (u32, u32),
-    scale: f32,
-    worker: Option<(usize, gpui::WeakEntity<Browser>)>,
-    thinking: bool,
-    shot_time: Option<Instant>,
-) -> gpui::Canvas<()> {
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, cx| {
-            let area = fit_inside(bounds, shape.0, shape.1);
-            if area.size.width <= px(0.) || area.size.height <= px(0.) {
-                return;
-            }
-            let now = shot_time.unwrap_or_else(Instant::now);
-            let mut age = MARK_LIFE;
-            if let Some(mark) = mark {
-                age = now.saturating_duration_since(mark.at);
-                let page = (shape.0 as f32 / scale, shape.1 as f32 / scale);
-                window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
-                    paint_mark(window, cx, &mark, area, page, now, worker.is_some());
-                });
-            } else if !thinking {
-                return;
-            }
-            if shot_time.is_none()
-                && let Some((tab, browser)) = worker
-            {
-                schedule_frame(age, tab, window, cx, move |cx| {
-                    browser
-                        .upgrade()
-                        .is_some_and(|view| view.read(cx).watch_running(tab))
-                });
-            }
-        },
-    )
-    .size_full()
+/// The live picture and caption publish their actual positions during layout.
+/// GPUI reuses these bounds with the browser's cached draw commands.
+#[derive(Default)]
+pub(crate) struct WatchAreas {
+    picture: Cell<Bounds<Pixels>>,
+    page: Cell<(f32, f32)>,
+    dots: Cell<Bounds<Pixels>>,
+}
+
+/// Notifying a nested GPUI view also invalidates its ancestors. Keep the watch
+/// canvas beside the cached browser so only this small window root renders on a tick.
+pub(crate) struct BrowserWindow(pub gpui::Entity<Browser>);
+
+fn watch_stack<T: Render>(base: gpui::Entity<T>) -> gpui::Div {
+    div()
+        .size_full()
+        .relative()
+        .child(base.cached(gpui::StyleRefinement::default().size_full()))
+}
+
+impl Render for BrowserWindow {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let browser = self.0.read(cx);
+        if !browser.watch_exposed(cx) {
+            return self.0.clone().into_any_element();
+        }
+        let view = self.0.clone();
+        let overlay = canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                let browser = view.read(cx);
+                let Some(agent) = shown_agent(&browser.scan_agents, browser.scan_view_agent) else {
+                    return;
+                };
+                let tab = agent.tab;
+                let Some(scan) = browser.scan.as_ref() else {
+                    return;
+                };
+                let area = browser.watch_areas.picture.get();
+                if area.size.width <= px(0.) || area.size.height <= px(0.) {
+                    return;
+                }
+                let page = browser.watch_areas.page.get();
+                let live = browser.watch_running(tab);
+                let thinking = live.then(|| scan.thinking(tab)).flatten();
+                let shot_time = scan.ui_shot_time;
+                let now = shot_time.unwrap_or_else(Instant::now);
+                let mark = watched_mark(&browser.scan_marks, tab).cloned();
+                let age = mark
+                    .as_ref()
+                    .map(|mark| now.saturating_duration_since(mark.at));
+                if let Some(label) = thinking
+                    && window.is_visible()
+                    && window.is_window_active()
+                {
+                    let dots = browser.watch_areas.dots.get();
+                    for i in 0..label.len().saturating_sub("thinking".len()) {
+                        let dot = point(
+                            dots.left() + px(3. + 7. * i as f32),
+                            dots.center().y + px(3.),
+                        );
+                        if dot.x + px(2.) <= dots.right() {
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(dot, size(px(2.), px(2.))),
+                                rgb(CRT_FG),
+                            ));
+                        }
+                    }
+                }
+                if let Some(mark) = mark {
+                    window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
+                        paint_mark(window, cx, &mark, area, page, now, live);
+                    });
+                } else if thinking.is_none() {
+                    return;
+                }
+                if live && shot_time.is_none() {
+                    let view = view.downgrade();
+                    schedule_frame(age, tab, window, cx, move |cx| {
+                        view.upgrade().is_some_and(|view| {
+                            let browser = view.read(cx);
+                            browser.watch_exposed(cx) && browser.watch_running(tab)
+                        })
+                    });
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+        watch_stack(self.0.clone())
+            .font_family(MONO)
+            .child(overlay)
+            .into_any_element()
+    }
 }
 
 /// The activity log's share of the centre's height when the scan view opens.
@@ -566,6 +642,31 @@ fn path_of(page: &str) -> String {
 }
 
 impl Browser {
+    // A sibling canvas paints last. Keep it behind dialogs by omitting it while
+    // a window overlay is open, and use the normal browser view everywhere else.
+    fn watch_exposed(&self, cx: &gpui::App) -> bool {
+        self.tabs[self.active].kind == crate::app::TabKind::Scan
+            && self.scan.is_some()
+            && (self.redteam_running || !self.scan_marks.is_empty())
+            && !self.spaces_open
+            && !self.scan_log_full
+            && (!self.chat_expanded || self.chat_collapsed)
+            && !self.redteam_open
+            && self.palette.is_none()
+            && self.decoder.is_none()
+            && self.scope_editor.is_none()
+            && self.match_replace.is_none()
+            && self.comparer.is_none()
+            && self.intruder.is_none()
+            && self.sequencer.is_none()
+            && self.collaborator.is_none()
+            && !self.tools_menu_open
+            && !self.panel_overflow_open
+            && self.permissions.borrow().current_permission().is_none()
+            && !self.onboarding.read(cx).is_visible()
+            && !self.browser_import.read(cx).is_open()
+    }
+
     fn watch_running(&self, tab: usize) -> bool {
         self.redteam_running
             && !self.spaces_open
@@ -581,7 +682,7 @@ impl Browser {
                 .is_some_and(|scan| scan.watch_running(tab))
     }
 
-    pub(super) fn scan_page(&self, active: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn scan_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(scan) = self.scan.as_ref() else {
             return div()
                 .id("scan-page")
@@ -711,21 +812,24 @@ impl Browser {
             .map_or((0, 0), |size| (size.width, size.height));
         let showing = frame.is_some() && shape.0 > 0 && shape.1 > 0 && !self.scan_log_full;
         let live = picture(frame, shape);
-        let mark = agent
-            .filter(|_| showing)
-            .and_then(|agent| watched_mark(&self.scan_marks, agent.tab));
         let worker = agent.filter(|agent| showing && self.watch_running(agent.tab));
-        let thinking = worker
-            .and_then(|agent| scan.thinking(agent.tab))
-            .map(|label| if active { label } else { "thinking" });
-        let overlay = marks_over(
-            mark.cloned(),
-            shape,
-            self.engine.scale() * page.map_or(1.0, |id| self.engine.page_zoom(id)),
-            worker.map(|agent| (agent.tab, cx.weak_entity())),
-            thinking.is_some(),
-            scan.ui_shot_time,
-        );
+        let thinking = worker.and_then(|agent| scan.thinking(agent.tab)).is_some();
+        let scale = self.engine.scale() * page.map_or(1.0, |id| self.engine.page_zoom(id));
+        let areas = self.watch_areas.clone();
+        areas.picture.set(Bounds::default());
+        areas.dots.set(Bounds::default());
+        let overlay = canvas(
+            move |bounds, _, _| {
+                if showing {
+                    areas.picture.set(fit_inside(bounds, shape.0, shape.1));
+                    areas
+                        .page
+                        .set((shape.0 as f32 / scale, shape.1 as f32 / scale));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .size_full();
         let label = match agent {
             Some(agent) if found.is_some() => div()
                 .flex()
@@ -794,12 +898,26 @@ impl Browser {
                 .gap(px(8.0))
                 .child(div().text_color(color).child("❯"))
                 .child(
-                    div().flex_1().truncate().text_color(rgb(CRT_FG)).child(
-                        thinking
-                            .or(agent.action.as_deref())
-                            .unwrap_or("Waiting")
-                            .to_owned(),
-                    ),
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(rgb(CRT_FG))
+                        .map(|label| {
+                            if thinking {
+                                let areas = self.watch_areas.clone();
+                                label.flex().items_center().child("thinking").child(
+                                    canvas(
+                                        move |bounds, _, _| areas.dots.set(bounds),
+                                        |_, _, _, _| {},
+                                    )
+                                    .w(px(24.))
+                                    .h(px(16.)),
+                                )
+                            } else {
+                                label
+                                    .child(agent.action.clone().unwrap_or_else(|| "Waiting".into()))
+                            }
+                        }),
                 )
                 .children(bar)
         });
@@ -1380,6 +1498,35 @@ mod tests {
     }
 
     #[test]
+    fn navigating_in_the_click_batch_or_halfway_preserves_travel_and_arrival() {
+        for delay in [Duration::ZERO, GLIDE / 2] {
+            let mut marks = Vec::new();
+            let start = Instant::now();
+            keep_marks(&mut marks, vec![click(1, 20.)], start - MARK_LIFE);
+            let page = action(1, MarkKind::Page, "");
+            if delay.is_zero() {
+                keep_marks(&mut marks, vec![click(1, 100.), page], start);
+            } else {
+                keep_marks(&mut marks, vec![click(1, 100.)], start);
+                keep_marks(&mut marks, vec![page], start + delay);
+            }
+            let mark = &marks[0];
+            assert_eq!(mark.at, start);
+            assert_eq!(mark.position(start + GLIDE / 2), (90., 50.));
+            assert_eq!(mark.position(start + GLIDE), (100., 50.));
+            assert_eq!(mark.press_and_ripple(start + GLIDE), Some((1., 0.)));
+            assert!(mark.caption.is_empty());
+            assert_eq!(mark.rect, (0., 0., 0., 0.));
+            keep_marks(
+                &mut marks,
+                vec![action(1, MarkKind::ScrollDown, "")],
+                start + delay,
+            );
+            assert_eq!(marks[0].position(start + GLIDE), (100., 50.));
+        }
+    }
+
+    #[test]
     fn the_press_and_ripple_start_on_arrival_and_finish_before_breathing() {
         assert_eq!(arrival(GLIDE - Duration::from_millis(1)), None);
         assert_eq!(arrival(GLIDE), Some((1.0, 0.0)));
@@ -1473,17 +1620,21 @@ mod tests {
 
     #[test]
     fn hidden_or_stopped_views_never_schedule_a_frame() {
-        for age in [Duration::ZERO, MARK_LIFE] {
+        for age in [Some(Duration::ZERO), Some(MARK_LIFE), None] {
             assert_eq!(frame_delay(false, true, true, age), None);
             assert_eq!(frame_delay(true, false, true, age), None);
         }
         assert_eq!(
-            frame_delay(true, true, false, Duration::ZERO),
+            frame_delay(true, true, false, Some(Duration::ZERO)),
             Some(Duration::ZERO)
         );
-        assert_eq!(frame_delay(true, true, false, MARK_LIFE), None);
+        assert_eq!(frame_delay(true, true, false, Some(MARK_LIFE)), None);
         assert_eq!(
-            frame_delay(true, true, true, MARK_LIFE),
+            frame_delay(true, true, true, None),
+            Some(Duration::from_millis(275))
+        );
+        assert_eq!(
+            frame_delay(true, true, true, Some(MARK_LIFE)),
             Some(Duration::from_millis(60))
         );
     }
@@ -1491,7 +1642,16 @@ mod tests {
     #[gpui::test]
     fn idle_wakes_recheck_activity_visibility_and_the_worker(cx: &mut gpui::TestAppContext) {
         use std::{cell::Cell, rc::Rc};
+        struct Base(Rc<Cell<usize>>);
+        impl Render for Base {
+            fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().size_full()
+            }
+        }
         struct Watch {
+            base: gpui::Entity<Base>,
+            cursor: bool,
             shown: bool,
             live: Rc<Cell<bool>>,
             paints: Rc<Cell<usize>>,
@@ -1500,23 +1660,28 @@ mod tests {
             fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
                 let live = self.live.clone();
                 let paints = self.paints.clone();
-                div().size_full().when(self.shown, |view| {
+                let age = self.cursor.then_some(MARK_LIFE);
+                watch_stack(self.base.clone()).when(self.shown, |view| {
                     view.child(
                         canvas(
                             |_, _, _| {},
                             move |_, _, window, cx| {
                                 paints.set(paints.get() + 1);
-                                schedule_frame(MARK_LIFE, 1, window, cx, move |_| live.get());
+                                schedule_frame(age, 1, window, cx, move |_| live.get());
                             },
                         )
-                        .size_full(),
+                        .absolute()
+                        .inset_0(),
                     )
                 })
             }
         }
         let live = Rc::new(Cell::new(true));
         let paints = Rc::new(Cell::new(0));
-        let (view, cx) = cx.add_window_view(|_, _| Watch {
+        let renders = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, cx| Watch {
+            base: cx.new(|_| Base(renders.clone())),
+            cursor: true,
             shown: true,
             live: live.clone(),
             paints: paints.clone(),
@@ -1530,6 +1695,14 @@ mod tests {
         };
         cx.update(|window, _| window.activate_window());
         assert_eq!(tick(cx), 1);
+        let before = renders.get();
+        assert!(before > 0);
+        assert_eq!(tick(cx), 1);
+        assert_eq!(tick(cx), 1);
+        assert_eq!(renders.get(), before);
+        view.update(cx, |view, cx| view.base.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        assert!(renders.get() > before);
         live.set(false);
         assert_eq!(tick(cx), 0);
         live.set(true);
@@ -1548,6 +1721,19 @@ mod tests {
             cx.notify();
         });
         assert_eq!(tick(cx), 0);
+        view.update(cx, |view, cx| {
+            view.shown = true;
+            view.cursor = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let before = paints.get();
+        cx.executor().advance_clock(Duration::from_millis(274));
+        cx.run_until_parked();
+        assert_eq!(paints.get(), before);
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(paints.get(), before + 1);
     }
 
     #[test]
