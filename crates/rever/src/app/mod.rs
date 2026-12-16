@@ -2441,7 +2441,6 @@ impl Browser {
                                 width: 88.0, height: 24.0,
                             },
                             label: "Load more".into(),
-                            typed: None,
                         };
                         let at = Instant::now() - Duration::from_millis(ms);
                         this.scan_marks.clear();
@@ -3264,7 +3263,13 @@ impl Browser {
         let mut any_event = false;
         for event in self.engine.pump() {
             any_event = true;
+            if let EngineEvent::LoadStarted(id) | EngineEvent::Url(id, _) = &event
+                && let Some((&slot, _)) = self.scan_slot_ids.iter().find(|(_, tab)| *tab == id)
+            {
+                rever_tools_browser::action_marks::page_changed(&self.tool_context, slot);
+            }
             match event {
+                EngineEvent::LoadStarted(_) => {}
                 EngineEvent::FrameReady(tab) if tab == active => frame_ready = true,
                 EngineEvent::FrameReady(tab) => {
                     // Once a pump however many frames it built.

@@ -9,12 +9,15 @@ pub use rever_snapshot::snapshot::RefPoint;
 /// Marks kept until the app takes them. Older ones go first.
 const CAP: usize = 32;
 
+pub(crate) const TYPE_MASK: &str = "••••••••";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkKind {
     Click,
     Type,
     ScrollUp,
     ScrollDown,
+    Page,
 }
 
 /// One action of a worker on its tab.
@@ -25,11 +28,37 @@ pub struct ActionMark {
     pub kind: MarkKind,
     /// The element's box and point in CSS pixels. Scrolls supply the viewport centre.
     pub point: RefPoint,
-    /// The element as `role "name"`.
+    /// A click target description or a fixed mask. Typed text never enters the queue.
     pub label: String,
-    /// The text typed as the view may show it: dots for a secret field or one of no
-    /// name. The raw text is never held.
-    pub typed: Option<String>,
+}
+
+impl ActionMark {
+    /// Shared by the transient chip and the retained watch caption.
+    pub fn caption(&self) -> String {
+        match self.kind {
+            MarkKind::Click => format!("Click {}", self.label),
+            MarkKind::Type => format!("Type {TYPE_MASK}"),
+            MarkKind::Page => String::new(),
+            MarkKind::ScrollUp => "scroll up".to_owned(),
+            MarkKind::ScrollDown => "scroll down".to_owned(),
+        }
+    }
+}
+
+/// The previous target belongs to the old document, even on a same-URL reload.
+pub fn page_changed(ctx: &rever_tools_api::tool::ToolContext, tab: usize) {
+    if ctx
+        .state::<crate::explore_share::ExploreShare>()
+        .is_worker(tab)
+    {
+        crate::gestures::snapshotter_for(ctx, Some(tab)).reset_scroll();
+        ctx.state::<ActionMarks>().push(ActionMark {
+            tab,
+            kind: MarkKind::Page,
+            point: RefPoint::default(),
+            label: String::new(),
+        });
+    }
 }
 
 /// The scan stopped sharing its pages: its marks go with it, so none waits for the
@@ -75,7 +104,6 @@ mod tests {
             kind: MarkKind::Click,
             point: RefPoint::default(),
             label: String::new(),
-            typed: None,
         }
     }
 

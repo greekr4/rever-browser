@@ -280,7 +280,7 @@ impl Render for Browser {
         let page = match self.tabs[self.active].kind {
             TabKind::Web => self.page(&theme, cx),
             TabKind::Client => self.client_page(&theme),
-            TabKind::Scan => self.scan_page(cx),
+            TabKind::Scan => self.scan_page(window.is_visible() && window.is_window_active(), cx),
         };
         let panel = shown_panel.map(|panel| self.panel(panel, &theme, cx).into_any_element());
         let chip_bar = self.chip_bar(&theme, cx).into_any_element();

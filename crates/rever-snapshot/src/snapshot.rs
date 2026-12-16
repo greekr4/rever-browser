@@ -1158,7 +1158,7 @@ struct State {
     /// request" is how a response field gets traced to the UI that renders it.
     previous_ref_targets: HashSet<u64>,
     previous_url: String,
-    previous_scroll_y: f64,
+    previous_scroll_y: Option<f64>,
     /// Which filtering mode produced the baseline. A viewport-filtered snapshot and
     /// a full one contain different node sets, so comparing across them reports
     /// everything the filter had hidden as newly appeared — the first run of this
@@ -1187,6 +1187,11 @@ impl Default for Snapshotter {
 impl Snapshotter {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A new document may have the same URL but starts a new scroll history.
+    pub fn reset_scroll(&self) {
+        self.state().previous_scroll_y = None;
     }
 
     /// What a ref of the current snapshot points at.
@@ -1296,11 +1301,11 @@ impl Snapshotter {
             state.frame_refs.clear();
             state.previous_ref_targets = built.ref_targets;
             let scroll_delta_y = if !meta.url.is_empty() && state.previous_url == meta.url {
-                meta.scroll_y - state.previous_scroll_y
+                meta.scroll_y - state.previous_scroll_y.unwrap_or(meta.scroll_y)
             } else {
                 0.0
             };
-            state.previous_scroll_y = meta.scroll_y;
+            state.previous_scroll_y = Some(meta.scroll_y);
             state.previous_url = meta.url.clone();
             state.previous_pruned = pruned;
 

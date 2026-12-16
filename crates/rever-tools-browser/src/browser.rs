@@ -176,7 +176,7 @@ fn marked_tree(ctx: &ToolContext, tab: Option<usize>, snap: &SnapshotResult) -> 
     let tab = tab?;
     let share = ctx.state::<ExploreShare>();
     // The tab's ordinary snapshot already measured the viewport. No extra page call.
-    if snap.scroll_delta_y.abs() >= 1.0 && share.is_worker(tab) {
+    if snap.scroll_delta_y.abs() >= 1.0 && share.has_snapshot(tab) {
         use crate::action_marks::{ActionMark, ActionMarks, MarkKind};
         ctx.state::<ActionMarks>().push(ActionMark {
             tab,
@@ -191,7 +191,6 @@ fn marked_tree(ctx: &ToolContext, tab: Option<usize>, snap: &SnapshotResult) -> 
                 ..Default::default()
             },
             label: String::new(),
-            typed: None,
         });
     }
     let snapshotter = snapshotter_for(ctx, Some(tab));
@@ -1835,21 +1834,13 @@ mod tests {
         let marks = ctx.state::<ActionMarks>().take();
         let seen: Vec<_> = marks
             .iter()
-            .map(|mark| {
-                (
-                    mark.tab,
-                    mark.kind,
-                    mark.point.x,
-                    mark.label.as_str(),
-                    mark.typed.as_deref(),
-                )
-            })
+            .map(|mark| (mark.tab, mark.kind, mark.point.x, mark.label.as_str()))
             .collect();
         assert_eq!(
             seen,
             [
-                (1, MarkKind::Click, 100.0, "button \"Save\"", None),
-                (1, MarkKind::Type, 100.0, "button \"Save\"", Some("hello")),
+                (1, MarkKind::Click, 100.0, "button \"Save\""),
+                (1, MarkKind::Type, 100.0, "••••••••"),
             ]
         );
     }
@@ -1878,6 +1869,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn reload_and_new_scan_reset_scroll_even_at_the_same_url() {
+        use crate::action_marks::{ActionMarks, MarkKind, page_changed, stop_share};
+        let (_, [one, _], ctx) = background_tabs();
+        start_share(&ctx);
+        for y in [10, 20, 30] {
+            if y == 20 {
+                page_changed(&ctx, 1);
+                assert_eq!(ctx.state::<ActionMarks>().take()[0].kind, MarkKind::Page);
+            } else if y == 30 {
+                stop_share(&ctx);
+                start_share(&ctx);
+            }
+            let mut page = button_page("https://b.test/", "Save");
+            page["meta"]["scrollY"] = json!(y);
+            *one.capture.lock().unwrap() = Some(page);
+            call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+                .await
+                .unwrap();
+            assert!(ctx.state::<ActionMarks>().take().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_tab_that_is_no_scan_agent_tab_leaves_no_mark_while_a_scan_explores() {
         use crate::action_marks::ActionMarks;
         let (_, [one, _], ctx) = background_tabs();
@@ -1898,12 +1912,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_typed_secret_is_never_held_raw_in_a_mark() {
         use crate::action_marks::ActionMarks;
-        for (name, held) in [
-            ("Password", "••••••••"),
-            ("비밀번호", "••••••••"),
-            ("", "••••••••"),
-            ("Search", "hunter22"),
-        ] {
+        for name in ["Password", "비밀번호", "", "Search"] {
             let (_, [one, _], ctx) = background_tabs();
             let mut page = button_page("https://b.test/", name);
             page["nodes"][1]["role"]["value"] = json!("textbox");
@@ -1916,11 +1925,13 @@ mod tests {
                 index: 1,
                 browser: one.clone(),
             };
-            type_ref_in(&ctx, &tab, "r1", "hunter22", false)
+            type_ref_in(&ctx, &tab, "r1", "blue plum", false)
                 .await
                 .unwrap();
             let marks = ctx.state::<ActionMarks>().take();
-            assert_eq!(marks[0].typed.as_deref(), Some(held), "{name}");
+            assert!(!format!("{marks:?}").contains("blue plum"));
+            assert_eq!(marks[0].label, "••••••••", "{name}");
+            assert_eq!(marks[0].caption(), "Type ••••••••", "{name}");
         }
     }
 
