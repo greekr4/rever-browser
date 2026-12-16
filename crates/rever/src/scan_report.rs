@@ -227,9 +227,8 @@ pub(crate) struct ApiHost {
     pub(crate) why: Why,
     /// Commands observed in the scan's own tabs when building the two reports.
     pub(crate) observed: Option<HashSet<String>>,
-    /// Endpoints the scan saw on the host that have no shelf command, so no line in the
-    /// map and no tool in the export: the shelf keeps the newest [`MAX_ENDPOINTS`] of a
-    /// host, and a few templates do not join ([`joined`]).
+    /// Endpoints seen on this host without an exportable command, including
+    /// those added only to build report tables.
     pub(crate) uncommanded: usize,
 }
 
@@ -306,7 +305,8 @@ pub(crate) fn api_hosts(
     let used: Vec<&ShelfSite> = shelf.iter().filter(|s| !s.endpoints.is_empty()).collect();
     let mut hosts = ApiHosts::default();
     let unjoined = |site: &ShelfSite, ep: &ApiEndpoint| {
-        ep.origin == site.base_url && joined(std::slice::from_ref(site), ep).is_none()
+        ep.origin == site.base_url
+            && joined(std::slice::from_ref(site), ep).is_none_or(|e| e.report_only)
     };
     for site in &used {
         let called = calls.origin_called(&site.base_url);
@@ -1965,6 +1965,29 @@ pub(crate) mod tests {
             Vec::new(),
             String::new(),
         )
+    }
+
+    #[test]
+    fn scan_calls_warn_about_the_temporary_endpoint_in_both_reports() {
+        let shelf = [site(
+            ORIGIN,
+            vec![
+                structure("GET", "/real"),
+                ShelfEndpoint::report_only("GET", "/temporary", 1),
+            ],
+        )];
+        let seen = [
+            seen(ORIGIN, "GET", "/real"),
+            seen(ORIGIN, "GET", "/temporary"),
+        ];
+        let hosts = api_hosts(&shelf, &seen, &SiteCalls::default(), ORIGIN);
+        let left = LeftOut::default();
+        let mut input = api_report_input(ReportMeta::default(), ORIGIN, &seen, &hosts, None, 0);
+        input.notes = report_notes(&hosts, &left, Lang::En, false);
+        let map = api_map_markdown(&hosts, ORIGIN, 0, &Summaries::new(), &left, Lang::En);
+        let notice = "1 endpoint(s) the scan saw on 127.0.0.1:8780 have no command";
+        assert!(map.contains(notice));
+        assert!(rever_scan_report::render(&input).contains(notice));
     }
 
     #[test]
