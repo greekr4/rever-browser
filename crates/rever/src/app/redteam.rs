@@ -1186,11 +1186,7 @@ impl Browser {
                 None,
                 since,
             );
-            let items = crate::scan_summary::report_items(
-                &mut input.endpoints,
-                &captured,
-                scan.run_log.as_mut(),
-            );
+            let items = crate::scan_summary::report_items(&mut input.endpoints, &captured);
             input
                 .endpoints
                 .extend(self.api_framework_rows(scan, &hosts, cx));

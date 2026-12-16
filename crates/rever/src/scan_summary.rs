@@ -85,7 +85,7 @@ pub(crate) struct Item {
 
 #[cfg(test)]
 pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
-    report_items(&mut rows.to_vec(), captured, None)
+    report_items(&mut rows.to_vec(), captured)
 }
 
 /// Preserve fixed segments and :id. An extension is not part of the credential.
@@ -108,34 +108,14 @@ fn mask_path(path: &mut String, masked: &HashSet<String>) {
 /// The endpoints to summarize, one item each: the endpoints of this scan in report
 /// order, then those of an earlier session. When the bound is reached, the earlier
 /// ones are the ones left out. A framework file or a preflight is never one.
-pub(crate) fn report_items(
-    rows: &mut [EndpointRow],
-    captured: &[StoredRequest],
-    log: Option<&mut crate::scan::RunLog>,
-) -> Vec<Item> {
-    let pending = log
-        .iter()
-        .flat_map(|log| log.pending_api.iter().map(|(_, _, key)| key.as_str()));
+pub(crate) fn report_items(rows: &mut [EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
     let paths = rows
         .iter()
-        .map(|row| row.path.as_str())
-        .chain(pending)
-        .flat_map(|path| path.split('/'))
+        .flat_map(|row| row.path.split('/'))
         .filter(|s| s.len() > 40)
         .flat_map(|s| [s, s.rsplit_once('.').map_or(s, |(stem, _)| stem)])
         .collect();
     let masked = crate::scan_credentials::summary_credentials(captured, &paths);
-    if let Some(log) = log {
-        for (now, at, mut key) in std::mem::take(&mut log.pending_api) {
-            // Keys are METHOD scheme://host/path. Only the path is replaceable.
-            if let Some((start, _)) = key.match_indices('/').nth(2) {
-                let mut path = key.split_off(start);
-                mask_path(&mut path, &masked);
-                key.push_str(&path);
-            }
-            log.write(now, at, "api", serde_json::json!({"key":key}));
-        }
-    }
     for row in rows.iter_mut() {
         mask_path(&mut row.path, &masked);
     }

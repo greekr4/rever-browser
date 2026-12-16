@@ -88,7 +88,6 @@ fn scrub_deep(value: &Value) -> Value {
 pub struct RunLog {
     path: PathBuf,
     file: File,
-    pub(crate) pending_api: Vec<(u64, f64, String)>,
 }
 
 impl RunLog {
@@ -127,11 +126,7 @@ impl RunLog {
         let path = dir.join(format!("{purpose}-{host}-{stamp}.jsonl"));
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         prune(dir, KEEP);
-        Ok(Self {
-            path,
-            file,
-            pending_api: Vec::new(),
-        })
+        Ok(Self { path, file })
     }
 
     pub fn path(&self) -> &Path {

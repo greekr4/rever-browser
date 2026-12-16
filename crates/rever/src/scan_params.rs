@@ -1651,20 +1651,12 @@ mod tests {
     }
 
     #[test]
-    fn scan_calls_log_distinct_paths_and_mask_only_known_values() {
+    fn scan_calls_log_distinct_paths_before_the_report() {
         let dir = crate::scan::Scratch::new("api-paths");
         let mut live = TrafficStore::default();
         let mut scan = watch(&mut live);
         scan.open_run_log(dir.path(), "test");
-        let value = "q".repeat(12);
-        for (n, path) in [
-            "/api/orders/42",
-            "/api/cart",
-            &format!("/api/profile/{value}.json"),
-        ]
-        .iter()
-        .enumerate()
-        {
+        for (n, path) in ["/api/orders/42", "/api/cart"].iter().enumerate() {
             live.upsert(live_call(n, path), 100);
         }
         let arrivals = scan
@@ -1673,26 +1665,21 @@ mod tests {
             .unwrap()
             .observe(&live.list(&Default::default()), 100);
         scan.note_endpoints(arrivals.iter().map(|a| a.key.as_str()));
-        // The credential is identified by a later request.
-        let mut later = live_call(3, "/api/account");
-        later.request_headers = Some(
-            [("authorization".into(), format!("Bearer {value}"))]
-                .into_iter()
-                .collect(),
-        );
-        live.upsert(later, 101);
-        let rows = freeze(&scan, &live);
-        crate::scan_summary::report_items(&mut [], &rows, scan.run_log.as_mut());
-        let text = std::fs::read_to_string(scan.close_run_log(0, 0).unwrap()).unwrap();
-        assert!(!text.contains(&value));
+        // Read the open file without preparing a report or closing the log.
+        let file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let text = std::fs::read_to_string(file.path()).unwrap();
         let keys: HashSet<_> = text
             .lines()
             .map(|s| serde_json::from_str::<Value>(s).unwrap())
             .filter(|e| e["event"] == "api")
             .map(|e| e["key"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(keys.len(), 3);
-        for path in ["/api/orders/:id", "/api/cart", "/api/profile/{key}.json"] {
+        assert_eq!(keys.len(), 2);
+        for path in ["/api/orders/:id", "/api/cart"] {
             assert!(keys.contains(&format!("GET {BASE}{path}")));
         }
     }

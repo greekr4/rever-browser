@@ -43,7 +43,6 @@ mod run_log;
 pub use activity::{Activity, ActivityLog, Tag as ActivityTag, clean as clean_line};
 pub(crate) use endpoints::{CapturedRequest, ws_candidates};
 pub(crate) use probes::{ProbeOutcomes, run_probes};
-pub(crate) use run_log::RunLog;
 #[cfg(test)]
 pub(crate) use run_log::Scratch;
 
@@ -1095,7 +1094,7 @@ pub struct ScanRun {
     /// Why the scan stopped itself. `None` is the user's stop.
     stop_why: Option<String>,
     /// The scan's JSONL log under `scan-logs/`, once the app opened it.
-    pub(crate) run_log: Option<RunLog>,
+    run_log: Option<run_log::RunLog>,
     /// Workers and phase turns started so far: the last one's number in the log.
     workers_started: u32,
     /// Tokens every session of the scan spent, for the log.
@@ -4051,17 +4050,7 @@ impl ScanRun {
             *text = json!(run_log::MASK);
         }
         if let Some(log) = self.run_log.as_mut() {
-            let now = crate::app::now_ms();
-            // A later call can identify a credential in this path. Delay only
-            // the file entry, keeping the original timestamp and live activity.
-            if event == "api"
-                && self.purpose == ScanPurpose::ApiScan
-                && let Some(Value::String(key)) = fields.get_mut("key")
-            {
-                log.pending_api.push((now, at, std::mem::take(key)));
-            } else {
-                log.write(now, at, event, fields);
-            }
+            log.write(crate::app::now_ms(), at, event, fields);
         }
     }
 
