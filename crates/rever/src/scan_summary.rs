@@ -83,11 +83,32 @@ pub(crate) struct Item {
     pub(crate) earlier: bool,
 }
 
+#[cfg(test)]
+pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
+    report_items(&mut rows.to_vec(), captured)
+}
+
 /// The endpoints to summarize, one item each: the endpoints of this scan in report
 /// order, then those of an earlier session. When the bound is reached, the earlier
 /// ones are the ones left out. A framework file or a preflight is never one.
-pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
-    let masked = crate::scan_credentials::summary_credentials(captured);
+pub(crate) fn report_items(rows: &mut [EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
+    let paths = rows
+        .iter()
+        .flat_map(|r| r.path.split('/'))
+        .filter(|s| s.len() > 40)
+        .collect();
+    let masked = crate::scan_credentials::summary_credentials(captured, &paths);
+    // Use the same safe path for the report lookup, stored key and prompt.
+    for row in rows.iter_mut() {
+        if row.path.split('/').any(|s| masked.contains(s)) {
+            row.path = row
+                .path
+                .split('/')
+                .map(|s| if masked.contains(s) { "{key}" } else { s })
+                .collect::<Vec<_>>()
+                .join("/");
+        }
+    }
     let (now, earlier): (Vec<&EndpointRow>, Vec<&EndpointRow>) = rows
         .iter()
         .filter(|row| {
@@ -199,9 +220,13 @@ fn response_shape(
     masked: &HashSet<String>,
 ) -> Option<String> {
     let shelf = row.shelf.as_ref()?;
-    let body = shelf
+    // A missing or cut request may have supplied an echoed property name.
+    // In that case keep only the compiler's top-level pointers.
+    let evidence = shelf
         .example_request_id()
         .and_then(|id| captured.iter().find(|r| r.request_id == id))
+        .filter(|r| r.request_post_data_truncated != Some(true));
+    let body = evidence
         .filter(|r| r.response_body_base64 != Some(true))
         .and_then(|r| r.response_body.as_deref())
         .and_then(|body| serde_json::from_str::<Value>(body).ok());
@@ -216,11 +241,13 @@ fn response_shape(
                     if masked.contains(pointer.trim_start_matches('/')) {
                         return "/{key}".to_owned();
                     }
-                    pointer
-                        .split('/')
-                        .map(|part| summary_name(part, masked))
-                        .collect::<Vec<_>>()
-                        .join("/")
+                    let mut parts = pointer.trim_start_matches('/').split('/');
+                    let top = summary_name(parts.next().unwrap_or_default(), masked);
+                    if evidence.is_some() && parts.any(|part| masked.contains(part)) {
+                        format!("/{top}/{{key}}")
+                    } else {
+                        format!("/{top}")
+                    }
                 })
                 .collect();
             keys.sort_by_key(|key| key.contains("{key}"));

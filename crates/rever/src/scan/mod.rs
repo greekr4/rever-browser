@@ -202,6 +202,18 @@ pub fn pages_placeholder(purpose: ScanPurpose) -> String {
     default_pages(purpose).map_or_else(|| "all".to_owned(), |pages| pages.to_string())
 }
 
+/// Endpoint events are written before the scan knows which path segments
+/// are credentials. Keep the method and origin, and put a slot in the file.
+pub(crate) fn api_log_key(key: &str) -> String {
+    let Some((method, url)) = key.split_once(' ') else {
+        return "{key}".into();
+    };
+    let Ok(url) = url::Url::parse(url) else {
+        return "{key}".into();
+    };
+    format!("{method} {}/{{key}}", url.origin().ascii_serialization())
+}
+
 /// The Pages stat: pages seen, and the limit when there is one.
 pub fn pages_label(seen: u32, limit: Option<u32>) -> String {
     match limit {
@@ -3951,6 +3963,12 @@ impl ScanRun {
             return;
         }
         let mut fields = fields;
+        if event == "api"
+            && self.purpose == ScanPurpose::ApiScan
+            && let Some(key) = fields.get("key").and_then(Value::as_str)
+        {
+            fields["key"] = json!(api_log_key(key));
+        }
         // What a worker typed stays out of the file: the field may be a password.
         if event == "tool_call"
             && matches!(

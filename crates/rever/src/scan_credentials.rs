@@ -228,15 +228,18 @@ pub(crate) struct Credential {
 /// [`ApiHosts::full`]. A host whose calls sent none is left out.
 pub(crate) type Credentials = Vec<(String, Vec<Credential>)>;
 
-/// Only names that could otherwise pass key_segment need comparison. This set
+/// Compare names that could pass key_segment and any longer path segments. This set
 /// never leaves summary construction. Include rotated values and Set-Cookie,
 /// even when only the newest value is displayed in the report.
-pub(crate) fn summary_credentials(rows: &[StoredRequest]) -> HashSet<String> {
+pub(crate) fn summary_credentials(
+    rows: &[StoredRequest],
+    paths: &HashSet<&str>,
+) -> HashSet<String> {
     let mut names = HashSet::new();
     for row in rows {
         let mut budget = BODY_SEARCHED;
         for (.., value) in sent(row, &mut budget) {
-            if value.len() <= 40 {
+            if value.len() <= 40 || paths.contains(value.as_str()) {
                 names.insert(value);
             }
         }
@@ -247,7 +250,7 @@ pub(crate) fn summary_credentials(rows: &[StoredRequest]) -> HashSet<String> {
                         line.split(';').next().unwrap_or_default().split_once('=')
                         && credential_name(key.trim())
                         && real_value(value.trim())
-                        && value.trim().len() <= 40
+                        && (value.trim().len() <= 40 || paths.contains(value.trim()))
                     {
                         names.insert(value.trim().to_owned());
                     }

@@ -1605,6 +1605,82 @@ mod tests {
     }
 
     #[test]
+    fn scan_calls_hide_unverifiable_names_and_path_values() {
+        let run = |letter: char, cut: bool| {
+            let value = letter.to_string().repeat(12);
+            let path = if cut {
+                "/api/profile".to_owned()
+            } else {
+                format!("/api/{value}")
+            };
+            let mut hosts = hosts(vec![structure("POST", &path)]);
+            hosts.full[0].site.endpoints[0].command.response_pointers =
+                vec![format!("/profile/{value}")];
+            let mut live = TrafficStore::default();
+            let scan = watch(&mut live);
+            let mut row = live_call(1, &path);
+            row.method = Some("POST".into());
+            if cut {
+                row.request_post_data = Some(
+                    serde_json::json!({
+                        "padding":"x".repeat(KEEP_BODY), "access_token":value
+                    })
+                    .to_string(),
+                );
+            } else {
+                row.request_headers = Some(
+                    [("authorization".into(), format!("Bearer {value}"))]
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            row.response_body =
+                Some(serde_json::json!({"profile":{(value.clone()):true}}).to_string());
+            live.upsert(row, 100);
+            let arrivals = scan
+                .capture
+                .lock()
+                .unwrap()
+                .observe(&[live.get("1").unwrap()], 100);
+            let log = crate::scan::api_log_key(&arrivals[0].key);
+            for n in 2..602 {
+                live.upsert(live_call(n, "/_next/static/page.js"), 101);
+            }
+            let rows = freeze(&scan, &live);
+            let seen = scan.api_seen();
+            mark(&mut hosts, &rows, &seen);
+            let input = crate::scan_report::api_report_input(
+                Default::default(),
+                BASE,
+                &seen,
+                &hosts,
+                None,
+                100,
+            );
+            let items = crate::scan_summary::items(&input.endpoints, &rows);
+            assert_eq!(items.len(), 1);
+            let prompt = crate::scan_summary::prompt(&items, Lang::En);
+            assert!(!prompt.contains(&value));
+            assert!(!items[0].key.2.contains(&value));
+            assert!(!log.contains(&value));
+            if cut {
+                let old = crate::scan_summary::items(&input.endpoints, &[]);
+                assert!(!old[0].line.contains(&value));
+                assert!(items[0].line.contains("keys /profile"));
+            }
+            (
+                prompt,
+                items[0].key.clone(),
+                crate::summary_store::hash(&items[0].line),
+                log,
+            )
+        };
+        for cut in [true, false] {
+            assert!(run('q', cut) == run('z', cut));
+        }
+    }
+
+    #[test]
     fn scan_calls_keep_only_the_newest_of_each_section_endpoint() {
         let mut live = TrafficStore::default();
         let scan = watch(&mut live);
