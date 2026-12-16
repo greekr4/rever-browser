@@ -13,7 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rever_analysis::triggered_requests::{ActionWindows, MAX_TRIGGERED, format_triggered_requests};
 use rever_scope::scope::scope_block_for_url;
-use rever_snapshot::snapshot::{RefEntry, SnapshotOptions, SnapshotStats};
+use rever_snapshot::snapshot::{RefEntry, SnapshotOptions, SnapshotResult, SnapshotStats};
 use rever_tools_api::tool::{BoxFuture, TabInfo, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{Content, ResultStore, ToolResult, err, ok_image};
 use serde_json::{Value, json};
@@ -144,7 +144,7 @@ async fn snapshot_after_reporting(
                 called,
             )
         };
-        let tree = marked_tree(ctx, tab.map(|tab| tab.index), &snap.url, snap.tree);
+        let tree = marked_tree(ctx, tab.map(|tab| tab.index), &snap).unwrap_or(snap.tree);
         let text = format!(
             "{action_result}\n\n--- snapshot (refs from previous snapshot are now stale) ---\nurl: {}\ntitle: {}\n\n{tree}{}{triggered}",
             snap.url,
@@ -171,18 +171,32 @@ fn label_of(entry: &RefEntry) -> String {
     }
 }
 
-/// `tree` with the marks of an exploring scan ([`ExploreShare`]) when one runs and a
-/// tab is named. Unchanged otherwise.
-fn marked_tree(ctx: &ToolContext, tab: Option<usize>, url: &str, tree: String) -> String {
-    let Some(tab) = tab else {
-        return tree;
-    };
+/// Annotate a worker snapshot and report viewport movement through the gesture queue.
+fn marked_tree(ctx: &ToolContext, tab: Option<usize>, snap: &SnapshotResult) -> Option<String> {
+    let tab = tab?;
+    let share = ctx.state::<ExploreShare>();
+    // The tab's ordinary snapshot already measured the viewport. No extra page call.
+    if snap.scroll_delta_y.abs() >= 1.0 && share.has_snapshot(tab) {
+        use crate::action_marks::{ActionMark, ActionMarks, MarkKind};
+        ctx.state::<ActionMarks>().push(ActionMark {
+            tab,
+            kind: if snap.scroll_delta_y > 0.0 {
+                MarkKind::ScrollDown
+            } else {
+                MarkKind::ScrollUp
+            },
+            point: crate::action_marks::RefPoint {
+                x: snap.viewport_size.0 / 2.0,
+                y: snap.viewport_size.1 / 2.0,
+                ..Default::default()
+            },
+            label: String::new(),
+        });
+    }
     let snapshotter = snapshotter_for(ctx, Some(tab));
-    ctx.state::<ExploreShare>()
-        .annotate(tab, url, &tree, |r| {
-            snapshotter.ref_entry(r).map(|entry| label_of(&entry))
-        })
-        .unwrap_or(tree)
+    share.annotate(tab, &snap.url, &snap.tree, |r| {
+        snapshotter.ref_entry(r).map(|entry| label_of(&entry))
+    })
 }
 
 /// What an exploring scan said about pressing a ref of a tab.
@@ -397,7 +411,7 @@ tool!(
         let snap = snapshotter_for(ctx, index)
             .take_snapshot(browser.as_ref(), opts)
             .await?;
-        let tree = marked_tree(ctx, index, &snap.url, snap.tree);
+        let tree = marked_tree(ctx, index, &snap).unwrap_or(snap.tree);
         let mut text = format!(
             "url: {}\ntitle: {}\n\n{tree}{}",
             snap.url,
@@ -1820,23 +1834,61 @@ mod tests {
         let marks = ctx.state::<ActionMarks>().take();
         let seen: Vec<_> = marks
             .iter()
-            .map(|mark| {
-                (
-                    mark.tab,
-                    mark.kind,
-                    mark.point.x,
-                    mark.label.as_str(),
-                    mark.typed.as_deref(),
-                )
-            })
+            .map(|mark| (mark.tab, mark.kind, mark.point.x, mark.label.as_str()))
             .collect();
         assert_eq!(
             seen,
             [
-                (1, MarkKind::Click, 100.0, "button \"Save\"", None),
-                (1, MarkKind::Type, 100.0, "button \"Save\"", Some("hello")),
+                (1, MarkKind::Click, 100.0, "button \"Save\""),
+                (1, MarkKind::Type, 100.0, "••••••••"),
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_same_page_scroll_changes_on_a_worker_tab_reach_the_view() {
+        use crate::action_marks::{ActionMarks, MarkKind};
+        let (_, [one, _], ctx) = background_tabs();
+        start_share(&ctx);
+        for (url, y) in [("a", 40), ("a", 140), ("a", 140), ("a", 20), ("b", 0)] {
+            let mut page = button_page(&format!("https://{url}.test/"), "Save");
+            page["meta"]["scrollY"] = json!(y);
+            page["meta"]["innerWidth"] = json!(800);
+            page["meta"]["innerHeight"] = json!(600);
+            *one.capture.lock().unwrap() = Some(page);
+            call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+                .await
+                .unwrap();
+        }
+        let marks = ctx.state::<ActionMarks>().take();
+        assert_eq!((marks[0].point.x, marks[0].point.y), (400.0, 300.0));
+        assert_eq!(
+            marks.iter().map(|m| (m.tab, m.kind)).collect::<Vec<_>>(),
+            [(1, MarkKind::ScrollDown), (1, MarkKind::ScrollUp)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reload_and_new_scan_reset_scroll_even_at_the_same_url() {
+        use crate::action_marks::{ActionMarks, MarkKind, page_changed, stop_share};
+        let (_, [one, _], ctx) = background_tabs();
+        start_share(&ctx);
+        for y in [10, 20, 30] {
+            if y == 20 {
+                page_changed(&ctx, 1);
+                assert_eq!(ctx.state::<ActionMarks>().take()[0].kind, MarkKind::Page);
+            } else if y == 30 {
+                stop_share(&ctx);
+                start_share(&ctx);
+            }
+            let mut page = button_page("https://b.test/", "Save");
+            page["meta"]["scrollY"] = json!(y);
+            *one.capture.lock().unwrap() = Some(page);
+            call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+                .await
+                .unwrap();
+            assert!(ctx.state::<ActionMarks>().take().is_empty());
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1860,12 +1912,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_typed_secret_is_never_held_raw_in_a_mark() {
         use crate::action_marks::ActionMarks;
-        for (name, held) in [
-            ("Password", "••••••••"),
-            ("비밀번호", "••••••••"),
-            ("", "••••••••"),
-            ("Search", "hunter22"),
-        ] {
+        for name in ["Password", "비밀번호", "", "Search"] {
             let (_, [one, _], ctx) = background_tabs();
             let mut page = button_page("https://b.test/", name);
             page["nodes"][1]["role"]["value"] = json!("textbox");
@@ -1878,11 +1925,13 @@ mod tests {
                 index: 1,
                 browser: one.clone(),
             };
-            type_ref_in(&ctx, &tab, "r1", "hunter22", false)
+            type_ref_in(&ctx, &tab, "r1", "blue plum", false)
                 .await
                 .unwrap();
             let marks = ctx.state::<ActionMarks>().take();
-            assert_eq!(marks[0].typed.as_deref(), Some(held), "{name}");
+            assert!(!format!("{marks:?}").contains("blue plum"));
+            assert_eq!(marks[0].label, "••••••••", "{name}");
+            assert_eq!(marks[0].caption(), "Type ••••••••", "{name}");
         }
     }
 

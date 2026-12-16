@@ -404,6 +404,11 @@ impl EndpointMap {
         key
     }
 
+    /// Borrow the map in insertion order for counts that need no sorting.
+    pub fn entries(&self) -> &[ApiEndpoint] {
+        &self.buckets
+    }
+
     /// The endpoints, most-called first.
     pub fn sorted(&self) -> Vec<ApiEndpoint> {
         let mut endpoints = self.buckets.clone();

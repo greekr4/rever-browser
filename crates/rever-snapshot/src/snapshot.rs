@@ -244,6 +244,12 @@ pub struct SnapshotResult {
     pub title: String,
     pub tree: String,
     pub stats: SnapshotStats,
+    /// Movement between two captures of this page, for the watch view only.
+    #[serde(skip)]
+    pub scroll_delta_y: f64,
+    /// CSS pixels, for placing a scroll before there is a pointer position.
+    #[serde(skip)]
+    pub viewport_size: (f64, f64),
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1152,6 +1158,7 @@ struct State {
     /// request" is how a response field gets traced to the UI that renders it.
     previous_ref_targets: HashSet<u64>,
     previous_url: String,
+    previous_scroll_y: Option<f64>,
     /// Which filtering mode produced the baseline. A viewport-filtered snapshot and
     /// a full one contain different node sets, so comparing across them reports
     /// everything the filter had hidden as newly appeared — the first run of this
@@ -1180,6 +1187,11 @@ impl Default for Snapshotter {
 impl Snapshotter {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A new document may have the same URL but starts a new scroll history.
+    pub fn reset_scroll(&self) {
+        self.state().previous_scroll_y = None;
     }
 
     /// What a ref of the current snapshot points at.
@@ -1233,7 +1245,10 @@ impl Snapshotter {
         // shortcut: a flat pause, because the engine reports no network-idle signal
         // to wait on; wait on that instead once `Browser` can say when a page is idle.
         sleep(self.settle_delay).await;
-        let second = self.capture_snapshot(browser, opts).await?;
+        let mut second = self.capture_snapshot(browser, opts).await?;
+        if second.url == first.url {
+            second.scroll_delta_y += first.scroll_delta_y;
+        }
         Ok(if second.stats.refs > 0 { second } else { first })
     }
 
@@ -1285,10 +1300,18 @@ impl Snapshotter {
             state.refs = built.refs;
             state.frame_refs.clear();
             state.previous_ref_targets = built.ref_targets;
+            let scroll_delta_y = if !meta.url.is_empty() && state.previous_url == meta.url {
+                meta.scroll_y - state.previous_scroll_y.unwrap_or(meta.scroll_y)
+            } else {
+                0.0
+            };
+            state.previous_scroll_y = Some(meta.scroll_y);
             state.previous_url = meta.url.clone();
             state.previous_pruned = pruned;
 
             let result = SnapshotResult {
+                scroll_delta_y,
+                viewport_size: (meta.inner_width, meta.inner_height),
                 url: meta.url,
                 title: meta.title,
                 tree: built.tree,

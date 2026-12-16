@@ -2,6 +2,7 @@
 //! header with the target and the counts, the page of one agent large and live, and
 //! the scan log under it. The page is shown only: no input reaches it from here.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -22,57 +23,137 @@ use crate::scan::{
     shown_agent,
 };
 
-/// How long a mark shows over the live view. The cursor glides to its point first.
+/// The chip and trail fade, but each agent keeps its last destination across pages.
 const MARK_LIFE: Duration = Duration::from_millis(1600);
-const GLIDE: Duration = Duration::from_millis(250);
-/// Marks the view keeps at most.
+const GLIDE: Duration = Duration::from_millis(480);
 const MARK_CAP: usize = 16;
 
-/// Where a scan worker acted on its tab, as the scan view marks it over the page.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ScanMark {
-    /// The tab's `browser_tabs` index.
-    pub tab: usize,
-    pub kind: MarkKind,
-    /// The element's box in the page's CSS pixels: left, top, width and height.
-    pub rect: (f32, f32, f32, f32),
-    /// The point acted on, in the page's CSS pixels.
-    pub point: (f32, f32),
-    /// Where the agent's cursor was before, for its glide.
-    pub from: Option<(f32, f32)>,
-    /// The action in plain words, masked and scrubbed.
-    pub caption: String,
-    pub at: Instant,
+    tab: usize,
+    kind: MarkKind,
+    rect: (f32, f32, f32, f32),
+    // CSS coordinates. A scroll before the first target uses the picture's centre.
+    point: (f32, f32),
+    from: Option<(f32, f32)>,
+    caption: gpui::SharedString,
+    at: Instant,
 }
 
-/// Add the marks the tools `taken` to the `kept` ones: those past their life go, and
-/// the newest [`MARK_CAP`] stay. Typed text shows as dots unless the field has a
-/// name that is no secret.
+fn glide(age: Duration) -> f32 {
+    1.0 - (1.0 - (age.as_secs_f32() / GLIDE.as_secs_f32()).min(1.0)).powi(3)
+}
+
+impl ScanMark {
+    fn press_and_ripple(&self, now: Instant) -> Option<(f32, f32)> {
+        match self.kind {
+            MarkKind::Click | MarkKind::Type | MarkKind::Page => {
+                arrival(now.saturating_duration_since(self.at))
+            }
+            MarkKind::ScrollUp | MarkKind::ScrollDown => None,
+        }
+    }
+
+    fn position(&self, now: Instant) -> (f32, f32) {
+        let (x, y) = self.point;
+        let (a, b) = self.from.unwrap_or((x, y));
+        let t = glide(now.saturating_duration_since(self.at));
+        (a + (x - a) * t, b + (y - b) * t)
+    }
+}
+
+fn watched_mark(marks: &[ScanMark], tab: usize) -> Option<&ScanMark> {
+    marks.iter().find(|mark| mark.tab == tab)
+}
+
 pub(crate) fn keep_marks(kept: &mut Vec<ScanMark>, taken: Vec<ActionMark>, now: Instant) {
-    kept.retain(|mark| now.saturating_duration_since(mark.at) < MARK_LIFE);
     for mark in taken {
-        let from = kept
-            .iter()
-            .rev()
-            .find(|old| old.tab == mark.tab)
-            .map(|old| old.point);
-        let caption = match mark.kind {
-            MarkKind::Click => format!("Click {}", mark.label),
-            MarkKind::Type => format!("Type \"{}\"", mark.typed.as_deref().unwrap_or_default()),
-        };
+        // Navigation invalidates the element, not the pointer's motion or arrival.
+        if mark.kind == MarkKind::Page {
+            if let Some(old) = kept.iter_mut().find(|old| old.tab == mark.tab) {
+                if matches!(old.kind, MarkKind::ScrollUp | MarkKind::ScrollDown) {
+                    old.at = now - MARK_LIFE;
+                }
+                old.kind = MarkKind::Page;
+                old.caption = "".into();
+                old.rect = (0., 0., 0., 0.);
+            }
+            continue;
+        }
+        let old = watched_mark(kept, mark.tab);
+        // Measuring a target can scroll it into view before the next snapshot.
+        if matches!(mark.kind, MarkKind::ScrollUp | MarkKind::ScrollDown)
+            && old.is_some_and(|old| {
+                matches!(old.kind, MarkKind::Click | MarkKind::Type | MarkKind::Page)
+                    && now.saturating_duration_since(old.at) < MARK_LIFE
+            })
+        {
+            continue;
+        }
+        let from = old.map(|old| old.position(now));
+        kept.retain(|old| old.tab != mark.tab);
         let p = mark.point;
+        let target = (p.x as f32, p.y as f32);
+        let point = if matches!(mark.kind, MarkKind::ScrollUp | MarkKind::ScrollDown) {
+            from.unwrap_or(target)
+        } else {
+            target
+        };
         kept.push(ScanMark {
             tab: mark.tab,
             kind: mark.kind,
             rect: (p.left as f32, p.top as f32, p.width as f32, p.height as f32),
-            point: (p.x as f32, p.y as f32),
+            point,
             from,
-            caption: clean_line(&caption),
+            caption: clean_line(&mark.caption()).into(),
             at: now,
         });
     }
     let over = kept.len().saturating_sub(MARK_CAP);
     kept.drain(..over);
+}
+
+/// Cursor scale and ripple progress during the 650 ms after landing.
+fn arrival(age: Duration) -> Option<(f32, f32)> {
+    let elapsed = age.checked_sub(GLIDE)?;
+    if elapsed >= Duration::from_millis(650) {
+        return None;
+    }
+    let t = elapsed.as_secs_f32();
+    let press = (std::f32::consts::PI * (t / 0.25).min(1.0)).sin();
+    Some((1.0 - 0.2 * press, t / 0.65))
+}
+
+fn breath(age: Duration) -> f32 {
+    let idle = age.saturating_sub(MARK_LIFE).as_secs_f32();
+    0.5 - 0.5 * (std::f32::consts::TAU * idle / 1.2).cos()
+}
+
+fn chip_alpha(age: Duration) -> f32 {
+    (MARK_LIFE.saturating_sub(age).as_secs_f32() / 0.2).min(1.0)
+}
+
+fn bracket_alpha(age: Duration) -> f32 {
+    0.35 + 0.65 * chip_alpha(age)
+}
+
+fn trail_alpha(age: Duration) -> f32 {
+    0.8 * MARK_LIFE.saturating_sub(age).as_secs_f32() / MARK_LIFE.as_secs_f32()
+}
+
+fn frame_delay(
+    running: bool,
+    visible: bool,
+    active: bool,
+    age: Option<Duration>,
+) -> Option<Duration> {
+    if !running || !visible {
+        None
+    } else if age.is_some_and(|age| age < MARK_LIFE) {
+        Some(Duration::ZERO)
+    } else {
+        active.then_some(Duration::from_millis(if age.is_some() { 60 } else { 275 }))
+    }
 }
 
 /// The box `rect` of a page `page` CSS pixels wide and high takes in `area`, the box
@@ -89,121 +170,344 @@ fn page_box(area: Bounds<Pixels>, page: (f32, f32), rect: (f32, f32, f32, f32)) 
     )
 }
 
-/// The `marks` of the shown agent over its page of `shape` device pixels at `scale`,
-/// in its `color`: the element's outline, a ring that widens and fades where it
-/// clicked, and for the newest one its cursor, gliding from the last point, with
-/// the action beside the element. Nothing reaches the page.
-fn marks_over(marks: Vec<ScanMark>, shape: (u32, u32), scale: f32, color: u32) -> gpui::Canvas<()> {
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, cx| {
-            let area = fit_inside(bounds, shape.0, shape.1);
-            let page = (shape.0 as f32 / scale, shape.1 as f32 / scale);
-            let now = Instant::now();
-            let tint = |alpha: f32| Hsla {
-                a: alpha,
-                ..Hsla::from(rgb(color))
+// The timer belongs to the painted canvas. Dropping it (hidden tab, full log,
+// pause or end) cancels its one outstanding wake, even if another view redraws.
+fn schedule_frame(
+    age: Option<Duration>,
+    tab: usize,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+    running: impl Fn(&gpui::App) -> bool + 'static,
+) {
+    let Some(delay) = frame_delay(
+        running(cx),
+        window.is_visible(),
+        window.is_window_active(),
+        age,
+    ) else {
+        return;
+    };
+    if delay.is_zero() {
+        let view = window.current_view();
+        window.on_next_frame(move |window, cx| {
+            if window.is_visible() && running(cx) {
+                cx.notify(view);
+            }
+        });
+        return;
+    }
+    let wake = window.use_keyed_state(("scan-cursor", tab), cx, |_, _| None::<gpui::Task<()>>);
+    wake.update(cx, |task, cx| {
+        if task.is_none() {
+            *task = Some(cx.spawn_in(window, async move |wake, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = wake.update_in(cx, |task, window, cx| {
+                    *task = None;
+                    if window.is_visible() && window.is_window_active() && running(cx) {
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+    });
+}
+
+fn tint(color: u32, alpha: f32) -> Hsla {
+    Hsla {
+        a: alpha,
+        ..Hsla::from(rgb(color))
+    }
+}
+
+fn paint_arrow(window: &mut gpui::Window, tip: gpui::Point<Pixels>, scale: f32, alpha: f32) {
+    for (mut path, color) in [
+        (gpui::PathBuilder::fill(), CRT_GREEN),
+        (gpui::PathBuilder::stroke(px(1.3)), CRT_BG),
+    ] {
+        path.move_to(tip);
+        for (x, y) in [
+            (0., 15.),
+            (4.2, 11.4),
+            (7., 17.7),
+            (9.5, 16.6),
+            (6.7, 10.4),
+            (12.3, 10.),
+        ] {
+            path.line_to(point(tip.x + px(x * scale), tip.y + px(y * scale)));
+        }
+        path.close();
+        if let Ok(path) = path.build() {
+            window.paint_path(path, tint(color, alpha));
+        }
+    }
+}
+
+fn paint_chip(
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+    area: Bounds<Pixels>,
+    at: gpui::Point<Pixels>,
+    caption: gpui::SharedString,
+    alpha: f32,
+) {
+    let run = TextRun {
+        len: caption.len(),
+        font: window.text_style().font(),
+        color: tint(CRT_BG, alpha),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window
+        .text_system()
+        .shape_line(caption, px(11.), &[run], None);
+    let width = line.width + px(10.);
+    let origin = point(
+        at.x.min(area.right() - width).max(area.left()),
+        at.y.min(area.bottom() - px(18.)).max(area.top()),
+    );
+    window.paint_quad(quad(
+        Bounds::new(origin, size(width, px(18.))),
+        px(3.),
+        tint(CRT_GREEN, alpha),
+        px(0.),
+        transparent_black(),
+        BorderStyle::Solid,
+    ));
+    let _ = line.paint(
+        point(origin.x + px(5.), origin.y + px(2.)),
+        px(14.),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
+fn paint_mark(
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+    mark: &ScanMark,
+    area: Bounds<Pixels>,
+    page: (f32, f32),
+    now: Instant,
+    live: bool,
+) {
+    let age = now.saturating_duration_since(mark.at);
+    let secs = age.as_secs_f32();
+    let map = |(x, y)| page_box(area, page, (x, y, 0., 0.)).origin;
+    let mut cursor = map(mark.position(now));
+    let alpha = chip_alpha(age);
+    let mut press = 1.;
+    let chip = match mark.kind {
+        MarkKind::Page => cursor,
+        MarkKind::ScrollUp | MarkKind::ScrollDown => {
+            let sign = if mark.kind == MarkKind::ScrollDown {
+                1.
+            } else {
+                -1.
             };
-            let newest = marks.len().saturating_sub(1);
-            let mut alive = false;
-            for (index, mark) in marks.iter().enumerate() {
-                let age = now.saturating_duration_since(mark.at);
-                if age >= MARK_LIFE {
-                    continue;
+            if secs < 0.9 {
+                let t = secs / 0.9;
+                let mut path = gpui::PathBuilder::stroke(px(2.));
+                let x = (cursor.x + px(22.)).min(area.right() - px(7.));
+                for i in 0..3 {
+                    let y = cursor.y + px(sign * (32. * t - 14. + i as f32 * 7.));
+                    path.move_to(point(x - px(5.), y));
+                    path.line_to(point(x, y + px(sign * 4.)));
+                    path.line_to(point(x + px(5.), y));
                 }
-                alive = true;
-                let fade = 1.0 - age.as_secs_f32() / MARK_LIFE.as_secs_f32();
-                let element = page_box(area, page, mark.rect);
-                window.paint_quad(quad(
-                    element,
-                    px(3.0),
-                    transparent_black(),
-                    px(2.0),
-                    tint(fade),
-                    BorderStyle::Solid,
-                ));
-                let at = page_box(area, page, (mark.point.0, mark.point.1, 0.0, 0.0)).origin;
-                if mark.kind == MarkKind::Click {
-                    let r = 6.0 + 16.0 * (1.0 - fade);
-                    window.paint_quad(quad(
-                        Bounds::new(
-                            point(at.x - px(r), at.y - px(r)),
-                            size(px(2.0 * r), px(2.0 * r)),
-                        ),
-                        px(r),
-                        transparent_black(),
-                        px(2.0),
-                        tint(fade),
-                        BorderStyle::Solid,
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, tint(CRT_GREEN, (1. - t).min(t * 4.)));
+                }
+            }
+            point(cursor.x + px(34.), cursor.y - px(10.))
+        }
+        MarkKind::Click | MarkKind::Type => {
+            if age < MARK_LIFE
+                && let Some(from) = mark.from
+            {
+                let (a, b) = (map(from), map(mark.point));
+                let (dx, dy) = (f32::from(b.x - a.x), f32::from(b.y - a.y));
+                let count = (dx.hypot(dy) / 8.).min(256.) as usize;
+                for i in 0..count {
+                    let t = i as f32 / count as f32;
+                    let dot = point(a.x + px(dx * t - 1.), a.y + px(dy * t - 1.));
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(dot, size(px(2.), px(2.))),
+                        tint(CRT_GREEN, trail_alpha(age)),
                     ));
                 }
-                if index != newest {
-                    continue;
+            }
+            let target = page_box(area, page, mark.rect).dilate(px(16. - 13. * glide(age)));
+            let green = tint(CRT_GREEN, bracket_alpha(age));
+            let w = px(12.).min(target.size.width / 2.);
+            let h = px(12.).min(target.size.height / 2.);
+            for (x, vx) in [
+                (target.left(), target.left()),
+                (target.right() - w, target.right() - px(2.)),
+            ] {
+                for (y, hy) in [
+                    (target.top(), target.top()),
+                    (target.bottom() - h, target.bottom() - px(2.)),
+                ] {
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(point(x, hy), size(w, px(2.))),
+                        green,
+                    ));
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(point(vx, y), size(px(2.), h)),
+                        green,
+                    ));
                 }
-                let glide = (age.as_secs_f32() / GLIDE.as_secs_f32()).min(1.0);
-                let from = mark.from.map_or(at, |from| {
-                    page_box(area, page, (from.0, from.1, 0.0, 0.0)).origin
-                });
-                let cursor = point(
-                    from.x + (at.x - from.x) * glide,
-                    from.y + (at.y - from.y) * glide,
-                );
-                window.paint_quad(quad(
-                    Bounds::new(
-                        point(cursor.x - px(6.0), cursor.y - px(6.0)),
-                        size(px(12.0), px(12.0)),
-                    ),
-                    px(6.0),
-                    tint(fade.max(0.4)),
-                    px(2.0),
-                    Hsla::white(),
-                    BorderStyle::Solid,
-                ));
-                let run = TextRun {
-                    len: mark.caption.len(),
-                    font: window.text_style().font(),
-                    color: Hsla::from(rgb(CRT_BG)),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line = window.text_system().shape_line(
-                    mark.caption.clone().into(),
-                    px(11.0),
-                    &[run],
-                    None,
-                );
-                let width = line.width + px(10.0);
-                // Beside the element, or under it when the page has no room on its right.
-                let origin = if element.right() + px(6.0) + width <= area.right() {
-                    point(element.right() + px(6.0), element.origin.y)
+            }
+            let above = target.top() - px(22.);
+            point(
+                target.left(),
+                if above < area.top() {
+                    target.bottom() + px(4.)
                 } else {
-                    point(element.origin.x, element.bottom() + px(4.0))
+                    above
+                },
+            )
+        }
+    };
+    if let Some((scale, t)) = mark.press_and_ripple(now) {
+        press = scale;
+        let r = px(6. + 32. * t * (2. - t));
+        window.paint_quad(quad(
+            Bounds::new(point(cursor.x - r, cursor.y - r), size(r * 2., r * 2.)),
+            r,
+            transparent_black(),
+            px(2.),
+            tint(CRT_GREEN, 1. - t),
+            BorderStyle::Solid,
+        ));
+    }
+    if alpha > 0. && !mark.caption.is_empty() {
+        paint_chip(window, cx, area, chip, mark.caption.clone(), alpha);
+    }
+    let breath = if live && window.is_visible() && window.is_window_active() {
+        breath(age)
+    } else {
+        0.
+    };
+    cursor.y += px(1.5 * breath);
+    paint_arrow(window, cursor, press, 1. - 0.55 * breath);
+}
+
+/// The live picture and caption publish their actual positions during layout.
+/// GPUI reuses these bounds with the browser's cached draw commands.
+#[derive(Default)]
+pub(crate) struct WatchAreas {
+    picture: Cell<Bounds<Pixels>>,
+    page: Cell<(f32, f32)>,
+    dots: Cell<Bounds<Pixels>>,
+    pub(super) panel_top: Cell<Option<Pixels>>,
+}
+
+impl WatchAreas {
+    /// Only the paint mask shrinks. CSS coordinates still map to the whole picture.
+    fn clip(&self, mut bounds: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+        if let Some(top) = self.panel_top.get() {
+            bounds.size.height = bounds.size.height.min(top - bounds.top());
+        }
+        (bounds.size.width > px(0.) && bounds.size.height > px(0.)).then_some(bounds)
+    }
+
+    fn can_animate(&self, cursor: bool) -> bool {
+        (cursor && self.clip(self.picture.get()).is_some()) || self.clip(self.dots.get()).is_some()
+    }
+}
+
+/// Notifying a nested GPUI view also invalidates its ancestors. Keep the watch
+/// canvas beside the cached browser so only this small window root renders on a tick.
+pub(crate) struct BrowserWindow(pub gpui::Entity<Browser>);
+
+fn watch_stack<T: Render>(base: gpui::Entity<T>) -> gpui::Div {
+    div()
+        .size_full()
+        .relative()
+        .child(base.cached(gpui::StyleRefinement::default().size_full()))
+}
+
+impl Render for BrowserWindow {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let browser = self.0.read(cx);
+        if !browser.watch_exposed(cx) {
+            return self.0.clone().into_any_element();
+        }
+        let view = self.0.clone();
+        let overlay = canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                let browser = view.read(cx);
+                let Some(agent) = shown_agent(&browser.scan_agents, browser.scan_view_agent) else {
+                    return;
                 };
-                window.paint_quad(quad(
-                    Bounds::new(origin, size(width, px(16.0))),
-                    px(3.0),
-                    tint(fade.max(0.4)),
-                    px(0.0),
-                    transparent_black(),
-                    BorderStyle::Solid,
-                ));
-                let _ = line.paint(
-                    point(origin.x + px(5.0), origin.y + px(1.0)),
-                    px(14.0),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            }
-            // The marks fade on their own: the view draws again until they are gone.
-            if alive {
-                window.request_animation_frame();
-            }
-        },
-    )
-    .size_full()
+                let tab = agent.tab;
+                let Some(scan) = browser.scan.as_ref() else {
+                    return;
+                };
+                let areas = &browser.watch_areas;
+                let area = areas.picture.get();
+                let page = areas.page.get();
+                let live = browser.watch_running(tab);
+                let thinking = live.then(|| scan.thinking(tab)).flatten();
+                let shot_time = scan.ui_shot_time;
+                let now = shot_time.unwrap_or_else(Instant::now);
+                let mark = watched_mark(&browser.scan_marks, tab).cloned();
+                let age = mark
+                    .as_ref()
+                    .map(|mark| now.saturating_duration_since(mark.at));
+                let dots = areas.dots.get();
+                if let Some(label) = thinking
+                    && window.is_visible()
+                    && window.is_window_active()
+                    && let Some(bounds) = areas.clip(dots)
+                {
+                    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                        for i in 0..label.len().saturating_sub("thinking".len()) {
+                            let dot = point(
+                                dots.left() + px(3. + 7. * i as f32),
+                                dots.center().y + px(3.),
+                            );
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(dot, size(px(2.), px(2.))),
+                                rgb(CRT_FG),
+                            ));
+                        }
+                    });
+                }
+                if let Some(mark) = mark
+                    && let Some(bounds) = areas.clip(area)
+                {
+                    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                        paint_mark(window, cx, &mark, area, page, now, live);
+                    });
+                } else if thinking.is_none() {
+                    return;
+                }
+                if live && shot_time.is_none() {
+                    let view = view.downgrade();
+                    schedule_frame(age, tab, window, cx, move |cx| {
+                        view.upgrade().is_some_and(|view| {
+                            let browser = view.read(cx);
+                            browser.watch_exposed(cx)
+                                && browser.watch_running(tab)
+                                && browser.watch_areas.can_animate(age.is_some())
+                        })
+                    });
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+        watch_stack(self.0.clone())
+            .font_family(MONO)
+            .child(overlay)
+            .into_any_element()
+    }
 }
 
 /// The activity log's share of the centre's height when the scan view opens.
@@ -356,6 +660,46 @@ fn path_of(page: &str) -> String {
 }
 
 impl Browser {
+    // A sibling canvas paints last. Keep it behind dialogs by omitting it while
+    // a window overlay is open, and use the normal browser view everywhere else.
+    fn watch_exposed(&self, cx: &gpui::App) -> bool {
+        self.tabs[self.active].kind == crate::app::TabKind::Scan
+            && self.scan.is_some()
+            && (self.redteam_running || !self.scan_marks.is_empty())
+            && !self.spaces_open
+            && !self.scan_log_full
+            && (!self.chat_expanded || self.chat_collapsed)
+            && !self.redteam_open
+            && self.palette.is_none()
+            && self.decoder.is_none()
+            && self.scope_editor.is_none()
+            && self.match_replace.is_none()
+            && self.comparer.is_none()
+            && self.intruder.is_none()
+            && self.sequencer.is_none()
+            && self.collaborator.is_none()
+            && !self.tools_menu_open
+            && !self.panel_overflow_open
+            && self.permissions.borrow().current_permission().is_none()
+            && !self.onboarding.read(cx).is_visible()
+            && !self.browser_import.read(cx).is_open()
+    }
+
+    fn watch_running(&self, tab: usize) -> bool {
+        self.redteam_running
+            && !self.spaces_open
+            && (!self.chat_expanded || self.chat_collapsed)
+            && !self.scan_log_full
+            && self.tabs[self.active].kind == crate::app::TabKind::Scan
+            && self.tabs[self.active].frame.is_some()
+            && shown_agent(&self.scan_agents, self.scan_view_agent)
+                .is_some_and(|agent| agent.tab == tab)
+            && self
+                .scan
+                .as_ref()
+                .is_some_and(|scan| scan.watch_running(tab))
+    }
+
     pub(super) fn scan_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(scan) = self.scan.as_ref() else {
             return div()
@@ -480,24 +824,30 @@ impl Browser {
         // The agent's page, fit to its shape inside the frame, with its colour around it.
         let color = rgb(agent.map_or(CRT_EDGE, |agent| agent_color(agent.number)));
         let frame = self.tabs[self.active].frame.clone();
-        let shape = self
-            .scan_view_tab()
+        let page = self.scan_view_tab();
+        let shape = page
             .and_then(|id| self.engine.size(id))
             .map_or((0, 0), |size| (size.width, size.height));
+        let showing = frame.is_some() && shape.0 > 0 && shape.1 > 0 && !self.scan_log_full;
         let live = picture(frame, shape);
-        let marks = agent.map_or_else(Vec::new, |agent| {
-            self.scan_marks
-                .iter()
-                .filter(|mark| mark.tab == agent.tab)
-                .cloned()
-                .collect()
-        });
-        let overlay = marks_over(
-            marks,
-            shape,
-            self.engine.scale(),
-            agent.map_or(CRT_EDGE, |agent| agent_color(agent.number)),
-        );
+        let worker = agent.filter(|agent| showing && self.watch_running(agent.tab));
+        let thinking = worker.and_then(|agent| scan.thinking(agent.tab)).is_some();
+        let scale = self.engine.scale() * page.map_or(1.0, |id| self.engine.page_zoom(id));
+        let areas = self.watch_areas.clone();
+        areas.picture.set(Bounds::default());
+        areas.dots.set(Bounds::default());
+        let overlay = canvas(
+            move |bounds, _, _| {
+                if showing {
+                    areas.picture.set(fit_inside(bounds, shape.0, shape.1));
+                    areas
+                        .page
+                        .set((shape.0 as f32 / scale, shape.1 as f32 / scale));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .size_full();
         let label = match agent {
             Some(agent) if found.is_some() => div()
                 .flex()
@@ -570,7 +920,22 @@ impl Browser {
                         .flex_1()
                         .truncate()
                         .text_color(rgb(CRT_FG))
-                        .child(agent.action.clone().unwrap_or_else(|| "Waiting".to_owned())),
+                        .map(|label| {
+                            if thinking {
+                                let areas = self.watch_areas.clone();
+                                label.flex().items_center().child("thinking").child(
+                                    canvas(
+                                        move |bounds, _, _| areas.dots.set(bounds),
+                                        |_, _, _, _| {},
+                                    )
+                                    .w(px(24.))
+                                    .h(px(16.)),
+                                )
+                            } else {
+                                label
+                                    .child(agent.action.clone().unwrap_or_else(|| "Waiting".into()))
+                            }
+                        }),
                 )
                 .children(bar)
         });
@@ -1071,7 +1436,7 @@ mod tests {
         assert_eq!(fit_inside(whole, 0, 0), whole);
     }
 
-    fn action(tab: usize, kind: MarkKind, label: &str, typed: Option<&str>) -> ActionMark {
+    fn action(tab: usize, kind: MarkKind, label: &str) -> ActionMark {
         ActionMark {
             tab,
             kind,
@@ -1084,7 +1449,6 @@ mod tests {
                 height: 20.0,
             },
             label: label.to_owned(),
-            typed: typed.map(str::to_owned),
         }
     }
 
@@ -1102,49 +1466,341 @@ mod tests {
     }
 
     #[test]
-    fn a_mark_caption_names_the_action_with_the_text_the_mark_holds() {
+    fn type_chips_never_keep_input_even_if_a_label_contains_it() {
         let mut marks = Vec::new();
         keep_marks(
             &mut marks,
             vec![
-                action(1, MarkKind::Type, "searchbox \"Search\"", Some("red shoes")),
-                action(1, MarkKind::Type, "textbox \"Password\"", Some("••••••••")),
-                action(1, MarkKind::Click, "button \"Save draft\"", None),
+                action(1, MarkKind::Type, "blue plum"),
+                action(2, MarkKind::Click, "button \"Save draft\""),
             ],
             Instant::now(),
         );
-        let captions: Vec<&str> = marks.iter().map(|mark| mark.caption.as_str()).collect();
+        assert_eq!(marks[0].caption, "Type ••••••••");
+        assert!(!format!("{marks:?}").contains("blue plum"));
+        assert_eq!(marks[1].caption, "Click button \"Save draft\"");
+    }
+
+    #[test]
+    fn a_css_box_in_a_wide_picture_keeps_the_vertical_letterbox_offset() {
+        let picture = fit_inside(area(10.0, 20.0, 400.0, 400.0), 1600, 800);
         assert_eq!(
-            captions,
-            [
-                "Type \"red shoes\"",
-                "Type \"••••••••\"",
-                "Click button \"Save draft\"",
-            ]
+            page_box(picture, (800.0, 400.0), (100.0, 50.0, 80.0, 32.0)),
+            area(60.0, 145.0, 40.0, 16.0)
+        );
+    }
+
+    fn click(tab: usize, x: f64) -> ActionMark {
+        let mut mark = action(tab, MarkKind::Click, "button");
+        mark.point.x = x;
+        mark
+    }
+
+    #[test]
+    fn a_new_target_starts_at_the_eased_position_even_mid_glide() {
+        let now = Instant::now();
+        let mut marks = Vec::new();
+        keep_marks(&mut marks, vec![click(1, 20.0)], now);
+        let start = now + Duration::from_secs(9);
+        keep_marks(&mut marks, vec![click(1, 100.0)], start);
+        let mid = start + Duration::from_millis(240);
+        assert_eq!(marks[0].position(start), (20.0, 50.0));
+        assert_eq!(marks[0].position(mid), (90.0, 50.0));
+        assert_eq!(
+            marks[0].position(start + Duration::from_millis(480)),
+            (100.0, 50.0)
+        );
+        keep_marks(&mut marks, vec![click(1, 60.0)], mid);
+        assert_eq!(marks[0].position(mid), (90.0, 50.0));
+        assert_eq!(marks[0].position(mid + GLIDE), (60.0, 50.0));
+    }
+
+    #[test]
+    fn navigating_in_the_click_batch_or_halfway_preserves_travel_and_arrival() {
+        for delay in [Duration::ZERO, GLIDE / 2] {
+            let mut marks = Vec::new();
+            let start = Instant::now();
+            keep_marks(&mut marks, vec![click(1, 20.)], start - MARK_LIFE);
+            let page = action(1, MarkKind::Page, "");
+            if delay.is_zero() {
+                keep_marks(&mut marks, vec![click(1, 100.), page], start);
+            } else {
+                keep_marks(&mut marks, vec![click(1, 100.)], start);
+                keep_marks(&mut marks, vec![page], start + delay);
+            }
+            let mark = &marks[0];
+            assert_eq!(mark.at, start);
+            assert_eq!(mark.position(start + GLIDE / 2), (90., 50.));
+            assert_eq!(mark.position(start + GLIDE), (100., 50.));
+            assert_eq!(mark.press_and_ripple(start + GLIDE), Some((1., 0.)));
+            assert!(mark.caption.is_empty());
+            assert_eq!(mark.rect, (0., 0., 0., 0.));
+            keep_marks(
+                &mut marks,
+                vec![action(1, MarkKind::ScrollDown, "")],
+                start + delay,
+            );
+            assert_eq!(marks[0].position(start + GLIDE), (100., 50.));
+        }
+    }
+
+    #[test]
+    fn the_press_and_ripple_start_on_arrival_and_finish_before_breathing() {
+        assert_eq!(arrival(GLIDE - Duration::from_millis(1)), None);
+        assert_eq!(arrival(GLIDE), Some((1.0, 0.0)));
+        let (press, ripple) = arrival(GLIDE + Duration::from_millis(125)).unwrap();
+        assert!((press - 0.8).abs() < 0.001);
+        assert!((0.0..1.0).contains(&ripple));
+        assert_eq!(arrival(GLIDE + Duration::from_millis(650)), None);
+        assert_eq!(breath(GLIDE), 0.0);
+        assert_eq!(breath(MARK_LIFE), 0.0);
+        assert!((breath(MARK_LIFE + Duration::from_millis(600)) - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn the_target_stays_centred_at_narrow_tablet_and_desktop_widths() {
+        for width in [390., 820., 1440.] {
+            let bounds = area(10., 16., width, 480.);
+            let picture = fit_inside(bounds, 1600, 800);
+            let target = page_box(picture, (800., 400.), (360., 190., 80., 20.));
+            assert_eq!(target.center(), bounds.center());
+        }
+    }
+
+    #[test]
+    fn the_chip_and_trail_expire_but_the_brackets_and_arrow_stay() {
+        let start = Instant::now();
+        let mut marks = Vec::new();
+        keep_marks(&mut marks, vec![click(1, 100.0)], start);
+        assert_eq!(chip_alpha(Duration::from_secs(1)), 1.0);
+        assert!(chip_alpha(Duration::from_millis(1500)) < 1.0);
+        let end = Duration::from_millis(1600);
+        assert_eq!(chip_alpha(end), 0.0);
+        assert_eq!(bracket_alpha(end), 0.35);
+        assert_eq!(trail_alpha(end), 0.0);
+        keep_marks(&mut marks, vec![], start + end);
+        assert_eq!(marks[0].position(start + end), (100.0, 50.0));
+    }
+
+    #[test]
+    fn switching_agents_preserves_each_cursor_and_scroll_holds_its_position() {
+        let start = Instant::now();
+        let mut marks = Vec::new();
+        assert!(watched_mark(&marks, 1).is_none());
+        keep_marks(&mut marks, vec![click(1, 20.0), click(2, 80.0)], start);
+        let now = start + MARK_LIFE;
+        keep_marks(&mut marks, vec![action(1, MarkKind::ScrollDown, "")], now);
+        assert_eq!(marks.len(), 2);
+        assert_eq!(watched_mark(&marks, 2).unwrap().position(now), (80.0, 50.0));
+        let first = watched_mark(&marks, 1).unwrap();
+        assert_eq!(first.position(now), (20.0, 50.0));
+        assert_eq!(first.caption, "scroll down");
+    }
+
+    #[test]
+    fn a_first_scroll_anchors_the_next_glide_at_the_viewport_centre() {
+        let start = Instant::now();
+        let mut marks = Vec::new();
+        let mut scroll = action(1, MarkKind::ScrollUp, "");
+        scroll.point.x = 200.0;
+        keep_marks(&mut marks, vec![scroll], start);
+        assert_eq!(marks[0].position(start), (200.0, 50.0));
+        keep_marks(&mut marks, vec![click(1, 10.0)], start + MARK_LIFE);
+        assert_eq!(marks[0].position(start + MARK_LIFE), (200.0, 50.0));
+    }
+
+    #[test]
+    fn automatic_scroll_cannot_interrupt_a_click_or_type_and_navigation_drops_the_target() {
+        for kind in [MarkKind::Click, MarkKind::Type] {
+            let start = Instant::now();
+            let mut marks = Vec::new();
+            keep_marks(&mut marks, vec![click(1, 20.)], start);
+            let at = start + MARK_LIFE;
+            let scroll = action(1, MarkKind::ScrollUp, "");
+            keep_marks(
+                &mut marks,
+                vec![action(1, kind, "field"), scroll.clone()],
+                at,
+            );
+            keep_marks(&mut marks, vec![scroll], at + GLIDE / 2);
+            assert_eq!(marks[0].kind, kind);
+            assert_eq!(marks[0].position(at + GLIDE), (100., 50.));
+            keep_marks(
+                &mut marks,
+                vec![action(1, MarkKind::Page, "")],
+                at + MARK_LIFE,
+            );
+            assert_eq!(marks[0].kind, MarkKind::Page);
+            assert_eq!(marks[0].position(at + MARK_LIFE), (100., 50.));
+            assert!(marks[0].caption.is_empty());
+        }
+    }
+
+    #[test]
+    fn hidden_or_stopped_views_never_schedule_a_frame() {
+        for age in [Some(Duration::ZERO), Some(MARK_LIFE), None] {
+            assert_eq!(frame_delay(false, true, true, age), None);
+            assert_eq!(frame_delay(true, false, true, age), None);
+        }
+        assert_eq!(
+            frame_delay(true, true, false, Some(Duration::ZERO)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(frame_delay(true, true, false, Some(MARK_LIFE)), None);
+        assert_eq!(
+            frame_delay(true, true, true, None),
+            Some(Duration::from_millis(275))
+        );
+        assert_eq!(
+            frame_delay(true, true, true, Some(MARK_LIFE)),
+            Some(Duration::from_millis(60))
         );
     }
 
     #[test]
-    fn marks_expire_on_their_own_and_the_cursor_glides_from_the_last_point() {
-        let start = Instant::now();
+    fn a_floating_panel_clips_the_picture_and_dots_without_rescaling_the_page() {
+        let areas = WatchAreas::default();
+        let picture = area(10., 100., 400., 200.);
+        let dots = area(40., 310., 24., 16.);
+        areas.picture.set(picture);
+        areas.dots.set(dots);
+        areas.panel_top.set(Some(px(318.)));
+        assert_eq!(areas.clip(dots), Some(area(40., 310., 24., 8.)));
+        assert_eq!(areas.clip(picture), Some(picture));
+        areas.panel_top.set(Some(px(200.)));
+        assert_eq!(areas.clip(picture), Some(area(10., 100., 400., 100.)));
+        assert_eq!(areas.clip(dots), None);
+        assert_eq!(areas.picture.get(), picture);
+        assert!(areas.can_animate(true));
+        assert!(!areas.can_animate(false));
+        areas.panel_top.set(Some(px(100.)));
+        assert_eq!(areas.clip(picture), None);
+        assert!(!areas.can_animate(true));
+        areas.panel_top.set(None);
+        assert_eq!(areas.clip(picture), Some(picture));
+        assert!(areas.can_animate(false));
+    }
+
+    #[gpui::test]
+    fn idle_wakes_recheck_activity_visibility_and_the_worker(cx: &mut gpui::TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+        struct Base(Rc<Cell<usize>>);
+        impl Render for Base {
+            fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().size_full()
+            }
+        }
+        struct Watch {
+            base: gpui::Entity<Base>,
+            areas: Rc<WatchAreas>,
+            cursor: bool,
+            shown: bool,
+            live: Rc<Cell<bool>>,
+            paints: Rc<Cell<usize>>,
+        }
+        impl Render for Watch {
+            fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+                let live = self.live.clone();
+                let paints = self.paints.clone();
+                let age = self.cursor.then_some(MARK_LIFE);
+                let areas = self.areas.clone();
+                watch_stack(self.base.clone()).when(self.shown, |view| {
+                    view.child(
+                        canvas(
+                            |_, _, _| {},
+                            move |_, _, window, cx| {
+                                paints.set(paints.get() + 1);
+                                schedule_frame(age, 1, window, cx, move |_| {
+                                    live.get() && areas.can_animate(age.is_some())
+                                });
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                })
+            }
+        }
+        let live = Rc::new(Cell::new(true));
+        let paints = Rc::new(Cell::new(0));
+        let renders = Rc::new(Cell::new(0));
+        let areas = Rc::new(WatchAreas::default());
+        areas.picture.set(area(10., 100., 400., 200.));
+        areas.dots.set(area(40., 310., 24., 16.));
+        let (view, cx) = cx.add_window_view(|_, cx| Watch {
+            areas: areas.clone(),
+            base: cx.new(|_| Base(renders.clone())),
+            cursor: true,
+            shown: true,
+            live: live.clone(),
+            paints: paints.clone(),
+        });
+        let tick = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            let before = paints.get();
+            cx.executor().advance_clock(Duration::from_millis(60));
+            cx.run_until_parked();
+            paints.get() - before
+        };
+        cx.update(|window, _| window.activate_window());
+        assert_eq!(tick(cx), 1);
+        let before = renders.get();
+        assert!(before > 0);
+        assert_eq!(tick(cx), 1);
+        assert_eq!(tick(cx), 1);
+        assert_eq!(renders.get(), before);
+        view.update(cx, |view, cx| view.base.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        assert!(renders.get() > before);
+        areas.panel_top.set(Some(px(200.)));
+        assert_eq!(tick(cx), 1);
+        // Cover the rest between scheduling and the timer firing.
+        areas.panel_top.set(Some(px(100.)));
+        assert_eq!(tick(cx), 0);
+        view.update(cx, |_, cx| cx.notify());
+        assert_eq!(tick(cx), 0);
+        areas.panel_top.set(None);
+        view.update(cx, |_, cx| cx.notify());
+        assert_eq!(tick(cx), 1);
+        live.set(false);
+        assert_eq!(tick(cx), 0);
+        live.set(true);
+        view.update(cx, |_, cx| cx.notify());
+        assert_eq!(tick(cx), 1);
+        cx.deactivate_window();
+        assert_eq!(tick(cx), 0);
+        cx.update(|window, _| window.activate_window());
+        view.update(cx, |_, cx| cx.notify());
+        assert_eq!(tick(cx), 1);
+        cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        assert_eq!(tick(cx), 0);
+        cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+        view.update(cx, |view, cx| {
+            view.shown = false;
+            cx.notify();
+        });
+        assert_eq!(tick(cx), 0);
+        view.update(cx, |view, cx| {
+            view.shown = true;
+            view.cursor = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let before = paints.get();
+        cx.executor().advance_clock(Duration::from_millis(274));
+        cx.run_until_parked();
+        assert_eq!(paints.get(), before);
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(paints.get(), before + 1);
+    }
+
+    #[test]
+    fn only_the_last_mark_of_each_tab_counts_towards_the_cap() {
         let mut marks = Vec::new();
-        keep_marks(
-            &mut marks,
-            vec![action(1, MarkKind::Click, "button", None)],
-            start,
-        );
-        keep_marks(
-            &mut marks,
-            vec![action(1, MarkKind::Click, "link", None)],
-            start,
-        );
-        assert_eq!(marks[1].from, Some((100.0, 50.0)));
-        keep_marks(&mut marks, Vec::new(), start + MARK_LIFE);
-        assert!(marks.is_empty());
-        let many = (0..MARK_CAP + 4)
-            .map(|tab| action(tab, MarkKind::Click, "button", None))
-            .collect();
-        keep_marks(&mut marks, many, start);
+        let many = (0..MARK_CAP + 4).map(|tab| click(tab, 40.0)).collect();
+        keep_marks(&mut marks, many, Instant::now());
         assert_eq!((marks.len(), marks[0].tab), (MARK_CAP, 4));
     }
 
