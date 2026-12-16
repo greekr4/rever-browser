@@ -6874,6 +6874,7 @@ dependencies = [
  "aes 0.8.4",
  "cbc 0.1.2",
  "pbkdf2 0.12.2",
+ "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
 ]

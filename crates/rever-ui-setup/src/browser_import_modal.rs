@@ -10,8 +10,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Empty, FontWeight, SharedString, Window, anchored, deferred, div, point,
-    prelude::*, px, rgba,
+    AnyElement, Context, Empty, FontWeight, Rgba, SharedString, Window, anchored, deferred, div,
+    point, prelude::*, px, rgba,
 };
 use rever_ui_kit::i18n::Lang;
 use rever_ui_state::Storage;
@@ -49,7 +49,28 @@ pub fn default_profile(browser: Option<&BrowserInfo>) -> String {
 pub struct ImportOutcome {
     pub ok: bool,
     pub text: String,
+    /// macOS privacy protection refused the read: offer the settings pane.
+    pub privacy: bool,
 }
+
+/// The host's first line when macOS privacy protection refused the cookies DB.
+const PRIVACY_DENIED: &str = "import.privacyDenied";
+
+/// System Settings, Privacy and Security, Full Disk Access.
+const FULL_DISK_ACCESS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
+
+/// The first lines a host gives for an import it could not run, each a locale key.
+const HOST_ERROR_CODES: [&str; 8] = [
+    "import.notInstalled",
+    "import.noProfile",
+    "import.keyNotFound",
+    "import.keychainDenied",
+    "import.dbUnreadable",
+    "import.unsupportedDb",
+    "import.unsupportedBrowser",
+    PRIVACY_DENIED,
+];
 
 /// Keep the host's first line short enough for either import view.
 pub(super) fn import_error(error: Option<&str>, lang: Lang) -> String {
@@ -57,10 +78,11 @@ pub(super) fn import_error(error: Option<&str>, lang: Lang) -> String {
         .and_then(|message| message.split(['\r', '\n']).next())
         .unwrap_or_default()
         .trim();
-    match line {
-        "" => return lang.t("import.failed").to_owned(),
-        "only Chrome can be imported yet" => return lang.t("import.chromeOnly").to_owned(),
-        _ => {}
+    if line.is_empty() {
+        return lang.t("import.failed").to_owned();
+    }
+    if let Some(code) = HOST_ERROR_CODES.iter().find(|code| **code == line) {
+        return lang.t(code).to_owned();
     }
     let mut text = line.to_owned();
     if let Some(home) = std::env::home_dir()
@@ -80,13 +102,22 @@ pub(super) fn empty_import(total: u64, lang: Lang) -> &'static str {
 }
 
 pub fn import_outcome(result: Result<BrowserImportResult, String>, lang: Lang) -> ImportOutcome {
-    let failure = |text| ImportOutcome { ok: false, text };
+    let failure = |text| ImportOutcome {
+        ok: false,
+        text,
+        privacy: false,
+    };
+    let refused = |error: Option<&str>| ImportOutcome {
+        ok: false,
+        text: import_error(error, lang),
+        privacy: error.and_then(|e| e.lines().next()) == Some(PRIVACY_DENIED),
+    };
     let result = match result {
         Ok(result) => result,
-        Err(message) => return failure(import_error(Some(&message), lang)),
+        Err(message) => return refused(Some(&message)),
     };
     if !result.ok {
-        return failure(import_error(result.error.as_deref(), lang));
+        return refused(result.error.as_deref());
     }
     if result.imported == 0 {
         if result.undecryptable > 0 && result.undecryptable == result.total {
@@ -106,7 +137,11 @@ pub fn import_outcome(result: Result<BrowserImportResult, String>, lang: Lang) -
         ));
         text.push('.');
     }
-    ImportOutcome { ok: true, text }
+    ImportOutcome {
+        ok: true,
+        text,
+        privacy: false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +307,71 @@ fn field(label: &'static str, tokens: &Tokens) -> gpui::Div {
         .child(label)
 }
 
+/// The steps shown when macOS privacy protection refused the cookies file:
+/// Full Disk Access is the one setting that lets an app read another app's data
+/// and that the user can add an app to by hand.
+fn privacy_guide(
+    browser: &str,
+    busy: bool,
+    tokens: &Tokens,
+    lang: Lang,
+    cx: &mut Context<BrowserImportModal>,
+) -> gpui::Div {
+    let warn = tokens.theme.status_warn;
+    let steps = [
+        "import.privacyStep1",
+        "import.privacyStep2",
+        "import.privacyStep3",
+    ];
+    div()
+        .debug_selector(|| "import-result".into())
+        .mt(px(12.0))
+        .p(px(12.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(warn)
+        .bg(Rgba { a: 0.08, ..warn })
+        .text_size(px(12.0))
+        .line_height(px(16.0))
+        .child(
+            div()
+                .font_weight(FontWeight::BOLD)
+                .text_color(warn)
+                .child(fill(lang.t("import.privacyTitle"), &[("browser", browser)])),
+        )
+        .children(
+            steps
+                .iter()
+                .enumerate()
+                .map(|(i, key)| div().child(format!("{}. {}", i + 1, lang.t(key)))),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .mt(px(4.0))
+                .child(
+                    use_button(
+                        "import-privacy-settings",
+                        lang.t("import.privacySettings"),
+                        tokens,
+                    )
+                    .cursor_pointer()
+                    .on_click(|_, _, cx| cx.open_url(FULL_DISK_ACCESS_URL)),
+                )
+                .child(
+                    link_button("import-retry", lang.t("import.retry"), busy, tokens)
+                        .when(!busy, |button| {
+                            button.on_click(cx.listener(|this, _, _, cx| this.run(cx)))
+                        }),
+                ),
+        )
+}
+
 impl Render for BrowserImportModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The first-run offer waits until the provider onboarding modal closes.
@@ -391,6 +491,12 @@ impl Render for BrowserImportModal {
         };
 
         let result = self.result.as_ref().map(|result| {
+            if result.privacy {
+                let browser = self
+                    .selected()
+                    .map_or("Chrome", |browser| browser.name.as_str());
+                return privacy_guide(browser, busy, &tokens, lang, cx).into_any_element();
+            }
             div()
                 .debug_selector(|| "import-result".into())
                 .mt(px(12.0))
@@ -402,6 +508,7 @@ impl Render for BrowserImportModal {
                     theme.status_error
                 })
                 .child(result.text.clone())
+                .into_any_element()
         });
 
         let run = (!done && any_found).then(|| {
@@ -597,18 +704,63 @@ mod tests {
         for (lang, unsupported, fallback) in [
             (
                 Lang::En,
-                "Only Chrome is supported.",
+                "Only Chromium browsers can be imported yet.",
                 "Cookie import failed.",
             ),
             (
                 Lang::Ko,
-                "Chrome만 지원합니다.",
+                "아직은 Chromium 계열 브라우저만 가져올 수 있습니다.",
                 "쿠키 가져오기에 실패했습니다.",
             ),
         ] {
-            let error = "only Chrome can be imported yet".to_owned();
+            let error = "import.unsupportedBrowser".to_owned();
             assert_eq!(import_outcome(Err(error), lang).text, unsupported);
             assert_eq!(import_outcome(Err("  \nmore".into()), lang).text, fallback);
+        }
+    }
+
+    #[test]
+    fn a_privacy_refusal_offers_the_settings_pane() {
+        let code = "import.privacyDenied\nmacOS refused access to the cookies DB";
+        for lang in [Lang::En, Lang::Ko] {
+            let outcome = import_outcome(Err(code.to_owned()), lang);
+            assert!(!outcome.ok);
+            assert!(outcome.privacy);
+            assert_eq!(outcome.text, lang.t("import.privacyDenied"));
+            let failed = BrowserImportResult {
+                ok: false,
+                error: Some(code.to_owned()),
+                ..Default::default()
+            };
+            assert!(import_outcome(Ok(failed), lang).privacy);
+        }
+        for other in [
+            "import.dbUnreadable",
+            "import.keychainDenied",
+            "authorization denied",
+        ] {
+            assert!(
+                !import_outcome(Err(other.to_owned()), Lang::En).privacy,
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_error_codes_become_a_sentence_in_the_ui_language() {
+        let error = "import.keychainDenied\nthe keychain did not give \"Chrome Safe Storage\"";
+        assert_eq!(
+            import_outcome(Err(error.to_owned()), Lang::En).text,
+            "Keychain access was not allowed. Allow it and try again."
+        );
+        assert_eq!(
+            import_outcome(Err(error.to_owned()), Lang::Ko).text,
+            "Keychain 접근이 허용되지 않았습니다. 허용한 뒤 다시 시도해 주세요."
+        );
+        for code in HOST_ERROR_CODES {
+            let text = import_outcome(Err(format!("{code}\ndetail")), Lang::Ko).text;
+            assert_ne!(text, code, "{code} has no Korean line");
+            assert!(!text.contains("detail"));
         }
     }
 
@@ -618,7 +770,8 @@ mod tests {
             import_outcome(imported(12_345, 0), Lang::En),
             ImportOutcome {
                 ok: true,
-                text: "Imported 12,345 cookies".to_owned()
+                text: "Imported 12,345 cookies".to_owned(),
+                privacy: false,
             }
         );
         assert_eq!(
@@ -652,7 +805,8 @@ mod tests {
             failed(Some("Keychain access denied")),
             ImportOutcome {
                 ok: false,
-                text: "Keychain access denied".to_owned()
+                text: "Keychain access denied".to_owned(),
+                privacy: false,
             }
         );
         assert_eq!(failed(Some("  Busy  \nDetails")).text, "Busy");
@@ -667,7 +821,8 @@ mod tests {
             import_outcome(Err("IPC channel closed".to_owned()), Lang::Ko),
             ImportOutcome {
                 ok: false,
-                text: "IPC channel closed".to_owned()
+                text: "IPC channel closed".to_owned(),
+                privacy: false,
             }
         );
     }
@@ -862,7 +1017,8 @@ mod view_tests {
                 Some(&ImportOutcome {
                     ok: true,
                     text: "Imported 1,500 cookies. 3 could not be decrypted and were skipped."
-                        .to_owned()
+                        .to_owned(),
+                    privacy: false,
                 })
             );
         });
@@ -911,6 +1067,32 @@ mod view_tests {
     }
 
     #[gpui::test]
+    fn privacy_refusal_shows_a_button_to_the_settings_pane(cx: &mut TestAppContext) {
+        let fixture = fixture(two_browsers());
+        *fixture.host.import.borrow_mut() = Some(Err(
+            "import.privacyDenied\nmacOS refused access to the cookies DB".to_owned(),
+        ));
+        let (modal, _, cx) = modal(&fixture, cx);
+        click("import-run", cx);
+        assert!(cx.debug_bounds("import-result").is_some());
+        click("import-privacy-settings", cx);
+        assert_eq!(cx.opened_url().as_deref(), Some(FULL_DISK_ACCESS_URL));
+        // Once access is on, Try again runs the import again and succeeds.
+        *fixture.host.import.borrow_mut() = None;
+        click("import-retry", cx);
+        let imports = fixture
+            .host
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("browser_import"))
+            .count();
+        assert_eq!(imports, 2);
+        assert!(modal.read_with(cx, |modal, _| {
+            modal.result().is_some_and(|r| r.ok && !r.privacy)
+        }));
+    }
+
+    #[gpui::test]
     fn failure_shows_error_and_allows_retry(cx: &mut TestAppContext) {
         let fixture = fixture(two_browsers());
         *fixture.host.import.borrow_mut() = Some(Err("Keychain access denied".to_owned()));
@@ -920,9 +1102,12 @@ mod view_tests {
             modal.read_with(cx, |modal, _| modal.result().cloned()),
             Some(ImportOutcome {
                 ok: false,
-                text: "Keychain access denied".to_owned()
+                text: "Keychain access denied".to_owned(),
+                privacy: false,
             })
         );
+        assert!(cx.debug_bounds("import-privacy-settings").is_none());
+        assert!(cx.debug_bounds("import-retry").is_none());
         *fixture.host.import.borrow_mut() = None;
         click("import-run", cx);
         assert!(modal.read_with(cx, |modal, _| modal.result().is_some_and(|r| r.ok)));
