@@ -1350,9 +1350,15 @@ impl ScanRun {
             .filter(|ep| {
                 site.is_some()
                     && rever_analysis::endpoints::site_of(&ep.origin) == site
-                    && (self.purpose != ScanPurpose::ApiScan
-                        || (crate::scan_report::api_endpoint(ep, self.since_ms)
-                            && crate::scan_report::in_scope(ep, &self.site_calls, &self.target)))
+                    && match self.purpose {
+                        ScanPurpose::RedTeam => {
+                            !crate::scan_report::hidden_endpoint(&ep.method, &ep.path)
+                        }
+                        ScanPurpose::ApiScan => {
+                            crate::scan_report::api_endpoint(ep, self.since_ms)
+                                && crate::scan_report::in_scope(ep, &self.site_calls, &self.target)
+                        }
+                    }
             })
             .count();
     }
@@ -4078,9 +4084,11 @@ impl ScanRun {
         &mut self,
         arrivals: &'a [rever_ui_apimap::api_map_panel::Arrival],
     ) -> Vec<(usize, &'a rever_ui_apimap::api_map_panel::Arrival)> {
-        let (named, more) = self
-            .activity
-            .new_endpoints(arrivals.iter().map(|a| a.key.as_str()));
+        let visible = arrivals.iter().map(|a| a.key.as_str()).filter(|key| {
+            !key.split_once(' ')
+                .is_some_and(|(method, path)| crate::scan_report::hidden_endpoint(method, path))
+        });
+        let (named, more) = self.activity.new_endpoints(visible);
         let mut lines = Vec::with_capacity(named.len());
         for key in named {
             self.record("api", json!({ "key": key }));

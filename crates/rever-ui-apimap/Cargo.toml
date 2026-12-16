@@ -9,7 +9,9 @@ description = "The API map panel"
 gpui = { workspace = true }
 rever-ui-kit = { path = "../rever-ui-kit" }
 rever-core = { path = "../rever-core" }
-# Groups captured XHR/Fetch requests into endpoints by method, origin and path template.
+# Use the same request classifier as scan capture.
+rever-api-export = { path = "../rever-api-export" }
+# Groups captured requests into endpoints by method, origin and path template.
 rever-analysis = { path = "../rever-analysis" }
 # The value-sibling rule the Client shelf and the scan report fold endpoints by.
 rever-cli-spec = { path = "../rever-cli-spec" }

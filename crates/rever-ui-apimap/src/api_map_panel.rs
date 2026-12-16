@@ -16,7 +16,7 @@ use gpui::{
     deferred, div, linear_color_stop, linear_gradient, point, prelude::*, px, quad, relative, rgb,
     rgba, size,
 };
-use rever_analysis::endpoints::{API_TYPES, endpoint_parts, site_of};
+use rever_analysis::endpoints::{endpoint_parts, site_of};
 use rever_cli_spec::cli_spec::{answer_shape, fold_values};
 use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
 use rever_ui_kit::i18n::Lang;
@@ -203,12 +203,12 @@ impl Folded {
         self.keys.get(key).map_or(key, String::as_str)
     }
 
-    /// Whether "hide static" hides the row ([`rever_core::traffic::is_noise_asset`]).
+    /// Whether "hide static" hides the row ([`rever_core::traffic::hidden_map_endpoint`]).
     pub fn is_noise(&self, row: &ApiEndpoint) -> bool {
         self.noise
             .get(&row.key)
             .copied()
-            .unwrap_or_else(|| rever_core::traffic::is_noise_asset(&row.path))
+            .unwrap_or_else(|| rever_core::traffic::hidden_map_endpoint(&row.method, &row.path))
     }
 }
 
@@ -267,7 +267,7 @@ impl EndpointMap {
         self.uncapped
     }
 
-    /// Take in what the capture store gained since the last call: new XHR/Fetch
+    /// Take in what the capture store gained since the last call: new API
     /// requests are counted, and new statuses added to their endpoints. Returns the
     /// requests counted this time, oldest first.
     pub fn apply(&mut self, store: &TrafficStore) -> Vec<Arrival> {
@@ -295,7 +295,7 @@ impl EndpointMap {
         let mut arrivals = Vec::new();
         // Oldest first: the order the requests arrived in.
         for request in live.into_iter().rev() {
-            if API_TYPES.contains(&request.resource_type.as_str())
+            if rever_api_export::capture::is_api_call(request)
                 || self.counted.contains_key(&request.request_id)
             {
                 self.observe(request, &mut arrivals);
@@ -568,7 +568,7 @@ impl EndpointMap {
         for ep in &self.buckets {
             let row = folded.keys.get(&ep.key).unwrap_or(&ep.key);
             if rows_folded.contains(row) {
-                let noise = rever_core::traffic::is_noise_asset(&ep.path);
+                let noise = rever_core::traffic::hidden_map_endpoint(&ep.method, &ep.path);
                 *folded.noise.entry(row.clone()).or_insert(true) &= noise;
             }
         }
@@ -580,7 +580,7 @@ impl EndpointMap {
     }
 }
 
-/// The store's XHR/Fetch requests as endpoints, most-called first: what the map shows
+/// The store's API requests as endpoints, most-called first: what the map shows
 /// when it has seen nothing but what the store holds now.
 pub fn endpoints_of(store: &TrafficStore) -> Vec<ApiEndpoint> {
     let mut map = EndpointMap::default();
@@ -2582,6 +2582,24 @@ mod tests {
     }
 
     #[test]
+    fn map_hidden_rows_include_framework_paths_preflights_and_api_json() {
+        let folded = Folded::default();
+        for (method, path) in [
+            ("GET", "/_next"),
+            ("GET", "/_next/image"),
+            ("options", "/api/cart"),
+            ("GET", "/api/cart.JSON?q=1"),
+            ("GET", "/bundle.JS#part"),
+        ] {
+            assert!(
+                folded.is_noise(&endpoint(method, "https://a.test", path, 1)),
+                "{path}"
+            );
+        }
+        assert!(!folded.is_noise(&endpoint("GET", "https://a.test", "/api/cart?file=a.js", 1)));
+    }
+
+    #[test]
     fn excludes_non_xhr_fetch_requests_and_unparsable_urls() {
         let store = store_of(&[
             ("r1", "GET", "https://a.test/", "Document", Some(200)),
@@ -3248,7 +3266,8 @@ mod tests {
             endpoint("GET", "https://api.a.test", "/api/me", 1),
             endpoint("GET", "https://b.test", "/_next/data/b1/home.json", 1),
         ];
-        let noise = |ep: &ApiEndpoint| rever_core::traffic::is_noise_asset(&ep.path);
+        let noise =
+            |ep: &ApiEndpoint| rever_core::traffic::hidden_map_endpoint(&ep.method, &ep.path);
         assert_eq!(hidden_count(&all, "a.test", noise), 2);
         assert_eq!(hidden_count(&all, "b.test", noise), 1);
     }

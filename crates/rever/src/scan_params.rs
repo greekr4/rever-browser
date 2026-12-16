@@ -152,6 +152,8 @@ const KEEP_ROWS: usize = 1024;
 pub(crate) struct ScanCapture {
     pub map: EndpointMap,
     pub tabs: HashSet<u64>,
+    /// First sightings evicted between UI updates. No request bodies or headers.
+    pending: Vec<Arrival>,
     kept: KeptCalls,
     active: bool,
 }
@@ -161,6 +163,7 @@ impl Default for ScanCapture {
         Self {
             map: EndpointMap::uncapped(),
             tabs: HashSet::new(),
+            pending: Vec::new(),
             kept: KeptCalls::default(),
             active: false,
         }
@@ -168,7 +171,12 @@ impl Default for ScanCapture {
 }
 
 impl ScanCapture {
-    pub(crate) fn attach(capture: &Arc<Mutex<Self>>, store: &mut TrafficStore, since: u64) {
+    pub(crate) fn attach(
+        capture: &Arc<Mutex<Self>>,
+        store: &mut TrafficStore,
+        since: u64,
+        purpose: crate::scan::ScanPurpose,
+    ) {
         capture.lock().unwrap().active = true;
         let weak = Arc::downgrade(capture);
         store.observe_evictions(Some(Box::new(move |row, leaving| {
@@ -182,18 +190,25 @@ impl ScanCapture {
             let eligible = scan_row(&row, since, &capture.tabs) && is_api_call(&row);
             if leaving {
                 if eligible {
-                    capture.map.observe(&row, &mut Vec::new());
+                    let Self { map, pending, .. } = &mut *capture;
+                    let before = map.entries().len();
+                    let queued = pending.len();
+                    map.observe(&row, pending);
+                    if map.entries().len() == before {
+                        pending.truncate(queued);
+                    }
                 }
                 capture.map.forget_request(&row.request_id);
             }
-            if eligible {
+            // Red Team needs only the map, never retained samples.
+            if eligible && purpose == crate::scan::ScanPurpose::ApiScan {
                 capture.kept.keep(row);
             }
         })));
     }
 
     pub(crate) fn observe(&mut self, rows: &[&StoredRequest], since: u64) -> Vec<Arrival> {
-        let mut arrivals = Vec::new();
+        let mut arrivals = std::mem::take(&mut self.pending);
         if self.active {
             for row in rows.iter().rev() {
                 if scan_row(row, since, &self.tabs) && is_api_call(row) {
@@ -206,6 +221,7 @@ impl ScanCapture {
 
     pub(crate) fn finish(&mut self) -> KeptCalls {
         self.active = false;
+        self.pending.clear();
         std::mem::take(&mut self.kept)
     }
 }
@@ -1477,7 +1493,7 @@ mod tests {
         let mut scan = crate::scan::ScanRun::api_scan(BASE, 1);
         scan.since_ms = 100;
         scan.capture.lock().unwrap().tabs.insert(7);
-        ScanCapture::attach(&scan.capture, live, 100);
+        ScanCapture::attach(&scan.capture, live, 100, scan.purpose());
         scan
     }
 
@@ -1565,13 +1581,13 @@ mod tests {
         let mut hosts = hosts(vec![
             structure("GET", "/users/{id0}"),
             structure("GET", "/users/me"),
-            structure("GET", "/kits/{id0}.json"),
+            structure("GET", "/kits/{id0}.xml"),
         ]);
         let mut live = TrafficStore::default();
         for (n, path) in [
             "/users/me",
             "/users/list",
-            "/kits/KIT-1.json",
+            "/kits/KIT-1.xml",
             "/kits/KIT-2.txt",
         ]
         .iter()
@@ -1596,7 +1612,7 @@ mod tests {
         );
         let assigned = endpoint_of(&hosts, &rows);
         assert_eq!(assigned["0"].1.command.path, "/users/me");
-        assert_eq!(assigned["2"].1.command.path, "/kits/{id0}.json");
+        assert_eq!(assigned["2"].1.command.path, "/kits/{id0}.xml");
         let input =
             crate::scan_report::api_report_input(Default::default(), BASE, &[], &hosts, None, 100);
         assert!(input.endpoints[0].earlier_session);
@@ -1648,6 +1664,62 @@ mod tests {
         for fallback in [false, true] {
             assert!(run('q', fallback) == run('z', fallback));
         }
+    }
+
+    #[test]
+    fn red_team_map_uses_scan_tabs_without_keeping_samples() {
+        let mut live = TrafficStore::default();
+        let scan = crate::scan::ScanRun::new(BASE, 1, "readonly");
+        scan.capture.lock().unwrap().tabs.insert(7);
+        ScanCapture::attach(&scan.capture, &mut live, 100, scan.purpose());
+        live.upsert(live_call(0, "/old"), 99);
+        let mut other = live_call(1, "/other");
+        other.tab_id = Some(8);
+        live.upsert(other, 101);
+        live.upsert(live_call(2, "/ours"), 101);
+        live.clear();
+        let mut capture = scan.capture.lock().unwrap();
+        let arrivals = capture.observe(&[], 100);
+        assert_eq!(arrivals.len(), 1);
+        assert_eq!(arrivals[0].request_id, "2");
+        assert!(capture.observe(&[], 100).is_empty());
+        assert!(capture.finish().rows.is_empty());
+        let rows = capture.map.sorted();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "/ours");
+    }
+
+    #[test]
+    fn scan_map_noise_never_takes_a_named_activity_line() {
+        let mut live = TrafficStore::default();
+        let mut scan = watch(&mut live);
+        for (n, path) in [
+            "/_next",
+            "/_next/image",
+            "/main.js",
+            "/api/cart.json",
+            "/data.JSON",
+            "/api/cart",
+            "/api/cart",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut row = live_call(n, path);
+            if n == 5 {
+                row.method = Some("OPTIONS".into());
+            }
+            live.upsert(row, 100);
+        }
+        let arrivals = scan
+            .capture
+            .lock()
+            .unwrap()
+            .observe(&live.list(&Default::default()), 100);
+        let named = scan.note_endpoints(&arrivals);
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].1.key, format!("GET {BASE}/api/cart"));
+        assert_eq!(scan.activity.total, 1);
     }
 
     #[test]
@@ -1749,7 +1821,7 @@ mod tests {
                 crate::summary_store::hash(&items[0].line),
             )
         };
-        for (cut, suffix) in [(true, ""), (false, ""), (false, ".json")] {
+        for (cut, suffix) in [(true, ""), (false, ""), (false, ".xml")] {
             assert!(run('q', cut, suffix) == run('z', cut, suffix));
         }
     }

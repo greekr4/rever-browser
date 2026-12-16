@@ -20,9 +20,10 @@ use rever_cli_spec::shelf::{MAX_ENDPOINTS, ShelfEndpoint, ShelfSite};
 use rever_core::address::normalize_address;
 use rever_core::secret_scan::{PII_PATTERNS, SECRET_PATTERNS, is_sensitive_field, scan_request};
 use rever_core::sweep::{ABSENT_MARKER, is_sweep_path};
+use rever_core::traffic::StoredRequest;
+pub(crate) use rever_core::traffic::hidden_map_endpoint as hidden_endpoint;
 #[cfg(test)]
 use rever_core::traffic::{ListFilter, TrafficStore};
-use rever_core::traffic::{StoredRequest, is_framework_path};
 use rever_scan_report::{EndpointRow, McpInfo, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
@@ -114,6 +115,7 @@ pub(crate) fn report_input(
     if endpoints.is_empty() {
         endpoints = shelf_rows(shelf, &target);
     }
+    endpoints.retain(|ep| !hidden_endpoint(&ep.method, &ep.path));
     ReportInput {
         meta,
         endpoints,
@@ -754,18 +756,7 @@ fn page_call(path: &str, swept: bool, last_seen: u64, since: u64) -> bool {
     !path.contains(ABSENT_MARKER) && (!swept || last_seen >= since)
 }
 
-/// Whether an API scan keeps the endpoint `method path` out of its map, summaries,
-/// Markdown report and exports, and holds it behind the HTML report's switch: a
-/// framework file ([`is_framework_path`]), or a CORS preflight (OPTIONS), which the
-/// browser sends on its own before a call.
-pub(crate) fn hidden_endpoint(method: &str, path: &str) -> bool {
-    is_framework_path(path) || method.eq_ignore_ascii_case("OPTIONS")
-}
-
-/// The shelf as an API scan that started at `since` reads it: each site with only
-/// the endpoints the pages called ([`page_calls`]) and never a framework file
-/// ([`is_framework_path`]), whatever the API Map's switch says. The map's wider asset
-/// rule is not used: `/products.json` and the like stay.
+/// Page calls visible in the scan map, regardless of the panel's switch.
 pub(crate) fn api_shelf(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
     let mut sites = page_calls(shelf, since);
     for site in &mut sites {
@@ -798,9 +789,7 @@ fn page_calls(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
 }
 
 /// What an API scan that started at `since` saw of the capture, without what the
-/// pages did not call ([`page_call`]) and without the framework files
-/// ([`is_framework_path`]). The capture can still hold a Red Team sweep from before the
-/// scan.
+/// pages did not call ([`page_call`]) or the map hides ([`hidden_endpoint`]).
 pub(crate) fn api_seen(seen: Vec<ApiEndpoint>, since: u64) -> Vec<ApiEndpoint> {
     seen.into_iter()
         .filter(|ep| api_endpoint(ep, since))
@@ -2131,6 +2120,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn red_team_map_filters_captured_and_fallback_rows() {
+        let paths = [
+            ("GET", "/_next/image"),
+            ("OPTIONS", "/api/cart"),
+            ("GET", "/app.js"),
+            ("GET", "/api/index.json"),
+            ("GET", "/api/cart"),
+        ];
+        let live = paths.map(|(method, path)| seen(ORIGIN, method, path));
+        let shelf = [site(
+            ORIGIN,
+            paths.map(|(method, path)| structure(method, path)).into(),
+        )];
+        for report in [input(&live, &[]), input(&[], &shelf)] {
+            assert_eq!(report.endpoints.len(), 1);
+            assert_eq!(report.endpoints[0].method, "GET");
+            assert_eq!(report.endpoints[0].path, "/api/cart");
+        }
+    }
+
+    #[test]
     fn no_seen_endpoint_falls_back_to_the_target_shelf_site() {
         let shelf = [
             site("http://127.0.0.1:9999", vec![structure("GET", "/other")]),
@@ -2325,7 +2335,7 @@ pub(crate) mod tests {
             let shelf = vec![
                 site(
                     "https://www.shop.test",
-                    vec![evidenced("GET", "/home.json", "w1")],
+                    vec![evidenced("GET", "/home", "w1")],
                 ),
                 site(
                     "https://api.shop.test",
@@ -2350,7 +2360,7 @@ pub(crate) mod tests {
             let bearer = [("Authorization", "Bearer made-up-token")];
             let json = "application/json";
             let captured = vec![
-                call("w1", "https://www.shop.test/home.json", "Fetch", json, &[]),
+                call("w1", "https://www.shop.test/home", "Fetch", json, &[]),
                 call("a1", "https://api.shop.test/v1/me", "XHR", json, &bearer),
                 call(
                     "a2",
@@ -3643,15 +3653,19 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn a_scan_drops_only_framework_files_and_keeps_json_apis() {
+        fn scan_map_hides_framework_and_asset_paths() {
             let paths = [
                 "/_next/data/b1/x.json",
                 "/_next/static/chunks/a.js",
                 "/v1/export.json",
                 "/products.json",
                 "/users/{id0}.json",
+                "/_next/image",
+                "/api/items.JSON",
+                "/app.js",
+                "/api/items",
             ];
-            let kept_paths = &paths[2..];
+            let kept_paths = &paths[8..];
             let files: Vec<ShelfEndpoint> = paths.iter().map(|path| seen_at(path, 100)).collect();
             let shelf = api_shelf(&[site(ORIGIN, files.clone())], 100);
             let page = |path: &str| ApiEndpoint {
@@ -3698,7 +3712,7 @@ pub(crate) mod tests {
                     100
                 )
                 .len(),
-                2
+                paths.len() - kept_paths.len()
             );
         }
 

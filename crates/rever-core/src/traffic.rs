@@ -786,6 +786,18 @@ pub fn is_noise_asset(url: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+/// The default filter shared by the API Map and both scan reports. Unlike the
+/// traffic list, the map also hides JSON under /api/ and browser preflights.
+pub fn hidden_map_endpoint(method: &str, url: &str) -> bool {
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        return true;
+    }
+    let path = lower_path(url);
+    path.split('/').any(|segment| segment == "_next")
+        || NOISE_PATHS.iter().any(|part| path.contains(part))
+        || NOISE_ASSET_EXTENSIONS.iter().any(|ext| path.ends_with(ext))
+}
+
 /// How a response body is stored: text bodies as-is, everything else base64 (cut to
 /// [`MAX_BINARY_BODY_BYTES`] first). Returns the stored string and whether it is base64.
 pub fn encode_body(body: Vec<u8>, mime: &str) -> (String, bool) {
