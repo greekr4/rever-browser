@@ -10,16 +10,16 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Empty, FontWeight, Rgba, SharedString, Window, anchored, deferred, div,
-    point, prelude::*, px, rgba,
+    AnyElement, Context, Empty, FontWeight, SharedString, Window, anchored, deferred, div, point,
+    prelude::*, px, rgba, svg,
 };
 use rever_ui_kit::i18n::Lang;
 use rever_ui_state::Storage;
 
 use crate::host::{BrowserId, BrowserImportOptions, BrowserImportResult, BrowserInfo, SetupHost};
 use crate::ui::{
-    Anchor, DISABLED_OPACITY, LookFn, SANS, Tokens, Z_MODAL, fill, group_thousands, link_button,
-    select_box, select_list, shadow, text, use_button,
+    Anchor, DISABLED_OPACITY, LookFn, SANS, Tokens, Z_MODAL, clickable, fill, group_thousands,
+    link_button, select_box, select_list, shadow, text, use_button,
 };
 
 const OFFERED_KEY: &str = "rev:browser-import-offered";
@@ -161,6 +161,8 @@ pub struct BrowserImportModal {
     /// Whether the last render showed the modal: the browsers are listed anew each time
     /// it appears.
     shown: bool,
+    /// The Full Disk Access guide's "how to turn it on" steps are expanded.
+    guide_open: bool,
     /// `None` until the list has arrived.
     browsers: Option<Vec<BrowserInfo>>,
     browser_id: Option<BrowserId>,
@@ -182,6 +184,7 @@ impl BrowserImportModal {
             storage,
             look,
             shown: false,
+            guide_open: false,
             browsers: None,
             browser_id: None,
             profile: String::new(),
@@ -218,6 +221,7 @@ impl BrowserImportModal {
     /// The modal has just appeared: forget the last result and list the browsers.
     fn appeared(&mut self, cx: &mut Context<Self>) {
         self.result = None;
+        self.guide_open = false;
         let listed = self.host.browsers(cx);
         cx.spawn(async move |this, cx| {
             let list = listed.await;
@@ -236,6 +240,7 @@ impl BrowserImportModal {
         let _ = self.storage.set(OFFERED_KEY, "1");
         self.open = false;
         self.open_select = None;
+        self.guide_open = false;
         cx.notify();
     }
 
@@ -246,6 +251,7 @@ impl BrowserImportModal {
         self.busy = true;
         self.result = None;
         self.open_select = None;
+        self.guide_open = false;
         cx.notify();
         let lang = (self.look)(cx).lang;
         let imported = self.host.browser_import(
@@ -310,57 +316,107 @@ fn field(label: &'static str, tokens: &Tokens) -> gpui::Div {
         .child(label)
 }
 
-/// The steps shown when macOS privacy protection hid the browsers or refused the
-/// cookies file: Full Disk Access is the one setting that lets an app read another
-/// app's data and that the user can add an app to by hand. `retry` runs again what
-/// was refused.
+/// The flat guide shown when macOS privacy protection hid the browsers or refused the
+/// cookies file: Full Disk Access is the one setting that lets an app read another app's
+/// data and that the user can add an app to by hand. A one-line summary with an Open
+/// System Settings button, and a disclosure that reveals the steps. `retry`, inside the
+/// last step, runs again what was refused.
 fn privacy_guide(
     title: String,
-    note: Option<&'static str>,
+    steps_open: bool,
     busy: bool,
     tokens: &Tokens,
     lang: Lang,
     retry: fn(&mut BrowserImportModal, &mut Context<BrowserImportModal>),
     cx: &mut Context<BrowserImportModal>,
 ) -> gpui::Div {
-    let warn = tokens.theme.status_warn;
-    let steps = [
-        "import.privacyStep1",
-        "import.privacyStep2",
-        "import.privacyStep3",
-    ];
+    let theme = tokens.theme;
+    let step3 = lang.t("import.privacyStep3");
+    let (before, after) = step3.split_once("{retry}").unwrap_or((step3, ""));
+    let step = |n: &'static str, body: AnyElement| {
+        div()
+            .flex()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_none()
+                    .min_w(px(14.0))
+                    .text_color(theme.text_2)
+                    .child(n),
+            )
+            .child(div().flex_1().child(body))
+    };
+    let steps = div()
+        .mt(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(9.0))
+        .text_size(px(12.5))
+        .line_height(px(17.0))
+        .child(step("1", lang.t("import.privacyStep1").into_any_element()))
+        .child(step("2", lang.t("import.privacyStep2").into_any_element()))
+        .child(step(
+            "3",
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .child(before)
+                .child(
+                    clickable("import-retry")
+                        .underline()
+                        .text_color(theme.accent)
+                        .map(|link| {
+                            if busy {
+                                link.opacity(DISABLED_OPACITY)
+                            } else {
+                                link.cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| retry(this, cx)))
+                            }
+                        })
+                        .child(lang.t("import.retry")),
+                )
+                .child(after)
+                .into_any_element(),
+        ));
     div()
         .debug_selector(|| "import-result".into())
         .mt(px(12.0))
-        .p(px(12.0))
         .flex()
         .flex_col()
-        .gap(px(6.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(warn)
-        .bg(Rgba { a: 0.08, ..warn })
-        .text_size(px(12.0))
-        .line_height(px(16.0))
-        .child(
-            div()
-                .font_weight(FontWeight::BOLD)
-                .text_color(warn)
-                .child(title),
-        )
-        .children(
-            steps
-                .iter()
-                .enumerate()
-                .map(|(i, key)| div().child(format!("{}. {}", i + 1, lang.t(key)))),
-        )
-        .children(note.map(|key| div().text_color(tokens.theme.text_2).child(lang.t(key))))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(12.0))
-                .mt(px(4.0))
+                .child(
+                    svg()
+                        .path("icons/lock.svg")
+                        .size(px(26.0))
+                        .flex_none()
+                        .text_color(theme.text_2),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(14.0))
+                                .text_color(theme.text)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(theme.text_2)
+                                .child(lang.t("import.privacySub")),
+                        ),
+                )
                 .child(
                     use_button(
                         "import-privacy-settings",
@@ -369,16 +425,21 @@ fn privacy_guide(
                     )
                     .cursor_pointer()
                     .on_click(|_, _, cx| cx.open_url(FULL_DISK_ACCESS_URL)),
-                )
-                .child(
-                    link_button("import-retry", lang.t("import.retry"), busy, tokens).when(
-                        !busy,
-                        |button| {
-                            button.on_click(cx.listener(move |this, _, _, cx| retry(this, cx)))
-                        },
-                    ),
                 ),
         )
+        .child(
+            clickable("import-guide-steps")
+                .mt(px(12.0))
+                .cursor_pointer()
+                .text_size(px(12.0))
+                .text_color(theme.text_2)
+                .child(lang.t("import.privacyGuide"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.guide_open = !this.guide_open;
+                    cx.notify();
+                })),
+        )
+        .when(steps_open, |guide| guide.child(steps))
 }
 
 impl Render for BrowserImportModal {
@@ -419,7 +480,7 @@ impl Render for BrowserImportModal {
         let fields = if none_found && self.mac {
             privacy_guide(
                 lang.t("import.noneTitle").to_owned(),
-                Some("import.noneNote"),
+                self.guide_open,
                 busy,
                 &tokens,
                 lang,
@@ -515,7 +576,7 @@ impl Render for BrowserImportModal {
                     .selected()
                     .map_or("Chrome", |browser| browser.name.as_str());
                 let title = fill(lang.t("import.privacyTitle"), &[("browser", browser)]);
-                return privacy_guide(title, None, busy, &tokens, lang, Self::run, cx)
+                return privacy_guide(title, self.guide_open, busy, &tokens, lang, Self::run, cx)
                     .into_any_element();
             }
             div()
@@ -1114,6 +1175,9 @@ mod view_tests {
         assert!(cx.debug_bounds("import-result").is_some());
         click("import-privacy-settings", cx);
         assert_eq!(cx.opened_url().as_deref(), Some(FULL_DISK_ACCESS_URL));
+        // Try again sits inside the "how to turn it on" steps, collapsed by default.
+        assert!(cx.debug_bounds("import-retry").is_none());
+        click("import-guide-steps", cx);
         // Once access is on, Try again runs the import again and succeeds.
         *fixture.host.import.borrow_mut() = None;
         click("import-retry", cx);
@@ -1205,7 +1269,9 @@ mod view_tests {
         assert!(cx.debug_bounds("import-run").is_none());
         click("import-privacy-settings", cx);
         assert_eq!(cx.opened_url().as_deref(), Some(FULL_DISK_ACCESS_URL));
-        // With access on, Try again lists the browsers again and the form comes back.
+        // With access on, Try again (inside the collapsed steps) lists the browsers
+        // again and the form comes back.
+        click("import-guide-steps", cx);
         *fixture.host.browsers.borrow_mut() = two_browsers();
         click("import-retry", cx);
         let listed = fixture

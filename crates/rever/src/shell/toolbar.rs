@@ -1,10 +1,11 @@
-//! The toolbar (navigation, address bar with the bookmark star, proxy chip, "⋮" menu) and
-//! the bookmark bar under it. The two read as one surface, as in App.tsx.
+//! The toolbar (navigation, address bar with the bookmark star, proxy chip, the import
+//! button and the "⋮" menu) and the bookmark bar under it. The two read as one surface,
+//! as in App.tsx.
 
 use gpui::{ClickEvent, Context, div, prelude::*, px};
 use rever_ui_kit::theme::Theme;
 
-use super::{icon, icon_button};
+use super::{icon, icon_button, text_tip};
 use crate::app::{Browser, is_web_url};
 
 impl Browser {
@@ -20,6 +21,13 @@ impl Browser {
             .child(self.omnibox(theme, cx).flex_1().mx(px(4.0)))
             .children(self.window_badge(theme))
             .child(self.proxy_button.clone())
+            .child(
+                icon_button("import", "import", 32.0, theme)
+                    .tooltip(text_tip(self.lang.t("toolbar.import"), *theme))
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.open_browser_import(cx)),
+                    ),
+            )
             .child(self.menu.clone());
         div()
             .flex_none()
