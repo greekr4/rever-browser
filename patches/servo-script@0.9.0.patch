@@ -281,6 +281,22 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          }
          updated
      }
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/indexeddb/idbfactory.rs b/dom/indexeddb/idbfactory.rs
+--- a/dom/indexeddb/idbfactory.rs	2026-12-17 18:44:28
++++ b/dom/indexeddb/idbfactory.rs	2026-12-17 18:44:28
+@@ -493,6 +493,12 @@
+     }
+ 
+     pub(crate) fn abort_pending_upgrades_and_close_databases(&self) {
++        // The backend callback holds a `Trusted` reference to this factory. That
++        // roots the factory and through it the whole window. Kept here it made the
++        // window of every page that opened a database outlive the page. It is
++        // dropped at the end of this call and the backend drops its own copies as
++        // the connections close.
++        let _callback = self.callback.borrow_mut().take();
+         let global = self.global();
+         let connections = self.connections.borrow();
+         let pending_upgrades = connections
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/node/layout_dom.rs b/dom/node/layout_dom.rs
 --- a/dom/node/layout_dom.rs	2006-07-24 10:21:28
 +++ b/dom/node/layout_dom.rs	2026-12-11 10:34:36
