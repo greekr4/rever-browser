@@ -14,13 +14,13 @@ cd "$(dirname "$0")/.."
 profile=release
 if [ "${1:-}" = "--debug" ]; then
   profile=debug
-  cargo build -p rever
+  cargo build -p rever -p revb
 else
-  cargo build -p rever --release
+  cargo build -p rever -p revb --release
 fi
 
 name="Rever Browser"
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/rever/Cargo.toml | head -1)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 app="dist/$name.app"
 binary="$app/Contents/MacOS/rever"
 
@@ -30,10 +30,7 @@ cp "target/$profile/rever" "$binary"
 cp resources/icon.icns "$app/Contents/Resources/icon.icns"
 # License notices travel with the app.
 cp LICENSE NOTICE "$app/Contents/Resources/"
-# The agent reaches its tools through a `revb` shim the app writes over this
-# script. It sits in Resources/bin where revb_script_from looks for a bundle.
-mkdir -p "$app/Contents/Resources/bin"
-cp bin/revb.mjs "$app/Contents/Resources/bin/revb.mjs"
+cp "target/$profile/revb" "$app/Contents/MacOS/revb"
 if [ -f THIRD_PARTY_LICENSES.html ]; then
   cp THIRD_PARTY_LICENSES.html "$app/Contents/Resources/"
 fi

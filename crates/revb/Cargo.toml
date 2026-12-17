@@ -1,0 +1,16 @@
+[package]
+name = "revb"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[dependencies]
+rever-control = { path = "../rever-control" }
+rever-core = { path = "../rever-core" }
+rever-tools-api = { path = "../rever-tools-api" }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde = { version = "1", features = ["derive"] }
+regex = "1"
+base64 = "0.22"
+libc = "0.2"
+tempfile = "3"

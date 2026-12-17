@@ -44,7 +44,7 @@ Paste this into Claude Code or any coding agent that can run a shell:
 
 ```text
 Clone https://github.com/greekr4/rever-browser, run ./scripts/apply-rust-patches.sh,
-then cargo run -p rever -- https://example.com and tell me when the window is up.
+then cargo build -p revb && cargo run -p rever -- https://example.com and tell me when the window is up.
 ```
 
 To do it yourself (macOS, stable Rust):
@@ -52,6 +52,7 @@ To do it yourself (macOS, stable Rust):
 ```bash
 git clone https://github.com/greekr4/rever-browser && cd rever-browser
 ./scripts/apply-rust-patches.sh   # download and patch the Servo crates (first run only)
+cargo build -p revb
 cargo run -p rever -- <url>       # the first build compiles Servo and takes a while
 ```
 

@@ -3,6 +3,9 @@
 resolver = "3"
 members = ["crates/*"]
 
+[workspace.package]
+version = "0.3.2"
+
 [workspace.dependencies]
 gpui = "0.3.0"
 # The macOS backend. GPUI 0.3 moved it out of gpui. The app takes it directly and not through

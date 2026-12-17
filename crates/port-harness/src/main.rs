@@ -299,12 +299,13 @@ fn app_checks(root: &Path) -> Vec<(String, bool, String)> {
         .stderr(Stdio::null())
         .spawn();
     // While the app is up (it quits by itself after 8 seconds), call its MCP server the
-    // way an outside agent does: through the endpoint file and bin/revb.mjs.
+    // way an outside agent does: through the endpoint file and revb.
     let mcp = |args: &[&str]| {
-        Command::new("node")
-            .arg(root.join("bin/revb.mjs"))
+        Command::new(root.join("target/debug/revb"))
             .args(args)
             .env("REVER_USER_DATA_DIR", &user_data)
+            // Never start the installed app in place of the one under test.
+            .env("REVER_NO_LAUNCH", "1")
             .output()
             .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
             .unwrap_or_default()

@@ -1,8 +1,6 @@
-//! A small blocking client for the app's own control socket, for the sessions
-//! that run a provider's API directly: they list the tools once and call them as
-//! the model asks.
+//! Blocking control socket client shared by the app and revb.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -11,21 +9,36 @@ use serde_json::{Value, json};
 /// A tool may wait on the page (a navigation, a promise) for minutes.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(600);
 
+fn socket_error(error: io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            format!(
+                "control socket timed out after {} s",
+                TOOL_TIMEOUT.as_secs()
+            )
+        }
+        _ => format!("control socket: {error}"),
+    }
+}
+
 pub struct ControlClient {
     writer: UnixStream,
     reader: BufReader<UnixStream>,
     token: String,
 }
 
-/// A tool result as the model reads it: the text blocks joined, and whether it failed.
-fn tool_text(result: &Value) -> (String, bool) {
-    let parts: Vec<&str> = result["content"]
+/// Text blocks in wire order, including images encoded as data URLs.
+pub fn text_blocks(result: &Value) -> impl Iterator<Item = &str> {
+    result["content"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|block| block["type"] == "text")
         .filter_map(|block| block["text"].as_str())
-        .collect();
+}
+
+fn tool_text(result: &Value) -> (String, bool) {
+    let parts: Vec<_> = text_blocks(result).collect();
     (parts.join("\n"), result["isError"] == true)
 }
 
@@ -40,6 +53,9 @@ impl ControlClient {
         stream
             .set_read_timeout(Some(TOOL_TIMEOUT))
             .map_err(|error| error.to_string())?;
+        stream
+            .set_write_timeout(Some(TOOL_TIMEOUT))
+            .map_err(|error| error.to_string())?;
         let reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
         Ok(Self {
             writer: stream,
@@ -48,29 +64,26 @@ impl ControlClient {
         })
     }
 
-    fn request(&mut self, tool: &str, args: Value) -> Result<Value, String> {
+    pub fn request(&mut self, tool: &str, args: Value) -> Result<Value, String> {
         let line = json!({ "token": self.token, "tool": tool, "args": args }).to_string();
         self.writer
             .write_all(format!("{line}\n").as_bytes())
-            .map_err(|error| format!("control socket: {error}"))?;
-        self.writer
-            .flush()
-            .map_err(|error| format!("control socket: {error}"))?;
+            .map_err(socket_error)?;
+        self.writer.flush().map_err(socket_error)?;
         let mut reply = String::new();
-        self.reader
-            .read_line(&mut reply)
-            .map_err(|error| format!("control socket: {error}"))?;
+        self.reader.read_line(&mut reply).map_err(socket_error)?;
         if reply.is_empty() {
             return Err("the app closed the control socket".to_owned());
         }
-        let reply: Value = serde_json::from_str(&reply).map_err(|error| error.to_string())?;
+        let mut reply: Value =
+            serde_json::from_str(&reply).map_err(|_| "invalid control socket reply")?;
         if reply["ok"] != true {
             return Err(reply["error"]
                 .as_str()
                 .unwrap_or("the tool call failed")
                 .to_owned());
         }
-        Ok(reply["result"].clone())
+        Ok(reply["result"].take())
     }
 
     /// Every tool as the app describes it: `name`, `description`, `inputSchema`.
@@ -89,6 +102,23 @@ impl ControlClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_timeout_reports_the_control_socket_limit() {
+        let (socket, _silent_peer) = UnixStream::pair().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let mut client = ControlClient {
+            reader: BufReader::new(socket.try_clone().unwrap()),
+            writer: socket,
+            token: String::new(),
+        };
+        assert_eq!(
+            client.request("silent", json!({})).unwrap_err(),
+            "control socket timed out after 600 s"
+        );
+    }
 
     #[test]
     fn tool_result_joins_only_text_blocks_and_reports_error_flag() {

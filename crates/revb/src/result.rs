@@ -1,0 +1,131 @@
+use std::io::Write;
+use std::sync::LazyLock;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use regex::Regex;
+use rever_control::client::{ControlClient, text_blocks};
+use rever_tools_api::utils::parse_image_data_url;
+use serde_json::{Value, json};
+
+static TRUNCATED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\n\n\[truncated: showing [0-9]+ of ([0-9]+) chars\. Call tool_result_more with resultId="([^"]+)", offset=([0-9]+) for the rest\.\]$"#).unwrap()
+});
+static PAGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\n\n\[(?:more: call tool_result_more resultId="[^"]+", offset=([0-9]+) \([0-9]+ chars left\)|end of result: [0-9]+ chars total)\]$"#).unwrap()
+});
+
+fn fetch_rest(
+    first: &str,
+    max_pages: usize,
+    mut more: impl FnMut(&str, usize) -> Result<String, String>,
+) -> Result<String, String> {
+    let Some(parts) = TRUNCATED.captures(first) else {
+        return Ok(first.to_owned());
+    };
+    let mut out = first[..parts.get(0).unwrap().start()].to_owned();
+    let (total, id) = (&parts[1], &parts[2]);
+    let mut offset = parts[3].parse().map_err(|_| "invalid result offset")?;
+    for _ in 0..max_pages {
+        let page = more(id, offset)?;
+        let footer = PAGE
+            .captures(&page)
+            .ok_or("unexpected tool_result_more reply")?;
+        out.push_str(&page[..footer.get(0).unwrap().start()]);
+        let Some(next) = footer.get(1) else {
+            return Ok(out);
+        };
+        offset = next.as_str().parse().map_err(|_| "invalid page offset")?;
+    }
+    Ok(format!(
+        "{out}\n\n[truncated: revb stopped after {max_pages} pages at {offset} of {total} chars. Call tool_result_more with resultId=\"{id}\", offset={offset} for the rest.]"
+    ))
+}
+
+fn save_image(mime: &str, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    let ext = match mime {
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "image/webp" => ".webp",
+        _ => ".bin",
+    };
+    let dir = std::env::var_os("REVER_SHOT_DIR").map_or_else(std::env::temp_dir, Into::into);
+    std::fs::create_dir_all(&dir)?;
+    let mut file = tempfile::Builder::new()
+        .prefix("rever-shot-")
+        .suffix(ext)
+        .tempfile_in(dir)?;
+    file.write_all(data)?;
+    Ok(file.keep()?.1)
+}
+
+fn request(client: &mut ControlClient, tool: &str, args: Value) -> Result<Value, String> {
+    let result = client.request(tool, args)?;
+    if result["isError"] == true {
+        return Err(text_blocks(&result).collect::<Vec<_>>().join("\n"));
+    }
+    Ok(result)
+}
+
+pub fn call(
+    client: &mut ControlClient,
+    name: &str,
+    args: Value,
+    token: &str,
+) -> Result<Value, String> {
+    let result = request(client, name, args)?;
+    let mut first = None;
+    for block in text_blocks(&result) {
+        let note = if let Some((mime, data)) = parse_image_data_url(block.trim()) {
+            match STANDARD.decode(data) {
+                Ok(bytes) => {
+                    let file = save_image(mime, &bytes).map_err(|e| e.to_string())?;
+                    format!("image saved {}", file.display())
+                }
+                Err(_) => "warning: skipped image with invalid base64".to_owned(),
+            }
+        } else if first.is_none() {
+            first = Some(block);
+            continue;
+        } else {
+            block.to_owned()
+        };
+        eprintln!(
+            "{}",
+            format!("[revb] {name}: {note}").replace(token, "[redacted]")
+        );
+    }
+    let full = fetch_rest(first.unwrap_or_default(), 200, |id, offset| {
+        let page = request(
+            client,
+            "tool_result_more",
+            json!({"resultId":id,"offset":offset,"limit":60000}),
+        )?;
+        Ok(text_blocks(&page).collect::<Vec<_>>().join("\n"))
+    })?;
+    Ok(serde_json::from_str(&full).unwrap_or(Value::String(full)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn joins_pages_and_leaves_a_resume_offset_at_the_limit() {
+        let first = "abc\n\n[truncated: showing 3 of 10 chars. Call tool_result_more with resultId=\"res_4\", offset=3 for the rest.]";
+        let more = |id: &str, offset| {
+            assert_eq!(id, "res_4");
+            Ok(match offset {
+                3 => "def\n\n[more: call tool_result_more resultId=\"res_4\", offset=6 (4 chars left)]".to_owned(),
+                6 => "ghij\n\n[end of result: 10 chars total]".to_owned(),
+                _ => panic!(),
+            })
+        };
+        assert_eq!(fetch_rest(first, 2, more).unwrap(), "abcdefghij");
+        assert!(
+            fetch_rest(first, 1, more)
+                .unwrap()
+                .starts_with("abcdef\n\n[truncated: revb stopped after 1 pages at 6 of 10 chars")
+        );
+        assert_eq!(fetch_rest("plain", 2, more).unwrap(), "plain");
+        assert!(fetch_rest(first, 2, |_, _| Ok("broken".into())).is_err());
+    }
+}

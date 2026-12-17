@@ -178,6 +178,7 @@ fn start_mcp(
     let data_dir = data_dir();
     // The server publishes its endpoint file here.
     let _ = std::fs::create_dir_all(&data_dir);
+    crate::agent::remove_legacy_revb_shim(&data_dir);
     // Verified-owned hosts the user proved they control join the fence's trusted
     // set, so active probes run on them exactly as on a lab host.
     rever_scope::owned::OwnedHostStore::new(&data_dir).load_into_fence();
@@ -232,25 +233,9 @@ fn start_mcp(
     context
         .state::<rever_tools_automation::bridge::ToolRegistryHandle>()
         .set(registry.clone());
-    let data_dir = context.data_dir.clone();
     let server = rever_control_server::start(registry, context)
         .inspect_err(|error| eprintln!("[control] {error}"))
         .ok();
-    // The agent reaches its tools as `revb` in a shell. Write the shim at
-    // startup, not on the first spawn, so a missing script shows up here and
-    // the first chat turn pays no setup cost.
-    if let Some(script) = crate::agent::revb_script() {
-        if let Some(dir) = crate::agent::write_revb_shim(&script, &data_dir) {
-            eprintln!("[agent] revb shim ready in {}", dir.display());
-        } else {
-            eprintln!(
-                "[agent] could not write the revb shim into {}",
-                data_dir.display()
-            );
-        }
-    } else {
-        eprintln!("[agent] revb.mjs not found; agents cannot call tools");
-    }
     // A workflow's AI step runs one of the chat's agents, with the app's tools.
     let endpoint = server
         .as_ref()
