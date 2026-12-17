@@ -635,7 +635,8 @@ pub async fn decompile_request(
         Ok(bytes) => bytes,
         Err(message) => return err(message),
     };
-    if format != WasmFormat::Wat {
+    // An outside caller gets the in-process WAT: no child process it could time.
+    if format != WasmFormat::Wat && !rever_tools_api::caller::is_external() {
         let input = bytes.clone();
         let rendered = tokio::task::spawn_blocking(move || match format {
             WasmFormat::C => wasm_to_c(&input),

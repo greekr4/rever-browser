@@ -179,12 +179,16 @@ pub fn is_sensitive_header(name: &str) -> bool {
     .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
 }
 
+/// A request or response header whose value is a credential.
+pub fn is_credential_header(name: &str) -> bool {
+    is_sensitive_header(name) || name.eq_ignore_ascii_case("set-cookie")
+}
+
 /// Masks the value of every credential header in `value`, at any depth.
 /// Covers header maps (`{"Cookie": "…"}`) and HAR pairs
 /// (`{"name": "Cookie", "value": "…"}`).
 pub fn mask_credential_headers(value: &mut Value) {
-    let credential =
-        |name: &str| is_sensitive_header(name) || name.eq_ignore_ascii_case("set-cookie");
+    let credential = is_credential_header;
     match value {
         Value::Object(map) => {
             let pair = map

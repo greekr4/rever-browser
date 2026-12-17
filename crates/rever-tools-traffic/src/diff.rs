@@ -38,7 +38,23 @@ fn request_diff(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         return Err(format!("unknown requestId: {b}"));
     };
 
-    let changes = diff_requests(req_a, req_b);
+    let mut changes = diff_requests(req_a, req_b);
+    // A caller outside the app sees that a credential header changed, not its values.
+    if rever_tools_api::caller::is_external() {
+        for change in &mut changes {
+            let credential = change
+                .key
+                .strip_prefix("headers.")
+                .is_some_and(rever_core::secret_scan::is_credential_header);
+            if credential {
+                for value in [&mut change.from, &mut change.to].into_iter().flatten() {
+                    if let Some(text) = value.as_str() {
+                        *value = rever_core::secret_scan::mask(text).into();
+                    }
+                }
+            }
+        }
+    }
     let of =
         |kind: ChangeType| -> Vec<&Change> { changes.iter().filter(|c| c.kind == kind).collect() };
     ok_pretty(&json!({
@@ -153,6 +169,36 @@ mod tests {
   }
 }"#
         );
+    }
+
+    #[tokio::test]
+    async fn masks_credential_headers_for_external_callers_only() {
+        let ctx = ToolContext::for_tests();
+        for (id, cookie) in [
+            ("1", "sid=first-session-value"),
+            ("2", "sid=second-session-value"),
+        ] {
+            let mut patch = request(id, "https://a.test/api", "GET", "XHR");
+            patch.request_headers = Some(
+                [("Cookie", cookie), ("Accept", id)]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect(),
+            );
+            put(&ctx, patch, 100);
+        }
+        let args = json!({ "a": "1", "b": "2" });
+        let inside = call(&RequestDiff, &ctx, args.clone()).await.unwrap();
+        assert!(inside.contains("sid=first-session-value"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&RequestDiff, &ctx, args))
+            .await
+            .unwrap();
+        assert!(!outside.contains("session-value"), "{outside}");
+        assert!(
+            outside.contains("headers.cookie") && outside.contains("headers.accept"),
+            "{outside}"
+        );
+        assert!(outside.contains(r#""to": "2""#), "{outside}");
     }
 
     #[tokio::test]

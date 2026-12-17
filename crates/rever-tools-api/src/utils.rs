@@ -181,6 +181,9 @@ struct StoredResult {
     id: String,
     full: String,
     chars: usize,
+    /// Stored by an outside call. An outside caller pages only these: the
+    /// app's own agents get unmasked text, and the ids are a plain sequence.
+    external: bool,
 }
 
 /// The parked full texts, oldest first.
@@ -205,6 +208,7 @@ impl ResultStore {
             id: id.clone(),
             full,
             chars,
+            external: crate::caller::is_external(),
         });
         // Evict oldest first, but always keep the result just stored.
         while self.entries.len() > 1
@@ -262,7 +266,11 @@ impl ResultStore {
         offset: usize,
         limit: Option<usize>,
     ) -> Option<ResultSlice> {
-        let position = self.entries.iter().position(|e| e.id == id)?;
+        let external = crate::caller::is_external();
+        let position = self
+            .entries
+            .iter()
+            .position(|e| e.id == id && (e.external || !external))?;
         // Refresh LRU recency on access.
         let entry = self.entries.remove(position)?;
         self.entries.push_back(entry);
@@ -631,6 +639,24 @@ mod tests {
                 "{\n  \"a\": [],\n  \"b\": {},\n  \"c\": \"한\\\"\\n\"\n}"
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn an_outside_caller_pages_only_results_an_outside_call_stored() {
+        use crate::caller::as_external;
+        let mut store = ResultStore::new();
+        // res_1: the app's own agent; res_2: an outside call.
+        store.ok_budgeted("inside secret", Some(1));
+        as_external(async { store.ok_budgeted("outside text", Some(1)) }).await;
+        assert!(
+            as_external(async { store.get_result_slice("res_1", 0, None) })
+                .await
+                .is_none()
+        );
+        let page = as_external(async { store.get_result_slice("res_2", 0, None) }).await;
+        assert_eq!(page.map(|p| p.slice), Some("outside text".to_owned()));
+        assert!(store.get_result_slice("res_1", 0, None).is_some());
+        assert!(store.get_result_slice("res_2", 0, None).is_some());
     }
 
     #[test]

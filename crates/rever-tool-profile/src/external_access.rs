@@ -51,7 +51,6 @@ pub const READ_TOOLS: &[&str] = &[
     "crypto_trace_list",
     "deob_auto",
     "deob_detect",
-    "deobfuscate_script",
     "detect_bundler",
     "extract_context",
     "get_original_source",
@@ -103,6 +102,9 @@ pub const APPROVAL_TOOLS: &[&str] = &[
     "cookie_list",
     "local_storage_get",
     "session_storage_get",
+    // Only runs the webcrack program; deob_auto and wasm_decompile skip
+    // their programs for outside callers instead.
+    "deobfuscate_script",
 ];
 
 /// Tools that act: they click, type, navigate, send or replay requests, run
@@ -320,6 +322,8 @@ mod tests {
             "auth_dump",
             "local_storage_get",
             "session_storage_get",
+            // Starts the webcrack program, which an outside caller may not do.
+            "deobfuscate_script",
         ] {
             assert!(APPROVAL_TOOLS.contains(&name), "{name}");
             assert!(!READ_TOOLS.contains(&name), "{name}");

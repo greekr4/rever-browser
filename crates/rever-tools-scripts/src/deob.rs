@@ -207,8 +207,19 @@ async fn deob_auto(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String
     let mut steps = Vec::new();
     let mut cur = src;
 
-    // 1. webcrack (handles webpack/general obfuscation + sourcemaps)
-    if matches!(det.packer, "webpack" | "hex-array" | "unknown") {
+    // 1. webcrack (handles webpack/general obfuscation + sourcemaps). Not for a
+    // caller outside the app: a child it can time would reuse a pid the
+    // control socket trusts.
+    let wants_webcrack = matches!(det.packer, "webpack" | "hex-array" | "unknown");
+    if wants_webcrack && rever_tools_api::caller::is_external() {
+        let bytes = utf16_len(&cur);
+        steps.push(Step {
+            tool: "webcrack",
+            bytes_before: bytes,
+            bytes_after: bytes,
+            note: "skipped: an agent outside Rever cannot start programs".into(),
+        });
+    } else if wants_webcrack {
         let bytes_before = utf16_len(&cur);
         let input = cur.clone();
         let out = tokio::task::spawn_blocking(move || run_webcrack(&input))
@@ -523,6 +534,27 @@ mod tests {
             assert_eq!(out["preview"], src);
         }
         assert_eq!(out["finalBytes"], step["bytesAfter"]);
+    }
+
+    #[tokio::test]
+    async fn deob_auto_starts_no_program_for_an_outside_caller() {
+        let src = "var a = __webpack_require__(1);";
+        let ctx = context("s1", src);
+        let (is_error, text) = rever_tools_api::caller::as_external(call(
+            DeobAuto,
+            &ctx,
+            json!({ "requestId": "s1" }),
+        ))
+        .await;
+        assert!(!is_error, "{text}");
+        let out: Value = serde_json::from_str(&text).unwrap();
+        let step = &out["steps"][0];
+        assert_eq!(step["tool"], "webcrack");
+        assert!(
+            step["note"].as_str().unwrap().starts_with("skipped"),
+            "{text}"
+        );
+        assert_eq!(out["preview"], src);
     }
 
     #[test]

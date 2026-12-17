@@ -340,6 +340,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_outside_caller_gets_wat_without_starting_wabt() {
+        let ctx = checksum_context();
+        for format in ["c", "decompile"] {
+            let args = json!({ "requestId": "w1", "format": format });
+            let (is_error, text) =
+                rever_tools_api::caller::as_external(call(WasmDecompile, &ctx, args)).await;
+            assert!(!is_error, "{text}");
+            assert!(text.starts_with("(module"), "{format}: {text}");
+        }
+    }
+
+    #[tokio::test]
     async fn non_wat_format_is_not_an_error_even_if_unavailable() {
         let ctx = checksum_context();
         for args in [
