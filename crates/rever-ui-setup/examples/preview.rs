@@ -399,7 +399,8 @@ impl Preview {
         let store = cx.new(|_| ProfilesStore::new(setup.clone()));
         let profile = cx.new(|cx| ProfileMenu::new(store, setup.clone(), look_fn.clone(), cx));
         let onboarding = cx.new(|cx| OnboardingModal::new(setup.clone(), look_fn.clone(), cx));
-        let import = cx.new(|_| BrowserImportModal::new(setup.clone(), storage, look_fn.clone()));
+        let import =
+            cx.new(|cx| BrowserImportModal::new(setup.clone(), storage, look_fn.clone(), cx));
 
         match view.as_str() {
             "proxy" | "proxy-on" => proxy.update(cx, |proxy, cx| proxy.set_open(true, cx)),
