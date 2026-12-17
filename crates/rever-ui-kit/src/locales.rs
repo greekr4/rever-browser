@@ -289,14 +289,9 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "가져올 수 있는 브라우저가 없습니다.",
     ),
     (
-        "import.noneNote",
-        "If no browser is installed the list stays empty even with access on.",
-        "설치된 브라우저가 없으면 권한을 켜도 목록이 비어 있습니다.",
-    ),
-    (
         "import.noneTitle",
-        "Rever Browser needs Full Disk Access to find your other browsers",
-        "다른 브라우저를 찾으려면 Rever Browser에 전체 디스크 접근 권한이 필요합니다",
+        "Full Disk Access is off.",
+        "전체 디스크 접근 권한이 꺼져있습니다.",
     ),
     (
         "import.notInstalled",
@@ -313,6 +308,7 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "macOS blocked access to the browser's cookies. Turn on Rever Browser in Full Disk Access, then quit and reopen Rever.",
         "macOS가 브라우저 쿠키 접근을 막았습니다. 전체 디스크 접근 권한에서 Rever Browser를 켠 뒤 앱을 다시 열어 주세요.",
     ),
+    ("import.privacyGuide", "How to turn it on", "켜는 방법 보기"),
     (
         "import.privacySettings",
         "Open System Settings",
@@ -320,18 +316,23 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "import.privacyStep1",
-        "Press Open System Settings.",
-        "시스템 설정 열기를 누릅니다.",
+        "Open System Settings.",
+        "시스템 설정을 엽니다.",
     ),
     (
         "import.privacyStep2",
-        "Turn on Rever Browser in Full Disk Access. If it is not listed add it with the + button.",
-        "전체 디스크 접근 권한에서 Rever Browser를 켭니다. 목록에 없으면 + 버튼으로 추가합니다.",
+        "Turn on Rever Browser in the list. If it is not there, add it with +.",
+        "목록에서 Rever Browser를 켭니다. 없으면 +로 추가합니다.",
     ),
     (
         "import.privacyStep3",
-        "Quit Rever Browser and open it again. Then press Try again.",
-        "Rever Browser를 완전히 종료했다가 다시 엽니다. 그다음 다시 시도를 누릅니다.",
+        "Quit and reopen the app, then {retry}.",
+        "앱을 껐다 켠 뒤 {retry}합니다.",
+    ),
+    (
+        "import.privacySub",
+        "Rever Browser needs permission to import data from your other browsers.",
+        "다른 브라우저 데이터를 가져오려면 권한이 필요합니다.",
     ),
     (
         "import.privacyTitle",
@@ -1023,6 +1024,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "toolbar.hardReload",
         "Hard Reload (clear cache)",
         "강력 새로고침 (캐시 지우기)",
+    ),
+    (
+        "toolbar.import",
+        "Import browser data",
+        "브라우저 데이터 가져오기",
     ),
     ("toolbar.openChat", "Open chat", "채팅 열기"),
     (

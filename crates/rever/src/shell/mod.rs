@@ -29,8 +29,8 @@ mod toolbar;
 use std::borrow::Cow;
 
 use gpui::{
-    AnyElement, AssetSource, Context, Div, Rgba, SharedString, Stateful, Window, div, prelude::*,
-    px, svg,
+    AnyElement, AnyView, App, AssetSource, Context, Div, Rgba, SharedString, Stateful, Window, div,
+    prelude::*, px, svg,
 };
 use rever_ui_kit::theme::Theme;
 
@@ -156,6 +156,39 @@ fn icon_button(
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .child(icon(name, diameter * 0.56, theme.text_2))
+}
+
+/// A one-line text tooltip; GPUI has no native one, so this is a small box of its own.
+struct TextTip {
+    text: SharedString,
+    theme: Theme,
+}
+
+impl Render for TextTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(self.theme.border_2)
+            .bg(self.theme.surface_3)
+            .text_size(px(11.0))
+            .text_color(self.theme.text)
+            .child(self.text.clone())
+    }
+}
+
+/// The HTML `title` attribute for a toolbar button: a tooltip view built on demand.
+fn text_tip(
+    text: impl Into<SharedString>,
+    theme: Theme,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| {
+        let text = text.clone();
+        cx.new(|_| TextTip { text, theme }).into()
+    }
 }
 
 /// The page with the bottom panel either floating over its lower edge (the default:
