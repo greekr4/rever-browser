@@ -203,6 +203,25 @@ pub fn pages_placeholder(purpose: ScanPurpose) -> String {
     default_pages(purpose).map_or_else(|| "all".to_owned(), |pages| pages.to_string())
 }
 
+/// The page budget a Red Team scan of `target` starts with when the field is empty.
+/// A trusted host (loopback, a lab target, or a verified-owned host) has none, so
+/// the scan sweeps every page it finds, the same as a loopback scan; an external
+/// host keeps the bounded budget, unchanged from before.
+pub fn redteam_default_pages(target: &str) -> Option<u32> {
+    let address = rever_core::address::normalize_address(target);
+    if is_loopback_host(&address) || rever_scope::fence::is_lab_host(&address) {
+        None
+    } else {
+        Some(RED_TEAM_PAGES)
+    }
+}
+
+/// The empty-field page placeholder for a Red Team scan of `target`: `all` for a
+/// trusted host, the page budget otherwise.
+pub fn redteam_pages_placeholder(target: &str) -> String {
+    redteam_default_pages(target).map_or_else(|| "all".to_owned(), |pages| pages.to_string())
+}
+
 /// The Pages stat: pages seen, and the limit when there is one.
 pub fn pages_label(seen: u32, limit: Option<u32>) -> String {
     match limit {
@@ -4150,6 +4169,26 @@ mod tests {
     use super::probes::{body_params, probes_for};
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn redteam_default_pages_is_all_for_a_trusted_host_and_bounded_otherwise() {
+        // Loopback has no cap.
+        assert_eq!(redteam_default_pages("http://localhost:8099/"), None);
+        assert_eq!(redteam_default_pages("127.0.0.1:3000"), None);
+        // An external host keeps the bounded budget.
+        assert_eq!(
+            redteam_default_pages("https://shop.example.com/"),
+            Some(RED_TEAM_PAGES)
+        );
+        assert_eq!(redteam_pages_placeholder("https://shop.example.com/"), "8");
+        // A lab target (and so a verified-owned host) has no cap, like loopback.
+        let _lab = lab_hosts_for_test(&["staging.example.com"]);
+        assert_eq!(redteam_default_pages("https://staging.example.com/"), None);
+        assert_eq!(
+            redteam_pages_placeholder("https://staging.example.com/"),
+            "all"
+        );
+    }
 
     #[test]
     fn a_scan_model_named_for_a_test_instance_tells_the_agent_from_its_name() {

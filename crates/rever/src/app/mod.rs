@@ -88,7 +88,7 @@ use space::{SCAN_SPACE, Space, SpaceId};
 mod agent;
 mod chat;
 pub(crate) mod discoveries;
-mod redteam;
+pub(crate) mod redteam;
 mod space;
 mod tools;
 
@@ -178,6 +178,9 @@ fn start_mcp(
     let data_dir = data_dir();
     // The server publishes its endpoint file here.
     let _ = std::fs::create_dir_all(&data_dir);
+    // Verified-owned hosts the user proved they control join the fence's trusted
+    // set, so active probes run on them exactly as on a lab host.
+    rever_scope::owned::OwnedHostStore::new(&data_dir).load_into_fence();
     let context = Arc::new(ToolContext::new(traffic, browser.clone(), data_dir));
     let context_for_app = context.clone();
     // The intercept and override tools decide requests through the page engine.
@@ -1663,6 +1666,9 @@ pub(crate) struct Browser {
     /// The next API scan explores its pages with model workers. Always on: only an
     /// agent's `explore: false` turns it off, for one scan.
     pub scan_explore: bool,
+    /// The open ownership-verification challenge, when the user is proving they own
+    /// the current external target. `None` when the verify card is closed.
+    pub trust_verify: Option<crate::app::redteam::TrustVerify>,
     /// Takes y, n and Enter while the setup page asks.
     pub scan_ask_focus: FocusHandle,
     /// The API scan's export carries the user's sign-in (`secrets.json`).
@@ -2465,6 +2471,43 @@ impl Browser {
                 if let Some(size) = size {
                     let _ = cx.update_window(shot_window, |_, window, _| window.resize(size));
                 }
+                // The trust-tier badge: the three states the verified-owned-host
+                // feature shows, plus the open verification card. Run with HOME set
+                // to a temp folder so the verified host is stored there.
+                let _ = this.update(cx, |this, cx| {
+                    this.open_scan_tab(cx);
+                    this.set_scan_purpose(crate::scan::ScanPurpose::RedTeam, cx);
+                    this.close_trust_verify(cx);
+                    this.scan_target.source = redteam::TargetSource::Typed;
+                    this.views
+                        .redteam_target
+                        .update(cx, |input, cx| input.set_text("localhost:3000", cx));
+                    this.scan_target_edited(cx);
+                });
+                settle(600).await;
+                report_shot(&dir, "trust-lab.png");
+                let _ = this.update(cx, |this, cx| {
+                    this.views
+                        .redteam_target
+                        .update(cx, |input, cx| input.set_text("staging.example.com", cx));
+                    this.scan_target_edited(cx);
+                });
+                settle(600).await;
+                report_shot(&dir, "trust-external.png");
+                let _ = this.update(cx, |this, cx| this.open_trust_verify(cx));
+                settle(600).await;
+                report_shot(&dir, "trust-verify-card.png");
+                let _ = this.update(cx, |this, cx| {
+                    this.close_trust_verify(cx);
+                    let _ = rever_scope::owned::OwnedHostStore::new(&data_dir()).add(
+                        "staging.example.com",
+                        rever_scope::owned::VerifyMethod::WellKnown,
+                        now_ms(),
+                    );
+                    this.scan_target_edited(cx);
+                });
+                settle(600).await;
+                report_shot(&dir, "trust-verified.png");
                 // The HTML report: a scan over the seeded API traffic ends, and the
                 // end opens the report window and the HTML report tab by itself. Then
                 // the buttons in setup and the window, and the tab. Run with HOME
@@ -3120,6 +3163,7 @@ impl Browser {
             scan_fence: None,
             public_grace_until: None,
             scan_explore: true,
+            trust_verify: None,
             scan_ask_focus: cx.focus_handle(),
             scan_sign_in: false,
             scan_export_notice: None,

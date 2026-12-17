@@ -40,6 +40,7 @@ mod shell;
 mod shot;
 mod storage_host;
 mod summary_store;
+mod trusted_hosts;
 mod workflow_agents;
 
 use std::ffi::OsString;

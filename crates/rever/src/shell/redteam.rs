@@ -12,8 +12,11 @@ use std::time::Duration;
 
 use rever_ui_kit::theme::Theme;
 
+use crate::app::redteam::{TrustVerify, VerifyStatus};
 use crate::app::{Browser, SCAN_TAB_LANG};
 use crate::scan::ScanPurpose;
+use rever_scope::fence::TrustTier;
+use rever_scope::owned::{VerifyMethod, well_known_url};
 
 // ── Terminal skin ─────────────────────────────────────────────────────────
 // Sampled from a macOS Terminal reference: a soft dark charcoal background
@@ -185,6 +188,255 @@ impl Browser {
             .child(format!("🛡 {}", SCAN_TAB_LANG.t("scan.panel.fenced")))
     }
 
+    /// The trust-tier badge for the current target: which set the host is in, and
+    /// for an external host a link to prove ownership. Text is English in both
+    /// languages, like the rest of this panel.
+    fn trust_badge(&self, cx: &mut Context<Self>) -> Div {
+        let (label, color, external) = match self.target_trust_tier(cx) {
+            TrustTier::Loopback => ("Lab (loopback)", CRT_GREEN, false),
+            TrustTier::VerifiedOwned => ("Verified owned host", CRT_GREEN, false),
+            TrustTier::Lab => ("Lab target", CRT_GREEN, false),
+            TrustTier::External => ("External (unverified)", CRT_DIM, true),
+        };
+        let pill = div()
+            .px(px(6.0))
+            .py(px(1.0))
+            .rounded(px(4.0))
+            .text_size(px(10.0))
+            .border_1()
+            .border_color(rgb(color))
+            .text_color(rgb(color))
+            .child(label);
+        let row = div().flex().items_center().gap(px(6.0)).child(pill);
+        if external && self.trust_verify.is_none() {
+            row.child(
+                div()
+                    .id("trust-verify-open")
+                    .text_size(px(11.0))
+                    .text_color(rgb(CRT_INFO))
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(rgb(CRT_GREEN)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_trust_verify(cx)))
+                    .child("Verify ownership to enable"),
+            )
+        } else {
+            row
+        }
+    }
+
+    /// The ownership-verification card: the token, both ways to publish it, and a
+    /// Check button. Active testing is only for hosts the user owns, and the token
+    /// round-trip is what proves it.
+    fn verify_card(&self, verify: &TrustVerify, cx: &mut Context<Self>) -> Div {
+        let hover = rgb(CRT_HOVER);
+        let method = verify.method;
+        let token = verify.token.clone();
+        let host = verify.host.clone();
+
+        let method_button = |id: &'static str, this_method: VerifyMethod, label: &'static str| {
+            let on = method == this_method;
+            div()
+                .id(id)
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(rgb(if on { CRT_GREEN } else { CRT_EDGE }))
+                .when(on, |b| b.bg(rgb(CRT_PANEL_2)))
+                .text_size(px(12.0))
+                .text_color(rgb(if on { CRT_FG } else { CRT_DIM }))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.set_verify_method(this_method, cx)
+                }))
+                .child(label)
+        };
+
+        // A boxed value the user copies out verbatim.
+        let code = |text: String| {
+            div()
+                .px(px(8.0))
+                .py(px(4.0))
+                .my(px(2.0))
+                .rounded(px(4.0))
+                .bg(rgb(CRT_PANEL))
+                .border_1()
+                .border_color(rgb(CRT_EDGE))
+                .text_color(rgb(CRT_GREEN))
+                .child(text)
+        };
+
+        let instructions = match method {
+            VerifyMethod::WellKnown => div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_color(rgb(CRT_FG))
+                        .child("Publish a file at this URL:"),
+                )
+                .child(code(well_known_url(&host).unwrap_or_else(|| host.clone())))
+                .child(
+                    div()
+                        .text_color(rgb(CRT_FG))
+                        .child("The file must contain this token:"),
+                )
+                .child(code(token.clone())),
+            VerifyMethod::DnsTxt => div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_color(rgb(CRT_FG))
+                        .child(format!("Add a DNS TXT record on {host} with this value:")),
+                )
+                .child(code(format!("rever-verify={token}"))),
+        };
+
+        let status = match &verify.status {
+            VerifyStatus::Idle => None,
+            VerifyStatus::Checking => Some(("Checking the host.".to_owned(), CRT_DIM)),
+            VerifyStatus::NotFound => Some((
+                "Token not found yet. Publish it and check again.".to_owned(),
+                CRT_VULN,
+            )),
+            VerifyStatus::Failed(error) => Some((format!("Could not read it. {error}"), CRT_VULN)),
+        };
+        let checking = verify.status == VerifyStatus::Checking;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(12.0))
+            .rounded(px(8.0))
+            .bg(rgb(CRT_PANEL))
+            .border_1()
+            .border_color(rgb(CRT_EDGE))
+            .text_size(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(CRT_FG))
+                            .child(format!("Verify ownership of {host}")),
+                    )
+                    .child(
+                        div()
+                            .id("trust-verify-close")
+                            .px(px(6.0))
+                            .text_color(rgb(CRT_DIM))
+                            .cursor_pointer()
+                            .hover(move |s| s.text_color(rgb(CRT_FG)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.close_trust_verify(cx)
+                            }))
+                            .child("✕"),
+                    ),
+            )
+            .child(div().text_color(rgb(CRT_DIM)).child(
+                "Active testing is only for hosts you own. This proves you control the host.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(method_button(
+                        "verify-method-file",
+                        VerifyMethod::WellKnown,
+                        "File",
+                    ))
+                    .child(method_button(
+                        "verify-method-dns",
+                        VerifyMethod::DnsTxt,
+                        "DNS TXT",
+                    )),
+            )
+            .child(instructions)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("trust-verify-check")
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(if checking { CRT_EDGE } else { CRT_GREEN }))
+                            .text_color(rgb(CRT_BG))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(move |s| s.opacity(0.9))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.check_trust_verify(cx)
+                            }))
+                            .child("Check now"),
+                    )
+                    .children(status.map(|(text, color)| div().text_color(rgb(color)).child(text))),
+            )
+    }
+
+    /// The list of verified-owned hosts, each with a Remove button. `None` when
+    /// none are verified yet.
+    fn verified_hosts_list(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let hosts = self.trusted_hosts();
+        if hosts.is_empty() {
+            return None;
+        }
+        let hover = rgb(CRT_HOVER);
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .text_size(px(11.0))
+            .child(div().text_color(rgb(CRT_DIM)).child("Verified owned hosts"));
+        for host in hosts {
+            let key = host.host.clone();
+            let when = rever_core::time::to_iso_string(host.verified_ms)
+                .map(|iso| iso.chars().take(10).collect::<String>())
+                .unwrap_or_default();
+            column = column.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(rgb(CRT_FG))
+                            .child(host.host.clone()),
+                    )
+                    .child(div().text_color(rgb(CRT_DIM)).child(when))
+                    .child(
+                        div()
+                            .id(gpui::SharedString::from(format!("trust-remove-{key}")))
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(rgb(CRT_EDGE))
+                            .text_color(rgb(CRT_DIM))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.remove_trusted_host(key.clone(), cx)
+                            }))
+                            .child("Remove"),
+                    ),
+            );
+        }
+        Some(column)
+    }
+
     pub(super) fn scan_setup_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let lang = SCAN_TAB_LANG;
         let hover = rgb(CRT_HOVER);
@@ -222,6 +474,8 @@ impl Browser {
                 .child(label.to_owned())
         };
 
+        let verify_card = self.trust_verify.clone().map(|v| self.verify_card(&v, cx));
+        let verified_list = self.verified_hosts_list(cx);
         let top = {
             let target_row =
                 div()
@@ -307,7 +561,8 @@ impl Browser {
                         .text_color(risk_color)
                         .child(lang.t(risk_key)),
                 )
-                .when(fenced, |row| row.child(self.fence_badge(theme)));
+                .when(fenced, |row| row.child(self.fence_badge(theme)))
+                .child(self.trust_badge(cx));
 
             // Two buttons side by side, one per purpose. The labels are names and stay
             // in English in every language.
@@ -367,6 +622,8 @@ impl Browser {
                 })
                 .child(intensity_row)
                 .child(risk_row)
+                .children(verify_card)
+                .children(verified_list)
                 .children(
                     self.redteam_notice
                         .map(|key| div().text_color(rgb(CRT_VULN)).child(lang.t(key))),
