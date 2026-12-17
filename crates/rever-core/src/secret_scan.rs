@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/secret-scan.ts`: credential and PII patterns, masking,
+//! Port of `secret-scan.ts`: credential and PII patterns, masking,
 //! and the per-request scan behind the secret tools and session-log redaction.
 
 use std::collections::HashSet;

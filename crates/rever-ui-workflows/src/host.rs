@@ -16,7 +16,7 @@ use crate::pipeline::resolve::ResolvedPipeNode;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct McpToolInfo {
+pub struct ToolInfo {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -162,8 +162,8 @@ pub struct TrafficCall {
 pub type OnProgress<T> = Box<dyn Fn(T, &mut App)>;
 
 pub trait WorkflowHost {
-    /// `listTools`: the MCP tools a step can call.
-    fn list_tools(&self, cx: &mut App) -> Task<Vec<McpToolInfo>>;
+    /// `listTools`: the tools a step can call.
+    fn list_tools(&self, cx: &mut App) -> Task<Vec<ToolInfo>>;
 
     /// `run`: replay resolved macro steps on the active tab. Progress is streamed per
     /// step; the task ends with every step's last state, or `Err` when the run itself

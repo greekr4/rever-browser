@@ -12,7 +12,7 @@ use url::Url;
 
 // Tools whose side effects are destructive or high-volume enough that they must
 // always prompt the user, regardless of the global auto-approve setting.
-// These names mirror the MCP tool ids registered in src/main/mcp/tools/*.
+// Names match the registered tool ids.
 pub const ALWAYS_RISKY_TOOLS: [&str; 7] = [
     "intruder_run",
     "burst_send",
@@ -87,8 +87,7 @@ fn template_text(value: Option<&Value>) -> String {
 }
 
 // claude-agent-acp exposes no dedicated tool-name field on the permission
-// request, so we match against the toolCallId + human title (which for MCP
-// tools carry the tool id, e.g. `mcp__rever-traffic__intruder_run`).
+// request, so we match against the toolCallId and human title.
 pub fn tool_haystack(req: &Value) -> String {
     let tc = tool_call_of(req);
     let field = |key: &str| template_text(tc.and_then(|tc| tc.get(key)));
@@ -653,7 +652,7 @@ mod tests {
     #[test]
     fn always_risky_tools_match_regardless_of_method() {
         assert_eq!(
-            matched_risky_tool(&req("mcp__rever-traffic__intruder_run", "Intruder")),
+            matched_risky_tool(&req("intruder_run", "Intruder")),
             Some("intruder_run")
         );
         assert_eq!(
@@ -665,11 +664,7 @@ mod tests {
     #[test]
     fn method_gated_tools_pass_as_safe_for_get_and_head() {
         assert_eq!(
-            matched_risky_tool(&req_with(
-                "mcp__rever-traffic__replay_request",
-                "t",
-                json!({ "method": "GET" })
-            )),
+            matched_risky_tool(&req_with("replay_request", "t", json!({ "method": "GET" }))),
             None
         );
         assert_eq!(
@@ -748,10 +743,7 @@ mod tests {
 
     #[test]
     fn tools_not_in_risky_list_do_not_match() {
-        assert_eq!(
-            matched_risky_tool(&req("mcp__rever-traffic__list_requests", "List")),
-            None
-        );
+        assert_eq!(matched_risky_tool(&req("list_requests", "List")), None);
         assert!(!is_risky_tool_request(&req("x", "browser_snapshot")));
     }
 
@@ -770,17 +762,11 @@ mod tests {
     fn true_for_gated_tools_regardless_of_method() {
         assert!(is_gated_tool_request(&req_with(
             "x",
-            "mcp__rever-traffic__repeater_send",
+            "repeater_send",
             json!({ "modifications": { "method": "GET" } })
         )));
-        assert!(is_gated_tool_request(&req(
-            "x",
-            "mcp__rever-traffic__intruder_run"
-        )));
-        assert!(!is_gated_tool_request(&req(
-            "x",
-            "mcp__rever-traffic__list_requests"
-        )));
+        assert!(is_gated_tool_request(&req("x", "intruder_run")));
+        assert!(!is_gated_tool_request(&req("x", "list_requests")));
     }
 
     #[test]
@@ -850,19 +836,13 @@ mod tests {
         assert_eq!(
             gated_tool_name(&req_with(
                 "x",
-                "mcp__rever-traffic__repeater_send",
+                "repeater_send",
                 json!({ "modifications": { "method": "GET" } })
             )),
             Some("repeater_send")
         );
-        assert_eq!(
-            gated_tool_name(&req("x", "mcp__rever-traffic__lfi_probe")),
-            Some("lfi_probe")
-        );
-        assert_eq!(
-            gated_tool_name(&req("x", "mcp__rever-traffic__list_requests")),
-            None
-        );
+        assert_eq!(gated_tool_name(&req("x", "lfi_probe")), Some("lfi_probe"));
+        assert_eq!(gated_tool_name(&req("x", "list_requests")), None);
     }
 
     #[test]
@@ -1081,8 +1061,8 @@ mod tests {
     #[test]
     fn haystack_is_lowercase_and_missing_fields_are_empty_strings() {
         assert_eq!(
-            tool_haystack(&req("MCP__X__Intruder_Run", "Title")),
-            "mcp__x__intruder_run title"
+            tool_haystack(&req("X__Intruder_Run", "Title")),
+            "x__intruder_run title"
         );
         assert_eq!(
             tool_haystack(&json!({ "toolCall": { "title": "T" } })),

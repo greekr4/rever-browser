@@ -1,4 +1,4 @@
-//! Tool profiles, risky-tool rules and per-provider tool limits, ported from src/main/mcp and src/shared
+//! Tool profiles, risky-tool rules and per-provider tool limits
 
 pub mod agent_catalog;
 pub mod direct_tool_gate;

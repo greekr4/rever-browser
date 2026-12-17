@@ -529,7 +529,7 @@ mod tests {
     fn request(options: Value) -> Value {
         json!({
             "sessionId": "s1",
-            "toolCall": { "toolCallId": "t1", "title": "mcp__rever__browser_click" },
+            "toolCall": { "toolCallId": "t1", "title": "browser_click" },
             "options": options
         })
     }
@@ -691,7 +691,7 @@ mod tests {
     fn uses_default_text_when_title_missing_or_empty() {
         assert_eq!(
             prompt_title(&request(standard()), Lang::En),
-            "mcp__rever__browser_click"
+            "browser_click"
         );
         assert_eq!(
             prompt_title(&json!({ "toolCall": { "title": "" } }), Lang::En),
@@ -719,7 +719,7 @@ mod tests {
         let fuzz = json!({
             "toolCall": {
                 "toolCallId": "t1",
-                "title": "mcp__rever__intruder_run",
+                "title": "intruder_run",
                 "rawInput": { "url": "https://shop.test:8443/login" }
             },
             "options": standard()
@@ -796,7 +796,7 @@ mod view_tests {
             "sessionId": "s1",
             "toolCall": {
                 "toolCallId": "t2",
-                "title": "mcp__rever__intruder_run",
+                "title": "intruder_run",
                 "rawInput": { "url": "https://shop.test/login", "payloads": ["a", "b"] }
             },
             "options": options()
@@ -893,7 +893,7 @@ mod view_tests {
     #[gpui::test]
     fn request_covers_window_and_centers_card(cx: &mut TestAppContext) {
         let (fixture, cx) = prompt(cx);
-        ask(&fixture, plain("mcp__rever__browser_click"), cx);
+        ask(&fixture, plain("browser_click"), cx);
         let viewport = cx.update(|window, _| window.viewport_size());
         let overlay = cx.debug_bounds("permission-prompt").unwrap();
         assert_eq!(overlay.size, viewport);
@@ -911,7 +911,7 @@ mod view_tests {
     #[gpui::test]
     fn clicking_button_answers_with_that_option(cx: &mut TestAppContext) {
         let (fixture, cx) = prompt(cx);
-        ask(&fixture, plain("mcp__rever__browser_click"), cx);
+        ask(&fixture, plain("browser_click"), cx);
         click("perm-reject_once", cx);
         assert_eq!(
             *fixture.events.borrow(),
@@ -977,7 +977,7 @@ mod view_tests {
     fn session_grant_check_is_off_again_on_next_request(cx: &mut TestAppContext) {
         let (fixture, cx) = prompt(cx);
         ask(&fixture, fuzz(), cx);
-        ask(&fixture, plain("mcp__rever__replay_request"), cx);
+        ask(&fixture, plain("replay_request"), cx);
         click("perm-session-grant", cx);
         click("perm-session-grant", cx);
         click("perm-session-grant", cx);
@@ -1012,7 +1012,7 @@ mod view_tests {
     #[gpui::test]
     fn clicking_outside_prompt_does_not_close_it(cx: &mut TestAppContext) {
         let (fixture, cx) = prompt(cx);
-        ask(&fixture, plain("mcp__rever__browser_click"), cx);
+        ask(&fixture, plain("browser_click"), cx);
         cx.simulate_click(point(px(5.0), px(5.0)), Modifiers::none());
         cx.run_until_parked();
         assert!(fixture.events.borrow().is_empty());

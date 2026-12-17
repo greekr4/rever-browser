@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/secrets.ts` — scan_secrets.
+//! `scan_secrets`.
 
 use rever_core::secret_scan::scan_request;
 use rever_core::traffic::ListFilter;

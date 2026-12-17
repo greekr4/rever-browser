@@ -1,5 +1,5 @@
 //! The call core: a bundle, an endpoint and flag values become one request, and
-//! the answer becomes the text a tool or a command prints. Nothing here opens a
+//! the answer becomes the text a command prints. Nothing here opens a
 //! connection: the request goes through a [`Transport`].
 
 use std::future::Future;
@@ -71,8 +71,6 @@ pub enum CallError {
     NotANumber(String),
     #[error("{0} must be true or false.")]
     NotABool(String),
-    #[error("{0} is not a string or a number or true or false.")]
-    NotScalar(String),
     /// The URL the request would go to.
     #[error("the request to {0} leaves the origin of the bundle")]
     OutsideOrigin(String),
@@ -382,7 +380,7 @@ impl Runner {
         self
     }
 
-    /// The bundle the runner serves.
+    /// The bundle used by this runner.
     pub fn bundle(&self) -> &ApiBundle {
         &self.bundle
     }
@@ -601,46 +599,6 @@ impl Runner {
         let reply = self.transport.send(&request).await;
         kept.keep_cookies(&reply, &request.url);
     }
-}
-
-/// The flag values of a tool call's `arguments`. A string, a number and a bool keep
-/// their text; anything else is refused.
-pub fn flags(arguments: &Map<String, Value>) -> Result<Record<String>, CallError> {
-    flags_for(arguments, None)
-}
-
-/// Only JSON body fields declared as objects or arrays accept structured input.
-pub(crate) fn flags_for(
-    arguments: &Map<String, Value>,
-    endpoint: Option<&ApiEndpoint>,
-) -> Result<Record<String>, CallError> {
-    arguments
-        .iter()
-        .map(|(name, value)| {
-            let kind = endpoint.and_then(|endpoint| {
-                let param = endpoint.command.body.as_ref()?.json.as_ref()?.get(name)?;
-                Some(JsonType::of(
-                    endpoint.json_types.get(name).copied(),
-                    param.kind,
-                ))
-            });
-            let text = match (kind, value) {
-                (Some(JsonType::Object), Value::Object(_))
-                | (Some(JsonType::Array), Value::Array(_)) => value.to_string(),
-                (Some(kind @ (JsonType::Object | JsonType::Array)), _) => {
-                    return Err(CallError::Refused(format!(
-                        "{name} must have JSON type {}.",
-                        kind.schema_type()
-                    )));
-                }
-                (_, Value::String(text)) => text.clone(),
-                (_, Value::Number(number)) => number.to_string(),
-                (_, Value::Bool(flag)) => flag.to_string(),
-                _ => return Err(CallError::NotScalar(name.clone())),
-            };
-            Ok((name.clone(), text))
-        })
-        .collect()
 }
 
 impl Credentials {
@@ -2100,38 +2058,13 @@ mod tests {
             fields.get_mut("title").expect("title").kind = CliParamKind::Object;
             endpoint.json_types.insert("done".into(), JsonType::Array);
             let input = json!({"title":{"a":[1,true]},"done":[{"b":3}]});
-            let flags =
-                flags_for(input.as_object().expect("object"), Some(endpoint)).expect("flags");
+            let flags = values(&[("title", r#"{"a":[1,true]}"#), ("done", r#"[{"b":3}]"#)]);
             let body = json_body(endpoint, &flags)
                 .expect("valid body")
                 .expect("body");
             assert_eq!(serde_json::from_str::<Value>(&body).expect("JSON"), input);
             assert!(json_body(endpoint, &values(&[("title", "[]")])).is_err());
             assert!(json_body(endpoint, &values(&[("done", "invalid")])).is_err());
-            for wrong in [json!({"title":[]}), json!({"done":{}}), json!({"id0":[]})] {
-                assert!(flags_for(wrong.as_object().expect("object"), Some(endpoint)).is_err());
-            }
-        }
-
-        #[test]
-        fn flags_are_read_from_scalar_arguments() {
-            let arguments = json!({ "id0": "7", "count": 3, "done": true });
-            assert_eq!(
-                flags(arguments.as_object().expect("an object")).expect("flags"),
-                values(&[("id0", "7"), ("count", "3"), ("done", "true")])
-            );
-        }
-
-        #[rstest]
-        #[case::object(json!({ "a": 1 }))]
-        #[case::array(json!([1]))]
-        #[case::null(json!(null))]
-        fn an_argument_that_is_not_a_scalar_is_refused(#[case] value: Value) {
-            let arguments = Map::from_iter([("a".to_owned(), value)]);
-            assert_eq!(
-                flags(&arguments).expect_err("refused").to_string(),
-                "a is not a string or a number or true or false."
-            );
         }
     }
 

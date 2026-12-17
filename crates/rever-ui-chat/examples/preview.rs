@@ -582,7 +582,7 @@ fn permission_requests() -> Vec<Value> {
             "sessionId": "preview",
             "toolCall": {
                 "toolCallId": "toolu_01",
-                "title": "mcp__rever__intruder_run",
+                "title": "intruder_run",
                 "rawInput": {
                     "url": "https://shop.example:8443/api/login",
                     "method": "POST",

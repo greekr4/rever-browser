@@ -1,26 +1,16 @@
-//! The API bundle (`api.json`): the commands of one site as data. It is the one
-//! file the CLI runner and the MCP server read, and what the report's CLI and MCP
-//! sections describe. Pure data and pure functions, except for [`ApiBundle::load`].
+//! The commands of one site as a CLI bundle (`api.json`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use rever_cli_spec::cli_spec::{
-    CapturedCall, CliCommand, CliEffect, CliParamKind, Record, slug_site,
-};
+use rever_cli_spec::cli_spec::{CapturedCall, CliCommand, CliParamKind, Record, slug_site};
 use rever_cli_spec::shelf::{ShelfEndpoint, ShelfSite};
-use rever_cli_spec::tool_spec::{input_schema, tool_names};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use url::Url;
 
 /// The bundle version this rever reads. A bundle with a greater `version` is refused.
 pub const BUNDLE_VERSION: u32 = 1;
 pub const KIND: &str = "rever-api";
-/// The most endpoints served as tools. Past it the ones with fewer calls stay in
-/// the bundle and out of the tool list, which costs the client its context.
-pub const MAX_TOOLS: usize = 64;
-
 /// Whether rever's own path sweep could have sent the calls of `command`: a GET of a
 /// sweep path with no query and no body. The sweep fetches inside the page, so the
 /// capture cannot tell these calls from the page's own; a page call that carries a
@@ -31,8 +21,6 @@ pub fn swept(command: &CliCommand) -> bool {
         && command.body.is_none()
         && rever_core::sweep::is_sweep_path(&command.path)
 }
-/// The most characters of one line of a model-written summary.
-const SUMMARY_LINE_MAX: usize = 200;
 
 /// The entries of [`CREDENTIALS`] whose header a call to `origin` sent. A call to
 /// another origin says nothing about the sign-in of this one.
@@ -91,8 +79,7 @@ impl JsonType {
     }
 }
 
-/// What a model wrote about an endpoint. It is text a tool description carries, so
-/// it is cut to one line before it is shown.
+/// The summary stored with an exported endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     pub purpose: String,
@@ -336,18 +323,6 @@ pub struct LoadError {
     pub message: String,
 }
 
-/// One endpoint as an agent sees it: a row of `tools/list` and of the report's MCP table.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolSpec {
-    pub name: String,
-    pub description: String,
-    /// The MCP `inputSchema` of the tool's arguments.
-    pub input_schema: Value,
-    pub read_only: bool,
-    /// Where the endpoint is in [`ApiBundle::endpoints`].
-    pub endpoint: usize,
-}
-
 impl ApiBundle {
     /// The bundle in `text`. `Err` says what a runner cannot take: a newer version,
     /// another kind, a command name outside `a-z`, `0-9` and `-`, or a type of a
@@ -424,28 +399,6 @@ impl ApiBundle {
             };
         }
         bundle
-    }
-
-    /// The endpoints served as tools: the [`MAX_TOOLS`] the pages called, most called
-    /// first, with what the sweep could have sent ([`swept`]) last, in bundle order
-    /// as the report lists them. A tool is named after its command cut
-    /// to 64 characters, and names come from the whole list of endpoints, so an
-    /// endpoint keeps its name whether or not the cap leaves it out. A card that
-    /// shows a tool name has to list the endpoints in bundle order too.
-    pub fn tools(&self) -> Vec<ToolSpec> {
-        let names = tool_names(self.endpoints.iter().map(|endpoint| &endpoint.command));
-        let mut listed: Vec<usize> = (0..self.endpoints.len()).collect();
-        // A stable sort, so endpoints seen as often keep the bundle order.
-        listed.sort_by_key(|&index| {
-            let endpoint = &self.endpoints[index];
-            (swept(&endpoint.command), std::cmp::Reverse(endpoint.calls))
-        });
-        listed.truncate(MAX_TOOLS);
-        listed.sort_unstable();
-        listed
-            .into_iter()
-            .map(|index| ToolSpec::of(&self.endpoints[index], &names[index], self, index))
-            .collect()
     }
 
     /// Whether `command` is the call that signs in, whose token a runner keeps.
@@ -551,78 +504,6 @@ impl ApiBundle {
     }
 }
 
-impl ToolSpec {
-    fn of(endpoint: &ApiEndpoint, name: &str, bundle: &ApiBundle, index: usize) -> Self {
-        Self {
-            name: name.to_owned(),
-            description: describe(
-                endpoint,
-                bundle.writes,
-                bundle.is_sign_in(&endpoint.command)
-                    && (bundle.writes || bundle.runs_with_writes_off(&endpoint.command)),
-                bundle.csrf.as_deref() == Some(endpoint.command.name.as_str()),
-            ),
-            input_schema: input_schema_of(endpoint),
-            read_only: endpoint.command.effect == CliEffect::Read,
-            endpoint: index,
-        }
-    }
-}
-
-/// What the tool of the sign-in call says in the place of the effect.
-const SIGNS_IN: &str = "Signs in. The calls behind the sign-in carry its token.";
-
-/// What the tool of the call that hands the CSRF pair out says in the place of the
-/// effect.
-const HANDS_OUT_CSRF: &str =
-    "Hands the CSRF token out. The runner calls it before a call that needs it.";
-
-/// The summary when there is one and the compiler's line when there is none, then
-/// the effect and the request. The sign-in call says that it signs in, and the
-/// call that hands the CSRF pair out says that.
-fn describe(endpoint: &ApiEndpoint, writes: bool, sign_in: bool, csrf: bool) -> String {
-    let command = &endpoint.command;
-    let mut parts: Vec<String> = endpoint
-        .summary
-        .iter()
-        .flat_map(|summary| [&summary.purpose, &summary.detail])
-        .filter_map(|line| sentence(one_line(line)))
-        .collect();
-    if parts.is_empty() {
-        parts.push(command.desc.clone());
-    }
-    parts.push(match (sign_in, csrf) {
-        (true, _) => SIGNS_IN.to_owned(),
-        (false, true) => HANDS_OUT_CSRF.to_owned(),
-        (false, false) => effect_note(command.effect, writes).to_owned(),
-    });
-    parts.push(format!("{} {}.", command.method, command.path));
-    parts.join(" ")
-}
-
-/// `text` as one line: no control characters and at most [`SUMMARY_LINE_MAX`]
-/// characters. A summary is model-written text that reaches a tool description.
-fn one_line(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(SUMMARY_LINE_MAX)
-        .collect()
-}
-
-/// The line with a full stop when it has none, or None when it is empty.
-fn sentence(line: String) -> Option<String> {
-    if line.is_empty() {
-        None
-    } else if line.ends_with('.') {
-        Some(line)
-    } else {
-        Some(format!("{line}."))
-    }
-}
-
 /// The JSON type of each JSON body field of `command`, from the kind the compiler
 /// gave it off the capture.
 fn json_types(command: &CliCommand) -> Record<JsonType> {
@@ -636,46 +517,12 @@ fn json_types(command: &CliCommand) -> Record<JsonType> {
         .collect()
 }
 
-/// What a call of the endpoint does, and whether the bundle lets it.
-fn effect_note(effect: CliEffect, writes: bool) -> &'static str {
-    match (effect, writes) {
-        (CliEffect::Read, _) => "Read.",
-        (CliEffect::Write, true) => "Write.",
-        (CliEffect::Write, false) => "Write. Off until writes are enabled.",
-        (CliEffect::Unknown, true) => "Effect unknown.",
-        (CliEffect::Unknown, false) => "Effect unknown. Off until writes are enabled.",
-    }
-}
-
-/// [`input_schema`] with a JSON flag typed by the type the capture held when the
-/// bundle knows it.
-fn input_schema_of(endpoint: &ApiEndpoint) -> Value {
-    let mut schema = input_schema(&endpoint.command);
-    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-        for (field, kind) in &endpoint.json_types {
-            if let Some(property) = properties.get_mut(field) {
-                property["type"] = json!(kind.schema_type());
-                // Some MCP clients refuse an array schema without `items`.
-                match kind {
-                    JsonType::Array => property["items"] = json!({}),
-                    _ => {
-                        if let Some(property) = property.as_object_mut() {
-                            property.remove("items");
-                        }
-                    }
-                }
-            }
-        }
-    }
-    schema
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rever_cli_spec::cli_spec::CliParam;
     use rever_cli_spec::shelf::Shelf;
     use rstest::rstest;
+    use serde_json::{Value, json};
 
     use crate::test_support::BUNDLE;
 
@@ -692,27 +539,6 @@ mod tests {
 
     fn rejected(text: &str) -> String {
         ApiBundle::from_json(text).expect_err("the bundle is rejected")
-    }
-
-    /// The fixture with `count` read endpoints named `get-r<n>`, the nth one seen `calls(n)` times.
-    fn bundle_of(count: usize, calls: impl Fn(usize) -> u32) -> ApiBundle {
-        let mut bundle = bundle();
-        let template = bundle.endpoints[0].clone();
-        bundle.endpoints = (0..count)
-            .map(|n| ApiEndpoint {
-                command: CliCommand {
-                    name: format!("get-r{n}"),
-                    ..template.command.clone()
-                },
-                calls: calls(n),
-                ..template.clone()
-            })
-            .collect();
-        bundle
-    }
-
-    fn names(tools: &[ToolSpec]) -> Vec<&str> {
-        tools.iter().map(|tool| tool.name.as_str()).collect()
     }
 
     fn shelf_site() -> ShelfSite {
@@ -1169,7 +995,7 @@ mod tests {
         }
 
         #[test]
-        fn nested_json_types_reach_the_tool_schema_without_captured_values() {
+        fn nested_json_types_survive_a_round_trip_without_captured_values() {
             let mut shelf = Shelf::default();
             shelf.ingest(
                 &[CapturedCall {
@@ -1189,12 +1015,10 @@ mod tests {
             let encoded = serde_json::to_string(&bundle).expect("bundle");
             assert!(!encoded.contains("private") && !encoded.contains("hidden"));
             let loaded = ApiBundle::from_json(&encoded).expect("loads");
-            let schema = input_schema_of(&loaded.endpoints[0]);
-            assert_eq!(schema["properties"]["tags"]["type"], "array");
-            assert_eq!(schema["properties"]["tags"]["items"], json!({}));
-            assert_eq!(schema["properties"]["details"]["type"], "object");
-            assert!(schema["properties"]["details"].get("items").is_none());
-            assert_eq!(schema["properties"]["label"]["type"], "string");
+            let types = &loaded.endpoints[0].json_types;
+            assert_eq!(types["tags"], JsonType::Array);
+            assert_eq!(types["details"], JsonType::Object);
+            assert_eq!(types["label"], JsonType::String);
         }
 
         #[test]
@@ -1236,218 +1060,6 @@ mod tests {
             let bundle = ApiBundle::from_site(&shelf_site(), &Record::new());
             let json = serde_json::to_string(&bundle).expect("serializes");
             assert!(!json.contains("SECRET"), "{json}");
-        }
-    }
-
-    mod tools {
-        use super::*;
-
-        #[test]
-        fn a_tool_is_named_after_its_command_in_bundle_order() {
-            assert_eq!(
-                names(&bundle().tools()),
-                ["get-api-product-id0", "post-api-items"]
-            );
-        }
-
-        #[test]
-        fn a_tool_description_joins_the_summary_the_effect_and_the_request() {
-            assert_eq!(
-                bundle().tools()[0].description,
-                "Fetches one product by id. Every request carries a sig query. Read. GET /api/product/{id0}."
-            );
-        }
-
-        #[test]
-        fn a_tool_without_a_summary_is_described_by_the_compiler() {
-            assert_eq!(
-                bundle().tools()[1].description,
-                "Observed POST 3 time(s), last status 201. Write. Off until writes are enabled. POST /api/items."
-            );
-        }
-
-        #[test]
-        fn the_tool_of_the_csrf_call_says_what_it_hands_out() {
-            let text = edited(|value| value["csrf"] = json!("get-api-product-id0"));
-            let tool = &ApiBundle::from_json(&text).expect("loads").tools()[0];
-            assert_eq!(
-                tool.description,
-                "Fetches one product by id. Every request carries a sig query. Hands the CSRF token out. The runner calls it before a call that needs it. GET /api/product/{id0}."
-            );
-        }
-
-        #[test]
-        fn the_tool_of_the_sign_in_call_says_it_signs_in() {
-            // Writes off: a POST to a login is the one write that runs.
-            let text = edited(|value| {
-                value["signIn"] = json!({ "command": "post-api-items" });
-                value["endpoints"][1]["command"]["path"] = json!("/api/login");
-            });
-            let tool = &ApiBundle::from_json(&text).expect("loads").tools()[1];
-            assert_eq!(
-                (tool.read_only, tool.description.as_str()),
-                (
-                    false,
-                    "Observed POST 3 time(s), last status 201. Signs in. The calls behind the sign-in carry its token. POST /api/login."
-                )
-            );
-        }
-
-        #[test]
-        fn a_sign_in_held_while_writes_are_off_is_described_as_held() {
-            // Writes off and a sign-in that is not a POST to a login: the gate holds it.
-            let text = edited(|value| {
-                value["signIn"] = json!({ "command": "post-api-items" });
-                value["endpoints"][1]["command"]["path"] = json!("/api/session");
-            });
-            let tool = &ApiBundle::from_json(&text).expect("loads").tools()[1];
-            assert!(
-                !tool.description.contains("Signs in."),
-                "{}",
-                tool.description
-            );
-        }
-
-        #[test]
-        fn a_write_tool_is_described_as_one_once_writes_are_enabled() {
-            let text = edited(|value| value["writes"] = json!(true));
-            assert!(
-                ApiBundle::from_json(&text).expect("loads").tools()[1]
-                    .description
-                    .ends_with("Write. POST /api/items.")
-            );
-        }
-
-        #[test]
-        fn an_endpoint_of_unknown_effect_is_held_like_a_write() {
-            let text =
-                edited(|value| value["endpoints"][1]["command"]["effect"] = json!("unknown"));
-            let tool = &ApiBundle::from_json(&text).expect("loads").tools()[1];
-            assert_eq!(
-                (tool.read_only, tool.description.as_str()),
-                (
-                    false,
-                    "Observed POST 3 time(s), last status 201. Effect unknown. Off until writes are enabled. POST /api/items."
-                )
-            );
-        }
-
-        #[test]
-        fn a_summary_is_cut_to_one_line_of_at_most_200_characters() {
-            let text = edited(|value| {
-                value["endpoints"][0]["summary"] = json!({
-                    "purpose": "First line.\nSecond\u{7} line",
-                    "detail": format!("{}.", "y".repeat(250)),
-                });
-            });
-            assert_eq!(
-                ApiBundle::from_json(&text).expect("loads").tools()[0].description,
-                format!(
-                    "First line. Second line. {}. Read. GET /api/product/{{id0}}.",
-                    "y".repeat(200)
-                )
-            );
-        }
-
-        #[test]
-        fn a_json_flag_is_typed_by_its_captured_type_and_by_its_kind_without_one() {
-            let properties = &bundle().tools()[1].input_schema["properties"];
-            // The compiler reads "01234" as an int off its text. The capture says string.
-            assert_eq!(properties["zip"]["type"], json!("string"));
-            assert_eq!(properties["count"]["type"], json!("number"));
-            assert_eq!(properties["done"]["type"], json!("boolean"));
-            assert_eq!(properties["title"]["type"], json!("string"));
-        }
-
-        #[test]
-        fn a_path_flag_stays_a_required_string() {
-            let schema = &bundle().tools()[0].input_schema;
-            assert_eq!(
-                (
-                    schema["required"].clone(),
-                    schema["properties"]["id0"]["type"].clone(),
-                ),
-                (json!(["id0"]), json!("string"))
-            );
-        }
-
-        #[test]
-        fn only_a_read_is_read_only() {
-            let reads: Vec<bool> = bundle().tools().iter().map(|tool| tool.read_only).collect();
-            assert_eq!(reads, [true, false]);
-        }
-
-        #[test]
-        fn the_64_endpoints_with_the_most_calls_become_tools() {
-            let tools = bundle_of(100, |n| n as u32).tools();
-            let first = tools.first().map(|tool| tool.name.as_str());
-            let last = tools.last().map(|tool| tool.name.as_str());
-            assert_eq!(
-                (tools.len(), first, last),
-                (64, Some("get-r36"), Some("get-r99"))
-            );
-        }
-
-        #[test]
-        fn a_page_call_is_a_tool_before_busier_paths_of_the_sweep() {
-            let mut bundle = bundle_of(65, |n| if n == 64 { 1 } else { 3 });
-            for (n, endpoint) in bundle.endpoints.iter_mut().enumerate().take(64) {
-                endpoint.command.path = format!("/__rever_absent_z{n}z");
-                endpoint.command.query = Record::new();
-                endpoint.command.body = None;
-            }
-            let tools = bundle.tools();
-            assert!(names(&tools).contains(&"get-r64"), "{:?}", names(&tools));
-        }
-
-        #[test]
-        fn a_sweep_path_called_with_a_query_is_not_swept() {
-            let mut command = bundle().endpoints[0].command.clone();
-            command.method = "GET".to_owned();
-            command.path = "/status".to_owned();
-            command.body = None;
-            command.query = Record::new();
-            let bare = swept(&command);
-            let param = CliParam {
-                kind: CliParamKind::String,
-                required: false,
-            };
-            command.query.insert("q".to_owned(), param);
-            assert_eq!((bare, swept(&command)), (true, false));
-        }
-
-        #[test]
-        fn tools_keep_the_bundle_order_however_the_calls_are_spread() {
-            assert_eq!(
-                names(&bundle_of(3, |n| [5, 9, 1][n]).tools()),
-                ["get-r0", "get-r1", "get-r2"]
-            );
-        }
-
-        #[test]
-        fn a_tool_keeps_its_name_whether_or_not_the_cap_leaves_its_neighbor_out() {
-            // Two commands that are the same name once cut to 64 characters. The
-            // one listed first is seen least and left out; the kept one is still
-            // the second of the pair, so its name keeps the clash mark.
-            let tail = "z".repeat(70);
-            let mut bundle = bundle_of(63, |_| 10);
-            let template = bundle.endpoints[0].clone();
-            for (last, calls) in [("x", 1), ("y", 2)] {
-                bundle.endpoints.push(ApiEndpoint {
-                    command: CliCommand {
-                        name: format!("get-{tail}{last}"),
-                        ..template.command.clone()
-                    },
-                    calls,
-                    ..template.clone()
-                });
-            }
-            let tools = bundle.tools();
-            let kept = format!("get-{}-x", "z".repeat(58));
-            assert_eq!(
-                (tools.len(), tools.last().map(|tool| tool.name.as_str())),
-                (64, Some(kept.as_str()))
-            );
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/crlf.ts` — inject CRLF payloads at the `§`
+//! Inject CRLF payloads at the `§`
 //! marker and report whether an injected header or script survived into the
 //! response (header injection / log forgery / open-redirect chains).
 

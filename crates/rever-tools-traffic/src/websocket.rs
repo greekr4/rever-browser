@@ -1,5 +1,5 @@
-//! Port of `src/main/mcp/tools/websocket.ts` — list_websockets, get_ws_frames,
-//! ws_capture_enable, ws_capture_list and ws_send.
+//! `list_websockets`, `get_ws_frames`,
+//! `ws_capture_enable`, `ws_capture_list` and `ws_send`.
 //!
 //! The TypeScript tools call into `src/main/ws-capture.ts`. The part of it that
 //! works through a constructor wrapper (install it, send by capture id) is

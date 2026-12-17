@@ -9,7 +9,7 @@ use crate::storage::Storage;
 
 /// - `Acp`: the structured in-app chat over the ACP transport (default)
 /// - `Cli`: a real terminal running a local CLI agent (Claude Code) wired to
-///   rever's MCP server.
+///   rever's control socket.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentMode {

@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/cli.ts` — the tools that record, compile, describe
+//! The tools that record, compile, describe
 //! and run a site CLI built from captured requests.
 
 use rever_cli_spec::cli_spec::{

@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/dom_edit.ts` — attribute, style, text and removal
+//! Attribute, style, text and removal
 //! edits on the elements a CSS selector matches.
 
 use rever_tools_api::tool::{ToolContext, ToolDef, ToolRegistry};

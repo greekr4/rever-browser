@@ -1,7 +1,7 @@
 //! `scan-bench export`: prove that what a scan found can be used. The scan result of
 //! a copy (the site file the Client shelf keeps, or a HAR capture) becomes the CLI
-//! client and the MCP server through `rever api export`. Every endpoint of the
-//! answer key is then called through both runners, the sign-ins first, and what came
+//! client through `rever api export`. Every endpoint of the
+//! answer key is called through the CLI, the sign-ins first, and what came
 //! back is checked against the key and against what the copy says it received.
 //!
 //! The check reads two shapes of answer key. The one of the old harness gives an
@@ -21,7 +21,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::ApiCopy;
-use crate::mcp_client::{Called, Client, Tool};
 
 pub const USAGE: &str = "usage: scan-bench export <run folder> [--capture <site.json | capture.har>] \
                          [--key <key.json>] [--hits <file>] [--server <command>] [--app PATH] [--out <dir>]";
@@ -348,7 +347,7 @@ fn site_file_of(dir: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Exports the scan result, calls the copy through both runners and writes the score
+/// Exports the scan result, calls the copy through the CLI and writes the score
 /// down. `Err` when the check could not run, or when an endpoint did not pass.
 pub fn run(options: &Options, _root: &Path) -> Result<(), String> {
     let text = fs::read_to_string(&options.key)
@@ -372,12 +371,12 @@ pub fn run(options: &Options, _root: &Path) -> Result<(), String> {
     )
     .map_err(|error| format!("{}: {error}", path.display()))?;
     println!("{}\n{}", score.summary(), score.lines());
-    // A run of the program gets the two numbers on its scoreboard line. A capture
+    // A run of the program gets the CLI score on its scoreboard line. A capture
     // that is no run of the program has none to write.
     if let Err(error) = record(&options.run, &score) {
         println!("The scoreboard was not written: {error}.");
     }
-    if score.cli.ok == score.cli.total && score.mcp.ok == score.mcp.total {
+    if score.cli.ok == score.cli.total {
         Ok(())
     } else {
         Err(format!(
@@ -387,7 +386,7 @@ pub fn run(options: &Options, _root: &Path) -> Result<(), String> {
     }
 }
 
-/// Puts the two numbers on the scoreboard line of the run, when the run folder is
+/// Puts the CLI score on the scoreboard line of the run, when the run folder is
 /// one of the program's.
 fn record(run: &Path, score: &Score) -> Result<(), String> {
     let not_a_run = || format!("{} is not a run folder of the program", run.display());
@@ -402,7 +401,7 @@ fn record(run: &Path, score: &Score) -> Result<(), String> {
         .and_then(Path::parent)
         .ok_or_else(not_a_run)?;
     let of = |count: Count| format!("{}/{}", count.ok, count.total);
-    crate::apiscan::record_export(e2e, name, Some(&of(score.cli)), Some(&of(score.mcp)))
+    crate::apiscan::record_export(e2e, name, Some(&of(score.cli)))
 }
 
 /// How long the check waits for a scan that uses the copy.
@@ -454,13 +453,6 @@ pub struct EndpointScore {
     /// The command of the export, or `-` when none of it is this endpoint.
     pub command: String,
     pub cli: Vec<String>,
-    pub mcp: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Runner {
-    Cli,
-    Mcp,
 }
 
 /// The whole check of one run.
@@ -470,65 +462,37 @@ pub struct Score {
     pub run: String,
     pub capture: String,
     pub cli: Count,
-    pub mcp: Count,
-    /// How many tools the MCP server lists.
-    pub tools: usize,
     pub endpoints: Vec<EndpointScore>,
 }
 
 impl Score {
-    /// The outcome of `endpoint` through `runner`. Its line is made the first time.
-    fn push(&mut self, endpoint: &Endpoint, outcome: &Outcome, runner: Runner) {
-        if !self.endpoints.iter().any(|line| line.id == endpoint.id()) {
-            self.endpoints.push(EndpointScore {
-                id: endpoint.id().to_owned(),
-                method: endpoint.method.clone(),
-                path: endpoint.path.clone(),
-                command: outcome.command.clone(),
-                cli: Vec::new(),
-                mcp: Vec::new(),
-            });
-        }
-        let line = self
-            .endpoints
-            .iter_mut()
-            .find(|line| line.id == endpoint.id())
-            .expect("the line was just made");
-        let count = match runner {
-            Runner::Cli => &mut self.cli,
-            Runner::Mcp => &mut self.mcp,
-        };
-        let reasons = match runner {
-            Runner::Cli => &mut line.cli,
-            Runner::Mcp => &mut line.mcp,
-        };
-        *reasons = outcome.reasons.clone();
-        count.passed(reasons.is_empty());
+    fn push(&mut self, endpoint: &Endpoint, outcome: &Outcome) {
+        self.cli.passed(outcome.reasons.is_empty());
+        self.endpoints.push(EndpointScore {
+            id: endpoint.id().to_owned(),
+            method: endpoint.method.clone(),
+            path: endpoint.path.clone(),
+            command: outcome.command.clone(),
+            cli: outcome.reasons.clone(),
+        });
     }
 
-    /// `cli OK/TOTAL` and `mcp OK/TOTAL`, the two lines `scan-bench export-score` takes.
+    /// The CLI score for `scan-bench export-score`.
     pub fn lines(&self) -> String {
-        format!(
-            "cli {}/{}\nmcp {}/{}",
-            self.cli.ok, self.cli.total, self.mcp.ok, self.mcp.total
-        )
+        format!("cli {}/{}", self.cli.ok, self.cli.total)
     }
 
     /// The table a person reads: every endpoint, its command and its reasons.
     pub fn summary(&self) -> String {
-        let mut text = format!(
-            "== export of {}  capture {} ==  tools {}",
-            self.run, self.capture, self.tools,
-        );
+        let mut text = format!("== export of {}  capture {} ==", self.run, self.capture);
         for line in &self.endpoints {
             text.push_str(&format!(
-                "\n  {} {} {}  [{}]  cli {}  mcp {}",
+                "\n  {} {} {}  [{}]  cli {}",
                 line.id,
                 line.method,
                 line.path,
                 line.command,
                 verdict(&line.cli),
-                verdict(&line.mcp),
             ));
         }
         text
@@ -540,13 +504,9 @@ impl Score {
         self.endpoints
             .iter()
             .flat_map(|line| {
-                [("cli", &line.cli), ("mcp", &line.mcp)]
-                    .into_iter()
-                    .flat_map(move |(runner, reasons)| {
-                        reasons
-                            .iter()
-                            .map(move |reason| format!("{} {runner}: {reason}", line.id))
-                    })
+                line.cli
+                    .iter()
+                    .map(move |reason| format!("{} cli: {reason}", line.id))
             })
             .collect()
     }
@@ -560,8 +520,7 @@ fn verdict(reasons: &[String]) -> String {
     }
 }
 
-/// Only send to the exact copy whose capture was selected. The two clients get
-/// independent servers, hit logs, data directories and sign-in state.
+/// Only send to the exact copy whose capture was selected.
 fn score(options: &Options, key: &Key, site: &str, origin: &str) -> Result<Score, String> {
     let exported = export(options)?;
     if exported.parent() != Some(options.out.as_path()) || exported.is_symlink() {
@@ -580,45 +539,34 @@ fn score(options: &Options, key: &Key, site: &str, origin: &str) -> Result<Score
         capture: options.capture.display().to_string(),
         ..Score::default()
     };
-    for (runner, name) in [(Runner::Cli, "cli"), (Runner::Mcp, "mcp")] {
-        let dir = options.out.join(name);
-        crate::fresh_dir(&dir)?;
-        let folder = dir.join("bundle");
-        copy_export(&exported, &folder)?;
-        let folders = Folders::for_roles(&folder, key.sign_ins.iter().map(|s| s.role.clone()))?;
-        let log = dir.join("hits.log");
-        let mut server = ApiCopy::start(site, &key.url, &log)?;
-        let callers = Callers {
-            app: &options.app,
-            folders,
-            hit_log: Some(&log),
-            data_dir: dir.join("runner-data"),
-        };
-        crate::fresh_dir(&callers.data_dir)?;
-        let mut servers = Vec::new();
-        let outcomes = pass(
-            &mut |_: &Endpoint, role: Option<&str>, plan| {
-                server.running()?;
-                check_origin(&callers.folders.api_json(role), origin)?;
-                match runner {
-                    Runner::Cli => Ok(callers.command_line(role, plan)),
-                    Runner::Mcp => {
-                        let (replied, tools) = callers.mcp(&mut servers, role, plan)?;
-                        score.tools = tools;
-                        Ok(replied)
-                    }
-                }
-            },
-            &mut Session::new(key, &bundle),
-        )?;
-        for endpoint in key.ordered() {
-            if let Some(outcome) = outcomes.get(endpoint.id()) {
-                score.push(endpoint, outcome, runner);
-            }
+    let dir = options.out.join("cli");
+    crate::fresh_dir(&dir)?;
+    let folder = dir.join("bundle");
+    copy_export(&exported, &folder)?;
+    let folders = Folders::for_roles(&folder, key.sign_ins.iter().map(|s| s.role.clone()))?;
+    let log = dir.join("hits.log");
+    let mut server = ApiCopy::start(site, &key.url, &log)?;
+    let callers = Callers {
+        app: &options.app,
+        folders,
+        hit_log: Some(&log),
+        data_dir: dir.join("runner-data"),
+    };
+    crate::fresh_dir(&callers.data_dir)?;
+    let outcomes = pass(
+        &mut |_: &Endpoint, role: Option<&str>, plan| {
+            server.running()?;
+            check_origin(&callers.folders.api_json(role), origin)?;
+            Ok(callers.command_line(role, plan))
+        },
+        &mut Session::new(key, &bundle),
+    )?;
+    for endpoint in key.ordered() {
+        if let Some(outcome) = outcomes.get(endpoint.id()) {
+            score.push(endpoint, outcome);
         }
-        drop(servers);
-        let _ = fs::remove_dir_all(callers.data_dir);
     }
+    let _ = fs::remove_dir_all(callers.data_dir);
     Ok(score)
 }
 
@@ -672,7 +620,7 @@ impl Folders {
 /// stays there.
 fn copy_export(from: &Path, to: &Path) -> Result<(), String> {
     crate::fresh_dir(to)?;
-    for name in ["api.json", "api.curl.sh", "mcp.json", "README.md"] {
+    for name in ["api.json", "api.curl.sh", "README.md"] {
         let text = fs::read_to_string(from.join(name))
             .map_err(|error| format!("{}: {error}", from.join(name).display()))?;
         fs::write(to.join(name), text)
@@ -816,30 +764,10 @@ struct Callers<'a> {
     data_dir: PathBuf,
 }
 
-/// A running MCP server and the bundle it serves.
-struct Served {
-    api_json: PathBuf,
-    client: Client,
-    tools: Vec<Tool>,
-}
-
 /// What one call came back with: the runner's answer and the lines the copy logged meanwhile.
 struct Replied {
     answer: Answer,
     hits: Option<Vec<Hit>>,
-}
-
-impl Replied {
-    /// Nothing was called, because of `reason`.
-    fn refused(reason: String) -> Self {
-        Self {
-            answer: Answer {
-                error: Some(reason),
-                ..Answer::default()
-            },
-            hits: None,
-        }
-    }
 }
 
 impl Callers<'_> {
@@ -890,48 +818,6 @@ impl Callers<'_> {
             answer,
             hits: mark.as_ref().map(Mark::hits_since),
         }
-    }
-
-    /// `tools/call` of the plan through the server of the bundle of `role`. The
-    /// second answer is how many tools that server lists.
-    fn mcp(
-        &self,
-        servers: &mut Vec<Served>,
-        role: Option<&str>,
-        plan: Plan,
-    ) -> Result<(Replied, usize), String> {
-        let api_json = self.folders.api_json(role);
-        if !servers.iter().any(|served| served.api_json == api_json) {
-            let mut client = Client::serve(self.app, &api_json, &self.environment())?;
-            client.initialize()?;
-            let tools = client.tools()?;
-            servers.push(Served {
-                api_json: api_json.clone(),
-                client,
-                tools,
-            });
-        }
-        let served = servers
-            .iter_mut()
-            .find(|served| served.api_json == api_json)
-            .expect("the server was just started or found");
-        let tools = served.tools.len();
-        let Some(tool) = served.tools.iter().find(|tool| tool.name == plan.command) else {
-            return Ok((
-                Replied::refused(format!("no tool of the server is named {}", plan.command)),
-                tools,
-            ));
-        };
-        let mark = self.mark();
-        let arguments = plan.tool_arguments(&tool.types);
-        let called = served.client.call(&plan.command, &arguments)?;
-        Ok((
-            Replied {
-                answer: Answer::of_tool(&called),
-                hits: mark.as_ref().map(Mark::hits_since),
-            },
-            tools,
-        ))
     }
 }
 
@@ -1050,18 +936,6 @@ impl Answer {
                 .and_then(|status| status.trim().parse().ok()),
             body: body.to_owned(),
             ..Self::default()
-        }
-    }
-
-    /// The answer of a tool, which fails with a text instead of an HTTP status.
-    fn of_tool(called: &Called) -> Self {
-        if called.failed {
-            Self {
-                error: Some(called.text.trim().to_owned()),
-                ..Self::default()
-            }
-        } else {
-            Self::of_output(called.text.as_bytes())
         }
     }
 
@@ -1199,21 +1073,6 @@ impl Plan {
             .iter()
             .map(|(name, value)| (name.clone(), plain(value)))
             .collect()
-    }
-
-    /// The arguments of `tools/call`, each typed as the tool's schema says.
-    fn tool_arguments(&self, types: &BTreeMap<String, String>) -> Value {
-        Value::Object(
-            self.arguments
-                .iter()
-                .map(|(name, value)| {
-                    (
-                        name.clone(),
-                        typed(value, types.get(name).map(String::as_str)),
-                    )
-                })
-                .collect(),
-        )
     }
 }
 
@@ -1392,21 +1251,6 @@ fn plain(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         other => other.to_string(),
-    }
-}
-
-/// A value typed as the schema says. Text that does not read as that type stays as
-/// it is: the tool then answers that the value does not fit, which is what is checked.
-fn typed(value: &Value, schema: Option<&str>) -> Value {
-    match (schema, value) {
-        (Some("number"), Value::String(text)) => {
-            serde_json::from_str(text).unwrap_or_else(|_| value.clone())
-        }
-        (Some("boolean"), Value::String(text)) if text == "true" => Value::Bool(true),
-        (Some("boolean"), Value::String(text)) if text == "false" => Value::Bool(false),
-        (Some("string"), Value::Number(number)) => Value::String(number.to_string()),
-        (Some("string"), Value::Bool(flag)) => Value::String(flag.to_string()),
-        _ => value.clone(),
     }
 }
 
@@ -2454,36 +2298,6 @@ mod tests {
         }
 
         #[test]
-        fn tool_arguments_are_typed_as_the_tool_says() {
-            let plan = plan_through(
-                EXPORT,
-                r#"{ "method": "POST", "path": "/api/reviews" }"#,
-                json!({ "rating": "5" }),
-                &[],
-            )
-            .expect("a plan");
-            let number = Some("number");
-            assert_eq!(
-                (
-                    plan.tool_arguments(
-                        &[("rating".to_owned(), "number".to_owned())]
-                            .into_iter()
-                            .collect()
-                    ),
-                    plan.tool_arguments(&BTreeMap::new()),
-                    typed(&json!(true), number),
-                    typed(&json!("x"), number),
-                ),
-                (
-                    json!({ "rating": 5 }),
-                    json!({ "rating": "5" }),
-                    json!(true),
-                    json!("x"),
-                )
-            );
-        }
-
-        #[test]
         fn same_method_and_placeholder_paths_are_one_endpoint() {
             for (exported, key_path, same) in [
                 ("/api/products/{id0}", "/api/products/7", true),
@@ -2859,7 +2673,7 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
             let exported = root.join("rever-api-a-test-2026-12-12");
             fs::create_dir_all(&exported).expect("an export folder");
-            for name in ["api.json", "api.curl.sh", "mcp.json", "README.md"] {
+            for name in ["api.json", "api.curl.sh", "README.md"] {
                 fs::write(exported.join(name), name).expect("a file");
             }
             (root, exported)
@@ -3120,9 +2934,9 @@ mod tests {
             let run = e2e.join("runs/20261212-010203-shop");
             let _ = fs::remove_dir_all(&e2e);
             fs::create_dir_all(&run).expect("a run folder");
-            let line = r#"{"run":"20261212-010203-shop","export":{"cli":null,"mcp":null}}"#;
+            let line = r#"{"run":"20261212-010203-shop","export":{"cli":null}}"#;
             fs::write(run.join("score.json"), line).expect("a score");
-            let other = r#"{"run":"other","export":{"cli":"1/2","mcp":null}}"#;
+            let other = r#"{"run":"other","export":{"cli":"1/2"}}"#;
             fs::write(e2e.join("scoreboard.jsonl"), format!("{line}\n{other}\n"))
                 .expect("a scoreboard");
             (e2e, run)
@@ -3131,13 +2945,12 @@ mod tests {
         fn seven_of_26() -> Score {
             Score {
                 cli: Count { ok: 7, total: 26 },
-                mcp: Count { ok: 7, total: 26 },
                 ..Score::default()
             }
         }
 
         #[test]
-        fn the_two_numbers_land_on_the_line_of_the_run_and_in_its_score() {
+        fn the_cli_score_lands_on_the_line_of_the_run_and_in_its_score() {
             let (e2e, run) = program();
             record(&run, &seven_of_26()).expect("records");
             let score: Value =
@@ -3156,9 +2969,9 @@ mod tests {
                     lines[1]["export"].clone(),
                 ),
                 (
-                    json!({ "cli": "7/26", "mcp": "7/26" }),
-                    json!({ "cli": "7/26", "mcp": "7/26" }),
-                    json!({ "cli": "1/2", "mcp": null }),
+                    json!({ "cli": "7/26" }),
+                    json!({ "cli": "7/26" }),
+                    json!({ "cli": "1/2" }),
                 )
             );
         }
@@ -3170,7 +2983,7 @@ mod tests {
         }
 
         #[test]
-        fn the_two_lines_are_what_export_score_takes() {
+        fn the_cli_line_is_what_export_score_takes() {
             let key = key(SHOP);
             let mut score = Score::default();
             let passed = Outcome {
@@ -3182,20 +2995,18 @@ mod tests {
                 "-".to_owned(),
                 "no command of the export is this endpoint".to_owned(),
             );
-            score.push(&key.endpoints[1], &passed, Runner::Cli);
-            score.push(&key.endpoints[2], &refused, Runner::Cli);
-            score.push(&key.endpoints[1], &refused, Runner::Mcp);
-            score.push(&key.endpoints[2], &refused, Runner::Mcp);
-            assert_eq!(score.lines(), "cli 1/2\nmcp 0/2");
+            score.push(&key.endpoints[1], &passed);
+            score.push(&key.endpoints[2], &refused);
+            assert_eq!(score.lines(), "cli 1/2");
             assert_eq!(
                 score.failures(),
-                [
-                    "GET /api/products mcp: no command of the export is this endpoint",
-                    "GET /api/products/{sku} cli: no command of the export is this endpoint",
-                    "GET /api/products/{sku} mcp: no command of the export is this endpoint",
-                ]
+                ["GET /api/products/{sku} cli: no command of the export is this endpoint",]
             );
-            assert!(score.summary().contains("\n  GET /api/products GET /api/products  [get-api-products]  cli ok  mcp no command of the export is this endpoint"));
+            assert!(
+                score.summary().contains(
+                    "\n  GET /api/products GET /api/products  [get-api-products]  cli ok"
+                )
+            );
         }
     }
 }

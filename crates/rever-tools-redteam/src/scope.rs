@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/scope.ts` — the `scope_*` tools and `lab_target`.
+//! The `scope_*` tools and `lab_target`.
 //!
 //! The scope and the lab-target list themselves live in `rever-scope`, process
 //! wide, because navigation, replay and the network fence consult the same state.
@@ -365,9 +365,7 @@ mod tests {
         set_scope(&["old.test"]);
         let (is_error, text) = call(&ScopeSet, &ctx, json!({ "hosts": "a.test" })).await;
         assert!(is_error);
-        assert!(text.starts_with(
-            "MCP error -32602: Input validation error: Invalid arguments for tool scope_set: "
-        ));
+        assert!(text.starts_with("Input validation error: Invalid arguments for tool scope_set: "));
         assert!(text.contains("Invalid input: expected array, received string"));
         assert_eq!(get_scope().domains, ["old.test"]);
     }

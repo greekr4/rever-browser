@@ -25,18 +25,18 @@ struct Session {
 
 /// The sessions of the workflows that are running.
 pub struct WorkflowAgents {
-    /// The app's MCP server as (url, Authorization header): the step's agent gets the
+    /// The app's control server as (url, token): the step's agent gets the
     /// app's tools, as the chat's agent does.
-    mcp: Option<(String, String)>,
+    control: Option<(String, String)>,
     profile: Option<Arc<ToolProfileState>>,
     sessions: Mutex<HashMap<String, Session>>,
     next: AtomicU64,
 }
 
 impl WorkflowAgents {
-    pub fn new(mcp: Option<(String, String)>, profile: Option<Arc<ToolProfileState>>) -> Self {
+    pub fn new(control: Option<(String, String)>, profile: Option<Arc<ToolProfileState>>) -> Self {
         Self {
-            mcp,
+            control,
             profile,
             sessions: Mutex::default(),
             next: AtomicU64::new(1),
@@ -109,11 +109,18 @@ impl AiAgents for WorkflowAgents {
                 let woken = woken.clone();
                 move || woken.notify_one()
             };
-            let mcp = self
-                .mcp
+            let control = self
+                .control
                 .as_ref()
                 .map(|(url, auth)| (url.as_str(), auth.as_str()));
-            let agent = spawn_agent(id, None, Path::new(cwd), mcp, self.profile.clone(), wake)?;
+            let agent = spawn_agent(
+                id,
+                None,
+                Path::new(cwd),
+                control,
+                self.profile.clone(),
+                wake,
+            )?;
             let key = format!("workflow-{}", self.next.fetch_add(1, Ordering::Relaxed));
             self.sessions()
                 .insert(key.clone(), Session { agent, woken });

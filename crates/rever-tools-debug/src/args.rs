@@ -1,8 +1,8 @@
-//! Argument validation as the MCP SDK does it before a handler runs: the arguments
+//! Argument validation as the TypeScript SDK does it before a handler runs: the arguments
 //! are checked against the tool's schema and every problem is reported at once, in
 //! the words zod uses, because that text is what the agent reads and corrects from.
 //!
-//! The check walks the tool's own JSON Schema, so what `tools/list` promises and
+//! The check walks the tool's own JSON Schema, so what `revb describe` reports and
 //! what a call enforces cannot drift apart. It knows the constructs these tools
 //! use: string, enum, integer, array, object, strict object and record.
 
@@ -31,7 +31,7 @@ pub fn validate(def: &ToolDef, args: &Value) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "MCP error -32602: Input validation error: Invalid arguments for tool {}: {}",
+        "Input validation error: Invalid arguments for tool {}: {}",
         def.name,
         crate::pretty(&issues)
     ))
@@ -233,22 +233,20 @@ mod tests {
     /// The issues of a rejected call, without the SDK's prefix.
     fn issues(name: &str, args: Value) -> Value {
         let error = validate(&def(name), &args).expect_err("arguments were accepted");
-        let prefix = format!(
-            "MCP error -32602: Input validation error: Invalid arguments for tool {name}: "
-        );
+        let prefix = format!("Input validation error: Invalid arguments for tool {name}: ");
         let listed = error.strip_prefix(&prefix).expect("SDK prefix");
         serde_json::from_str(listed).expect("issues are JSON")
     }
 
     // Every expected text below is what the TypeScript tool answered to the same
-    // arguments, called through the MCP SDK with bun.
+    // arguments, called through the TypeScript SDK with bun.
 
     #[test]
     fn missing_required_args_report_all_issues_at_once_in_zod_wording() {
         let error = validate(&def("bp_add"), &json!({})).unwrap_err();
         assert_eq!(
             error,
-            "MCP error -32602: Input validation error: Invalid arguments for tool bp_add: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"urlGlob\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"number\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"line\"\n    ],\n    \"message\": \"Invalid input: expected number, received undefined\"\n  }\n]"
+            "Input validation error: Invalid arguments for tool bp_add: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"urlGlob\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"number\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"line\"\n    ],\n    \"message\": \"Invalid input: expected number, received undefined\"\n  }\n]"
         );
     }
 
@@ -257,7 +255,7 @@ mod tests {
         let error = validate(&def("bp_remove"), &Value::Null).unwrap_err();
         assert_eq!(
             error,
-            "MCP error -32602: Input validation error: Invalid arguments for tool bp_remove: [\n  {\n    \"expected\": \"object\",\n    \"code\": \"invalid_type\",\n    \"path\": [],\n    \"message\": \"Invalid input: expected object, received undefined\"\n  }\n]"
+            "Input validation error: Invalid arguments for tool bp_remove: [\n  {\n    \"expected\": \"object\",\n    \"code\": \"invalid_type\",\n    \"path\": [],\n    \"message\": \"Invalid input: expected object, received undefined\"\n  }\n]"
         );
     }
 
@@ -445,7 +443,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error,
-            "MCP error -32602: Input validation error: Invalid arguments for tool replay_request: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"overrides\",\n      \"headers\",\n      \"a\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  },\n  {\n    \"code\": \"unrecognized_keys\",\n    \"keys\": [\n      \"nope\"\n    ],\n    \"path\": [\n      \"overrides\"\n    ],\n    \"message\": \"Unrecognized key: \\\"nope\\\"\"\n  }\n]"
+            "Input validation error: Invalid arguments for tool replay_request: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"overrides\",\n      \"headers\",\n      \"a\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  },\n  {\n    \"code\": \"unrecognized_keys\",\n    \"keys\": [\n      \"nope\"\n    ],\n    \"path\": [\n      \"overrides\"\n    ],\n    \"message\": \"Unrecognized key: \\\"nope\\\"\"\n  }\n]"
         );
         assert_eq!(
             issues(
@@ -469,7 +467,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error,
-            "MCP error -32602: Input validation error: Invalid arguments for tool replay_request: [\n  {\n    \"code\": \"unrecognized_keys\",\n    \"keys\": [\n      \"1\",\n      \"2\",\n      \"b\"\n    ],\n    \"path\": [\n      \"overrides\"\n    ],\n    \"message\": \"Unrecognized keys: \\\"1\\\", \\\"2\\\", \\\"b\\\"\"\n  }\n]"
+            "Input validation error: Invalid arguments for tool replay_request: [\n  {\n    \"code\": \"unrecognized_keys\",\n    \"keys\": [\n      \"1\",\n      \"2\",\n      \"b\"\n    ],\n    \"path\": [\n      \"overrides\"\n    ],\n    \"message\": \"Unrecognized keys: \\\"1\\\", \\\"2\\\", \\\"b\\\"\"\n  }\n]"
         );
     }
 

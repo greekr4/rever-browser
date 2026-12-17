@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/browser.ts` — the tools that drive the tab:
+//! The tools that drive the tab:
 //! navigate, snapshot, click, hover, type, scroll, drag, keys, evaluate, extract.
 //!
 //! Every tool is registered with its schema and checks. What the TypeScript did

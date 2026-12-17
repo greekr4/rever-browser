@@ -1,5 +1,5 @@
-//! Port of `src/main/mcp/tools/sourcemap.ts` — resolve_source, list_sources and
-//! get_original_source: map a position in a captured bundle back to the
+//! `resolve_source`, `list_sources` and
+//! `get_original_source`: map a position in a captured bundle back to the
 //! original source through the bundle's source map.
 //!
 //! The TypeScript reads maps with `@jridgewell/trace-mapping`; [`TraceMap`]

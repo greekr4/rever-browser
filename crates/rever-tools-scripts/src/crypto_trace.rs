@@ -1,5 +1,5 @@
-//! Port of `src/main/mcp/tools/crypto_trace.ts` — crypto_trace_start,
-//! crypto_trace_list and crypto_trace_stop: record the page's Web Crypto calls
+//! `crypto_trace_start`,
+//! `crypto_trace_list` and `crypto_trace_stop`: record the page's Web Crypto calls
 //! with an in-page hook, no debugger needed.
 
 use std::sync::Mutex;

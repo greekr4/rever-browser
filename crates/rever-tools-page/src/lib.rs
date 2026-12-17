@@ -1,4 +1,4 @@
-//! MCP tools acting on the page: dialogs, DOM edits, storage, service workers,
+//! Tools acting on the page: dialogs, DOM edits, storage, service workers,
 //! injection, vision, overrides, downloads.
 
 use rever_tools_api::tool::{ToolDef, ToolRegistry};
@@ -45,7 +45,7 @@ pub mod storage;
 pub mod sw_inspect;
 pub mod vision;
 
-/// Registers every tool of this crate, in the order `buildMcpServer` does.
+/// Registers the tools in catalog order.
 pub fn register(registry: &mut ToolRegistry) {
     inject::register(registry);
     storage::register(registry);
@@ -64,12 +64,12 @@ pub(crate) fn done(result: Result<String, String>) -> ToolResult {
     }
 }
 
-/// The schema the MCP SDK lists for a tool registered without `inputSchema`.
+/// The schema the TypeScript SDK lists for a tool registered without `inputSchema`.
 pub(crate) fn no_args() -> Value {
     json!({ "type": "object", "properties": {} })
 }
 
-/// The schema the MCP SDK derives from a zod shape.
+/// The schema the TypeScript SDK derives from a zod shape.
 pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
     let mut schema = json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -103,7 +103,7 @@ pub(crate) fn js_str(text: &str) -> String {
 // Number.MAX_SAFE_INTEGER: zod's `.int()` only accepts integers a double holds exactly.
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
-/// Checks the arguments against the tool's own schema the way the MCP SDK does
+/// Checks the arguments against the tool's own schema the way the TypeScript SDK does
 /// before a handler runs: every problem at once, in the order of the schema, in the
 /// words zod uses, because that text is what the agent reads and corrects from.
 /// `Err` carries the text of the `isError` result. It knows the constructs these
@@ -143,7 +143,7 @@ pub(crate) fn validate(def: &ToolDef, args: &Value) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "MCP error -32602: Input validation error: Invalid arguments for tool {}: {}",
+        "Input validation error: Invalid arguments for tool {}: {}",
         def.name,
         pretty(&Value::Array(issues))
     ))
@@ -470,7 +470,7 @@ pub(crate) mod test_support {
     /// The result of a call the schema check rejected with these zod issues.
     pub(crate) fn rejected(tool: &str, issues: Value) -> Result<String, String> {
         Err(format!(
-            "MCP error -32602: Input validation error: Invalid arguments for tool {tool}: {}",
+            "Input validation error: Invalid arguments for tool {tool}: {}",
             serde_json::to_string_pretty(&issues).unwrap()
         ))
     }
@@ -508,7 +508,7 @@ pub(crate) mod test_support {
         received: &str,
     ) -> Result<String, String> {
         Err(format!(
-            "MCP error -32602: Input validation error: Invalid arguments for tool {tool}: [\n  {{\n    \"expected\": \"{expected}\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"{key}\"\n    ],\n    \"message\": \"Invalid input: expected {expected}, received {received}\"\n  }}\n]"
+            "Input validation error: Invalid arguments for tool {tool}: [\n  {{\n    \"expected\": \"{expected}\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"{key}\"\n    ],\n    \"message\": \"Invalid input: expected {expected}, received {received}\"\n  }}\n]"
         ))
     }
 }
@@ -522,7 +522,7 @@ mod tests {
     #[test]
     fn tool_definitions_match_those_typescript_registers() {
         // The fixture is what the TypeScript files register, dumped with bun through
-        // the MCP SDK's own zod → JSON Schema conversion.
+        // the TypeScript SDK's own zod → JSON Schema conversion.
         let expected: Vec<Value> =
             serde_json::from_str(include_str!("../fixtures/ts-tool-defs.json")).unwrap();
         let mut registry = ToolRegistry::default();

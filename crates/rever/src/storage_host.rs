@@ -3,7 +3,7 @@
 //! the ported feature; the localStorage / persistence / downloads / dialog tabs
 //! of the panel are not plumbed yet and return defaults or "not yet".
 //!
-//! Engine calls go through the same `Arc<dyn Browser>` bridge the MCP tools use,
+//! Engine calls go through the same `Arc<dyn Browser>` bridge the tools use,
 //! driven from `cx.background_spawn` (the bridge future is `Send`).
 
 use std::sync::Arc;

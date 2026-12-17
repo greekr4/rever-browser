@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/visualizer.ts` — overlay script that shows what the agent does on the page.
+//! Overlay script that shows what the agent does on the page.
 //!
 //! Injected at document-start into every webview document. Exposes
 //! `window.__reverAi` with helpers used by browser_click / browser_type / etc.
@@ -683,17 +683,6 @@ mod tests {
         "evalHudDone",
         "extractHighlight",
     ];
-
-    #[test]
-    fn matches_script_typescript_builds() {
-        let Some(expected) = crate::test_support::ts_string_export(
-            "src/main/mcp/visualizer.ts",
-            "VISUALIZER_INIT_SCRIPT",
-        ) else {
-            return;
-        };
-        assert_eq!(VISUALIZER_INIT_SCRIPT, expected);
-    }
 
     #[test]
     fn is_wrapped_in_one_iife() {

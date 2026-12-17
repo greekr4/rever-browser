@@ -1,6 +1,6 @@
 //! Port of `src/renderer/src/workflows/macro/index.ts` — M1, macros (hand-authored, deterministic replay).
 //!
-//! A named sequence of MCP tool calls that runs with no LLM in the loop. The
+//! A named sequence of tool calls that runs with no LLM in the loop. The
 //! editor doubles as the runner (Run button + per-step results). Self-contained:
 //! delete this folder + its line in `crate::default_registry` to remove the kind.
 //! (The folder is `macros` because `macro` is a reserved word in Rust.)

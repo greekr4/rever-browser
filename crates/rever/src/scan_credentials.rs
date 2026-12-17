@@ -1391,7 +1391,7 @@ mod tests {
         assert!(only(&trace(&hosts, &rows)).value == TOKEN);
         crate::scan_params::mark(&mut hosts, &rows, &[]);
         let input =
-            crate::scan_report::api_report_input(Default::default(), TARGET, &[], &hosts, None, 1);
+            crate::scan_report::api_report_input(Default::default(), TARGET, &[], &hosts, 1);
         let prompt = crate::scan_summary::prompt(
             &crate::scan_summary::items(&input.endpoints, &rows),
             Lang::En,

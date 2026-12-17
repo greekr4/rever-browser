@@ -1,39 +1,30 @@
-//! `rever mcp serve` and `rever api call`: the two ways a person or an agent runs a
-//! bundle. Both read the bundle once, with the sign-in it names, and send through
-//! the verified transport. `rever api export` makes the folder both read, from a
-//! saved capture and without the app's window.
+//! Export, list and call API bundles before opening a browser window.
 
 use std::ffi::OsString;
-use std::io::{IsTerminal as _, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_cli_spec::cli_spec::{Record, describe_cli};
-use rmcp::transport::stdio;
 
 use crate::bundle::{ApiBundle, LoadError};
 use crate::call::{Credentials, KeptSignIn, Runner, Transport};
 use crate::capture::Capture;
 use crate::folder::{Export, SIGN_IN_JSON, default_root};
-use crate::mcp::{self, ApiServer};
 use crate::send::Verified;
 
 const USAGE: &str = "usage:
-  rever mcp serve <api.json>
-    Serve the endpoints of an API bundle as MCP tools over stdin and stdout.
   rever api call <api.json> <command> [--flag value ...]
     Run one command of an API bundle and print the answer.
   rever api export <site.json | capture.har> [--out <dir>] [--site <origin>]
-    Write the CLI client and the MCP server of a saved site or a HAR capture.
+    Write a CLI bundle from a saved site or HAR capture.
   rever api list <api.json> [command]
     List the commands of an API bundle with their flags, or one command.";
 
 /// What `rever` was asked to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// `rever mcp serve <api.json>`
-    Serve { bundle: PathBuf },
     /// `rever api call <api.json> <command> [--flag value ...]`
     Call {
         bundle: PathBuf,
@@ -55,13 +46,9 @@ pub enum Command {
 
 impl Command {
     /// The command in `words`, the arguments after `rever`. `Ok(None)` when they
-    /// are none of the two, so the app starts. `Err` is the usage to print.
+    /// are outside the API CLI. `Err` is the usage to print.
     pub fn parse(words: &[&str]) -> Result<Option<Self>, String> {
         match words {
-            ["mcp", "serve", bundle] => Ok(Some(Self::Serve {
-                bundle: bundle.into(),
-            })),
-            ["mcp", ..] => Err(USAGE.to_owned()),
             ["api", "call", rest @ ..] => call_command(rest).map(Some),
             ["api", "export", rest @ ..] => export_command(rest).map(Some),
             ["api", "list", bundle] => Ok(Some(Self::List {
@@ -140,9 +127,7 @@ pub struct Output {
     pub code: i32,
 }
 
-/// Runs `rever mcp …` and `rever api …` and answers their exit code. `None` when
-/// the arguments are none of them, so the app starts as usual. `version` is the
-/// version of the rever binary, which the MCP server names itself with.
+/// Run API subcommands. Return None for ordinary app arguments.
 pub fn run(args: &[OsString], version: &str) -> Option<i32> {
     let words: Vec<&str> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
     match Command::parse(&words) {
@@ -167,7 +152,6 @@ fn execute(command: Command, version: &str) -> i32 {
         }
     };
     match command {
-        Command::Serve { bundle } => serve(&runtime, &bundle, version),
         Command::Call {
             bundle,
             command,
@@ -207,7 +191,7 @@ pub fn list(bundle: &ApiBundle, command: Option<&str>) -> Output {
 
 /// `rever api export` of the capture file at `input`: the bundle folder under `out`,
 /// written. The site is the one of `origin`, or the one with the most endpoints.
-/// `rever` is the binary that will serve the bundle and `version` its version. 0 once
+/// The generated guide uses the running executable and its version. Returns 0 once
 /// the folder is written and its `api.json` reads back. The first line of stdout is
 /// the folder.
 pub fn export(
@@ -237,12 +221,11 @@ pub fn export(
     };
     Output {
         stdout: format!(
-            "{}\n{} endpoint(s). MCP tools: {}.\n\nCall one from a terminal:\n{}\n\nAttach the server to Claude Code:\n{}\n\nREADME.md in the folder says how both work.\n",
+            "{}\n{} endpoint(s).\n\nList commands and flags:\n{}\n\nCall one from a terminal:\n{}\n\nSee README.md for details.\n",
             export.dir.display(),
             bundle.endpoints.len(),
-            bundle.tools().len(),
+            export.files.list_command,
             export.files.call_command,
-            export.files.attach_command,
         ),
         ..Output::default()
     }
@@ -257,36 +240,9 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// The binary that serves the bundle: this one. Only a broken process has no path of
-/// its own, and the command is then the bare `rever`.
+/// Use the running binary in the CLI examples.
 fn current_rever() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rever"))
-}
-
-/// `rever mcp serve`: the server runs under an MCP client, which talks to it over
-/// stdin and stdout until it closes them.
-fn serve(runtime: &tokio::runtime::Runtime, bundle: &Path, version: &str) -> i32 {
-    // A terminal on stdin means no client started the server. It would then wait
-    // for a first line forever.
-    if std::io::stdin().is_terminal() {
-        return print(Output {
-            stderr: format!(
-                "rever mcp serve runs under an MCP client, which talks to it over stdin and stdout.\n{USAGE}\n"
-            ),
-            code: 2,
-            ..Output::default()
-        });
-    }
-    let server = match open(bundle) {
-        Ok(opened) => opened.server(Arc::new(Verified)),
-        Err(error) => return print(failed(format!("rever mcp: {error}"))),
-    }
-    .with_version(version);
-    match runtime.block_on(mcp::serve(server, stdio())) {
-        Ok(_) => 0,
-        Err(error) if error.closed_before_start() => 0,
-        Err(error) => print(failed(format!("rever mcp: {error}"))),
-    }
 }
 
 /// A bundle file opened for its runners: the bundle, the sign-in it names, and the
@@ -301,11 +257,6 @@ impl Opened {
     /// The runner of one command of the bundle over `transport`.
     pub(crate) fn runner(self, transport: Arc<dyn Transport>) -> Runner {
         Runner::new(self.bundle, self.credentials, transport).keeping_sign_in(self.kept)
-    }
-
-    /// The MCP server of the bundle over `transport`.
-    pub(crate) fn server(self, transport: Arc<dyn Transport>) -> ApiServer {
-        ApiServer::with_runner(self.runner(transport))
     }
 }
 
@@ -395,19 +346,7 @@ mod tests {
                 Command::parse(&["https://example.com", "--panel=traffic"]),
                 Ok(None)
             );
-            assert_eq!(Command::parse(&["mcpp", "serve", "api.json"]), Ok(None));
         }
-
-        #[test]
-        fn serve_takes_one_bundle() {
-            assert_eq!(
-                Command::parse(&["mcp", "serve", "api.json"]),
-                Ok(Some(Command::Serve {
-                    bundle: "api.json".into()
-                }))
-            );
-        }
-
         #[test]
         fn call_takes_the_bundle_the_command_and_its_flags() {
             assert_eq!(
@@ -460,10 +399,6 @@ mod tests {
         }
 
         #[rstest]
-        #[case::mcp_alone(&["mcp"][..])]
-        #[case::serve_without_a_bundle(&["mcp", "serve"][..])]
-        #[case::serve_with_more(&["mcp", "serve", "a.json", "b.json"][..])]
-        #[case::another_mcp_word(&["mcp", "stop"][..])]
         #[case::api_alone(&["api"][..])]
         #[case::call_without_a_command(&["api", "call", "api.json"][..])]
         #[case::a_flag_without_a_value(&["api", "call", "api.json", "c", "--id0"][..])]
@@ -675,7 +610,7 @@ mod tests {
 
         /// 2026-12-10T00:00:00Z.
         const DAY: u64 = 1_796_860_800_000;
-        /// The rever that serves the export: a path with a space, as the app's is.
+        /// The CLI path contains a space as it would in an app bundle.
         const REVER: &str = "/Applications/Rever Browser.app/Contents/MacOS/rever";
         const FOLDER: &str = "rever-api-a-test-2026-12-10";
 
@@ -734,18 +669,15 @@ mod tests {
                 output.stdout.lines().collect::<Vec<_>>(),
                 [
                     folder.to_str().expect("UTF-8"),
-                    "1 endpoint(s). MCP tools: 1.",
+                    "1 endpoint(s).",
+                    "",
+                    "List commands and flags:",
+                    &format!("'{REVER}' api list '{}'", api_json.display()),
                     "",
                     "Call one from a terminal:",
                     &format!("'{REVER}' api call '{}' get-api-items", api_json.display()),
                     "",
-                    "Attach the server to Claude Code:",
-                    &format!(
-                        "claude mcp add --transport stdio rever-api-a-test -- '{REVER}' mcp serve '{}'",
-                        api_json.display()
-                    ),
-                    "",
-                    "README.md in the folder says how both work.",
+                    "See README.md for details.",
                 ]
             );
         }
@@ -768,7 +700,7 @@ mod tests {
             let scratch = Scratch::new("cli-export-secret");
             let out = scratch.path().join("out");
             exported(&token_har(scratch.path()), &out, None);
-            for name in ["api.json", "api.curl.sh", "mcp.json", "README.md"] {
+            for name in ["api.json", "api.curl.sh", "README.md"] {
                 let text =
                     fs::read_to_string(out.join(FOLDER).join(name)).expect("the file is there");
                 assert!(!text.contains("SECRET"), "{name}: {text}");

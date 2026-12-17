@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/raw_http.ts` — send a raw HTTP/1.1 request over a
+//! Send a raw HTTP/1.1 request over a
 //! TCP (or TLS) socket, with the request line written exactly as given.
 //!
 //! This is a transport primitive, like Burp Repeater's raw mode: it carries no

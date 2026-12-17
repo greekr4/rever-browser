@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/protobuf.ts` — the `protobuf_decode` tool.
+//! The `protobuf_decode` tool.
 
 use rever_core::traffic::TrafficStore;
 use rever_formats::protobuf_decode::{ProtobufDecodeOptions, decode_protobuf};
@@ -388,9 +388,11 @@ mod tests {
         let args = json!({ "data": 5, "encoding": "utf8", "grpcWeb": "yes", "requestId": 1 });
         let (failed, text) = decode(&ctx, args).await;
         assert!(failed);
-        assert!(text.starts_with(
-            "MCP error -32602: Input validation error: Invalid arguments for tool protobuf_decode: ["
-        ));
+        assert!(
+            text.starts_with(
+                "Input validation error: Invalid arguments for tool protobuf_decode: ["
+            )
+        );
         let messages: Vec<&str> = text
             .lines()
             .filter_map(|line| line.trim().strip_prefix("\"message\": "))

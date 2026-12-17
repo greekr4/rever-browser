@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/macro-guard.ts` — screens an agent-invoked `run_macro` for steps that must prompt.
+//! Screens an agent-invoked `run_macro` for steps that must prompt.
 //!
 //! The TypeScript awaits `resolve` and `lookup`; here they are plain closures.
 //! A rejected promise is an `Err` from `resolve` and a `None` from `lookup`.
@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::risky_tools::{ALWAYS_RISKY_TOOLS, METHOD_GATED_TOOLS, extract_method};
-use crate::tool_profile::CatalogKind;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MacroStep {
@@ -40,10 +39,6 @@ pub type CliEffectLookup<'a> = dyn Fn(&str, &str) -> Option<CliEffect> + 'a;
 pub struct ForbiddenStep {
     pub index: usize,
     pub tool: String,
-}
-
-pub fn macro_run_needs_guard(catalog: CatalogKind) -> bool {
-    matches!(catalog, CatalogKind::Follow | CatalogKind::Direct)
 }
 
 pub fn macro_run_refusal(index: usize, tool: &str) -> String {
@@ -205,13 +200,6 @@ mod tests {
             Ok(hit) => hit,
             Err(never) => match never {},
         }
-    }
-
-    #[test]
-    fn checks_only_follow_and_direct_not_full_catalog() {
-        assert!(!macro_run_needs_guard(CatalogKind::Full));
-        assert!(macro_run_needs_guard(CatalogKind::Follow));
-        assert!(macro_run_needs_guard(CatalogKind::Direct));
     }
 
     #[test]

@@ -1,5 +1,4 @@
-//! Port of `src/main/mcp/triggered-requests.ts` — which requests a browser
-//! action set off, minus what the page was already sending on its own.
+//! Requests triggered by a browser action, excluding background traffic.
 //!
 //! The TypeScript keeps the action windows in a module-level array and reads
 //! the global store and clock; here they are `ActionWindows`, a `&TrafficStore`

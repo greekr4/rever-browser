@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn not_logged_in_without_claude_ai_oauth_key() {
-        let raw = json!({ "mcpOAuth": {} }).to_string();
+        let raw = json!({ "unrelated": {} }).to_string();
         assert!(!read_claude_login(&raw, NOW).logged_in);
     }
 

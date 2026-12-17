@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/cli-exec.ts` — compiling captured requests into a site
+//! Compiling captured requests into a site
 //! CLI, the recording window of `cli_arm`, and running one saved command.
 //!
 //! A command without an extract is sent through a [`RequestSender`]. The

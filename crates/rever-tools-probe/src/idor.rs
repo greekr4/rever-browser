@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/idor_probe.ts` — three tools for broken
+//! Three tools for broken
 //! authorization, replayed over a RAW socket because browser fetch cannot
 //! override the `Cookie` header (forbidden) nor drop httpOnly cookies
 //! (`credentials:include` re-attaches them), which these auth tests must control:

@@ -145,7 +145,7 @@ pub(crate) fn data_dir() -> PathBuf {
     user_data_dir(|name| std::env::var(name).ok(), std::env::consts::OS, &home)
 }
 
-/// Every ported tool over this window's capture store and page, served over MCP.
+/// Every ported tool over this window's capture store and page, served over the control socket.
 /// Every tool domain the app serves, in registration order.
 fn tool_registry() -> ToolRegistry {
     let mut registry = ToolRegistry::default();
@@ -164,7 +164,7 @@ fn tool_registry() -> ToolRegistry {
 }
 
 /// A failure costs the agent its tools, not the browser: it is logged and the app goes on.
-fn start_mcp(
+fn start_control(
     traffic: Arc<Mutex<TrafficStore>>,
     browser: Arc<bridge::AppBrowser>,
     debug_endpoint: crate::debug::Endpoint,
@@ -254,7 +254,7 @@ fn start_mcp(
     // A workflow's AI step runs one of the chat's agents, with the app's tools.
     let endpoint = server
         .as_ref()
-        .map(|server| (server.url.clone(), server.auth_header.clone()));
+        .map(|server| (server.url.clone(), server.token.clone()));
     let profile = server.as_ref().map(|server| server.tool_profile().clone());
     context_for_app
         .state::<rever_tools_automation::workflow_executor::AiAgentsSlot>()
@@ -271,7 +271,7 @@ pub(crate) fn is_web_url(url: &str) -> bool {
 }
 
 /// Servo names the console levels after its enum ("warn"); the store holds the names
-/// CDP gives them ("warning"), which the panels and the MCP tools filter by.
+/// CDP gives them ("warning"), which the panels and the tools filter by.
 fn console_kind(level: &str) -> &str {
     match level {
         "warn" => "warning",
@@ -1546,7 +1546,7 @@ pub(crate) struct Browser {
     /// How many init scripts tools have added; the count is the next script's id.
     /// Wakes `pump` from other threads.
     wake: UnboundedSender<()>,
-    /// Requests from MCP tools, answered in `pump`.
+    /// Requests from tools, answered in `pump`.
     tool_commands: UnboundedReceiver<bridge::Command>,
     /// The sending end, for the app's own commands (the scan's tab opens).
     tool_tx: UnboundedSender<bridge::Command>,
@@ -1562,7 +1562,7 @@ pub(crate) struct Browser {
     scan_summary: crate::scan_summary::Job,
     /// Serves the tools to the agent CLI and to outside clients (control-endpoint.json);
     /// `None` when it could not start. Dropping it stops the server.
-    mcp: Option<ToolServer>,
+    control: Option<ToolServer>,
     /// The tools' shared context — the scan clears this site's findings through it.
     tool_context: Arc<ToolContext>,
     pub page_focus: FocusHandle,
@@ -1862,7 +1862,7 @@ impl Browser {
         let tool_browser = Arc::new(bridge::AppBrowser::new(tool_tx, wake.clone()));
         let traffic = Arc::new(Mutex::new(TrafficStore::default()));
         let debug_endpoint = crate::debug::Endpoint::default();
-        let (mcp, intercept, downloads, tool_context) = start_mcp(
+        let (control, intercept, downloads, tool_context) = start_control(
             traffic.clone(),
             tool_browser.clone(),
             debug_endpoint.clone(),
@@ -3079,7 +3079,7 @@ impl Browser {
             ws_probed: Default::default(),
             probe_outcomes: Default::default(),
             scan_summary: Default::default(),
-            mcp,
+            control,
             tool_context,
             page_focus,
             root_focus: cx.focus_handle(),
@@ -3740,7 +3740,7 @@ impl Browser {
                 .client
                 .update(cx, |panel, cx| panel.refresh(&page_url, cx));
         }
-        // The agent's macro tools write the workflows file from the MCP server's
+        // The agent's macro tools write the workflows file from the control server's
         // thread: the panel reads it again when the file has changed.
         let modified = std::fs::metadata(panels::workflows_file())
             .and_then(|file| file.modified())
@@ -4606,7 +4606,7 @@ impl Browser {
         let _ = self.wake.unbounded_send(());
     }
 
-    /// Answer what MCP tools asked of the page since the last pump.
+    /// Answer what tools asked of the page since the last pump.
     /// A page opened a dialog or a picker. The agent's armed answer wins; a dialog
     /// that opens while the agent drives the page is accepted so its tools do not
     /// hang on it; anything else is the user's and gets the system's own window.
@@ -5153,7 +5153,7 @@ impl Browser {
                 f.pixels().step_by(16).map(|p| p.0).collect::<std::collections::HashSet<_>>().len()
             }),
             "requests": requests,
-            "mcpUrl": self.mcp.as_ref().map(|mcp| mcp.url.as_str()),
+            "controlSocket": self.control.as_ref().map(|control| control.url.as_str()),
             "chat": self.chat.iter().filter(|line| line.tool.is_none()).map(|line| serde_json::json!({ "fromUser": line.from_user, "text": line.text })).collect::<Vec<_>>(),
         });
         let _ = std::fs::write(format!("{dir}/state.json"), state.to_string());
@@ -6197,7 +6197,7 @@ mod tests {
         let call = |name: &str| AgentEvent::ToolCall(name.into(), serde_json::Value::Null);
         apply_agent_event(&mut chat, &AgentEvent::Text("확인".into()));
         apply_agent_event(&mut chat, &AgentEvent::Text("합니다".into()));
-        apply_agent_event(&mut chat, &call("mcp__rever-traffic__list_requests"));
+        apply_agent_event(&mut chat, &call("list_requests"));
         apply_agent_event(&mut chat, &AgentEvent::Text("결과".into()));
         let lines: Vec<(&str, Option<bool>)> = chat
             .iter()
@@ -6215,7 +6215,7 @@ mod tests {
         apply_agent_event(&mut chat, &call("browser_click"));
         apply_agent_event(
             &mut chat,
-            &AgentEvent::ToolResult("mcp__rever-traffic__list_requests".into(), String::new()),
+            &AgentEvent::ToolResult("list_requests".into(), String::new()),
         );
         assert_eq!(chat[1].tool, Some(true));
         assert_eq!(chat[3].tool, Some(false));

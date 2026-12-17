@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/deob.ts` — deob_detect and deob_auto: guess
+//! `deob_detect` and `deob_auto`: guess
 //! which packer obfuscated a captured script and run the matching unpackers.
 //!
 //! Byte counts are UTF-16 code units, the TypeScript's `string.length`.

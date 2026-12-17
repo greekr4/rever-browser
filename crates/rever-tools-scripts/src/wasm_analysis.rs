@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/wasm-analysis.ts` — helpers behind the wasm tools:
+//! Helpers behind the wasm tools:
 //! the binary-body encoding decision for re-fetched responses, access to
 //! captured `.wasm` bodies, disassembly, a strings scan and the export ↔ JS
 //! cross-reference.
@@ -622,7 +622,7 @@ fn wasm_bytes(traffic: &Mutex<TrafficStore>, request_id: &str) -> Result<Vec<u8>
     get_wasm_buffer(&store, request_id)
 }
 
-/// Render flow behind the tool. Returns an MCP `ok`/`err` result (kept out of
+/// Render flow behind the tool. Returns a control `ok`/`err` result (kept out of
 /// the tool so it is directly unit-testable). Non-WAT formats shell out and
 /// degrade to WAT if that path is unavailable; WAT (in-process) is the
 /// guaranteed baseline.

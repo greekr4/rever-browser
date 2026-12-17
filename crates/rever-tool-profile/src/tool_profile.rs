@@ -1,8 +1,7 @@
-//! Port of `src/main/mcp/tool-profile.ts` — pure tool-profile registry. No Electron, no I/O.
+//! Tool-profile registry.
 //!
 //! Which names a turn advertises is decided here. Registration stays complete
 //! for external clients; later PRs filter at advertise time.
-//! See docs/design-mcp-tool-profiles.md.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -300,7 +299,7 @@ pub fn is_advertised(name: &str, profile: ToolProfile) -> bool {
 }
 
 /// Names advertised for `profile`. `extras` are names this session already
-/// passed to mcp.callTool. Refusals must not be included by the caller.
+/// passed to ControlClient::call_tool. Refusals must not be included by the caller.
 /// Hidden and unknown extras are dropped.
 pub fn advertised_names<'a>(
     profile: ToolProfile,
@@ -388,30 +387,6 @@ pub fn read_tool_profile(json: &str) -> Option<ToolProfile> {
     row.profile.as_str().and_then(ToolProfile::parse)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CatalogKind {
-    Full,
-    Follow,
-    Direct,
-}
-
-/// Header value must be exactly `full` or `direct`; anything else, including no
-/// header, is `follow`. An external client (the /rever skill, a hand-added
-/// Claude Code or Codex) gets the in-app profile, not all ~160 tool schemas;
-/// in-app callers that need every tool (macros, workflows, revb, e2e)
-/// send `full` explicitly.
-///
-/// Takes the header's values: `Some("full")`, a repeated header's list (only
-/// the first value counts), or `None`.
-pub fn catalog_from_header<'a>(value: impl IntoIterator<Item = &'a str>) -> CatalogKind {
-    match value.into_iter().next() {
-        Some("full") => CatalogKind::Full,
-        Some("direct") => CatalogKind::Direct,
-        _ => CatalogKind::Follow,
-    }
-}
-
 pub const TOOL_PROFILE_SET_DESCRIPTION: &str = "Switch the in-app tool profile, or omit profile to read it.\n\
 browse (default): drive the page, read the DOM, and use the site CLI (cli_compile / cli_run / cli_export).\n\
 reverse: scripts, source maps, deobfuscation, wasm, crypto_trace, intercept/replay, codegen (export_python_client / export_client), site CLI, websockets.\n\
@@ -433,82 +408,11 @@ pub fn tool_profile_switched_text(profile: ToolProfile, advertised: usize) -> St
 pub const TOOL_PROFILE_PROBE_REJECTED: &str =
     "probe is user-selected. Ask the user to set Tools → Access. Profile was not changed.";
 
-/// Live registered-tool handle. `enabled` is the bit `apply_follow_catalog` diffs.
-pub trait ToolToggle {
-    fn enabled(&self) -> bool;
-    fn enable(&mut self);
-    fn disable(&mut self);
-}
-
-/// The MCP server side of `apply_follow_catalog`.
-///
-/// The TypeScript swaps `sendToolListChanged` for a no-op while it toggles,
-/// because each handle's enable/disable sends the notification itself. A trait
-/// method cannot be swapped, so the server exposes the mute as a switch:
-/// while muted, `send_tool_list_changed` must do nothing.
-pub trait ToolListServer {
-    fn is_connected(&self) -> bool;
-    fn send_tool_list_changed(&self);
-    fn set_tool_list_changed_muted(&self, muted: bool);
-}
-
-/// Only follow sessions disable tools. full stays complete for callers that ask for it.
-/// direct stays complete because the provider filters each turn instead.
-pub fn catalog_disables_tools(catalog: CatalogKind) -> bool {
-    catalog == CatalogKind::Follow
-}
-
-/// Unmutes on drop, so a handle that panics mid-toggle does not leave the
-/// server silenced (the TypeScript restores in `finally`).
-struct Unmute<'a, S: ToolListServer + ?Sized>(&'a S);
-
-impl<S: ToolListServer + ?Sized> Drop for Unmute<'_, S> {
-    fn drop(&mut self) {
-        self.0.set_tool_list_changed_muted(false);
-    }
-}
-
-/// Enable the tools `profile` advertises and disable the rest.
-/// While toggling, `send_tool_list_changed` is muted. If any bit flipped and the
-/// server is connected, the notification runs once. No bit change, or
-/// a server that is not connected yet, sends nothing.
-pub fn apply_follow_catalog<'a, S, N, T>(
-    mcp: &S,
-    handles: impl IntoIterator<Item = (N, &'a mut T)>,
-    profile: ToolProfile,
-) where
-    S: ToolListServer + ?Sized,
-    N: AsRef<str>,
-    T: ToolToggle + ?Sized + 'a,
-{
-    mcp.set_tool_list_changed_muted(true);
-    let unmute = Unmute(mcp);
-    let mut changed = false;
-    for (name, handle) in handles {
-        let want = is_advertised(name.as_ref(), profile);
-        if want == handle.enabled() {
-            continue;
-        }
-        if want {
-            handle.enable();
-        } else {
-            handle.disable();
-        }
-        changed = true;
-    }
-    drop(unmute);
-    if changed && mcp.is_connected() {
-        mcp.send_tool_list_changed();
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::Path;
-    use std::rc::Rc;
 
     use regex::Regex;
 
@@ -906,19 +810,6 @@ mod tests {
     }
 
     #[test]
-    fn header_accepts_only_full_and_direct_else_follow() {
-        assert_eq!(catalog_from_header(Some("follow")), CatalogKind::Follow);
-        assert_eq!(catalog_from_header(Some("direct")), CatalogKind::Direct);
-        assert_eq!(catalog_from_header(Some("full")), CatalogKind::Full);
-        assert_eq!(catalog_from_header(None), CatalogKind::Follow);
-        assert_eq!(catalog_from_header(Some("Full")), CatalogKind::Follow);
-        assert_eq!(catalog_from_header(Some("DIRECT")), CatalogKind::Follow);
-        assert_eq!(catalog_from_header(Some("")), CatalogKind::Follow);
-        assert_eq!(catalog_from_header(["direct"]), CatalogKind::Direct);
-        assert_eq!(catalog_from_header(["full"]), CatalogKind::Full);
-    }
-
-    #[test]
     fn per_turn_line_differs_only_by_profile_name() {
         assert_eq!(
             tool_profile_turn_line(ToolProfile::Browse),
@@ -962,152 +853,5 @@ mod tests {
             check_budget(ToolProfile::Reverse, 121),
             Err("tool profile reverse advertises 121 tools, budget is 120".to_owned())
         );
-    }
-
-    // --- src/main/mcp/tool-profile-apply.test.ts ---
-
-    struct Mcp {
-        connected: bool,
-        muted: Cell<bool>,
-        sends: Cell<u32>,
-    }
-
-    impl ToolListServer for Mcp {
-        fn is_connected(&self) -> bool {
-            self.connected
-        }
-        fn send_tool_list_changed(&self) {
-            if !self.muted.get() {
-                self.sends.set(self.sends.get() + 1);
-            }
-        }
-        fn set_tool_list_changed_muted(&self, muted: bool) {
-            self.muted.set(muted);
-        }
-    }
-
-    /// Like the SDK's RegisteredTool: every toggle notifies the server itself.
-    struct Handle {
-        enabled: bool,
-        mcp: Rc<Mcp>,
-    }
-
-    impl ToolToggle for Handle {
-        fn enabled(&self) -> bool {
-            self.enabled
-        }
-        fn enable(&mut self) {
-            self.enabled = true;
-            self.mcp.send_tool_list_changed();
-        }
-        fn disable(&mut self) {
-            self.enabled = false;
-            self.mcp.send_tool_list_changed();
-        }
-    }
-
-    struct Harness {
-        mcp: Rc<Mcp>,
-        handles: Vec<(&'static str, Handle)>,
-    }
-
-    impl Harness {
-        fn new(connected: bool) -> Self {
-            Self {
-                mcp: Rc::new(Mcp {
-                    connected,
-                    muted: Cell::new(false),
-                    sends: Cell::new(0),
-                }),
-                handles: Vec::new(),
-            }
-        }
-        fn add(&mut self, name: &'static str, enabled: bool) {
-            let mcp = Rc::clone(&self.mcp);
-            self.handles.push((name, Handle { enabled, mcp }));
-        }
-        fn apply(&mut self, profile: ToolProfile) {
-            apply_follow_catalog(
-                &*self.mcp,
-                self.handles
-                    .iter_mut()
-                    .map(|(name, handle)| (*name, handle)),
-                profile,
-            );
-        }
-        fn enabled(&self, name: &str) -> Option<bool> {
-            self.handles
-                .iter()
-                .find(|(known, _)| *known == name)
-                .map(|(_, handle)| handle.enabled)
-        }
-        fn sends(&self) -> u32 {
-            self.mcp.sends.get()
-        }
-    }
-
-    #[test]
-    fn connected_server_sends_list_changed_once_despite_many_toggles() {
-        let mut h = Harness::new(true);
-        h.add("browser_snapshot", true);
-        h.add("grep_scripts", true);
-        h.add("intruder_run", true);
-        h.add("bp_add", true);
-
-        h.apply(ToolProfile::Browse);
-
-        assert_eq!(h.sends(), 1);
-        assert_eq!(h.enabled("browser_snapshot"), Some(true));
-        assert_eq!(h.enabled("grep_scripts"), Some(false));
-        assert_eq!(h.enabled("intruder_run"), Some(false));
-        assert_eq!(h.enabled("bp_add"), Some(false));
-        h.mcp.send_tool_list_changed();
-        assert_eq!(h.sends(), 2);
-    }
-
-    #[test]
-    fn no_list_changed_when_bits_unchanged() {
-        let mut h = Harness::new(true);
-        h.add("browser_snapshot", true);
-        h.add("grep_scripts", false);
-        h.add("bp_add", false);
-
-        h.apply(ToolProfile::Browse);
-
-        assert_eq!(h.sends(), 0);
-        assert_eq!(h.enabled("browser_snapshot"), Some(true));
-        assert_eq!(h.enabled("grep_scripts"), Some(false));
-    }
-
-    #[test]
-    fn no_list_changed_before_connection_even_when_bits_change() {
-        let mut h = Harness::new(false);
-        h.add("grep_scripts", true);
-
-        h.apply(ToolProfile::Browse);
-
-        assert_eq!(h.sends(), 0);
-        assert_eq!(h.enabled("grep_scripts"), Some(false));
-    }
-
-    #[test]
-    fn only_follow_disables_tools_not_full_or_direct() {
-        assert!(catalog_disables_tools(CatalogKind::Follow));
-        assert!(!catalog_disables_tools(CatalogKind::Full));
-        assert!(!catalog_disables_tools(CatalogKind::Direct));
-    }
-
-    // Not in the TypeScript tests: a disabled tool the profile wants is turned on.
-    #[test]
-    fn enables_disabled_advertised_tools_and_disables_unregistered_names() {
-        let mut h = Harness::new(true);
-        h.add("grep_scripts", false);
-        h.add("not_a_tool", true);
-
-        h.apply(ToolProfile::Reverse);
-
-        assert_eq!(h.enabled("grep_scripts"), Some(true));
-        assert_eq!(h.enabled("not_a_tool"), Some(false));
-        assert_eq!(h.sends(), 1);
     }
 }

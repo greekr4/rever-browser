@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/redteam-tenants.ts` — red-team multi-tenant state.
+//! Red-team multi-tenant state.
 //!
 //! Confirming BOLA/IDOR (broken object-level authorization) needs a SECOND
 //! identity: the scan registers a throwaway attacker account during auth

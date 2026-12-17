@@ -1,5 +1,5 @@
 //! Argument validation. The TypeScript declared each tool's arguments with zod
-//! and the MCP SDK rejected a bad call before the handler ran; here the same
+//! and the TypeScript SDK rejected a bad call before the handler ran; here the same
 //! checks are read off the tool's JSON Schema, and the error text is the one
 //! the SDK returned (zod's issue list), so an agent sees the same correction.
 
@@ -38,7 +38,7 @@ pub(crate) fn validate(def: &ToolDef, args: &Value) -> Result<(), ToolResult> {
         return Ok(());
     }
     Err(err(format!(
-        "MCP error -32602: Input validation error: Invalid arguments for tool {}: {}",
+        "Input validation error: Invalid arguments for tool {}: {}",
         def.name,
         json_stringify(&Value::Array(issues), true)
     )))
@@ -204,9 +204,7 @@ mod tests {
             return Value::Null;
         };
         let list = text
-            .strip_prefix(
-                "MCP error -32602: Input validation error: Invalid arguments for tool sample: ",
-            )
+            .strip_prefix("Input validation error: Invalid arguments for tool sample: ")
             .unwrap_or("null");
         serde_json::from_str(list).unwrap_or(Value::Null)
     }
@@ -234,11 +232,11 @@ mod tests {
 
     #[test]
     fn missing_required_args_return_zod_style_issue_list() {
-        // The text is what the MCP SDK returned for `{}` with this schema.
+        // The text is what the TypeScript SDK returned for `{}` with this schema.
         let Err(result) = validate(&def(), &json!({})) else {
             panic!("an empty object must be rejected");
         };
-        let expected = r#"MCP error -32602: Input validation error: Invalid arguments for tool sample: [
+        let expected = r#"Input validation error: Invalid arguments for tool sample: [
   {
     "expected": "string",
     "code": "invalid_type",

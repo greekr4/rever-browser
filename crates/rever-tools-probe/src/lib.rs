@@ -1,6 +1,5 @@
 //! Active injection / fuzzing probes: send crafted variants of a captured
-//! request and report what the server did. Ported from `src/main/mcp/tools/
-//! *_probe.ts` and `crlf.ts`.
+//! request and report what the server did.
 //!
 //! Every probe sends through [`rever_tools_http::send`], so the
 //! capture-not-send fence and the session scope are enforced in one place — a
@@ -68,7 +67,7 @@ mod ssti;
 mod websocket;
 mod xxe;
 
-/// Registers every tool of this crate, in the order `buildMcpServer` does.
+/// Registers the tools in catalog order.
 pub fn register(registry: &mut ToolRegistry) {
     registry.register(crlf::CrlfTest);
     registry.register(sqli::SqliProbe);
@@ -111,7 +110,7 @@ pub use oauth::is_oauth_endpoint;
 /// URL-bearing parameter name whose value is a server-fetched URL (see [`ssrf`]).
 pub use ssrf::{is_ssrf_param, looks_like_url_value, ssrf_url_params};
 
-/// The JSON Schema the MCP SDK derives from a zod shape.
+/// The JSON Schema the TypeScript SDK derives from a zod shape.
 pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
     let mut schema = json!({
         "$schema": "http://json-schema.org/draft-07/schema#",

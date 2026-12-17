@@ -1,5 +1,4 @@
-//! Python pickle RCE payload generator. Port of `src/main/mcp/tools/
-//! pickle_gadget.ts`. When a target unpickles attacker data (Flask-Session with
+//! Python pickle RCE payload generator. When a target unpickles attacker data (Flask-Session with
 //! the pickle serializer, a `pickle.loads` on a cookie/param, PyYAML unsafe
 //! load, etc.), a crafted pickle runs an arbitrary command on load via the
 //! `__reduce__` / REDUCE opcode. rever can already DELIVER bytes

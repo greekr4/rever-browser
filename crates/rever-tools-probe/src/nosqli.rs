@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/nosqli_probe.ts` — confirm NoSQL (MongoDB) /
+//! Confirm NoSQL (MongoDB) /
 //! Cypher (Neo4j) injection at a request parameter, where `sqli_probe` is blind
 //! (Mongo throws no SQL error). Two signals: an operator differential
 //! (`param[$ne]=<nonce>` vs `param[$eq]=<nonce>`) and a syntax-breaker that

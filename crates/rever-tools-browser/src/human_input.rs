@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/human-input.ts` — mouse, keyboard and wheel input shaped
+//! Mouse, keyboard and wheel input shaped
 //! like a person's: eased paths with jitter, per-step and per-key pauses.
 //!
 //! The TypeScript dispatched Chrome DevTools Protocol input events; here every

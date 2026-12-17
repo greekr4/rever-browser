@@ -1533,14 +1533,8 @@ mod tests {
         for n in 0..3 {
             assert!(map.contains(&format!("field{n}")));
         }
-        let mut input = crate::scan_report::api_report_input(
-            Default::default(),
-            BASE,
-            &seen,
-            &hosts,
-            None,
-            100,
-        );
+        let mut input =
+            crate::scan_report::api_report_input(Default::default(), BASE, &seen, &hosts, 100);
         let commands = crate::scan_report::api_map_markdown(
             &input.endpoints,
             &hosts,
@@ -1564,7 +1558,7 @@ mod tests {
             .flat_map(|h| &h.site.endpoints)
             .collect();
         assert!(advertised == actual && actual.is_empty());
-        assert_eq!(html.matches("No command was compiled").count(), 2);
+        assert_eq!(html.matches("No command was compiled").count(), 1);
         assert!(!commands.contains("```"));
         assert_eq!(html.matches("Last status 200.").count(), 3);
         for n in 0..3 {
@@ -1614,7 +1608,7 @@ mod tests {
         assert_eq!(assigned["0"].1.command.path, "/users/me");
         assert_eq!(assigned["2"].1.command.path, "/kits/{id0}.xml");
         let input =
-            crate::scan_report::api_report_input(Default::default(), BASE, &[], &hosts, None, 100);
+            crate::scan_report::api_report_input(Default::default(), BASE, &[], &hosts, 100);
         assert!(input.endpoints[0].earlier_session);
         assert!(!input.endpoints[1].earlier_session && !input.endpoints[2].earlier_session);
     }
@@ -1648,14 +1642,8 @@ mod tests {
             }
             let rows = freeze(&scan, &live);
             mark(&mut hosts, &rows, &scan.api_seen());
-            let input = crate::scan_report::api_report_input(
-                Default::default(),
-                BASE,
-                &[],
-                &hosts,
-                None,
-                100,
-            );
+            let input =
+                crate::scan_report::api_report_input(Default::default(), BASE, &[], &hosts, 100);
             let items = crate::scan_summary::items(&input.endpoints, &rows);
             assert!(!crate::scan_summary::prompt(&items, Lang::En).contains(&value));
             assert!(items[0].line.contains("{key}"));
@@ -1797,14 +1785,8 @@ mod tests {
             let rows = freeze(&scan, &live);
             let seen = scan.api_seen();
             mark(&mut hosts, &rows, &seen);
-            let input = crate::scan_report::api_report_input(
-                Default::default(),
-                BASE,
-                &seen,
-                &hosts,
-                None,
-                100,
-            );
+            let input =
+                crate::scan_report::api_report_input(Default::default(), BASE, &seen, &hosts, 100);
             let items = crate::scan_summary::items(&input.endpoints, &rows);
             assert_eq!(items.len(), 1);
             let prompt = crate::scan_summary::prompt(&items, Lang::En);
@@ -1883,14 +1865,8 @@ mod tests {
                 .len(),
             3
         );
-        let input = crate::scan_report::api_report_input(
-            Default::default(),
-            BASE,
-            &seen,
-            &hosts,
-            None,
-            100,
-        );
+        let input =
+            crate::scan_report::api_report_input(Default::default(), BASE, &seen, &hosts, 100);
         assert_eq!(input.endpoints.len(), 2);
         assert!(input.endpoints.iter().all(|r| !r.earlier_session));
     }
@@ -1966,7 +1942,6 @@ mod tests {
             BASE,
             &seen,
             &ApiHosts::default(),
-            None,
             100,
         );
         let items = crate::scan_summary::items(&input.endpoints, &rows);
@@ -2004,14 +1979,8 @@ mod tests {
         let mut hosts = hosts(vec![structure("GET", "/api/{id0}")]);
         let seen = scan.api_seen();
         mark(&mut hosts, &rows, &seen);
-        let input = crate::scan_report::api_report_input(
-            Default::default(),
-            BASE,
-            &seen,
-            &hosts,
-            None,
-            100,
-        );
+        let input =
+            crate::scan_report::api_report_input(Default::default(), BASE, &seen, &hosts, 100);
         assert_eq!(input.endpoints.len(), 1);
         assert_eq!(input.endpoints[0].calls, 3);
         assert_eq!(endpoint_calls(&hosts, &rows)[0].2.len(), 3);
@@ -2219,14 +2188,8 @@ mod tests {
         ] {
             let tables = endpoint_tables(&hosts, &[], lang);
             let map = markdown(&hosts, &tables, &vec![], lang);
-            let mut input = crate::scan_report::api_report_input(
-                Default::default(),
-                BASE,
-                &[],
-                &hosts,
-                None,
-                100,
-            );
+            let mut input =
+                crate::scan_report::api_report_input(Default::default(), BASE, &[], &hosts, 100);
             assert!(input.endpoints[0].earlier_session && !input.endpoints[1].earlier_session);
             attach(&mut input.endpoints, &hosts, &tables);
             let html = rever_scan_report::render(&input);
@@ -2988,7 +2951,6 @@ mod tests {
             LOCAL,
             &[],
             &hosts,
-            None,
             100,
         );
         attach(&mut input.endpoints, &hosts, &tables);

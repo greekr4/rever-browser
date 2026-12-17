@@ -1,4 +1,4 @@
-//! MCP tools for script and WASM analysis, execution traces, listeners and crypto tracing
+//! Tools for script and WASM analysis, execution traces, listeners and crypto tracing
 
 use std::sync::MutexGuard;
 use std::time::{SystemTime, UNIX_EPOCH};

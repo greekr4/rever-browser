@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/frames.ts` — child frames, resolved far enough to splice
+//! Child frames, resolved far enough to splice
 //! each one's accessibility tree into the outline under its `<iframe>`.
 //!
 //! The TypeScript asked Chrome for every frame's tree over the DevTools protocol.

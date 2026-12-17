@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/security_inspect.ts` — the `security_inspect` tool.
+//! The `security_inspect` tool.
 
 use std::collections::BTreeMap;
 
@@ -756,7 +756,7 @@ mod tests {
         assert!(failed);
         assert_eq!(
             text,
-            "MCP error -32602: Input validation error: Invalid arguments for tool security_inspect: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"url\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]"
+            "Input validation error: Invalid arguments for tool security_inspect: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"url\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]"
         );
     }
 }

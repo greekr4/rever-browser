@@ -1,4 +1,4 @@
-//! The argument checks the TypeScript MCP SDK ran (through zod) before a tool's
+//! The argument checks the TypeScript SDK ran (through zod) before a tool's
 //! handler: here validating is the tool's job, and the agent must read the same
 //! refusal for the same bad arguments.
 
@@ -132,6 +132,6 @@ pub(crate) fn at_most(number: f64, maximum: u32, key: &str, issues: &mut Vec<Val
 pub(crate) fn invalid_arguments(tool: &str, issues: &[Value]) -> ToolResult {
     let detail = serde_json::to_string_pretty(issues).unwrap_or_default();
     err(format!(
-        "MCP error -32602: Input validation error: Invalid arguments for tool {tool}: {detail}"
+        "Input validation error: Invalid arguments for tool {tool}: {detail}"
     ))
 }

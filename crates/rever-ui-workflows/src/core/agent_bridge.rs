@@ -1,4 +1,4 @@
-//! Port of `src/renderer/src/workflows/core/agent-bridge.ts` — serves the macro and CLI MCP tools.
+//! Port of `src/renderer/src/workflows/core/agent-bridge.ts` — serves the macro and CLI tools.
 //!
 //! Saved workflows live in the interface's store, so the tool side asks here. The
 //! TypeScript reached three zustand stores as globals; [`BridgeHost`] is those stores
@@ -436,7 +436,7 @@ pub async fn handle_agent_request<H: BridgeHost>(
         "scan:launch" => {
             // redteam_start: arm the popup and stop at confirm — the deterministic
             // pipeline (and any active probing) only runs on the user's click.
-            // EXCEPTION: autostart (gated to loopback by the MCP tool) runs the whole
+            // EXCEPTION: autostart (gated to loopback by the tool) runs the whole
             // pipeline without a click, so the agent can self-drive local benchmarks.
             let intensity = match text(p, "intensity").as_str() {
                 "probe" => ScanIntensity::Probe,

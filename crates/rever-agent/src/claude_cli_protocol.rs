@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Tools that are plumbing, not user-visible work (deferred MCP schema loading).
+/// Internal tool discovery events are hidden from the chat.
 const HIDDEN_TOOLS: &[&str] = &["ToolSearch"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,17 +69,11 @@ pub fn flag_settings_request(key: FlagKey, value: &Value) -> Result<Value, &'sta
     Ok(json!({ "subtype": "apply_flag_settings", "settings": settings }))
 }
 
-/// What the agent is told about reaching the app's tools. They are a CLI now,
-/// so the guidance lives here instead of in MCP tool schemas.
-pub const REVER_CLI_GUIDE: &str = "This app's tools are a command line, not MCP servers. \
-Run every tool through Bash as `revb`. \
+pub const REVER_CLI_GUIDE: &str = "Run every Rever tool through Bash as `revb`. \
 `revb list` prints the tool names, `revb describe <tool>` prints one tool's argument schema, \
-`revb skill` prints the full guide, and `revb call <tool> '{\"key\":\"value\"}'` calls one. \
-There are no MCP tools in this session; do not look for them.";
+`revb skill` prints the full guide, and `revb call <tool> '{\"key\":\"value\"}'` calls one.";
 
 pub fn claude_cli_args(model: Option<&str>) -> Vec<String> {
-    // No MCP servers at all; `--strict-mcp-config` keeps the user's own out.
-    let mcp = json!({ "mcpServers": {} });
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -88,8 +82,6 @@ pub fn claude_cli_args(model: Option<&str>) -> Vec<String> {
         "stream-json",
         "--verbose",
         "--include-partial-messages",
-        "--mcp-config",
-        &mcp.to_string(),
         "--append-system-prompt",
         REVER_CLI_GUIDE,
         "--strict-mcp-config",
@@ -696,13 +688,10 @@ mod tests {
     // ── claudeCliArgs ──
 
     #[test]
-    fn announces_tools_via_cli_and_attaches_no_mcp_servers() {
+    fn announces_tools_via_cli() {
         let args = claude_cli_args(None);
         assert!(!args.iter().any(|a| a == "--bare"));
         assert!(args.join(" ").contains("--permission-prompt-tool stdio"));
-        let at = args.iter().position(|a| a == "--mcp-config").unwrap();
-        let mcp: Value = serde_json::from_str(&args[at + 1]).unwrap();
-        assert_eq!(mcp["mcpServers"], json!({}));
         // Without schemas in a handshake, the guide is how the agent learns `revb`.
         let guide = args
             .iter()
@@ -764,11 +753,11 @@ mod tests {
         let id = "toolu_1";
         assert_eq!(
             upd_with(
-                json!({ "type": "stream_event", "event": { "type": "content_block_start", "content_block": { "type": "tool_use", "id": id, "name": "mcp__rever-traffic__list_requests", "input": {} } } }),
+                json!({ "type": "stream_event", "event": { "type": "content_block_start", "content_block": { "type": "tool_use", "id": id, "name": "list_requests", "input": {} } } }),
                 &mut s
             ),
             [
-                json!({ "sessionUpdate": "tool_call", "toolCallId": id, "title": "mcp__rever-traffic__list_requests", "status": "pending" })
+                json!({ "sessionUpdate": "tool_call", "toolCallId": id, "title": "list_requests", "status": "pending" })
             ]
         );
         assert_eq!(
@@ -922,7 +911,7 @@ mod tests {
     // ── 권한 왕복 ──
 
     fn can_use_tool() -> Value {
-        json!({ "subtype": "can_use_tool", "tool_name": "mcp__rever-traffic__intruder_run", "input": { "n": 1 }, "tool_use_id": "toolu_9" })
+        json!({ "subtype": "can_use_tool", "tool_name": "intruder_run", "input": { "n": 1 }, "tool_use_id": "toolu_9" })
     }
 
     #[test]

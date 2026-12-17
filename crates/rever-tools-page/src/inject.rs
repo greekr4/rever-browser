@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/inject.ts` — JavaScript snippets saved per host glob
+//! JavaScript snippets saved per host glob
 //! and registered as init scripts, plus a one-shot run in the current page.
 //!
 //! The TypeScript registered [`load_and_apply_injections`] as a hook the page layer

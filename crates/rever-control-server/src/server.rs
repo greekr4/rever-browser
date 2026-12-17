@@ -301,9 +301,7 @@ impl Shared {
 /// Whether `res` is a tool's refusal of its arguments. Validating is the tool's
 /// job here, and every tool crate words the refusal as the SDK did.
 fn refused_arguments(res: &ToolResult, tool_name: &str) -> bool {
-    let prefix = format!(
-        "MCP error -32602: Input validation error: Invalid arguments for tool {tool_name}: "
-    );
+    let prefix = format!("Input validation error: Invalid arguments for tool {tool_name}: ");
     res.is_error
         && matches!(res.content.first(), Some(Content::Text { text }) if text.starts_with(&prefix))
 }
@@ -385,8 +383,6 @@ pub struct ToolServer {
     /// The socket's path. Named `url` because the app passes it around as one.
     pub url: String,
     pub token: String,
-    /// Unused by the CLI; kept for the app's call sites.
-    pub auth_header: String,
     endpoint_file: PathBuf,
     profile: Arc<ToolProfileState>,
     /// Kept alive, not read: dropping it stops the accept loop.
@@ -426,10 +422,6 @@ pub fn start_with(
     let token = random_token()?;
     let profile = ToolProfileState::of(&context);
     let endpoint_file = endpoint_file_path(&context.data_dir);
-    // The file was `mcp-endpoint.json` before the tools became a CLI; an
-    // upgrade would otherwise leave a dead pointer behind.
-    let _ = std::fs::remove_file(endpoint_file.with_file_name("mcp-endpoint.json"));
-
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("rever-tools")
@@ -456,7 +448,6 @@ pub fn start_with(
 
     Ok(ToolServer {
         url,
-        auth_header: format!("Bearer {token}"),
         token,
         endpoint_file,
         profile,

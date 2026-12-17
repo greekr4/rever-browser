@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/payload_probe.ts` — fire reflection / stored-XSS
+//! Fire reflection / stored-XSS
 //! probes at a request slot (marker `§`) and inspect the response body for raw,
 //! HTML-escaped, and URL-encoded reflections, reporting the lexical context the
 //! payload landed in.

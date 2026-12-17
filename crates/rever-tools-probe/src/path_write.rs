@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/path_write_probe.ts` — arbitrary-file-write /
+//! Arbitrary-file-write /
 //! path-traversal probe for a "stored then displayed" filename sink. Write a
 //! unique marker twice (plain filename, then `../` filename) and diff the
 //! readback page: marker seen for the plain name but NOT the traversal name =

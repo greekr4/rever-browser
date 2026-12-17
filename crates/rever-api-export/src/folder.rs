@@ -1,5 +1,5 @@
-//! The bundle folder: `api.json` beside the curl script, the MCP client entry and a
-//! README, and the user's sign-in when they include it. [`Export::of_site`] and
+//! The bundle folder holds `api.json`, a curl script, a CLI guide,
+//! and optionally a private sign-in file. [`Export::of_site`] and
 //! [`Export::of_bundle`] build every file as text and write nothing.
 //! [`Export::write`] is the only IO.
 
@@ -11,14 +11,13 @@ use rever_cli_spec::cli_spec::{CliData, Record, command_flag_names, export_curl,
 use rever_cli_spec::shelf::ShelfSite;
 use rever_core::time::to_iso_string;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
-use crate::bundle::{ApiBundle, Auth, AuthMode, MAX_TOOLS};
+use crate::bundle::{ApiBundle, Auth, AuthMode};
 
 /// The name of each file of the folder.
 pub const API_JSON: &str = "api.json";
 pub const API_CURL_SH: &str = "api.curl.sh";
-pub const MCP_JSON: &str = "mcp.json";
 pub const README_MD: &str = "README.md";
 /// The sign-in file, written only when the user includes their sign-in.
 pub const SECRETS_JSON: &str = "secrets.json";
@@ -50,10 +49,9 @@ pub struct WriteError {
 pub struct ExportFiles {
     pub api_json: String,
     pub api_curl_sh: String,
-    pub mcp_json: String,
     pub readme: String,
-    /// The line that attaches the server to Claude Code.
-    pub attach_command: String,
+    /// The line that lists the commands and their flags.
+    pub list_command: String,
     /// A line that calls the first endpoint from a terminal.
     pub call_command: String,
 }
@@ -101,7 +99,7 @@ impl std::fmt::Debug for SignIn {
 
 impl Export {
     /// The export of a shelf `site` on the day of `now` (epoch milliseconds), under
-    /// `root`, served by the `rever` at `rever`. Nothing is written.
+    /// `root`, with CLI examples using `rever`. Nothing is written.
     ///
     /// The bundle is [`ApiBundle::from_site`]: every endpoint, no sign-in and writes
     /// off.
@@ -141,23 +139,34 @@ impl Export {
         let day = utc_day(now);
         let dir = absolute(root.join(format!("rever-api-{}-{day}", bundle.site)));
         let api_json = dir.join(API_JSON);
-        let attach = attach_command(&bundle, &api_json, rever);
+        let list_command = format!(
+            "{} api list {}",
+            single_quoted(&rever.to_string_lossy()),
+            single_quoted(&api_json.to_string_lossy())
+        );
+        let call_command = call_command(&bundle, &api_json, rever);
         Self {
             dir,
             files: ExportFiles {
                 api_json: pretty(&bundle),
                 api_curl_sh: curl_script(&bundle),
-                mcp_json: pretty(&mcp_json(&bundle, &api_json, rever)),
-                readme: readme(&bundle, &day, rever, &api_json, &attach),
-                attach_command: attach,
-                call_command: call_command(&bundle, &api_json, rever),
+                readme: readme(
+                    &bundle,
+                    &day,
+                    rever,
+                    &api_json,
+                    &list_command,
+                    &call_command,
+                ),
+                list_command,
+                call_command,
             },
             secrets,
             keeps_sign_in,
         }
     }
 
-    /// Writes the four files into the folder. An export of the same site on the same
+    /// Writes the CLI files into the folder. An export of the same site on the same
     /// day replaces them, and any other file of the folder is left as it is.
     ///
     /// # Errors
@@ -194,7 +203,7 @@ impl Export {
         Ok(())
     }
 
-    /// Where `rever mcp serve` reads the bundle: the folder's `api.json`.
+    /// The path to the exported bundle.
     pub fn api_json(&self) -> PathBuf {
         self.dir.join(API_JSON)
     }
@@ -202,11 +211,10 @@ impl Export {
 
 impl ExportFiles {
     /// The files by the names they have in the folder.
-    pub fn entries(&self) -> [(&'static str, &str); 4] {
+    pub fn entries(&self) -> [(&'static str, &str); 3] {
         [
             (API_JSON, self.api_json.as_str()),
             (API_CURL_SH, self.api_curl_sh.as_str()),
-            (MCP_JSON, self.mcp_json.as_str()),
             (README_MD, self.readme.as_str()),
         ]
     }
@@ -258,8 +266,7 @@ fn failed(path: &Path, error: io::Error) -> WriteError {
     }
 }
 
-/// `path` from an absolute folder. An MCP client starts the server from elsewhere, so
-/// `api.json` cannot be at a place that depends on where the export ran.
+/// Copied commands must work outside the export directory.
 fn absolute(path: PathBuf) -> PathBuf {
     if path.is_absolute() {
         return path;
@@ -317,37 +324,6 @@ fn curl_script(bundle: &ApiBundle) -> String {
     )
 }
 
-/// The server in an MCP client: `rever-api-<site>`. That is letters, digits and
-/// dashes, which is all `claude mcp add` takes in a name.
-fn server_name(bundle: &ApiBundle) -> String {
-    format!("rever-api-{}", bundle.site)
-}
-
-/// `mcp.json`: the server as one entry of a client's `mcpServers`, in the shape
-/// Claude Code's `.mcp.json` has.
-fn mcp_json(bundle: &ApiBundle, api_json: &Path, rever: &Path) -> Value {
-    json!({
-        "mcpServers": {
-            server_name(bundle): {
-                "type": "stdio",
-                "command": rever,
-                "args": ["mcp", "serve", api_json],
-            }
-        }
-    })
-}
-
-/// The line that attaches the server to Claude Code, in the shape its documentation
-/// gives: `claude mcp add [options] <name> -- <command> [args...]`.
-fn attach_command(bundle: &ApiBundle, api_json: &Path, rever: &Path) -> String {
-    format!(
-        "claude mcp add --transport stdio {} -- {} mcp serve {}",
-        server_name(bundle),
-        quoted(&rever.to_string_lossy()),
-        quoted(&api_json.to_string_lossy()),
-    )
-}
-
 /// `rever api call` of the first endpoint, the line the CLI export copies.
 fn call_command(bundle: &ApiBundle, api_json: &Path, rever: &Path) -> String {
     let command = bundle
@@ -356,8 +332,8 @@ fn call_command(bundle: &ApiBundle, api_json: &Path, rever: &Path) -> String {
         .map_or("<command>", |endpoint| endpoint.command.name.as_str());
     format!(
         "{} api call {} {command}",
-        quoted(&rever.to_string_lossy()),
-        quoted(&api_json.to_string_lossy()),
+        single_quoted(&rever.to_string_lossy()),
+        single_quoted(&api_json.to_string_lossy()),
     )
 }
 
@@ -366,16 +342,16 @@ fn and(names: &[String]) -> String {
     names.join(" and ")
 }
 
-/// `text` in single quotes, which a POSIX shell reads as it is whatever `text` holds.
-/// The app's own path has a space in it, and a folder of a user can hold anything.
-fn quoted(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
-}
-
 /// `README.md`: what the folder holds and how to use it.
-fn readme(bundle: &ApiBundle, day: &str, rever: &Path, api_json: &Path, attach: &str) -> String {
+fn readme(
+    bundle: &ApiBundle,
+    day: &str,
+    rever: &Path,
+    api_json: &Path,
+    list: &str,
+    call: &str,
+) -> String {
     let endpoints = bundle.endpoints.len();
-    let tools = bundle.tools().len();
     let not_carried = format!(
         "No sign-in and no captured value is in this folder. `{API_JSON}` holds names and kinds only, so the folder can be shared."
     );
@@ -394,7 +370,7 @@ fn readme(bundle: &ApiBundle, day: &str, rever: &Path, api_json: &Path, attach: 
                 "Your sign-in is in `{SECRETS_JSON}`, which only you can read. `{API_JSON}` holds names and kinds only. Leave `{SECRETS_JSON}` out when you share the folder."
             ),
             format!(
-                "The server reads `{SECRETS_JSON}` when it starts. It is a copy of your session: once the session ends, calls are refused with 401 or 403. Export again with Include my sign-in to replace it."
+                "The CLI reads `{SECRETS_JSON}` on each call. Export again with Include my sign-in when the session expires."
             ),
             String::new(),
         ),
@@ -405,17 +381,7 @@ fn readme(bundle: &ApiBundle, day: &str, rever: &Path, api_json: &Path, attach: 
                 and(&headers),
                 and(&variables)
             ),
-            format!(
-                "The server reads the variables when it starts. Claude Code hands the server the variables of the shell Claude Code was started from, or the ones the attach command names: add {} right after `claude mcp add`.",
-                bundle
-                    .auth
-                    .env
-                    .iter()
-                    .flatten()
-                    .map(|(_, variable)| format!("--env {variable}=<value>"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
+            String::new(),
         ),
         AuthMode::None => (
             not_carried,
@@ -429,7 +395,7 @@ To send one, change `auth` in `{API_JSON}` and name one variable per credential 
 "auth": { "mode": "env", "env": { "cookie": "REVER_API_COOKIE" } }
 ```
 
-The server reads the variable when it starts. A call that needs the sign-in is refused with 401 or 403 until it is set. Claude Code hands the server the variables of the shell Claude Code was started from, or the ones the attach command names: add `--env REVER_API_COOKIE=<value>` right after `claude mcp add`."#
+A call that needs the sign-in is refused with 401 or 403 until it is set."#
                 .replace("{API_JSON}", API_JSON),
         ),
     };
@@ -454,9 +420,9 @@ The server reads the variable when it starts. A call that needs the sign-in is r
             false => format!(" {flags}"),
         };
         format!(
-            "## Sign in\n\nCall the sign-in once with your account:\n\n```\n\"{rever}\" api call \"{path}\" {command}{flags}\n```\n\n{gate} The calls behind the sign-in carry its token from then on. The token is kept in `{SIGN_IN_JSON}` beside `{API_JSON}`, which only you can read, and it is never printed. Call the sign-in again when a call answers 401 or 403. Leave `{SIGN_IN_JSON}` out when you share the folder.\n\n",
-            rever = rever.display(),
-            path = api_json.display(),
+            "## Sign in\n\nCall the sign-in once with your account:\n\n```\n{rever} api call {path} {command}{flags}\n```\n\n{gate} The calls behind the sign-in carry its token from then on. The token is kept in `{SIGN_IN_JSON}` beside `{API_JSON}`, which only you can read, and it is never printed. Call the sign-in again when a call answers 401 or 403. Leave `{SIGN_IN_JSON}` out when you share the folder.\n\n",
+            rever = single_quoted(&rever.to_string_lossy()),
+            path = single_quoted(&api_json.to_string_lossy()),
             command = sign_in.command,
             gate = if runs_with_writes_off {
                 "The sign-in runs with writes off."
@@ -469,57 +435,29 @@ The server reads the variable when it starts. A call that needs the sign-in is r
     let csrf = bundle.csrf.as_ref().map_or_else(String::new, |csrf| {
         format!("\nThe runner fetches the CSRF token with `{csrf}` before a call that needs it.\n")
     });
-    let capped = if tools < endpoints {
-        format!(
-            " A tool is one endpoint. Past {MAX_TOOLS} the least called ones stay in `{API_JSON}` and out of the tool list."
-        )
-    } else {
-        String::new()
-    };
     format!(
         r#"# The API of {title}
 
 Rever Browser wrote this folder on {day} (UTC) from the API calls it saw pages make to {base}.
-Endpoints: {endpoints}. MCP tools: {tools}.{capped}
+Endpoints: {endpoints}.
 
 {carried}
 
-## The files
+## Use the CLI
 
-- `{API_JSON}` is the bundle. Every runner reads it.
-- `{API_CURL_SH}` lists the same endpoints as curl commands.
-- `{MCP_JSON}` is the server entry for an MCP client.
-- `{README_MD}` is this file.
+List commands and flags, then adapt the example to the command you want.
 
-## Attach it to Claude Code
-
-Run this in a terminal:
-
-```
-{attach}
+```sh
+{list}
+{call}
 ```
 
-It adds the server for you alone, and only in the project folder where you run it. `claude mcp list` shows whether it is connected.
-
-To add it for everyone who works in a project, copy the `mcpServers` block of `{MCP_JSON}` into the `.mcp.json` file in the root of that project.
-
-Another MCP client starts the same server over stdin and stdout:
-
-```
-"{rever}" mcp serve "{path}"
-```
-
-## Call an endpoint from a terminal
-
-```
-"{rever}" api call "{path}" <command> --<flag> <value>
-```
-
-The commands are the `name` fields of `{API_JSON}`. `{rever} api list "{path}"` lists them with their flags. `{API_CURL_SH}` holds the same calls as curl lines. Its first lines set `BASE` and `UA`. Change `UA` to name your tool. Copy one line at a time and do not run the file whole: it lists the write endpoints too and nothing in it stops them.
+`{API_JSON}` describes the commands. `{API_CURL_SH}` shows curl examples.
+Review each line individually because the script includes writes.
 
 {signing_in}## Turn writes on
 
-`{API_JSON}` says `"writes": false`, so a write endpoint answers that writes are off. Set it to `true` to let them run. The server reads the file when it starts, so start it again after the change.
+`{API_JSON}` defaults to `"writes": false`. Set it to `true` only if you intend to send writes.
 
 ## Sign-in
 
@@ -527,8 +465,6 @@ The commands are the `name` fields of `{API_JSON}`. `{rever} api list "{path}"` 
 "#,
         title = bundle.title,
         base = bundle.base_url,
-        rever = rever.display(),
-        path = api_json.display(),
         signing_in = signing_in,
     )
 }
@@ -543,7 +479,7 @@ mod tests {
     use crate::bundle::AuthMode;
     use crate::test_support::Scratch;
 
-    /// The rever that serves the export: a path with a space, as the app's is.
+    /// The app path contains a space.
     const REVER: &str = "/Applications/Rever Browser.app/Contents/MacOS/rever";
     /// 2026-12-10T00:00:00Z.
     const DAY: u64 = 1_796_860_800_000;
@@ -823,56 +759,9 @@ mod tests {
         }
 
         #[test]
-        fn mcp_json_is_the_claude_code_entry_of_the_server() {
+        fn list_command_quotes_paths_for_the_shell() {
             let files = export(&shelf_site(), Path::new(ROOT)).files;
-            let mcp: Value = serde_json::from_str(&files.mcp_json).expect("it is JSON");
-            assert_eq!(
-                mcp,
-                json!({
-                    "mcpServers": {
-                        "rever-api-a-test": {
-                            "type": "stdio",
-                            "command": REVER,
-                            "args": ["mcp", "serve", BUNDLE],
-                        }
-                    }
-                })
-            );
-        }
-
-        #[test]
-        fn attach_command_is_one_line_for_the_shell() {
-            let files = export(&shelf_site(), Path::new(ROOT)).files;
-            assert_eq!(
-                files.attach_command,
-                format!(
-                    "claude mcp add --transport stdio rever-api-a-test -- '{REVER}' mcp serve '{BUNDLE}'"
-                )
-            );
-        }
-
-        #[rstest]
-        #[case::plain(
-            "/usr/local/bin/rever",
-            "/srv/api",
-            "'/usr/local/bin/rever' mcp serve '/srv/api/rever-api-a-test-2026-12-10/api.json'"
-        )]
-        #[case::with_a_space_or_a_quote(
-            "/Apps/Rev'er Browser.app/rever",
-            "/srv/my api",
-            "'/Apps/Rev'\\''er Browser.app/rever' mcp serve '/srv/my api/rever-api-a-test-2026-12-10/api.json'"
-        )]
-        fn both_paths_are_in_single_quotes_however_they_read(
-            #[case] rever: &str,
-            #[case] root: &str,
-            #[case] command: &str,
-        ) {
-            let files =
-                Export::of_site(&shelf_site(), DAY, Path::new(root), Path::new(rever)).files;
-            assert_eq!(
-                files.attach_command,
-                format!("claude mcp add --transport stdio rever-api-a-test -- {command}")
-            );
+            assert_eq!(files.list_command, format!("'{REVER}' api list '{BUNDLE}'"));
         }
 
         #[test]
@@ -885,16 +774,13 @@ mod tests {
         }
 
         #[test]
-        fn readme_names_the_files_and_how_to_attach_the_server() {
+        fn readme_shows_the_cli_commands() {
             let files = export(&shelf_site(), Path::new(ROOT)).files;
             for text in [
-                "Endpoints: 2. MCP tools: 2.",
+                "Endpoints: 2.",
                 "`api.curl.sh`",
-                "`mcp.json`",
-                &files.attach_command,
-                "`.mcp.json`",
-                "`claude mcp list`",
-                "api call",
+                &files.list_command,
+                &files.call_command,
             ] {
                 assert!(
                     files.readme.contains(text),
@@ -914,7 +800,6 @@ mod tests {
                 "A call that needs the sign-in is refused with 401 or 403 until it is set.",
                 "\"mode\": \"env\"",
                 "REVER_API_COOKIE",
-                "--env REVER_API_COOKIE=<value>",
             ] {
                 assert!(
                     files.readme.contains(text),
@@ -923,32 +808,20 @@ mod tests {
                 );
             }
         }
-
-        #[test]
-        fn readme_counts_the_tools_the_cap_leaves() {
-            let files = export(&site_of(70), Path::new(ROOT)).files;
-            assert!(
-                files
-                    .readme
-                    .contains("Endpoints: 70. MCP tools: 64. A tool is one endpoint. Past 64 the least called ones stay in `api.json` and out of the tool list."),
-                "{}",
-                files.readme
-            );
-        }
     }
 
     mod write {
         use super::*;
 
         #[test]
-        fn write_puts_the_four_files_in_the_folder() {
+        fn write_puts_only_the_cli_files_in_the_folder() {
             let scratch = Scratch::new("folder");
             export(&shelf_site(), scratch.path())
                 .write()
                 .expect("writes");
             assert_eq!(
                 listed(&scratch.path().join(FOLDER)),
-                ["README.md", "api.curl.sh", "api.json", "mcp.json"]
+                ["README.md", "api.curl.sh", "api.json"]
             );
         }
 
@@ -1015,7 +888,7 @@ mod tests {
             let files = signed(Path::new(ROOT)).files;
             for text in [
                 "Call the sign-in once with your account:",
-                &format!("\"{REVER}\" api call \"{BUNDLE}\" post-api-auth-login"),
+                &format!("'{REVER}' api call '{BUNDLE}' post-api-auth-login"),
                 "The sign-in runs with writes off.",
                 "The calls behind the sign-in carry its token from then on.",
                 "The token is kept in `sign-in.json`",
@@ -1156,7 +1029,7 @@ mod tests {
             fs::create_dir_all(&dir).expect("makes the folder");
             let elsewhere = scratch.path().join("elsewhere.txt");
             fs::write(&elsewhere, "kept").expect("writes");
-            let names = [API_JSON, API_CURL_SH, MCP_JSON, README_MD, GITIGNORE];
+            let names = [API_JSON, API_CURL_SH, README_MD, GITIGNORE];
             for name in names {
                 std::os::unix::fs::symlink(&elsewhere, dir.join(name)).expect("links");
             }
@@ -1283,7 +1156,7 @@ mod tests {
                 .expect("writes");
             assert_eq!(
                 listed(&scratch.path().join(FOLDER)),
-                ["README.md", "api.curl.sh", "api.json", "mcp.json"]
+                ["README.md", "api.curl.sh", "api.json"]
             );
         }
 
@@ -1298,7 +1171,6 @@ mod tests {
                 "`REVER_API_COOKIE` and `REVER_API_AUTHORIZATION`",
                 "Set them before you call.",
                 "A call that needs the sign-in is refused with 401 or 403 until they are set.",
-                "--env REVER_API_COOKIE=<value> --env REVER_API_AUTHORIZATION=<value>",
             ] {
                 assert!(
                     files.readme.contains(text),

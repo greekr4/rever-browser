@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/utils.ts` — tool-result helpers, the replay header
+//! Tool-result helpers, the replay header
 //! merge, and the size budget that parks oversized results for paging.
 //!
 //! Every length, offset and limit here counts UTF-16 code units, like the
@@ -35,11 +35,7 @@ pub fn ok(text: impl Into<String>) -> ToolResult {
 }
 
 /// A result whose one block is an image, written as a `data:` URL.
-///
-/// shortcut: `Content` only has text, and a new kind breaks every exhaustive match
-/// on it, including crates this port must leave alone. The MCP server turns a
-/// block that is exactly one image data URL into an image block
-/// ([`parse_image_data_url`]); make it a `Content` variant once those can change.
+/// The CLI recognizes these blocks with [`parse_image_data_url`].
 pub fn ok_image(mime_type: &str, base64: &str) -> ToolResult {
     ok(format!("data:{mime_type};base64,{base64}"))
 }
@@ -99,9 +95,7 @@ pub fn merge_replay_headers(
 // Large tool results (full request bodies, snapshots, bundle dumps) can eat
 // tens of thousands of tokens of agent context in one call. ok_budgeted() caps
 // what it returns and parks the full text in a small LRU so the agent can page
-// the rest with tool_result_more. Keep one store per process (not per MCP
-// session) so a result produced in one session can be paged from another
-// (e.g. bin/revb.mjs).
+// the rest with tool_result_more. One store serves all revb connections.
 
 const DEFAULT_MAX_CHARS: usize = 12_000;
 const MAX_STORED_RESULTS: usize = 50;

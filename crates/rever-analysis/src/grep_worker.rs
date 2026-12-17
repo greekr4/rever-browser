@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/grep-worker.ts` — the regex search that grep runs off
+//! The regex search that grep runs off
 //! the caller's thread, and the error for a search that overran its budget.
 //!
 //! The TypeScript evaluates a worker script and terminates it on timeout. Here

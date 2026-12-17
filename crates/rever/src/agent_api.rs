@@ -3,7 +3,7 @@
 //! the agent loop in this process.
 //!
 //! One turn is one thread: it streams the model's reply, runs the tools the model asks
-//! for against the app's own MCP server, feeds the results back, and repeats until a
+//! for against the app's own control server, feeds the results back, and repeats until a
 //! reply asks for no tool. The conversation is kept here, since these APIs are
 //! stateless.
 //!
@@ -109,7 +109,7 @@ fn parse_input(json: &str) -> Result<Value, String> {
 // Chat Completions
 // ---------------------------------------------------------------------------
 
-/// The MCP tools the model may call this round, in the Chat Completions shape and
+/// The tools the model may call this round, in the Chat Completions shape and
 /// within OpenAI's cap on how many a request may carry.
 fn chat_tools(tools: &[Value], allowed: &HashSet<String>) -> Vec<Value> {
     let mapped: Vec<Value> = tools
@@ -386,16 +386,16 @@ impl AnthropicReply {
 
 struct Conversation {
     messages: Vec<Value>,
-    /// Names that were handed to the MCP server; refusals never enter.
+    /// Names that were handed to the control server; refusals never enter.
     dispatched: HashSet<String>,
     /// Connected at the first turn: the client and the tools it listed.
-    mcp: Option<(ControlClient, Vec<Value>)>,
+    control: Option<(ControlClient, Vec<Value>)>,
 }
 
 struct Shared {
     config: ApiConfig,
     api_key: Box<dyn Fn() -> Option<String> + Send + Sync>,
-    mcp: Option<(String, String)>,
+    control: Option<(String, String)>,
     profile: Option<Arc<ToolProfileState>>,
     wake: Box<dyn Fn() + Send + Sync>,
     inbox: Mutex<Vec<AgentEvent>>,
@@ -515,12 +515,12 @@ impl Shared {
     fn turn(&self, text: &str) -> Result<(), String> {
         let key = (self.api_key)().ok_or(self.config.missing_key)?;
         let mut conversation = self.conversation.lock().unwrap();
-        if conversation.mcp.is_none()
-            && let Some((url, auth)) = &self.mcp
+        if conversation.control.is_none()
+            && let Some((url, auth)) = &self.control
         {
             let mut client = ControlClient::connect(url, auth)?;
             let tools = client.list_tools()?;
-            conversation.mcp = Some((client, tools));
+            conversation.control = Some((client, tools));
         }
         conversation
             .messages
@@ -528,11 +528,11 @@ impl Shared {
         loop {
             let model = self.model.lock().unwrap().clone();
             let tools = conversation
-                .mcp
+                .control
                 .as_ref()
                 .map(|(_, tools)| tools.clone())
                 .unwrap_or_default();
-            // Without a profile (no MCP server) there are no tools to gate.
+            // Without a profile (no control server) there are no tools to gate.
             let allowed = match &self.profile {
                 Some(profile) => begin_direct_turn(profile.get(), &conversation.dispatched),
                 None => HashSet::new(),
@@ -591,7 +591,7 @@ impl Shared {
         if let Err(refusal) = take_direct_tool(&call.name, allowed, &mut conversation.dispatched) {
             return (refusal, true);
         }
-        match conversation.mcp.as_mut() {
+        match conversation.control.as_mut() {
             Some((client, _)) => client
                 .call_tool(&call.name, input)
                 .unwrap_or_else(|error| (error, true)),
@@ -601,14 +601,14 @@ impl Shared {
 }
 
 impl ApiSession {
-    /// `api_key` is asked at every turn, so a key added meanwhile is picked up. `mcp` is
-    /// the app's MCP server as (url, Authorization header), and `profile` its tool
+    /// `api_key` is asked at every turn, so a key added meanwhile is picked up. `control` is
+    /// the app's control server as (url, token), and `profile` its tool
     /// profile, which decides the tools each request offers.
     pub fn new(
         config: ApiConfig,
         model: Option<&str>,
         api_key: impl Fn() -> Option<String> + Send + Sync + 'static,
-        mcp: Option<(&str, &str)>,
+        control: Option<(&str, &str)>,
         profile: Option<Arc<ToolProfileState>>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
@@ -617,14 +617,14 @@ impl ApiSession {
             shared: Arc::new(Shared {
                 config,
                 api_key: Box::new(api_key),
-                mcp: mcp.map(|(url, auth)| (url.to_owned(), auth.to_owned())),
+                control: control.map(|(url, auth)| (url.to_owned(), auth.to_owned())),
                 profile,
                 wake: Box::new(wake),
                 inbox: Mutex::new(Vec::new()),
                 conversation: Mutex::new(Conversation {
                     messages: Vec::new(),
                     dispatched: HashSet::new(),
-                    mcp: None,
+                    control: None,
                 }),
                 model: Mutex::new(model),
                 busy: AtomicBool::new(false),
@@ -676,7 +676,7 @@ mod tests {
         names.iter().map(|name| (*name).to_owned()).collect()
     }
 
-    fn mcp_tools() -> Vec<Value> {
+    fn catalog_tools() -> Vec<Value> {
         vec![
             json!({ "name": "list_requests", "description": "List", "inputSchema": { "type": "object" } }),
             json!({ "name": "intruder_run", "description": "Fuzz", "inputSchema": { "type": "object" } }),
@@ -685,13 +685,13 @@ mod tests {
 
     #[test]
     fn puts_only_allowed_tools_in_request_in_each_api_format() {
-        let chat = chat_tools(&mcp_tools(), &allowed(&["list_requests"]));
+        let chat = chat_tools(&catalog_tools(), &allowed(&["list_requests"]));
         assert_eq!(chat.len(), 1);
         assert_eq!(chat[0]["type"], "function");
         assert_eq!(chat[0]["function"]["name"], "list_requests");
         assert_eq!(chat[0]["function"]["parameters"]["type"], "object");
 
-        let anthropic = anthropic_tools(&mcp_tools(), &allowed(&["list_requests"]));
+        let anthropic = anthropic_tools(&catalog_tools(), &allowed(&["list_requests"]));
         assert_eq!(anthropic.len(), 1);
         assert_eq!(anthropic[0]["input_schema"]["type"], "object");
         assert_eq!(anthropic[0]["eager_input_streaming"], true);

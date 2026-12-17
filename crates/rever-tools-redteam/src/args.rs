@@ -1,5 +1,5 @@
 //! Argument validation. The TypeScript declared each tool's arguments with zod
-//! and the MCP SDK rejected a bad call before the handler ran; here the same
+//! and the TypeScript SDK rejected a bad call before the handler ran; here the same
 //! checks are read off the tool's JSON Schema, and the error text is the one
 //! the SDK returned (zod's issue list), so an agent sees the same correction.
 
@@ -36,7 +36,7 @@ pub(crate) fn validate(def: &ToolDef, args: &Value) -> Result<(), ToolResult> {
         return Ok(());
     }
     Err(err(format!(
-        "MCP error -32602: Input validation error: Invalid arguments for tool {}: {}",
+        "Input validation error: Invalid arguments for tool {}: {}",
         def.name,
         serde_json::to_string_pretty(&issues).unwrap_or_default()
     )))
@@ -198,9 +198,7 @@ mod tests {
         };
         assert!(result.is_error);
         let list = text_of(&result)
-            .strip_prefix(
-                "MCP error -32602: Input validation error: Invalid arguments for tool sample: ",
-            )
+            .strip_prefix("Input validation error: Invalid arguments for tool sample: ")
             .unwrap_or("null");
         let issues: Value = serde_json::from_str(list).unwrap_or(Value::Null);
         let issues = issues.as_array().cloned().unwrap_or_default();
@@ -227,7 +225,7 @@ mod tests {
         let Err(result) = validate(&def(), &args) else {
             panic!("bad arguments must be rejected");
         };
-        let expected = r#"MCP error -32602: Input validation error: Invalid arguments for tool sample: [
+        let expected = r#"Input validation error: Invalid arguments for tool sample: [
   {
     "expected": "int",
     "format": "safeint",
@@ -285,7 +283,7 @@ mod tests {
         let Err(result) = validate(&def(), &json!({ "url": "x", "pages": 1e300 })) else {
             panic!("an unsafe integer must be rejected");
         };
-        let expected = r#"MCP error -32602: Input validation error: Invalid arguments for tool sample: [
+        let expected = r#"Input validation error: Invalid arguments for tool sample: [
   {
     "code": "too_big",
     "maximum": 9007199254740991,
@@ -310,7 +308,7 @@ mod tests {
         let Err(result) = validate(&def(), &json!({ "url": "x", "hosts": [] })) else {
             panic!("an empty array must be rejected");
         };
-        let expected = r#"MCP error -32602: Input validation error: Invalid arguments for tool sample: [
+        let expected = r#"Input validation error: Invalid arguments for tool sample: [
   {
     "origin": "array",
     "code": "too_small",
@@ -327,7 +325,7 @@ mod tests {
         let Err(result) = validate(&def(), &json!({ "url": "x", "hosts": [1, "a"] })) else {
             panic!("a non-string item must be rejected");
         };
-        let expected = r#"MCP error -32602: Input validation error: Invalid arguments for tool sample: [
+        let expected = r#"Input validation error: Invalid arguments for tool sample: [
   {
     "expected": "string",
     "code": "invalid_type",

@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/stats.ts`.
+//! Port of `stats.ts`.
 
 /// Nearest-rank percentile of a pre-sorted (ascending) numeric array.
 ///
@@ -23,7 +23,7 @@ pub fn percentile(sorted: &[f64], p: f64) -> f64 {
 mod tests {
     use super::*;
 
-    // The case of src/main/mcp/pure-helpers.test.ts.
+    // The case of pure-helpers.test.ts.
     #[test]
     fn uses_nearest_rank_on_sorted_array() {
         let s = [10.0, 20.0, 30.0, 40.0, 50.0];

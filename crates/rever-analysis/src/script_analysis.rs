@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/script-analysis.ts` — helpers behind the script tools:
+//! Helpers behind the script tools:
 //! listing captured scripts, grepping their bodies, guessing the bundler and
 //! deobfuscating through the external `webcrack` CLI.
 //!

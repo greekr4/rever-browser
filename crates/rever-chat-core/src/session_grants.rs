@@ -74,7 +74,7 @@ mod tests {
         grants.grant_session(
             &req(
                 "s1",
-                "mcp__rever-traffic__repeater_send",
+                "repeater_send",
                 Some(json!({ "modifications": { "method": "POST" } })),
             ),
             &TsRiskyTools,
@@ -82,7 +82,7 @@ mod tests {
         assert!(grants.has_session_grant(
             &req(
                 "s1",
-                "mcp__rever-traffic__repeater_send",
+                "repeater_send",
                 Some(json!({ "modifications": { "method": "DELETE" } })),
             ),
             &TsRiskyTools,
@@ -92,45 +92,24 @@ mod tests {
     #[test]
     fn grant_does_not_spread_to_other_session_or_tool() {
         let mut grants = SessionGrants::new();
-        grants.grant_session(
-            &req("s1", "mcp__rever-traffic__repeater_send", None),
-            &TsRiskyTools,
-        );
-        assert!(!grants.has_session_grant(
-            &req("s2", "mcp__rever-traffic__repeater_send", None),
-            &TsRiskyTools
-        ));
-        assert!(!grants.has_session_grant(
-            &req("s1", "mcp__rever-traffic__intruder_run", None),
-            &TsRiskyTools
-        ));
+        grants.grant_session(&req("s1", "repeater_send", None), &TsRiskyTools);
+        assert!(!grants.has_session_grant(&req("s2", "repeater_send", None), &TsRiskyTools));
+        assert!(!grants.has_session_grant(&req("s1", "intruder_run", None), &TsRiskyTools));
     }
 
     #[test]
     fn ungated_tool_stores_no_grant() {
         let mut grants = SessionGrants::new();
-        grants.grant_session(
-            &req("s1", "mcp__rever-traffic__list_requests", None),
-            &TsRiskyTools,
-        );
-        assert!(!grants.has_session_grant(
-            &req("s1", "mcp__rever-traffic__list_requests", None),
-            &TsRiskyTools
-        ));
+        grants.grant_session(&req("s1", "list_requests", None), &TsRiskyTools);
+        assert!(!grants.has_session_grant(&req("s1", "list_requests", None), &TsRiskyTools));
         assert!(grants.grants.is_empty());
     }
 
     #[test]
     fn clear_session_grants_resets_everything() {
         let mut grants = SessionGrants::new();
-        grants.grant_session(
-            &req("s1", "mcp__rever-traffic__burst_send", None),
-            &TsRiskyTools,
-        );
+        grants.grant_session(&req("s1", "burst_send", None), &TsRiskyTools);
         grants.clear_session_grants();
-        assert!(!grants.has_session_grant(
-            &req("s1", "mcp__rever-traffic__burst_send", None),
-            &TsRiskyTools
-        ));
+        assert!(!grants.has_session_grant(&req("s1", "burst_send", None), &TsRiskyTools));
     }
 }

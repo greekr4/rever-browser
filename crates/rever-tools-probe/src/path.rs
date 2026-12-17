@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/path_probe.ts` — two tools:
+//! Two tools:
 //! - `path_probe`: fan common backup/disclosure paths against the active origin
 //!   via in-page `fetch` (through the engine, so it carries the page session),
 //!   flagging any path whose response differs from the "absent" baseline.

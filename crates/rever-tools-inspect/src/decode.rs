@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/decode.ts` — the `decode_token` tool.
+//! The `decode_token` tool.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -148,7 +148,7 @@ mod tests {
         let ctx = ToolContext::for_tests();
         let expected = |received: &str| {
             format!(
-                "MCP error -32602: Input validation error: Invalid arguments for tool decode_token: [\n  {{\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"value\"\n    ],\n    \"message\": \"Invalid input: expected string, received {received}\"\n  }}\n]"
+                "Input validation error: Invalid arguments for tool decode_token: [\n  {{\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"value\"\n    ],\n    \"message\": \"Invalid input: expected string, received {received}\"\n  }}\n]"
             )
         };
         assert_eq!(

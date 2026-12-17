@@ -33,7 +33,7 @@ use rever_ui_websocket::{LiveSocket, SendOutcome, SendRequest, WebSocketPanel, W
 use rever_ui_workflows::core::store::WorkflowsStore;
 use rever_ui_workflows::core::workflow_panel::WorkflowPanel;
 use rever_ui_workflows::host::{
-    CliRunPayload, CliRunResult, McpToolInfo, OnProgress, PipeProgress, TrafficCall, WorkflowHost,
+    CliRunPayload, CliRunResult, OnProgress, PipeProgress, ToolInfo, TrafficCall, WorkflowHost,
     WorkflowRunStep, WorkflowStepProgress,
 };
 use rever_ui_workflows::pipeline::resolve::ResolvedPipeNode;
@@ -444,16 +444,16 @@ struct WorkflowTools {
 }
 
 impl WorkflowHost for WorkflowTools {
-    fn list_tools(&self, _: &mut App) -> Task<Vec<McpToolInfo>> {
-        use rever_tools_automation::bridge::{ToolRegistryHandle, list_mcp_tools};
-        let allowed = list_mcp_tools(&self.context).unwrap_or_default();
+    fn list_tools(&self, _: &mut App) -> Task<Vec<ToolInfo>> {
+        use rever_tools_automation::bridge::{ToolRegistryHandle, list_tools};
+        let allowed = list_tools(&self.context).unwrap_or_default();
         let registry = self.context.state::<ToolRegistryHandle>().get();
         let tools = registry
             .map(|registry| registry.defs())
             .unwrap_or_default()
             .into_iter()
             .filter(|def| allowed.contains(&def.name))
-            .map(|def| McpToolInfo {
+            .map(|def| ToolInfo {
                 name: def.name,
                 description: Some(def.description),
                 input_schema: def.input_schema,

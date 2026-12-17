@@ -1,4 +1,4 @@
-//! Argument validation and input schemas: what zod and the MCP SDK did for the
+//! Argument validation and input schemas: what zod and the TypeScript SDK did for the
 //! TypeScript tools. A failed check is the tool's error result; the wording is
 //! ours, the accepted values are zod's.
 
@@ -95,7 +95,7 @@ impl<'a> Args<'a> {
     }
 }
 
-// ── Input schemas, in the shape the MCP SDK derives from a zod raw shape ─────
+// ── Input schemas, in the shape the TypeScript SDK derives from a zod raw shape ─────
 
 pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
     let mut schema = Map::new();

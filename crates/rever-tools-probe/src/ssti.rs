@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/ssti_probe.ts` — server-side template injection
+//! Server-side template injection
 //! probe. Unlike a reflection/XSS probe (which looks for the *literal* payload
 //! echoed back), SSTI is confirmed only when the template engine EVALUATES an
 //! arithmetic expression: the payload text disappears and its computed result,

@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/graphql.ts` — the `graphql_introspect` tool.
+//! The `graphql_introspect` tool.
 //!
 //! The response is untrusted JSON that the TypeScript walked without checking
 //! its shape, so a malformed schema surfaced as the message of whatever
@@ -928,7 +928,7 @@ mod tests {
         assert!(failed);
         assert_eq!(
             text,
-            "MCP error -32602: Input validation error: Invalid arguments for tool graphql_introspect: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"url\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]"
+            "Input validation error: Invalid arguments for tool graphql_introspect: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"url\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]"
         );
         let args = json!({ "url": 5, "requestId": 6 });
         let (failed, text) = run(&GraphqlIntrospect, &ctx, args).await;

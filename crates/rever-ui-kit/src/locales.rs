@@ -880,7 +880,6 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("scan.panel.copyMap", "Copy map", "Copy map"),
     ("scan.panel.endpoints", "endpoints", "엔드포인트"),
     ("scan.panel.exportCli", "Export CLI", "Export CLI"),
-    ("scan.panel.exportMcp", "Export MCP", "Export MCP"),
     (
         "scan.panel.exported",
         "Saved to {path}. The command is on the clipboard.",

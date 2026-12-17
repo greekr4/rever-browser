@@ -91,22 +91,8 @@ pub enum ReportKind {
     /// The Red Team scan. The report ends with the security findings.
     #[default]
     RedTeam,
-    /// The API scan. The report ends with the CLI export and MCP export sections. A tool
-    /// is named after its command cut to 64 characters. A clash after the cut is settled
-    /// by order: list the endpoints in the order of the bundle the server reads.
+    /// An API scan ends with the CLI export section.
     ApiScan,
-}
-
-/// What the report of an API scan says about its MCP export. The report reads the
-/// tools themselves off its endpoints. These are the three things it cannot.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct McpInfo {
-    /// How many endpoints the server serves as tools.
-    pub tools: usize,
-    /// The command that attaches the server to an MCP client. It is shown as it is.
-    pub attach: String,
-    /// Whether `api.json` lets write commands run.
-    pub writes: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -118,11 +104,8 @@ pub struct ReportInput {
     pub findings_markdown: String,
     /// Why no summary was made, shown above the endpoint cards when none has one.
     pub summary_missing: Option<String>,
-    /// Which scan the report is for. A Red Team report ignores [`Self::mcp`].
+    /// Which scan the report is for.
     pub kind: ReportKind,
-    /// The MCP export of an API scan report. `None` when there is none yet: the
-    /// report still lists the tools and says where the attach command comes from.
-    pub mcp: Option<McpInfo>,
     /// What an API scan's static pass read from the page's scripts. `None` leaves the
     /// section out; a Red Team report ignores it.
     pub source: Option<SourceFindings>,
@@ -299,9 +282,9 @@ fn header(out: &mut String, meta: &ReportMeta, kind: ReportKind, source: bool) {
     let last_links = match kind {
         ReportKind::RedTeam => "<a href=\"#findings\">Findings</a>",
         ReportKind::ApiScan if source => {
-            "<a href=\"#source\">Source</a><a href=\"#cli\">CLI export</a><a href=\"#mcp\">MCP export</a>"
+            "<a href=\"#source\">Source</a><a href=\"#cli\">CLI export</a>"
         }
-        ReportKind::ApiScan => "<a href=\"#cli\">CLI export</a><a href=\"#mcp\">MCP export</a>",
+        ReportKind::ApiScan => "<a href=\"#cli\">CLI export</a>",
     };
     out.push_str(&format!(
         "<header class=\"top\">\n<h1>{} <span class=\"mono\">{}</span></h1>\n\
@@ -377,12 +360,10 @@ fn overview(out: &mut String, input: &ReportInput, findings: &[&Finding]) {
         }
         ReportKind::ApiScan => {
             let (reads, writes) = export::effect_counts(eps);
-            let mut tiles = vec![(reads.to_string(), "Reads"), (writes.to_string(), "Writes")];
-            // Without an export there is no count the report could vouch for.
-            if let Some(mcp) = &input.mcp {
-                tiles.push((mcp.tools.to_string(), "MCP tools"));
-            }
-            ("", tiles)
+            (
+                "",
+                vec![(reads.to_string(), "Reads"), (writes.to_string(), "Writes")],
+            )
         }
     };
     let summarized = eps.iter().filter(|e| e.summary.is_some()).count();
@@ -433,7 +414,7 @@ fn endpoints(out: &mut String, input: &ReportInput, badges: &[Badge]) {
         }
     };
     let names_note = if input.kind == ReportKind::ApiScan && eps.iter().any(|e| e.shelf.is_some()) {
-        " The blue name is the command in the CLI export and the tool name in the MCP export."
+        " The blue name is the command in the CLI export."
     } else {
         ""
     };

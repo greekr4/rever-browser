@@ -1,6 +1,4 @@
-//! Port of `src/main/mcp/tool-profile-state.ts` — the active tool profile: loaded
-//! once from `tool-profile.json`, written back on every change, and pushed to
-//! the MCP sessions that follow it.
+//! Active tool profile persisted in `tool-profile.json`.
 //!
 //! The TypeScript kept this in module-level variables under Electron's userData;
 //! here it is one [`ToolProfileState`] per [`ToolContext`], stored next to the
@@ -34,18 +32,11 @@ pub struct ProfileChange {
     pub advertised: usize,
 }
 
-/// An MCP session whose catalog follows the profile. It owns its tool handles,
-/// so the state only tells it which profile to apply.
-pub trait FollowServer: Send + Sync {
-    fn apply_follow_catalog(&self, profile: ToolProfile);
-}
-
 type Listener = Arc<dyn Fn(ToolProfile) + Send + Sync>;
 
 struct Inner {
     loaded: bool,
     current: ToolProfile,
-    follow_servers: Vec<Arc<dyn FollowServer>>,
     listeners: Vec<Listener>,
 }
 
@@ -58,12 +49,6 @@ pub struct ToolProfileState {
 #[derive(Default)]
 struct Slot(OnceLock<Arc<ToolProfileState>>);
 
-/// The address of the session, without the vtable half of the wide pointer:
-/// two `Arc<dyn FollowServer>` to the same session must compare equal.
-fn identity(server: &Arc<dyn FollowServer>) -> *const () {
-    Arc::as_ptr(server).cast()
-}
-
 impl ToolProfileState {
     pub fn new(data_dir: &Path) -> Self {
         Self {
@@ -71,7 +56,6 @@ impl ToolProfileState {
             inner: Mutex::new(Inner {
                 loaded: false,
                 current: ToolProfile::Browse,
-                follow_servers: Vec::new(),
                 listeners: Vec::new(),
             }),
         }
@@ -130,17 +114,14 @@ impl ToolProfileState {
         if source == ProfileSource::Agent && profile == ToolProfile::Probe {
             return Err(TOOL_PROFILE_PROBE_REJECTED.to_owned());
         }
-        let (servers, listeners) = {
+        let listeners = {
             let mut inner = self.lock();
             self.ensure_loaded(&mut inner);
             inner.current = profile;
             self.write_profile_file(profile);
-            (inner.follow_servers.clone(), inner.listeners.clone())
+            inner.listeners.clone()
         };
-        // Outside the lock: a session or a listener may read the profile back.
-        for server in servers {
-            server.apply_follow_catalog(profile);
-        }
+        // A listener may read the profile back, so release the lock first.
         for listener in listeners {
             listener(profile);
         }
@@ -154,24 +135,6 @@ impl ToolProfileState {
     /// `tool-profile:changed` message the TypeScript sent to each window.
     pub fn on_change(&self, listener: impl Fn(ToolProfile) + Send + Sync + 'static) {
         self.lock().listeners.push(Arc::new(listener));
-    }
-
-    pub fn register_follow_server(&self, server: Arc<dyn FollowServer>) {
-        let mut inner = self.lock();
-        let id = identity(&server);
-        if !inner.follow_servers.iter().any(|s| identity(s) == id) {
-            inner.follow_servers.push(server);
-        }
-    }
-
-    pub fn unregister_follow_server(&self, server: &Arc<dyn FollowServer>) {
-        let id = identity(server);
-        self.lock().follow_servers.retain(|s| identity(s) != id);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn follow_server_count(&self) -> usize {
-        self.lock().follow_servers.len()
     }
 }
 
@@ -201,15 +164,6 @@ pub(crate) mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[derive(Default)]
-    struct Recorder(Mutex<Vec<ToolProfile>>);
-
-    impl FollowServer for Recorder {
-        fn apply_follow_catalog(&self, profile: ToolProfile) {
-            self.0.lock().unwrap().push(profile);
         }
     }
 
@@ -339,15 +293,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn notifies_follow_sessions_and_listeners_on_every_change() {
+    fn notifies_listeners_on_every_change() {
         let dir = TempDir::new("profile");
         let state = Arc::new(ToolProfileState::new(&dir.0));
-        let recorder = Arc::new(Recorder::default());
-        let server: Arc<dyn FollowServer> = recorder.clone();
-        state.register_follow_server(server.clone());
-        // Registering the same session twice keeps one entry, like Map.set.
-        state.register_follow_server(server.clone());
-
         let heard = Arc::new(Mutex::new(Vec::new()));
         let sink = heard.clone();
         let reader = state.clone();
@@ -362,19 +310,11 @@ pub(crate) mod tests {
             .set(ToolProfile::Reverse, ProfileSource::User)
             .unwrap();
         assert_eq!(
-            *recorder.0.lock().unwrap(),
-            [ToolProfile::Reverse, ToolProfile::Reverse]
-        );
-        assert_eq!(
             *heard.lock().unwrap(),
             [(ToolProfile::Reverse, ToolProfile::Reverse); 2]
         );
 
-        assert_eq!(state.follow_server_count(), 1);
-        state.unregister_follow_server(&server);
-        assert_eq!(state.follow_server_count(), 0);
         state.set(ToolProfile::Browse, ProfileSource::User).unwrap();
-        assert_eq!(recorder.0.lock().unwrap().len(), 2);
         assert_eq!(heard.lock().unwrap().len(), 3);
     }
 
@@ -382,10 +322,11 @@ pub(crate) mod tests {
     fn rejected_change_notifies_no_one() {
         let dir = TempDir::new("profile");
         let state = ToolProfileState::new(&dir.0);
-        let recorder = Arc::new(Recorder::default());
-        state.register_follow_server(recorder.clone());
+        let recorder = Arc::new(Mutex::new(Vec::new()));
+        let sink = recorder.clone();
+        state.on_change(move |profile| sink.lock().unwrap().push(profile));
         assert!(state.set(ToolProfile::Probe, ProfileSource::Agent).is_err());
-        assert!(recorder.0.lock().unwrap().is_empty());
+        assert!(recorder.lock().unwrap().is_empty());
     }
 
     #[test]

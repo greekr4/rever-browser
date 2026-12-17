@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/findings.ts` — the `finding_*` tools, the
+//! The `finding_*` tools, the
 //! findings store behind them and the Markdown report.
 //!
 //! Evidence → Finding → Path: a finding is a claim; it stays `candidate` until it
@@ -1666,9 +1666,9 @@ mod tests {
         let ctx = dir.ctx(None);
         let (is_error, text) = call(&FindingAdd, &ctx, json!({ "title": "t" })).await;
         assert!(is_error);
-        assert!(text.starts_with(
-            "MCP error -32602: Input validation error: Invalid arguments for tool finding_add: "
-        ));
+        assert!(
+            text.starts_with("Input validation error: Invalid arguments for tool finding_add: ")
+        );
         assert!(text.contains("Invalid input: expected string, received undefined"));
         let bad = json!({ "title": "t", "body": "b", "severity": "urgent", "tags": [1] });
         let (is_error, text) = call(&FindingAdd, &ctx, bad).await;

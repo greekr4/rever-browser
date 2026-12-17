@@ -2,7 +2,7 @@
 //! scores what the scan mapped against that key.
 //!
 //!   cargo run -p scan-bench -- api <site> [--pages N] [--no-explore]
-//!   cargo run -p scan-bench -- export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]
+//!   cargo run -p scan-bench -- export-score <run folder> [--cli OK/TOTAL]
 //!
 //! What a run folder holds, the line it writes to the scoreboard and the answer key
 //! of a copy are described in the crate's README.
@@ -746,18 +746,11 @@ fn take_lock(lock: &Path) -> Result<(), String> {
 }
 
 /// Write what the export check proved for run `run` into its line of the scoreboard
-/// and into its `score.json`: `cli` and `mcp` are `ok/total`, or `None` to leave one.
-pub fn record_export(
-    e2e: &Path,
-    run: &str,
-    cli: Option<&str>,
-    mcp: Option<&str>,
-) -> Result<(), String> {
+/// and into its `score.json`. The CLI score is `ok/total`.
+pub fn record_export(e2e: &Path, run: &str, cli: Option<&str>) -> Result<(), String> {
     let cli = cli.map(Export::parse).transpose()?;
-    let mcp = mcp.map(Export::parse).transpose()?;
     let export = Export {
         cli: cli.map(|(ok, total)| format!("{ok}/{total}")),
-        mcp: mcp.map(|(ok, total)| format!("{ok}/{total}")),
     };
     let path = e2e.join("runs").join(run).join("score.json");
     let text = fs::read_to_string(&path)
@@ -805,10 +798,8 @@ fn merge(into: &mut Value, export: &Export) {
     if !into.is_object() {
         *into = json!({});
     }
-    for (name, result) in [("cli", &export.cli), ("mcp", &export.mcp)] {
-        if let Some(result) = result {
-            into[name] = json!(result);
-        }
+    if let Some(result) = &export.cli {
+        into["cli"] = json!(result);
     }
 }
 
@@ -1151,7 +1142,6 @@ struct Score<'a> {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Export {
     pub cli: Option<String>,
-    pub mcp: Option<String>,
 }
 
 impl Export {
@@ -1855,7 +1845,6 @@ pub fn bench_codex_home(
             "CODEX_HOME is not a folder of the bench: {MAKE_ONE}"
         ));
     }
-    // `-c mcp_servers={}` cannot remove a server: Codex merges a config table key by key.
     match fs::read_to_string(found.join("config.toml")) {
         Ok(config) if config.contains("mcp_servers") => Err(
             "the bench CODEX_HOME configures MCP servers: remove them from its config.toml".into(),
@@ -2175,7 +2164,7 @@ pub fn rescore(args: &[String]) -> Result<(), String> {
     )
 }
 
-/// `export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]`.
+/// `export-score <run folder> [--cli OK/TOTAL]`.
 pub fn export_score(args: &[String]) -> Result<(), String> {
     let run = args.first().ok_or(USAGE_EXPORT)?;
     let run = Path::new(run)
@@ -2184,7 +2173,7 @@ pub fn export_score(args: &[String]) -> Result<(), String> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let (mut cli, mut mcp) = (None, None);
+    let mut cli = None;
     let mut rest = args.iter().skip(1);
     while let Some(flag) = rest.next() {
         let value = rest
@@ -2192,11 +2181,10 @@ pub fn export_score(args: &[String]) -> Result<(), String> {
             .ok_or_else(|| format!("{USAGE_EXPORT}: {flag} needs OK/TOTAL"))?;
         match flag.as_str() {
             "--cli" => cli = Some(value.as_str()),
-            "--mcp" => mcp = Some(value.as_str()),
             other => return Err(format!("{USAGE_EXPORT}: unknown argument {other}")),
         }
     }
-    record_export(&e2e_root(), &run, cli, mcp)
+    record_export(&e2e_root(), &run, cli)
 }
 
 #[cfg(test)]
@@ -2519,12 +2507,12 @@ mod tests {
         fs::create_dir_all(&run).expect("run folder");
         fs::write(
             run.join("score.json"),
-            r#"{"run":"r1","export":{"cli":null,"mcp":null}}"#,
+            r#"{"run":"r1","export":{"cli":null}}"#,
         )
         .expect("score");
-        write_line(&board, r#"{"run":"r1","export":{"cli":null,"mcp":null}}"#).expect("line");
-        write_line(&board, r#"{"run":"r2","export":{"cli":null,"mcp":null}}"#).expect("line");
-        record_export(&scratch.0, "r1", Some("3/4"), None).expect("export written");
+        write_line(&board, r#"{"run":"r1","export":{"cli":null}}"#).expect("line");
+        write_line(&board, r#"{"run":"r2","export":{"cli":null}}"#).expect("line");
+        record_export(&scratch.0, "r1", Some("3/4")).expect("export written");
 
         let lines: Vec<Value> = fs::read_to_string(&board)
             .expect("board")
@@ -2534,14 +2522,13 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["run"], "r1");
         assert_eq!(lines[0]["export"]["cli"], "3/4");
-        assert_eq!(lines[0]["export"]["mcp"], Value::Null);
         assert_eq!(lines[1]["run"], "r2");
         let score: Value =
             serde_json::from_str(&fs::read_to_string(run.join("score.json")).expect("score"))
                 .expect("json");
         assert_eq!(score["export"]["cli"], "3/4");
-        assert!(record_export(&scratch.0, "r1", Some("5/4"), None).is_err());
-        assert!(record_export(&scratch.0, "nope", Some("1/1"), None).is_err());
+        assert!(record_export(&scratch.0, "r1", Some("5/4")).is_err());
+        assert!(record_export(&scratch.0, "nope", Some("1/1")).is_err());
     }
 
     #[test]
@@ -3052,7 +3039,7 @@ mod tests {
             "wrong": ["GET /api/products/KIT-1"], "by_how": {}, "duration_secs": 9,
             "quota_delta": 1.0, "tokens_per_found": null,
             "tokens": 99, "actions": 1, "workers": 1, "claims_made": 1, "claims_refused": 0,
-            "peak_footprint_mb": 1, "counts": true, "export": {"cli": "1/2", "mcp": null},
+            "peak_footprint_mb": 1, "counts": true, "export": {"cli": "1/2"},
             "url": "http://127.0.0.1:8200/", "endpoints": []
         });
         fs::write(run.join("score.json"), old.to_string()).expect("the score");

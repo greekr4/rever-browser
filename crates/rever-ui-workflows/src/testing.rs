@@ -11,7 +11,7 @@ use rever_ui_kit::theme::ThemeMode;
 use crate::core::registry::EditorProps;
 use crate::core::types::Workflow;
 use crate::host::{
-    CliRunPayload, CliRunResult, McpToolInfo, OnProgress, PipeProgress, TrafficCall, WorkflowHost,
+    CliRunPayload, CliRunResult, OnProgress, PipeProgress, ToolInfo, TrafficCall, WorkflowHost,
     WorkflowRunStep, WorkflowStepProgress,
 };
 use crate::pipeline::resolve::ResolvedPipeNode;
@@ -22,8 +22,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::bind_keys(cx);
 }
 
-pub(crate) fn tool(name: &str, description: &str) -> McpToolInfo {
-    McpToolInfo {
+pub(crate) fn tool(name: &str, description: &str) -> ToolInfo {
+    ToolInfo {
         name: name.into(),
         description: (!description.is_empty()).then(|| description.to_owned()),
         input_schema: serde_json::json!({ "type": "object" }),
@@ -78,7 +78,7 @@ pub(crate) fn retype(cx: &mut VisualTestContext, selector: &'static str, text: &
 /// Answers at once with what the test put in, and keeps every request.
 #[derive(Default)]
 pub(crate) struct FakeHost {
-    pub tools: Vec<McpToolInfo>,
+    pub tools: Vec<ToolInfo>,
     pub traffic: RefCell<Vec<TrafficCall>>,
     /// The progress a macro run reports, then returns.
     pub step_results: RefCell<Vec<WorkflowStepProgress>>,
@@ -99,7 +99,7 @@ pub(crate) struct FakeHost {
 }
 
 impl WorkflowHost for FakeHost {
-    fn list_tools(&self, _: &mut App) -> Task<Vec<McpToolInfo>> {
+    fn list_tools(&self, _: &mut App) -> Task<Vec<ToolInfo>> {
         Task::ready(self.tools.clone())
     }
 

@@ -1,4 +1,4 @@
-//! MCP tools for Red Team scope, findings and scans
+//! Tools for Red Team scope, findings and scans
 
 use rever_tools_api::tool::{ToolContext, ToolRegistry};
 use serde::Serialize;
@@ -11,7 +11,7 @@ pub mod robots;
 pub mod scan;
 pub mod scope;
 
-/// Registers every tool of this crate, in the order `src/main/mcp/server.ts` does.
+/// Registers every tool of this crate, in the order `server.ts` does.
 pub fn register(registry: &mut ToolRegistry) {
     findings::register(registry);
     scan::register(registry);
@@ -29,12 +29,12 @@ pub(crate) fn pretty(value: &impl Serialize) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
-/// The schema the MCP SDK lists for a tool registered without `inputSchema`.
+/// The schema the TypeScript SDK lists for a tool registered without `inputSchema`.
 pub(crate) fn no_args() -> Value {
     json!({ "type": "object", "properties": {} })
 }
 
-/// The schema the MCP SDK derives from a zod shape.
+/// The schema the TypeScript SDK derives from a zod shape.
 pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
     let mut schema = json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -158,7 +158,7 @@ mod tests {
     #[test]
     fn names_descriptions_and_schemas_match_typescript_registration() {
         // The fixture is what the TypeScript registered: the description as
-        // written, the schema as the MCP SDK derives it from the zod shape.
+        // written, the schema as the TypeScript SDK derives it from the zod shape.
         let mut registry = ToolRegistry::default();
         register(&mut registry);
         let defs: Vec<Value> = registry

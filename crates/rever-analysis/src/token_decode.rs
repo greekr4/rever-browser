@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/token-decode.ts` — pure token detection/decoding.
+//! Pure token detection/decoding.
 //!
 //! The TypeScript reads the clock for the expiry note; here "now" is passed in.
 
@@ -198,7 +198,7 @@ mod tests {
     const EXP_PAYLOAD: &str = "eyJzdWIiOiJ1MSIsImV4cCI6MTcwMDAwMDAwMH0";
     const EXP_MS: u64 = 1_700_000_000_000;
 
-    // ── cases of src/main/mcp/pure-helpers.test.ts ──────────────────────────
+    // ── cases of pure-helpers.test.ts ──────────────────────────
 
     #[test]
     fn decodes_jwt_and_marks_expiry() {

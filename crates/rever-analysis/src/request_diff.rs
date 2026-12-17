@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/request-diff.ts` — pure request-comparison helpers.
+//! Pure request-comparison helpers.
 //!
 //! The records the TypeScript diffs are JavaScript objects; here they are
 //! `serde_json::Map`s kept in the order JavaScript would enumerate them, so
@@ -193,7 +193,7 @@ mod tests {
         }
     }
 
-    // ── cases of src/main/mcp/pure-helpers.test.ts ──────────────────────────
+    // ── cases of pure-helpers.test.ts ──────────────────────────
 
     #[test]
     fn parses_query_string_and_returns_empty_object_when_unparsable() {

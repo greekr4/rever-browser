@@ -1,5 +1,5 @@
-//! Port of `src/main/mcp/tools/wasm.ts` — list_wasm, wasm_decompile,
-//! wasm_info, grep_wasm and wasm_xref over the `.wasm` bodies already in the
+//! `list_wasm`, `wasm_decompile`,
+//! `wasm_info`, `grep_wasm` and `wasm_xref` over the `.wasm` bodies already in the
 //! traffic store.
 
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};

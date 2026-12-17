@@ -1,5 +1,4 @@
-//! The MCP adapter: serves the registered tools over streamable HTTP and
-//! publishes its endpoint. The transport-free half lives in `rever-control`.
+//! Serves the registered tools over a local Unix socket.
 
 pub mod server;
 

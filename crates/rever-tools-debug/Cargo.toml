@@ -3,7 +3,7 @@ name = "rever-tools-debug"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "MCP tools for the JavaScript debugger and request interception"
+description = "Tools for the JavaScript debugger and request interception"
 
 [dependencies]
 rever-tools-api = { path = "../rever-tools-api" }

@@ -3,7 +3,7 @@ name = "rever-tools-page"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "MCP tools acting on the page: dialogs, DOM edits, storage, service workers, injection, vision, overrides, downloads"
+description = "Tools acting on the page: dialogs, DOM edits, storage, service workers, injection, vision, overrides, downloads"
 
 [dependencies]
 rever-tools-api = { path = "../rever-tools-api" }

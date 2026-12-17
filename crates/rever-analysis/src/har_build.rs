@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/har-build.ts`.
+//! Port of `har-build.ts`.
 
 use rever_core::traffic::Headers;
 use serde::Serialize;
@@ -39,7 +39,7 @@ mod tests {
             .collect()
     }
 
-    // ── cases of src/main/mcp/pure-helpers.test.ts ──────────────────────────
+    // ── cases of pure-helpers.test.ts ──────────────────────────
 
     #[test]
     fn converts_record_to_name_value_pairs_and_handles_missing_headers() {

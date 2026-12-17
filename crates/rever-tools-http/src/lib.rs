@@ -21,7 +21,7 @@ pub use request_spec::{
 };
 pub use send::{SendOutcome, send, send_verified, send_verified_same_origin, sent_on_this_thread};
 
-/// Registers every tool of this crate, in the order `buildMcpServer` does.
+/// Registers the tools in catalog order.
 pub fn register(registry: &mut ToolRegistry) {
     raw_http::register(registry);
     grpc_call::register(registry);
@@ -30,7 +30,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(repeater::RepeaterSend);
 }
 
-/// The JSON Schema the MCP SDK derives from a zod shape.
+/// The JSON Schema the TypeScript SDK derives from a zod shape.
 pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
     let mut schema = json!({
         "$schema": "http://json-schema.org/draft-07/schema#",

@@ -5,7 +5,6 @@ release/
 *.log
 .DS_Store
 .openchrome/
-.playwright-mcp/
 .superset/
 .vscode/
 

@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/tool_profile.ts` — `tool_profile_set`: the agent
+//! `tool_profile_set`: the agent
 //! reads the in-app tool profile or switches it between browse and reverse.
 
 use rever_tool_profile::tool_profile::{
@@ -136,7 +136,7 @@ mod tests {
         let (_dir, state) = state();
         // The text the TypeScript SDK returned for the same arguments (zod 4).
         let expected = err(
-            "MCP error -32602: Input validation error: Invalid arguments for tool tool_profile_set: [\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"browse\",\n      \"reverse\",\n      \"probe\"\n    ],\n    \"path\": [\n      \"profile\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"browse\\\"|\\\"reverse\\\"|\\\"probe\\\"\"\n  }\n]",
+            "Input validation error: Invalid arguments for tool tool_profile_set: [\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"browse\",\n      \"reverse\",\n      \"probe\"\n    ],\n    \"path\": [\n      \"profile\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"browse\\\"|\\\"reverse\\\"|\\\"probe\\\"\"\n  }\n]",
         );
         for bad in [json!("Browse"), json!(null), json!(1), json!(["browse"])] {
             assert_eq!(
@@ -153,7 +153,7 @@ mod tests {
         assert_eq!(
             tool_profile_set(&state, &Value::Null),
             err(
-                "MCP error -32602: Input validation error: Invalid arguments for tool tool_profile_set: [\n  {\n    \"expected\": \"object\",\n    \"code\": \"invalid_type\",\n    \"path\": [],\n    \"message\": \"Invalid input: expected object, received undefined\"\n  }\n]"
+                "Input validation error: Invalid arguments for tool tool_profile_set: [\n  {\n    \"expected\": \"object\",\n    \"code\": \"invalid_type\",\n    \"path\": [],\n    \"message\": \"Invalid input: expected object, received undefined\"\n  }\n]"
             )
         );
         let result = tool_profile_set(&state, &json!("reverse"));

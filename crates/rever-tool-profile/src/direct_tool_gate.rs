@@ -8,7 +8,7 @@ pub fn direct_tool_refusal(name: &str) -> String {
     format!("refused {name}: not in the current tool profile or this session's prior calls.")
 }
 
-/// Names this completion may call. `dispatched` is only names already passed to `mcp.callTool`.
+/// Names this completion may call. `dispatched` is only names already passed to `ControlClient::call_tool`.
 pub fn begin_direct_turn(profile: ToolProfile, dispatched: &HashSet<String>) -> HashSet<String> {
     advertised_names(profile, dispatched.iter().map(String::as_str))
         .into_iter()
@@ -18,7 +18,7 @@ pub fn begin_direct_turn(profile: ToolProfile, dispatched: &HashSet<String>) -> 
 
 /// Refuse a name outside `allowed` without recording it: `Err` carries the
 /// refusal text to hand back as the tool result.
-/// A name that will be passed to `mcp.callTool` is added first, including when that call fails.
+/// A name that will be passed to `ControlClient::call_tool` is added first, including when that call fails.
 pub fn take_direct_tool(
     name: &str,
     allowed: &HashSet<String>,

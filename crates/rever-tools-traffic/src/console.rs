@@ -1,5 +1,5 @@
-//! Port of `src/main/mcp/tools/console.ts` — console_eval, console_logs,
-//! console_exceptions, console_clear and console_get_props.
+//! `console_eval`, `console_logs`,
+//! `console_exceptions`, `console_clear` and `console_get_props`.
 //!
 //! The TypeScript evaluates through CDP and keeps the returned remote objects
 //! in a handle table (`@hN` → objectId) for console_get_props. `Browser::evaluate`

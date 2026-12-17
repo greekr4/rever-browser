@@ -1,4 +1,4 @@
-//! The control socket end to end: a real server, a real client, no MCP.
+//! End-to-end control socket tests.
 
 #![cfg(unix)]
 

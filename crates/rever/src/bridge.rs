@@ -1,4 +1,4 @@
-//! How MCP tools reach the page: [`AppBrowser`] implements the tools' `Browser`
+//! How tools reach the page: [`AppBrowser`] implements the tools' `Browser`
 //! trait on any thread by queueing a [`Command`] for the main thread, where the
 //! engine lives, and waiting for the answer.
 
@@ -76,7 +76,7 @@ pub enum Command {
         String,
         Answer<BrowsingContextId>,
     ),
-    /// A command an MCP client's tool call sent: the agent's, not the app's own.
+    /// A command a control client's tool call sent: the agent's, not the app's own.
     ByAgent(Box<Command>),
 }
 
@@ -148,7 +148,7 @@ impl AppBrowser {
     }
 
     /// The raw channel pair, for callers that queue commands without an
-    /// AppBrowser target (the RendererBridge subscription in start_mcp).
+    /// AppBrowser target (the RendererBridge subscription in start_control).
     pub fn channels(&self) -> (UnboundedSender<Command>, UnboundedSender<()>) {
         (self.commands.clone(), self.wake.clone())
     }

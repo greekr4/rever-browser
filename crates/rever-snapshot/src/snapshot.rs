@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/snapshot.ts` — the page as an accessibility outline whose
+//! The page as an accessibility outline whose
 //! actionable lines carry short refs (`r1`, `r2`, …) the agent clicks and types by.
 //!
 //! The TypeScript read Chrome's accessibility tree, DOM snapshot and frame trees
@@ -500,7 +500,7 @@ impl<'a> Outline<'a> {
             && n.backend_dom_node_id.is_some();
 
         // StaticText is collapsed into its parent's name. Suppress entirely if it
-        // duplicates the parent name (Playwright MCP rule); otherwise emit as a
+        // duplicates the parent name (Playwright rule); otherwise emit as a
         // single quoted text line without a ref (text is not actionable).
         if role == "StaticText" && !claimable {
             if !at.ancestor_control && !name.is_empty() && name != at.parent_name {
