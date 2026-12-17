@@ -2,6 +2,7 @@
 
 pub mod agent_catalog;
 pub mod direct_tool_gate;
+pub mod external_access;
 pub mod macro_guard;
 pub mod openai_tool_cap;
 pub mod risky_tools;

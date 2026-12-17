@@ -38,6 +38,14 @@ Developer ID로 서명했지만 아직 공증(notarize)은 받지 않았습니�
 
 직접 빌드하고 싶으면 아래 빠른 시작을 보세요.
 
+## Claude Code나 Codex에서 쓰기
+
+```bash
+"/Applications/Rever Browser.app/Contents/MacOS/revb" install
+```
+
+`~/.local/bin/revb`를 앱의 CLI에 연결하고 `rever` 스킬을 `~/.claude/skills`에 씁니다. Codex가 있으면 `~/.codex/skills`에도 씁니다. revb가 쓰지 않은 스킬 폴더는 `rever.bak-<날짜>`로 남겨 둡니다. Rever 안에서 사이트에 로그인한 뒤 에이전트에게 Rever를 쓰라고 하세요. 외부 에이전트는 페이지와 수집한 요청을 읽을 수만 있고 클릭이나 재전송 같은 동작은 지금은 거절됩니다. `revb uninstall`은 `revb install`이 쓴 것만 지웁니다.
+
 ## 빠른 시작
 
 Claude Code나 셸을 쓸 수 있는 코딩 에이전트에 아래 내용을 붙여 넣으세요.

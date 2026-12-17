@@ -75,10 +75,11 @@ impl ControlClient {
         let mut reply: Value =
             serde_json::from_str(&reply).map_err(|_| "invalid control socket reply")?;
         if reply["ok"] != true {
-            return Err(reply["error"]
-                .as_str()
-                .unwrap_or("the tool call failed")
-                .to_owned());
+            let error = reply["error"].as_str().unwrap_or("the tool call failed");
+            return Err(match reply["code"].as_str() {
+                Some(code) => format!("{error} (error code: {code})"),
+                None => error.to_owned(),
+            });
         }
         Ok(reply["result"].take())
     }

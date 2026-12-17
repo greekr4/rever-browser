@@ -236,10 +236,11 @@ fn start_control(
     let server = rever_control_server::start(registry, context)
         .inspect_err(|error| eprintln!("[control] {error}"))
         .ok();
+    crate::agent::set_agent_key(server.as_ref().map(|server| server.agent_key.as_str()));
     // A workflow's AI step runs one of the chat's agents, with the app's tools.
     let endpoint = server
         .as_ref()
-        .map(|server| (server.url.clone(), server.token.clone()));
+        .map(|server| (server.url.clone(), server.agent_key.clone()));
     let profile = server.as_ref().map(|server| server.tool_profile().clone());
     context_for_app
         .state::<rever_tools_automation::workflow_executor::AiAgentsSlot>()
@@ -5286,6 +5287,29 @@ mod tests {
     };
 
     const LONG: Duration = Duration::from_secs(3600);
+
+    /// Fails when a tool is added without saying whether an external agent may
+    /// run it. Add the name to READ_TOOLS or WRITE_TOOLS in
+    /// rever-tool-profile/src/external_access.rs.
+    #[test]
+    fn every_registered_tool_has_an_external_access_class() {
+        use rever_tool_profile::external_access::{READ_TOOLS, WRITE_TOOLS, is_classified};
+        let mut names: Vec<String> = tool_registry()
+            .defs()
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        // The control server adds these two itself.
+        names.extend(["tool_result_more".to_owned(), "tool_profile_set".to_owned()]);
+        let missing: Vec<&String> = names.iter().filter(|name| !is_classified(name)).collect();
+        assert!(missing.is_empty(), "no read or write class: {missing:?}");
+        let stale: Vec<&&str> = READ_TOOLS
+            .iter()
+            .chain(WRITE_TOOLS)
+            .filter(|name| !names.iter().any(|known| known == *name))
+            .collect();
+        assert!(stale.is_empty(), "classified but not registered: {stale:?}");
+    }
 
     #[gpui::test]
     fn mixed_feed_scrolls_to_first_row_and_follows_new_picture_after_resize_and_filter(

@@ -20,6 +20,7 @@ use rever_agent::claude_cli_protocol::{
     usage_of, user_message,
 };
 use rever_chat_core::acp_permission::RequestPermissionResponse;
+use rever_control::socket::AGENT_KEY_ENV;
 use rever_tool_profile::risky_tools::is_risky_tool_request;
 use rever_tool_profile::risky_tools::{
     is_own_cli, own_cli_calls, own_cli_parts, part_revb_command,
@@ -323,11 +324,28 @@ pub(crate) fn remove_legacy_revb_shim(data_dir: &Path) {
     }
 }
 
+/// The control server's agent key. Only the app's own workers get it; any
+/// other revb has the endpoint file's read-only token.
+static AGENT_KEY: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn set_agent_key(key: Option<&str>) {
+    *AGENT_KEY.lock().unwrap_or_else(PoisonError::into_inner) = key.map(str::to_owned);
+}
+
 /// The bundled and development binaries both live beside the app executable.
 /// The app's own workers never start the app: after the user quits it, a
 /// worker's next revb call must fail instead of reopening it.
 pub(crate) fn prepend_revb_path(cmd: &mut Command) {
     cmd.env("REVER_NO_LAUNCH", "1");
+    match AGENT_KEY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_deref()
+    {
+        Some(key) => cmd.env(AGENT_KEY_ENV, key),
+        // A key inherited from the app's own environment would be stale.
+        None => cmd.env_remove(AGENT_KEY_ENV),
+    };
     let dir = std::env::var_os("REVER_REVB_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok()?.parent().map(Path::to_owned));
@@ -751,6 +769,23 @@ mod tests {
         prepend_revb_path(&mut cmd);
         let flag = cmd.get_envs().find(|(key, _)| *key == "REVER_NO_LAUNCH");
         assert_eq!(flag, Some(("REVER_NO_LAUNCH".as_ref(), Some("1".as_ref()))));
+    }
+
+    #[test]
+    fn agent_workers_get_the_agent_key_and_nothing_stale() {
+        let key_env = |cmd: &Command| {
+            cmd.get_envs()
+                .find(|(key, _)| *key == AGENT_KEY_ENV)
+                .map(|(_, value)| value.map(ToOwned::to_owned))
+        };
+        set_agent_key(Some("k"));
+        let mut cmd = Command::new("agent");
+        prepend_revb_path(&mut cmd);
+        assert_eq!(key_env(&cmd), Some(Some("k".into())));
+        set_agent_key(None);
+        let mut cmd = Command::new("agent");
+        prepend_revb_path(&mut cmd);
+        assert_eq!(key_env(&cmd), Some(None), "removed, not inherited");
     }
 
     #[test]

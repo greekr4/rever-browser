@@ -134,7 +134,7 @@ impl Browser {
             let control = self
                 .control
                 .as_ref()
-                .map(|control| (control.url.as_str(), control.token.as_str()));
+                .map(|control| (control.url.as_str(), control.agent_key.as_str()));
             let model = self.chat_model.as_ref().map(|(id, _)| id.as_str());
             let profile = self
                 .control

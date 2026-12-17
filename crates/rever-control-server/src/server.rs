@@ -9,6 +9,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_scope::scope::scope_off_warning;
+use rever_tool_profile::external_access::{
+    APPROVAL_REQUIRED, APPROVAL_REQUIRED_MESSAGE, external_may_call,
+};
 use rever_tools_api::tool::{Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{Content, ToolResult, err};
 use serde::Serialize;
@@ -16,6 +19,7 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 
 use rever_control::paging::ToolResultMore;
+use rever_control::socket::Access;
 use rever_control::tool_profile::ToolProfileSet;
 use rever_control::tool_profile_state::ToolProfileState;
 use rever_control::write_private_file;
@@ -324,7 +328,7 @@ fn panic_message(failure: tokio::task::JoinError) -> String {
 
 /// Hands one socket call to the `Shared` dispatch.
 fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
-    Arc::new(move |call: rever_control::socket::Call| {
+    Arc::new(move |call: rever_control::socket::Call, access: Access| {
         let name = call.tool;
         let args = call.args;
         // Not a tool: the CLI's catalog, so `revb list` and `revb describe`
@@ -348,6 +352,14 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
         let Some(tool) = shared.find(&name) else {
             return rever_control::socket::Reply::error(format!("tool not found: {name}"));
         };
+        // Here and not in the CLI, so `revb call`, `revb run` steps and raw
+        // socket clients all meet the same rule.
+        if access == Access::ReadOnly && !external_may_call(&name, &args) {
+            return rever_control::socket::Reply::refused(
+                APPROVAL_REQUIRED,
+                APPROVAL_REQUIRED_MESSAGE,
+            );
+        }
         let runtime = shared.runtime.clone();
         let inner = shared.clone();
         // A socket thread is not a runtime thread, so blocking here is safe.
@@ -382,7 +394,10 @@ impl Default for ServerOptions {
 pub struct ToolServer {
     /// The socket's path. Named `url` because the app passes it around as one.
     pub url: String,
+    /// Published in `control-endpoint.json`: read tools only.
     pub token: String,
+    /// Every tool. Never written to disk; the app hands it to its own workers.
+    pub agent_key: String,
     endpoint_file: PathBuf,
     profile: Arc<ToolProfileState>,
     /// Kept alive, not read: dropping it stops the accept loop.
@@ -420,6 +435,7 @@ pub fn start_with(
     options: ServerOptions,
 ) -> Result<ToolServer, String> {
     let token = random_token()?;
+    let agent_key = random_token()?;
     let profile = ToolProfileState::of(&context);
     let endpoint_file = endpoint_file_path(&context.data_dir);
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -439,8 +455,9 @@ pub fn start_with(
 
     let socket_path = context.data_dir.join("control.sock");
     let version = shared.version.clone();
-    let control = rever_control::socket::serve(&socket_path, &token, socket_handler(shared))
-        .map_err(|e| format!("failed to open the control socket: {e}"))?;
+    let control =
+        rever_control::socket::serve(&socket_path, &token, &agent_key, socket_handler(shared))
+            .map_err(|e| format!("failed to open the control socket: {e}"))?;
 
     let url = socket_path.to_string_lossy().into_owned();
     eprintln!("[control] listening on {url}");
@@ -449,6 +466,7 @@ pub fn start_with(
     Ok(ToolServer {
         url,
         token,
+        agent_key,
         endpoint_file,
         profile,
         control,

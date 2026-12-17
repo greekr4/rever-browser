@@ -2,11 +2,12 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use rever_control::socket::{self, Reply};
+use rever_control::socket::{self, Access, Reply};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const SECRET: &str = "test-control-secret";
+const AGENT_KEY: &str = "test-agent-key";
 
 fn run(dir: &TempDir, args: &[&str], input: &str, success: bool) -> (String, String) {
     run_env(dir, args, input, success, &[("REVER_NO_LAUNCH", "1")])
@@ -20,6 +21,18 @@ fn run_env(
     success: bool,
     env: &[(&str, &str)],
 ) -> (String, String) {
+    let (code, out, err) = run_code(dir, args, input, env);
+    assert_eq!(code == 0, success, "{args:?}: {out} {err}");
+    (out, err)
+}
+
+/// Exit status, stdout and stderr; no secret may show in either stream.
+fn run_code(
+    dir: &TempDir,
+    args: &[&str],
+    input: &str,
+    env: &[(&str, &str)],
+) -> (i32, String, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_revb"))
         .env("HOME", dir.path())
         .env("REVER_USER_DATA_DIR", dir.path())
@@ -27,6 +40,7 @@ fn run_env(
         .env("REVER_APP", dir.path().join("Missing Rever.app"))
         .env_remove("REVER_NO_LAUNCH")
         .env_remove("REVER_LAUNCH_TIMEOUT")
+        .env_remove("REVER_AGENT_KEY")
         .envs(env.iter().copied())
         .args(args)
         .stdin(Stdio::piped())
@@ -43,9 +57,10 @@ fn run_env(
     let output = child.wait_with_output().unwrap();
     let out = String::from_utf8(output.stdout).unwrap();
     let err = String::from_utf8(output.stderr).unwrap();
-    assert!(!out.contains(SECRET) && !err.contains(SECRET));
-    assert_eq!(output.status.success(), success, "{args:?}: {out} {err}");
-    (out, err)
+    for secret in [SECRET, AGENT_KEY] {
+        assert!(!out.contains(secret) && !err.contains(secret));
+    }
+    (output.status.code().unwrap_or(-1), out, err)
 }
 
 fn fixture() -> (TempDir, socket::ControlServer) {
@@ -57,9 +72,15 @@ fn fixture() -> (TempDir, socket::ControlServer) {
         endpoint.to_string(),
     )
     .unwrap();
-    let server = socket::serve(&path, SECRET, Arc::new(|call| {
+    let server = socket::serve(&path, SECRET, AGENT_KEY, Arc::new(|call, access| {
         let args = call.args;
         let text = match call.tool.as_str() {
+            // Stands in for the server's rule: a write needs the agent key.
+            "browser_click" if access == Access::ReadOnly => return Reply::refused(
+                "approval_required",
+                "This action needs approval in Rever. External agents are read-only for now.",
+            ),
+            "browser_click" => "clicked".into(),
             "__catalog" => return Reply::result(json!({"version": env!("CARGO_PKG_VERSION"), "tools":[
                 {"name":"echo", "description":"Echo arguments. More.", "inputSchema":{"properties":{"tab":{"type":"integer"}}}}
             ]})),
@@ -281,4 +302,198 @@ fn malformed_endpoint_and_version_diagnostics_do_not_echo_secrets() {
     ep["pid"] = json!(SECRET);
     std::fs::write(&file, ep.to_string()).unwrap();
     assert!(run(&dir, &["endpoint"], "", false).1.contains("invalid"));
+}
+
+#[test]
+fn a_refused_write_exits_with_status_3() {
+    let (dir, _server) = fixture();
+    let (code, out, err) = run_code(
+        &dir,
+        &["call", "browser_click", r#"{"ref":"e1"}"#],
+        "",
+        &[("REVER_NO_LAUNCH", "1")],
+    );
+    assert_eq!(code, 3, "{out} {err}");
+    assert!(err.contains("This action needs approval in Rever. External agents are read-only for now. (error code: approval_required)"), "{err}");
+}
+
+#[test]
+fn a_refused_write_inside_a_step_file_stops_the_run_with_status_3() {
+    let (dir, _server) = fixture();
+    let steps = json!([
+        {"tool":"number"},
+        {"tool":"browser_click","args":{"ref":"e1"}},
+        {"tool":"echo"}
+    ]);
+    let (code, out, err) = run_code(
+        &dir,
+        &["run", "-"],
+        &steps.to_string(),
+        &[("REVER_NO_LAUNCH", "1")],
+    );
+    assert_eq!(code, 3, "{out} {err}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), json!([3]));
+    assert!(
+        err.contains("step 2 (browser_click): This action needs approval"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_agent_key_from_the_app_runs_writes() {
+    let (dir, _server) = fixture();
+    let env = [("REVER_NO_LAUNCH", "1"), ("REVER_AGENT_KEY", AGENT_KEY)];
+    let (code, out, err) = run_code(&dir, &["call", "browser_click"], "", &env);
+    assert_eq!((code, out.as_str()), (0, "clicked\n"), "{err}");
+    let steps = json!([{"tool":"browser_click"}]).to_string();
+    let (code, out, _) = run_code(&dir, &["run", "-"], &steps, &env);
+    assert_eq!(
+        (code, serde_json::from_str::<Value>(&out).unwrap()),
+        (0, json!(["clicked"]))
+    );
+}
+
+/// A copy of this revb inside a fake app bundle, as `revb install` expects.
+fn bundled_revb(root: &std::path::Path) -> std::path::PathBuf {
+    let exe = root.join("Rever Test.app/Contents/MacOS/revb");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_revb"), &exe).unwrap();
+    exe.canonicalize().unwrap()
+}
+
+/// Runs `exe` with a temporary HOME and a PATH without ~/.local/bin.
+fn setup_run(
+    exe: &std::path::Path,
+    home: &std::path::Path,
+    args: &[&str],
+) -> (i32, String, String) {
+    let output = Command::new(exe)
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("REVER_USER_DATA_DIR", home.join("data"))
+        .env("REVER_APP", home.join("Missing Rever.app"))
+        .env_remove("REVER_NO_LAUNCH")
+        .env_remove("REVER_AGENT_KEY")
+        .args(args)
+        .output()
+        .unwrap();
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    (
+        output.status.code().unwrap_or(-1),
+        text(output.stdout),
+        text(output.stderr),
+    )
+}
+
+#[test]
+fn install_links_revb_writes_skills_and_keeps_an_old_skill_as_a_backup() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let exe = bundled_revb(root.path());
+    let home = root.path().join("home");
+    let old = home.join(".claude/skills/rever");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("SKILL.md"), "old MCP skill").unwrap();
+    std::fs::write(old.join("helper.py"), "print(1)").unwrap();
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+
+    let (code, out, err) = setup_run(&exe, &home, &["install", "--dry-run"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(
+        out.contains("would link") && out.contains("would move"),
+        "{out}"
+    );
+    assert!(
+        !home.join(".local/bin/revb").exists(),
+        "a dry run changes nothing"
+    );
+    assert_eq!(
+        std::fs::read_to_string(old.join("SKILL.md")).unwrap(),
+        "old MCP skill"
+    );
+
+    let (code, out, err) = setup_run(&exe, &home, &["install"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert_eq!(
+        std::fs::read_link(home.join(".local/bin/revb")).unwrap(),
+        exe
+    );
+    assert!(
+        out.contains("export PATH=\"$HOME/.local/bin:$PATH\""),
+        "{out}"
+    );
+    assert!(
+        !home.join("data").exists(),
+        "install never starts or looks for the app"
+    );
+    let backups: Vec<_> = std::fs::read_dir(home.join(".claude/skills"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("rever.bak-"))
+        .collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    let backup = home.join(".claude/skills").join(&backups[0]);
+    assert_eq!(
+        std::fs::read_to_string(backup.join("helper.py")).unwrap(),
+        "print(1)"
+    );
+    for skill in [
+        old.join("SKILL.md"),
+        home.join(".codex/skills/rever/SKILL.md"),
+    ] {
+        let text = std::fs::read_to_string(&skill).unwrap();
+        assert!(
+            text.contains("written by revb install") && text.contains("revb skill"),
+            "{text}"
+        );
+    }
+    assert!(!old.join("helper.py").exists());
+
+    // Running it again keeps our own skill in place and makes no second backup.
+    assert_eq!(setup_run(&exe, &home, &["install"]).0, 0);
+    let count = std::fs::read_dir(home.join(".claude/skills"))
+        .unwrap()
+        .count();
+    assert_eq!(count, 2, "rever and one backup");
+
+    let (code, out, err) = setup_run(&exe, &home, &["uninstall"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(home.join(".local/bin/revb").symlink_metadata().is_err());
+    assert!(!old.exists() && !home.join(".codex/skills/rever").exists());
+    assert!(
+        backup.join("helper.py").exists(),
+        "uninstall leaves the backup alone"
+    );
+    assert!(home.join(".codex").is_dir());
+}
+
+#[test]
+fn install_stops_before_a_revb_it_did_not_write() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let exe = bundled_revb(root.path());
+    let home = root.path().join("home");
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    std::fs::write(home.join(".local/bin/revb"), "#!/bin/sh\n").unwrap();
+    let (code, out, err) = setup_run(&exe, &home, &["install"]);
+    assert_eq!(code, 1, "{out} {err}");
+    assert!(err.contains("not a link revb made"), "{err}");
+    assert!(!home.join(".claude").exists(), "nothing else was written");
+    assert_eq!(
+        std::fs::read_to_string(home.join(".local/bin/revb")).unwrap(),
+        "#!/bin/sh\n"
+    );
+    let (code, out, _) = setup_run(&exe, &home, &["uninstall"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("kept") && home.join(".local/bin/revb").exists(),
+        "{out}"
+    );
+}
+
+#[test]
+fn install_refuses_a_revb_outside_an_app_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, out, err) = run_code(&dir, &["install"], "", &[]);
+    assert_eq!(code, 1, "{out} {err}");
+    assert!(err.contains("Rever Browser.app"), "{err}");
+    assert!(!dir.path().join(".local").exists());
 }

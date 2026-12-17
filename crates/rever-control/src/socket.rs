@@ -8,7 +8,12 @@
 //! → {"token":"…","tool":"list_requests","args":{}}
 //! ← {"ok":true,"result":{…}}
 //! ← {"ok":false,"error":"…"}
+//! ← {"ok":false,"error":"…","code":"approval_required"}
 //! ```
+//!
+//! Two secrets open it. The token in `control-endpoint.json` gives
+//! [`Access::ReadOnly`]; the agent key the app hands only to its own workers
+//! gives [`Access::Full`]. The handler decides what each may run.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -48,10 +53,24 @@ impl Call {
     }
 }
 
+/// The environment variable the app sets on its own workers to the agent key.
+pub const AGENT_KEY_ENV: &str = "REVER_AGENT_KEY";
+
+/// Which secret the caller presented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// The app's own workers: every tool.
+    Full,
+    /// Anyone with the endpoint file's token: read tools only.
+    ReadOnly,
+}
+
 /// What the transport hands back: a tool result, or the reason there is none.
 pub struct Reply {
     pub ok: bool,
     pub payload: Value,
+    /// A stable code for an error a client should tell apart.
+    pub code: Option<&'static str>,
 }
 
 impl Reply {
@@ -59,6 +78,7 @@ impl Reply {
         Self {
             ok: true,
             payload: value,
+            code: None,
         }
     }
 
@@ -67,21 +87,30 @@ impl Reply {
         Self {
             ok: false,
             payload: Value::String(message),
+            code: None,
+        }
+    }
+
+    /// An error with a stable `code` beside its text.
+    pub fn refused(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code: Some(code),
+            ..Self::error(message)
         }
     }
 
     fn to_line(&self) -> String {
-        let envelope = if self.ok {
-            json!({ "ok": true, "result": self.payload })
-        } else {
-            json!({ "ok": false, "error": self.payload })
+        let envelope = match (self.ok, self.code) {
+            (true, _) => json!({ "ok": true, "result": self.payload }),
+            (false, None) => json!({ "ok": false, "error": self.payload }),
+            (false, Some(code)) => json!({ "ok": false, "error": self.payload, "code": code }),
         };
         format!("{envelope}\n")
     }
 }
 
 /// Runs one call. The adapter crate owns dispatch; this module owns the wire.
-pub type Handler = Arc<dyn Fn(Call) -> Reply + Send + Sync>;
+pub type Handler = Arc<dyn Fn(Call, Access) -> Reply + Send + Sync>;
 
 /// A listening socket. Dropping it stops the accept loop and removes the file.
 pub struct ControlServer {
@@ -121,8 +150,17 @@ impl Drop for ControlServer {
 /// Binds `path` and answers calls in the background.
 ///
 /// The file is created with mode 0600, so only the user can connect at all;
-/// the token catches a client that somehow got past the file.
-pub fn serve(path: &Path, token: &str, handler: Handler) -> Result<ControlServer, String> {
+/// the token catches a client that somehow got past the file. `agent_key` is
+/// never written anywhere; a caller that presents it gets [`Access::Full`].
+pub fn serve(
+    path: &Path,
+    token: &str,
+    agent_key: &str,
+    handler: Handler,
+) -> Result<ControlServer, String> {
+    if token.is_empty() || agent_key.is_empty() || token == agent_key {
+        return Err("the control token and agent key must differ and not be empty".to_owned());
+    }
     // A live listener means another instance already serves this path. Taking
     // the file over would leave that instance running but unreachable.
     if UnixStream::connect(path).is_ok() {
@@ -146,7 +184,10 @@ pub fn serve(path: &Path, token: &str, handler: Handler) -> Result<ControlServer
         .map_err(|e| format!("failed to lock down {path:?}: {e}"))?;
 
     let stop = Arc::new(AtomicBool::new(false));
-    let token = token.to_owned();
+    let keys = Arc::new(Keys {
+        token: token.to_owned(),
+        agent_key: agent_key.to_owned(),
+    });
     let owned_path = path.to_path_buf();
     let thread_stop = stop.clone();
     let thread = std::thread::Builder::new()
@@ -161,13 +202,13 @@ pub fn serve(path: &Path, token: &str, handler: Handler) -> Result<ControlServer
                         if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
-                        let token = token.clone();
+                        let keys = keys.clone();
                         let handler = handler.clone();
                         // One thread per client: a scan's workers may all be
                         // talking at once, and each call blocks on the page.
                         let _ = std::thread::Builder::new()
                             .name("rever-control-client".to_owned())
-                            .spawn(move || serve_client(stream, &token, &handler));
+                            .spawn(move || serve_client(stream, &keys, &handler));
                     }
                     // Nobody is waiting: sleep a tick and look at the flag.
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -187,14 +228,19 @@ pub fn serve(path: &Path, token: &str, handler: Handler) -> Result<ControlServer
     })
 }
 
-fn serve_client(stream: UnixStream, token: &str, handler: &Handler) {
+struct Keys {
+    token: String,
+    agent_key: String,
+}
+
+fn serve_client(stream: UnixStream, keys: &Keys, handler: &Handler) {
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
     let mut writer = stream;
     for line in BufReader::new(read_half).lines() {
         let reply = match line {
-            Ok(line) if !line.trim().is_empty() => answer(&line, token, handler),
+            Ok(line) if !line.trim().is_empty() => answer(&line, keys, handler),
             Ok(_) => continue,
             Err(_) => break,
         };
@@ -205,15 +251,17 @@ fn serve_client(stream: UnixStream, token: &str, handler: &Handler) {
     }
 }
 
-fn answer(line: &str, token: &str, handler: &Handler) -> Reply {
+fn answer(line: &str, keys: &Keys, handler: &Handler) -> Reply {
     let Ok(request) = serde_json::from_str::<Value>(line) else {
         return Reply::error("request is not JSON");
     };
-    if request["token"].as_str() != Some(token) {
-        return Reply::error("bad token");
-    }
+    let access = match request["token"].as_str() {
+        Some(presented) if presented == keys.agent_key => Access::Full,
+        Some(presented) if presented == keys.token => Access::ReadOnly,
+        _ => return Reply::error("bad token"),
+    };
     match Call::parse(&request) {
-        Ok(call) => (handler)(call),
+        Ok(call) => (handler)(call, access),
         Err(message) => Reply::error(message),
     }
 }
@@ -224,7 +272,11 @@ mod tests {
     use std::io::BufWriter;
 
     fn echo_handler() -> Handler {
-        Arc::new(|call: Call| Reply::result(json!({ "tool": call.tool, "args": call.args })))
+        Arc::new(|call: Call, access: Access| {
+            Reply::result(
+                json!({ "tool": call.tool, "args": call.args, "full": access == Access::Full }),
+            )
+        })
     }
 
     fn temp_socket(label: &str) -> PathBuf {
@@ -252,7 +304,7 @@ mod tests {
     #[test]
     fn takes_tool_call_and_returns_result() {
         let path = temp_socket("call");
-        let server = serve(&path, "t0ken", echo_handler()).unwrap();
+        let server = serve(&path, "t0ken", "k3y", echo_handler()).unwrap();
         let reply = send(
             &path,
             r#"{"token":"t0ken","tool":"list_requests","args":{"limit":2}}"#,
@@ -260,6 +312,40 @@ mod tests {
         assert_eq!(reply["ok"], true);
         assert_eq!(reply["result"]["tool"], "list_requests");
         assert_eq!(reply["result"]["args"]["limit"], 2);
+        assert_eq!(
+            reply["result"]["full"], false,
+            "the endpoint token is read-only"
+        );
+        server.close();
+    }
+
+    #[test]
+    fn agent_key_gives_full_access() {
+        let path = temp_socket("agent");
+        let server = serve(&path, "t0ken", "k3y", echo_handler()).unwrap();
+        let reply = send(&path, r#"{"token":"k3y","tool":"browser_click"}"#);
+        assert_eq!(reply["result"]["full"], true);
+        server.close();
+    }
+
+    #[test]
+    fn refuses_an_empty_or_shared_secret() {
+        let path = temp_socket("same");
+        assert!(serve(&path, "t0ken", "t0ken", echo_handler()).is_err());
+        assert!(serve(&path, "t0ken", "", echo_handler()).is_err());
+    }
+
+    #[test]
+    fn refusal_carries_its_code() {
+        let path = temp_socket("code");
+        let handler: Handler =
+            Arc::new(|_: Call, _: Access| Reply::refused("approval_required", "needs approval"));
+        let server = serve(&path, "t0ken", "k3y", handler).unwrap();
+        let reply = send(&path, r#"{"token":"t0ken","tool":"browser_click"}"#);
+        assert_eq!(
+            reply,
+            json!({ "ok": false, "error": "needs approval", "code": "approval_required" })
+        );
         server.close();
     }
 
@@ -270,8 +356,8 @@ mod tests {
         let path = temp_socket("big");
         let big = "x".repeat(256 * 1024);
         let handler: Handler =
-            Arc::new(move |_: Call| Reply::result(json!({ "text": big.clone() })));
-        let server = serve(&path, "t0ken", handler).unwrap();
+            Arc::new(move |_: Call, _: Access| Reply::result(json!({ "text": big.clone() })));
+        let server = serve(&path, "t0ken", "k3y", handler).unwrap();
         let reply = send(&path, r#"{"token":"t0ken","tool":"big"}"#);
         assert_eq!(reply["result"]["text"].as_str().unwrap().len(), 256 * 1024);
         server.close();
@@ -280,8 +366,8 @@ mod tests {
     #[test]
     fn does_not_take_socket_from_other_live_server() {
         let path = temp_socket("busy");
-        let first = serve(&path, "t0ken", echo_handler()).unwrap();
-        let second = serve(&path, "t0ken", echo_handler());
+        let first = serve(&path, "t0ken", "k3y", echo_handler()).unwrap();
+        let second = serve(&path, "t0ken", "k3y", echo_handler());
         assert!(second.is_err(), "두 번째 서버가 같은 소켓을 잡으면 안 된다");
         // 빼앗기지 않았으니 첫 번째는 그대로 답한다.
         let reply = send(&path, r#"{"token":"t0ken","tool":"list_requests"}"#);
@@ -295,7 +381,7 @@ mod tests {
         // A crashed run leaves the file behind with nothing listening on it.
         drop(UnixListener::bind(&path).unwrap());
         assert!(path.exists());
-        let server = serve(&path, "t0ken", echo_handler()).unwrap();
+        let server = serve(&path, "t0ken", "k3y", echo_handler()).unwrap();
         let reply = send(&path, r#"{"token":"t0ken","tool":"list_requests"}"#);
         assert_eq!(reply["ok"], true);
         server.close();
@@ -304,7 +390,7 @@ mod tests {
     #[test]
     fn rejects_wrong_token() {
         let path = temp_socket("token");
-        let server = serve(&path, "t0ken", echo_handler()).unwrap();
+        let server = serve(&path, "t0ken", "k3y", echo_handler()).unwrap();
         let reply = send(&path, r#"{"token":"wrong","tool":"list_requests"}"#);
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["error"], "bad token");
@@ -314,7 +400,7 @@ mod tests {
     #[test]
     fn socket_file_opens_for_owner_only() {
         let path = temp_socket("mode");
-        let server = serve(&path, "t0ken", echo_handler()).unwrap();
+        let server = serve(&path, "t0ken", "k3y", echo_handler()).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         server.close();
@@ -323,7 +409,7 @@ mod tests {
     #[test]
     fn close_removes_socket_file() {
         let path = temp_socket("close");
-        let server = serve(&path, "t0ken", echo_handler()).unwrap();
+        let server = serve(&path, "t0ken", "k3y", echo_handler()).unwrap();
         assert!(path.exists());
         server.close();
         assert!(!path.exists());

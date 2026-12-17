@@ -1,11 +1,7 @@
 ---
 name: rever
-description: Use Rever Browser through revb to inspect a page, drive a tab, or read captured requests in the user's running browser.
+description: Use Rever Browser, the user's logged-in browser, through the revb CLI. Use when the user says "use Rever", wants something read from a site they are signed in to in Rever, or wants to reverse a site's API (captured requests, endpoints, auth headers).
 ---
 
-Run `revb skill` first. Read through `<!-- END revb skill -->` and follow that
-version's guide. If revb is absent from PATH, use the executable next to
-`rever` in `Rever Browser.app/Contents/MacOS/` or the local Cargo build.
-
-Ask the user to open Rever and handle sign-in themselves. Confirm the intended
-tab and obtain permission before making changes on their behalf.
+Run `revb skill` first and follow the guide it prints. It matches the installed
+Rever version. If `revb` is not on PATH, run `~/.local/bin/revb skill`.
