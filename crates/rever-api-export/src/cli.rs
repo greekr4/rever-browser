@@ -22,6 +22,9 @@ const USAGE: &str = "usage:
   rever api list <api.json> [command]
     List the commands of an API bundle with their flags, or one command.";
 
+/// What an old `rever mcp ...` registration gets instead of a browser window.
+const MCP_REMOVED: &str = "rever: MCP was removed. Use revb for the app, or rever api list and rever api call for a bundle.";
+
 /// What `rever` was asked to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -49,6 +52,7 @@ impl Command {
     /// are outside the API CLI. `Err` is the usage to print.
     pub fn parse(words: &[&str]) -> Result<Option<Self>, String> {
         match words {
+            ["mcp", ..] => Err(MCP_REMOVED.to_owned()),
             ["api", "call", rest @ ..] => call_command(rest).map(Some),
             ["api", "export", rest @ ..] => export_command(rest).map(Some),
             ["api", "list", bundle] => Ok(Some(Self::List {
@@ -412,6 +416,13 @@ mod tests {
         #[case::list_with_more(&["api", "list", "a.json", "b", "c"][..])]
         fn a_wrong_subcommand_is_a_usage_error(#[case] words: &[&str]) {
             assert_eq!(Command::parse(words).expect_err("the usage"), USAGE);
+        }
+
+        #[rstest]
+        #[case::serve(&["mcp", "serve", "api.json"][..])]
+        #[case::alone(&["mcp"][..])]
+        fn an_old_mcp_registration_is_refused(#[case] words: &[&str]) {
+            assert_eq!(Command::parse(words).expect_err("refused"), MCP_REMOVED);
         }
     }
 

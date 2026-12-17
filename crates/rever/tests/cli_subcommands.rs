@@ -144,3 +144,13 @@ fn api_without_a_command_prints_the_usage_and_exits_two() {
         ran.stderr
     );
 }
+
+#[test]
+fn an_old_mcp_serve_registration_exits_two_without_a_window() {
+    let bundle = Bundle::write();
+    let mut command = rever(&["mcp", "serve"]);
+    command.arg(&bundle.0);
+    let ran = run(command);
+    assert_eq!(ran.code, Some(2));
+    assert!(ran.stderr.contains("MCP was removed"), "{:?}", ran.stderr);
+}

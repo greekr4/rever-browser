@@ -304,11 +304,11 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "No API calls yet. Browse a site and its API is collected here.",
         "No API calls yet. Browse a site and its API is collected here.",
     ),
-    ("client.export", "Export CLI", "CLI 내보내기"),
+    ("client.export", "Export CLI", "Export CLI"),
     (
         "client.exported",
         "Exported {n} endpoint(s). Copied the API list command to the clipboard.",
-        "엔드포인트 {n}개를 내보냈습니다. API 목록 명령을 클립보드에 복사했습니다.",
+        "Exported {n} endpoint(s). Copied the API list command to the clipboard.",
     ),
     ("client.in.body", "body", "body"),
     ("client.in.path", "path", "path"),
