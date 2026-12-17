@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/codegen.ts` — turns a captured request into runnable
+//! Turns a captured request into runnable
 //! python / curl / typescript, with credentials masked by default.
 
 use std::sync::LazyLock;

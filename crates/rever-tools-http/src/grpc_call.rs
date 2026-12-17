@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/grpc_call.ts` — call a gRPC method directly over
+//! Call a gRPC method directly over
 //! HTTP/2 to reach a backend gRPC service the HTTP front talks to internally.
 //!
 //! This is a protocol client: the protobuf wire encoding and gRPC framing are the

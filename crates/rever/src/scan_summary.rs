@@ -1507,16 +1507,12 @@ mod tests {
         assert_eq!(named.len(), 1);
         assert_eq!(named["/api/cart"].purpose, "Reads the cart.");
         let bundle = rever_api_export::bundle::ApiBundle::from_site(&shelf, &named);
-        let tools = bundle.tools();
-        let cart = tools
+        let cart = bundle
+            .endpoints
             .iter()
-            .find(|t| t.name.contains("cart"))
+            .find(|ep| ep.command.name.contains("cart"))
             .expect("cart");
-        assert!(
-            cart.description.starts_with("Reads the cart."),
-            "{}",
-            cart.description
-        );
+        assert_eq!(cart.summary.as_ref().unwrap().purpose, "Reads the cart.");
     }
 
     /// A fake agent session that hands out scripted events, one batch per drain.

@@ -3,7 +3,7 @@ name = "rever-tools-inspect"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "MCP tools that decode and inspect: protobuf, tokens, GraphQL, auth, anti-bot, security headers, crypto"
+description = "Tools that decode and inspect: protobuf, tokens, GraphQL, auth, anti-bot, security headers, crypto"
 
 [dependencies]
 rever-tools-api = { path = "../rever-tools-api" }

@@ -93,12 +93,12 @@ fn grok_key() -> Option<String> {
 }
 
 /// Start a session with `agent`. `model` is the picker's choice, `None` for the
-/// agent's own default; `mcp` is the app's MCP server as (url, Authorization header).
+/// agent's own default; `control` is the app's control server as (url, token).
 pub fn spawn_agent(
     agent: AcpAgentId,
     model: Option<&str>,
     cwd: &Path,
-    mcp: Option<(&str, &str)>,
+    control: Option<(&str, &str)>,
     profile: Option<Arc<ToolProfileState>>,
     wake: impl Fn() + Send + Sync + 'static,
 ) -> Result<Box<dyn ChatAgent>, String> {
@@ -106,7 +106,7 @@ pub fn spawn_agent(
         AcpAgentId::ClaudeCode => {
             // `default` is the picker's name for "whatever the CLI is set to".
             let model = model.filter(|model| *model != "default");
-            return Ok(Box::new(AgentSession::spawn(cwd, mcp, model, wake)?));
+            return Ok(Box::new(AgentSession::spawn(cwd, model, wake)?));
         }
         AcpAgentId::Codex
         | AcpAgentId::Opencode
@@ -138,7 +138,7 @@ pub fn spawn_agent(
         AcpAgentId::Grok => (ApiConfig::GROK, grok_key),
     };
     Ok(Box::new(ApiSession::new(
-        config, model, key, mcp, profile, wake,
+        config, model, key, control, profile, wake,
     )))
 }
 

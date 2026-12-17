@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/dialog.ts` — the page's alert/confirm/prompt history
+//! The page's alert/confirm/prompt history
 //! and the in-page override that records it.
 //!
 //! The history of native dialogs and the auto-dismiss switch are the engine's

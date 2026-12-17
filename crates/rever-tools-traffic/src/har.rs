@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/har.ts` — har_export and import_har.
+//! `har_export` and `import_har`.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,13 +19,8 @@ use crate::{ok_pretty, store};
 // At most 256KB of body per entry, and 50MB for the whole JSON response.
 const BODY_TRUNCATE_BYTES: usize = 256 * 1024;
 const HAR_RESPONSE_SIZE_LIMIT: usize = 50 * 1024 * 1024;
-// MCP Streamable HTTP sends the response as a single SSE event, and widely
-// used clients (e.g. httpx2) enforce a 1MB per-event cap — beyond that the
-// stream ends with no response and the client only sees "SSE stream ended
-// without a response". Keep output under that bound and let callers fetch
-// the older remainder via the log._nextBefore/_nextBeforeId cursor, so a
-// misjudged `limit` yields a truncated result instead of a dead stream.
-const SSE_SAFE_RESPONSE_BYTES: usize = 900 * 1024;
+// Keep pages bounded. The cursor lets the caller fetch older entries.
+const HAR_PAGE_BYTES: usize = 900 * 1024;
 
 fn set(object: &mut Value, key: &str, value: impl Into<Value>) {
     if let Some(map) = object.as_object_mut() {
@@ -159,7 +154,7 @@ tool!(
     ToolDef::new(
         "har_export",
         "Export captured traffic as HAR 1.2 JSON. Suitable for loading into Burp Suite, Caido, or any HAR-compatible analyzer. \
-         If the output would exceed the client SSE event-size limit it is automatically truncated to the newest entries — \
+         If the output would exceed the HAR page size it is automatically truncated to the newest entries — \
          the response then contains log._nextBefore/_nextBeforeId: re-call with before/beforeId set to those values \
          to continue fetching the older remainder.",
         schema(
@@ -170,8 +165,7 @@ tool!(
                 "before": prop(
                     "number",
                     "Boundary cursor: only include entries strictly older than the entry with this startedAt (epoch-ms). \
-                     Lets a client page through large traffic sets in safe-sized chunks (avoids MCP SSE client \
-                     event-size limits) — when the server auto-truncates a response, log._nextBefore/_nextBeforeId \
+                     Page through large captures with log._nextBefore/_nextBeforeId, which \
                      carry exactly the values to pass here. Pair with beforeId to disambiguate entries sharing the \
                      same millisecond."
                 ),
@@ -242,17 +236,17 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     // reach the stream.
     let mut serialized = serialize(&har_entries, &extra)?;
 
-    // Over the SSE-safe bound, keep the newest entries that fit the byte
+    // Over the HAR page bound, keep the newest entries that fit the byte
     // budget in a single pass — halving drops more than needed and
     // re-stringifies the whole document each round.
-    if serialized.len() > SSE_SAFE_RESPONSE_BYTES && har_entries.len() > 1 {
+    if serialized.len() > HAR_PAGE_BYTES && har_entries.len() > 1 {
         let entry_bytes: Vec<usize> = har_entries.iter().map(|e| e.to_string().len()).collect();
         // Envelope ≈ document size minus the sum of its parts.
         let envelope = serialized.len().saturating_sub(entry_bytes.iter().sum());
         let mut kept = 0;
         let mut used = envelope;
         while let Some(bytes) = entry_bytes.get(kept)
-            && used + bytes <= SSE_SAFE_RESPONSE_BYTES
+            && used + bytes <= HAR_PAGE_BYTES
         {
             used += bytes;
             kept += 1;
@@ -273,22 +267,22 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
                 extra.insert("_nextBeforeId".to_owned(), (*request_id).into());
                 extra.insert(
                     "_continuationHint".to_owned(),
-                    "Response was cut to fit the MCP SSE event-size limit. Re-call har_export \
+                    "Response was cut to fit the HAR page size limit. Re-call har_export \
                      with before=_nextBefore and beforeId=_nextBeforeId to fetch the older remainder."
                         .into(),
                 );
             }
             serialized = serialize(har_entries.get(..kept).unwrap_or_default(), &extra)?;
-            if serialized.len() <= SSE_SAFE_RESPONSE_BYTES {
+            if serialized.len() <= HAR_PAGE_BYTES {
                 break;
             }
             kept -= 1;
         }
     }
     let byte_length = serialized.len();
-    if byte_length > SSE_SAFE_RESPONSE_BYTES {
+    if byte_length > HAR_PAGE_BYTES {
         return Err(format!(
-            "HAR output exceeds the SSE-safe size ({byte_length} bytes) even with a single entry. \
+            "HAR output exceeds the HAR page size ({byte_length} bytes) even with a single entry. \
              Fetch it directly with get_request instead."
         ));
     }
@@ -778,11 +772,7 @@ mod tests {
         let mut args = json!({});
         for _ in 0..8 {
             let text = call(&HarExport, &ctx, args.clone()).await.unwrap();
-            assert!(
-                text.len() <= SSE_SAFE_RESPONSE_BYTES,
-                "{} bytes",
-                text.len()
-            );
+            assert!(text.len() <= HAR_PAGE_BYTES, "{} bytes", text.len());
             let har: Value = serde_json::from_str(&text).unwrap();
             let page = urls(&har);
             assert!(!page.is_empty());
@@ -797,7 +787,7 @@ mod tests {
             assert_eq!(log["_droppedEntries"], 8 - seen.len());
             assert_eq!(
                 log["_continuationHint"],
-                "Response was cut to fit the MCP SSE event-size limit. Re-call har_export \
+                "Response was cut to fit the HAR page size limit. Re-call har_export \
                  with before=_nextBefore and beforeId=_nextBeforeId to fetch the older remainder."
             );
             // The cursor names the oldest entry of this page.
@@ -857,7 +847,7 @@ mod tests {
         put(&ctx, huge_request(), 2000);
         let error = call(&HarExport, &ctx, json!({})).await.unwrap_err();
         assert!(
-            error.starts_with("HAR output exceeds the SSE-safe size ("),
+            error.starts_with("HAR output exceeds the HAR page size ("),
             "{error}"
         );
         assert!(error.ends_with(
@@ -877,7 +867,7 @@ mod tests {
         // The newest entry cannot be dropped, so nothing fits.
         let error = call(&HarExport, &ctx, json!({})).await.unwrap_err();
         assert!(
-            error.starts_with("HAR output exceeds the SSE-safe size ("),
+            error.starts_with("HAR output exceeds the HAR page size ("),
             "{error}"
         );
         let older = call_json(

@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/antibot.ts` — the `detect_antibot_vm` tool.
+//! The `detect_antibot_vm` tool.
 //!
 //! The heuristics are JavaScript regular expressions. They are rewritten for
 //! the regex crate so that they accept exactly the same text: `\s`, `\b`, `.`

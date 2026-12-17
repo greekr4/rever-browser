@@ -1,9 +1,8 @@
-//! The two subcommands that run before any window opens, through the real binary:
-//! `rever mcp serve` talks to a client over a pipe, and `rever api call` answers.
+//! Exercise the API CLI through the real binary without opening a window.
 //! Every run is killed at a limit, so a binary that opened a window instead of
 //! answering fails the test instead of hanging it.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,10 +12,6 @@ use std::time::Duration;
 
 /// How long the binary gets before the test kills it.
 const LIMIT: Duration = Duration::from_secs(30);
-
-const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
-const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
-const LIST_TOOLS: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
 
 /// A bundle with one read, in a file that goes when the test ends.
 struct Bundle(PathBuf);
@@ -38,7 +33,7 @@ impl Bundle {
         // The tests run at once, so each one has to own its file.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "rever-mcp-serve-{}-{}.json",
+            "rever-api-{}-{}.json",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -112,49 +107,14 @@ fn run(mut command: Command) -> Ran {
     }
 }
 
-/// `rever mcp serve` of `bundle`: `requests` go into its stdin one per line, then
-/// the pipe closes. Answers with the lines it wrote and its exit code.
-fn serve(bundle: &Bundle, requests: &[&str]) -> (Vec<String>, Option<i32>) {
-    let mut command = rever(&["mcp", "serve"]);
-    command.arg(&bundle.0).stdin(Stdio::piped());
-    let mut child = command.spawn().expect("starts rever");
-    let (over, test_over) = mpsc::channel();
-    kill_at(child.id(), test_over);
-    let mut stdin = child.stdin.take().expect("a pipe");
-    for request in requests {
-        writeln!(stdin, "{request}").expect("writes a request");
-    }
-    drop(stdin);
-    let out = read_all(child.stdout.take().expect("stdout is piped"));
-    let code = child.wait().expect("the server ends").code();
-    let _ = over.send(());
-    (out.lines().map(str::to_owned).collect(), code)
-}
-
 #[test]
-fn mcp_serve_answers_a_2025_client_over_a_pipe() {
+fn api_list_shows_the_command_without_sending_a_request() {
     let bundle = Bundle::write();
-    let (lines, code) = serve(&bundle, &[INITIALIZE, INITIALIZED, LIST_TOOLS]);
-    assert_eq!(code, Some(0), "{lines:?}");
-    let initialize = lines
-        .iter()
-        .find(|line| line.contains(r#""id":1"#))
-        .expect("the initialize answer");
-    assert!(
-        initialize.contains(r#""protocolVersion":"2025-06-18""#),
-        "{lines:?}"
-    );
-    let tools = lines
-        .iter()
-        .find(|line| line.contains(r#""id":2"#))
-        .expect("the tools answer");
-    assert!(tools.contains(r#""name":"get-api-me""#), "{lines:?}");
-}
-
-#[test]
-fn mcp_serve_ends_cleanly_when_stdin_closes_before_any_message() {
-    let bundle = Bundle::write();
-    assert_eq!(serve(&bundle, &[]), (Vec::new(), Some(0)));
+    let mut command = rever(&["api", "list"]);
+    command.arg(&bundle.0);
+    let ran = run(command);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert!(ran.stdout.contains("get-api-me"));
 }
 
 #[test]
@@ -179,8 +139,18 @@ fn api_without_a_command_prints_the_usage_and_exits_two() {
     assert_eq!(ran.code, Some(2));
     assert!(
         ran.stderr
-            .starts_with("usage:\n  rever mcp serve <api.json>"),
+            .starts_with("usage:\n  rever api call <api.json>"),
         "{:?}",
         ran.stderr
     );
+}
+
+#[test]
+fn an_old_mcp_serve_registration_exits_two_without_a_window() {
+    let bundle = Bundle::write();
+    let mut command = rever(&["mcp", "serve"]);
+    command.arg(&bundle.0);
+    let ran = run(command);
+    assert_eq!(ran.code, Some(2));
+    assert!(ran.stderr.contains("MCP was removed"), "{:?}", ran.stderr);
 }

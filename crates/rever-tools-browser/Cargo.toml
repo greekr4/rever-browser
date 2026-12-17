@@ -3,7 +3,7 @@ name = "rever-tools-browser"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "MCP tools driving the tab: navigate, snapshot, click, type, scroll, screenshot, waits, UI crawl"
+description = "Tools driving the tab: navigate, snapshot, click, type, scroll, screenshot, waits, UI crawl"
 
 [dependencies]
 rever-tools-api = { path = "../rever-tools-api" }

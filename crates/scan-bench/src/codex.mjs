@@ -35,12 +35,10 @@ const send = message => process.stdout.write(JSON.stringify(message) + "\n");
 const stream = event => send({type: "stream_event", event});
 const lines = input => createInterface({input})[Symbol.asyncIterator]();
 
-// No shell, apps, plugins, web search or MCP server. An empty mcp_servers adds none;
-// scan-bench refuses a CODEX_HOME whose config.toml names one.
+// The isolated home is validated by scan-bench.
 export const CODEX_ARGS = ["app-server", "--stdio", "--disable", "shell_tool",
   "--disable", "apps", "--disable", "plugins", "--disable", "computer_use",
-  "--disable", "hooks", "--disable", "multi_agent", "-c", 'web_search="disabled"',
-  "-c", "mcp_servers={}"];
+  "--disable", "hooks", "--disable", "multi_agent", "-c", 'web_search="disabled"'];
 
 // The model comes from REVER_TEST_SCAN_MODEL, which scan-bench sets from --model.
 export const codexModel = model => typeof model === "string" && /^(gpt-|codex)\S*$/.test(model);

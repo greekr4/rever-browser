@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/sw_inspect.ts` — Service Worker registrations and
+//! Service Worker registrations and
 //! Cache API entries of the active page.
 //!
 //! Every expression here is an async function call: the TypeScript evaluated them

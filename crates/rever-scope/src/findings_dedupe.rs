@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/findings-dedupe.ts` — pure finding-dedup helpers.
+//! Pure finding-dedup helpers.
 //!
 //! Twenty parallel scan workers each record the same public endpoint; without
 //! a key the export report repeats one endpoint once per tab that saw it.

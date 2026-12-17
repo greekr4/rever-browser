@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/paging.ts` — `tool_result_more`: the next slice
+//! `tool_result_more`: the next slice
 //! of a result that `ok_budgeted` truncated.
 //!
 //! The parked results live in `ToolContext::state::<Mutex<ResultStore>>()`: a
@@ -129,7 +129,7 @@ mod tests {
         let (prefix, list) = text_of(result).split_once(": [").unwrap();
         assert_eq!(
             prefix,
-            "MCP error -32602: Input validation error: Invalid arguments for tool tool_result_more"
+            "Input validation error: Invalid arguments for tool tool_result_more"
         );
         serde_json::from_str(&format!("[{list}")).unwrap()
     }
@@ -239,7 +239,7 @@ mod tests {
         assert_eq!(
             tool_result_more(&mut store, &json!({})),
             err(
-                "MCP error -32602: Input validation error: Invalid arguments for tool tool_result_more: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"resultId\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"number\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"offset\"\n    ],\n    \"message\": \"Invalid input: expected number, received undefined\"\n  }\n]"
+                "Input validation error: Invalid arguments for tool tool_result_more: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"resultId\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"number\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"offset\"\n    ],\n    \"message\": \"Invalid input: expected number, received undefined\"\n  }\n]"
             )
         );
     }

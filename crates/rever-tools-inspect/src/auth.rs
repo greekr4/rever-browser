@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/auth.ts` — `auth_dump`, `export_python_client`
+//! `auth_dump`, `export_python_client`
 //! and `export_client`.
 
 use rever_analysis::codegen::{
@@ -663,7 +663,7 @@ mod tests {
         assert!(failed);
         assert_eq!(
             text,
-            "MCP error -32602: Input validation error: Invalid arguments for tool auth_dump: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"origin\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]"
+            "Input validation error: Invalid arguments for tool auth_dump: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"origin\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]"
         );
     }
 
@@ -856,7 +856,7 @@ print(resp.status_code, resp.text[:500])"#;
         assert!(failed);
         assert_eq!(
             text,
-            "MCP error -32602: Input validation error: Invalid arguments for tool export_client: [\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"curl\",\n      \"python\",\n      \"typescript\"\n    ],\n    \"path\": [\n      \"lang\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"curl\\\"|\\\"python\\\"|\\\"typescript\\\"\"\n  }\n]"
+            "Input validation error: Invalid arguments for tool export_client: [\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"curl\",\n      \"python\",\n      \"typescript\"\n    ],\n    \"path\": [\n      \"lang\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"curl\\\"|\\\"python\\\"|\\\"typescript\\\"\"\n  }\n]"
         );
     }
 }

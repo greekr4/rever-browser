@@ -1,4 +1,4 @@
-//! Port of `repeater_send` from `src/main/mcp/tools/repeater.ts` — resend a
+//! Port of `repeater_send` from `tools/repeater.ts` — resend a
 //! captured request (or a fresh one) through the ACTIVE TAB's `fetch`, so it
 //! behaves like the real browser (cookies from the jar, TLS, HTTP/2, CORS).
 //!

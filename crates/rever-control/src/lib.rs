@@ -2,7 +2,7 @@
 //!
 //! Argument validation, result paging and the per-session tool profile — the
 //! parts of serving a tool call that do not depend on how the call arrives.
-//! A transport (the MCP adapter today, the CLI socket next) owns the wire.
+//! The control socket owns the wire format.
 
 use std::fs::OpenOptions;
 use std::io::Write;

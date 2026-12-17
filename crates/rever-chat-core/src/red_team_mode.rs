@@ -4,7 +4,7 @@
 //! probe tools without prompting — but only for hosts in the scan's scope. The
 //! scope grows as the agent scope_set/scope_add's the target's own API hosts
 //! (e.g. a backend on another localhost port), tracked here so the auto-approve
-//! matches what the agent (and the server-side scope check in mcp/scope.ts)
+//! matches what the agent (and the server-side scope check in scope.ts)
 //! actually enforce.
 //!
 //! The TypeScript kept `active` and `scope` as module variables; here they are
@@ -32,10 +32,10 @@ fn is_loopback_or_ip(host: &str) -> bool {
     host == "localhost" || is_dotted_quad(host, None)
 }
 
-/// Rough eTLD+1 (mirrors mcp/scope.ts) for a bare hostname (no port).
+/// Rough eTLD+1 (mirrors scope.ts) for a bare hostname (no port).
 fn reg_domain(host: &str) -> String {
     // 127.0.0.1 / [::1] fold onto localhost — same machine, same app (mirrors
-    // the fold in mcp/scope.ts so renderer scope keys match the server's).
+    // the fold in scope.ts so renderer scope keys match the server's).
     if host == "::1" || host == "[::1]" || is_dotted_quad(host, Some("127")) {
         return "localhost".to_string();
     }
@@ -49,7 +49,7 @@ fn reg_domain(host: &str) -> String {
     }
 }
 
-/// Port-bearing key rule (mirrors scopeKey in mcp/scope.ts): loopback (any
+/// Port-bearing key rule (mirrors scopeKey in scope.ts): loopback (any
 /// spelling, post-fold) and IP/IPv6 literals keep the port; public domains fold
 /// to eTLD+1. Test the FOLDED host — raw "[::1]" would fail the plain checks.
 fn port_bearing(host: &str, reg: &str) -> bool {
@@ -67,7 +67,7 @@ fn key(host: &str, port: &str) -> String {
 
 /// Scope key from a full URL. Loopback / IP keep the port (localhost:8080 vs
 /// :8090 are distinct apps); public domains fold to eTLD+1. Mirrors scopeKey in
-/// mcp/scope.ts on the renderer side. Empty when the URL does not parse.
+/// scope.ts on the renderer side. Empty when the URL does not parse.
 pub fn site_key(input: &str) -> String {
     let Ok(u) = Url::parse(input) else {
         return String::new();
@@ -78,7 +78,7 @@ pub fn site_key(input: &str) -> String {
 }
 
 /// Loopback = a disposable target the fence already lets mutate. Mirrors
-/// isLoopbackHost in mcp/fence.ts (the renderer cannot import main-process
+/// isLoopbackHost in fence.ts (the renderer cannot import main-process
 /// modules), so renderer-side aggression gating matches the fence decision.
 // shortcut: lab-marked non-loopback hosts aren't visible here; extend via IPC when a lab scan needs the unsealed prompts.
 pub fn is_loopback_host(url: &str) -> bool {

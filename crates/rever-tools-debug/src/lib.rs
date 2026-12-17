@@ -1,4 +1,4 @@
-//! MCP tools for the JavaScript debugger and request interception.
+//! Tools for the JavaScript debugger and request interception.
 //!
 //! Both tool families drive Chrome over the DevTools Protocol in the TypeScript.
 //! This app's engine does not expose a debugger or request interception yet, so
@@ -49,7 +49,7 @@ pub mod args;
 pub mod debugger;
 pub mod intercept;
 
-/// Registers every tool of this crate, in the order `buildMcpServer` does.
+/// Registers the tools in catalog order.
 pub fn register(registry: &mut ToolRegistry) {
     intercept::register(registry);
     debugger::register(registry);
@@ -62,12 +62,12 @@ pub(crate) fn done(result: Result<String, String>) -> ToolResult {
     }
 }
 
-/// The schema the MCP SDK lists for a tool registered without `inputSchema`.
+/// The schema the TypeScript SDK lists for a tool registered without `inputSchema`.
 pub(crate) fn no_args() -> Value {
     json!({ "type": "object", "properties": {} })
 }
 
-/// The schema the MCP SDK derives from a zod shape.
+/// The schema the TypeScript SDK derives from a zod shape.
 pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn tool_defs_match_the_typescript_registered_defs() {
         // The fixture is what debugger.ts and intercept.ts register, dumped with bun
-        // through the MCP SDK's own zod → JSON Schema conversion (tools/list).
+        // through the TypeScript SDK's own zod → JSON Schema conversion.
         let expected: Vec<Value> =
             serde_json::from_str(include_str!("../fixtures/ts-tool-defs.json")).unwrap();
         let mut registry = ToolRegistry::default();

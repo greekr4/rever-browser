@@ -1,4 +1,4 @@
-//! Runs the MCP server over a few stand-in tools, for driving it from outside:
+//! Runs the control server with stand-in tools.
 //!
 //!   REVER_USER_DATA_DIR=/tmp/rever-data cargo run -p rever-control-server --example serve
 //!   REVER_USER_DATA_DIR=/tmp/rever-data target/debug/revb list

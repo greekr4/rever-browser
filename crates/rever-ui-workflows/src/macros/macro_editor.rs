@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::core::registry::{EditorProps, OnChange};
 use crate::core::types::{Workflow, new_id, now_ms};
-use crate::host::{McpToolInfo, StepStatus, WorkflowHost, WorkflowRunStep, WorkflowStepProgress};
+use crate::host::{StepStatus, ToolInfo, WorkflowHost, WorkflowRunStep, WorkflowStepProgress};
 use crate::js::{js_number, js_trim, number_value, stringify_pretty, utf16_prefix};
 use crate::pipeline::resolve::{LookedUp, PLACEHOLDER, lookup, parse_vars};
 use crate::text_area::TextArea;
@@ -26,7 +26,7 @@ use crate::ui::{
     input_box, new_area, new_input, select, text, tooltip,
 };
 
-/// Pseudo-tool: runs a prompt through the agent instead of an MCP tool. Handled
+/// Pseudo-tool: runs a prompt through the agent instead of a tool. Handled
 /// by the workflow executor, so it never appears in `list_tools()`.
 pub const AI_TOOL: &str = "__ai_prompt";
 
@@ -228,7 +228,7 @@ pub struct MacroEditor {
     name: Entity<TextInput>,
     vars: Entity<TextArea>,
     fields: HashMap<String, StepFields>,
-    tools: Vec<McpToolInfo>,
+    tools: Vec<ToolInfo>,
     running: bool,
     progress: HashMap<usize, WorkflowStepProgress>,
     run_error: Option<String>,

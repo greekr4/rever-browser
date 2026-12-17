@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/exec-trace.ts` — pure helpers for exec_trace.
+//! Pure helpers for exec_trace.
 //!
 //! Idea adapted from morluto/rea's observe_web_execution (MIT): V8 precise
 //! coverage between two points in time tells which functions actually ran

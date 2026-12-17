@@ -1,4 +1,4 @@
-//! MCP tools over captured traffic: requests, bodies, HAR, diff, WebSocket, console, secrets
+//! Tools over captured traffic: requests, bodies, HAR, diff, WebSocket, console, secrets
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

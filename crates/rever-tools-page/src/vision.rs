@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/vision.ts` — a screenshot of the current page judged
+//! A screenshot of the current page judged
 //! by a vision model.
 //!
 //! Takes a screenshot and lets a vision model judge what the accessibility tree
@@ -91,29 +91,5 @@ mod tests {
             );
         }
         assert!(browser.calls().is_empty());
-    }
-
-    #[test]
-    fn prompt_and_default_models_match_typescript() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../src/main/mcp/tools/vision.ts"
-        );
-        let Ok(source) = std::fs::read_to_string(path) else {
-            eprintln!("skipped: {path} is not there");
-            return;
-        };
-        assert!(source.contains(&format!(
-            "ANTHROPIC_VISION_MODEL = '{ANTHROPIC_VISION_MODEL}'"
-        )));
-        assert!(source.contains(&format!("OPENAI_VISION_MODEL = '{OPENAI_VISION_MODEL}'")));
-        // The prompt is six string literals joined with `+`, none of them escaped.
-        let pieces: Vec<&str> = source
-            .split_once("const SYSTEM_PROMPT =")
-            .and_then(|(_, rest)| rest.split_once("\n\n"))
-            .map(|(literals, _)| literals.split('\'').skip(1).step_by(2).collect())
-            .unwrap_or_default();
-        assert_eq!(pieces.len(), 6);
-        assert_eq!(SYSTEM_PROMPT, pieces.concat());
     }
 }

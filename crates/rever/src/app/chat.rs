@@ -241,11 +241,6 @@ pub(super) fn with_earlier(earlier: &[ChatLine], text: &str) -> String {
     )
 }
 
-/// `mcp__rever-traffic__list_requests` is shown as `list_requests`.
-fn tool_label(name: &str) -> &str {
-    name.rsplit("__").next().unwrap_or(name)
-}
-
 /// One event of the agent's turn applied to the conversation. Text grows the reply
 /// it belongs to; a tool call is a line of its own, so text after it starts a new reply.
 pub(super) fn apply_agent_event(chat: &mut Vec<ChatLine>, event: &AgentEvent) {
@@ -271,16 +266,15 @@ pub(super) fn apply_agent_event(chat: &mut Vec<ChatLine>, event: &AgentEvent) {
         }
         AgentEvent::ToolCall(name, _) => chat.push(ChatLine {
             from_user: false,
-            text: tool_label(name).to_owned(),
+            text: name.clone(),
             failed: false,
             tool: Some(false),
         }),
         AgentEvent::ToolResult(name, _) => {
-            let label = tool_label(name);
             let call = chat
                 .iter_mut()
                 .rev()
-                .find(|line| line.tool == Some(false) && line.text == label);
+                .find(|line| line.tool == Some(false) && line.text == *name);
             if let Some(line) = call {
                 line.tool = Some(true);
             }

@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/listeners.ts` — pure helpers for inspect_listeners.
+//! Pure helpers for inspect_listeners.
 
 use serde::{Deserialize, Serialize};
 

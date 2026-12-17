@@ -985,10 +985,6 @@ impl Browser {
                 .update(cx, |store, _| store.ingest(&traffic, now_ms()));
         }
         let scratch = data_dir().join("agent-scratch");
-        let mcp = self
-            .mcp
-            .as_ref()
-            .map(|mcp| (mcp.url.clone(), mcp.auth_header.clone()));
         // The scan's own model choice, when there is one.
         let model = self.redteam_model.as_ref().map(|(id, _)| id.clone());
         // `default` is the picker's name for "whatever the CLI is set to".
@@ -998,12 +994,8 @@ impl Browser {
         let mut spawn = move |prompt: &str| {
             let _ = prompt;
             let wake = wake.clone();
-            let mcp = mcp
-                .as_ref()
-                .map(|(url, auth)| (url.as_str(), auth.as_str()));
             crate::agent::AgentSession::spawn_with_env(
                 &scratch,
-                mcp,
                 model.as_deref(),
                 &env,
                 move || {
@@ -1399,7 +1391,6 @@ impl Browser {
                 scan.target(),
                 &seen,
                 &hosts,
-                None,
                 since,
             );
             let items = crate::scan_summary::report_items(&mut input.endpoints, &captured);
@@ -1528,12 +1519,12 @@ impl Browser {
         }
     }
 
-    /// `Export CLI` or `Export MCP`: write a bundle folder per host of the API scan
+    /// Write a CLI bundle folder per host of the API scan
     /// with a section to `~/Downloads/rever-api-<host>-<date>/`, copy the lines that use
     /// them and show the first in Finder. With Include my sign-in the folder of each host
     /// of the target's site carries `secrets.json`, which needs the tab's cookies of its
     /// host first. A host of another domain gets no sign-in, and the notice says so.
-    pub fn export_api_scan(&mut self, cli: bool, cx: &mut Context<Self>) {
+    pub fn export_api_scan(&mut self, cx: &mut Context<Self>) {
         let Some(scan) = self.scan.as_ref() else {
             return;
         };
@@ -1565,7 +1556,7 @@ impl Browser {
         crate::scan_report::unique_sites(&mut bundles);
         if !self.scan_sign_in {
             let bundles = bundles.into_iter().map(|bundle| (bundle, None)).collect();
-            self.finish_api_export(bundles, None, cli, cx);
+            self.finish_api_export(bundles, None, cx);
             return;
         }
         // Only a host of the target's site gets the sign-in, so only its cookies are read.
@@ -1616,7 +1607,7 @@ impl Browser {
                 if this.scan.as_ref().is_some_and(|scan| {
                     scan.since_ms == started && scan.purpose() == ScanPurpose::ApiScan
                 }) {
-                    this.finish_api_export(signed, note, cli, cx);
+                    this.finish_api_export(signed, note, cx);
                 }
             });
         })
@@ -1630,16 +1621,13 @@ impl Browser {
             Option<rever_api_export::folder::SignIn>,
         )>,
         note: Option<String>,
-        cli: bool,
         cx: &mut Context<Self>,
     ) {
         let rever = std::env::current_exe().unwrap_or_else(|_| "rever".into());
         let downloads =
             std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
-        let (mut tools, mut lines, mut attach, mut dirs, mut shown) =
-            (0, Vec::new(), Vec::new(), Vec::new(), None);
+        let (mut lines, mut dirs, mut shown) = (Vec::new(), Vec::new(), None);
         for (bundle, sign_in) in bundles {
-            tools += bundle.tools().len();
             let export = rever_api_export::folder::Export::of_bundle(
                 bundle,
                 now_ms(),
@@ -1656,17 +1644,8 @@ impl Browser {
                 cx.notify();
                 return;
             }
-            let (line, file) = if cli {
-                (
-                    export.files.call_command.clone(),
-                    export.dir.join(rever_api_export::folder::API_CURL_SH),
-                )
-            } else {
-                (export.files.attach_command.clone(), export.api_json())
-            };
-            lines.push(line);
-            shown.get_or_insert(file);
-            attach.push(export.files.attach_command.clone());
+            lines.push(export.files.call_command);
+            shown.get_or_insert_with(|| export.dir.join(rever_api_export::folder::API_CURL_SH));
             dirs.push(export.dir.display().to_string());
         }
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(lines.join("\n")));
@@ -1687,14 +1666,6 @@ impl Browser {
             Some(note) => format!("{saved} {note}"),
             None => saved,
         });
-        // The report shows the attach commands once there are folders they point at.
-        if let Some(input) = self.scan.as_mut().and_then(|scan| scan.html_input.as_mut()) {
-            input.mcp = Some(rever_scan_report::McpInfo {
-                tools,
-                attach: attach.join("\n"),
-                writes: false,
-            });
-        }
         cx.notify();
     }
 

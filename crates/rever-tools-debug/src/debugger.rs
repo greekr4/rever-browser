@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/debugger.ts` — breakpoints, stepping and evaluating
+//! Breakpoints, stepping and evaluating
 //! on a paused call frame.
 //!
 //! The bookkeeping the TypeScript kept in `chrome-cdp.ts` module variables (the
@@ -703,9 +703,7 @@ mod tests {
         let error = call(&BpAdd, &context, json!({ "urlGlob": "a.js", "line": -1 }))
             .await
             .unwrap_err();
-        assert!(error.starts_with(
-            "MCP error -32602: Input validation error: Invalid arguments for tool bp_add: ["
-        ));
+        assert!(error.starts_with("Input validation error: Invalid arguments for tool bp_add: ["));
         assert!(engine.calls().is_empty());
     }
 

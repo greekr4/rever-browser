@@ -1,4 +1,4 @@
-//! Script, endpoint and request analysis over captured traffic, ported from src/main/mcp
+//! Script, endpoint and request analysis over captured traffic
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::{Map, Number, Value};
@@ -338,7 +338,7 @@ mod tests {
         assert_eq!(utf16_suffix_start(text, 99), 0);
     }
 
-    // ── the secret-scan cases of src/main/mcp/pure-helpers.test.ts ──────────
+    // ── the secret-scan cases of pure-helpers.test.ts ──────────
     // secret-scan.ts is ported in rever-core, whose tests follow its sibling
     // secret-scan.test.ts; these three live in the shared helper suite, and the
     // masking here relies on what they pin down.

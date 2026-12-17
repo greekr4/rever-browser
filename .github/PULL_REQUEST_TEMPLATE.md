@@ -4,7 +4,7 @@
 
 ## How I tested it
 
-<!-- Commands run (bun run typecheck / bun run test), or MCP tool calls for browser-facing changes -->
+<!-- Commands run (cargo fmt, clippy and tests), or revb commands for browser-facing changes -->
 
 ## Related issue
 

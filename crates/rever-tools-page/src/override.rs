@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/override.ts` — local overrides: answer a request from
+//! Local overrides: answer a request from
 //! a given body or file instead of the network.
 //!
 //! An override is an intercept rule that answers at the request stage with a

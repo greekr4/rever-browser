@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/ui-crawl.ts` — the exhaustive click crawler.
+//! The exhaustive click crawler.
 //!
 //! P2 of docs/feature-plan-red-team-ui-crawl.md. A deterministic loop (the code
 //! presses, the AI never decides what to skip): snapshot → click each actionable

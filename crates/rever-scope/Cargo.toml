@@ -3,7 +3,7 @@ name = "rever-scope"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Red Team scope, fence and findings logic, ported from src/main/mcp"
+description = "Red Team scope, fence and findings logic"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

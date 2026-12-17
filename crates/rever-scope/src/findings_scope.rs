@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/findings-scope.ts` — which site a finding belongs
+//! Which site a finding belongs
 //! to, and which site a findings export covers.
 
 use std::sync::LazyLock;

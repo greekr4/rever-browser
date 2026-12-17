@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/storage.ts` — cookies, localStorage and sessionStorage
+//! Cookies, localStorage and sessionStorage
 //! of the active page.
 
 use rever_tools_api::tool::{BoxFuture, Cookie, Tool, ToolContext, ToolDef, ToolRegistry};

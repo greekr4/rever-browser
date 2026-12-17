@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/listeners.ts` — inspect_listeners: the event
+//! `inspect_listeners`: the event
 //! listeners on an element and its ancestors, with where each handler lives.
 //!
 //! Reading listeners needs the Chrome DevTools Protocol (DOMDebugger

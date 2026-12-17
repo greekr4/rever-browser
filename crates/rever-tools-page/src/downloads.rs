@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/downloads.ts` — the files the page downloaded.
+//! The files the page downloaded.
 //!
 //! The TypeScript read the download list its Electron session kept, fed by
 //! `will-download`. Servo has no download event, so the app detects a download

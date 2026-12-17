@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/cmd_probe.ts` — OS command injection probe.
+//! OS command injection probe.
 //! Fires ONE nonce-wrapped arithmetic payload per break-out context
 //! (single/double quote, semicolon, pipe, backtick, `$()`). A context counts as
 //! confirmed only when the shell's computed output (`nonce{a*b}nonce`) shows up

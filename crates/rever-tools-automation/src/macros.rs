@@ -1,15 +1,13 @@
-//! Port of `src/main/mcp/tools/macros.ts` — the tools that list, edit and replay
+//! The tools that list, edit and replay
 //! the macros saved in the Workflows panel.
 
-use rever_tool_profile::macro_guard::{
-    CliEffect, MacroStep, macro_run_needs_guard, screen_macro_run,
-};
+use rever_tool_profile::macro_guard::{CliEffect, MacroStep, screen_macro_run};
 use rever_tools_api::tool::{ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::budget_text;
 use serde_json::{Value, json};
 
 use crate::args::text;
-use crate::bridge::{call_catalog, list_mcp_tools};
+use crate::bridge::{is_workflow_step, list_tools};
 use crate::store::ask;
 use crate::workflow_executor::{RunOptions, RunStep, StepStatus, run_workflow};
 use crate::{pretty, schema};
@@ -18,7 +16,7 @@ fn step_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "tool": { "type": "string", "description": "MCP tool name, e.g. \"browser_click\"" },
+            "tool": { "type": "string", "description": "tool name, e.g. \"browser_click\"" },
             "input": {
                 "description": "Tool arguments. String values may contain {{var}} placeholders.",
                 "type": "object",
@@ -52,7 +50,7 @@ fn unknown_tools(ctx: &ToolContext, steps: Option<&Value>) -> Result<(), String>
     let Some(steps) = steps.and_then(Value::as_array) else {
         return Ok(());
     };
-    let known = list_mcp_tools(ctx)?;
+    let known = list_tools(ctx)?;
     let mut bad: Vec<&str> = Vec::new();
     for name in steps.iter().filter_map(|step| text(step, "tool")) {
         if !known.iter().any(|tool| tool == name) && !bad.contains(&name) {
@@ -113,7 +111,7 @@ tool!(
     CreateMacro,
     ToolDef::new(
         "create_macro",
-        "Save a new macro, which is what the user calls a workflow (it appears in the Workflows panel): a named sequence of MCP tool calls replayed deterministically with no LLM in the loop. Use this to turn actions you just performed into a reusable macro — list the same tool calls, in order, with the arguments you used.",
+        "Save a new macro, which is what the user calls a workflow (it appears in the Workflows panel): a named sequence of tool calls replayed deterministically with no LLM in the loop. Use this to turn actions you just performed into a reusable macro — list the same tool calls, in order, with the arguments you used.",
         schema(
             json!({
                 "name": { "type": "string", "description": "Short name shown in the Workflows panel" },
@@ -214,7 +212,7 @@ tool!(
         let id = text(args, "id").unwrap_or("");
         let resolved = ask(ctx, "macro:resolve", pick(args, &["id", "vars"]))?;
         let steps = run_steps(&resolved)?;
-        if macro_run_needs_guard(call_catalog()) {
+        if !is_workflow_step() {
             let mut resolve = |inner: &str| -> Result<Vec<MacroStep>, String> {
                 let inner = ask(ctx, "macro:resolve", json!({ "id": inner }))?;
                 Ok(guard_steps(&run_steps(&inner)?))
@@ -277,7 +275,7 @@ tool!(
         {
             return Err(format!("run_steps cannot run {} as a step", step.tool));
         }
-        // Screened whichever catalog the call came through: the agent's consent
+        // Screen every batch: the agent's consent
         // prompt looks at the outer tool only, so a risky step would slip past it.
         let mut resolve = |_: &str| -> Result<Vec<MacroStep>, String> { Ok(Vec::new()) };
         let effect = |id: &str, command: &str| {
@@ -349,10 +347,8 @@ pub fn register(registry: &mut ToolRegistry) {
 #[cfg(test)]
 mod tests {
     use rever_tool_profile::macro_guard::macro_run_refusal;
-    use rever_tool_profile::tool_profile::CatalogKind;
 
     use super::*;
-    use crate::bridge::with_catalog;
     use crate::test_support::{
         Echo, TestContext, call, call_json, capture_shop, context, registry_with,
     };
@@ -573,9 +569,9 @@ mod tests {
     async fn rejects_invalid_arguments_before_running() {
         let ctx = with_tools();
         let refusal = call(&GetMacro, &ctx, json!({ "id": 5 })).await.unwrap_err();
-        assert!(refusal.starts_with(
-            "MCP error -32602: Input validation error: Invalid arguments for tool get_macro: ["
-        ));
+        assert!(
+            refusal.starts_with("Input validation error: Invalid arguments for tool get_macro: [")
+        );
         assert!(call(&RunMacro, &ctx, Value::Null).await.is_err());
     }
 
@@ -671,18 +667,10 @@ mod tests {
             json!([{ "tool": "echo" }, { "tool": "intruder_run" }]),
         )
         .await;
-        // A call nobody labelled is a `follow` session's: screened.
         assert_eq!(
             call(&RunMacro, &ctx, json!({ "id": risky })).await,
             Err(macro_run_refusal(1, "intruder_run"))
         );
-        let direct = with_catalog(
-            CatalogKind::Direct,
-            call(&RunMacro, &ctx, json!({ "id": risky })),
-        )
-        .await;
-        assert_eq!(direct, Err(macro_run_refusal(1, "intruder_run")));
-
         // A replay is fine as a GET and refused as anything else.
         let get = create(
             &ctx,
@@ -702,13 +690,11 @@ mod tests {
             Err(macro_run_refusal(0, "replay_request"))
         );
 
-        // The Workflows panel and scripts hold the full catalog: not screened.
-        let full = with_catalog(
-            CatalogKind::Full,
-            call(&RunMacro, &ctx, json!({ "id": risky })),
-        )
-        .await;
-        let full: Value = serde_json::from_str(&full.unwrap()).unwrap();
+        let outcome = crate::bridge::call_tool(&ctx, "run_macro", json!({ "id": risky }))
+            .await
+            .unwrap();
+        assert!(!outcome.is_error);
+        let full: Value = serde_json::from_str(&outcome.text).unwrap();
         assert_eq!(full["steps"][1]["output"], "intruder_run:{}");
     }
 

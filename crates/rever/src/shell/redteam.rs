@@ -977,14 +977,8 @@ impl Browser {
                     .child(lang.t("scan.panel.report")),
             )
             .child(
-                button("apiscan-export-cli", "scan.panel.exportCli").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.export_api_scan(true, cx)),
-                ),
-            )
-            .child(
-                button("apiscan-export-mcp", "scan.panel.exportMcp").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.export_api_scan(false, cx)),
-                ),
+                button("apiscan-export-cli", "scan.panel.exportCli")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export_api_scan(cx))),
             )
             .child(
                 button("apiscan-copy-map", "scan.panel.copyMap")

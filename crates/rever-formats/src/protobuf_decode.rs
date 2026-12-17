@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/protobuf-decode.ts` — a protobuf wire-format decoder,
+//! A protobuf wire-format decoder,
 //! the `protoc --decode_raw` equivalent. Recovers field-number → value
 //! structure without a .proto schema. Pure functions only, so it stays
 //! unit-testable.

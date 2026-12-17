@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/wait.ts` — `browser_wait_for`: poll the page until
+//! `browser_wait_for`: poll the page until
 //! a selector is visible and/or a text appears.
 
 use rever_tools_api::tool::{ToolDef, ToolRegistry};

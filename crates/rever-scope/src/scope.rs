@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/scope.ts` — the session target-scope guardrail.
+//! The session target-scope guardrail.
 //!
 //! When a scope is set, active tools (navigate / replay / repeater / intruder /
 //! burst) refuse targets outside it, so an autonomous run can't accidentally hit

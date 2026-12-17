@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/oopif.ts` — registry of out-of-process iframe (OOPIF) CDP sessions.
+//! Registry of out-of-process iframe (OOPIF) CDP sessions.
 //!
 //! A cross-SITE iframe runs in its own renderer, so the page's CDP session
 //! cannot read it: `Accessibility.getFullAXTree({frameId})` rejects and the

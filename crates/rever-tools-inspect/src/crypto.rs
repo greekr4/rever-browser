@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/crypto.ts` — `crypto_chain`, `hash_iter`,
+//! `crypto_chain`, `hash_iter`,
 //! `hmac_compute` and `magic_hash_lookup`.
 //!
 //! `crypto_chain` works on UTF-16 code units, like the JavaScript string it
@@ -1518,7 +1518,7 @@ mod tests {
         let (failed, text) = chain("a", &["nope"]).await;
         assert!(failed);
         assert!(text.starts_with(
-            "MCP error -32602: Input validation error: Invalid arguments for tool crypto_chain: [\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"base64-encode\",\n"
+            "Input validation error: Invalid arguments for tool crypto_chain: [\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"base64-encode\",\n"
         ));
         assert!(text.ends_with(
             "    \"path\": [\n      \"transforms\",\n      0\n    ],\n    \"message\": \"Invalid option: expected one of \\\"base64-encode\\\"|\\\"base64-decode\\\"|\\\"base64url-encode\\\"|\\\"base64url-decode\\\"|\\\"hex-encode\\\"|\\\"hex-decode\\\"|\\\"url-encode\\\"|\\\"url-decode\\\"|\\\"reverse\\\"|\\\"rot13\\\"|\\\"utf8-encode\\\"|\\\"utf8-decode\\\"|\\\"json-stringify\\\"|\\\"json-parse\\\"\"\n  }\n]"
@@ -1631,7 +1631,7 @@ mod tests {
             hash(args).await,
             (
                 true,
-                "MCP error -32602: Input validation error: Invalid arguments for tool hash_iter: [\n  {\n    \"origin\": \"number\",\n    \"code\": \"too_big\",\n    \"maximum\": 100000,\n    \"inclusive\": true,\n    \"path\": [\n      \"iterations\"\n    ],\n    \"message\": \"Too big: expected number to be <=100000\"\n  }\n]"
+                "Input validation error: Invalid arguments for tool hash_iter: [\n  {\n    \"origin\": \"number\",\n    \"code\": \"too_big\",\n    \"maximum\": 100000,\n    \"inclusive\": true,\n    \"path\": [\n      \"iterations\"\n    ],\n    \"message\": \"Too big: expected number to be <=100000\"\n  }\n]"
                     .to_owned()
             )
         );
@@ -1645,7 +1645,7 @@ mod tests {
                 hash(args).await,
                 (
                     true,
-                    "MCP error -32602: Input validation error: Invalid arguments for tool hash_iter: [\n  {\n    \"origin\": \"number\",\n    \"code\": \"too_small\",\n    \"minimum\": 0,\n    \"inclusive\": false,\n    \"path\": [\n      \"iterations\"\n    ],\n    \"message\": \"Too small: expected number to be >0\"\n  }\n]"
+                    "Input validation error: Invalid arguments for tool hash_iter: [\n  {\n    \"origin\": \"number\",\n    \"code\": \"too_small\",\n    \"minimum\": 0,\n    \"inclusive\": false,\n    \"path\": [\n      \"iterations\"\n    ],\n    \"message\": \"Too small: expected number to be >0\"\n  }\n]"
                         .to_owned()
                 )
             );
@@ -1768,9 +1768,9 @@ mod tests {
     async fn missing_hmac_args_are_validation_error() {
         let (failed, text) = mac(json!({})).await;
         assert!(failed);
-        assert!(text.starts_with(
-            "MCP error -32602: Input validation error: Invalid arguments for tool hmac_compute: ["
-        ));
+        assert!(
+            text.starts_with("Input validation error: Invalid arguments for tool hmac_compute: [")
+        );
         assert_eq!(
             text.matches("expected string, received undefined").count(),
             2

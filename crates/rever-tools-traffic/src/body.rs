@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/body.ts` — fetch_body.
+//! `fetch_body`.
 
 use base64::Engine as _;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};

@@ -1,4 +1,4 @@
-//! MCP tools that decode and inspect: protobuf, tokens, GraphQL, auth, anti-bot, security headers, crypto
+//! Tools that decode and inspect: protobuf, tokens, GraphQL, auth, anti-bot, security headers, crypto
 
 use std::sync::MutexGuard;
 
@@ -17,7 +17,7 @@ pub mod headers;
 pub mod protobuf;
 pub mod security_inspect;
 
-/// Registers every tool of this crate, in the order `src/main/mcp/server.ts` does.
+/// Registers every tool of this crate, in the order `server.ts` does.
 pub fn register(registry: &mut ToolRegistry) {
     auth::register(registry);
     decode::register(registry);

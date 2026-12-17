@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/diff.ts` — request_diff and find_api_base.
+//! `request_diff` and `find_api_base`.
 
 use rever_analysis::request_diff::{
     API_BASE_TOP, Change, ChangeType, compute_api_base, diff_requests,

@@ -12,7 +12,7 @@ cargo run -p rever -- <url>       # build and launch the app
 
 `rust-toolchain.toml` pins Rust 1.100.0. Run `rustup toolchain install` in the repo once to install it.
 
-See `CLAUDE.md` for the architecture overview (crates, engine tap, MCP server layout) before touching `crates/rever/` or the `crates/rever-tools-*` crates.
+See `CLAUDE.md` for the architecture overview (crates, engine tap, control socket) before touching `crates/rever/` or the `crates/rever-tools-*` crates.
 
 ### Faster local builds (optional)
 
@@ -36,7 +36,7 @@ cargo test --workspace   # every crate's unit tests
 cargo build -p rever     # the app itself compiles
 ```
 
-Both must pass. If your change touches a browser tool (MCP tools, the engine tap, snapshot/click/type), see `docs/agent-testing.md` for how to exercise it against `test-fixtures/` — don't rely on unit tests alone for that surface.
+Both must pass. If your change touches a browser tool (revb commands, the engine tap, snapshot/click/type), see `docs/agent-testing.md` for how to exercise it against `test-fixtures/` — don't rely on unit tests alone for that surface.
 
 ### Changing the Red Team scan
 
@@ -63,7 +63,7 @@ Commit messages and PR titles must be English. CI (`commit-lang.yml`) rejects an
 ## Pull requests
 
 - Keep PRs scoped to one change; unrelated cleanup makes review harder.
-- Describe what changed and why, and how you tested it (commands run, or MCP tool calls for browser-facing changes).
+- Describe what changed and why, and how you tested it (commands run, or revb commands for browser-facing changes).
 - Link the issue it closes, if any.
 
 ## Reporting bugs / requesting features

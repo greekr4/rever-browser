@@ -18,7 +18,7 @@ use super::resolve::resolve_pipeline;
 use super::types::{CondOn, CondOp, PipeCond, PipeNode, PipelineData, node_id};
 use crate::core::registry::{EditorProps, OnChange};
 use crate::core::types::Workflow;
-use crate::host::{BranchTaken, McpToolInfo, PipeProgress, PipeStatus, WorkflowHost};
+use crate::host::{BranchTaken, PipeProgress, PipeStatus, ToolInfo, WorkflowHost};
 use crate::js::utf16_prefix;
 use crate::text_area::TextArea;
 use crate::ui::{
@@ -125,7 +125,7 @@ fn each_node<'a>(nodes: &'a [PipeNode], visit: &mut dyn FnMut(&'a PipeNode)) {
     }
 }
 
-fn new_tool(tools: &[McpToolInfo]) -> PipeNode {
+fn new_tool(tools: &[ToolInfo]) -> PipeNode {
     PipeNode::Tool {
         id: node_id(),
         tool: tools
@@ -232,7 +232,7 @@ pub struct PipelineEditor {
     vars: Entity<TextArea>,
     /// By node id, so a field survives its node moving.
     fields: HashMap<String, NodeField>,
-    tools: Vec<McpToolInfo>,
+    tools: Vec<ToolInfo>,
     running: bool,
     progress: HashMap<String, PipeProgress>,
     run_error: Option<String>,
@@ -1049,7 +1049,7 @@ mod tests {
 
     #[test]
     fn new_node_defaults() {
-        let tools = [McpToolInfo {
+        let tools = [ToolInfo {
             name: "browser_navigate".into(),
             ..Default::default()
         }];

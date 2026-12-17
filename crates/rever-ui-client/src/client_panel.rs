@@ -340,20 +340,17 @@ impl ClientPanel {
         cx.notify();
     }
 
-    /// "Export MCP": the bundle folder of the site in view, the command that attaches
-    /// it to Claude Code on the clipboard, and the folder shown in the file manager.
+    /// Export the site, copy its CLI list command and reveal the bundle.
     fn export(&mut self, cx: &mut Context<Self>) {
         let Some(site) = self.store.read(cx).current_site().cloned() else {
             return;
         };
-        // The server is this app. Only a broken process has no path of its own, and
-        // the command is then the bare `rever`.
         let rever = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rever"));
         let export = Export::of_site(&site, now_ms(), &self.host.exports_dir(), &rever);
         let bundle = export.api_json();
         self.notice = Some(match export.write() {
             Ok(()) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(export.files.attach_command));
+                cx.write_to_clipboard(ClipboardItem::new_string(export.files.list_command));
                 self.host.reveal(&bundle);
                 Notice::Exported {
                     endpoints: site.endpoints.len(),
@@ -1640,7 +1637,7 @@ mod tests {
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        assert_eq!(names, ["README.md", "api.curl.sh", "api.json", "mcp.json"]);
+        assert_eq!(names, ["README.md", "api.curl.sh", "api.json"]);
         let bundle = ApiBundle::load(&folder.join("api.json")).expect("the bundle reads back");
         assert_eq!(command_names(&bundle), ["post-users", "get-orders"]);
     }
@@ -1679,23 +1676,20 @@ mod tests {
     }
 
     #[gpui::test]
-    fn export_puts_the_attach_command_on_the_clipboard_and_shows_the_folder(
-        cx: &mut TestAppContext,
-    ) {
+    fn export_copies_the_list_command_and_shows_the_folder(cx: &mut TestAppContext) {
         let mut stage = open_exporting(cx, vec![users_call()], temp_dir("export-clipboard"));
         stage.click("client-export");
         let bundle = stage.exported("api-test").join("api.json");
-        let tail = format!(" mcp serve '{}'", bundle.display());
+        let exe = std::env::current_exe().unwrap();
         assert_eq!(
-            (
-                stage.clipboard().is_some_and(|text| {
-                    text.starts_with("claude mcp add --transport stdio rever-api-api-test -- ")
-                        && text.ends_with(&tail)
-                }),
-                stage.revealed(),
-            ),
-            (true, vec![bundle])
+            stage.clipboard(),
+            Some(format!(
+                "'{}' api list '{}'",
+                exe.display(),
+                bundle.display()
+            ))
         );
+        assert_eq!(stage.revealed(), vec![bundle]);
     }
 
     #[gpui::test]

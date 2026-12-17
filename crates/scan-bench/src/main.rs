@@ -17,7 +17,7 @@
 //! `~/.claude/projects`.
 //!
 //! `export` is the step after a scan of a copy: it turns the scan result into the CLI
-//! client and the MCP server and calls every endpoint of the answer key through both.
+//! client and checks every endpoint of the answer key.
 //!
 //! The bench is built in the checkout it reads (`target/debug/revb`, `truth/`, the
 //! fixtures). One built elsewhere, as the E2E program's is, is told where the
@@ -27,7 +27,6 @@ mod apiscan;
 mod export;
 mod fake;
 mod logs;
-mod mcp_client;
 mod truth;
 
 use std::fs;
@@ -45,12 +44,11 @@ use truth::Truth;
 const USAGE: &str = "usage: scan-bench list | run <target> [--intensity redteam|probe|readonly] \
                      [--pages N] [--label NAME] [--fake] [--app PATH] [--timeout SECS] \
                      | api <site> [flags] | export <run folder> [...] | \
-                     export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL] | \
+                     export-score <run folder> [--cli OK/TOTAL] | \
                      rescore <run folder> [--key <ground-truth.json>]";
 const USAGE_API: &str = "usage: scan-bench api <site> [--pages N] [--no-explore] [--sign-in | --sign-in-as ROLE] [--price IN,CACHE_READ,OUT] \
                                         [--model NAME] [--app PATH] [--build SHA] [--timeout SECS]";
-const USAGE_EXPORT: &str =
-    "usage: scan-bench export-score <run folder> [--cli OK/TOTAL] [--mcp OK/TOTAL]";
+const USAGE_EXPORT: &str = "usage: scan-bench export-score <run folder> [--cli OK/TOTAL]";
 
 struct Options {
     target: String,

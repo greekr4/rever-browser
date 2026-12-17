@@ -20,8 +20,8 @@ use rever_ui_state::{MemoryStorage, Storage};
 use rever_ui_workflows::cli::cli_editor::CliEditor;
 use rever_ui_workflows::core::store::STORAGE_KEY;
 use rever_ui_workflows::host::{
-    BranchTaken, CliRunPayload, CliRunResult, McpToolInfo, OnProgress, PipeProgress, PipeStatus,
-    StepStatus, TrafficCall, WorkflowRunStep, WorkflowStepProgress,
+    BranchTaken, CliRunPayload, CliRunResult, OnProgress, PipeProgress, PipeStatus, StepStatus,
+    ToolInfo, TrafficCall, WorkflowRunStep, WorkflowStepProgress,
 };
 use rever_ui_workflows::macros::macro_editor::MacroEditor;
 use rever_ui_workflows::pipeline::pipeline_editor::PipelineEditor;
@@ -61,8 +61,8 @@ const TRAFFIC: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
-fn tools() -> Vec<McpToolInfo> {
-    let tool = |name: &str, description: &str, schema: Value| McpToolInfo {
+fn tools() -> Vec<ToolInfo> {
+    let tool = |name: &str, description: &str, schema: Value| ToolInfo {
         name: name.to_owned(),
         description: Some(description.to_owned()),
         input_schema: schema,
@@ -127,7 +127,7 @@ fn compiled(request_ids: &[String]) -> Result<CliData, String> {
 struct FixtureHost;
 
 impl WorkflowHost for FixtureHost {
-    fn list_tools(&self, _: &mut App) -> Task<Vec<McpToolInfo>> {
+    fn list_tools(&self, _: &mut App) -> Task<Vec<ToolInfo>> {
         Task::ready(tools())
     }
 

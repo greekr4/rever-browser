@@ -1,5 +1,5 @@
-//! Port of `src/main/mcp/tools/traffic.ts` — list_requests, list_endpoints,
-//! get_request and get_request_initiator.
+//! `list_requests`, `list_endpoints`,
+//! `get_request` and `get_request_initiator`.
 
 use std::fmt;
 use std::sync::Mutex;

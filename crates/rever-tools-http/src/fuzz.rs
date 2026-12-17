@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/intruder.ts` + `burst.ts` (+ `stats.ts`): the two
+//! Port of `tools/intruder.ts` + `burst.ts` (+ `stats.ts`): the two
 //! fuzzing delivery loops. Both fan crafted requests through [`crate::send`], so
 //! the scope/fence safety net still applies — a burst of mutations against a
 //! non-loopback host is recorded, not sent.

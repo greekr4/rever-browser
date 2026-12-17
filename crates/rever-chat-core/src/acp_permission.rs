@@ -428,7 +428,7 @@ mod tests {
     }
 
     fn risky_req(session_id: &str) -> Value {
-        tool_req(session_id, "mcp__rever-traffic__burst_send", json!({}))
+        tool_req(session_id, "burst_send", json!({}))
     }
 
     fn allow() -> Option<Value> {
@@ -468,7 +468,7 @@ mod tests {
             .set_red_team_scan(true, Some("http://localhost:8080/my"));
         let (_, r) = f.request(tool_req(
             "rt1",
-            "mcp__rever-traffic__path_probe",
+            "path_probe",
             json!({ "baseUrl": "http://localhost:8080/" }),
         ));
         assert_eq!(read(&r), allow());
@@ -482,7 +482,7 @@ mod tests {
             .set_red_team_scan(true, Some("http://localhost:8080/my"));
         let (_, r) = f.request(tool_req(
             "rt2",
-            "mcp__rever-traffic__replay_request",
+            "replay_request",
             json!({ "requestId": "27237.71" }),
         ));
         assert_eq!(read(&r), allow());
@@ -495,7 +495,7 @@ mod tests {
             .set_red_team_scan(true, Some("http://localhost:8080/my"));
         f.request(tool_req(
             "rt3",
-            "mcp__rever-traffic__path_probe",
+            "path_probe",
             json!({ "baseUrl": "http://localhost:8090/" }),
         ));
         assert!(f.store.has_pending_permission("rt3"));
@@ -510,7 +510,7 @@ mod tests {
         f.red_team.add_red_team_scope(&["http://localhost:3000/"]);
         let (_, r) = f.request(tool_req(
             "rt5",
-            "mcp__rever-traffic__replay_request",
+            "replay_request",
             json!({ "requestId": "1", "url": "http://localhost:3000/v1/users/1" }),
         ));
         assert_eq!(read(&r), allow());
@@ -646,7 +646,7 @@ mod tests {
         let (_, a) = f.request(risky_req("s1"));
         let (_, b) = f.request(full_req(
             "s2",
-            "mcp__rever-traffic__path_probe",
+            "path_probe",
             json!({ "baseUrl": "https://api.example.com:8443/" }),
         ));
         f.store.reject_current_permission();
@@ -674,11 +674,7 @@ mod tests {
         let mut f = Fixture::new();
         let (_, first) = f.request(risky_req("s1"));
         let (_, same_tool) = f.request(risky_req("s1"));
-        let (_, other_tool) = f.request(tool_req(
-            "s1",
-            "mcp__rever-traffic__intruder_run",
-            json!({}),
-        ));
+        let (_, other_tool) = f.request(tool_req("s1", "intruder_run", json!({})));
         let (_, other_session) = f.request(risky_req("s2"));
 
         f.store.approve_current_permission(ApproveOptions {
@@ -701,10 +697,7 @@ mod tests {
                 .iter()
                 .map(|entry| entry.request()["toolCall"]["title"].clone())
                 .collect::<Vec<_>>(),
-            [
-                json!("mcp__rever-traffic__intruder_run"),
-                json!("mcp__rever-traffic__burst_send")
-            ]
+            [json!("intruder_run"), json!("burst_send")]
         );
 
         // A later call of the granted tool is allowed without a prompt, and audited.

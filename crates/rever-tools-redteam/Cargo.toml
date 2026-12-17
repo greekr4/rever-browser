@@ -3,7 +3,7 @@ name = "rever-tools-redteam"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "MCP tools for Red Team scope, findings and scans"
+description = "Tools for Red Team scope, findings and scans"
 
 [dependencies]
 rever-tools-api = { path = "../rever-tools-api" }

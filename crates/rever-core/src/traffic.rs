@@ -147,9 +147,7 @@ pub struct ListFilter {
     /// inclusive: HAR entries carry no request ids, so a caller paging by
     /// timestamp alone can't name the boundary and would lose same-ms siblings.
     ///
-    /// The upper bound exists because har_export ships its whole response as one
-    /// SSE event and MCP clients cap the event size (httpx2: 1MB) — paging large
-    /// traffic sets in safe-sized chunks is something `since` alone can't express.
+    /// HAR export uses the upper bound to page backwards through a large capture.
     pub before: Option<u64>,
     pub before_id: Option<String>,
     /// Default 50.

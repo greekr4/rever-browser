@@ -75,7 +75,7 @@ pub struct AcpAgentDef {
     /// Environment set on top of the app's own when the binary is spawned.
     #[serde(skip)]
     pub env: &'static [(&'static str, &'static str)],
-    /// True if this binary speaks ACP and can drive our MCP tool loop.
+    /// True if this binary speaks ACP and can drive our tool loop.
     pub acp_supported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<AcpProvider>,

@@ -1,4 +1,4 @@
-//! MCP tools for macros, saved CLI commands and workflows.
+//! Tools for macros, saved CLI commands and workflows.
 //!
 //! What the TypeScript reached through imports, the app hands over through the
 //! tool context once everything is registered:
@@ -9,8 +9,7 @@
 //!   request. The default sends from this process, without the tab's cookies.
 //! - `ctx.state::<workflow_executor::AiAgentsSlot>().set(agents)` — the agent
 //!   behind an `__ai_prompt` step. Without it such a step fails.
-//! - `bridge::with_catalog(catalog, tool.call(…))` around a call from an MCP
-//!   session — its catalog. A call without it is screened by the macro guard.
+//! - The workflow bridge marks calls that have already passed the macro guard.
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -59,7 +58,7 @@ pub mod macros;
 pub mod store;
 pub mod workflow_executor;
 
-/// Registers every tool of this crate, in the order `buildMcpServer` does.
+/// Registers the tools in catalog order.
 pub fn register(registry: &mut ToolRegistry) {
     macros::register(registry);
     cli::register(registry);
@@ -78,7 +77,7 @@ pub(crate) fn done(result: Result<String, String>) -> ToolResult {
     }
 }
 
-/// The schema the MCP SDK derives from a zod shape.
+/// The schema the TypeScript SDK derives from a zod shape.
 pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
     let mut schema = json!({ "type": "object", "properties": properties });
     if !required.is_empty() {
@@ -115,7 +114,7 @@ pub(crate) mod test_support {
 
     use rever_core::traffic::{Headers, RequestPatch};
 
-    use crate::bridge::{ToolRegistryHandle, call_catalog};
+    use crate::bridge::ToolRegistryHandle;
     use crate::cli_exec::{RequestSender, SendRequest, SendResponse, SenderSlot};
     use crate::js::now_ms;
     use crate::lock;
@@ -158,8 +157,7 @@ pub(crate) mod test_support {
         ctx.state::<ToolRegistryHandle>().set(Arc::new(registry));
     }
 
-    /// Answers `name:args`. `{"fail": true}` makes it an error result, and the
-    /// tool named `catalog` answers with the catalog its call came through.
+    /// Answers `name:args`. `{"fail": true}` makes it an error result.
     pub(crate) struct Echo(pub(crate) &'static str);
 
     impl Tool for Echo {
@@ -169,9 +167,6 @@ pub(crate) mod test_support {
 
         fn call<'a>(&'a self, _: &'a ToolContext, args: Value) -> BoxFuture<'a, ToolResult> {
             Box::pin(async move {
-                if self.0 == "catalog" {
-                    return ok(format!("catalog:{:?}", call_catalog()));
-                }
                 let text = format!("{}:{args}", self.0);
                 if args["fail"] == true {
                     err(text)
@@ -342,7 +337,7 @@ mod tests {
     #[test]
     fn tool_defs_match_those_typescript_registers() {
         // The fixture is what macros.ts and cli.ts register, dumped with bun
-        // through the MCP SDK's own zod → JSON Schema conversion (tools/list).
+        // through the TypeScript SDK's own zod → JSON Schema conversion.
         let expected: Vec<Value> =
             serde_json::from_str(include_str!("../fixtures/ts-tool-defs.json")).unwrap();
         let mut registry = ToolRegistry::default();

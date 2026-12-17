@@ -1,4 +1,4 @@
-//! The contract between MCP tools, the MCP server and the browser.
+//! The contract between tools, the control server and the browser.
 //!
 //! A tool crate implements [`Tool`] for each tool and registers them in a
 //! [`ToolRegistry`]; the server lists and calls them; the app implements
@@ -22,7 +22,7 @@ use crate::utils::ToolResult;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// What a client sees in `tools/list`.
+/// The tool definition returned by the control socket.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolDef {
     pub name: String,

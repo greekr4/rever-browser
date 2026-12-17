@@ -1,4 +1,4 @@
-//! Red Team scope, fence and findings logic, ported from src/main/mcp
+//! Red Team scope, fence and findings logic
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

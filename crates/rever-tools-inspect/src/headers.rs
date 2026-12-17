@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/headers.ts` — the `header_preset_*` tools.
+//! The `header_preset_*` tools.
 //!
 //! Applying a preset registers a request-intercept rule. The `Browser` trait
 //! has no interception yet, so `header_preset_apply` and
@@ -450,7 +450,7 @@ mod tests {
         assert!(failed);
         assert_eq!(
             text,
-            "MCP error -32602: Input validation error: Invalid arguments for tool header_preset_save: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"record\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"headers\"\n    ],\n    \"message\": \"Invalid input: expected record, received undefined\"\n  }\n]"
+            "Input validation error: Invalid arguments for tool header_preset_save: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"record\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"headers\"\n    ],\n    \"message\": \"Invalid input: expected record, received undefined\"\n  }\n]"
         );
         let args = json!({ "name": "x", "headers": { "a": 1, "b": null } });
         let (failed, text) = run(&HeaderPresetSave, &ctx, args).await;
@@ -474,7 +474,7 @@ mod tests {
         let (failed, text) = run(&HeaderPresetApply, &ctx, json!({})).await;
         assert!(failed);
         assert!(text.starts_with(
-            "MCP error -32602: Input validation error: Invalid arguments for tool header_preset_apply: ["
+            "Input validation error: Invalid arguments for tool header_preset_apply: ["
         ));
     }
 

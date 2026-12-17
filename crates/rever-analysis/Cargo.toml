@@ -3,7 +3,7 @@ name = "rever-analysis"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Script, endpoint and request analysis over captured traffic, ported from src/main/mcp"
+description = "Script, endpoint and request analysis over captured traffic"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

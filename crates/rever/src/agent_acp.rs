@@ -77,8 +77,7 @@ impl AcpState {
     }
 
     fn new_session(&self) -> Value {
-        // The app's tools are a CLI now, so the session gets none over MCP; the
-        // guide that replaces their schemas rides along with every prompt.
+        // ACP requires the empty server list in session/new. Tools use the CLI.
         request(
             NEW_SESSION,
             "session/new",
@@ -401,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn opens_session_without_mcp_servers_after_init_response() {
+    fn opens_a_cli_session_after_init_response() {
         let mut state = state();
         let (out, events) = state.handle(&json!({ "jsonrpc": "2.0", "id": 1, "result": {} }));
         assert!(events.is_empty());
@@ -491,7 +490,7 @@ mod tests {
     /// The agent asking to run a tool the rules call risky.
     fn risky_ask() -> Value {
         json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
-            "toolCall": { "toolCallId": "c1", "title": "mcp__rever-traffic__intruder_run" },
+            "toolCall": { "toolCallId": "c1", "title": "intruder_run" },
             "options": [
                 { "optionId": "allow", "kind": "allow_once" },
                 { "optionId": "reject", "kind": "reject_once" },

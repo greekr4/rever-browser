@@ -24,7 +24,7 @@ use rever_core::traffic::StoredRequest;
 pub(crate) use rever_core::traffic::hidden_map_endpoint as hidden_endpoint;
 #[cfg(test)]
 use rever_core::traffic::{ListFilter, TrafficStore};
-use rever_scan_report::{EndpointRow, McpInfo, ReportInput, ReportKind, ReportMeta};
+use rever_scan_report::{EndpointRow, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
 
@@ -123,7 +123,6 @@ pub(crate) fn report_input(
         findings_markdown,
         summary_missing: None,
         kind: ReportKind::RedTeam,
-        mcp: None,
         source: None,
         notes: Vec::new(),
         framework_label: String::new(),
@@ -730,7 +729,7 @@ pub(crate) fn unsigned_note(unsigned: &[String], lang: Lang) -> Option<String> {
     }
 }
 
-/// Gives each bundle of one export its own folder and MCP server name: a bundle whose
+/// Gives each bundle of one export its own folder. A bundle whose
 /// site slug an earlier one of `bundles` has already (two hosts or two schemes that slug
 /// alike) gets `-2`, `-3` and on, so it does not overwrite the earlier folder.
 pub(crate) fn unique_sites(bundles: &mut [ApiBundle]) {
@@ -822,7 +821,6 @@ pub(crate) fn api_report_input(
     target: &str,
     seen: &[ApiEndpoint],
     hosts: &ApiHosts,
-    mcp: Option<McpInfo>,
     since: u64,
 ) -> ReportInput {
     let mut endpoints: Vec<EndpointRow> = hosts
@@ -903,7 +901,6 @@ pub(crate) fn api_report_input(
         findings_markdown: String::new(),
         summary_missing: None,
         kind: ReportKind::ApiScan,
-        mcp,
         source: None,
         notes: Vec::new(),
         framework_label: String::new(),
@@ -1712,7 +1709,7 @@ pub(crate) mod tests {
         );
         assert!(!found.secrets.is_empty() && !found.comment_params.is_empty());
         let meta = report_meta(target, "full", 1, 60, false, 0);
-        let mut input = api_report_input(meta, target, &[], &ApiHosts::default(), None, 0);
+        let mut input = api_report_input(meta, target, &[], &ApiHosts::default(), 0);
         input.source = Some(found);
         let html = rever_scan_report::render(&input);
         let markdown = api_map_markdown(
@@ -1971,7 +1968,7 @@ pub(crate) mod tests {
         ];
         let hosts = api_hosts(&shelf, &seen, &SiteCalls::default(), ORIGIN);
         let left = LeftOut::default();
-        let mut input = api_report_input(ReportMeta::default(), ORIGIN, &seen, &hosts, None, 0);
+        let mut input = api_report_input(ReportMeta::default(), ORIGIN, &seen, &hosts, 0);
         input.notes = report_notes(&hosts, &left, Lang::En, false);
         let map = api_map_markdown(&hosts, ORIGIN, 0, &Summaries::new(), &left, Lang::En);
         let notice = "1 endpoint(s) the scan saw on 127.0.0.1:8780 have no command";
@@ -2034,7 +2031,7 @@ pub(crate) mod tests {
                 ..seen(ORIGIN, "GET", &format!("/v1/tools/{tool}/run"))
             })
             .collect();
-        let input = api_report_input(ReportMeta::default(), ORIGIN, &seen, &hosts, None, 0);
+        let input = api_report_input(ReportMeta::default(), ORIGIN, &seen, &hosts, 0);
         let rows: Vec<(&str, usize, &[u16])> = input
             .endpoints
             .iter()
@@ -2648,7 +2645,7 @@ pub(crate) mod tests {
                 parents: vec![("/reset?access_token=made-up-parent-token".to_owned(), 2)],
                 ..LeftOut::default()
             };
-            let mut input = api_report_input(ReportMeta::default(), WWW, &[], &hosts, None, 0);
+            let mut input = api_report_input(ReportMeta::default(), WWW, &[], &hosts, 0);
             input.notes = report_notes(&hosts, &left_out, Lang::En, false);
             let html = rever_scan_report::render(&input);
             let map = api_map_markdown(&hosts, WWW, 0, &Summaries::default(), &left_out, Lang::En);
@@ -2850,7 +2847,7 @@ pub(crate) mod tests {
                 ]
             );
             let meta = ReportMeta::default();
-            let input = api_report_input(meta, WWW, &seen, &hosts, None, 100);
+            let input = api_report_input(meta, WWW, &seen, &hosts, 100);
             let map = api_map_markdown(
                 &hosts,
                 WWW,
@@ -2982,7 +2979,7 @@ pub(crate) mod tests {
                 ]
             );
             assert!(hosts.others.is_empty(), "{:?}", hosts.others);
-            let input = api_report_input(ReportMeta::default(), LOCAL, &seen, &hosts, None, 100);
+            let input = api_report_input(ReportMeta::default(), LOCAL, &seen, &hosts, 100);
             let framework =
                 framework_rows(&shelf, &scope_seen(all, &calls, LOCAL), &hosts, LOCAL, 100);
             let items = crate::scan_summary::items(&input.endpoints, &[]);
@@ -3072,7 +3069,7 @@ pub(crate) mod tests {
             let seen = scope_seen(api_seen(all, 100), &calls, LOCAL);
             assert_eq!(seen.len(), 2);
             let hosts = api_hosts(&api_shelf(&shelf, 100), &seen, &calls, LOCAL);
-            let input = api_report_input(ReportMeta::default(), LOCAL, &seen, &hosts, None, 100);
+            let input = api_report_input(ReportMeta::default(), LOCAL, &seen, &hosts, 100);
             let items = crate::scan_summary::items(&input.endpoints, &[]);
             assert_eq!(
                 crate::scan_summary::start_line(
@@ -3161,7 +3158,7 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(full, ["www.shop.test"]);
             assert!(hosts.others.is_empty());
-            let input = api_report_input(ReportMeta::default(), WWW, &seen, &hosts, None, 100);
+            let input = api_report_input(ReportMeta::default(), WWW, &seen, &hosts, 100);
             assert!(
                 input
                     .endpoints
@@ -3215,7 +3212,7 @@ pub(crate) mod tests {
             let paths: Vec<&str> = seen.iter().map(|ep| ep.path.as_str()).collect();
             assert_eq!(paths, ["/v2/items"]);
             let hosts = api_hosts(&shelf, &seen, &calls, WWW);
-            let input = api_report_input(ReportMeta::default(), WWW, &seen, &hosts, None, 100);
+            let input = api_report_input(ReportMeta::default(), WWW, &seen, &hosts, 100);
             assert!(input.endpoints.iter().all(|row| row.path != "/v2/private"));
         }
 
@@ -3499,7 +3496,6 @@ pub(crate) mod tests {
                 ORIGIN,
                 &api_seen(saw.clone(), 100),
                 &hosts,
-                None,
                 100,
             );
             let methods: Vec<&str> = input.endpoints.iter().map(|e| e.method.as_str()).collect();
@@ -3566,7 +3562,6 @@ pub(crate) mod tests {
                 ORIGIN,
                 &api_seen(saw.clone(), 100),
                 &hosts,
-                None,
                 100,
             );
             // What the summary step reads holds no framework file.
@@ -3642,7 +3637,7 @@ pub(crate) mod tests {
         fn the_report_has_rows_of_every_host_with_a_section() {
             let (shelf, captured) = four_hosts();
             let hosts = api_hosts(&shelf, &[], &from_pages(&shelf, &captured), WWW);
-            let input = api_report_input(ReportMeta::default(), WWW, &[], &hosts, None, 0);
+            let input = api_report_input(ReportMeta::default(), WWW, &[], &hosts, 0);
             let mut rows: Vec<&str> = input
                 .endpoints
                 .iter()
@@ -3683,7 +3678,6 @@ pub(crate) mod tests {
                 ORIGIN,
                 &seen,
                 &of(&shelf, ORIGIN),
-                None,
                 100,
             );
             let rows: Vec<&str> = input
@@ -3867,7 +3861,6 @@ pub(crate) mod tests {
                     seen(ORIGIN, "GET", "/api/unknown"),
                 ],
                 &of(&shelf, ORIGIN),
-                None,
                 0,
             );
             let rows: Vec<(&str, &str, usize, bool)> = input
@@ -3894,25 +3887,19 @@ pub(crate) mod tests {
 
         #[test]
         fn the_api_report_is_of_its_kind_and_carries_no_finding() {
-            let input = api_report_input(
-                ReportMeta::default(),
-                ORIGIN,
-                &[],
-                &ApiHosts::default(),
-                None,
-                0,
-            );
+            let input =
+                api_report_input(ReportMeta::default(), ORIGIN, &[], &ApiHosts::default(), 0);
             assert_eq!((input.kind, input.findings.len()), (ReportKind::ApiScan, 0));
         }
 
         #[test]
-        fn the_api_report_names_its_tools_as_the_bundle_does() {
+        fn the_api_report_keeps_full_command_names() {
             let named = |name: &str, path: &str| {
                 let mut endpoint = structure("GET", path);
                 endpoint.command.name = name.to_owned();
                 endpoint
             };
-            // Two names that clash once cut to 64 characters: order picks the suffix.
+            // Two commands share the same first 64 characters.
             let long = "get-".to_owned() + &"a".repeat(70);
             let shelf = [site(
                 ORIGIN,
@@ -3926,13 +3913,13 @@ pub(crate) mod tests {
                 ORIGIN,
                 &[],
                 &of(&shelf, ORIGIN),
-                None,
                 0,
             ))
             .replace("<wbr>", "");
             let bundle = api_bundle(&shelf[0], &[], "rever test", &Record::new());
-            for tool in bundle.tools() {
-                assert!(html.contains(&tool.name), "{} is missing", tool.name);
+            for endpoint in bundle.endpoints {
+                let name = endpoint.command.name;
+                assert!(html.contains(&name), "{name} is missing");
             }
         }
 
@@ -4042,7 +4029,7 @@ pub(crate) mod tests {
         fn a_hostile_stored_summary_is_cut_and_escaped_in_the_map_and_the_html() {
             let shelf = site(ORIGIN, vec![seen_at("/api/cart", 100)]);
             let hosts = one(&shelf);
-            let mut input = api_report_input(ReportMeta::default(), ORIGIN, &[], &hosts, None, 100);
+            let mut input = api_report_input(ReportMeta::default(), ORIGIN, &[], &hosts, 100);
             let items = crate::scan_summary::items(&input.endpoints, &[]);
             let dir =
                 std::env::temp_dir().join(format!("rever-summary-hostile-{}", std::process::id()));
@@ -4144,14 +4131,8 @@ pub(crate) mod tests {
                 ORIGIN,
                 vec![seen_at("/api/me", 50), seen_at("/api/cart", 100)],
             )];
-            let input = api_report_input(
-                ReportMeta::default(),
-                ORIGIN,
-                &[],
-                &of(&shelf, ORIGIN),
-                None,
-                100,
-            );
+            let input =
+                api_report_input(ReportMeta::default(), ORIGIN, &[], &of(&shelf, ORIGIN), 100);
             let earlier: Vec<(&str, bool)> = input
                 .endpoints
                 .iter()
@@ -4171,7 +4152,6 @@ pub(crate) mod tests {
                 ORIGIN,
                 &seen,
                 &of(&shelf, ORIGIN),
-                None,
                 100,
             );
             let map = api_map_markdown(

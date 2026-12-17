@@ -1,5 +1,5 @@
 //! Argument validation. The TypeScript declared each tool's arguments with zod
-//! and the MCP SDK refused a bad call before the handler ran; here the same
+//! and the TypeScript SDK refused a bad call before the handler ran; here the same
 //! checks are read off the tool's JSON Schema, and the refusal is the text the
 //! SDK returned (zod's issue list), so an agent reads the same correction.
 
@@ -30,7 +30,7 @@ pub(crate) fn validate(def: &ToolDef, args: &Value) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "MCP error -32602: Input validation error: Invalid arguments for tool {}: {}",
+        "Input validation error: Invalid arguments for tool {}: {}",
         def.name,
         json_stringify(&Value::Array(issues), true)
     ))
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_arguments_with_typescript_wording() {
-        // The fixture is what the MCP SDK answered (through zod) for each call,
+        // The fixture is what the TypeScript SDK answered (through zod) for each call,
         // dumped with bun against macros.ts and cli.ts.
         let cases: Vec<Value> =
             serde_json::from_str(include_str!("../fixtures/ts-validation.json")).unwrap();

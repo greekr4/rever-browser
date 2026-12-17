@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/endpoints.ts` — groups captured XHR/Fetch requests
+//! Groups captured XHR/Fetch requests
 //! into endpoints and formats the list for the agent.
 
 use std::collections::HashMap;

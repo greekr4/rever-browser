@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/layout.ts` — per-node layout facts (box, visibility,
+//! Per-node layout facts (box, visibility,
 //! occlusion, scrollability, click signal) that decide what the page outline keeps.
 //!
 //! The TypeScript read these from Chrome's `DOMSnapshot.captureSnapshot` and a

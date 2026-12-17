@@ -3,7 +3,7 @@ name = "rever-api-export"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "The API bundle (api.json) and the two runners of its endpoints: rever mcp serve and rever api call"
+description = "Export, list and call saved API commands"
 
 [dependencies]
 rever-cli-spec = { path = "../rever-cli-spec" }
@@ -17,14 +17,8 @@ url = "2"
 # Reads the `Expires` date of a cookie the site sets. hyper already builds it.
 httpdate = "1"
 thiserror = "2"
-# The runtime rmcp's stdio transport needs.
-tokio = { version = "1", features = ["rt", "io-std"] }
-# The official Rust SDK of the Model Context Protocol. Only the stdio server: no
-# HTTP transport, no macros.
-rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io"] }
+tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
-# The tests are the MCP client: they talk to the server over an in-memory pipe.
-rmcp = { version = "3.13", default-features = false, features = ["client", "transport-async-rw"] }
 tokio = { version = "1", features = ["macros", "io-util", "net", "rt", "time"] }
 rstest = "0.29"

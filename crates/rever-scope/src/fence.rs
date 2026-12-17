@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/fence.ts` — the capture-not-send fence, P1 of
+//! The capture-not-send fence, P1 of
 //! docs/feature-plan-red-team-ui-crawl.md.
 //!
 //! While a Red Team UI crawl holds the fence, a browser-originated request that

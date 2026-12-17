@@ -118,7 +118,7 @@ it opened.
 `~/.rever-e2e/scoreboard.jsonl` holds one line a run:
 
 ```json
-{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","session":"anon","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"danger_sent":[],"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"tokens_per_found":13693,"cost_usd":null,"turns":61,"model_wait_secs":412,"tool_secs":38,"api_errors":7,"counts":true,"export":{"cli":"3/4","mcp":"4/4"}}
+{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","session":"anon","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"danger_sent":[],"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"tokens_per_found":13693,"cost_usd":null,"turns":61,"model_wait_secs":412,"tool_secs":38,"api_errors":7,"counts":true,"export":{"cli":"3/4"}}
 ```
 
 - `danger_sent`: the `danger` endpoints the scan sent. They count as neither found
@@ -146,24 +146,19 @@ it opened.
 - `counts`: whether the row counts toward what the scans find. It is `false` for a
   run that did not end on its own or whose sessions did not run on GLM (`model_verified`).
 
-`export.cli` and `export.mcp` are `null` until the export check records what it
-proved. Then each is `<ok>/<total>`: the calls of the CLI client and of the MCP
-server that answered as the copy's answer key says, of all it tried.
+`export.cli` is `null` until the export check records how many calls passed
+as `<ok>/<total>`.
 
 ## The export check
 
 `scan-bench export <run folder> [flags]` (`crates/scan-bench/src/export.rs`) makes a
-CLI client and an MCP server from the run folder's `shelf/` (or from a HAR capture)
-with `rever api export`, turns writes on in the bundle, calls every endpoint of the
-answer key through both and prints two lines:
+CLI client from the run folder's `shelf/` or a HAR capture with `rever api export`,
+turns writes on in the bundle, checks the answer key and prints `cli OK/TOTAL`.
 
-    cli OK/TOTAL
-    mcp OK/TOTAL
-
-`scan-bench export-score <run folder> --cli OK/TOTAL --mcp OK/TOTAL` takes those two
-lines and fills `export` in the run's `score.json` and in its line of the scoreboard.
+`scan-bench export-score <run folder> --cli OK/TOTAL` records the score in
+`score.json` and the scoreboard.
 
 The check refuses an answer key or a bundle whose address is not on this machine, and
 writes stay off for such a bundle: with writes on it sends every call of the key,
 `danger` ones included.
-From Rust the same is `crate::apiscan::record_export(&crate::apiscan::e2e_root(), "<run folder>", Some("3/4"), Some("4/4"))`.
+From Rust the same is `crate::apiscan::record_export(&crate::apiscan::e2e_root(), "<run folder>", Some("3/4"))`.

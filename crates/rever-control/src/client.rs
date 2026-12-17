@@ -45,9 +45,6 @@ fn tool_text(result: &Value) -> (String, bool) {
 impl ControlClient {
     /// `path` is the socket the app published; `token` comes from the same file.
     pub fn connect(path: &str, token: &str) -> Result<Self, String> {
-        // The endpoint file carries the HTTP-era `Bearer …` header; the socket
-        // ticket is just the token.
-        let token = token.trim_start_matches("Bearer ").trim();
         let stream =
             UnixStream::connect(path).map_err(|error| format!("control socket {path}: {error}"))?;
         stream

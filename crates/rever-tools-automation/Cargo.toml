@@ -3,7 +3,7 @@ name = "rever-tools-automation"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "MCP tools for macros, saved CLI commands and workflows"
+description = "Tools for macros, saved CLI commands and workflows"
 
 [dependencies]
 rever-tools-api = { path = "../rever-tools-api" }

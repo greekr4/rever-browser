@@ -3,7 +3,7 @@ name = "rever-tools-traffic"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "MCP tools over captured traffic: requests, bodies, HAR, diff, WebSocket, console, secrets"
+description = "Tools over captured traffic: requests, bodies, HAR, diff, WebSocket, console, secrets"
 
 [dependencies]
 rever-tools-api = { path = "../rever-tools-api" }

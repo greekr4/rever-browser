@@ -112,14 +112,20 @@ mod tests {
 
     #[test]
     fn allows_regular_app_tools_without_asking() {
-        let (waits, answer) = ask(cli_request("mcp__rever-traffic__list_requests", json!({})));
+        let (waits, answer) = ask(cli_request(
+            "Bash",
+            json!({"command":"revb call list_requests"}),
+        ));
         assert!(!waits);
         assert!(answer.is_some(), "the call was not answered");
     }
 
     #[test]
     fn auto_approve_does_not_ask_for_risky_app_tools() {
-        let (waits, answer) = ask(cli_request("mcp__rever-traffic__intruder_run", json!({})));
+        let (waits, answer) = ask(cli_request(
+            "Bash",
+            json!({"command":"revb call intruder_run"}),
+        ));
         assert!(!waits);
         assert!(answer.is_some(), "the call was not answered");
     }
@@ -128,7 +134,7 @@ mod tests {
     fn without_auto_approve_asks_user_for_risky_app_tools() {
         let (waits, answer) = ask_as(
             false,
-            cli_request("mcp__rever-traffic__intruder_run", json!({})),
+            cli_request("Bash", json!({"command":"revb call intruder_run"})),
         );
         assert!(waits);
         assert_eq!(answer, None);
@@ -155,11 +161,11 @@ mod tests {
     }
 
     #[test]
-    fn similarly_named_tool_of_other_server_is_outside_tool() {
-        let request = cli_request("mcp__rever-traffic-evil__list_requests", json!({}));
+    fn similarly_named_external_tool_is_outside_tool() {
+        let request = cli_request("external_list_requests", json!({}));
         assert_eq!(
             outside_tool(&request).as_deref(),
-            Some("mcp__rever-traffic-evil__list_requests")
+            Some("external_list_requests")
         );
     }
 

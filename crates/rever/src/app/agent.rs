@@ -131,12 +131,15 @@ impl Browser {
             // The same sandbox folder the Electron app gives its agents.
             let scratch = data_dir().join("agent-scratch");
             let wake = self.wake.clone();
-            let mcp = self
-                .mcp
+            let control = self
+                .control
                 .as_ref()
-                .map(|mcp| (mcp.url.as_str(), mcp.auth_header.as_str()));
+                .map(|control| (control.url.as_str(), control.token.as_str()));
             let model = self.chat_model.as_ref().map(|(id, _)| id.as_str());
-            let profile = self.mcp.as_ref().map(|mcp| mcp.tool_profile().clone());
+            let profile = self
+                .control
+                .as_ref()
+                .map(|control| control.tool_profile().clone());
             let wake = move || {
                 let _ = wake.unbounded_send(());
             };
@@ -144,7 +147,7 @@ impl Browser {
                 self.chat_agent,
                 model,
                 &scratch,
-                mcp,
+                control,
                 profile,
                 wake,
             )?);

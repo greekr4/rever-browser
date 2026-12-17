@@ -3,7 +3,7 @@ name = "rever-tools-scripts"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "MCP tools for script and WASM analysis, execution traces, listeners and crypto tracing"
+description = "Tools for script and WASM analysis, execution traces, listeners and crypto tracing"
 
 [dependencies]
 rever-tools-api = { path = "../rever-tools-api" }

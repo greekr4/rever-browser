@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/scripts.ts` — the bundle-analysis tools:
+//! The bundle-analysis tools:
 //! list_scripts, grep_script, grep_scripts, extract_context, detect_bundler and
 //! deobfuscate_script, over the script bodies already in the traffic store.
 //!

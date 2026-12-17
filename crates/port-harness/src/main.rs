@@ -7,7 +7,7 @@
 //! Coverage is read from the sources, not from a hand-kept list:
 //!   * a Rust file counts as the port of a TypeScript file when it says
 //!     "Port of `src/...`" in a comment;
-//!   * an MCP tool counts as ported when a Rust file registers it as `ToolDef::new("name"`.
+//!   * a tool counts as ported when a Rust file registers it as `ToolDef::new("name"`.
 //!
 //! Behavior checks launch the real app against a fixture server started here.
 //! The result is also written to target/port-status.json. Exit code 1 if a check fails.
@@ -37,7 +37,7 @@ while IFS= read -r line; do
       answers=$((answers + 1))
       if [ "$answers" -eq 1 ]; then
         shell=$verdict
-        printf '%s\n' '{"type":"control_request","request_id":"p2","request":{"subtype":"can_use_tool","tool_name":"mcp__rever-traffic__list_requests","input":{}}}'
+        printf '%s\n' '{"type":"control_request","request_id":"p2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"revb call list_requests"}}}'
       else
         printf '%s\n' "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"reply, shell $shell, own tool $verdict\"}}}"
         printf '%s\n' '{"type":"result","subtype":"success","stop_reason":"end_turn"}'
@@ -109,7 +109,6 @@ fn main() {
     };
     let tools: BTreeSet<String> = ts
         .iter()
-        .filter(|(path, _)| path.starts_with("src/main/mcp/"))
         .flat_map(|(_, text)| string_after(text, "registerTool("))
         .collect();
 
@@ -157,7 +156,7 @@ fn main() {
         count("src/preload/") + count("src/shared/"),
         lines("src/preload/") + lines("src/shared/")
     );
-    println!("  MCP tools       {:>4}", tools.len());
+    println!("  tools           {:>4}", tools.len());
     println!("== Coverage (Rust port) ==");
     println!(
         "  Rust written    {:>4} files  {:>6} lines",
@@ -175,7 +174,7 @@ fn main() {
         println!("      {file}");
     }
     println!(
-        "  MCP tools       {:>4} / {}",
+        "  tools           {:>4} / {}",
         ported_tools.len(),
         tools.len()
     );
@@ -230,12 +229,12 @@ fn main() {
         "inventory": {
             "mainFiles": count("src/main/"), "mainLines": lines("src/main/"),
             "interfaceFiles": count("src/renderer/"), "interfaceLines": lines("src/renderer/"),
-            "tsFiles": ts.len(), "tsLines": lines("src/"), "mcpTools": tools.len(),
+            "tsFiles": ts.len(), "tsLines": lines("src/"), "tools": tools.len(),
         },
         "coverage": {
             "rustFiles": rust_files.len(), "rustLines": rust_lines,
             "tsFilesPorted": ported_files, "tsLinesPorted": ported_lines,
-            "mcpToolsPorted": ported_tools, "cratePatches": patches,
+            "toolsPorted": ported_tools, "cratePatches": patches,
         },
         "checks": checks.iter().map(|(name, ok, detail)| json!({ "name": name, "pass": ok, "detail": detail })).collect::<Vec<_>>(),
     });
@@ -298,9 +297,9 @@ fn app_checks(root: &Path) -> Vec<(String, bool, String)> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-    // While the app is up (it quits by itself after 8 seconds), call its MCP server the
+    // While the app is up (it quits by itself after 8 seconds), call its control server the
     // way an outside agent does: through the endpoint file and revb.
-    let mcp = |args: &[&str]| {
+    let control = |args: &[&str]| {
         Command::new(root.join("target/debug/revb"))
             .args(args)
             .env("REVER_USER_DATA_DIR", &user_data)
@@ -319,10 +318,10 @@ fn app_checks(root: &Path) -> Vec<(String, bool, String)> {
     }
     // The fixture's fetch and XHR need a moment to be captured.
     std::thread::sleep(Duration::from_secs(3));
-    let (mcp_tools, mcp_requests, mcp_storage) = (
-        mcp(&["list"]),
-        mcp(&["call", "list_requests"]),
-        mcp(&["call", "local_storage_get"]),
+    let (catalog_tools, control_requests, control_storage) = (
+        control(&["list"]),
+        control(&["call", "list_requests"]),
+        control(&["call", "local_storage_get"]),
     );
     let launched = child.and_then(|mut child| child.wait());
     let state: Value = fs::read_to_string(out_dir.join("state.json"))
@@ -398,21 +397,21 @@ fn app_checks(root: &Path) -> Vec<(String, bool, String)> {
             format!("chat = {}", Value::Array(chat.clone())),
         ),
         (
-            "the agent may call the app's own MCP tools; a shell request is rejected".into(),
+            "the agent may call the app's own tools; a shell request is rejected".into(),
             chat.get(1)
                 .and_then(|line| line["text"].as_str())
                 .is_some_and(|text| text.ends_with("shell rejected, own tool allowed")),
             String::new(),
         ),
         (
-            "MCP server answers an outside client with the captured requests".into(),
-            mcp_requests.contains("/api/items") && mcp_requests.contains("/api/login"),
-            format!("{} tools listed", mcp_tools.lines().count()),
+            "control server answers an outside client with the captured requests".into(),
+            control_requests.contains("/api/items") && control_requests.contains("/api/login"),
+            format!("{} tools listed", catalog_tools.lines().count()),
         ),
         (
-            "an MCP tool reaches the page (localStorage read through the engine)".into(),
-            mcp_storage.contains("harness-key") && mcp_storage.contains("harness-value"),
-            mcp_storage.chars().take(120).collect(),
+            "a tool reaches the page (localStorage read through the engine)".into(),
+            control_storage.contains("harness-key") && control_storage.contains("harness-value"),
+            control_storage.chars().take(120).collect(),
         ),
     ]
 }
@@ -465,7 +464,7 @@ mod tests {
 
     #[test]
     fn finds_string_after_marker_across_newlines_and_quote_kinds() {
-        let ts = "mcp.registerTool(\n    'list_requests',\n  {})\nmcp.registerTool(\"get_request\", {})\nregisterTool(name)";
+        let ts = "registry.registerTool(\n    'list_requests',\n  {})\nregistry.registerTool(\"get_request\", {})\nregisterTool(name)";
         assert_eq!(
             string_after(ts, "registerTool("),
             ["list_requests", "get_request"]

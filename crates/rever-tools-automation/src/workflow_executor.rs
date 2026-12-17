@@ -1,6 +1,6 @@
 //! Port of `src/main/workflow-executor.ts` — the deterministic workflow runner.
 //!
-//! Executes a fixed list of MCP tool calls in order, with no model in the loop.
+//! Executes a fixed list of tool calls in order, with no model in the loop.
 //! Tools act on the page the agent's browser tools use. Variable substitution
 //! ({{var}}) is resolved before steps arrive here, so this stays a plain
 //! sequencer.
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::time::{Instant, sleep};
 
-use crate::bridge::{ToolOutcome, call_mcp_tool};
+use crate::bridge::{ToolOutcome, call_tool};
 use crate::js::{
     JS_SPACE, array_index, js_number, js_regex, js_string, js_trim, js_truthy, json_stringify,
     utf16_prefix,
@@ -283,7 +283,7 @@ pub fn substitute(value: &Value, vars: &Map<String, Value>) -> Value {
 }
 
 // ── AI step ─────────────────────────────────────────────────────────────────
-// A macro step can call the agent instead of an MCP tool. The session is
+// A macro step can call the agent instead of a tool. The session is
 // spawned on first use and torn down when the run ends, so a macro never
 // disturbs (or depends on) the chat panel's conversation.
 
@@ -549,7 +549,7 @@ pub async fn run_workflow(
                         .await
                         .map(|(text, value)| (text, false, value))
                 } else {
-                    call_mcp_tool(ctx, &step.tool, input)
+                    call_tool(ctx, &step.tool, input)
                         .await
                         .map(|ToolOutcome { text, is_error }| (text.clone(), is_error, json!(text)))
                 }
@@ -705,7 +705,7 @@ pub async fn run_pipeline(
                     taken: None,
                 };
                 on_progress(progress(PipeStatus::Running));
-                let outcome = match call_mcp_tool(ctx, tool, input.clone()).await {
+                let outcome = match call_tool(ctx, tool, input.clone()).await {
                     Ok(outcome) => outcome,
                     Err(text) => ToolOutcome {
                         text,
@@ -997,10 +997,7 @@ mod tests {
     async fn unknown_tool_and_unconnected_registry_become_step_errors() {
         let ctx = with_tools();
         let (results, _) = run(&ctx, &[step("nope", json!({}))]).await;
-        assert_eq!(
-            results[0].error.as_deref(),
-            Some("MCP error -32602: Tool nope not found")
-        );
+        assert_eq!(results[0].error.as_deref(), Some("Tool nope not found"));
 
         let bare = context();
         let (results, seen) = run(&bare, &[step("echo", json!({})), step("echo", json!({}))]).await;
@@ -1532,7 +1529,7 @@ mod tests {
                 json!({ "nodeId": "c", "tool": "echo", "status": "done", "output": "echo:{\"recover\":1}" }),
                 json!({ "nodeId": "d", "status": "branch", "taken": "else" }),
                 json!({ "nodeId": "e", "tool": "missing", "status": "running" }),
-                json!({ "nodeId": "e", "tool": "missing", "status": "error", "error": "MCP error -32602: Tool missing not found" }),
+                json!({ "nodeId": "e", "tool": "missing", "status": "error", "error": "Tool missing not found" }),
                 // A failing tool does not stop a pipeline; the list goes on.
                 json!({ "nodeId": "f", "tool": "echo", "status": "running" }),
                 json!({ "nodeId": "f", "tool": "echo", "status": "done", "output": "echo:{}" }),

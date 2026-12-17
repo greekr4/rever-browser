@@ -107,7 +107,7 @@ impl Outbox {
     }
 }
 
-/// True while a user-confirmed Red Team scan runs: the app's own risky MCP
+/// True while a user-confirmed Red Team scan runs: the app's own risky browser
 /// tools (probes, mutated replays) auto-approve for its worker turns. The
 /// capture-not-send fence stays the safety net — off loopback it still answers
 /// mutations with a synthetic 204. Chat turns cannot run concurrently with a
@@ -270,8 +270,7 @@ pub struct AgentSession {
     no_tools: bool,
 }
 
-/// The CLI's arguments. The app's tools are a CLI (`revb`), so no MCP server is
-/// configured; `--strict-mcp-config` still keeps the user's own out.
+/// Shell agents learn the app tools through the revb guide.
 fn cli_args(model: Option<&str>) -> Vec<String> {
     claude_cli_args(model)
 }
@@ -400,18 +399,16 @@ impl AgentSession {
     /// `model` is the CLI's `--model`; `None` leaves the CLI's own default.
     pub fn spawn(
         cwd: &Path,
-        mcp: Option<(&str, &str)>,
         model: Option<&str>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        Self::spawn_with_env(cwd, mcp, model, &[], wake)
+        Self::spawn_with_env(cwd, model, &[], wake)
     }
 
     /// [`AgentSession::spawn`] with extra env for the CLI (another backend, as
     /// [`crate::chat_agents::glm_cli_env`] gives).
     pub fn spawn_with_env(
         cwd: &Path,
-        _mcp: Option<(&str, &str)>,
         model: Option<&str>,
         env: &[(&str, String)],
         wake: impl Fn() + Send + Sync + 'static,
@@ -586,11 +583,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attaches_no_mcp_servers() {
+    fn keeps_the_agent_isolated_from_user_settings() {
         let args = cli_args(None);
-        let at = args.iter().position(|arg| arg == "--mcp-config").unwrap();
-        let config: Value = serde_json::from_str(&args[at + 1]).unwrap();
-        assert_eq!(config["mcpServers"], json!({}));
         assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
         // 빈 값 인자가 제자리에 남아야 한다(뒤 인자를 값으로 먹지 않게).
         let at = args

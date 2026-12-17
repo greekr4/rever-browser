@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/intercept.ts` — intercept rules, the requests they
+//! Intercept rules, the requests they
 //! hold, and replaying a captured request.
 //!
 //! The bookkeeping the TypeScript kept in `chrome-cdp.ts` module variables (the
@@ -1796,9 +1796,11 @@ mod tests {
         capture(&context, "req-1", "http://127.0.0.1:9/", "GET");
         let args = json!({ "requestId": "req-1", "overrides": { "header": { "a": "b" } } });
         let error = call(&ReplayRequest, &context, args).await.unwrap_err();
-        assert!(error.starts_with(
-            "MCP error -32602: Input validation error: Invalid arguments for tool replay_request: ["
-        ));
+        assert!(
+            error.starts_with(
+                "Input validation error: Invalid arguments for tool replay_request: ["
+            )
+        );
         assert!(error.contains("Unrecognized key: \\\"header\\\""));
     }
 

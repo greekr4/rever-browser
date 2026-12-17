@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/exec_trace.ts` — exec_trace: record which
+//! `exec_trace`: record which
 //! JavaScript functions run during an action, via V8 precise coverage.
 //!
 //! The recording itself needs the Chrome DevTools Protocol's Profiler domain,

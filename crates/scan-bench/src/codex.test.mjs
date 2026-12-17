@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { callArgs, allowed, usage, verified, CODEX_ARGS } from "./codex.mjs";
 
-test("codex_starts_with_no_shell_web_search_or_mcp_server", () => {
+test("codex_starts_with_no_shell_web_search", () => {
   const overrides = CODEX_ARGS.flatMap((arg, i) => CODEX_ARGS[i - 1] === "-c" ? [arg] : []);
-  assert.deepEqual(overrides, ['web_search="disabled"', "mcp_servers={}"]);
+  assert.deepEqual(overrides, ['web_search="disabled"']);
   assert.ok(CODEX_ARGS.includes("shell_tool"));
 });
 

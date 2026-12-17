@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/cdp-eval.ts` — evaluating in the page, and the overlay
+//! Evaluating in the page, and the overlay
 //! calls that show the agent's actions on it.
 //!
 //! `Runtime.evaluate` over the debugger is `Browser::evaluate` here: the engine

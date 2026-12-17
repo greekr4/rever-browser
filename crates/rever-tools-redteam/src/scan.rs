@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/scan.ts` — `redteam_start`.
+//! `redteam_start`.
 //!
 //! Launch the deterministic Red Team pipeline (the one behind the Scan
 //! tab): discovery → parallel per-tab worker agents → optional probe phase →
@@ -459,9 +459,9 @@ mod tests {
         let args = json!({ "url": "https://example.com/", "pages": 1.5, "intensity": "loud" });
         let (is_error, text) = run(&ctx, args).await;
         assert!(is_error);
-        assert!(text.starts_with(
-            "MCP error -32602: Input validation error: Invalid arguments for tool redteam_start: "
-        ));
+        assert!(
+            text.starts_with("Input validation error: Invalid arguments for tool redteam_start: ")
+        );
         assert!(text.contains("Invalid input: expected int, received number"));
         assert!(
             text.contains(r#"Invalid option: expected one of \"readonly\"|\"probe\"|\"redteam\""#)

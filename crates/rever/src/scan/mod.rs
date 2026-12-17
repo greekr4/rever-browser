@@ -1032,7 +1032,7 @@ pub struct ScanRun {
     /// next pump to hand them to the app for persistence.
     pending_machine_findings: Vec<MachineFinding>,
     pub report: String,
-    /// Final report data, so adding the MCP instructions never rereads the capture.
+    /// Final report data for the HTML export.
     pub html_input: Option<Box<rever_scan_report::ReportInput>>,
     pub report_endpoints: Option<usize>,
     pub api_tables: Option<ApiTables>,
@@ -1156,7 +1156,7 @@ pub struct ScanRun {
 /// How the orchestrator spawns sessions: (prompt, label) → a live session.
 pub type Spawner<'a> = dyn FnMut(&str) -> Result<AgentSession, String> + 'a;
 
-/// The dialog (and MCP `scan:launch`) speak the UI vocabulary
+/// The dialog uses the UI vocabulary
 /// "readonly" | "probe" | "redteam"; the orchestrator's full-power level is
 /// "full". One mapping so the Red Team button can never arrive neutered.
 pub fn orchestrator_intensity(level: &str) -> &'static str {
@@ -6199,7 +6199,7 @@ mod tests {
             "not saved: negative / false-positive results aren't recorded (scan-noise policy)"
         ));
         assert!(!finding_saved(
-            "MCP error -32602: Input validation error: Invalid arguments for tool finding_add"
+            "Input validation error: Invalid arguments for tool finding_add"
         ));
         assert!(!finding_saved(""));
     }

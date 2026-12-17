@@ -1,4 +1,4 @@
-//! Port of `src/main/mcp/tools/sqli_probe.ts` — confirm SQL injection at a
+//! Confirm SQL injection at a
 //! request parameter. Fires a bare-quote error payload and a nonce arithmetic
 //! boolean pair (`z..z' OR a*b=ab-- -` vs `=ab+1`): the pair is confirmed only
 //! when the two responses differ after payload echoes are stripped, i.e. the
