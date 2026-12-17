@@ -167,10 +167,10 @@ fn detect_antibot_vm(ctx: &ToolContext, request_id: &str) -> ToolResult {
     };
     let recommendation = match verdict {
         "likely-vm" => {
-            "Do NOT sink time into static deobfuscation. Treat it as a VM: hook the runtime (crypto_trace for signing, inject_add to wrap the token builder) and capture the generated value in-browser. Step-by-step procedure: docs/jsvmp-recovery.md."
+            "Do NOT sink time into static deobfuscation. Treat it as a VM: hook the runtime (crypto_trace for signing, inject_add to wrap the token builder) and capture the generated value in-browser."
         }
         "possibly-obfuscated" => {
-            "Some obfuscation present; try deobfuscate_script, but be ready to fall back to a runtime hook (see docs/jsvmp-recovery.md)."
+            "Some obfuscation present; try deobfuscate_script, but be ready to fall back to a runtime hook."
         }
         _ => {
             "Reads as ordinary/minified code — static analysis (grep_scripts, sourcemap, deobfuscate_script) is fine."
@@ -182,9 +182,6 @@ fn detect_antibot_vm(ctx: &ToolContext, request_id: &str) -> ToolResult {
     out.insert("score".into(), json!(score));
     out.insert("verdict".into(), json!(verdict));
     out.insert("recommendation".into(), json!(recommendation));
-    if verdict != "ordinary" {
-        out.insert("playbook".into(), json!("docs/jsvmp-recovery.md"));
-    }
     out.insert("signals".into(), json!(signals));
     ok(json_stringify(&Value::Object(out), true))
 }
@@ -364,7 +361,7 @@ mod tests {
         let (failed, text) = detect(&ctx, "vm").await;
         assert!(!failed);
         assert!(text.starts_with(
-            "{\n  \"requestId\": \"vm\",\n  \"url\": \"https://cdn.test/vm.js\",\n  \"score\": 11,\n  \"verdict\": \"likely-vm\",\n  \"recommendation\": \"Do NOT sink time into static deobfuscation. Treat it as a VM: hook the runtime (crypto_trace for signing, inject_add to wrap the token builder) and capture the generated value in-browser. Step-by-step procedure: docs/jsvmp-recovery.md.\",\n  \"playbook\": \"docs/jsvmp-recovery.md\",\n  \"signals\": [\n"
+            "{\n  \"requestId\": \"vm\",\n  \"url\": \"https://cdn.test/vm.js\",\n  \"score\": 11,\n  \"verdict\": \"likely-vm\",\n  \"recommendation\": \"Do NOT sink time into static deobfuscation. Treat it as a VM: hook the runtime (crypto_trace for signing, inject_add to wrap the token builder) and capture the generated value in-browser.\",\n  \"signals\": [\n"
         ));
         assert_eq!(hits(&body), "+++++++");
         assert_eq!(detail(&body, 3), "large _0x string table found");
@@ -391,7 +388,7 @@ mod tests {
             let (failed, text) = detect(&ctx, id).await;
             assert!(!failed);
             assert!(text.contains(&format!(
-                "  \"score\": {score},\n  \"verdict\": \"possibly-obfuscated\",\n  \"recommendation\": \"Some obfuscation present; try deobfuscate_script, but be ready to fall back to a runtime hook (see docs/jsvmp-recovery.md).\",\n  \"playbook\": \"docs/jsvmp-recovery.md\",\n"
+                "  \"score\": {score},\n  \"verdict\": \"possibly-obfuscated\",\n  \"recommendation\": \"Some obfuscation present; try deobfuscate_script, but be ready to fall back to a runtime hook.\",\n  \"signals\": [\n"
             )));
         }
         // Two points are still ordinary.
