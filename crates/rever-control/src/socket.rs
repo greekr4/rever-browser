@@ -8,7 +8,14 @@
 //! → {"token":"…","tool":"list_requests","args":{}}
 //! ← {"ok":true,"result":{…}}
 //! ← {"ok":false,"error":"…"}
+//! ← {"ok":false,"error":"…","code":"approval_required"}
 //! ```
+//!
+//! The token in `control-endpoint.json` opens it. What a caller may then run
+//! depends on who it is, not on a secret: a process the app started (an agent
+//! worker, or a revb that worker runs) gets [`Access::Full`], every other
+//! process [`Access::ReadOnly`]. The kernel names the peer's pid, so there is
+//! no key to copy out of an environment. The handler decides what each may run.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -48,10 +55,21 @@ impl Call {
     }
 }
 
+/// Which secret the caller presented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// The app's own process tree: every tool.
+    Full,
+    /// Any other process with the endpoint file's token: read tools only.
+    ReadOnly,
+}
+
 /// What the transport hands back: a tool result, or the reason there is none.
 pub struct Reply {
     pub ok: bool,
     pub payload: Value,
+    /// A stable code for an error a client should tell apart.
+    pub code: Option<&'static str>,
 }
 
 impl Reply {
@@ -59,6 +77,7 @@ impl Reply {
         Self {
             ok: true,
             payload: value,
+            code: None,
         }
     }
 
@@ -67,21 +86,30 @@ impl Reply {
         Self {
             ok: false,
             payload: Value::String(message),
+            code: None,
+        }
+    }
+
+    /// An error with a stable `code` beside its text.
+    pub fn refused(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code: Some(code),
+            ..Self::error(message)
         }
     }
 
     fn to_line(&self) -> String {
-        let envelope = if self.ok {
-            json!({ "ok": true, "result": self.payload })
-        } else {
-            json!({ "ok": false, "error": self.payload })
+        let envelope = match (self.ok, self.code) {
+            (true, _) => json!({ "ok": true, "result": self.payload }),
+            (false, None) => json!({ "ok": false, "error": self.payload }),
+            (false, Some(code)) => json!({ "ok": false, "error": self.payload, "code": code }),
         };
         format!("{envelope}\n")
     }
 }
 
 /// Runs one call. The adapter crate owns dispatch; this module owns the wire.
-pub type Handler = Arc<dyn Fn(Call) -> Reply + Send + Sync>;
+pub type Handler = Arc<dyn Fn(Call, Access) -> Reply + Send + Sync>;
 
 /// A listening socket. Dropping it stops the accept loop and removes the file.
 pub struct ControlServer {
@@ -121,8 +149,15 @@ impl Drop for ControlServer {
 /// Binds `path` and answers calls in the background.
 ///
 /// The file is created with mode 0600, so only the user can connect at all;
-/// the token catches a client that somehow got past the file.
-pub fn serve(path: &Path, token: &str, handler: Handler) -> Result<ControlServer, String> {
+/// the token catches a client that somehow got past the file. A client whose
+/// process descends from `trusted_root` (the app's own pid) gets
+/// [`Access::Full`]; `None` trusts nobody.
+pub fn serve(
+    path: &Path,
+    token: &str,
+    trusted_root: Option<u32>,
+    handler: Handler,
+) -> Result<ControlServer, String> {
     // A live listener means another instance already serves this path. Taking
     // the file over would leave that instance running but unreachable.
     if UnixStream::connect(path).is_ok() {
@@ -146,7 +181,7 @@ pub fn serve(path: &Path, token: &str, handler: Handler) -> Result<ControlServer
         .map_err(|e| format!("failed to lock down {path:?}: {e}"))?;
 
     let stop = Arc::new(AtomicBool::new(false));
-    let token = token.to_owned();
+    let token: Arc<str> = token.into();
     let owned_path = path.to_path_buf();
     let thread_stop = stop.clone();
     let thread = std::thread::Builder::new()
@@ -163,11 +198,17 @@ pub fn serve(path: &Path, token: &str, handler: Handler) -> Result<ControlServer
                         }
                         let token = token.clone();
                         let handler = handler.clone();
+                        // Asked once, as the client connects: the kernel keeps
+                        // the pid of the process that called connect().
+                        let access = match (trusted_root, peer_pid(&stream)) {
+                            (Some(root), Some(pid)) if descends_from(pid, root) => Access::Full,
+                            _ => Access::ReadOnly,
+                        };
                         // One thread per client: a scan's workers may all be
                         // talking at once, and each call blocks on the page.
                         let _ = std::thread::Builder::new()
                             .name("rever-control-client".to_owned())
-                            .spawn(move || serve_client(stream, &token, &handler));
+                            .spawn(move || serve_client(stream, &token, access, &handler));
                     }
                     // Nobody is waiting: sleep a tick and look at the flag.
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -187,14 +228,80 @@ pub fn serve(path: &Path, token: &str, handler: Handler) -> Result<ControlServer
     })
 }
 
-fn serve_client(stream: UnixStream, token: &str, handler: &Handler) {
+/// The pid of the process at the other end of `stream`.
+#[cfg(target_os = "macos")]
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `pid`, which outlives the call.
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &raw mut len,
+        )
+    };
+    (status == 0 && pid > 0).then_some(pid as u32)
+}
+
+/// shortcut: no peer pid off macOS, so every client is read-only there; add
+/// SO_PEERCRED when the app ships for Linux.
+#[cfg(not(target_os = "macos"))]
+fn peer_pid(_: &UnixStream) -> Option<u32> {
+    None
+}
+
+/// The parent of `pid`, if it is still running.
+#[cfg(target_os = "macos")]
+fn parent_pid(pid: u32) -> Option<u32> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    (written == size).then_some(info.pbi_ppid)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn parent_pid(_: u32) -> Option<u32> {
+    None
+}
+
+/// Whether `pid` is `root` or one of its descendants. An orphan is handed to
+/// launchd, so a process that outlived its agent loses access, never gains it.
+pub fn descends_from(pid: u32, root: u32) -> bool {
+    let mut current = pid;
+    // A process tree is never this deep; the bound only guards a cycle.
+    for _ in 0..64 {
+        if current == root {
+            return true;
+        }
+        match parent_pid(current) {
+            Some(parent) if parent > 1 && parent != current => current = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn serve_client(stream: UnixStream, token: &str, access: Access, handler: &Handler) {
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
     let mut writer = stream;
     for line in BufReader::new(read_half).lines() {
         let reply = match line {
-            Ok(line) if !line.trim().is_empty() => answer(&line, token, handler),
+            Ok(line) if !line.trim().is_empty() => answer(&line, token, access, handler),
             Ok(_) => continue,
             Err(_) => break,
         };
@@ -205,7 +312,7 @@ fn serve_client(stream: UnixStream, token: &str, handler: &Handler) {
     }
 }
 
-fn answer(line: &str, token: &str, handler: &Handler) -> Reply {
+fn answer(line: &str, token: &str, access: Access, handler: &Handler) -> Reply {
     let Ok(request) = serde_json::from_str::<Value>(line) else {
         return Reply::error("request is not JSON");
     };
@@ -213,7 +320,7 @@ fn answer(line: &str, token: &str, handler: &Handler) -> Reply {
         return Reply::error("bad token");
     }
     match Call::parse(&request) {
-        Ok(call) => (handler)(call),
+        Ok(call) => (handler)(call, access),
         Err(message) => Reply::error(message),
     }
 }
@@ -224,7 +331,11 @@ mod tests {
     use std::io::BufWriter;
 
     fn echo_handler() -> Handler {
-        Arc::new(|call: Call| Reply::result(json!({ "tool": call.tool, "args": call.args })))
+        Arc::new(|call: Call, access: Access| {
+            Reply::result(
+                json!({ "tool": call.tool, "args": call.args, "full": access == Access::Full }),
+            )
+        })
     }
 
     fn temp_socket(label: &str) -> PathBuf {
@@ -252,7 +363,7 @@ mod tests {
     #[test]
     fn takes_tool_call_and_returns_result() {
         let path = temp_socket("call");
-        let server = serve(&path, "t0ken", echo_handler()).unwrap();
+        let server = serve(&path, "t0ken", None, echo_handler()).unwrap();
         let reply = send(
             &path,
             r#"{"token":"t0ken","tool":"list_requests","args":{"limit":2}}"#,
@@ -260,6 +371,71 @@ mod tests {
         assert_eq!(reply["ok"], true);
         assert_eq!(reply["result"]["tool"], "list_requests");
         assert_eq!(reply["result"]["args"]["limit"], 2);
+        assert_eq!(
+            reply["result"]["full"], false,
+            "the endpoint token is read-only"
+        );
+        server.close();
+    }
+
+    #[test]
+    fn a_client_in_the_trusted_process_tree_gets_full_access() {
+        let path = temp_socket("tree");
+        let server = serve(&path, "t0ken", Some(std::process::id()), echo_handler()).unwrap();
+        let reply = send(&path, r#"{"token":"t0ken","tool":"browser_click"}"#);
+        assert_eq!(reply["result"]["full"], true);
+        server.close();
+    }
+
+    #[test]
+    fn a_client_outside_the_trusted_tree_stays_read_only() {
+        // A live process that is not an ancestor of this test.
+        let mut other = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let path = temp_socket("outside");
+        let server = serve(&path, "t0ken", Some(other.id()), echo_handler()).unwrap();
+        let reply = send(&path, r#"{"token":"t0ken","tool":"browser_click"}"#);
+        assert_eq!(reply["result"]["full"], false);
+        server.close();
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+
+    #[test]
+    fn the_right_token_is_still_required_inside_the_tree() {
+        let path = temp_socket("treetok");
+        let server = serve(&path, "t0ken", Some(std::process::id()), echo_handler()).unwrap();
+        let reply = send(&path, r#"{"token":"wrong","tool":"browser_click"}"#);
+        assert_eq!(reply["error"], "bad token");
+        server.close();
+    }
+
+    #[test]
+    fn descent_follows_parents_and_never_children() {
+        let me = std::process::id();
+        let parent = std::os::unix::process::parent_id();
+        assert!(descends_from(me, me));
+        assert!(
+            descends_from(me, parent),
+            "a child descends from its parent"
+        );
+        assert!(!descends_from(parent, me), "a parent is not a descendant");
+        assert!(!descends_from(me, u32::MAX));
+    }
+
+    #[test]
+    fn refusal_carries_its_code() {
+        let path = temp_socket("code");
+        let handler: Handler =
+            Arc::new(|_: Call, _: Access| Reply::refused("approval_required", "needs approval"));
+        let server = serve(&path, "t0ken", None, handler).unwrap();
+        let reply = send(&path, r#"{"token":"t0ken","tool":"browser_click"}"#);
+        assert_eq!(
+            reply,
+            json!({ "ok": false, "error": "needs approval", "code": "approval_required" })
+        );
         server.close();
     }
 
@@ -270,8 +446,8 @@ mod tests {
         let path = temp_socket("big");
         let big = "x".repeat(256 * 1024);
         let handler: Handler =
-            Arc::new(move |_: Call| Reply::result(json!({ "text": big.clone() })));
-        let server = serve(&path, "t0ken", handler).unwrap();
+            Arc::new(move |_: Call, _: Access| Reply::result(json!({ "text": big.clone() })));
+        let server = serve(&path, "t0ken", None, handler).unwrap();
         let reply = send(&path, r#"{"token":"t0ken","tool":"big"}"#);
         assert_eq!(reply["result"]["text"].as_str().unwrap().len(), 256 * 1024);
         server.close();
@@ -280,8 +456,8 @@ mod tests {
     #[test]
     fn does_not_take_socket_from_other_live_server() {
         let path = temp_socket("busy");
-        let first = serve(&path, "t0ken", echo_handler()).unwrap();
-        let second = serve(&path, "t0ken", echo_handler());
+        let first = serve(&path, "t0ken", None, echo_handler()).unwrap();
+        let second = serve(&path, "t0ken", None, echo_handler());
         assert!(second.is_err(), "두 번째 서버가 같은 소켓을 잡으면 안 된다");
         // 빼앗기지 않았으니 첫 번째는 그대로 답한다.
         let reply = send(&path, r#"{"token":"t0ken","tool":"list_requests"}"#);
@@ -295,7 +471,7 @@ mod tests {
         // A crashed run leaves the file behind with nothing listening on it.
         drop(UnixListener::bind(&path).unwrap());
         assert!(path.exists());
-        let server = serve(&path, "t0ken", echo_handler()).unwrap();
+        let server = serve(&path, "t0ken", None, echo_handler()).unwrap();
         let reply = send(&path, r#"{"token":"t0ken","tool":"list_requests"}"#);
         assert_eq!(reply["ok"], true);
         server.close();
@@ -304,7 +480,7 @@ mod tests {
     #[test]
     fn rejects_wrong_token() {
         let path = temp_socket("token");
-        let server = serve(&path, "t0ken", echo_handler()).unwrap();
+        let server = serve(&path, "t0ken", None, echo_handler()).unwrap();
         let reply = send(&path, r#"{"token":"wrong","tool":"list_requests"}"#);
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["error"], "bad token");
@@ -314,7 +490,7 @@ mod tests {
     #[test]
     fn socket_file_opens_for_owner_only() {
         let path = temp_socket("mode");
-        let server = serve(&path, "t0ken", echo_handler()).unwrap();
+        let server = serve(&path, "t0ken", None, echo_handler()).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         server.close();
@@ -323,7 +499,7 @@ mod tests {
     #[test]
     fn close_removes_socket_file() {
         let path = temp_socket("close");
-        let server = serve(&path, "t0ken", echo_handler()).unwrap();
+        let server = serve(&path, "t0ken", None, echo_handler()).unwrap();
         assert!(path.exists());
         server.close();
         assert!(!path.exists());

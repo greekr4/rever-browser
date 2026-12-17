@@ -3,7 +3,8 @@
 //! Usage: rever [--panel=NAME] [--say=TEXT] [--self-check=DIR] [--ui-shot=DIR] [URL]
 //!        rever api list <api.json> | rever api call <api.json> <command> [--flag value ...]
 //!   --panel=NAME      start with a bottom panel open (traffic, console, ...).
-//!   --say=TEXT        send a chat message 2 seconds after start (port harness).
+//!   --say=TEXT        put TEXT in the chat composer 2 seconds after start; the user
+//!                     sends it. A debug build sends it itself (port harness).
 //!   --self-check=DIR  after 8 seconds write DIR/frame.png (the page as handed to the
 //!                     interface) and DIR/state.json, then quit. Used by the port harness.
 //!   --ui-shot=DIR     offscreen, write preview PNGs of the chip bar, command palette

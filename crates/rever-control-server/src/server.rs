@@ -9,6 +9,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_scope::scope::scope_off_warning;
+use rever_tool_profile::external_access::{
+    APPROVAL_REQUIRED, APPROVAL_REQUIRED_MESSAGE, external_may_call,
+};
+use rever_tools_api::caller::as_external;
 use rever_tools_api::tool::{Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{Content, ToolResult, err};
 use serde::Serialize;
@@ -16,6 +20,7 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 
 use rever_control::paging::ToolResultMore;
+use rever_control::socket::Access;
 use rever_control::tool_profile::ToolProfileSet;
 use rever_control::tool_profile_state::ToolProfileState;
 use rever_control::write_private_file;
@@ -250,7 +255,13 @@ impl Shared {
     /// static-analysis tools (scripts, crypto, wasm, probes, …) otherwise run
     /// invisibly, which makes the UI look frozen. This surfaces them in the AI
     /// activity overlay so the user always sees what the agent is doing.
-    async fn call_with_activity(&self, tool: Arc<dyn Tool>, name: &str, args: Value) -> ToolResult {
+    async fn call_with_activity(
+        &self,
+        tool: Arc<dyn Tool>,
+        name: &str,
+        args: Value,
+        access: Access,
+    ) -> ToolResult {
         let non_browser = !name.starts_with("browser_");
         if non_browser {
             let detail = summarize_tool_args(&tool.def().input_schema, &args);
@@ -272,7 +283,11 @@ impl Shared {
         // Its own task, so a tool that panics fails one call, not the session.
         let call = self.runtime.spawn(async move {
             let _busy = AgentBusy::enter(page);
-            as_tool_call(tool.call(&context, args)).await
+            let call = as_tool_call(tool.call(&context, args));
+            match access {
+                Access::Full => call.await,
+                Access::ReadOnly => as_external(call).await,
+            }
         });
         match call.await {
             Ok(res) => {
@@ -324,7 +339,7 @@ fn panic_message(failure: tokio::task::JoinError) -> String {
 
 /// Hands one socket call to the `Shared` dispatch.
 fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
-    Arc::new(move |call: rever_control::socket::Call| {
+    Arc::new(move |call: rever_control::socket::Call, access: Access| {
         let name = call.tool;
         let args = call.args;
         // Not a tool: the CLI's catalog, so `revb list` and `revb describe`
@@ -348,11 +363,19 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
         let Some(tool) = shared.find(&name) else {
             return rever_control::socket::Reply::error(format!("tool not found: {name}"));
         };
+        // Here and not in the CLI, so `revb call`, `revb run` steps and raw
+        // socket clients all meet the same rule.
+        if access == Access::ReadOnly && !external_may_call(&name, &args) {
+            return rever_control::socket::Reply::refused(
+                APPROVAL_REQUIRED,
+                APPROVAL_REQUIRED_MESSAGE,
+            );
+        }
         let runtime = shared.runtime.clone();
         let inner = shared.clone();
         // A socket thread is not a runtime thread, so blocking here is safe.
-        let result =
-            runtime.block_on(async move { inner.call_with_activity(tool, &name, args).await });
+        let result = runtime
+            .block_on(async move { inner.call_with_activity(tool, &name, args, access).await });
         match serde_json::to_value(result) {
             Ok(value) => rever_control::socket::Reply::result(value),
             Err(e) => rever_control::socket::Reply::error(e.to_string()),
@@ -367,12 +390,17 @@ pub struct ServerOptions {
     /// Reported as the server version (the app's version).
     pub version: String,
     pub page: Arc<dyn PageEvents>,
+    /// Clients in this process tree get every tool; others read only. The
+    /// default is this process, so the app's own agents and in-process clients
+    /// keep full access. `None` trusts nobody.
+    pub trusted_root: Option<u32>,
 }
 
 impl Default for ServerOptions {
     fn default() -> Self {
         Self {
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            trusted_root: Some(std::process::id()),
             page: Arc::new(NoPageEvents),
         }
     }
@@ -382,6 +410,8 @@ impl Default for ServerOptions {
 pub struct ToolServer {
     /// The socket's path. Named `url` because the app passes it around as one.
     pub url: String,
+    /// Published in `control-endpoint.json`. What a caller may run depends on
+    /// its process, not on this token.
     pub token: String,
     endpoint_file: PathBuf,
     profile: Arc<ToolProfileState>,
@@ -439,8 +469,13 @@ pub fn start_with(
 
     let socket_path = context.data_dir.join("control.sock");
     let version = shared.version.clone();
-    let control = rever_control::socket::serve(&socket_path, &token, socket_handler(shared))
-        .map_err(|e| format!("failed to open the control socket: {e}"))?;
+    let control = rever_control::socket::serve(
+        &socket_path,
+        &token,
+        options.trusted_root,
+        socket_handler(shared),
+    )
+    .map_err(|e| format!("failed to open the control socket: {e}"))?;
 
     let url = socket_path.to_string_lossy().into_owned();
     eprintln!("[control] listening on {url}");

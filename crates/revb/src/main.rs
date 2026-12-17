@@ -1,10 +1,15 @@
 mod flags;
+mod install;
 mod launch;
 mod result;
 
 use launch::Endpoint;
-use rever_control::{client::ControlClient, socket::Call};
+use rever_control::{
+    client::ControlClient,
+    socket::{Call, descends_from},
+};
 use rever_core::paths::user_data_dir;
+use rever_tool_profile::external_access::APPROVAL_REQUIRED;
 use serde_json::{Value, json};
 use std::{env, fs, io};
 
@@ -21,6 +26,11 @@ const USAGE: &str = "revb: drive Rever Browser
   revb eval <file.js | ->        evaluate JavaScript in the current page
   revb md <url>                  open a page and print Markdown
   revb endpoint                  show socket path, version and pid
+  revb install [--dry-run]       link ~/.local/bin/revb to this app's revb and
+                                 write the rever skill for Claude Code and Codex
+  revb uninstall [--dry-run]     remove only what revb install wrote
+
+Agents outside Rever get read tools only. A refused write exits with status 3.
 
 If the app is not running, revb starts it in the background and waits for its
 first tab (30 s). Only one of several parallel calls starts it.
@@ -30,13 +40,46 @@ first tab (30 s). Only one of several parallel calls starts it.
   REVER_LAUNCH_TIMEOUT=<seconds>  how long to wait for the app
   REVER_USER_DATA_DIR=<dir>       app data folder; a started app uses it too";
 
-/// The app's endpoint, starting the app first unless the caller opted out.
-fn endpoint(auto: bool) -> Result<Endpoint, String> {
-    let dir = user_data_dir(
+fn data_dir() -> std::path::PathBuf {
+    user_data_dir(
         |key| env::var(key).ok(),
         env::consts::OS,
         &env::var("HOME").unwrap_or_default(),
-    );
+    )
+}
+
+/// Whether this revb runs under the app, as its own agents' revb does. The
+/// server decides access the same way; this only picks the guide's text.
+fn inside_app() -> bool {
+    launch::read_endpoint(&data_dir())
+        .is_ok_and(|ep| descends_from(std::process::id(), ep.pid as u32))
+}
+
+/// `cli.md` for this caller: the `outside` or the `inside` part, never both.
+fn guide(inside: bool) -> String {
+    let (keep, drop) = if inside {
+        ("inside", "outside")
+    } else {
+        ("outside", "inside")
+    };
+    let mut out = String::new();
+    let mut dropping = false;
+    for line in GUIDE.lines() {
+        if line == format!("<!-- {drop} -->") {
+            dropping = true;
+        } else if line == format!("<!-- /{drop} -->") {
+            dropping = false;
+        } else if !dropping && !line.ends_with(&format!("{keep} -->")) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The app's endpoint, starting the app first unless the caller opted out.
+fn endpoint(auto: bool) -> Result<Endpoint, String> {
+    let dir = data_dir();
     if !auto {
         return launch::live(&dir);
     }
@@ -219,7 +262,7 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
         "skill" => {
-            println!("# revb {VERSION}\n\n{GUIDE}");
+            println!("# revb {VERSION}\n\n{}", guide(inside_app()));
             if args.iter().any(|arg| arg == "--full")
                 && let Err(error) = run_live(cmd, &args[1..], false)
             {
@@ -228,6 +271,7 @@ fn run() -> Result<(), String> {
             println!("{END}");
             return Ok(());
         }
+        "install" | "uninstall" => return setup(cmd, &args[1..]),
         "list" | "--list" | "endpoint" | "run" => (),
         "call" | "describe" | "md" | "eval" if args.len() > 1 => (),
         _ => return Err(USAGE.into()),
@@ -235,9 +279,79 @@ fn run() -> Result<(), String> {
     run_live(cmd, &args[1..], auto)
 }
 
+/// `revb install` and `revb uninstall`. Neither touches the app.
+fn setup(cmd: &str, args: &[String]) -> Result<(), String> {
+    let dry_run = match args {
+        [] => false,
+        [flag] if flag == "--dry-run" => true,
+        _ => return Err(format!("usage: revb {cmd} [--dry-run]")),
+    };
+    let home = env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(std::path::PathBuf::from)
+        .ok_or("HOME is not set")?;
+    let (steps, kept) = if cmd == "install" {
+        let exe = env::current_exe()
+            .and_then(|exe| exe.canonicalize())
+            .map_err(|e| format!("cannot find this revb: {e}"))?;
+        (
+            install::plan_install(&home, &exe, &install::stamp())?,
+            Vec::new(),
+        )
+    } else {
+        install::plan_uninstall(&home)
+    };
+    for step in &steps {
+        if dry_run {
+            println!("would {step}");
+        } else {
+            install::apply(step)?;
+            println!("{step}");
+        }
+    }
+    for line in kept {
+        println!("{line}");
+    }
+    if steps.is_empty() && cmd == "uninstall" {
+        println!("nothing to remove");
+    }
+    if cmd == "install"
+        && let Some(hint) = install::path_hint(&home, env::var_os("PATH").as_deref())
+    {
+        println!("{hint}");
+    }
+    Ok(())
+}
+
+/// 3 for a write an external caller may not make yet, else 1.
+fn exit_code(message: &str) -> i32 {
+    if message.ends_with(&format!("(error code: {APPROVAL_REQUIRED})")) {
+        3
+    } else {
+        1
+    }
+}
+
 fn main() {
     if let Err(message) = run() {
         eprintln!("revb: {message}");
-        std::process::exit(1);
+        std::process::exit(exit_code(&message));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guide_keeps_one_audience() {
+        let outside = guide(false);
+        assert!(outside.contains("## Read only") && !outside.contains("## You run inside Rever"));
+        let inside = guide(true);
+        assert!(inside.contains("## You run inside Rever") && !inside.contains("## Read only"));
+        for text in [&outside, &inside] {
+            assert!(!text.contains("<!--"), "{text}");
+            assert!(text.contains("## Work DOM first") && text.contains("## Commands"));
+        }
     }
 }

@@ -38,6 +38,14 @@ The built-in agent needs `claude` (Claude Code) on your PATH. Install `webcrack`
 
 Prefer to build it yourself? See the quick start below.
 
+## Use it from Claude Code or Codex
+
+```bash
+"/Applications/Rever Browser.app/Contents/MacOS/revb" install
+```
+
+This links `~/.local/bin/revb` to the app's CLI and writes the `rever` skill to `~/.claude/skills` (and `~/.codex/skills` when Codex is installed). A skill folder it did not write is moved to `skills-backup/rever-<date>` beside the skills folder. Sign in to sites inside Rever, then ask your agent to use Rever. Outside agents can read pages and captured traffic with credential headers masked; actions such as clicks and replays, and cookie or storage reads, are refused for now. Rever's own agents keep full access: the app tells them apart by process, not by a key. `revb uninstall` removes what `revb install` wrote.
+
 ## Quick start
 
 Paste this into Claude Code or any coding agent that can run a shell:

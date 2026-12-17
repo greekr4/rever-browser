@@ -1152,7 +1152,8 @@ pub(crate) struct Launch {
     pub url: Option<Url>,
     pub open_panel: Option<&'static str>,
     pub self_check: Option<String>,
-    /// A chat message to send shortly after start (port harness).
+    /// Chat text to put in the composer shortly after start; a debug build
+    /// sends it (port harness).
     pub say: Option<String>,
     /// Write preview PNGs of the new UI surfaces to this directory, then quit.
     pub ui_shot: Option<String>,
@@ -1979,7 +1980,17 @@ impl Browser {
         if let Some(text) = say {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                let _ = this.update(cx, |this, cx| this.send_chat(&text, cx));
+                let _ = this.update(cx, |this, cx| {
+                    // Anyone who can start the app could otherwise hand its
+                    // full-access agent a task, so a release build only fills
+                    // the composer and the user presses send. The port harness
+                    // runs a debug build and needs the message sent.
+                    if cfg!(debug_assertions) {
+                        this.send_chat(&text, cx);
+                    } else {
+                        this.push_draft(&text, cx);
+                    }
+                });
             })
             .detach();
         }
@@ -5286,6 +5297,32 @@ mod tests {
     };
 
     const LONG: Duration = Duration::from_secs(3600);
+
+    /// Fails when a tool is added without saying whether an external agent may
+    /// run it. Add the name to READ_TOOLS or WRITE_TOOLS in
+    /// rever-tool-profile/src/external_access.rs.
+    #[test]
+    fn every_registered_tool_has_an_external_access_class() {
+        use rever_tool_profile::external_access::{
+            APPROVAL_TOOLS, READ_TOOLS, WRITE_TOOLS, is_classified,
+        };
+        let mut names: Vec<String> = tool_registry()
+            .defs()
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        // The control server adds these two itself.
+        names.extend(["tool_result_more".to_owned(), "tool_profile_set".to_owned()]);
+        let missing: Vec<&String> = names.iter().filter(|name| !is_classified(name)).collect();
+        assert!(missing.is_empty(), "no access class: {missing:?}");
+        let stale: Vec<&&str> = READ_TOOLS
+            .iter()
+            .chain(APPROVAL_TOOLS)
+            .chain(WRITE_TOOLS)
+            .filter(|name| !names.iter().any(|known| known == *name))
+            .collect();
+        assert!(stale.is_empty(), "classified but not registered: {stale:?}");
+    }
 
     #[gpui::test]
     fn mixed_feed_scrolls_to_first_row_and_follows_new_picture_after_resize_and_filter(

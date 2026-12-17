@@ -280,7 +280,15 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let Some(entry) = store.get(request_id) else {
         return Err(format!("unknown requestId: {request_id}"));
     };
-    let text = serde_json::to_string_pretty(entry).map_err(|error| error.to_string())?;
+    let text = if rever_tools_api::caller::is_external() {
+        // A caller outside the app gets header names, not session secrets.
+        let mut value = serde_json::to_value(entry).map_err(|error| error.to_string())?;
+        rever_core::secret_scan::mask_credential_headers(&mut value);
+        serde_json::to_string_pretty(&value)
+    } else {
+        serde_json::to_string_pretty(entry)
+    }
+    .map_err(|error| error.to_string())?;
     let summarize = || LargeEntrySummary {
         request_id: &entry.request_id,
         method: &entry.method,
@@ -392,6 +400,39 @@ mod tests {
 
     use super::*;
     use crate::test_support::{FakeBrowser, call, call_json, ctx_with, put, request};
+
+    #[tokio::test]
+    async fn get_request_masks_credential_headers_for_external_callers_only() {
+        let ctx = ToolContext::for_tests();
+        let mut patch = request("1", "https://a.test/api", "GET", "XHR");
+        patch.request_headers = Some(
+            [
+                ("authorization", "Bearer secret-token-value"),
+                ("accept", "*/*"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+        );
+        patch.response_headers = Some(
+            [(
+                "set-cookie".to_owned(),
+                "sid=s3cr3t-session-value".to_owned(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        put(&ctx, patch, 0);
+        let args = json!({ "requestId": "1" });
+        let inside = call(&GetRequest, &ctx, args.clone()).await.unwrap();
+        assert!(inside.contains("Bearer secret-token-value"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&GetRequest, &ctx, args))
+            .await
+            .unwrap();
+        assert!(!outside.contains("secret-token-value"), "{outside}");
+        assert!(!outside.contains("s3cr3t-session-value"), "{outside}");
+        assert!(outside.contains("*/*"), "{outside}");
+    }
 
     fn with_body(mut patch: RequestPatch, body: &str) -> RequestPatch {
         patch.response_body = Some(body.to_owned());

@@ -10,6 +10,8 @@ rever-tools-api = { path = "../rever-tools-api" }
 # Profile rules and catalog header modes.
 rever-tool-profile = { path = "../rever-tool-profile" }
 serde = { version = "1", features = ["derive"] }
+# The control socket's peer pid and its parents.
+libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]

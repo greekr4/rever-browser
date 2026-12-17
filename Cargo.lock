@@ -6700,6 +6700,7 @@ dependencies = [
  "regex",
  "rever-control",
  "rever-core",
+ "rever-tool-profile",
  "rever-tools-api",
  "serde",
  "serde_json",
@@ -6856,6 +6857,7 @@ dependencies = [
 name = "rever-control"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "rever-tool-profile",
  "rever-tools-api",
  "serde",
@@ -6870,6 +6872,7 @@ dependencies = [
  "getrandom 0.3.4",
  "rever-control",
  "rever-scope",
+ "rever-tool-profile",
  "rever-tools-api",
  "serde",
  "serde_json",
@@ -6988,6 +6991,7 @@ dependencies = [
  "rever-core",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

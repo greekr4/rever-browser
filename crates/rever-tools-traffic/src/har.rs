@@ -226,6 +226,13 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         }
     }
 
+    // A caller outside the app gets header names, not session secrets.
+    if rever_tools_api::caller::is_external() {
+        har_entries
+            .iter_mut()
+            .for_each(rever_core::secret_scan::mask_credential_headers);
+    }
+
     let mut extra = Map::new();
     if skipped_entries > 0 {
         extra.insert("_skippedEntries".to_owned(), skipped_entries.into());
@@ -454,6 +461,26 @@ mod tests {
     use super::*;
     use crate::lock;
     use crate::test_support::{call, call_json, put, request};
+
+    #[tokio::test]
+    async fn masks_credential_headers_for_external_callers_only() {
+        let ctx = ToolContext::for_tests();
+        let mut patch = request("1", "https://a.test/api", "GET", "XHR");
+        patch.request_headers = Some(
+            [("cookie", "sid=s3cr3t-session-value"), ("accept", "*/*")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        );
+        put(&ctx, patch, 0);
+        let inside = call(&HarExport, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("sid=s3cr3t-session-value"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&HarExport, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-session-value"), "{outside}");
+        assert!(outside.contains("*/*"), "{outside}");
+    }
 
     fn entries(har: &Value) -> &[Value] {
         har["log"]["entries"].as_array().map_or(&[], Vec::as_slice)

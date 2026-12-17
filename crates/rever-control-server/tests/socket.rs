@@ -5,10 +5,12 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rever_control_server::{ServerOptions, start};
+use rever_control_server::{ServerOptions, start_with};
+use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{BoxFuture, NoBrowser, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, ok};
 use serde_json::{Value, json};
@@ -26,6 +28,39 @@ impl Tool for Echo {
     }
 }
 
+/// A tool under a real catalog name that counts its runs.
+struct Named(&'static str, Arc<AtomicUsize>);
+
+impl Tool for Named {
+    fn def(&self) -> ToolDef {
+        ToolDef::new(self.0, "Counts its runs.", json!({ "type": "object" }))
+    }
+
+    fn call<'a>(&'a self, _: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { ok("ran") })
+    }
+}
+
+/// Says whether the server marked the call as external.
+struct Who;
+
+impl Tool for Who {
+    fn def(&self) -> ToolDef {
+        ToolDef::new(
+            "list_scripts",
+            "Reports the caller.",
+            json!({ "type": "object" }),
+        )
+    }
+
+    fn call<'a>(&'a self, _: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
+        Box::pin(async move { ok(format!("external={}", is_external())) })
+    }
+}
+
+const REFUSAL: &str = "This action needs approval in Rever. External agents are read-only for now.";
+
 fn data_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -39,20 +74,45 @@ fn data_dir(label: &str) -> PathBuf {
 struct Fixture {
     dir: PathBuf,
     server: rever_control_server::ToolServer,
+    runs: Arc<AtomicUsize>,
 }
 
 impl Fixture {
+    /// The app's setup: this process tree, so this test, has every tool.
     fn new(label: &str) -> Self {
+        Self::with(label, ServerOptions::default())
+    }
+
+    /// A server that trusts nobody: this test is an outside caller.
+    fn external(label: &str) -> Self {
+        let options = ServerOptions {
+            trusted_root: None,
+            ..ServerOptions::default()
+        };
+        Self::with(label, options)
+    }
+
+    fn with(label: &str, options: ServerOptions) -> Self {
         let dir = data_dir(label);
         let mut registry = ToolRegistry::default();
         registry.register(Echo);
+        registry.register(Who);
+        let runs = Arc::new(AtomicUsize::new(0));
+        for name in [
+            "list_requests",
+            "browser_click",
+            "browser_tabs",
+            "cookie_list",
+        ] {
+            registry.register(Named(name, runs.clone()));
+        }
         let context = ToolContext::new(
             Arc::new(Mutex::new(Default::default())),
             Arc::new(NoBrowser),
             dir.clone(),
         );
-        let server = start(Arc::new(registry), Arc::new(context)).unwrap();
-        Self { dir, server }
+        let server = start_with(Arc::new(registry), Arc::new(context), options).unwrap();
+        Self { dir, server, runs }
     }
 
     fn send(&self, line: &str) -> Value {
@@ -66,14 +126,88 @@ impl Fixture {
     }
 
     fn call(&self, tool: &str, args: Value) -> Value {
-        let line = json!({
-            "token": self.server.token,
-            "tool": tool,
-            "args": args,
-        })
-        .to_string();
+        let line = json!({ "token": self.server.token, "tool": tool, "args": args }).to_string();
         self.send(&line)
     }
+
+    fn runs(&self) -> usize {
+        self.runs.load(Ordering::SeqCst)
+    }
+}
+
+fn assert_refused(reply: &Value) {
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["error"], REFUSAL);
+    assert_eq!(reply["code"], "approval_required");
+}
+
+#[test]
+fn external_caller_runs_read_tools() {
+    let fixture = Fixture::external("xr");
+    let reply = fixture.call("list_requests", json!({}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(fixture.runs(), 1);
+}
+
+#[test]
+fn external_caller_is_refused_a_write_and_it_never_runs() {
+    let fixture = Fixture::external("xw");
+    assert_refused(&fixture.call("browser_click", json!({ "ref": "e1" })));
+    assert_eq!(fixture.runs(), 0);
+}
+
+#[test]
+fn external_caller_is_refused_a_tool_with_no_class() {
+    let fixture = Fixture::external("xu");
+    assert_refused(&fixture.call("echo", json!({})));
+}
+
+#[test]
+fn external_caller_lists_tabs_but_cannot_switch_or_open_them() {
+    let fixture = Fixture::external("xt");
+    let reply = fixture.call("browser_tabs", json!({ "action": "list" }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_refused(&fixture.call("browser_tabs", json!({ "action": "select", "index": 1 })));
+    assert_refused(&fixture.call(
+        "browser_tabs",
+        json!({ "action": "open", "url": "https://example.com" }),
+    ));
+    assert_eq!(fixture.runs(), 1);
+}
+
+#[test]
+fn the_app_process_tree_runs_writes() {
+    let fixture = Fixture::new("aw");
+    let reply = fixture.call("browser_click", json!({ "ref": "e1" }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let reply = fixture.call("browser_tabs", json!({ "action": "select", "index": 1 }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(fixture.runs(), 2);
+}
+
+#[test]
+fn tools_learn_whether_the_caller_is_external() {
+    let outside = Fixture::external("we");
+    let reply = outside.call("list_scripts", json!({}));
+    assert_eq!(
+        reply["result"]["content"][0]["text"], "external=true",
+        "{reply}"
+    );
+    let inside = Fixture::new("wi");
+    let reply = inside.call("list_scripts", json!({}));
+    assert_eq!(
+        reply["result"]["content"][0]["text"], "external=false",
+        "{reply}"
+    );
+}
+
+#[test]
+fn approval_tools_are_refused_from_outside() {
+    let fixture = Fixture::external("xa");
+    assert_refused(&fixture.call("cookie_list", json!({ "urls": ["https://github.com"] })));
+    assert_eq!(fixture.runs(), 0);
+    let inside = Fixture::new("ia");
+    assert_eq!(inside.call("cookie_list", json!({}))["ok"], true);
 }
 
 #[test]

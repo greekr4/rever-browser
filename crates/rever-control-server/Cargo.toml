@@ -9,6 +9,8 @@ description = "The control server: serves the tool registry over a Unix socket a
 rever-tools-api = { path = "../rever-tools-api" }
 # Validation, paging and the tool profile — the transport-free half.
 rever-control = { path = "../rever-control" }
+# Which tools an external caller may run.
+rever-tool-profile = { path = "../rever-tool-profile" }
 # The scope-off note appended to active-attack tool results.
 rever-scope = { path = "../rever-scope" }
 serde = { version = "1", features = ["derive"] }
