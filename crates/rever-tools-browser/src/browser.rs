@@ -1674,7 +1674,7 @@ mod tests {
 
         let (point, capture, set_refs) = (
             "script:(\"act\", {\"ref\":\"r1\",\"action\":\"point\",\"value\":null})",
-            "script:(\"capture\", {\"maxShadowDepth\":5,\"maxScannedElements\":10000,\"maxFrameDepth\":5,\"maxFrames\":24})",
+            "script:(\"capture\", {\"maskSecrets\":false,\"maxShadowDepth\":5,\"maxScannedElements\":10000,\"maxFrameDepth\":5,\"maxFrames\":24})",
             "script:(\"setRefs\", {\"r1\":10})",
         );
         let focus = "script:(\"act\", {\"ref\":\"r1\",\"action\":\"focus\",\"value\":null})";
@@ -1810,7 +1810,7 @@ mod tests {
             one.calls(),
             [
                 "script:(\"act\", {\"ref\":\"r1\",\"action\":\"click\",\"value\":null})",
-                "script:(\"capture\", {\"maxShadowDepth\":5,\"maxScannedElements\":10000,\"maxFrameDepth\":5,\"maxFrames\":24})",
+                "script:(\"capture\", {\"maskSecrets\":false,\"maxShadowDepth\":5,\"maxScannedElements\":10000,\"maxFrameDepth\":5,\"maxFrames\":24})",
                 "script:(\"setRefs\", {\"r1\":10})",
             ]
         );
@@ -2855,12 +2855,17 @@ mod tests {
         assert_eq!(refused, password);
         assert!(!typed(&browser), "{:?}", browser.inputs());
 
-        // The same through a ref.
+        // The same through a ref: named element, its point, the focus, then the check.
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
         queue(
             &browser,
-            vec![json!({ "ok": "" }), point, json!({ "ok": "password" })],
+            vec![
+                json!({ "ok": "" }),
+                point,
+                json!({ "ok": true }),
+                json!({ "ok": "password" }),
+            ],
         );
         let refused = as_external(call(&BrowserType, &ctx, args.clone())).await;
         assert_eq!(refused, password);

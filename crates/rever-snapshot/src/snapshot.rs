@@ -2644,7 +2644,7 @@ mod tests {
         let calls = browser.calls();
         assert_eq!(
             calls[0],
-            "(\"capture\", {\"maxShadowDepth\":5,\"maxScannedElements\":10000,\"maxFrameDepth\":5,\"maxFrames\":24})"
+            "(\"capture\", {\"maskSecrets\":false,\"maxShadowDepth\":5,\"maxScannedElements\":10000,\"maxFrameDepth\":5,\"maxFrames\":24})"
         );
         let registered: Value = serde_json::from_str(
             calls[1]
