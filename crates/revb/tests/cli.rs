@@ -9,10 +9,25 @@ use tempfile::TempDir;
 const SECRET: &str = "test-control-secret";
 
 fn run(dir: &TempDir, args: &[&str], input: &str, success: bool) -> (String, String) {
+    run_env(dir, args, input, success, &[("REVER_NO_LAUNCH", "1")])
+}
+
+/// Every run points REVER_APP at a missing bundle so no test can start an app.
+fn run_env(
+    dir: &TempDir,
+    args: &[&str],
+    input: &str,
+    success: bool,
+    env: &[(&str, &str)],
+) -> (String, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_revb"))
         .env("HOME", dir.path())
         .env("REVER_USER_DATA_DIR", dir.path())
         .env("REVER_SHOT_DIR", dir.path())
+        .env("REVER_APP", dir.path().join("Missing Rever.app"))
+        .env_remove("REVER_NO_LAUNCH")
+        .env_remove("REVER_LAUNCH_TIMEOUT")
+        .envs(env.iter().copied())
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -81,6 +96,36 @@ fn guide_is_embedded_and_works_offline() {
     assert!(guide.contains(env!("CARGO_PKG_VERSION")));
     assert!(guide.ends_with("<!-- END revb skill -->\n"));
     assert!(run(&dir, &["list"], "", false).1.contains("Start the app"));
+}
+
+#[test]
+fn cold_call_names_the_missing_app_and_the_opt_out_fails_fast() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = run_env(&dir, &["list"], "", false, &[]).1;
+    assert!(
+        err.contains("Missing Rever.app") && err.contains("REVER_APP"),
+        "{err}"
+    );
+    let err = run_env(&dir, &["--no-launch", "list"], "", false, &[]).1;
+    assert!(err.contains("Start the app"), "{err}");
+    let err = run_env(&dir, &["list"], "", false, &[("REVER_NO_LAUNCH", "1")]).1;
+    assert!(err.contains("Start the app"), "{err}");
+}
+
+#[test]
+fn help_describes_auto_start_and_skill_never_launches() {
+    let dir = tempfile::tempdir().unwrap();
+    let help = run_env(&dir, &["--help"], "", true, &[]).0;
+    for word in [
+        "--no-launch",
+        "REVER_NO_LAUNCH",
+        "REVER_APP",
+        "REVER_LAUNCH_TIMEOUT",
+    ] {
+        assert!(help.contains(word), "{word}");
+    }
+    let err = run_env(&dir, &["skill", "--full"], "", true, &[]).1;
+    assert!(!err.contains("Missing Rever.app"), "{err}");
 }
 
 #[test]

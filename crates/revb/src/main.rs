@@ -1,16 +1,17 @@
 mod flags;
+mod launch;
 mod result;
 
+use launch::Endpoint;
 use rever_control::{client::ControlClient, socket::Call};
 use rever_core::paths::user_data_dir;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{env, fs, io};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const GUIDE: &str = include_str!("../../../skills/rever/cli.md");
 const END: &str = "<!-- END revb skill -->";
-const USAGE: &str = "revb — drive a running Rever Browser
+const USAGE: &str = "revb: drive Rever Browser
 
   revb skill [--full]             print the guide, optionally with the live catalog
   revb list                       list tools (--list works too)
@@ -19,41 +20,30 @@ const USAGE: &str = "revb — drive a running Rever Browser
   revb run <steps.json | ->      execute a JSON array of calls
   revb eval <file.js | ->        evaluate JavaScript in the current page
   revb md <url>                  open a page and print Markdown
-  revb endpoint                  show socket path, version and pid";
+  revb endpoint                  show socket path, version and pid
 
-#[derive(Deserialize)]
-struct Endpoint {
-    socket: String,
-    version: String,
-    pid: i32,
-    token: String,
-}
+If the app is not running, revb starts it in the background and waits for its
+first tab (30 s). Only one of several parallel calls starts it.
+  --no-launch, REVER_NO_LAUNCH=1  fail at once instead of starting the app
+  REVER_APP=<path.app>            app to start (default: the bundle holding revb,
+                                  else /Applications/Rever Browser.app)
+  REVER_LAUNCH_TIMEOUT=<seconds>  how long to wait for the app
+  REVER_USER_DATA_DIR=<dir>       app data folder; a started app uses it too";
 
-fn endpoint() -> Result<Endpoint, String> {
+/// The app's endpoint, starting the app first unless the caller opted out.
+fn endpoint(auto: bool) -> Result<Endpoint, String> {
     let dir = user_data_dir(
         |key| env::var(key).ok(),
         env::consts::OS,
         &env::var("HOME").unwrap_or_default(),
     );
-    let file = dir.join("control-endpoint.json");
-    let bytes = fs::read(&file).map_err(|e| {
-        format!(
-            "cannot read {} ({e}). Start the app, then retry.",
-            file.display()
-        )
-    })?;
-    let ep: Endpoint =
-        serde_json::from_slice(&bytes).map_err(|_| "invalid control endpoint. Restart the app.")?;
-    if ep.socket.is_empty() || ep.token.is_empty() || ep.pid <= 0 {
-        return Err("invalid control endpoint. Restart the app.".into());
+    if !auto {
+        return launch::live(&dir);
     }
-    // Signal zero checks for a stale endpoint without sending a signal.
-    if unsafe { libc::kill(ep.pid, 0) } == -1
-        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    {
-        return Err("Rever Browser is not running. Start the app, then retry.".into());
-    }
-    Ok(ep)
+    let exe = env::current_exe().and_then(|exe| exe.canonicalize()).ok();
+    let app = launch::app_bundle(exe.as_deref(), env::var("REVER_APP").ok().as_deref());
+    let wait = launch::timeout(env::var("REVER_LAUNCH_TIMEOUT").ok().as_deref());
+    launch::ensure(&dir, &app, &launch::Open, wait)
 }
 
 fn input(file: &str) -> Result<String, String> {
@@ -208,8 +198,8 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
     Ok(format_value(&value))
 }
 
-fn run_live(cmd: &str, args: &[String]) -> Result<(), String> {
-    let ep = endpoint()?;
+fn run_live(cmd: &str, args: &[String], auto: bool) -> Result<(), String> {
+    let ep = endpoint(auto)?;
     let redact = |s: String| s.replace(&ep.token, "[redacted]");
     let output = execute(cmd, args, &ep).map_err(redact)?;
     println!("{}", redact(output));
@@ -217,7 +207,10 @@ fn run_live(cmd: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn run() -> Result<(), String> {
-    let args: Vec<_> = env::args().skip(1).collect();
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    let flag = args.iter().any(|arg| arg == "--no-launch");
+    args.retain(|arg| arg != "--no-launch");
+    let auto = launch::launch_allowed(flag, env::var("REVER_NO_LAUNCH").ok().as_deref());
     let cmd = args.first().map_or("--help", String::as_str);
     match cmd {
         "--help" | "-h" => {
@@ -227,7 +220,7 @@ fn run() -> Result<(), String> {
         "skill" => {
             println!("# revb {VERSION}\n\n{GUIDE}");
             if args.iter().any(|arg| arg == "--full")
-                && let Err(error) = run_live(cmd, &args[1..])
+                && let Err(error) = run_live(cmd, &args[1..], false)
             {
                 eprintln!("[revb] live tool list unavailable: {error}");
             }
@@ -238,7 +231,7 @@ fn run() -> Result<(), String> {
         "call" | "describe" | "md" | "eval" if args.len() > 1 => (),
         _ => return Err(USAGE.into()),
     }
-    run_live(cmd, &args[1..])
+    run_live(cmd, &args[1..], auto)
 }
 
 fn main() {
