@@ -114,7 +114,7 @@ async function worker(preflight) {
             request: {subtype: "can_use_tool", tool_name: "Bash", tool_use_id: params.callId, input}});
           if (allowed(JSON.parse((await app.next()).value), params.callId)) {
             const out = spawnSync("revb", ["call", ...args],
-              {encoding: "utf8", timeout: 15000});
+              {encoding: "utf8", timeout: 15000, env: {...process.env, REVER_NO_LAUNCH: "1"}});
             success = out.status === 0;
             text = out.stdout || "Tool call failed";
           }

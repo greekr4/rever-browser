@@ -478,6 +478,8 @@ fn revb(app: &Path, user_data: &Path, tool: &str, args: &Value) -> Result<String
     let out = Command::new(app.with_file_name("revb"))
         .args(["call", tool, &args.to_string()])
         .env("REVER_USER_DATA_DIR", user_data)
+        // Never start the installed app in place of the bench's own.
+        .env("REVER_NO_LAUNCH", "1")
         .output()
         .map_err(|error| format!("revb: {error}"))?;
     let text = format!(

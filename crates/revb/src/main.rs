@@ -43,7 +43,8 @@ fn endpoint(auto: bool) -> Result<Endpoint, String> {
     let exe = env::current_exe().and_then(|exe| exe.canonicalize()).ok();
     let app = launch::app_bundle(exe.as_deref(), env::var("REVER_APP").ok().as_deref());
     let wait = launch::timeout(env::var("REVER_LAUNCH_TIMEOUT").ok().as_deref());
-    launch::ensure(&dir, &app, &launch::Open, wait)
+    let new_instance = env::var_os("REVER_USER_DATA_DIR").is_some_and(|dir| !dir.is_empty());
+    launch::ensure(&dir, &app, &launch::Open { new_instance }, wait)
 }
 
 fn input(file: &str) -> Result<String, String> {

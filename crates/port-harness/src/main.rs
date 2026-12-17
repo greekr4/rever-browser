@@ -304,6 +304,8 @@ fn app_checks(root: &Path) -> Vec<(String, bool, String)> {
         Command::new(root.join("target/debug/revb"))
             .args(args)
             .env("REVER_USER_DATA_DIR", &user_data)
+            // Never start the installed app in place of the one under test.
+            .env("REVER_NO_LAUNCH", "1")
             .output()
             .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
             .unwrap_or_default()

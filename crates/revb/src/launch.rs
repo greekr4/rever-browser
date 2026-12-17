@@ -4,6 +4,7 @@
 use rever_control::client::ControlClient;
 use serde::Deserialize;
 use serde_json::json;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -32,10 +33,27 @@ pub trait Launcher {
     fn launch(&self, app: &Path, data_dir: &Path) -> Result<(), String>;
 }
 
-/// `open -n -g -a <app>`: a new instance in the background with the caller's data
-/// folder. `-n` because a running app on another data folder would only be
-/// brought forward. No URL is ever passed.
-pub struct Open;
+/// `open -g -a <app>` in the background with the caller's data folder. No URL is
+/// ever passed.
+pub struct Open {
+    /// Adds `-n`, only for a non-default data folder: an app already running on
+    /// another folder would otherwise just be brought forward. Without it Launch
+    /// Services starts the bundle once, so an app still starting is not doubled.
+    pub new_instance: bool,
+}
+
+fn open_args(app: &Path, data_dir: &Path, new_instance: bool) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    if new_instance {
+        args.push("-n".into());
+    }
+    args.push("-g".into());
+    args.push("--env".into());
+    args.push(format!("REVER_USER_DATA_DIR={}", data_dir.display()).into());
+    args.push("-a".into());
+    args.push(app.into());
+    args
+}
 
 impl Launcher for Open {
     fn launch(&self, app: &Path, data_dir: &Path) -> Result<(), String> {
@@ -43,10 +61,7 @@ impl Launcher for Open {
             return Err("revb starts the app on macOS only".to_owned());
         }
         let status = Command::new("/usr/bin/open")
-            .args(["-n", "-g", "--env"])
-            .arg(format!("REVER_USER_DATA_DIR={}", data_dir.display()))
-            .arg("-a")
-            .arg(app)
+            .args(open_args(app, data_dir, self.new_instance))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -78,10 +93,10 @@ pub fn launch_allowed(no_launch_flag: bool, env: Option<&str>) -> bool {
     !no_launch_flag && !env.is_some_and(|value| !value.is_empty() && value != "0")
 }
 
-/// `REVER_LAUNCH_TIMEOUT` in seconds, else 30.
+/// `REVER_LAUNCH_TIMEOUT` in seconds, else 30, at most 600.
 pub fn timeout(env: Option<&str>) -> Duration {
-    env.and_then(|secs| secs.trim().parse().ok())
-        .map_or(DEFAULT_TIMEOUT, Duration::from_secs)
+    env.and_then(|secs| secs.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_TIMEOUT, |secs| Duration::from_secs(secs.min(600)))
 }
 
 /// The endpoint the app published in `dir`, if its process is alive.
@@ -155,8 +170,10 @@ pub fn ensure(
     launcher: &dyn Launcher,
     wait: Duration,
 ) -> Result<Endpoint, String> {
-    if let Ok(ep) = live(dir) {
-        return Ok(ep);
+    // A zero wait could never see the app ready, so it does not start one.
+    let found = live(dir);
+    if found.is_ok() || wait.is_zero() {
+        return found;
     }
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let deadline = Instant::now() + wait;
@@ -282,6 +299,33 @@ mod tests {
         assert_eq!(timeout(None), DEFAULT_TIMEOUT);
         assert_eq!(timeout(Some("x")), DEFAULT_TIMEOUT);
         assert_eq!(timeout(Some("5")), Duration::from_secs(5));
+        assert_eq!(
+            timeout(Some("18446744073709551615")),
+            Duration::from_secs(600)
+        );
+    }
+
+    #[test]
+    fn open_adds_a_new_instance_only_when_asked() {
+        let (app, data) = (Path::new("/A.app"), Path::new("/d"));
+        let plain = ["-g", "--env", "REVER_USER_DATA_DIR=/d", "-a", "/A.app"];
+        assert_eq!(open_args(app, data, false), plain.map(OsString::from));
+        let first = open_args(app, data, true);
+        assert_eq!(
+            (first[0].to_str(), &first[1..]),
+            (Some("-n"), &plain.map(OsString::from)[..])
+        );
+    }
+
+    #[test]
+    fn zero_timeout_never_launches() {
+        let dir = dir();
+        let fake = Fake::default();
+        let error = ensure(dir.path(), &app_dir(dir.path()), &fake, Duration::ZERO)
+            .err()
+            .unwrap();
+        assert_eq!(fake.calls.get(), 0);
+        assert!(error.contains("cannot read"));
     }
 
     #[test]
@@ -340,9 +384,14 @@ mod tests {
         let held = try_lock(dir.path()).unwrap();
         assert!(held.is_some());
         let fake = Fake::default();
-        let error = ensure(dir.path(), &app_dir(dir.path()), &fake, Duration::ZERO)
-            .err()
-            .unwrap();
+        let error = ensure(
+            dir.path(),
+            &app_dir(dir.path()),
+            &fake,
+            Duration::from_millis(1),
+        )
+        .err()
+        .unwrap();
         assert_eq!(fake.calls.get(), 0);
         assert!(error.contains("was not ready after 0s"));
     }
@@ -352,7 +401,7 @@ mod tests {
         let dir = dir();
         let fake = Fake::default();
         let app = app_dir(dir.path());
-        let error = ensure(dir.path(), &app, &fake, Duration::ZERO)
+        let error = ensure(dir.path(), &app, &fake, Duration::from_millis(1))
             .err()
             .unwrap();
         assert_eq!(fake.calls.get(), 1);

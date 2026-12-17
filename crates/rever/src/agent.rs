@@ -325,7 +325,10 @@ pub(crate) fn remove_legacy_revb_shim(data_dir: &Path) {
 }
 
 /// The bundled and development binaries both live beside the app executable.
+/// The app's own workers never start the app: after the user quits it, a
+/// worker's next revb call must fail instead of reopening it.
 pub(crate) fn prepend_revb_path(cmd: &mut Command) {
+    cmd.env("REVER_NO_LAUNCH", "1");
     let dir = std::env::var_os("REVER_REVB_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok()?.parent().map(Path::to_owned));
@@ -746,6 +749,14 @@ mod tests {
             path.unwrap(),
             "/Rever Browser.app/Contents/MacOS:/agent/bin:/usr/bin"
         );
+    }
+
+    #[test]
+    fn agent_workers_never_start_the_app() {
+        let mut cmd = Command::new("agent");
+        prepend_revb_path(&mut cmd);
+        let flag = cmd.get_envs().find(|(key, _)| *key == "REVER_NO_LAUNCH");
+        assert_eq!(flag, Some(("REVER_NO_LAUNCH".as_ref(), Some("1".as_ref()))));
     }
 
     #[test]
