@@ -184,6 +184,12 @@ fn start_control(
     // set, so active probes run on them exactly as on a lab host.
     rever_scope::owned::OwnedHostStore::new(&data_dir).load_into_fence();
     let context = Arc::new(ToolContext::new(traffic, browser.clone(), data_dir));
+    {
+        let browser = browser.clone();
+        context
+            .state::<crate::cookie_import_tool::Notices>()
+            .connect(move |event| browser.toast(event));
+    }
     let context_for_app = context.clone();
     // The intercept and override tools decide requests through the page engine.
     // The breakpoint tools debug pages through Servo's own debugging server.
@@ -1752,6 +1758,8 @@ pub(crate) struct Browser {
     pub onboarding: Entity<OnboardingModal>,
     /// The offer to bring Chrome's logins over, once after the guide and from the menu.
     pub browser_import: Entity<BrowserImportModal>,
+    /// Notices in the window's corner, such as an agent's cookie import.
+    pub page_toast: Entity<rever_ui_menus::page_event_toast::PageEventToast>,
     /// The profiles, each a window of its own. Only the app's first window lists them.
     // shortcut: its toolbar button is off screen on the owner's request, so the menu
     // cannot be opened; give it a place (the ⋮ menu) before profiles are needed again.
@@ -2890,6 +2898,10 @@ impl Browser {
             };
             cx.new(|cx| BrowserImportModal::new(setup, storage, look.clone(), cx))
         };
+        // Only the app's own notices go here: no download ever asks to be shown.
+        let page_toast = cx.new(|_| {
+            rever_ui_menus::page_event_toast::PageEventToast::new(|_, _, _| {}, look.clone())
+        });
         // The conversation the app was closed with comes back, and the rest is one
         // click away in the history menu.
         let chat_history = ChatHistory::load(stores.storage.as_ref());
@@ -3051,6 +3063,7 @@ impl Browser {
             permission_prompt,
             onboarding,
             browser_import,
+            page_toast,
             profile_menu,
             proxy_button,
             window_label,
@@ -5108,6 +5121,10 @@ impl Browser {
                 Command::WriteClipboard(text, answer) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     let _ = answer.send(Ok(()));
+                }
+                Command::Toast(event) => {
+                    self.page_toast
+                        .update(cx, |toast, cx| toast.page_event(event, cx));
                 }
                 Command::EvaluateIn(target, frame, script, answer) => {
                     let tab = self.resolve_tab(target);

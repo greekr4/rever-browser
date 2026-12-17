@@ -76,6 +76,8 @@ pub enum Command {
         String,
         Answer<BrowsingContextId>,
     ),
+    /// A notice for the window's corner; nothing waits for it.
+    Toast(rever_ui_menus::page_event_toast::PageEvent),
     /// A command a control client's tool call sent: the agent's, not the app's own.
     ByAgent(Box<Command>),
 }
@@ -151,6 +153,12 @@ impl AppBrowser {
     /// AppBrowser target (the RendererBridge subscription in start_control).
     pub fn channels(&self) -> (UnboundedSender<Command>, UnboundedSender<()>) {
         (self.commands.clone(), self.wake.clone())
+    }
+
+    /// Show `event` in the window's corner.
+    pub(crate) fn toast(&self, event: rever_ui_menus::page_event_toast::PageEvent) {
+        let _ = self.commands.unbounded_send(Command::Toast(event));
+        let _ = self.wake.unbounded_send(());
     }
 
     pub(crate) fn ask<T: Send + 'static>(

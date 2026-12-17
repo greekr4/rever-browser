@@ -1004,6 +1004,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "이 사이트 인증 흐름 분석",
     ),
     (
+        "toast.cookiesImported",
+        "An agent imported {count} cookies from {browser} for {domains}",
+        "에이전트가 {browser}에서 {domains} 쿠키 {count}개를 가져왔습니다",
+    ),
+    (
         "toast.dialogAnswered",
         "Page {type} answered {answer} for the agent: {message}",
         "에이전트 대신 페이지 {type}에 {answer} 응답: {message}",
@@ -1018,6 +1023,7 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "Downloaded {name}",
         "{name} 다운로드 완료",
     ),
+    ("toast.listAnd", " and ", " 및 "),
     ("toast.showInFolder", "Show in folder", "폴더에서 보기"),
     ("toolbar.addressPlaceholder", "https://...", "https://..."),
     ("toolbar.back", "Back", "뒤로"),

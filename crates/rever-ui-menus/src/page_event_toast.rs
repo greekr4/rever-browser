@@ -45,6 +45,12 @@ pub enum PageEvent {
         message: String,
         accept: bool,
     },
+    /// An agent imported the user's cookies for these sites from another browser.
+    CookiesImported {
+        browser: String,
+        domains: Vec<String>,
+        count: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -132,6 +138,21 @@ pub fn toast_content(lang: Lang, event: &PageEvent) -> (String, Option<i64>) {
                     ("type", dialog_type),
                     ("answer", if *accept { "OK" } else { "Cancel" }),
                     ("message", &clip_message(message)),
+                ],
+            ),
+            None,
+        ),
+        PageEvent::CookiesImported {
+            browser,
+            domains,
+            count,
+        } => (
+            fill(
+                lang.t("toast.cookiesImported"),
+                &[
+                    ("count", &count.to_string()),
+                    ("browser", browser),
+                    ("domains", &domains.join(lang.t("toast.listAnd"))),
                 ],
             ),
             None,
@@ -351,6 +372,26 @@ mod tests {
         assert_eq!(
             toast_content(Lang::En, &download(7, "interrupted")),
             ("Download interrupted: report.pdf".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn cookie_import_notice_names_the_sites_and_the_count() {
+        let event = PageEvent::CookiesImported {
+            browser: "Chrome".into(),
+            domains: vec!["naver.com".into(), "daum.net".into()],
+            count: 14,
+        };
+        assert_eq!(
+            toast_content(Lang::En, &event),
+            (
+                "An agent imported 14 cookies from Chrome for naver.com and daum.net".to_owned(),
+                None
+            )
+        );
+        assert_eq!(
+            toast_content(Lang::Ko, &event).0,
+            "에이전트가 Chrome에서 naver.com 및 daum.net 쿠키 14개를 가져왔습니다"
         );
     }
 

@@ -617,7 +617,7 @@ fn credential_hashes(row: &StoredRequest) -> Vec<u64> {
 /// under one is another customer's site, as under the list's own github.io or
 /// herokuapp.com. The longest suffix a host ends with counts, so a Railway tenant of
 /// up.railway.app is not the site up.railway.app.
-pub(crate) const SHARED_HOSTING: [&str; 13] = [
+const SHARED_HOSTING: [&str; 13] = [
     "amplifyapp.com",
     "deno.dev",
     "fly.dev",
@@ -638,7 +638,7 @@ pub(crate) const SHARED_HOSTING: [&str; 13] = [
 /// its own. The user's own machine (localhost, 127.0.0.0/8 and [::1]) is one site.
 /// Another IP address, a one label host and a public suffix are their own site. A port
 /// never counts.
-pub(crate) fn site_of_host(host: &str) -> String {
+fn site_of_host(host: &str) -> String {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let ip = host
         .trim_start_matches('[')
