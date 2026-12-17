@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rever_control_server::{ServerOptions, start};
+use rever_control_server::{ServerOptions, start_with};
+use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{BoxFuture, NoBrowser, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, ok};
 use serde_json::{Value, json};
@@ -41,6 +42,23 @@ impl Tool for Named {
     }
 }
 
+/// Says whether the server marked the call as external.
+struct Who;
+
+impl Tool for Who {
+    fn def(&self) -> ToolDef {
+        ToolDef::new(
+            "list_scripts",
+            "Reports the caller.",
+            json!({ "type": "object" }),
+        )
+    }
+
+    fn call<'a>(&'a self, _: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
+        Box::pin(async move { ok(format!("external={}", is_external())) })
+    }
+}
+
 const REFUSAL: &str = "This action needs approval in Rever. External agents are read-only for now.";
 
 fn data_dir(label: &str) -> PathBuf {
@@ -60,12 +78,32 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// The app's setup: this process tree, so this test, has every tool.
     fn new(label: &str) -> Self {
+        Self::with(label, ServerOptions::default())
+    }
+
+    /// A server that trusts nobody: this test is an outside caller.
+    fn external(label: &str) -> Self {
+        let options = ServerOptions {
+            trusted_root: None,
+            ..ServerOptions::default()
+        };
+        Self::with(label, options)
+    }
+
+    fn with(label: &str, options: ServerOptions) -> Self {
         let dir = data_dir(label);
         let mut registry = ToolRegistry::default();
         registry.register(Echo);
+        registry.register(Who);
         let runs = Arc::new(AtomicUsize::new(0));
-        for name in ["list_requests", "browser_click", "browser_tabs"] {
+        for name in [
+            "list_requests",
+            "browser_click",
+            "browser_tabs",
+            "cookie_list",
+        ] {
             registry.register(Named(name, runs.clone()));
         }
         let context = ToolContext::new(
@@ -73,7 +111,7 @@ impl Fixture {
             Arc::new(NoBrowser),
             dir.clone(),
         );
-        let server = start(Arc::new(registry), Arc::new(context)).unwrap();
+        let server = start_with(Arc::new(registry), Arc::new(context), options).unwrap();
         Self { dir, server, runs }
     }
 
@@ -87,18 +125,8 @@ impl Fixture {
         serde_json::from_str(&reply).unwrap()
     }
 
-    /// An external caller: the token from the endpoint file.
     fn call(&self, tool: &str, args: Value) -> Value {
-        self.call_with(&self.server.token, tool, args)
-    }
-
-    /// The app's own worker: the agent key.
-    fn call_as_agent(&self, tool: &str, args: Value) -> Value {
-        self.call_with(&self.server.agent_key, tool, args)
-    }
-
-    fn call_with(&self, key: &str, tool: &str, args: Value) -> Value {
-        let line = json!({ "token": key, "tool": tool, "args": args }).to_string();
+        let line = json!({ "token": self.server.token, "tool": tool, "args": args }).to_string();
         self.send(&line)
     }
 
@@ -115,7 +143,7 @@ fn assert_refused(reply: &Value) {
 
 #[test]
 fn external_caller_runs_read_tools() {
-    let fixture = Fixture::new("xr");
+    let fixture = Fixture::external("xr");
     let reply = fixture.call("list_requests", json!({}));
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(fixture.runs(), 1);
@@ -123,20 +151,20 @@ fn external_caller_runs_read_tools() {
 
 #[test]
 fn external_caller_is_refused_a_write_and_it_never_runs() {
-    let fixture = Fixture::new("xw");
+    let fixture = Fixture::external("xw");
     assert_refused(&fixture.call("browser_click", json!({ "ref": "e1" })));
     assert_eq!(fixture.runs(), 0);
 }
 
 #[test]
 fn external_caller_is_refused_a_tool_with_no_class() {
-    let fixture = Fixture::new("xu");
+    let fixture = Fixture::external("xu");
     assert_refused(&fixture.call("echo", json!({})));
 }
 
 #[test]
 fn external_caller_lists_tabs_but_cannot_switch_or_open_them() {
-    let fixture = Fixture::new("xt");
+    let fixture = Fixture::external("xt");
     let reply = fixture.call("browser_tabs", json!({ "action": "list" }));
     assert_eq!(reply["ok"], true, "{reply}");
     assert_refused(&fixture.call("browser_tabs", json!({ "action": "select", "index": 1 })));
@@ -148,28 +176,44 @@ fn external_caller_lists_tabs_but_cannot_switch_or_open_them() {
 }
 
 #[test]
-fn agent_key_runs_writes() {
+fn the_app_process_tree_runs_writes() {
     let fixture = Fixture::new("aw");
-    let reply = fixture.call_as_agent("browser_click", json!({ "ref": "e1" }));
+    let reply = fixture.call("browser_click", json!({ "ref": "e1" }));
     assert_eq!(reply["ok"], true, "{reply}");
-    let reply = fixture.call_as_agent("browser_tabs", json!({ "action": "select", "index": 1 }));
+    let reply = fixture.call("browser_tabs", json!({ "action": "select", "index": 1 }));
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(fixture.runs(), 2);
 }
 
 #[test]
-fn agent_key_is_never_published() {
-    let fixture = Fixture::new("ak");
-    let text = std::fs::read_to_string(fixture.dir.join("control-endpoint.json")).unwrap();
-    assert_ne!(fixture.server.agent_key, fixture.server.token);
-    assert!(!fixture.server.agent_key.is_empty());
-    assert!(!text.contains(&fixture.server.agent_key));
+fn tools_learn_whether_the_caller_is_external() {
+    let outside = Fixture::external("we");
+    let reply = outside.call("list_scripts", json!({}));
+    assert_eq!(
+        reply["result"]["content"][0]["text"], "external=true",
+        "{reply}"
+    );
+    let inside = Fixture::new("wi");
+    let reply = inside.call("list_scripts", json!({}));
+    assert_eq!(
+        reply["result"]["content"][0]["text"], "external=false",
+        "{reply}"
+    );
+}
+
+#[test]
+fn approval_tools_are_refused_from_outside() {
+    let fixture = Fixture::external("xa");
+    assert_refused(&fixture.call("cookie_list", json!({ "urls": ["https://github.com"] })));
+    assert_eq!(fixture.runs(), 0);
+    let inside = Fixture::new("ia");
+    assert_eq!(inside.call("cookie_list", json!({}))["ok"], true);
 }
 
 #[test]
 fn calling_tool_over_socket_returns_result() {
     let fixture = Fixture::new("call");
-    let reply = fixture.call_as_agent("echo", json!({ "n": 1 }));
+    let reply = fixture.call("echo", json!({ "n": 1 }));
     assert_eq!(reply["ok"], true);
     assert_eq!(reply["result"]["content"][0]["type"], "text");
     assert!(

@@ -229,7 +229,7 @@ mod tests {
         socket::serve(
             &dir.join("c.sock"),
             SECRET,
-            "launch-test-agent-key",
+            None,
             Arc::new(move |_, _| Reply::result(json!({"content":[{"type":"text","text":tabs}]}))),
         )
         .unwrap()

@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const SECRET: &str = "test-control-secret";
-const AGENT_KEY: &str = "test-agent-key";
 
 fn run(dir: &TempDir, args: &[&str], input: &str, success: bool) -> (String, String) {
     run_env(dir, args, input, success, &[("REVER_NO_LAUNCH", "1")])
@@ -40,7 +39,6 @@ fn run_code(
         .env("REVER_APP", dir.path().join("Missing Rever.app"))
         .env_remove("REVER_NO_LAUNCH")
         .env_remove("REVER_LAUNCH_TIMEOUT")
-        .env_remove("REVER_AGENT_KEY")
         .envs(env.iter().copied())
         .args(args)
         .stdin(Stdio::piped())
@@ -57,13 +55,17 @@ fn run_code(
     let output = child.wait_with_output().unwrap();
     let out = String::from_utf8(output.stdout).unwrap();
     let err = String::from_utf8(output.stderr).unwrap();
-    for secret in [SECRET, AGENT_KEY] {
-        assert!(!out.contains(secret) && !err.contains(secret));
-    }
+    assert!(!out.contains(SECRET) && !err.contains(SECRET));
     (output.status.code().unwrap_or(-1), out, err)
 }
 
+/// A server that trusts nobody: revb is an outside caller.
 fn fixture() -> (TempDir, socket::ControlServer) {
+    fixture_trusting(None)
+}
+
+/// `trusted_root` plays the app: this test process, whose child revb is.
+fn fixture_trusting(trusted_root: Option<u32>) -> (TempDir, socket::ControlServer) {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let path = dir.path().join("control.sock");
     let endpoint = json!({"socket": path, "token": SECRET, "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id()});
@@ -72,7 +74,7 @@ fn fixture() -> (TempDir, socket::ControlServer) {
         endpoint.to_string(),
     )
     .unwrap();
-    let server = socket::serve(&path, SECRET, AGENT_KEY, Arc::new(|call, access| {
+    let server = socket::serve(&path, SECRET, trusted_root, Arc::new(|call, access| {
         let args = call.args;
         let text = match call.tool.as_str() {
             // Stands in for the server's rule: a write needs the agent key.
@@ -340,9 +342,9 @@ fn a_refused_write_inside_a_step_file_stops_the_run_with_status_3() {
 }
 
 #[test]
-fn the_agent_key_from_the_app_runs_writes() {
-    let (dir, _server) = fixture();
-    let env = [("REVER_NO_LAUNCH", "1"), ("REVER_AGENT_KEY", AGENT_KEY)];
+fn a_revb_the_app_started_runs_writes() {
+    let (dir, _server) = fixture_trusting(Some(std::process::id()));
+    let env = [("REVER_NO_LAUNCH", "1")];
     let (code, out, err) = run_code(&dir, &["call", "browser_click"], "", &env);
     assert_eq!((code, out.as_str()), (0, "clicked\n"), "{err}");
     let steps = json!([{"tool":"browser_click"}]).to_string();
@@ -373,7 +375,6 @@ fn setup_run(
         .env("REVER_USER_DATA_DIR", home.join("data"))
         .env("REVER_APP", home.join("Missing Rever.app"))
         .env_remove("REVER_NO_LAUNCH")
-        .env_remove("REVER_AGENT_KEY")
         .args(args)
         .output()
         .unwrap();
@@ -394,7 +395,9 @@ fn install_links_revb_writes_skills_and_keeps_an_old_skill_as_a_backup() {
     std::fs::create_dir_all(&old).unwrap();
     std::fs::write(old.join("SKILL.md"), "old MCP skill").unwrap();
     std::fs::write(old.join("helper.py"), "print(1)").unwrap();
-    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    let old_codex = home.join(".codex/skills/rever");
+    std::fs::create_dir_all(&old_codex).unwrap();
+    std::fs::write(old_codex.join("SKILL.md"), "old codex skill").unwrap();
 
     let (code, out, err) = setup_run(&exe, &home, &["install", "--dry-run"]);
     assert_eq!(code, 0, "{out} {err}");
@@ -425,13 +428,22 @@ fn install_links_revb_writes_skills_and_keeps_an_old_skill_as_a_backup() {
         !home.join("data").exists(),
         "install never starts or looks for the app"
     );
-    let backups: Vec<_> = std::fs::read_dir(home.join(".claude/skills"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.starts_with("rever.bak-"))
-        .collect();
-    assert_eq!(backups.len(), 1, "{backups:?}");
-    let backup = home.join(".claude/skills").join(&backups[0]);
+    // Backups sit outside the skills folders, so neither agent loads them.
+    let backup_of = |agent: &str| {
+        let folder = home.join(agent).join("skills-backup");
+        let names: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].starts_with("rever-"), "{names:?}");
+        folder.join(&names[0])
+    };
+    let backup = backup_of(".claude");
+    assert_eq!(
+        std::fs::read_to_string(backup_of(".codex").join("SKILL.md")).unwrap(),
+        "old codex skill"
+    );
     assert_eq!(
         std::fs::read_to_string(backup.join("helper.py")).unwrap(),
         "print(1)"
@@ -453,7 +465,8 @@ fn install_links_revb_writes_skills_and_keeps_an_old_skill_as_a_backup() {
     let count = std::fs::read_dir(home.join(".claude/skills"))
         .unwrap()
         .count();
-    assert_eq!(count, 2, "rever and one backup");
+    assert_eq!(count, 1, "only rever; the backup is elsewhere");
+    backup_of(".claude");
 
     let (code, out, err) = setup_run(&exe, &home, &["uninstall"]);
     assert_eq!(code, 0, "{out} {err}");
@@ -496,4 +509,30 @@ fn install_refuses_a_revb_outside_an_app_bundle() {
     assert_eq!(code, 1, "{out} {err}");
     assert!(err.contains("Rever Browser.app"), "{err}");
     assert!(!dir.path().join(".local").exists());
+}
+
+#[test]
+fn the_guide_tells_an_outside_agent_it_is_read_only_and_an_app_agent_it_is_not() {
+    let read_only = "## Read only";
+    let inside = "## You run inside Rever";
+    // No endpoint: outside.
+    let dir = tempfile::tempdir().unwrap();
+    let guide = run(&dir, &["skill"], "", true).0;
+    assert!(guide.contains(read_only) && !guide.contains(inside));
+    // The fixture's endpoint names this test process, and revb is its child.
+    let (dir, _server) = fixture();
+    let guide = run(&dir, &["skill"], "", true).0;
+    assert!(guide.contains(inside) && !guide.contains(read_only));
+    // An app that is not revb's ancestor: outside.
+    let mut other = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let endpoint = json!({"socket": dir.path().join("control.sock"), "token": SECRET, "version": "0", "pid": other.id()});
+    std::fs::write(
+        dir.path().join("control-endpoint.json"),
+        endpoint.to_string(),
+    )
+    .unwrap();
+    let guide = run(&dir, &["skill"], "", true).0;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(guide.contains(read_only) && !guide.contains(inside));
 }

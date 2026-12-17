@@ -34,7 +34,6 @@ pub const READ_TOOLS: &[&str] = &[
     "scan_secrets",
     "ws_capture_list",
     // Offline decoding and analysis.
-    "auth_dump",
     "crypto_chain",
     "decode_token",
     "decode_value",
@@ -72,13 +71,10 @@ pub const READ_TOOLS: &[&str] = &[
     "browser_snapshot",
     "browser_wait_for",
     "dom_extract",
-    "cookie_list",
     "dialog_history",
     "inject_list",
     "list_downloads",
-    "local_storage_get",
     "override_list",
-    "session_storage_get",
     "sw_caches",
     "sw_list",
     "wait_for_download",
@@ -98,6 +94,15 @@ pub const READ_TOOLS: &[&str] = &[
     "list_macros",
     // The rest of a long result.
     "tool_result_more",
+];
+
+/// Tools that read the user's session secrets (cookies, tokens in storage).
+/// External callers are refused them as they are refused writes.
+pub const APPROVAL_TOOLS: &[&str] = &[
+    "auth_dump",
+    "cookie_list",
+    "local_storage_get",
+    "session_storage_get",
 ];
 
 /// Tools that act: they click, type, navigate, send or replay requests, run
@@ -239,7 +244,7 @@ pub const WRITE_TOOLS: &[&str] = &[
 
 /// Whether `name` sits in one of the two lists.
 pub fn is_classified(name: &str) -> bool {
-    READ_TOOLS.contains(&name) || WRITE_TOOLS.contains(&name)
+    READ_TOOLS.contains(&name) || APPROVAL_TOOLS.contains(&name) || WRITE_TOOLS.contains(&name)
 }
 
 /// Whether an external caller may run `name` with `args`. Unknown tools are writes.
@@ -309,8 +314,28 @@ mod tests {
     }
 
     #[test]
+    fn secret_reads_need_approval() {
+        for name in [
+            "cookie_list",
+            "auth_dump",
+            "local_storage_get",
+            "session_storage_get",
+        ] {
+            assert!(APPROVAL_TOOLS.contains(&name), "{name}");
+            assert!(!READ_TOOLS.contains(&name), "{name}");
+            assert!(is_classified(name));
+            assert!(!external_may_call(name, &json!({})), "{name}");
+        }
+    }
+
+    #[test]
     fn no_tool_is_in_both_lists_or_listed_twice() {
-        let mut all: Vec<&str> = READ_TOOLS.iter().chain(WRITE_TOOLS).copied().collect();
+        let mut all: Vec<&str> = READ_TOOLS
+            .iter()
+            .chain(APPROVAL_TOOLS)
+            .chain(WRITE_TOOLS)
+            .copied()
+            .collect();
         let count = all.len();
         all.sort_unstable();
         all.dedup();

@@ -236,11 +236,10 @@ fn start_control(
     let server = rever_control_server::start(registry, context)
         .inspect_err(|error| eprintln!("[control] {error}"))
         .ok();
-    crate::agent::set_agent_key(server.as_ref().map(|server| server.agent_key.as_str()));
     // A workflow's AI step runs one of the chat's agents, with the app's tools.
     let endpoint = server
         .as_ref()
-        .map(|server| (server.url.clone(), server.agent_key.clone()));
+        .map(|server| (server.url.clone(), server.token.clone()));
     let profile = server.as_ref().map(|server| server.tool_profile().clone());
     context_for_app
         .state::<rever_tools_automation::workflow_executor::AiAgentsSlot>()
@@ -1153,7 +1152,8 @@ pub(crate) struct Launch {
     pub url: Option<Url>,
     pub open_panel: Option<&'static str>,
     pub self_check: Option<String>,
-    /// A chat message to send shortly after start (port harness).
+    /// Chat text to put in the composer shortly after start; a debug build
+    /// sends it (port harness).
     pub say: Option<String>,
     /// Write preview PNGs of the new UI surfaces to this directory, then quit.
     pub ui_shot: Option<String>,
@@ -1980,7 +1980,17 @@ impl Browser {
         if let Some(text) = say {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                let _ = this.update(cx, |this, cx| this.send_chat(&text, cx));
+                let _ = this.update(cx, |this, cx| {
+                    // Anyone who can start the app could otherwise hand its
+                    // full-access agent a task, so a release build only fills
+                    // the composer and the user presses send. The port harness
+                    // runs a debug build and needs the message sent.
+                    if cfg!(debug_assertions) {
+                        this.send_chat(&text, cx);
+                    } else {
+                        this.push_draft(&text, cx);
+                    }
+                });
             })
             .detach();
         }
@@ -5293,7 +5303,9 @@ mod tests {
     /// rever-tool-profile/src/external_access.rs.
     #[test]
     fn every_registered_tool_has_an_external_access_class() {
-        use rever_tool_profile::external_access::{READ_TOOLS, WRITE_TOOLS, is_classified};
+        use rever_tool_profile::external_access::{
+            APPROVAL_TOOLS, READ_TOOLS, WRITE_TOOLS, is_classified,
+        };
         let mut names: Vec<String> = tool_registry()
             .defs()
             .into_iter()
@@ -5302,9 +5314,10 @@ mod tests {
         // The control server adds these two itself.
         names.extend(["tool_result_more".to_owned(), "tool_profile_set".to_owned()]);
         let missing: Vec<&String> = names.iter().filter(|name| !is_classified(name)).collect();
-        assert!(missing.is_empty(), "no read or write class: {missing:?}");
+        assert!(missing.is_empty(), "no access class: {missing:?}");
         let stale: Vec<&&str> = READ_TOOLS
             .iter()
+            .chain(APPROVAL_TOOLS)
             .chain(WRITE_TOOLS)
             .filter(|name| !names.iter().any(|known| known == *name))
             .collect();

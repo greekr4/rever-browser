@@ -94,13 +94,17 @@ pub fn skill_text() -> String {
     }
 }
 
-/// A free `<dir>.bak-<stamp>` name beside `dir`.
+/// A free `skills-backup/<name>-<stamp>` name next to the `skills` folder that
+/// holds `dir`. Outside `skills`, so the agent never loads the old copy as a
+/// second skill.
 fn backup_path(dir: &Path, stamp: &str) -> PathBuf {
     let name = dir.file_name().unwrap_or_default().to_string_lossy();
-    let mut to = dir.with_file_name(format!("{name}.bak-{stamp}"));
+    let skills = dir.parent().unwrap_or(dir);
+    let backups = skills.with_file_name("skills-backup");
+    let mut to = backups.join(format!("{name}-{stamp}"));
     let mut n = 1;
     while to.symlink_metadata().is_ok() {
-        to = dir.with_file_name(format!("{name}.bak-{stamp}-{n}"));
+        to = backups.join(format!("{name}-{stamp}-{n}"));
         n += 1;
     }
     to
@@ -199,7 +203,10 @@ pub fn apply(step: &Step) -> Result<(), String> {
             }
             std::os::unix::fs::symlink(target, link).map_err(|e| fail(link, e))
         }
-        Step::Backup { from, to } => fs::rename(from, to).map_err(|e| fail(from, e)),
+        Step::Backup { from, to } => {
+            create_parent(to)?;
+            fs::rename(from, to).map_err(|e| fail(from, e))
+        }
         Step::WriteSkill(path) => {
             create_parent(path)?;
             fs::write(path, skill_text()).map_err(|e| fail(path, e))
@@ -304,7 +311,9 @@ mod tests {
                 },
                 Step::Backup {
                     from: old.clone(),
-                    to: home.path().join(".claude/skills/rever.bak-20261217-101010")
+                    to: home
+                        .path()
+                        .join(".claude/skills-backup/rever-20261217-101010")
                 },
                 Step::WriteSkill(old.join("SKILL.md")),
                 Step::WriteSkill(home.path().join(".codex/skills/rever/SKILL.md")),
@@ -343,9 +352,12 @@ mod tests {
     #[test]
     fn backup_name_does_not_clobber_an_earlier_backup() {
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join("rever");
-        fs::create_dir_all(home.path().join("rever.bak-s")).unwrap();
-        assert_eq!(backup_path(&dir, "s"), home.path().join("rever.bak-s-1"));
+        let dir = home.path().join("skills/rever");
+        fs::create_dir_all(home.path().join("skills-backup/rever-s")).unwrap();
+        assert_eq!(
+            backup_path(&dir, "s"),
+            home.path().join("skills-backup/rever-s-1")
+        );
     }
 
     #[test]

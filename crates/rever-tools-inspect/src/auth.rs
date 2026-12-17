@@ -202,10 +202,10 @@ impl Tool for ExportPythonClient {
                 return invalid;
             }
             // Delegate to the shared generator. Keep secrets visible here (runnable)
-            // for back-compat; use export_client with maskSecrets for a shareable one.
+            // for back-compat, except for a caller outside the app.
             let options = CodegenOptions {
                 lang: CodegenLang::Python,
-                mask_secrets: Some(false),
+                mask_secrets: Some(rever_tools_api::caller::is_external()),
                 python_library: python_library(&args, "library"),
             };
             export(ctx, &args, options)
@@ -259,7 +259,12 @@ impl Tool for ExportClient {
                     Some("typescript") => CodegenLang::Typescript,
                     _ => CodegenLang::Python,
                 },
-                mask_secrets: args.get("maskSecrets").and_then(Value::as_bool),
+                // A caller outside the app cannot turn masking off.
+                mask_secrets: if rever_tools_api::caller::is_external() {
+                    Some(true)
+                } else {
+                    args.get("maskSecrets").and_then(Value::as_bool)
+                },
                 python_library: python_library(&args, "pythonLibrary"),
             };
             export(ctx, &args, options)
@@ -736,6 +741,15 @@ print(resp.status_code, resp.text[:500])"#;
         let (_, text) = run(&ExportPythonClient, &ctx, args).await;
         assert!(text.starts_with("import httpx\n\ns = httpx.Client()\n"));
         assert!(text.contains("\"authorization\": \"Bearer secret-token-value\""));
+
+        // An outside caller gets the masked snippet.
+        let args = json!({ "requestId": "ex1" });
+        let (_, text) =
+            rever_tools_api::caller::as_external(run(&ExportPythonClient, &ctx, args)).await;
+        assert!(
+            !text.contains("secret-token-value") && !text.contains("hunter2"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -780,6 +794,10 @@ print(resp.status_code, resp.text[:500])"#;
         assert_eq!(run(&ExportClient, &ctx, args).await.1, masked_curl);
         let args = json!({ "requestId": "ex1", "lang": "curl", "maskSecrets": false });
         assert_eq!(run(&ExportClient, &ctx, args).await.1, plain_curl);
+        // An outside caller cannot turn masking off.
+        let args = json!({ "requestId": "ex1", "lang": "curl", "maskSecrets": false });
+        let outside = rever_tools_api::caller::as_external(run(&ExportClient, &ctx, args)).await;
+        assert_eq!(outside.1, masked_curl);
     }
 
     #[tokio::test]

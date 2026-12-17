@@ -179,6 +179,32 @@ pub fn is_sensitive_header(name: &str) -> bool {
     .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
 }
 
+/// Masks the value of every credential header in `value`, at any depth.
+/// Covers header maps (`{"Cookie": "…"}`) and HAR pairs
+/// (`{"name": "Cookie", "value": "…"}`).
+pub fn mask_credential_headers(value: &mut Value) {
+    let credential =
+        |name: &str| is_sensitive_header(name) || name.eq_ignore_ascii_case("set-cookie");
+    match value {
+        Value::Object(map) => {
+            let pair = map
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(credential);
+            for (key, child) in map.iter_mut() {
+                match child {
+                    Value::String(text) if credential(key) || (pair && key == "value") => {
+                        *text = mask(text);
+                    }
+                    _ => mask_credential_headers(child),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(mask_credential_headers),
+        _ => {}
+    }
+}
+
 /// PII beyond credentials. Session logs persist to disk, so we also strip the
 /// user data (emails, phones, OAuth refresh/access tokens) that reversing
 /// transcripts routinely carry. Best-effort — not a guarantee no secret leaks.
@@ -318,6 +344,35 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn masks_credential_header_values_in_maps_and_name_value_pairs() {
+        let mut value = json!({
+            "requestHeaders": { "Authorization": "Bearer secret-token-value", "Accept": "*/*" },
+            "responseHeaders": { "set-cookie": "sid=s3cr3t-session-value" },
+            "log": { "entries": [{ "request": { "headers": [
+                { "name": "Cookie", "value": "sid=s3cr3t-session-value" },
+                { "name": "x-api-key", "value": "k-123" },
+                { "name": "accept", "value": "*/*" }
+            ] } }] }
+        });
+        mask_credential_headers(&mut value);
+        let text = value.to_string();
+        assert!(
+            !text.contains("secret-token-value") && !text.contains("s3cr3t"),
+            "{text}"
+        );
+        assert!(!text.contains("k-123"), "{text}");
+        assert_eq!(value["requestHeaders"]["Accept"], "*/*");
+        assert_eq!(
+            value["log"]["entries"][0]["request"]["headers"][2]["value"],
+            "*/*"
+        );
+        assert_eq!(
+            value["requestHeaders"]["Authorization"],
+            "Bear…alue (25 chars)"
+        );
+    }
 
     #[test]
     fn masks_bearer_token() {

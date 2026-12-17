@@ -44,7 +44,7 @@ Developer ID로 서명했지만 아직 공증(notarize)은 받지 않았습니�
 "/Applications/Rever Browser.app/Contents/MacOS/revb" install
 ```
 
-`~/.local/bin/revb`를 앱의 CLI에 연결하고 `rever` 스킬을 `~/.claude/skills`에 씁니다. Codex가 있으면 `~/.codex/skills`에도 씁니다. revb가 쓰지 않은 스킬 폴더는 `rever.bak-<날짜>`로 남겨 둡니다. Rever 안에서 사이트에 로그인한 뒤 에이전트에게 Rever를 쓰라고 하세요. 외부 에이전트는 페이지와 수집한 요청을 읽을 수만 있고 클릭이나 재전송 같은 동작은 지금은 거절됩니다. `revb uninstall`은 `revb install`이 쓴 것만 지웁니다.
+`~/.local/bin/revb`를 앱의 CLI에 연결하고 `rever` 스킬을 `~/.claude/skills`에 씁니다. Codex가 있으면 `~/.codex/skills`에도 씁니다. revb가 쓰지 않은 스킬 폴더는 스킬 폴더 옆의 `skills-backup/rever-<날짜>`로 옮겨 둡니다. Rever 안에서 사이트에 로그인한 뒤 에이전트에게 Rever를 쓰라고 하세요. 외부 에이전트는 페이지와 수집한 요청을 읽을 수만 있고 인증 헤더 값은 가려집니다. 클릭이나 재전송 같은 동작과 쿠키나 저장소 읽기는 지금은 거절됩니다. Rever 안의 에이전트는 키가 아니라 프로세스로 구분해 전체 권한을 그대로 씁니다. `revb uninstall`은 `revb install`이 쓴 것만 지웁니다.
 
 ## 빠른 시작
 

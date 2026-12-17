@@ -6,7 +6,7 @@ mod result;
 use launch::Endpoint;
 use rever_control::{
     client::ControlClient,
-    socket::{AGENT_KEY_ENV, Call},
+    socket::{Call, descends_from},
 };
 use rever_core::paths::user_data_dir;
 use rever_tool_profile::external_access::APPROVAL_REQUIRED;
@@ -40,13 +40,46 @@ first tab (30 s). Only one of several parallel calls starts it.
   REVER_LAUNCH_TIMEOUT=<seconds>  how long to wait for the app
   REVER_USER_DATA_DIR=<dir>       app data folder; a started app uses it too";
 
-/// The app's endpoint, starting the app first unless the caller opted out.
-fn endpoint(auto: bool) -> Result<Endpoint, String> {
-    let dir = user_data_dir(
+fn data_dir() -> std::path::PathBuf {
+    user_data_dir(
         |key| env::var(key).ok(),
         env::consts::OS,
         &env::var("HOME").unwrap_or_default(),
-    );
+    )
+}
+
+/// Whether this revb runs under the app, as its own agents' revb does. The
+/// server decides access the same way; this only picks the guide's text.
+fn inside_app() -> bool {
+    launch::read_endpoint(&data_dir())
+        .is_ok_and(|ep| descends_from(std::process::id(), ep.pid as u32))
+}
+
+/// `cli.md` for this caller: the `outside` or the `inside` part, never both.
+fn guide(inside: bool) -> String {
+    let (keep, drop) = if inside {
+        ("inside", "outside")
+    } else {
+        ("outside", "inside")
+    };
+    let mut out = String::new();
+    let mut dropping = false;
+    for line in GUIDE.lines() {
+        if line == format!("<!-- {drop} -->") {
+            dropping = true;
+        } else if line == format!("<!-- /{drop} -->") {
+            dropping = false;
+        } else if !dropping && !line.ends_with(&format!("{keep} -->")) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The app's endpoint, starting the app first unless the caller opted out.
+fn endpoint(auto: bool) -> Result<Endpoint, String> {
+    let dir = data_dir();
     if !auto {
         return launch::live(&dir);
     }
@@ -210,12 +243,7 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
 }
 
 fn run_live(cmd: &str, args: &[String], auto: bool) -> Result<(), String> {
-    let mut ep = endpoint(auto)?;
-    // The app hands its own workers a key for every tool; anyone else has the
-    // endpoint file's read-only token.
-    if let Some(key) = env::var(AGENT_KEY_ENV).ok().filter(|key| !key.is_empty()) {
-        ep.token = key;
-    }
+    let ep = endpoint(auto)?;
     let redact = |s: String| s.replace(&ep.token, "[redacted]");
     let output = execute(cmd, args, &ep).map_err(redact)?;
     println!("{}", redact(output));
@@ -234,7 +262,7 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
         "skill" => {
-            println!("# revb {VERSION}\n\n{GUIDE}");
+            println!("# revb {VERSION}\n\n{}", guide(inside_app()));
             if args.iter().any(|arg| arg == "--full")
                 && let Err(error) = run_live(cmd, &args[1..], false)
             {
@@ -308,5 +336,22 @@ fn main() {
     if let Err(message) = run() {
         eprintln!("revb: {message}");
         std::process::exit(exit_code(&message));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guide_keeps_one_audience() {
+        let outside = guide(false);
+        assert!(outside.contains("## Read only") && !outside.contains("## You run inside Rever"));
+        let inside = guide(true);
+        assert!(inside.contains("## You run inside Rever") && !inside.contains("## Read only"));
+        for text in [&outside, &inside] {
+            assert!(!text.contains("<!--"), "{text}");
+            assert!(text.contains("## Work DOM first") && text.contains("## Commands"));
+        }
     }
 }

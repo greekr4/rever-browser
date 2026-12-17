@@ -9,3 +9,8 @@ description = "What every tool builds on: result helpers now, the tool trait nex
 rever-core = { path = "../rever-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+# Marks a tool call as coming from outside the app.
+tokio = { version = "1", features = ["rt"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
