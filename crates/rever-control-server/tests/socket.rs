@@ -133,7 +133,7 @@ fn writes_socket_and_token_to_endpoint_file() {
     assert_eq!(endpoint["socket"], fixture.server.url.as_str());
     assert_eq!(endpoint["token"], fixture.server.token.as_str());
     assert_eq!(endpoint["pid"], std::process::id());
-    assert_eq!(endpoint["version"], "0.0.0");
+    assert_eq!(endpoint["version"], env!("CARGO_PKG_VERSION"));
     drop(fixture.server);
     assert!(!file.exists(), "닫으면 발행한 파일을 지운다");
 }

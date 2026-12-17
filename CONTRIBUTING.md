@@ -6,6 +6,7 @@ Thanks for taking the time to contribute.
 
 ```bash
 ./scripts/apply-rust-patches.sh   # fetch + patch the vendored crates (first run)
+cargo build -p revb
 cargo run -p rever -- <url>       # build and launch the app
 ```
 

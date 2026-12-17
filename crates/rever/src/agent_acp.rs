@@ -263,15 +263,17 @@ impl AcpSession {
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(cwd).map_err(|error| format!("{}: {error}", cwd.display()))?;
-        let mut child = Command::new(command)
-            .args(args)
+        let mut cmd = Command::new(command);
+        cmd.args(args)
             .current_dir(cwd)
             .env_clear()
             .envs(agent_env(command, &ClaudeCliFinder::new()))
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::agent::prepend_revb_path(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|error| format!("{command} could not be started ({error})"))?;
         let (Some(stdin), Some(stdout), Some(mut stderr)) =

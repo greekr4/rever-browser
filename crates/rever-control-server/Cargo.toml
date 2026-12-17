@@ -1,6 +1,6 @@
 [package]
 name = "rever-control-server"
-version = "0.0.0"
+version.workspace = true
 edition = "2024"
 publish = false
 description = "The control server: serves the tool registry over a Unix socket and publishes it"

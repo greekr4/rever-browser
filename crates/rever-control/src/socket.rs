@@ -22,9 +22,16 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 /// One tool call, as the CLI wrote it.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Call {
     pub tool: String,
+    #[serde(default = "empty_args")]
     pub args: Value,
+}
+
+fn empty_args() -> Value {
+    json!({})
 }
 
 impl Call {

@@ -44,7 +44,7 @@ Claude Code나 셸을 쓸 수 있는 코딩 에이전트에 아래 내용을 붙
 
 ```text
 Clone https://github.com/greekr4/rever-browser, run ./scripts/apply-rust-patches.sh,
-then cargo run -p rever -- https://example.com and tell me when the window is up.
+then cargo build -p revb && cargo run -p rever -- https://example.com and tell me when the window is up.
 ```
 
 직접 하려면 아래를 실행합니다. macOS와 stable Rust가 필요합니다.
@@ -52,6 +52,7 @@ then cargo run -p rever -- https://example.com and tell me when the window is up
 ```bash
 git clone https://github.com/greekr4/rever-browser && cd rever-browser
 ./scripts/apply-rust-patches.sh   # 패치한 Servo 크레이트를 받습니다 (처음 한 번)
+cargo build -p revb
 cargo run -p rever -- <url>       # 첫 빌드는 Servo를 컴파일해서 오래 걸립니다
 ```
 

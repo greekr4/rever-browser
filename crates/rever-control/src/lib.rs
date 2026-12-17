@@ -8,6 +8,8 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
+#[cfg(unix)]
+pub mod client;
 pub mod paging;
 #[cfg(unix)]
 pub mod socket;

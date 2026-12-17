@@ -753,12 +753,11 @@ struct TurnOutcome {
     pending_cli: bool,
 }
 
-/// A `revb` call's result that says the tools could not run at all: the shim's
-/// `node` (or `revb` itself) was not found, so the shell answered exit 127.
+/// The shell could not start the browser CLI.
 fn tools_unreachable(result: &str) -> bool {
     result.contains("Exit code 127")
-        || result.contains("node: not found")
-        || result.contains("command not found: node")
+        || result.contains("revb: not found")
+        || result.contains("command not found: revb")
         || result.contains("revb: command not found")
 }
 
@@ -6248,10 +6247,6 @@ mod tests {
         assert_eq!(turn.outcome.finding_adds, 0);
     }
 
-    /// The exact result a worker's `revb` call got on 2026-12-09 when the app's
-    /// PATH had no `node` for the shim.
-    const NODE_MISSING: &str = "Exit code 127\n/Users/u/Library/Application Support/rever-browser/bin/revb: line 2: exec: node: not found";
-
     #[test]
     fn a_revb_call_that_cannot_start_marks_the_report_incomplete() {
         let mut scan = ScanRun::new("http://localhost:8080/", 1, "full");
@@ -6260,7 +6255,7 @@ mod tests {
             &mut turn,
             vec![
                 finding_add_call("XSS in q"),
-                AgentEvent::ToolResult("Bash".to_owned(), NODE_MISSING.to_owned()),
+                AgentEvent::ToolResult("Bash".to_owned(), "revb: command not found".to_owned()),
             ],
         );
         scan.set_report(Ok("No findings recorded yet for localhost:8080.".to_owned()));

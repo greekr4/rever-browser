@@ -1,7 +1,7 @@
 //! Runs the control server with stand-in tools.
 //!
 //!   REVER_USER_DATA_DIR=/tmp/rever-data cargo run -p rever-control-server --example serve
-//!   REVER_USER_DATA_DIR=/tmp/rever-data node bin/revb.mjs list
+//!   REVER_USER_DATA_DIR=/tmp/rever-data target/debug/revb list
 //!
 //! Stops when stdin closes or a line is entered.
 

@@ -2,10 +2,10 @@
 """Compare how the app and Chrome draw the same pages, worst difference first.
 
 For every URL it takes the top of the page in the running app (through
-bin/revb.mjs) and in headless Chrome at the same viewport, scores how far the
+revb) and in headless Chrome at the same viewport, scores how far the
 two pictures are apart, and writes report.html with them side by side.
 
-Python, not Rust: it only strings together revb (Node), the Chrome binary and
+Python, not Rust: it only strings together revb, the Chrome binary and
 sips, and needs no build step. It uses nothing outside the standard library.
 
 Usage:
@@ -42,11 +42,13 @@ def app(tool: str, args: dict | None = None) -> str:
     import json
 
     out = subprocess.run(
-        ["node", os.path.join(HERE, "..", "bin", "revb.mjs"), "call", tool, json.dumps(args or {})],
+        [shutil.which("revb") or os.path.join(HERE, "..", "target", "debug", "revb"), "call", tool, json.dumps(args or {})],
         capture_output=True, text=True, timeout=240,
     )
     if out.returncode != 0:
         raise SystemExit(f"revb {tool} failed: {out.stderr.strip()}")
+    if tool == "browser_screenshot":
+        return out.stderr.partition("image saved ")[2].split("\n")[0]
     return out.stdout.strip()
 
 

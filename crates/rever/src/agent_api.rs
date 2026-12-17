@@ -23,7 +23,7 @@ use rever_tool_profile::openai_tool_cap::cap_tools_for_openai;
 use serde_json::{Value, json};
 
 use crate::agent::{AgentEvent, ChatAgent};
-use crate::control_client::ControlClient;
+use rever_control::client::ControlClient;
 
 /// The Messages API version this code is written against.
 const ANTHROPIC_VERSION: &str = "2026-10-21";

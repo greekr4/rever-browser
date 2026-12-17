@@ -21,7 +21,6 @@ mod api_keys;
 mod app;
 mod bridge;
 mod chat_agents;
-mod control_client;
 mod debug;
 mod engine;
 mod intercept;
@@ -98,6 +97,22 @@ fn main() {
     if let Some(code) = rever_api_export::cli::run(&args, env!("CARGO_PKG_VERSION")) {
         std::process::exit(code);
     }
+    // Taken after the allocator re-exec, which would close the lock's descriptor.
+    let data_dir = app::data_dir();
+    let _instance = match lock_data_dir(&data_dir) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            eprintln!(
+                "[rever] another Rever already uses {}. Exiting.",
+                data_dir.display()
+            );
+            return;
+        }
+        Err(error) => {
+            eprintln!("[rever] cannot lock {}: {error}", data_dir.display());
+            None
+        }
+    };
     // No URL: the app opens what the last run left open.
     let mut url = None;
     let (mut self_check, mut open_panel, mut say) = (None, None, None);
@@ -207,6 +222,23 @@ fn main() {
         });
 }
 
+/// One app per data folder: a second process on the same folder would share the
+/// profile with the first and leave a window revb cannot reach. The kernel drops
+/// the lock when the process ends.
+fn lock_data_dir(dir: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("rever-instance.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 /// Run from `cargo run` there is no .app bundle, so macOS shows a generic "exec" icon in
 /// the Dock. Hand it the app icon instead.
 #[cfg(target_os = "macos")]
@@ -225,5 +257,21 @@ fn set_dock_icon() {
         }
         let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
         let () = msg_send![app, setApplicationIconImage: image];
+    }
+}
+
+#[cfg(test)]
+mod instance_lock_tests {
+    use super::lock_data_dir;
+
+    #[test]
+    fn a_second_app_on_the_same_data_dir_is_refused_until_the_first_ends() {
+        let dir = std::env::temp_dir().join(format!("rever-lock-{}", std::process::id()));
+        let first = lock_data_dir(&dir).unwrap();
+        assert!(first.is_some());
+        assert!(lock_data_dir(&dir).unwrap().is_none());
+        drop(first);
+        assert!(lock_data_dir(&dir).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
