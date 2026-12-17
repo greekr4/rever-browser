@@ -1572,6 +1572,8 @@ pub(crate) struct Browser {
     upload_paths: Vec<PathBuf>,
     /// When a tool last drove the page: a dialog opened right after is the agent's.
     tool_acted: Option<Instant>,
+    /// The tool that last drove the page came from outside the app.
+    tool_external: bool,
     /// The once-a-second repaint for the agent's marks is running.
     agent_marks_watched: bool,
     /// A wake after a wheel event is already on its way.
@@ -3090,6 +3092,7 @@ impl Browser {
             dialog_auto_dismiss: true,
             upload_paths: Vec::new(),
             tool_acted: None,
+            tool_external: false,
             agent_marks_watched: false,
             waiting_shots: Vec::new(),
             wheel_wake_due: false,
@@ -4643,9 +4646,11 @@ impl Browser {
                         at: now_ms(),
                     })
                 };
+                let auto = agent_acting && self.dialog_auto_dismiss;
                 let armed = self.dialog_answer.take();
-                if armed.is_some() || (agent_acting && self.dialog_auto_dismiss) {
-                    let (accept, text) = armed.unwrap_or((true, None));
+                if let Some((accept, text)) =
+                    agent_dialog_answer(armed, auto, self.tool_external, kind)
+                {
                     self.dialog_log[opened].answer = answered("agent", accept);
                     return answer_dialog(dialog, accept, text.as_deref());
                 }
@@ -4838,15 +4843,16 @@ impl Browser {
         let mut ran = false;
         while let Ok(command) = self.tool_commands.try_recv() {
             ran = true;
-            let by_agent = matches!(command, Command::ByAgent(_));
+            let by_agent = matches!(command, Command::ByAgent(..));
             // The app's own panels send commands too; only an agent's leave a mark.
             let command = match command {
-                Command::ByAgent(command) => {
+                Command::ByAgent(command, external) => {
                     if let Some(error) = self.public_refusal(&command) {
                         command.refuse(error);
                         continue;
                     }
                     self.tool_acted = Some(Instant::now());
+                    self.tool_external = external;
                     let driven = match &*command {
                         Command::Navigate(target, ..)
                         | Command::Evaluate(target, ..)
@@ -5121,7 +5127,7 @@ impl Browser {
                     })
                 }
                 // Unwrapped above; a mark is never nested.
-                Command::ByAgent(_) => {}
+                Command::ByAgent(..) => {}
             }
         }
         ran
@@ -5248,6 +5254,21 @@ fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
     }
 }
 
+/// The answer the app gives a page dialog by itself, or `None` to leave it to the
+/// user. An answer the agent armed with browser_handle_dialog wins. Otherwise,
+/// while an agent drives the page (`auto`), the dialog is answered so its tools do
+/// not hang on it: OK for the app's own agents, but an outside agent's confirm or
+/// prompt is cancelled. The tool result tells that agent, which asks the user and
+/// arms an OK before it repeats the action.
+fn agent_dialog_answer(
+    armed: Option<(bool, Option<String>)>,
+    auto: bool,
+    external: bool,
+    kind: &str,
+) -> Option<(bool, Option<String>)> {
+    armed.or_else(|| auto.then(|| (!external || kind == "alert", None)))
+}
+
 fn answer_dialog(dialog: SimpleDialog, accept: bool, text: Option<&str>) {
     match dialog {
         SimpleDialog::Prompt(mut prompt) if accept => {
@@ -5297,6 +5318,36 @@ mod tests {
     };
 
     const LONG: Duration = Duration::from_secs(3600);
+
+    /// A confirm an outside agent's click raised is never accepted for it: it is
+    /// cancelled unless the agent armed an answer. The app's own agents keep OK.
+    #[test]
+    fn an_outside_agent_never_gets_a_confirm_accepted_by_itself() {
+        let ok = Some((true, None));
+        let cancel = Some((false, None));
+        for kind in ["confirm", "prompt"] {
+            assert_eq!(
+                agent_dialog_answer(None, true, true, kind),
+                cancel,
+                "{kind}"
+            );
+            assert_eq!(agent_dialog_answer(None, true, false, kind), ok, "{kind}");
+        }
+        assert_eq!(agent_dialog_answer(None, true, true, "alert"), ok);
+        // Armed with browser_handle_dialog: that answer, for either caller.
+        let armed = Some((true, Some("x".to_owned())));
+        assert_eq!(
+            agent_dialog_answer(armed.clone(), true, true, "prompt"),
+            armed
+        );
+        assert_eq!(
+            agent_dialog_answer(armed.clone(), false, true, "prompt"),
+            armed
+        );
+        // No agent acting, or auto answers off: the user's.
+        assert_eq!(agent_dialog_answer(None, false, true, "confirm"), None);
+        assert_eq!(agent_dialog_answer(None, false, false, "confirm"), None);
+    }
 
     /// Fails when a tool is added without saying whether an external agent may
     /// run it. Add the name to READ_TOOLS, DRIVE_TOOLS, APPROVAL_TOOLS or

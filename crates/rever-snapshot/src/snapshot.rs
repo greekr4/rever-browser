@@ -897,6 +897,8 @@ fn read_capture(capture: CapturePayload) -> Captured {
 
 fn capture_call() -> String {
     let limits = json!({
+        // An outside agent sees one-time codes and card numbers masked like passwords.
+        "maskSecrets": rever_tools_api::caller::is_external(),
         "maxShadowDepth": MAX_SHADOW_DEPTH,
         "maxScannedElements": MAX_SCANNED_ELEMENTS,
         "maxFrameDepth": frames::MAX_DEPTH,
@@ -1103,8 +1105,7 @@ pub enum RefAction {
     Click,
     /// `requestSubmit()` the form the element belongs to.
     Submit,
-    /// Whether the element is a password field: `type=password`, or an
-    /// `autocomplete` of `current-password` or `new-password`.
+    /// Which [`SecretField`] the element is, if any.
     Secret,
 }
 
@@ -1139,12 +1140,78 @@ async fn run_action(
     }
 }
 
-/// Whether the first element matching a CSS selector is a password field (see
-/// [`RefAction::Secret`]).
-pub async fn selector_is_secret(browser: &dyn Browser, selector: &str) -> Result<bool, String> {
+/// A field whose value an outside agent may neither type nor read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretField {
+    /// `type=password`, or `autocomplete` `current-password` or `new-password`.
+    Password,
+    /// `autocomplete=one-time-code`.
+    OneTimeCode,
+    /// Any `autocomplete` token that starts with `cc-`.
+    Card,
+}
+
+impl SecretField {
+    /// The page script's answer: a kind, or `""` for an ordinary element.
+    fn from_reply(reply: &Value) -> Result<Option<Self>, String> {
+        match reply.as_str() {
+            Some("") => Ok(None),
+            Some("password") => Ok(Some(Self::Password)),
+            Some("otp") => Ok(Some(Self::OneTimeCode)),
+            Some("card") => Ok(Some(Self::Card)),
+            _ => Err(format!(
+                "the page did not say what kind of field this is: {reply}"
+            )),
+        }
+    }
+
+    /// What an outside agent is told when it tries to type into the field.
+    pub fn refusal(self) -> &'static str {
+        match self {
+            Self::Password => "Refused: this is a password field. Sign in inside Rever yourself.",
+            Self::OneTimeCode => {
+                "Refused: this is a one-time code field. Enter the code inside Rever yourself."
+            }
+            Self::Card => {
+                "Refused: this is a payment card field. Enter card details inside Rever yourself."
+            }
+        }
+    }
+}
+
+/// Which secret field the first element matching a CSS selector is.
+pub async fn selector_secret(
+    browser: &dyn Browser,
+    selector: &str,
+) -> Result<Option<SecretField>, String> {
     let target = json!({ "selector": selector });
-    let reply = run_action(browser, &[], target, "secret", Value::Null).await?;
-    Ok(reply.as_bool().unwrap_or(false))
+    SecretField::from_reply(&run_action(browser, &[], target, "secret", Value::Null).await?)
+}
+
+/// Which secret field has keyboard focus: the element keys go to, followed into
+/// open shadow roots and into frames, those of another origin included.
+pub async fn focus_secret(browser: &dyn Browser) -> Result<Option<SecretField>, String> {
+    let check = script_call("act", &json!({ "action": "focusSecret" }));
+    // In each document, the frame of another origin that holds the focus.
+    let leaf = format!("({PAGE_SCRIPT})(\"focusLeaf\")");
+    let mut frames: Vec<String> = Vec::new();
+    while frames.len() <= frames::MAX_DEPTH {
+        let reply = if frames.is_empty() {
+            browser.evaluate(&check).await?
+        } else {
+            browser.evaluate_in_frame(&frames, &check).await?
+        };
+        let reply: ActionReply = script_result(reply)?;
+        if let Some(error) = reply.error {
+            return Err(error);
+        }
+        let kind = reply.ok.unwrap_or(Value::Null);
+        if kind != "frame" {
+            return SecretField::from_reply(&kind);
+        }
+        frames.push(leaf.clone());
+    }
+    Err("the focus is in frames nested too deep to check".to_owned())
 }
 
 /// Page-space centre of the first element matching a CSS selector, after
@@ -1451,10 +1518,13 @@ impl Snapshotter {
         run_action(browser, &chain, target, name, value).await
     }
 
-    /// Whether a ref is a password field (see [`RefAction::Secret`]).
-    pub async fn ref_is_secret(&self, browser: &dyn Browser, r: &str) -> Result<bool, String> {
-        let reply = self.act_on_ref(browser, r, RefAction::Secret).await?;
-        Ok(reply.as_bool().unwrap_or(false))
+    /// Which secret field a ref is.
+    pub async fn ref_secret(
+        &self,
+        browser: &dyn Browser,
+        r: &str,
+    ) -> Result<Option<SecretField>, String> {
+        SecretField::from_reply(&self.act_on_ref(browser, r, RefAction::Secret).await?)
     }
 
     /// Give a ref keyboard focus without clicking it.
@@ -3442,5 +3512,43 @@ mod tests {
         // The capture is not kept once the refs are registered.
         assert_eq!(run["lastDropped"], json!(true));
         assert_eq!(run["globalHidden"], json!(true));
+    }
+
+    /// The fields an outside agent may not type into or read, and the element the
+    /// keys go to: followed into shadow roots and same-origin frames, and handed
+    /// back as `frame` at a frame of another origin.
+    #[test]
+    fn page_script_names_secret_fields_and_the_focus_behind_wrappers() {
+        let Some(run) = run_harness() else { return };
+        let kind = |case: &str| {
+            let reply: Value =
+                serde_json::from_str(run["focusSecret"][case].as_str().unwrap()).unwrap();
+            reply["ok"].as_str().unwrap().to_owned()
+        };
+        for (case, expected) in [
+            ("none", ""),
+            ("text", ""),
+            ("wrapper", ""),
+            ("password", "password"),
+            ("newPassword", "password"),
+            ("currentPassword", "password"),
+            ("otp", "otp"),
+            ("card", "card"),
+            ("cardCode", "card"),
+            ("username", ""),
+            ("shadow", "password"),
+            ("sameOriginFrame", "otp"),
+            ("otherOriginFrame", "frame"),
+        ] {
+            assert_eq!(kind(case), expected, "{case}");
+        }
+        assert_eq!(run["focusLeafIsTheFrame"], json!(true));
+        let reply =
+            |key: &str| -> Value { serde_json::from_str(run[key].as_str().unwrap()).unwrap() };
+        assert_eq!(reply("secretOfSearch"), json!({ "ok": "" }));
+        assert_eq!(reply("secretOfPassword"), json!({ "ok": "password" }));
+        assert_eq!(run["otpInPlainCapture"], json!(true));
+        assert_eq!(run["otpInMaskedCapture"], json!(false));
+        assert_eq!(run["otpMaskedAsDots"], json!(true));
     }
 }

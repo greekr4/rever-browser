@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rever_scope::scope::scope_off_warning;
 use rever_tool_profile::external_access::{APPROVAL_REQUIRED, external_may_call, refusal_message};
 use rever_tools_api::caller::as_external;
-use rever_tools_api::tool::{Tool, ToolContext, ToolDef, ToolRegistry};
+use rever_tools_api::tool::{Browser, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{Content, ToolResult, err};
 use serde::Serialize;
 use serde_json::Value;
@@ -143,6 +143,37 @@ fn with_page_notes(
             "[download started] \"{filename}\" → call wait_for_download for the saved file"
         ));
     }
+    if !lines.is_empty() {
+        res.content.push(Content::Text {
+            text: lines.join("\n"),
+        });
+    }
+    res
+}
+
+/// Tell an outside agent about the dialogs its call raised. The app never accepts
+/// its confirm or prompt for it, so the note says how to get an OK from the user.
+async fn with_dialog_notes(mut res: ToolResult, since: i64, browser: &dyn Browser) -> ToolResult {
+    let Ok((_, dialogs)) = browser.dialog_history(20).await else {
+        return res;
+    };
+    let since = u64::try_from(since).unwrap_or(0);
+    let lines: Vec<String> = dialogs
+        .into_iter()
+        .filter_map(|dialog| {
+            let answer = dialog
+                .answer
+                .filter(|answer| answer.by == "agent" && answer.at >= since)?;
+            Some(if answer.accept {
+                format!("[page {}] \"{}\" answered OK", dialog.kind, dialog.message)
+            } else {
+                format!(
+                    "[page {}] \"{}\" was cancelled. Ask the user. If they agree, call browser_handle_dialog with accept true, then repeat the action.",
+                    dialog.kind, dialog.message
+                )
+            })
+        })
+        .collect();
     if !lines.is_empty() {
         res.content.push(Content::Text {
             text: lines.join("\n"),
@@ -295,6 +326,11 @@ impl Shared {
                     res
                 } else {
                     with_page_notes(res, since, name, self.page.as_ref())
+                };
+                let res = if access == Access::ReadOnly {
+                    with_dialog_notes(res, since, self.context.browser.as_ref()).await
+                } else {
+                    res
                 };
                 if non_browser {
                     self.page.activity_finished(false);

@@ -17,10 +17,16 @@ options, open and switch tabs (`browser_navigate`, `browser_click`,
 `browser_type`, `browser_scroll`, `browser_tabs` and the like), and read them.
 Captured requests show credential headers masked.
 
-- Never sign in and never type a password. Typing into a password field is
-  refused; ask the user to sign in inside Rever and tell you when it is done.
-- Ask the user before anything that submits a form with side effects: a
-  purchase, sending a message or mail, deleting, posting.
+- Never sign in, and never type a password, a one-time code or card details.
+  Those fields refuse your keys and show you their values as dots; ask the user
+  to do that step inside Rever and tell you when it is done.
+- Ask the user before anything with side effects: a purchase, sending a
+  message or mail, deleting, posting, changing account or security settings
+  (email, password, two-factor, API keys), allowing an app on a consent screen,
+  signing out, downloading files.
+- A confirm or prompt your action opens is cancelled for you, and the result
+  says so. Ask the user; if they agree, call `browser_handle_dialog` with
+  `--accept=true` and repeat the action.
 
 Other tools (evaluate script, cookies and storage, replay or send requests,
 probes, intercepts, overrides, breakpoints, macros) are refused with
@@ -67,8 +73,8 @@ revb call export_client --requestId <id> --lang curl  # or python, typescript; s
 revb call grep_scripts --pattern 'x-signature'  # find the code that signs a request
 ```
 
-`list_requests` also filters by `--since <epoch ms>` and `--tab <index>`. Ask the
-user to click through the feature in Rever first so the calls are captured.
+`list_requests` also filters by `--since <epoch ms>` and `--tab <index>`. Use the
+feature in the page first (or ask the user to) so the calls are captured.
 
 ## Secrets
 
@@ -93,7 +99,7 @@ revb install | uninstall           # PATH link and this skill (--dry-run to prev
 
 Flags follow the tool's schema: `--markdown=false`, repeat a flag for an array,
 values starting with `{` or `[` are JSON. A step file stops at the first failed
-step, prints the results so far and exits 1 (3 for a refused write). Long
+step, prints the results so far and exits 1 (3 for a refused call). Long
 results are joined for up to 200 pages; if a footer remains, pass its resultId
 and offset to `tool_result_more`. Screenshots are saved to `REVER_SHOT_DIR` or
 the temp folder and the path goes to stderr. If the app and revb versions

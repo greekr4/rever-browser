@@ -77,7 +77,8 @@ pub enum Command {
         Answer<BrowsingContextId>,
     ),
     /// A command a control client's tool call sent: the agent's, not the app's own.
-    ByAgent(Box<Command>),
+    /// The flag is set when the caller is outside the app (see `caller::is_external`).
+    ByAgent(Box<Command>, bool),
 }
 
 /// Which tab a command acts on, for a public exploration's rule on agents' commands.
@@ -160,7 +161,7 @@ impl AppBrowser {
         let (answer, answered) = oneshot::channel();
         let command = make(answer);
         let command = if rever_control_server::in_tool_call() {
-            Command::ByAgent(Box::new(command))
+            Command::ByAgent(Box::new(command), rever_tools_api::caller::is_external())
         } else {
             command
         };
@@ -636,10 +637,22 @@ mod tests {
     async fn commands_sent_inside_tool_call_carry_agent_mark() {
         let (browser, mut queue) = handle();
         rever_control_server::as_tool_call(async { drop(browser.reload()) }).await;
-        let Ok(Command::ByAgent(inner)) = queue.try_recv() else {
+        let Ok(Command::ByAgent(inner, external)) = queue.try_recv() else {
             panic!("the command carries no agent mark");
         };
         assert!(matches!(*inner, Command::Reload(_)));
+        assert!(!external);
+    }
+
+    #[tokio::test]
+    async fn an_outside_callers_commands_say_so() {
+        let (browser, mut queue) = handle();
+        let call = async { drop(browser.reload()) };
+        rever_control_server::as_tool_call(rever_tools_api::caller::as_external(call)).await;
+        let Ok(Command::ByAgent(_, external)) = queue.try_recv() else {
+            panic!("the command carries no agent mark");
+        };
+        assert!(external);
     }
 
     #[tokio::test]

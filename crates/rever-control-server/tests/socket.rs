@@ -11,7 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_control_server::{ServerOptions, start_with};
 use rever_tools_api::caller::is_external;
-use rever_tools_api::tool::{BoxFuture, NoBrowser, Tool, ToolContext, ToolDef, ToolRegistry};
+use rever_tools_api::tool::{
+    BoxFuture, Browser, DialogAnswer, DialogRecord, NoBrowser, Tool, ToolContext, ToolDef,
+    ToolRegistry,
+};
 use rever_tools_api::utils::{ToolResult, ok};
 use serde_json::{Value, json};
 
@@ -91,6 +94,10 @@ impl Fixture {
     }
 
     fn with(label: &str, options: ServerOptions) -> Self {
+        Self::with_browser(label, options, Arc::new(NoBrowser))
+    }
+
+    fn with_browser(label: &str, options: ServerOptions, browser: Arc<dyn Browser>) -> Self {
         let dir = data_dir(label);
         let mut registry = ToolRegistry::default();
         registry.register(Echo);
@@ -109,7 +116,7 @@ impl Fixture {
         }
         let context = ToolContext::new(
             Arc::new(Mutex::new(Default::default())),
-            Arc::new(NoBrowser),
+            browser,
             dir.clone(),
         );
         let server = start_with(Arc::new(registry), Arc::new(context), options).unwrap();
@@ -171,6 +178,60 @@ fn external_caller_drives_the_page() {
         assert_eq!(reply["ok"], true, "{tool}: {reply}");
     }
     assert_eq!(fixture.runs(), 6);
+}
+
+/// A page whose last dialog, a confirm, the app cancelled for the agent just now.
+struct CancelledConfirm;
+
+impl Browser for CancelledConfirm {
+    fn dialog_history(&self, _: usize) -> BoxFuture<'_, Result<(bool, Vec<DialogRecord>), String>> {
+        Box::pin(async {
+            // Ahead of the clock, so it counts as raised during the call.
+            let at = u64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap()
+                + 60_000;
+            let answer = DialogAnswer {
+                by: "agent".to_owned(),
+                accept: false,
+                at,
+            };
+            let dialog = DialogRecord {
+                ts: at,
+                kind: "confirm".to_owned(),
+                message: "Delete this item?".to_owned(),
+                url: String::new(),
+                answer: Some(answer),
+            };
+            Ok((true, vec![dialog]))
+        })
+    }
+}
+
+#[test]
+fn an_outside_agent_is_told_its_confirm_was_cancelled() {
+    let outside = ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    let fixture = Fixture::with_browser("xc", outside, Arc::new(CancelledConfirm));
+    let reply = fixture.call("browser_click", json!({ "ref": "e1" }));
+    let note = reply["result"]["content"][1]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        note.starts_with("[page confirm] \"Delete this item?\" was cancelled. Ask the user.")
+            && note.contains("browser_handle_dialog with accept true"),
+        "{reply}"
+    );
+    // The app's own agent gets no such note.
+    let inside = Fixture::with_browser("ic", ServerOptions::default(), Arc::new(CancelledConfirm));
+    let reply = inside.call("browser_click", json!({ "ref": "e1" }));
+    assert!(reply["result"]["content"][1].is_null(), "{reply}");
 }
 
 #[test]
