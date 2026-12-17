@@ -178,6 +178,7 @@ fn start_mcp(
     let data_dir = data_dir();
     // The server publishes its endpoint file here.
     let _ = std::fs::create_dir_all(&data_dir);
+    crate::agent::remove_legacy_revb_shim(&data_dir);
     // Verified-owned hosts the user proved they control join the fence's trusted
     // set, so active probes run on them exactly as on a lab host.
     rever_scope::owned::OwnedHostStore::new(&data_dir).load_into_fence();

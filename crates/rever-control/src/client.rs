@@ -1,6 +1,6 @@
 //! Blocking control socket client shared by the app and revb.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -8,6 +8,18 @@ use serde_json::{Value, json};
 
 /// A tool may wait on the page (a navigation, a promise) for minutes.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn socket_error(error: io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            format!(
+                "control socket timed out after {} s",
+                TOOL_TIMEOUT.as_secs()
+            )
+        }
+        _ => format!("control socket: {error}"),
+    }
+}
 
 pub struct ControlClient {
     writer: UnixStream,
@@ -56,14 +68,10 @@ impl ControlClient {
         let line = json!({ "token": self.token, "tool": tool, "args": args }).to_string();
         self.writer
             .write_all(format!("{line}\n").as_bytes())
-            .map_err(|error| format!("control socket: {error}"))?;
-        self.writer
-            .flush()
-            .map_err(|error| format!("control socket: {error}"))?;
+            .map_err(socket_error)?;
+        self.writer.flush().map_err(socket_error)?;
         let mut reply = String::new();
-        self.reader
-            .read_line(&mut reply)
-            .map_err(|error| format!("control socket: {error}"))?;
+        self.reader.read_line(&mut reply).map_err(socket_error)?;
         if reply.is_empty() {
             return Err("the app closed the control socket".to_owned());
         }
@@ -94,6 +102,23 @@ impl ControlClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_timeout_reports_the_control_socket_limit() {
+        let (socket, _silent_peer) = UnixStream::pair().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let mut client = ControlClient {
+            reader: BufReader::new(socket.try_clone().unwrap()),
+            writer: socket,
+            token: String::new(),
+        };
+        assert_eq!(
+            client.request("silent", json!({})).unwrap_err(),
+            "control socket timed out after 600 s"
+        );
+    }
 
     #[test]
     fn tool_result_joins_only_text_blocks_and_reports_error_flag() {

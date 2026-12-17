@@ -37,8 +37,11 @@ JSON
 ```
 
 Each step has a tool name and an optional args object (default `{}`). Steps run
-in order on one connection. Success prints a JSON array of results. The first
-error stops execution with exit status 1. Earlier actions remain in effect.
+in order on one connection. Success prints a JSON array of results. If a step
+fails, `revb run` stops, prints the completed steps' results as a partial JSON
+array on stdout, reports the failed step on stderr and exits with status 1.
+Earlier actions remain in effect. Check the page before retrying a failed step
+and avoid repeating completed actions.
 Use separate calls when the next step depends on a previous result.
 
 A single call prints plain text or indented JSON. Long responses are joined

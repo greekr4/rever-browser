@@ -41,7 +41,7 @@ fn fetch_rest(
     ))
 }
 
-fn save_image(mime: &str, data: &str) -> std::io::Result<std::path::PathBuf> {
+fn save_image(mime: &str, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
     let ext = match mime {
         "image/png" => ".png",
         "image/jpeg" => ".jpg",
@@ -54,7 +54,7 @@ fn save_image(mime: &str, data: &str) -> std::io::Result<std::path::PathBuf> {
         .prefix("rever-shot-")
         .suffix(ext)
         .tempfile_in(dir)?;
-    file.write_all(&STANDARD.decode(data).map_err(std::io::Error::other)?)?;
+    file.write_all(data)?;
     Ok(file.keep()?.1)
 }
 
@@ -76,8 +76,13 @@ pub fn call(
     let mut first = None;
     for block in text_blocks(&result) {
         let note = if let Some((mime, data)) = parse_image_data_url(block.trim()) {
-            let file = save_image(mime, data).map_err(|e| e.to_string())?;
-            format!("image saved {}", file.display())
+            match STANDARD.decode(data) {
+                Ok(bytes) => {
+                    let file = save_image(mime, &bytes).map_err(|e| e.to_string())?;
+                    format!("image saved {}", file.display())
+                }
+                Err(_) => "warning: skipped image with invalid base64".to_owned(),
+            }
         } else if first.is_none() {
             first = Some(block);
             continue;

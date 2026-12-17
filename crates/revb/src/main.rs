@@ -131,9 +131,6 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
                     format!("{name}\t{text}")
                 });
             }
-            if cmd == "skill" {
-                lines.push(END.to_owned());
-            }
             return Ok(lines.join("\n"));
         }
         "describe" => {
@@ -166,10 +163,14 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
             }
             let mut results = Vec::new();
             for (index, step) in steps.into_iter().enumerate() {
-                results.push(
-                    result::call(&mut client, &step.tool, step.args, &ep.token)
-                        .map_err(|e| format!("step {} ({}): {e}", index + 1, step.tool))?,
-                );
+                match result::call(&mut client, &step.tool, step.args, &ep.token) {
+                    Ok(value) => results.push(value),
+                    Err(error) => {
+                        let partial = format_value(&Value::Array(results));
+                        println!("{}", partial.replace(&ep.token, "[redacted]"));
+                        return Err(format!("step {} ({}): {error}", index + 1, step.tool));
+                    }
+                }
             }
             Value::Array(results)
         }
@@ -207,6 +208,14 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
     Ok(format_value(&value))
 }
 
+fn run_live(cmd: &str, args: &[String]) -> Result<(), String> {
+    let ep = endpoint()?;
+    let redact = |s: String| s.replace(&ep.token, "[redacted]");
+    let output = execute(cmd, args, &ep).map_err(redact)?;
+    println!("{}", redact(output));
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
     let cmd = args.first().map_or("--help", String::as_str);
@@ -217,20 +226,19 @@ fn run() -> Result<(), String> {
         }
         "skill" => {
             println!("# revb {VERSION}\n\n{GUIDE}");
-            if !args.iter().any(|arg| arg == "--full") {
-                println!("{END}");
-                return Ok(());
+            if args.iter().any(|arg| arg == "--full")
+                && let Err(error) = run_live(cmd, &args[1..])
+            {
+                eprintln!("[revb] live tool list unavailable: {error}");
             }
+            println!("{END}");
+            return Ok(());
         }
         "list" | "--list" | "endpoint" | "run" => (),
         "call" | "describe" | "md" | "eval" if args.len() > 1 => (),
         _ => return Err(USAGE.into()),
     }
-    let ep = endpoint()?;
-    let redact = |s: String| s.replace(&ep.token, "[redacted]");
-    let output = execute(cmd, &args[1..], &ep).map_err(redact)?;
-    println!("{}", redact(output));
-    Ok(())
+    run_live(cmd, &args[1..])
 }
 
 fn main() {

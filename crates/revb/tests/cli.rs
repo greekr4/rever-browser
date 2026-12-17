@@ -52,6 +52,10 @@ fn fixture() -> (TempDir, socket::ControlServer) {
             "browser_navigate" => "ok".into(),
             "plain" => "{ not json".into(),
             "number" => "3".into(),
+            "bad_image" => return Reply::result(json!({"content":[
+                {"type":"text","text":"data:image/png;base64,A"},
+                {"type":"text","text":"already clicked"}
+            ]})),
             "browser_snapshot" if args["markdown"] == true => "before\n--- page markdown ---\n# 제목\n".into(),
             "image" => return Reply::result(json!({"content":[
                 {"type":"text","text":"data:image/png;base64,YWJj"},
@@ -77,6 +81,41 @@ fn guide_is_embedded_and_works_offline() {
     assert!(guide.contains(env!("CARGO_PKG_VERSION")));
     assert!(guide.ends_with("<!-- END revb skill -->\n"));
     assert!(run(&dir, &["list"], "", false).1.contains("Start the app"));
+}
+
+#[test]
+fn full_guide_finishes_even_when_the_catalog_is_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (guide, err) = run(&dir, &["skill", "--full"], "", true);
+    assert!(guide.contains(env!("CARGO_PKG_VERSION")));
+    assert!(guide.ends_with("<!-- END revb skill -->\n"));
+    assert!(err.contains("live tool list unavailable"));
+}
+
+#[test]
+fn malformed_image_warns_without_losing_the_tool_result() {
+    let (dir, _server) = fixture();
+    let (out, err) = run(&dir, &["call", "bad_image"], "", true);
+    assert_eq!(out, "already clicked\n");
+    assert!(err.contains("invalid base64"));
+    assert!(!err.contains("image saved"));
+}
+
+#[test]
+fn failed_step_prints_completed_results_and_redacts_secrets() {
+    let (dir, _server) = fixture();
+    let steps = json!([
+        {"tool":"echo","args":{"clicked":true,"note":SECRET}},
+        {"tool":"number"},
+        {"tool":"fail"},
+        {"tool":"unexpected"}
+    ]);
+    let (out, err) = run(&dir, &["run", "-"], &steps.to_string(), false);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!([{"clicked":true,"note":"[redacted]"},3])
+    );
+    assert!(err.contains("step 3 (fail): refused"));
 }
 
 #[test]

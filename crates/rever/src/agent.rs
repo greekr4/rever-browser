@@ -309,6 +309,21 @@ fn auto_allowed(request: &Value) -> bool {
     !risky || redteam
 }
 
+/// Remove the wrapper written by older builds, leaving custom launchers alone.
+pub(crate) fn remove_legacy_revb_shim(data_dir: &Path) {
+    let path = data_dir.join("bin/revb");
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return;
+    }
+    if let Ok(script) = std::fs::read_to_string(&path)
+        && let Some(exec) = script.strip_prefix("#!/bin/sh\nexec ")
+        && (exec.starts_with("node '") || exec.contains("/node' '"))
+        && exec.ends_with("/revb.mjs' \"$@\"\n")
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// The bundled and development binaries both live beside the app executable.
 pub(crate) fn prepend_revb_path(cmd: &mut Command) {
     let dir = std::env::var_os("REVER_REVB_DIR")
@@ -703,6 +718,22 @@ mod tests {
             tool_events(&output, &mut names),
             vec![AgentEvent::ToolResult(String::new(), "x".to_owned())]
         );
+    }
+
+    #[test]
+    fn removes_only_the_legacy_revb_shim() {
+        let data = crate::scan::Scratch::new("revb-shim");
+        let bin = data.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = bin.join("revb");
+        for node in ["node", "'/opt/homebrew/bin/node'"] {
+            std::fs::write(&path, format!("#!/bin/sh\nexec {node} '/Rever Browser.app/Contents/Resources/bin/revb.mjs' \"$@\"\n")).unwrap();
+            remove_legacy_revb_shim(data.path());
+            assert!(!path.exists());
+        }
+        std::fs::write(&path, "#!/bin/sh\nexec /custom/revb \"$@\"\n").unwrap();
+        remove_legacy_revb_shim(data.path());
+        assert!(path.exists());
     }
 
     #[test]
