@@ -59,8 +59,6 @@ impl Tool for Who {
     }
 }
 
-const REFUSAL: &str = "This action needs approval in Rever. External agents are read-only for now.";
-
 fn data_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -101,7 +99,10 @@ impl Fixture {
         for name in [
             "list_requests",
             "browser_click",
+            "browser_navigate",
+            "browser_type",
             "browser_tabs",
+            "browser_evaluate",
             "cookie_list",
         ] {
             registry.register(Named(name, runs.clone()));
@@ -135,9 +136,12 @@ impl Fixture {
     }
 }
 
-fn assert_refused(reply: &Value) {
+fn assert_refused(reply: &Value, tool: &str) {
     assert_eq!(reply["ok"], false, "{reply}");
-    assert_eq!(reply["error"], REFUSAL);
+    assert_eq!(
+        reply["error"],
+        rever_tool_profile::external_access::refusal_message(tool)
+    );
     assert_eq!(reply["code"], "approval_required");
 }
 
@@ -150,35 +154,45 @@ fn external_caller_runs_read_tools() {
 }
 
 #[test]
-fn external_caller_is_refused_a_write_and_it_never_runs() {
+fn external_caller_drives_the_page() {
+    let fixture = Fixture::external("xd");
+    for (tool, args) in [
+        ("browser_navigate", json!({ "url": "https://example.com" })),
+        ("browser_click", json!({ "ref": "e1" })),
+        ("browser_type", json!({ "ref": "e2", "text": "red shoes" })),
+        ("browser_tabs", json!({ "action": "list" })),
+        ("browser_tabs", json!({ "action": "select", "index": 1 })),
+        (
+            "browser_tabs",
+            json!({ "action": "open", "url": "https://example.com" }),
+        ),
+    ] {
+        let reply = fixture.call(tool, args);
+        assert_eq!(reply["ok"], true, "{tool}: {reply}");
+    }
+    assert_eq!(fixture.runs(), 6);
+}
+
+#[test]
+fn external_caller_is_refused_script_and_it_never_runs() {
     let fixture = Fixture::external("xw");
-    assert_refused(&fixture.call("browser_click", json!({ "ref": "e1" })));
+    assert_refused(
+        &fixture.call("browser_evaluate", json!({ "expression": "1" })),
+        "browser_evaluate",
+    );
     assert_eq!(fixture.runs(), 0);
 }
 
 #[test]
 fn external_caller_is_refused_a_tool_with_no_class() {
     let fixture = Fixture::external("xu");
-    assert_refused(&fixture.call("echo", json!({})));
-}
-
-#[test]
-fn external_caller_lists_tabs_but_cannot_switch_or_open_them() {
-    let fixture = Fixture::external("xt");
-    let reply = fixture.call("browser_tabs", json!({ "action": "list" }));
-    assert_eq!(reply["ok"], true, "{reply}");
-    assert_refused(&fixture.call("browser_tabs", json!({ "action": "select", "index": 1 })));
-    assert_refused(&fixture.call(
-        "browser_tabs",
-        json!({ "action": "open", "url": "https://example.com" }),
-    ));
-    assert_eq!(fixture.runs(), 1);
+    assert_refused(&fixture.call("echo", json!({})), "echo");
 }
 
 #[test]
 fn the_app_process_tree_runs_writes() {
     let fixture = Fixture::new("aw");
-    let reply = fixture.call("browser_click", json!({ "ref": "e1" }));
+    let reply = fixture.call("browser_evaluate", json!({ "expression": "1" }));
     assert_eq!(reply["ok"], true, "{reply}");
     let reply = fixture.call("browser_tabs", json!({ "action": "select", "index": 1 }));
     assert_eq!(reply["ok"], true, "{reply}");
@@ -204,7 +218,10 @@ fn tools_learn_whether_the_caller_is_external() {
 #[test]
 fn approval_tools_are_refused_from_outside() {
     let fixture = Fixture::external("xa");
-    assert_refused(&fixture.call("cookie_list", json!({ "urls": ["https://github.com"] })));
+    assert_refused(
+        &fixture.call("cookie_list", json!({ "urls": ["https://github.com"] })),
+        "cookie_list",
+    );
     assert_eq!(fixture.runs(), 0);
     let inside = Fixture::new("ia");
     assert_eq!(inside.call("cookie_list", json!({}))["ok"], true);

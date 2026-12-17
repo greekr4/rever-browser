@@ -655,6 +655,8 @@ pub(crate) mod test_support {
                     }
                     return Ok(if call.contains("\"action\":\"point\"") {
                         json!({ "ok": { "x": 100, "y": 50, "left": 80, "top": 40, "width": 40, "height": 20 } })
+                    } else if call.contains("\"action\":\"secret\"") {
+                        json!({ "ok": false })
                     } else {
                         json!({ "ok": true })
                     });

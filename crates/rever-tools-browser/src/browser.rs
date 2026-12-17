@@ -13,7 +13,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rever_analysis::triggered_requests::{ActionWindows, MAX_TRIGGERED, format_triggered_requests};
 use rever_scope::scope::scope_block_for_url;
-use rever_snapshot::snapshot::{RefEntry, SnapshotOptions, SnapshotResult, SnapshotStats};
+use rever_snapshot::snapshot::{
+    RefEntry, SnapshotOptions, SnapshotResult, SnapshotStats, selector_is_secret,
+};
+use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{BoxFuture, TabInfo, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{Content, ResultStore, ToolResult, err, ok_image};
 use serde_json::{Value, json};
@@ -33,6 +36,10 @@ use crate::{
     Tab, js_number, js_round, js_space, js_str, lock, no_tab, now_ms, pretty, schema, tab_schema,
     tab_target, utf16_len, utf16_prefix,
 };
+
+/// What an external agent gets for typing into a password field: signing in
+/// stays with the user.
+const SIGN_IN_YOURSELF: &str = "Refused: this is a password field. Sign in inside Rever yourself.";
 
 pub fn register(registry: &mut ToolRegistry) {
     registry.register(BrowserNavigate);
@@ -617,6 +624,13 @@ tool!(
         if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
             return Ok(refusal);
         }
+        if is_external() {
+            let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
+            let snapshotter = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.index));
+            if snapshotter.ref_is_secret(browser.as_ref(), r).await? {
+                return Err(SIGN_IN_YOURSELF.into());
+            }
+        }
         let Some(tab) = tab else {
             type_ref(ctx, r, args.str("text"), submit).await?;
             return Ok(snapshot_after(ctx, &format!("typed into {r}{suffix}")).await);
@@ -990,6 +1004,16 @@ tool!(
         if let Some(r) = args.opt_str("ref").filter(|r| !r.is_empty()) {
             snapshotter(ctx).focus_ref(ctx.browser.as_ref(), r).await?;
         }
+        // One character at a time would get round the browser_type refusal.
+        // shortcut: sees focus in the top document only, not inside an iframe.
+        if is_external()
+            && key.chars().count() == 1
+            && selector_is_secret(ctx.browser.as_ref(), ":focus")
+                .await
+                .unwrap_or(false)
+        {
+            return Err(SIGN_IN_YOURSELF.into());
+        }
         ctx.state::<HumanInput>()
             .press_key(&ctx.browser, key, &modifiers, repeat)
             .await?;
@@ -1118,6 +1142,9 @@ tool!(
     |ctx, args| {
         let selector = args.str("selector");
         let submit = args.opt_bool("submit").unwrap_or(false);
+        if is_external() && selector_is_secret(ctx.browser.as_ref(), selector).await? {
+            return Err(SIGN_IN_YOURSELF.into());
+        }
         type_selector(ctx, selector, args.str("text"), submit).await?;
         let suffix = if submit { " + submit" } else { "" };
         Ok(snapshot_after(ctx, &format!("typed into selector {selector}{suffix}")).await)
@@ -2758,6 +2785,57 @@ mod tests {
             call(&BrowserClick, &ctx, json!({ "ref": "r77" })).await,
             Err("unknown ref \"r77\" — call browser_snapshot first".to_owned())
         );
+    }
+
+    /// An outside agent may type into a text field but not into a password
+    /// field: signing in stays with the user. The app's own agents are unchanged.
+    #[tokio::test(start_paused = true)]
+    async fn external_typing_into_a_password_field_is_refused() {
+        use rever_tools_api::caller::as_external;
+        let secret = |browser: &FakeBrowser| {
+            browser
+                .calls()
+                .iter()
+                .any(|c| c.contains("\"action\":\"secret\""))
+        };
+        let password_next = |browser: &FakeBrowser| {
+            browser
+                .actions
+                .lock()
+                .unwrap()
+                .push_back(json!({ "ok": true }));
+        };
+
+        // A text field: the check runs and the text goes in.
+        let (browser, ctx) = context(FakeBrowser::new());
+        snapshot(&browser, &ctx).await;
+        let args = json!({ "ref": "r1", "text": "red shoes" });
+        let text = as_external(call(&BrowserType, &ctx, args)).await.unwrap();
+        assert_eq!(parts(&text).0, "typed into r1");
+        assert!(secret(&browser));
+        assert!(!presses(&browser).is_empty());
+
+        // A password field: refused before any input.
+        let (browser, ctx) = context(FakeBrowser::new());
+        snapshot(&browser, &ctx).await;
+        password_next(&browser);
+        let args = json!({ "ref": "r1", "text": "hunter22" });
+        let refused = as_external(call(&BrowserType, &ctx, args.clone())).await;
+        assert_eq!(refused, Err(SIGN_IN_YOURSELF.to_owned()));
+        password_next(&browser);
+        let args_selector = json!({ "selector": "#pw", "text": "hunter22" });
+        let refused = as_external(call(&BrowserTypeSelector, &ctx, args_selector)).await;
+        assert_eq!(refused, Err(SIGN_IN_YOURSELF.to_owned()));
+        password_next(&browser);
+        let refused = as_external(call(&BrowserPressKey, &ctx, json!({ "key": "h" }))).await;
+        assert_eq!(refused, Err(SIGN_IN_YOURSELF.to_owned()));
+        assert!(browser.inputs().is_empty(), "{:?}", browser.inputs());
+
+        // The app's own agent never asks.
+        browser.calls.lock().unwrap().clear();
+        let text = call(&BrowserType, &ctx, args).await.unwrap();
+        assert_eq!(parts(&text).0, "typed into r1");
+        assert!(!secret(&browser));
     }
 
     #[tokio::test(start_paused = true)]

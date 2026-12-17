@@ -797,6 +797,11 @@ function (command, arg) {
         el.dispatchEvent(new view.Event('change', { bubbles: true }))
         return { ok: picked }
       }
+      case 'secret': {
+        const type = tag === 'INPUT' ? String(el.type || '').toLowerCase() : ''
+        const auto = String(el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/)
+        return { ok: type === 'password' || auto.includes('current-password') || auto.includes('new-password') }
+      }
       case 'scrollState':
         return { ok: { canScroll: el.scrollHeight > el.clientHeight, scrollTop: el.scrollTop } }
     }

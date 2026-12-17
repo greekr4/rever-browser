@@ -5299,12 +5299,12 @@ mod tests {
     const LONG: Duration = Duration::from_secs(3600);
 
     /// Fails when a tool is added without saying whether an external agent may
-    /// run it. Add the name to READ_TOOLS or WRITE_TOOLS in
-    /// rever-tool-profile/src/external_access.rs.
+    /// run it. Add the name to READ_TOOLS, DRIVE_TOOLS, APPROVAL_TOOLS or
+    /// WRITE_TOOLS in rever-tool-profile/src/external_access.rs.
     #[test]
     fn every_registered_tool_has_an_external_access_class() {
         use rever_tool_profile::external_access::{
-            APPROVAL_TOOLS, READ_TOOLS, WRITE_TOOLS, is_classified,
+            APPROVAL_TOOLS, DRIVE_TOOLS, READ_TOOLS, WRITE_TOOLS, is_classified,
         };
         let mut names: Vec<String> = tool_registry()
             .defs()
@@ -5317,6 +5317,7 @@ mod tests {
         assert!(missing.is_empty(), "no access class: {missing:?}");
         let stale: Vec<&&str> = READ_TOOLS
             .iter()
+            .chain(DRIVE_TOOLS)
             .chain(APPROVAL_TOOLS)
             .chain(WRITE_TOOLS)
             .filter(|name| !names.iter().any(|known| known == *name))

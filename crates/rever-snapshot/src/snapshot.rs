@@ -1103,6 +1103,9 @@ pub enum RefAction {
     Click,
     /// `requestSubmit()` the form the element belongs to.
     Submit,
+    /// Whether the element is a password field: `type=password`, or an
+    /// `autocomplete` of `current-password` or `new-password`.
+    Secret,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1134,6 +1137,14 @@ async fn run_action(
         Some(error) => Err(format!("{error} — options: {}", reply.options.join(" | "))),
         None => Ok(reply.ok.unwrap_or(Value::Null)),
     }
+}
+
+/// Whether the first element matching a CSS selector is a password field (see
+/// [`RefAction::Secret`]).
+pub async fn selector_is_secret(browser: &dyn Browser, selector: &str) -> Result<bool, String> {
+    let target = json!({ "selector": selector });
+    let reply = run_action(browser, &[], target, "secret", Value::Null).await?;
+    Ok(reply.as_bool().unwrap_or(false))
 }
 
 /// Page-space centre of the first element matching a CSS selector, after
@@ -1435,8 +1446,15 @@ impl Snapshotter {
             RefAction::Select(values) => ("select", values.into()),
             RefAction::Click => ("click", Value::Null),
             RefAction::Submit => ("submit", Value::Null),
+            RefAction::Secret => ("secret", Value::Null),
         };
         run_action(browser, &chain, target, name, value).await
+    }
+
+    /// Whether a ref is a password field (see [`RefAction::Secret`]).
+    pub async fn ref_is_secret(&self, browser: &dyn Browser, r: &str) -> Result<bool, String> {
+        let reply = self.act_on_ref(browser, r, RefAction::Secret).await?;
+        Ok(reply.as_bool().unwrap_or(false))
     }
 
     /// Give a ref keyboard focus without clicking it.

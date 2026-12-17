@@ -9,9 +9,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_scope::scope::scope_off_warning;
-use rever_tool_profile::external_access::{
-    APPROVAL_REQUIRED, APPROVAL_REQUIRED_MESSAGE, external_may_call,
-};
+use rever_tool_profile::external_access::{APPROVAL_REQUIRED, external_may_call, refusal_message};
 use rever_tools_api::caller::as_external;
 use rever_tools_api::tool::{Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{Content, ToolResult, err};
@@ -365,10 +363,10 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
         };
         // Here and not in the CLI, so `revb call`, `revb run` steps and raw
         // socket clients all meet the same rule.
-        if access == Access::ReadOnly && !external_may_call(&name, &args) {
+        if access == Access::ReadOnly && !external_may_call(&name) {
             return rever_control::socket::Reply::refused(
                 APPROVAL_REQUIRED,
-                APPROVAL_REQUIRED_MESSAGE,
+                refusal_message(&name),
             );
         }
         let runtime = shared.runtime.clone();
@@ -390,7 +388,7 @@ pub struct ServerOptions {
     /// Reported as the server version (the app's version).
     pub version: String,
     pub page: Arc<dyn PageEvents>,
-    /// Clients in this process tree get every tool; others read only. The
+    /// Clients in this process tree get every tool; others get the read and drive tools. The
     /// default is this process, so the app's own agents and in-process clients
     /// keep full access. `None` trusts nobody.
     pub trusted_root: Option<u32>,
