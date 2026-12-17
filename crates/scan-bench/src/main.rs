@@ -19,7 +19,7 @@
 //! `export` is the step after a scan of a copy: it turns the scan result into the CLI
 //! client and the MCP server and calls every endpoint of the answer key through both.
 //!
-//! The bench is built in the checkout it reads (`bin/revb.mjs`, `truth/`, the
+//! The bench is built in the checkout it reads (`target/debug/revb`, `truth/`, the
 //! fixtures). One built elsewhere, as the E2E program's is, is told where the
 //! checkout is with `REVER_BENCH_ROOT`.
 
@@ -191,7 +191,7 @@ fn run(options: &Options, root: &Path) -> Result<(), String> {
     let server = Server::start(&truth.url, truth.server.as_deref(), root, None)?;
     let scanned =
         App::launch(options, &out_dir, root, &truth.url, &user_data).and_then(|mut app| {
-            let scanned = scan(options, root, &truth.url, &user_data, &mut app);
+            let scanned = scan(options, &truth.url, &user_data, &mut app);
             app.stop();
             scanned
         });
@@ -211,13 +211,7 @@ fn scratch_root() -> PathBuf {
 }
 
 /// Start the scan and wait for its last `[scan]` line.
-fn scan(
-    options: &Options,
-    root: &Path,
-    url: &str,
-    user_data: &Path,
-    app: &mut App,
-) -> Result<Scan, String> {
+fn scan(options: &Options, url: &str, user_data: &Path, app: &mut App) -> Result<Scan, String> {
     let endpoint = user_data.join("control-endpoint.json");
     let mut waited = Duration::ZERO;
     while !endpoint.is_file() {
@@ -234,7 +228,7 @@ fn scan(
     std::thread::sleep(Duration::from_secs(3));
     let started = Instant::now();
     let reply = revb(
-        root,
+        &options.app,
         user_data,
         "redteam_start",
         &json!({
@@ -259,7 +253,7 @@ fn scan(
         }
         std::thread::sleep(Duration::from_secs(1));
     };
-    let findings = revb(root, user_data, "finding_list", &json!({}))
+    let findings = revb(&options.app, user_data, "finding_list", &json!({}))
         .ok()
         .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok())
         .unwrap_or_default();
@@ -479,14 +473,13 @@ fn git_head() -> String {
         .unwrap_or_default()
 }
 
-/// One tool call through `bin/revb.mjs`, the way the app's own agents call tools.
-fn revb(root: &Path, user_data: &Path, tool: &str, args: &Value) -> Result<String, String> {
-    let out = Command::new("node")
-        .arg(root.join("bin/revb.mjs"))
+/// One tool call through `target/debug/revb`, the way the app's own agents call tools.
+fn revb(app: &Path, user_data: &Path, tool: &str, args: &Value) -> Result<String, String> {
+    let out = Command::new(app.with_file_name("revb"))
         .args(["call", tool, &args.to_string()])
         .env("REVER_USER_DATA_DIR", user_data)
         .output()
-        .map_err(|error| format!("node bin/revb.mjs: {error}"))?;
+        .map_err(|error| format!("revb: {error}"))?;
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),

@@ -1,6 +1,4 @@
-//! A small blocking client for the app's own control socket, for the sessions
-//! that run a provider's API directly: they list the tools once and call them as
-//! the model asks.
+//! Blocking control socket client shared by the app and revb.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -17,15 +15,18 @@ pub struct ControlClient {
     token: String,
 }
 
-/// A tool result as the model reads it: the text blocks joined, and whether it failed.
-fn tool_text(result: &Value) -> (String, bool) {
-    let parts: Vec<&str> = result["content"]
+/// Text blocks in wire order, including images encoded as data URLs.
+pub fn text_blocks(result: &Value) -> impl Iterator<Item = &str> {
+    result["content"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|block| block["type"] == "text")
         .filter_map(|block| block["text"].as_str())
-        .collect();
+}
+
+fn tool_text(result: &Value) -> (String, bool) {
+    let parts: Vec<_> = text_blocks(result).collect();
     (parts.join("\n"), result["isError"] == true)
 }
 
@@ -40,6 +41,9 @@ impl ControlClient {
         stream
             .set_read_timeout(Some(TOOL_TIMEOUT))
             .map_err(|error| error.to_string())?;
+        stream
+            .set_write_timeout(Some(TOOL_TIMEOUT))
+            .map_err(|error| error.to_string())?;
         let reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
         Ok(Self {
             writer: stream,
@@ -48,7 +52,7 @@ impl ControlClient {
         })
     }
 
-    fn request(&mut self, tool: &str, args: Value) -> Result<Value, String> {
+    pub fn request(&mut self, tool: &str, args: Value) -> Result<Value, String> {
         let line = json!({ "token": self.token, "tool": tool, "args": args }).to_string();
         self.writer
             .write_all(format!("{line}\n").as_bytes())
@@ -63,14 +67,15 @@ impl ControlClient {
         if reply.is_empty() {
             return Err("the app closed the control socket".to_owned());
         }
-        let reply: Value = serde_json::from_str(&reply).map_err(|error| error.to_string())?;
+        let mut reply: Value =
+            serde_json::from_str(&reply).map_err(|_| "invalid control socket reply")?;
         if reply["ok"] != true {
             return Err(reply["error"]
                 .as_str()
                 .unwrap_or("the tool call failed")
                 .to_owned());
         }
-        Ok(reply["result"].clone())
+        Ok(reply["result"].take())
     }
 
     /// Every tool as the app describes it: `name`, `description`, `inputSchema`.

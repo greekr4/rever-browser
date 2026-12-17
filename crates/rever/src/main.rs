@@ -21,7 +21,6 @@ mod api_keys;
 mod app;
 mod bridge;
 mod chat_agents;
-mod control_client;
 mod debug;
 mod engine;
 mod intercept;

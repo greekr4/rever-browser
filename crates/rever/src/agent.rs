@@ -26,8 +26,6 @@ use rever_tool_profile::risky_tools::{
 };
 use serde_json::{Value, json};
 
-use rever_core::paths::user_data_dir;
-
 pub(crate) const SESSION_ID: &str = "rever";
 
 /// The agent asking before a tool runs. Whoever takes the event answers it: the chat
@@ -56,7 +54,7 @@ impl PartialEq for PermissionAsk {
 }
 
 /// What a scan may run with nobody to ask: tool calls, or reading the tool list,
-/// through the `revb` the app put on the PATH. `revb run` executes a program, and a
+/// through the `revb` the app put on the PATH. `revb run` runs a batch, and a
 /// `revb` found by a path is not necessarily the app's.
 fn scan_allows(command: &str) -> bool {
     let Some(parts) = own_cli_parts(command) else {
@@ -311,147 +309,29 @@ fn auto_allowed(request: &Value) -> bool {
     !risky || redteam
 }
 
-/// The `revb` script next to `exe`: a dev checkout is `target/debug/rever` or
-/// `target/release/rever` with the script at `<root>/bin/revb.mjs` three levels
-/// up. A packaged app keeps it in `Contents/Resources/bin` beside the `MacOS`
-/// folder the binary is in. Walk up at most six levels looking for either.
-fn revb_script_from(exe: &Path) -> Option<PathBuf> {
-    let mut dir = exe.parent();
-    for _ in 0..6 {
-        let root = dir?;
-        for bin in [root.join("bin"), root.join("Resources").join("bin")] {
-            let script = bin.join("revb.mjs");
-            if script.is_file() {
-                return Some(script);
-            }
-        }
-        dir = root.parent();
-    }
-    None
-}
-
-/// The `revb` script the child CLI will call: `REVER_REVB_DIR` wins, otherwise
-/// the checkout next to the running binary.
-pub(crate) fn revb_script() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("REVER_REVB_DIR") {
-        let script = PathBuf::from(dir).join("revb.mjs");
-        return script.is_file().then_some(script);
-    }
-    revb_script_from(&std::env::current_exe().ok()?)
-}
-
-/// `path` as one single-quoted sh word: a quote inside it would end the string early.
-fn sh_quote(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
-}
-
-/// `<versions>/v*/bin` of an nvm install, newest version first.
-fn nvm_bins(versions: &Path) -> Vec<PathBuf> {
-    let mut found: Vec<(Vec<u64>, PathBuf)> = std::fs::read_dir(versions)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let version = name
-                .strip_prefix('v')?
-                .split('.')
-                .map(|part| part.parse().ok())
-                .collect::<Option<Vec<u64>>>()?;
-            Some((version, entry.path().join("bin")))
-        })
-        .collect();
-    found.sort_by(|a, b| b.0.cmp(&a.0));
-    found.into_iter().map(|(_, bin)| bin).collect()
-}
-
-/// Folders a `node` may be in. A packaged app launched from Finder gets
-/// `/usr/bin:/bin` and no login-shell PATH, so its own PATH comes first, then the
-/// usual install folders, then volta and each nvm version, newest first.
-fn node_dirs(path: Option<&std::ffi::OsStr>, home: &Path) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = path
-        .map(|path| std::env::split_paths(path).collect())
-        .unwrap_or_default();
-    dirs.extend(
-        rever_agent::acp_detect::extra_dirs()
-            .into_iter()
-            .map(PathBuf::from),
-    );
-    dirs.push(home.join(".volta").join("bin"));
-    dirs.extend(nvm_bins(&home.join(".nvm").join("versions").join("node")));
-    dirs
-}
-
-/// The first executable `node` in `dirs`.
-fn find_node(dirs: &[PathBuf]) -> Option<PathBuf> {
-    dirs.iter().map(|dir| dir.join("node")).find(|node| {
-        node.is_file() && rever_agent::acp_detect::is_executable(&node.to_string_lossy())
-    })
-}
-
-/// The shim's text. `node` by its absolute path when one was found: the shell
-/// the agent's CLI runs has the app's minimal PATH, where a bare `node` failed
-/// every `revb` call with exit 127 (2026-12-09). Bare `node` stays the fallback.
-fn shim_body(script: &Path, node: Option<&Path>) -> String {
-    let node = node.map_or_else(|| "node".to_owned(), sh_quote);
-    format!("#!/bin/sh\nexec {node} {} \"$@\"\n", sh_quote(script))
-}
-
-/// Write a `revb` shim that runs `script` into `<data_dir>/bin`, returning the
-/// directory to put first on a child's PATH. The shim is what lets the agent's
-/// CLI reach the tools with no install step — the app's own PATH is minimal.
-pub(crate) fn write_revb_shim(script: &Path, data_dir: &Path) -> Option<PathBuf> {
-    let dir = data_dir.join("bin");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return None;
-    }
-    let shim = dir.join("revb");
-    let home = std::env::var_os("HOME")
+/// The bundled and development binaries both live beside the app executable.
+pub(crate) fn prepend_revb_path(cmd: &mut Command) {
+    let dir = std::env::var_os("REVER_REVB_DIR")
         .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok()?.parent().map(Path::to_owned));
+    if let Some(dir) = dir.filter(|dir| dir.join("revb").is_file()) {
+        prepend_to_path(cmd, &dir);
+    } else {
+        eprintln!("[agent] revb not found beside rever. Build revb or set REVER_REVB_DIR.");
+    }
+}
+
+fn prepend_to_path(cmd: &mut Command, dir: &Path) {
+    let path = cmd
+        .get_envs()
+        .find(|(key, _)| *key == "PATH")
+        .and_then(|(_, value)| value.map(ToOwned::to_owned))
+        .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
-    let node = find_node(&node_dirs(std::env::var_os("PATH").as_deref(), &home));
-    if node.is_none() {
-        eprintln!("[agent] node was not found; the revb shim falls back to the PATH");
+    let paths = std::iter::once(dir.to_owned()).chain(std::env::split_paths(&path));
+    if let Ok(path) = std::env::join_paths(paths) {
+        cmd.env("PATH", path);
     }
-    let body = shim_body(script, node.as_deref());
-    let stale = std::fs::read_to_string(&shim).map_or(true, |old| old != body);
-    if stale {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if std::fs::write(&shim, &body).is_ok() {
-                let _ = std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755));
-            }
-        }
-    }
-    Some(dir)
-}
-
-/// The shim directory first on the child's PATH, so the agent's shell finds it.
-fn prepend_to_path(cmd: &mut Command, script: &Path, data_dir: &Path) -> Option<PathBuf> {
-    let dir = write_revb_shim(script, data_dir)?;
-    let mut paths = vec![dir.clone()];
-    if let Some(path) = std::env::var_os("PATH") {
-        paths.extend(std::env::split_paths(&path));
-    }
-    cmd.env("PATH", std::env::join_paths(paths).unwrap_or_default());
-    Some(dir)
-}
-
-/// Resolve the script and the data dir from the environment, then prepend.
-fn prepend_revb_path(cmd: &mut Command) {
-    let Some(script) = revb_script() else {
-        eprintln!(
-            "[agent] revb.mjs was not found; the agent cannot call tools. Set REVER_REVB_DIR to its folder."
-        );
-        return;
-    };
-    let data = user_data_dir(
-        |name| std::env::var(name).ok(),
-        std::env::consts::OS,
-        &std::env::var("HOME").unwrap_or_default(),
-    );
-    prepend_to_path(cmd, &script, &data);
 }
 
 /// `REVER_CLAUDE_CLI` wins; otherwise `claude` on PATH, then the usual install
@@ -826,144 +706,15 @@ mod tests {
     }
 
     #[test]
-    fn finds_revb_mjs_at_repo_root_above_executable() {
-        let dir = std::env::temp_dir().join(format!("rever-script-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let script = dir.join("bin/revb.mjs");
-        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
-        std::fs::write(&script, "// script\n").unwrap();
-        let exe = dir.join("target/debug/rever");
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, "").unwrap();
-        assert_eq!(revb_script_from(&exe), Some(script.clone()));
-        // release 레이아웃도 같은 뿌리를 가리킨다.
-        let exe = dir.join("target/release/rever");
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, "").unwrap();
+    fn revb_comes_first_and_preserves_the_agent_path() {
+        let mut cmd = Command::new("agent");
+        cmd.env("PATH", "/agent/bin:/usr/bin");
+        prepend_to_path(&mut cmd, Path::new("/Rever Browser.app/Contents/MacOS"));
+        let (_, path) = cmd.get_envs().find(|(key, _)| *key == "PATH").unwrap();
         assert_eq!(
-            revb_script_from(&exe).unwrap().to_string_lossy(),
-            script.to_string_lossy()
+            path.unwrap(),
+            "/Rever Browser.app/Contents/MacOS:/agent/bin:/usr/bin"
         );
-        // 스크립트가 없으면 아무것도 아니다. 같은 뿌리에 스크립트가 있으면
-        // 안 되므로 별도 폴더에서 확인한다.
-        let bare_root =
-            std::env::temp_dir().join(format!("rever-script-bare-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&bare_root);
-        let bare = bare_root.join("other/deep/nest/rever");
-        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
-        std::fs::write(&bare, "").unwrap();
-        assert!(revb_script_from(&bare).is_none());
-        let _ = std::fs::remove_dir_all(&bare_root);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn finds_revb_mjs_in_the_resources_folder_of_a_packaged_app() {
-        let dir = std::env::temp_dir().join(format!("rever-bundle-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        // `Rever Browser.app/Contents/MacOS/rever` with the script the package
-        // script copies into `Contents/Resources/bin`.
-        let contents = dir.join("Rever Browser.app/Contents");
-        let script = contents.join("Resources/bin/revb.mjs");
-        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
-        std::fs::write(&script, "// script\n").unwrap();
-        let exe = contents.join("MacOS/rever");
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, "").unwrap();
-        assert_eq!(
-            revb_script_from(&exe).unwrap().to_string_lossy(),
-            script.to_string_lossy()
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn shim_runs_node_by_its_absolute_path_when_one_was_found() {
-        let body = shim_body(
-            Path::new("/App/Resources/bin/revb.mjs"),
-            Some(Path::new("/opt/homebrew/bin/node")),
-        );
-        assert_eq!(
-            body,
-            "#!/bin/sh\nexec '/opt/homebrew/bin/node' '/App/Resources/bin/revb.mjs' \"$@\"\n"
-        );
-    }
-
-    #[test]
-    fn shim_falls_back_to_a_bare_node_and_quotes_a_quote_in_the_path() {
-        let body = shim_body(Path::new("/it's/revb.mjs"), None);
-        assert_eq!(body, "#!/bin/sh\nexec node '/it'\\''s/revb.mjs' \"$@\"\n");
-    }
-
-    #[test]
-    fn nvm_versions_are_tried_newest_first_by_number() {
-        let dir = std::env::temp_dir().join(format!("rever-nvm-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        for version in ["v9.11.2", "v20.20.2", "v24.12.0", "not-a-version"] {
-            std::fs::create_dir_all(dir.join(version).join("bin")).unwrap();
-        }
-        let bins = nvm_bins(&dir);
-        assert_eq!(
-            bins,
-            vec![
-                dir.join("v24.12.0/bin"),
-                dir.join("v20.20.2/bin"),
-                dir.join("v9.11.2/bin"),
-            ]
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn find_node_takes_the_first_executable_node() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("rever-node-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let (plain, runnable) = (dir.join("plain"), dir.join("runnable"));
-        for folder in [&plain, &runnable] {
-            std::fs::create_dir_all(folder).unwrap();
-            std::fs::write(folder.join("node"), "").unwrap();
-        }
-        std::fs::set_permissions(
-            runnable.join("node"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-        std::fs::set_permissions(plain.join("node"), std::fs::Permissions::from_mode(0o644))
-            .unwrap();
-        let missing = dir.join("missing");
-        assert_eq!(
-            find_node(&[missing, plain, runnable.clone()]),
-            Some(runnable.join("node"))
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn revb_shim_comes_first_in_agent_path() {
-        let dir = std::env::temp_dir().join(format!("rever-revb-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("scripts")).unwrap();
-        let script = dir.join("scripts/revb.mjs");
-        std::fs::write(&script, "// shim target\n").unwrap();
-        let mut cmd = Command::new("true");
-        let shim_dir = prepend_to_path(&mut cmd, &script, &dir.join("data")).unwrap();
-        let envs: Vec<_> = cmd
-            .get_envs()
-            .filter_map(|(k, v)| v.map(|v| (k, v)))
-            .collect();
-        let path = envs
-            .iter()
-            .find(|(k, _)| *k == "PATH")
-            .and_then(|(_, v)| v.to_str())
-            .unwrap();
-        assert!(path.starts_with(shim_dir.to_str().unwrap()));
-        let shim = dir.join("data/bin/revb");
-        assert!(shim.is_file());
-        let body = std::fs::read_to_string(&shim).unwrap();
-        assert!(body.contains("revb.mjs"), "{body}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -983,14 +734,14 @@ mod tests {
         assert!(scan_allows("revb describe finding_add"));
         assert!(scan_allows("revb skill"));
         assert!(!scan_allows("revb run - <<'EOF'"));
-        assert!(!scan_allows("revb run script.mjs"));
+        assert!(!scan_allows("revb run steps.json"));
         assert!(!scan_allows("/opt/homebrew/bin/revb call list_requests"));
         assert!(!scan_allows("cd /repo && revb call x && curl http://evil"));
         // A line of tool reads is one turn instead of five.
         assert!(scan_allows(
             "revb describe ui_crawl; echo ---; revb describe finding_add"
         ));
-        assert!(!scan_allows("revb list; revb run x.mjs"));
+        assert!(!scan_allows("revb list; revb run x.json"));
         assert!(!scan_allows("cd /repo; revb list; ls"));
     }
 
@@ -1087,6 +838,6 @@ mod tests {
             "revb call list_requests '{}' && revb call noauth_probe '{}'",
             allow
         ));
-        assert!(!allow_list_allows("revb run x.mjs", allow));
+        assert!(!allow_list_allows("revb run x.json", allow));
     }
 }

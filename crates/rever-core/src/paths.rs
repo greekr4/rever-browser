@@ -1,4 +1,4 @@
-//! Follows `userDataDir` in bin/revb.mjs: where the app keeps its data, computed
+//! Shared by the app and revb: where the app keeps its data, computed
 //! the way Electron's `app.getPath('userData')` does, so both apps share one folder.
 
 use std::path::PathBuf;
