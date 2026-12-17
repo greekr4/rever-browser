@@ -93,6 +93,7 @@ pub const READ_TOOLS: &[&str] = &[
     "list_macros",
     // The rest of a long result.
     "tool_result_more",
+    "import_browser_cookies", // Writes Rever's jar but no cookie leaves Rever (owner decision).
 ];
 
 /// Tools that read the user's session secrets (cookies, tokens in storage).

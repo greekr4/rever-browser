@@ -160,6 +160,7 @@ fn tool_registry() -> ToolRegistry {
     rever_tools_automation::register_extras(&mut registry);
     rever_tools_http::register(&mut registry);
     rever_tools_probe::register(&mut registry);
+    registry.register(crate::cookie_import_tool::ImportBrowserCookies);
     registry
 }
 
