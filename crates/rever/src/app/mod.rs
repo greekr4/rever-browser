@@ -2891,7 +2891,7 @@ impl Browser {
             } else {
                 stores.storage.clone()
             };
-            cx.new(|_| BrowserImportModal::new(setup, storage, look.clone()))
+            cx.new(|cx| BrowserImportModal::new(setup, storage, look.clone(), cx))
         };
         // The conversation the app was closed with comes back, and the rest is one
         // click away in the history menu.

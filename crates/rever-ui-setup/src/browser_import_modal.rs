@@ -10,16 +10,17 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Empty, FontWeight, SharedString, Window, anchored, deferred, div, point,
-    prelude::*, px, rgba, svg,
+    AnyElement, Context, Empty, Entity, FontWeight, SharedString, Window, anchored, deferred, div,
+    point, prelude::*, px, rgba, svg,
 };
 use rever_ui_kit::i18n::Lang;
+use rever_ui_kit::text_input::TextInput;
 use rever_ui_state::Storage;
 
 use crate::host::{BrowserId, BrowserImportOptions, BrowserImportResult, BrowserInfo, SetupHost};
 use crate::ui::{
-    Anchor, DISABLED_OPACITY, LookFn, SANS, Tokens, Z_MODAL, clickable, fill, group_thousands,
-    link_button, select_box, select_list, shadow, text, use_button,
+    Anchor, DISABLED_OPACITY, LookFn, SANS, Tokens, Z_MODAL, clickable, field_box, fill,
+    group_thousands, link_button, select_box, select_list, shadow, text, use_button,
 };
 
 const OFFERED_KEY: &str = "rev:browser-import-offered";
@@ -45,12 +46,16 @@ pub fn default_profile(browser: Option<&BrowserInfo>) -> String {
 }
 
 /// The line under the fields once an import has ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImportOutcome {
     pub ok: bool,
     pub text: String,
     /// macOS privacy protection refused the read: offer the settings pane.
     pub privacy: bool,
+    /// Cookies brought over, for the done screen's "완료" line.
+    pub imported: u64,
+    /// Cookies that could not be read, for its "건너뜀" line.
+    pub skipped: u64,
 }
 
 /// The host's first line when macOS privacy protection refused the cookies DB.
@@ -105,12 +110,13 @@ pub fn import_outcome(result: Result<BrowserImportResult, String>, lang: Lang) -
     let failure = |text| ImportOutcome {
         ok: false,
         text,
-        privacy: false,
+        ..Default::default()
     };
     let refused = |error: Option<&str>| ImportOutcome {
         ok: false,
         text: import_error(error, lang),
         privacy: error.and_then(|e| e.lines().next()) == Some(PRIVACY_DENIED),
+        ..Default::default()
     };
     let result = match result {
         Ok(result) => result,
@@ -141,6 +147,8 @@ pub fn import_outcome(result: Result<BrowserImportResult, String>, lang: Lang) -
         ok: true,
         text,
         privacy: false,
+        imported: result.imported,
+        skipped: result.undecryptable,
     }
 }
 
@@ -148,6 +156,23 @@ pub fn import_outcome(result: Result<BrowserImportResult, String>, lang: Lang) -
 enum OpenSelect {
     Browser,
     Profile,
+}
+
+/// Which cookies to bring over: every site, or only the hosts the user types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SiteMode {
+    All,
+    Some,
+}
+
+/// The hosts typed for [`SiteMode::Some`], split on spaces and commas. Each is matched
+/// as a substring of a cookie's domain, so `google` keeps `.google.com` and `mail.google.com`.
+fn parse_hosts(text: &str) -> Vec<String> {
+    text.split([' ', ',', '\n', '\t'])
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 pub struct BrowserImportModal {
@@ -167,6 +192,12 @@ pub struct BrowserImportModal {
     browsers: Option<Vec<BrowserInfo>>,
     browser_id: Option<BrowserId>,
     profile: String,
+    /// The 쿠키 data row's toggle: cookies are the one data type imported today.
+    cookies_on: bool,
+    /// All sites, or only the hosts in [`Self::hosts_field`].
+    site_mode: SiteMode,
+    /// The hosts to keep when [`SiteMode::Some`] is chosen.
+    hosts_field: Entity<TextInput>,
     busy: bool,
     result: Option<ImportOutcome>,
     open_select: Option<OpenSelect>,
@@ -175,7 +206,13 @@ pub struct BrowserImportModal {
 }
 
 impl BrowserImportModal {
-    pub fn new(host: Rc<dyn SetupHost>, storage: Rc<dyn Storage>, look: LookFn) -> Self {
+    pub fn new(
+        host: Rc<dyn SetupHost>,
+        storage: Rc<dyn Storage>,
+        look: LookFn,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let hosts_field = cx.new(|cx| TextInput::new("example.com", cx));
         Self {
             // `navigator.userAgent.includes('Mac')`
             open: initially_open(storage.as_ref(), cfg!(target_os = "macos")),
@@ -188,6 +225,9 @@ impl BrowserImportModal {
             browsers: None,
             browser_id: None,
             profile: String::new(),
+            cookies_on: true,
+            site_mode: SiteMode::All,
+            hosts_field,
             busy: false,
             result: None,
             open_select: None,
@@ -222,6 +262,8 @@ impl BrowserImportModal {
     fn appeared(&mut self, cx: &mut Context<Self>) {
         self.result = None;
         self.guide_open = false;
+        self.cookies_on = true;
+        self.site_mode = SiteMode::All;
         let listed = self.host.browsers(cx);
         cx.spawn(async move |this, cx| {
             let list = listed.await;
@@ -248,6 +290,16 @@ impl BrowserImportModal {
         let Some(browser) = self.browser_id else {
             return;
         };
+        if !self.cookies_on {
+            return;
+        }
+        let hosts = match self.site_mode {
+            SiteMode::All => None,
+            SiteMode::Some => {
+                let list = parse_hosts(self.hosts_field.read(cx).text());
+                (!list.is_empty()).then_some(list)
+            }
+        };
         self.busy = true;
         self.result = None;
         self.open_select = None;
@@ -258,7 +310,7 @@ impl BrowserImportModal {
             BrowserImportOptions {
                 browser,
                 profile: Some(self.profile.clone()),
-                hosts: None,
+                hosts,
                 shared: Some(true),
             },
             cx,
@@ -302,18 +354,69 @@ impl BrowserImportModal {
         }
         self.dismiss_select(cx);
     }
+
+    fn toggle_cookies(&mut self, cx: &mut Context<Self>) {
+        self.cookies_on = !self.cookies_on;
+        cx.notify();
+    }
+
+    fn set_site_mode(&mut self, mode: SiteMode, cx: &mut Context<Self>) {
+        self.site_mode = mode;
+        cx.notify();
+    }
 }
 
-/// `fieldLabel`: a caption over its select.
-fn field(label: &'static str, tokens: &Tokens) -> gpui::Div {
-    text(11.0)
+/// The result card once cookies have been imported: a 완료 line with the count, and a
+/// 건너뜀 line when some could not be read.
+fn done_screen(result: Option<&ImportOutcome>, tokens: &Tokens, lang: Lang) -> gpui::Div {
+    let theme = tokens.theme;
+    let imported = result.map_or(0, |result| result.imported);
+    let skipped = result.map_or(0, |result| result.skipped);
+    let badge = |label: &'static str, color| {
+        div()
+            .flex_none()
+            .px(px(8.0))
+            .py(px(1.0))
+            .rounded_full()
+            .border_1()
+            .border_color(color)
+            .text_color(color)
+            .text_size(px(11.0))
+            .child(label)
+    };
+    let line = |badge_el: gpui::Div, body: String| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(badge_el)
+            .child(div().text_size(px(12.5)).child(body))
+    };
+    let mut card = div()
+        .debug_selector(|| "import-result".into())
+        .mt(px(12.0))
         .flex()
         .flex_col()
-        .flex_1()
-        .min_w(px(140.0))
-        .gap(px(4.0))
-        .text_color(tokens.theme.text_2)
-        .child(label)
+        .gap(px(8.0))
+        .p(px(14.0))
+        .rounded(px(11.0))
+        .border_1()
+        .border_color(theme.border_2)
+        .bg(theme.bg_bar)
+        .child(line(
+            badge(lang.t("import.badgeDone"), tokens.status_ok),
+            fill(lang.t("import.done"), &[("n", &group_thousands(imported))]),
+        ));
+    if skipped > 0 {
+        card = card.child(line(
+            badge(lang.t("import.badgeSkipped"), theme.status_warn),
+            fill(
+                lang.t("import.skippedLine"),
+                &[("n", &group_thousands(skipped))],
+            ),
+        ));
+    }
+    card
 }
 
 /// The flat guide shown when macOS privacy protection hid the browsers or refused the
@@ -477,7 +580,9 @@ impl Render for BrowserImportModal {
 
         let selected = self.selected().cloned();
         let mut list: Option<AnyElement> = None;
-        let fields = if none_found && self.mac {
+
+        // Everything between the title row and the footer.
+        let body: AnyElement = if none_found && self.mac {
             privacy_guide(
                 lang.t("import.noneTitle").to_owned(),
                 self.guide_open,
@@ -487,34 +592,57 @@ impl Render for BrowserImportModal {
                 Self::appeared,
                 cx,
             )
+            .into_any_element()
         } else if none_found {
             div()
                 .mt(px(16.0))
                 .text_size(px(12.0))
                 .line_height(px(14.0))
                 .child(lang.t("import.none"))
+                .into_any_element()
+        } else if done {
+            done_screen(self.result.as_ref(), &tokens, lang).into_any_element()
         } else {
+            // ── 원본 (source) row: the browser and, when it has more than one, the profile ──
             let browser_disabled = busy || self.browsers.is_none();
             let browser_label = selected
                 .as_ref()
                 .map(|browser| browser.name.clone())
                 .unwrap_or_default();
-            let mut fields =
-                div().flex().flex_wrap().gap(px(8.0)).mt(px(16.0)).child(
-                    field(lang.t("import.browser"), &tokens).child(
+            let mut source =
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .mt(px(16.0))
+                    .child(
+                        text(12.0)
+                            .flex_none()
+                            .text_color(theme.text_2)
+                            .child(lang.t("import.source")),
+                    )
+                    // A neutral mark for the source browser.
+                    .child(
+                        div()
+                            .size(px(14.0))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(theme.accent),
+                    )
+                    .child(
                         select(
                             "import-browser",
                             browser_label.into(),
                             &self.browser_anchor,
                             browser_disabled,
                         )
+                        .flex_1()
                         .when(!browser_disabled, |select| {
                             select.on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_select(OpenSelect::Browser, cx)
                             }))
                         }),
-                    ),
-                );
+                    );
             if self.open_select == Some(OpenSelect::Browser) {
                 let browsers = self.browsers.as_deref().unwrap_or_default();
                 let options: Vec<SharedString> =
@@ -530,25 +658,22 @@ impl Render for BrowserImportModal {
                     Self::dismiss_select,
                 ));
             }
-            // A browser with a single profile needs no second choice.
             if let Some(browser) = selected.as_ref().filter(|b| b.profiles.len() > 1) {
                 let at = browser.profiles.iter().position(|p| p.id == self.profile);
-                // A value none of the options has shows the first one, as a `<select>` does.
                 let label = browser
                     .profiles
                     .get(at.unwrap_or(0))
                     .map(|profile| profile.name.clone())
                     .unwrap_or_default();
-                fields = fields.child(field(lang.t("import.profile"), &tokens).child(
-                    select("import-profile", label.into(), &self.profile_anchor, busy).when(
-                        !busy,
-                        |select| {
+                source = source.child(
+                    select("import-profile", label.into(), &self.profile_anchor, busy)
+                        .flex_none()
+                        .when(!busy, |select| {
                             select.on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_select(OpenSelect::Profile, cx)
                             }))
-                        },
-                    ),
-                ));
+                        }),
+                );
                 if self.open_select == Some(OpenSelect::Profile) {
                     let options: Vec<SharedString> = browser
                         .profiles
@@ -567,33 +692,163 @@ impl Render for BrowserImportModal {
                     ));
                 }
             }
-            fields
+
+            // ── data card: the 쿠키 row with its toggle, then the 사이트 sub-row ──
+            let on = self.cookies_on;
+            let cookie_row = div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(12.0))
+                .py(px(11.0))
+                .child(text(13.0).child(lang.t("import.cookies")))
+                .child(div().flex_1())
+                .child(
+                    clickable("import-cookies-toggle")
+                        .w(px(34.0))
+                        .h(px(20.0))
+                        .flex_none()
+                        .rounded(px(10.0))
+                        .relative()
+                        .border_1()
+                        .border_color(if on { theme.accent } else { theme.border_2 })
+                        .bg(if on { theme.accent } else { theme.surface_3 })
+                        .when(!busy, |toggle| {
+                            toggle
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_cookies(cx)))
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(2.0))
+                                .left(if on { px(16.0) } else { px(2.0) })
+                                .size(px(14.0))
+                                .rounded_full()
+                                .bg(if on { theme.bg } else { theme.text_2 }),
+                        ),
+                );
+            let seg_disabled = busy || !on;
+            let site_seg = |id: &'static str, label: &'static str, active: bool| {
+                clickable(id)
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(if active { theme.text } else { theme.text_2 })
+                    .when(active, |seg| {
+                        seg.bg(theme.bg_bar).font_weight(FontWeight::MEDIUM)
+                    })
+                    .child(label)
+            };
+            let all_seg = site_seg(
+                "import-sites-all",
+                lang.t("import.allSites"),
+                self.site_mode == SiteMode::All,
+            )
+            .when(!seg_disabled, |seg| {
+                seg.cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.set_site_mode(SiteMode::All, cx)))
+            });
+            let some_seg = site_seg(
+                "import-sites-some",
+                lang.t("import.someSites"),
+                self.site_mode == SiteMode::Some,
+            )
+            .when(!seg_disabled, |seg| {
+                seg.cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.set_site_mode(SiteMode::Some, cx)))
+            });
+            let site_row = div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(12.0))
+                .py(px(9.0))
+                .pl(px(40.0))
+                .border_t_1()
+                .border_color(theme.border_2)
+                .when(!on, |row| row.opacity(DISABLED_OPACITY))
+                .child(
+                    text(12.0)
+                        .text_color(theme.text_2)
+                        .child(lang.t("import.sites")),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(px(2.0))
+                        .p(px(2.0))
+                        .rounded(px(8.0))
+                        .bg(theme.surface_3)
+                        .child(all_seg)
+                        .child(some_seg),
+                );
+            let mut data_card = div()
+                .mt(px(14.0))
+                .rounded(px(11.0))
+                .border_1()
+                .border_color(theme.border_2)
+                .bg(theme.bg_bar)
+                .child(cookie_row)
+                .child(site_row);
+            if on && self.site_mode == SiteMode::Some {
+                data_card = data_card.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .pl(px(40.0))
+                        .border_t_1()
+                        .border_color(theme.border_2)
+                        .child(
+                            field_box(28.0, 8.0)
+                                .w_full()
+                                .rounded(px(6.0))
+                                .bg(tokens.surface)
+                                .border_color(theme.border_2)
+                                .text_size(px(13.0))
+                                .text_color(theme.text)
+                                .child(self.hosts_field.clone()),
+                        ),
+                );
+            }
+
+            let mut body = div().flex().flex_col().child(source).child(data_card);
+            if let Some(result) = self.result.as_ref() {
+                if result.privacy {
+                    let browser = selected
+                        .as_ref()
+                        .map_or("Chrome", |browser| browser.name.as_str());
+                    let title = fill(lang.t("import.privacyTitle"), &[("browser", browser)]);
+                    body = body.child(privacy_guide(
+                        title,
+                        self.guide_open,
+                        busy,
+                        &tokens,
+                        lang,
+                        Self::run,
+                        cx,
+                    ));
+                } else if !result.ok {
+                    body = body.child(
+                        div()
+                            .debug_selector(|| "import-result".into())
+                            .mt(px(12.0))
+                            .text_size(px(12.0))
+                            .line_height(px(14.0))
+                            .text_color(theme.status_error)
+                            .child(result.text.clone()),
+                    );
+                }
+            }
+            body.into_any_element()
         };
 
-        let result = self.result.as_ref().map(|result| {
-            if result.privacy {
-                let browser = self
-                    .selected()
-                    .map_or("Chrome", |browser| browser.name.as_str());
-                let title = fill(lang.t("import.privacyTitle"), &[("browser", browser)]);
-                return privacy_guide(title, self.guide_open, busy, &tokens, lang, Self::run, cx)
-                    .into_any_element();
-            }
-            div()
-                .debug_selector(|| "import-result".into())
-                .mt(px(12.0))
-                .text_size(px(12.0))
-                .line_height(px(14.0))
-                .text_color(if result.ok {
-                    tokens.status_ok
-                } else {
-                    theme.status_error
-                })
-                .child(result.text.clone())
-                .into_any_element()
-        });
-
-        let run = (!done && any_found).then(|| {
+        // ── footer: close (나중에 / 취소 / 완료) and, unless done, the primary 가져오기 ──
+        let can_run = any_found && self.cookies_on;
+        let run = (!done && can_run).then(|| {
             let label = if busy {
                 lang.t("import.running")
             } else {
@@ -609,6 +864,13 @@ impl Render for BrowserImportModal {
                 }
             })
         });
+        let close_label = if done {
+            lang.t("import.close")
+        } else if busy {
+            lang.t("import.cancel")
+        } else {
+            lang.t("import.later")
+        };
         let footer = div()
             .flex()
             .items_center()
@@ -616,32 +878,21 @@ impl Render for BrowserImportModal {
             .gap(px(12.0))
             .mt(px(16.0))
             .child(
-                link_button(
-                    "import-close",
-                    if done {
-                        lang.t("import.close")
-                    } else {
-                        lang.t("import.later")
-                    },
-                    busy,
-                    &tokens,
-                )
-                .when(!busy, |button| {
-                    button.on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-                }),
+                link_button("import-close", close_label, false, &tokens)
+                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
             )
             .children(run);
 
-        // The onboarding modal's `card`.
+        // The onboarding modal's `card`, with the title row and its close control.
         let card = div()
             .id("import-card")
             .debug_selector(|| "import-card".into())
-            .w(px(502.0))
+            .w(px(420.0))
             .max_w_full()
             .max_h_full()
             .overflow_y_scroll()
-            .p(px(20.0))
-            .rounded(px(12.0))
+            .p(px(18.0))
+            .rounded(px(14.0))
             .bg(theme.bg_bar)
             .border_1()
             .border_color(theme.border)
@@ -649,13 +900,27 @@ impl Render for BrowserImportModal {
             .shadow(vec![shadow(16.0, 48.0, rgba(0x0000008c))])
             .child(
                 div()
-                    .text_size(px(18.0))
-                    .line_height(px(21.0))
-                    .font_weight(FontWeight::BOLD)
-                    .child(lang.t("import.title")),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .line_height(px(20.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(lang.t("import.title")),
+                    )
+                    .child(
+                        clickable("import-x")
+                            .flex_none()
+                            .text_size(px(14.0))
+                            .text_color(theme.text_2)
+                            .cursor_pointer()
+                            .child("✕")
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                    ),
             )
-            .child(fields)
-            .children(result)
+            .child(body)
             .child(footer);
 
         let viewport = window.viewport_size();
@@ -854,6 +1119,8 @@ mod tests {
                 ok: true,
                 text: "Imported 12,345 cookies".to_owned(),
                 privacy: false,
+                imported: 12_345,
+                skipped: 0,
             }
         );
         assert_eq!(
@@ -889,6 +1156,8 @@ mod tests {
                 ok: false,
                 text: "Keychain access denied".to_owned(),
                 privacy: false,
+                imported: 0,
+                skipped: 0,
             }
         );
         assert_eq!(failed(Some("  Busy  \nDetails")).text, "Busy");
@@ -905,8 +1174,27 @@ mod tests {
                 ok: false,
                 text: "IPC channel closed".to_owned(),
                 privacy: false,
+                imported: 0,
+                skipped: 0,
             }
         );
+    }
+
+    #[test]
+    fn parse_hosts_splits_on_spaces_and_commas_and_drops_blanks() {
+        assert_eq!(
+            parse_hosts("  google.com,  naver.com  mail.x "),
+            vec!["google.com", "naver.com", "mail.x"]
+        );
+        assert!(parse_hosts("   ,  \n ").is_empty());
+    }
+
+    #[test]
+    fn a_done_outcome_keeps_the_imported_and_skipped_counts() {
+        let outcome = import_outcome(imported(1_500, 3), Lang::En);
+        assert!(outcome.ok);
+        assert_eq!(outcome.imported, 1_500);
+        assert_eq!(outcome.skipped, 3);
     }
 }
 
@@ -982,8 +1270,8 @@ mod view_tests {
         &'a mut VisualTestContext,
     ) {
         let (host, storage) = (fixture.host.clone(), fixture.storage.clone());
-        let (modal, presses, cx) = stage(cx, move |_| {
-            let mut modal = BrowserImportModal::new(host, storage, look());
+        let (modal, presses, cx) = stage(cx, move |cx| {
+            let mut modal = BrowserImportModal::new(host, storage, look(), cx);
             modal.mac = mac;
             modal
         });
@@ -996,7 +1284,9 @@ mod view_tests {
     fn does_not_start_open_when_offer_already_dismissed(cx: &mut TestAppContext) {
         let fixture = fixture(two_browsers());
         let (host, storage) = (fixture.host.clone(), fixture.storage.clone());
-        let (modal, _, cx) = stage(cx, move |_| BrowserImportModal::new(host, storage, look()));
+        let (modal, _, cx) = stage(cx, move |cx| {
+            BrowserImportModal::new(host, storage, look(), cx)
+        });
         assert!(!modal.read_with(cx, |modal, _| modal.is_open()));
         assert!(cx.debug_bounds("import-card").is_none());
         assert!(fixture.host.calls().is_empty());
@@ -1031,7 +1321,7 @@ mod view_tests {
         // Two profiles: the second select is there.
         assert!(cx.debug_bounds("import-profile").is_some());
         let card = cx.debug_bounds("import-card").unwrap();
-        assert_eq!(card.size.width, px(502.0));
+        assert_eq!(card.size.width, px(420.0));
         // Nothing under the modal takes the mouse.
         cx.simulate_click(elsewhere(), Modifiers::none());
         assert_eq!(presses.get(), 0);
@@ -1117,6 +1407,8 @@ mod view_tests {
                     text: "Imported 1,500 cookies. 3 could not be decrypted and were skipped."
                         .to_owned(),
                     privacy: false,
+                    imported: 1_500,
+                    skipped: 3,
                 })
             );
         });
@@ -1205,6 +1497,8 @@ mod view_tests {
                 ok: false,
                 text: "Keychain access denied".to_owned(),
                 privacy: false,
+                imported: 0,
+                skipped: 0,
             })
         );
         assert!(cx.debug_bounds("import-privacy-settings").is_none());
@@ -1283,5 +1577,62 @@ mod view_tests {
         assert_eq!(listed, 2);
         assert!(cx.debug_bounds("import-run").is_some());
         assert!(modal.read_with(cx, |modal, _| modal.selected().is_some()));
+    }
+
+    #[gpui::test]
+    fn turning_cookies_off_hides_the_import_button(cx: &mut TestAppContext) {
+        let fixture = fixture(two_browsers());
+        let (modal, _, cx) = modal(&fixture, cx);
+        assert!(cx.debug_bounds("import-run").is_some());
+        click("import-cookies-toggle", cx);
+        modal.read_with(cx, |modal, _| assert!(!modal.cookies_on));
+        // With nothing to bring over, the primary button goes.
+        assert!(cx.debug_bounds("import-run").is_none());
+        click("import-cookies-toggle", cx);
+        assert!(cx.debug_bounds("import-run").is_some());
+    }
+
+    #[gpui::test]
+    fn choosing_some_sites_limits_the_import_to_the_typed_hosts(cx: &mut TestAppContext) {
+        let fixture = fixture(two_browsers());
+        let (modal, _, cx) = modal(&fixture, cx);
+        // All sites by default sends no host filter.
+        click("import-sites-some", cx);
+        modal.read_with(cx, |modal, _| assert_eq!(modal.site_mode, SiteMode::Some));
+        modal.update(cx, |modal, cx| {
+            modal
+                .hosts_field
+                .update(cx, |field, cx| field.set_text("google.com naver.com", cx))
+        });
+        cx.run_until_parked();
+        click("import-run", cx);
+        let last = fixture.host.calls().last().cloned().unwrap_or_default();
+        assert!(
+            last.contains(r#""hosts":["google.com","naver.com"]"#),
+            "{last}"
+        );
+    }
+
+    #[gpui::test]
+    fn the_done_screen_shows_the_imported_and_skipped_counts(cx: &mut TestAppContext) {
+        let fixture = fixture(two_browsers());
+        *fixture.host.import.borrow_mut() = Some(Ok(BrowserImportResult {
+            ok: true,
+            imported: 1_204,
+            undecryptable: 12,
+            total: 1_216,
+            ..Default::default()
+        }));
+        let (modal, _, cx) = modal(&fixture, cx);
+        click("import-run", cx);
+        modal.read_with(cx, |modal, _| {
+            let result = modal.result().unwrap();
+            assert_eq!(result.imported, 1_204);
+            assert_eq!(result.skipped, 12);
+        });
+        // The done screen replaces the form: no toggle, and the result card is shown.
+        assert!(cx.debug_bounds("import-result").is_some());
+        assert!(cx.debug_bounds("import-cookies-toggle").is_none());
+        assert!(cx.debug_bounds("import-run").is_none());
     }
 }
