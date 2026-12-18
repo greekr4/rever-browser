@@ -37,8 +37,8 @@ use crate::human_input::{HumanInput, Mouse, Point, named_keys};
 use crate::markdown;
 use crate::ui_crawl::was_blocked;
 use crate::{
-    Args, Tab, drive_target, js_number, js_round, js_space, js_str, lock, no_tab, now_ms, pretty,
-    schema, tab_ref_schema, tab_target, utf16_len, utf16_prefix,
+    Args, Tab, drive_target, js_number, js_round, js_space, lock, no_tab, now_ms, pretty, schema,
+    tab_ref_schema, tab_target, utf16_len, utf16_prefix,
 };
 
 /// `secretKind` of rever-snapshot's page script, for page code that runs outside

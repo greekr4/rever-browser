@@ -4770,10 +4770,7 @@ impl Browser {
                 // An answer an outside agent armed is for its own tabs and the user's.
                 let owner = self.tabs.iter().find(|t| t.id == tab).map(|t| &t.control);
                 let armed_here = tab_control::dialog_for(owner, self.dialog_armed_by);
-                let armed = self
-                    .dialog_answer
-                    .take_if(|_| armed_here)
-                    .filter(|_| !held);
+                let armed = self.dialog_answer.take_if(|_| armed_here).filter(|_| !held);
                 if let Some((accept, text)) =
                     agent_dialog_answer(armed, auto, self.tool_external, kind)
                 {
