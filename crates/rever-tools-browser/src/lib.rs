@@ -128,6 +128,18 @@ pub(crate) fn no_tab(args: &Args) -> Result<(), String> {
     }
 }
 
+/// The selector gestures act in the selected tab only. A `tab` arg is refused, not
+/// ignored, so a caller never believes it acted in another tab.
+pub(crate) const SELECTED_TAB_ONLY: &str =
+    "This tool acts in the selected tab. Select the tab first, then call it without tab.";
+
+pub(crate) fn selected_tab_only(args: &Args) -> Result<(), String> {
+    match args.0.get("tab") {
+        Some(_) => Err(SELECTED_TAB_ONLY.to_owned()),
+        None => Ok(()),
+    }
+}
+
 /// A tab named by the `tab` arg and the handle that drives it without switching
 /// the user's tab.
 pub(crate) struct Tab {

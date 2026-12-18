@@ -555,6 +555,10 @@ globalThis.document = urlDoc(
   link('https://www.notion.so/Roadmap-2026-1f2e3d4c5b6a79881f2e3d4c5b6a7988'),
   link('/auth/password-recovery'), link('/login/forgot-your-password'))
 out.urlGuard.plain = guardedAll('a')
+// OData cursors: `$` is a separator like `_`, so $skiptoken is a cursor, not a token.
+globalThis.document = urlDoc(link('/odata/People?$skiptoken=abc&$deltatoken=def'))
+const odataGuard = Object.assign({}, urlGuard, { cursorWords: ['skip', 'delta', 'token'] })
+out.urlGuard.odata = script('selectAll', { selector: 'a', urlGuard: odataGuard }).error || 'ok'
 for (const [name, kids] of [
   ['query', [link('/reset?token=abcdef')]],
   ['session', [link('/x?my_session=1')]],

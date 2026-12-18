@@ -3725,6 +3725,7 @@ mod tests {
         let url = &run["urlGuard"];
         assert_eq!(url["plain"], json!({ "count": 9 }));
         assert_eq!(url["otherPlain"], json!("ok"));
+        assert_eq!(url["odata"], json!("ok"));
         assert!(
             url["otherSrcset"]
                 .as_str()

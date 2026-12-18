@@ -1274,6 +1274,7 @@ gesture_tool!(
         )
     ),
     |ctx, args| {
+        crate::selected_tab_only(args)?;
         let selector = args.str("selector");
         click_selector(ctx, selector).await?;
         Ok(snapshot_after(ctx, &format!("clicked selector {selector}")).await)
@@ -1293,6 +1294,7 @@ gesture_tool!(
         )
     ),
     |ctx, args| {
+        crate::selected_tab_only(args)?;
         let selector = args.str("selector");
         hover_selector(ctx, selector).await?;
         Ok(snapshot_after(ctx, &format!("hovered selector {selector}")).await)
@@ -1314,6 +1316,7 @@ gesture_tool!(
         )
     ),
     |ctx, args| {
+        crate::selected_tab_only(args)?;
         let selector = args.str("selector");
         let submit = args.opt_bool("submit").unwrap_or(false);
         if is_external()
@@ -3974,6 +3977,29 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn selector_tools_refuse_a_tab_instead_of_ignoring_it() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        let refused = Err(crate::SELECTED_TAB_ONLY.to_owned());
+        for (tool, args) in [
+            (
+                &BrowserClickSelector as &dyn Tool,
+                json!({ "selector": "#go", "tab": "t3" }),
+            ),
+            (
+                &BrowserHoverSelector,
+                json!({ "selector": "nav a", "tab": 1 }),
+            ),
+            (
+                &BrowserTypeSelector,
+                json!({ "selector": "#q", "text": "a", "tab": "t3" }),
+            ),
+        ] {
+            assert_eq!(call(tool, &ctx, args).await, refused);
+        }
+        assert!(presses(&browser).is_empty());
     }
 
     #[tokio::test(start_paused = true)]
