@@ -3669,5 +3669,9 @@ mod tests {
         assert!(error("breakout").starts_with("no element matches selector:"));
         assert_eq!(grammar["pwned"], json!("undefined"));
         assert_eq!(run["grammarPicked"], json!(true));
+        for (form, picked) in run["grammarPickedBy"].as_object().unwrap() {
+            assert_eq!(picked, &json!(true), "{form}");
+        }
+        assert_eq!(run["grammarPickedKept"], json!(true));
     }
 }

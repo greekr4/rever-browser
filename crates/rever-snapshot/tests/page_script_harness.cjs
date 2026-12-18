@@ -461,6 +461,20 @@ out.grammar = {
   pwned: typeof globalThis.pwned
 }
 out.grammarPicked = state.picked === quoted
+// Each form leaves the element it named in `picked`, where the gestures read it back.
+const pickedBy = (selector, node) => !pick(selector).includes('error') && state.picked === node
+out.grammarPickedBy = {
+  ref: pickedBy('r2', saveDraft),
+  atRef: pickedBy('@r1', save),
+  text: pickedBy('text=buy now', buyNow),
+  role: pickedBy('role=textbox[name="Password"]', secret),
+  xpath: pickedBy('xpath=//a', saveLater),
+  css: pickedBy('css=.only-in-shadow', shadowGo),
+  bare: pickedBy('#save', save)
+}
+// A failed selector leaves the last element alone rather than naming another.
+pick('text=save')
+out.grammarPickedKept = state.picked === save
 globalThis.document = doc
 
 process.stdout.write(JSON.stringify(out))

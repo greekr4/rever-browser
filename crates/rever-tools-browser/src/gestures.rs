@@ -57,9 +57,13 @@ fn ref_element(r: &str) -> String {
     )
 }
 
-fn selector_element(selector: &str) -> String {
-    format!("document.querySelector({})", js_str(selector))
-}
+/// The element the last selector named, as a page expression. `point_for_selector`
+/// resolves the selector in the page script, which keeps the element it found in
+/// `picked`; querying the selector again here would throw on `text=`, `role=` and
+/// the other forms that are not CSS.
+/// shortcut: two selector tools on one tab at once can swap `picked` between them;
+/// pass the selector to a focus action of the page script if that ever happens.
+const SELECTOR_ELEMENT: &str = "(window.__reverSnapshot && window.__reverSnapshot.picked)";
 
 fn entry(ctx: &ToolContext, r: &str) -> Result<RefEntry, String> {
     entry_of(&snapshotter(ctx), r)
@@ -279,14 +283,13 @@ pub(crate) async fn type_ref(
 pub(crate) async fn hover_selector(ctx: &ToolContext, selector: &str) -> Result<(), String> {
     let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI hover \"{}\"", short(selector, 32));
-    approach(ctx, point, &selector_element(selector), &label, "hover").await
+    approach(ctx, point, SELECTOR_ELEMENT, &label, "hover").await
 }
 
 pub(crate) async fn click_selector(ctx: &ToolContext, selector: &str) -> Result<(), String> {
     let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI click \"{}\"", short(selector, 32));
-    let element = selector_element(selector);
-    click_at(ctx, point, &element, &label, Mouse::default()).await
+    click_at(ctx, point, SELECTOR_ELEMENT, &label, Mouse::default()).await
 }
 
 /// Refuse an outside agent's keys when the element that would receive them is a
@@ -314,13 +317,13 @@ pub(crate) async fn type_selector(
 ) -> Result<(), String> {
     let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI type → \"{}\"", short(selector, 24));
-    let element = selector_element(selector);
-    approach(ctx, point, &element, &label, "type").await?;
+    approach(ctx, point, SELECTOR_ELEMENT, &label, "type").await?;
     let human = human(ctx);
     human
         .press_release(&ctx.browser, point.x, point.y, Mouse::default())
         .await?;
-    let focus = format!("(() => {{ const el = {element}; if (el && el.focus) el.focus() }})()");
+    let focus =
+        format!("(() => {{ const el = {SELECTOR_ELEMENT}; if (el && el.focus) el.focus() }})()");
     ctx.browser.evaluate(&focus).await?;
     refuse_secret_focus(ctx.browser.as_ref()).await?;
     human.type_text(&ctx.browser, text, submit).await
@@ -614,6 +617,9 @@ mod tests {
 
     use rever_tools_api::tool::unsupported;
 
+    use rever_snapshot::snapshot::SecretField;
+    use rever_tools_api::caller::as_external;
+
     use super::*;
     use crate::test_support::{FakeBrowser, context, settle_overlay};
 
@@ -826,7 +832,7 @@ mod tests {
         type_selector(&ctx, "#q", "a", false).await.unwrap();
         assert_eq!(
             browser.calls()[1],
-            "evaluate:(() => { const el = document.querySelector(\"#q\"); if (el && el.focus) el.focus() })()"
+            "evaluate:(() => { const el = (window.__reverSnapshot && window.__reverSnapshot.picked); if (el && el.focus) el.focus() })()"
         );
         assert_eq!(
             presses(&browser.inputs()).last(),
@@ -834,6 +840,120 @@ mod tests {
                 text: "a".to_owned()
             })
         );
+    }
+
+    /// Every form of the selector grammar. Bare CSS last: it is the old form.
+    const SELECTOR_FORMS: [&str; 7] = [
+        "r1",
+        "@r1",
+        "text=Save",
+        "role=button[name=\"Save\"]",
+        "xpath=//button[@id='q']",
+        "css=#q",
+        "#q",
+    ];
+
+    /// The page script call that resolves `selector`: it is only inside the JSON argument.
+    fn point_call(selector: &str) -> String {
+        format!(
+            "script:(\"act\", {{\"selector\":{},\"action\":\"point\",\"value\":null}})",
+            serde_json::to_string(selector).unwrap()
+        )
+    }
+
+    const FOCUS_PICKED: &str = "evaluate:(() => { const el = (window.__reverSnapshot && window.__reverSnapshot.picked); if (el && el.focus) el.focus() })()";
+
+    #[tokio::test(start_paused = true)]
+    async fn every_selector_form_clicks_and_flashes_the_element_it_named() {
+        for selector in SELECTOR_FORMS {
+            let (browser, ctx) = context(FakeBrowser::new());
+            click_selector(&ctx, selector).await.unwrap();
+            assert_eq!(browser.calls(), [point_call(selector)], "{selector}");
+            assert_eq!(presses(&browser.inputs()).len(), 2, "{selector}");
+            settle_overlay().await;
+            let flash = format!(
+                "(() => {{ const el = (window.__reverSnapshot && window.__reverSnapshot.picked); if (el && window.__reverAi) window.__reverAi.flashElement(el, {}, 'click') }})()",
+                js_str(&format!("AI click \"{selector}\""))
+            );
+            assert!(browser.overlay().contains(&flash), "{selector}");
+            assert!(
+                !browser
+                    .overlay()
+                    .iter()
+                    .any(|call| call.contains("querySelector")),
+                "{selector}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_selector_form_types_into_the_element_it_named() {
+        for selector in SELECTOR_FORMS {
+            let (browser, ctx) = context(FakeBrowser::new());
+            as_external(type_selector(&ctx, selector, "hi", false))
+                .await
+                .unwrap();
+            assert_eq!(
+                browser.calls(),
+                [
+                    point_call(selector),
+                    FOCUS_PICKED.to_owned(),
+                    "script:(\"act\", {\"action\":\"focusSecret\"})".to_owned()
+                ],
+                "{selector}"
+            );
+            assert_eq!(
+                presses(&browser.inputs())[2..],
+                [
+                    Input::Text {
+                        text: "h".to_owned()
+                    },
+                    Input::Text {
+                        text: "i".to_owned()
+                    }
+                ],
+                "{selector}"
+            );
+            settle_overlay().await;
+            assert!(
+                browser
+                    .overlay()
+                    .iter()
+                    .any(|call| call.contains(".picked)") && call.contains("'type'")),
+                "{selector}"
+            );
+        }
+    }
+
+    /// A selector of any form can land on a secret field, also through a label or
+    /// a wrapper: the field that ends up with the focus is what an outside agent's
+    /// keys are refused for.
+    #[tokio::test(start_paused = true)]
+    async fn every_selector_form_is_refused_on_a_secret_field() {
+        let point = json!({ "ok": { "x": 100, "y": 50, "left": 80, "top": 40, "width": 40, "height": 20 } });
+        for (kind, field) in [
+            ("password", SecretField::Password),
+            ("otp", SecretField::OneTimeCode),
+            ("card", SecretField::Card),
+        ] {
+            for selector in SELECTOR_FORMS {
+                let browser =
+                    FakeBrowser::new().with_actions([point.clone(), json!({ "ok": kind })]);
+                let (browser, ctx) = context(browser);
+                assert_eq!(
+                    as_external(type_selector(&ctx, selector, "secret", false)).await,
+                    Err(field.refusal().to_owned()),
+                    "{selector} on {kind}"
+                );
+                assert!(
+                    !browser
+                        .inputs()
+                        .iter()
+                        .any(|input| matches!(input, Input::Text { .. })),
+                    "{selector} on {kind}"
+                );
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
