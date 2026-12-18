@@ -5,15 +5,19 @@
 //! Which cookies go: every cookie the engine sends to the origin's root page or
 //! to a page of that origin open in a tab. That is the host's own cookies and the
 //! parent domain cookies the host reads (`.example.com` for `www.example.com`).
-//! Cookies of a sub-domain or a sibling (`api.example.com`) stay, except a shared
-//! parent domain cookie, which they lose too. A cookie scoped to a deeper path no
-//! open tab is on stays. Web storage is cleared for that exact origin only.
+//! The engine does not split cookies by port, so every port of the host loses
+//! them; an http origin does not reach Secure cookies. Cookies of a sub-domain or
+//! a sibling (`api.example.com`) stay, except a shared parent domain cookie, which
+//! they lose too. A cookie scoped to a deeper path no open tab is on stays. Web
+//! storage is cleared for that exact origin only.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use rever_tools_api::caller::is_external;
 use rever_tools_api::handoff::{Approval, ApprovalKind, ControlState};
-use rever_tools_api::tool::{Cookie, OriginStorage, TabInfo, TabOwner, ToolContext, ToolDef};
+use rever_tools_api::tool::{Cookie, OriginStorage, TabInfo, ToolContext, ToolDef};
 use serde_json::json;
 use url::Url;
 
@@ -22,7 +26,30 @@ use crate::{Args, schema};
 /// How long the owner has to answer the pill.
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long a Deny keeps the tool from asking again about the same origin.
+const DENY_HOLD: Duration = Duration::from_secs(300);
+
 const TYPES: [&str; 3] = ["cookies", "localStorage", "sessionStorage"];
+
+/// When the owner last denied clearing each origin.
+#[derive(Default)]
+struct Denials(Mutex<HashMap<String, Instant>>);
+
+impl Denials {
+    fn recent(&self, origin: &str) -> bool {
+        let denied = self.0.lock().unwrap();
+        denied
+            .get(origin)
+            .is_some_and(|at| at.elapsed() < DENY_HOLD)
+    }
+
+    fn note(&self, origin: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(origin.to_owned(), Instant::now());
+    }
+}
 
 /// The origin the agent named, checked: exactly one http or https origin.
 /// Answers its serialization (`https://example.com`) and its host.
@@ -54,6 +81,9 @@ pub(crate) fn parse_origin(text: &str) -> Result<(String, String), String> {
         ));
     }
     let host = url.host_str().unwrap_or_default().to_owned();
+    if host.ends_with('.') {
+        return Err(format!("write the host without a trailing dot. {HINT}."));
+    }
     // A public suffix (com, co.kr) is many sites, never one.
     let suffix = psl::suffix(host.as_bytes());
     if suffix.is_some_and(|suffix| suffix.is_known() && suffix.as_bytes() == host.as_bytes()) {
@@ -73,47 +103,75 @@ fn host_reads(host: &str, domain: &str) -> bool {
                 .is_some_and(|rest| rest.ends_with('.')))
 }
 
-/// The tab the owner is asked on: the agent's tab on that origin, else the active
-/// tab when it is the agent's, else the agent's first tab. Never a tab the owner
-/// stopped the agent in.
-fn approval_tab(tabs: &[TabInfo], origin: &str) -> Option<u32> {
-    let agent = |tab: &&TabInfo| {
-        tab.opened_by == TabOwner::Agent && tab.control != Some(ControlState::Stopped)
-    };
-    let on_origin = |tab: &&TabInfo| {
-        Url::parse(&tab.url).is_ok_and(|url| url.origin().ascii_serialization() == origin)
-    };
-    let tabs = || tabs.iter().filter(agent);
-    tabs()
-        .find(on_origin)
-        .or_else(|| tabs().find(|tab| tab.active))
-        .or_else(|| tabs().next())
+/// A cookie's domain when it is a parent domain of `host`, shared with its siblings.
+fn parent_domain<'a>(host: &str, cookie: &'a Cookie) -> Option<&'a str> {
+    let domain = cookie.domain.trim_start_matches('.');
+    (!domain.eq_ignore_ascii_case(host)).then_some(domain)
+}
+
+/// The tab the owner is asked on: the one they are looking at. The question names
+/// the site below it, so any visible tab will do; a background tab never shows the
+/// pill. Not a tab the owner stopped the agent in.
+fn approval_tab(tabs: &[TabInfo]) -> Option<u32> {
+    tabs.iter()
+        .find(|tab| tab.active)
+        .filter(|tab| tab.control != Some(ControlState::Stopped))
         .map(|tab| tab.number)
 }
 
-/// The kinds as the reply and the pill name them, joined with "and".
-fn kinds_text(cookies: Option<usize>, which: OriginStorage) -> String {
-    let mut kinds = Vec::new();
-    if let Some(count) = cookies {
-        kinds.push(match count {
-            1 => "1 cookie".to_owned(),
-            count => format!("{count} cookies"),
-        });
+fn count(count: usize, one: &str, many: &str) -> String {
+    match count {
+        1 => format!("1 {one}"),
+        count => format!("{count} {many}"),
     }
-    if which.local {
-        kinds.push("local storage".to_owned());
-    }
-    if which.session {
-        kinds.push("session storage".to_owned());
-    }
-    kinds.join(" and ")
 }
 
-/// The facts under the pill's fixed question, one per line: the origin, then what
-/// goes. The origin is a parsed origin's serialization, so neither line holds a
-/// newline or a control character, and the second stays within 64 characters.
-pub fn approval_detail(origin: &str, cookies: Option<usize>, storage: OriginStorage) -> String {
-    format!("{origin}\n{}", kinds_text(cookies, storage))
+/// "local storage", "session storage" or both, as one phrase.
+fn storage_text(which: OriginStorage) -> &'static str {
+    match (which.local, which.session) {
+        (true, true) => "local and session storage",
+        (true, false) => "local storage",
+        (false, true) => "session storage",
+        (false, false) => "",
+    }
+}
+
+/// The facts under the pill's fixed question, one per line: the cookies of the
+/// host on every port, how many of them its parent domain shares, and the storage
+/// of the exact origin. Both names come from a parsed origin, so no line holds a
+/// newline or a control character; for a host of up to about 30 characters every
+/// line stays within the pill's 64.
+pub fn approval_detail(
+    origin: &str,
+    host: &str,
+    cookies: Option<&[Cookie]>,
+    storage: OriginStorage,
+) -> String {
+    let mut lines = Vec::new();
+    if let Some(cookies) = cookies {
+        lines.push(format!(
+            "{} of {host} (all ports)",
+            count(cookies.len(), "cookie", "cookies")
+        ));
+        let shared: Vec<&str> = cookies
+            .iter()
+            .filter_map(|cookie| parent_domain(host, cookie))
+            .collect();
+        // The widest parent names everything that shares them.
+        if let Some(widest) = shared.iter().min_by_key(|domain| domain.len()) {
+            lines.push(format!(
+                "{} shared with all of {widest}",
+                match shared.len() {
+                    1 => "1 of them is".to_owned(),
+                    many => format!("{many} of them are"),
+                }
+            ));
+        }
+    }
+    if storage.local || storage.session {
+        lines.push(format!("{} of {origin}", storage_text(storage)));
+    }
+    lines.join("\n")
 }
 
 /// Every cookie the origin's pages receive: at the root and at each open tab of
@@ -144,20 +202,16 @@ async fn origin_cookies(
     Ok(found)
 }
 
-/// Expire one cookie: same name, domain and path, set from a page of the origin.
-/// A cookie whose domain is the host goes without a Domain attribute, so a
-/// `__Host-` cookie is accepted; the engine matches it by its domain all the same.
-async fn expire(
-    ctx: &ToolContext,
-    origin: &str,
-    host: &str,
-    cookie: &Cookie,
-) -> Result<(), String> {
+/// The path to set it from and the cookie that deletes `cookie`: same name, domain
+/// and path, already expired. A cookie whose domain is the host goes without a
+/// Domain attribute, so a `__Host-` cookie is accepted; the engine matches it by
+/// its domain all the same.
+pub fn expiry(host: &str, cookie: &Cookie) -> (String, Cookie) {
     let domain = cookie.domain.trim_start_matches('.');
     let path = if cookie.path.starts_with('/') {
-        cookie.path.as_str()
+        cookie.path.clone()
     } else {
-        "/"
+        "/".to_owned()
     };
     let expired = Cookie {
         name: cookie.name.clone(),
@@ -166,14 +220,12 @@ async fn expire(
         } else {
             domain.to_owned()
         },
-        path: path.to_owned(),
+        path: path.clone(),
         secure: cookie.secure,
         expires: Some(0.0),
         ..Cookie::default()
     };
-    ctx.browser
-        .set_cookie(&format!("{origin}{path}"), expired)
-        .await
+    (path, expired)
 }
 
 tool!(
@@ -186,10 +238,12 @@ tool!(
          owner is asked on the pill every time, and nothing is cleared unless they press Allow. \
          Cookies cleared: every cookie that pages of the origin receive, which is the host's own \
          cookies and the parent domain cookies it reads (.example.com for www.example.com). \
-         Cookies of sub-domains and sibling hosts stay, but they lose a shared parent domain \
-         cookie too. Storage is cleared for that exact origin only. The reply gives counts, never \
-         cookie names, values or storage keys. Open tabs keep their page state: reload them to \
-         see the signed-out state.",
+         Cookies are not split by port, so every port of the host loses them; an http origin \
+         does not reach Secure cookies. Cookies of sub-domains and sibling hosts stay, but they \
+         lose a shared parent domain cookie too. A cookie scoped to a deeper path may stay. \
+         Storage is cleared for that exact origin only. After a Deny the same origin is refused \
+         for 5 minutes without asking. The reply gives counts, never cookie names, values or \
+         storage keys. Open tabs keep their page state: reload them to see the signed-out state.",
         schema(
             json!({
                 "origin": {
@@ -225,6 +279,12 @@ async fn run(ctx: &ToolContext, args: &Args) -> Result<String, String> {
     };
 
     let external = is_external();
+    let denials = ctx.state::<Denials>();
+    if external && denials.recent(&origin) {
+        return Err(format!(
+            "The owner denied clearing {origin} less than 5 minutes ago. Nothing was asked or cleared."
+        ));
+    }
     let tabs = match ctx.browser.tabs().await {
         Ok(tabs) => tabs,
         Err(error) if external => return Err(error),
@@ -237,10 +297,10 @@ async fn run(ctx: &ToolContext, args: &Args) -> Result<String, String> {
     };
 
     if external {
-        let number = approval_tab(&tabs, &origin).ok_or(
-            "Open a page in your own tab with browser_navigate first: the owner is asked on one of your tabs.",
+        let number = approval_tab(&tabs).ok_or(
+            "No visible tab can show the owner the question. Nothing was asked or cleared.",
         )?;
-        let detail = approval_detail(&origin, cookies.then_some(found.len()), storage);
+        let detail = approval_detail(&origin, &host, cookies.then_some(&found), storage);
         let answer = ctx
             .browser
             .request_user_approval(
@@ -253,6 +313,7 @@ async fn run(ctx: &ToolContext, args: &Args) -> Result<String, String> {
         match answer {
             Approval::Allowed => {}
             Approval::Denied => {
+                denials.note(&origin);
                 return Err(format!(
                     "The owner denied clearing {origin}. Nothing was cleared. Do not ask again for this task."
                 ));
@@ -266,8 +327,12 @@ async fn run(ctx: &ToolContext, args: &Args) -> Result<String, String> {
     }
 
     for cookie in &found {
+        let (path, expired) = expiry(&host, cookie);
         // A failure shows in the count read back below.
-        let _ = expire(ctx, &origin, &host, cookie).await;
+        let _ = ctx
+            .browser
+            .set_cookie(&format!("{origin}{path}"), expired)
+            .await;
     }
     let left = if cookies {
         origin_cookies(ctx, &origin, &host, &tabs).await?.len()
@@ -275,34 +340,44 @@ async fn run(ctx: &ToolContext, args: &Args) -> Result<String, String> {
         0
     };
     let cleared = found.len().saturating_sub(left);
-    let held = if storage.local || storage.session {
-        ctx.browser.clear_origin_storage(&origin, storage).await?
-    } else {
-        OriginStorage::default()
-    };
-
     let mut lines = vec![format!("Cleared for {origin}:")];
     if cookies {
         lines.push(format!(
-            "{}{}.",
-            kinds_text(Some(cleared), OriginStorage::default()),
-            if left > 0 {
-                format!(" ({left} could not be removed)")
-            } else {
-                String::new()
-            }
+            "{} of {host} on every port.",
+            count(cleared, "cookie", "cookies")
         ));
+        if left > 0 {
+            lines.push(format!(
+                "{} could not be removed.",
+                count(left, "cookie", "cookies")
+            ));
+        }
+        lines.push("Cookies scoped to a deeper path may remain.".to_owned());
     }
-    for (asked, had, name) in [
-        (storage.local, held.local, "local storage"),
-        (storage.session, held.session, "session storage"),
-    ] {
-        if asked {
-            lines.push(if had {
-                format!("{name} cleared.")
-            } else {
-                format!("{name} was already empty.")
-            });
+    if storage.local || storage.session {
+        let held = ctx
+            .browser
+            .clear_origin_storage(&origin, storage)
+            .await
+            .map_err(|error| {
+                let done = if cookies {
+                    "The cookies were cleared, but "
+                } else {
+                    ""
+                };
+                format!("{done}clearing the storage of {origin} failed: {error}")
+            })?;
+        for (asked, had, name) in [
+            (storage.local, held.local, "local storage"),
+            (storage.session, held.session, "session storage"),
+        ] {
+            if asked {
+                lines.push(if had {
+                    format!("{name} cleared.")
+                } else {
+                    format!("{name} had nothing stored.")
+                });
+            }
         }
     }
     lines.push(
@@ -318,7 +393,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use rever_tools_api::caller::as_external;
-    use rever_tools_api::tool::{BoxFuture, Browser, ToolContext};
+    use rever_tools_api::tool::{BoxFuture, Browser, TabOwner, ToolContext};
     use serde_json::{Value, json};
 
     use super::*;
@@ -327,13 +402,16 @@ mod tests {
     /// A cookie jar and web storage keyed by origin, with the engine's matching: a
     /// URL receives a cookie when its host is the cookie's domain or a sub-domain
     /// of it, and its path starts with the cookie's path. A `__Host-` cookie is
-    /// host-only: only its own host receives it.
+    /// host-only: only its own host receives it. Like the engine it ignores the
+    /// port, and an http URL does not receive a Secure cookie.
     #[derive(Default)]
     struct Jar {
         cookies: Mutex<Vec<Cookie>>,
         /// Origin to (has local, has session).
         storage: Mutex<HashMap<String, (bool, bool)>>,
         tabs: Vec<TabInfo>,
+        /// Set: the storage clear fails, as when the storage thread does not answer.
+        storage_fails: bool,
         approvals: Mutex<VecDeque<Approval>>,
         asked: Mutex<Vec<String>>,
     }
@@ -413,6 +491,7 @@ mod tests {
                         let host_only = cookie.name.starts_with("__Host-");
                         (host == cookie.domain || !host_only && host_reads(host, &cookie.domain))
                             && url.path().starts_with(&cookie.path)
+                            && (url.scheme() == "https" || !cookie.secure)
                     })
                     .cloned()
                     .collect())
@@ -450,6 +529,9 @@ mod tests {
             which: OriginStorage,
         ) -> BoxFuture<'a, Result<OriginStorage, String>> {
             Box::pin(async move {
+                if self.storage_fails {
+                    return Err("the storage did not answer".to_owned());
+                }
                 let mut storage = self.storage.lock().unwrap();
                 let Some((local, session)) = storage.get_mut(origin) else {
                     return Ok(OriginStorage::default());
@@ -514,6 +596,18 @@ mod tests {
                 "http://localhost:3000",
                 "localhost",
             ),
+            // The default port drops out; a Unicode host is shown as punycode.
+            (
+                "https://example.com:443",
+                "https://example.com",
+                "example.com",
+            ),
+            (
+                "https://b\u{fc}cher.example",
+                "https://xn--bcher-kva.example",
+                "xn--bcher-kva.example",
+            ),
+            ("http://[::1]:8080", "http://[::1]:8080", "[::1]"),
         ] {
             assert_eq!(
                 parse_origin(text),
@@ -546,6 +640,9 @@ mod tests {
             "data:text/html,hi",
             "javascript:alert(1)",
             "ftp://example.com",
+            // A trailing dot is another origin of the same host.
+            "https://example.com.",
+            "https://co.kr.",
         ] {
             assert!(parse_origin(text).is_err(), "{text:?} was accepted");
         }
@@ -575,11 +672,16 @@ mod tests {
         }
         assert_eq!(
             *jar.asked.lock().unwrap(),
-            [
-                "t3:ClearSiteData:https://example.com\n4 cookies and local storage and session storage"
-            ]
+            [concat!(
+                "t3:ClearSiteData:4 cookies of example.com (all ports)\n",
+                "local and session storage of https://example.com"
+            )]
         );
-        assert!(reply.contains("4 cookies."), "{reply}");
+        assert!(
+            reply.contains("4 cookies of example.com on every port."),
+            "{reply}"
+        );
+        assert!(reply.contains("deeper path may remain"), "{reply}");
         assert!(reply.contains("local storage cleared."), "{reply}");
         assert!(reply.contains("Reload them"), "{reply}");
     }
@@ -594,6 +696,14 @@ mod tests {
         let (jar, ctx) = context(jar);
         let args = json!({ "origin": "https://mail.example.com", "types": ["cookies"] });
         as_external(call(&ClearSiteData, &ctx, args)).await.unwrap();
+        // The owner is told the parent domain cookies reach every sibling.
+        assert_eq!(
+            *jar.asked.lock().unwrap(),
+            [concat!(
+                "t1:ClearSiteData:3 cookies of mail.example.com (all ports)\n",
+                "2 of them are shared with all of example.com"
+            )]
+        );
         // The parent domain cookies go with it. The host-only cookie of example.com
         // and the sibling api host's own cookie stay.
         assert_eq!(
@@ -648,40 +758,31 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn the_owner_is_asked_on_the_agent_tab_of_that_origin() {
+    #[test]
+    fn the_owner_is_asked_on_the_tab_they_are_looking_at() {
         let user_tab = TabInfo {
             number: 1,
-            url: "https://example.com/".to_owned(),
+            url: "https://github.com/".to_owned(),
             active: true,
             ..TabInfo::default()
         };
+        // Never a background tab, even one on the origin: it would not show the pill.
         let tabs = vec![
             user_tab.clone(),
-            agent_tab(5, "https://other.test/", false),
             agent_tab(6, "https://example.com/", false),
         ];
-        assert_eq!(approval_tab(&tabs, "https://example.com"), Some(6));
-        // No agent tab on the origin: the active agent tab, else the first.
-        let mut active = agent_tab(7, "https://third.test/", true);
+        assert_eq!(approval_tab(&tabs), Some(1));
         assert_eq!(
-            approval_tab(
-                &[agent_tab(5, "https://other.test/", false), active.clone()],
-                "https://example.com"
-            ),
-            Some(7)
+            approval_tab(&[user_tab.clone(), agent_tab(7, "https://a.test/", true)]),
+            Some(1)
         );
+        let mut stopped = agent_tab(7, "https://example.com/", true);
+        assert_eq!(approval_tab(&[stopped.clone()]), Some(7));
+        // Not a tab the owner stopped the agent in, and nothing without a visible tab.
+        stopped.control = Some(ControlState::Stopped);
+        assert_eq!(approval_tab(&[stopped]), None);
         assert_eq!(
-            approval_tab(
-                &[user_tab.clone(), agent_tab(5, "https://other.test/", false)],
-                "https://example.com"
-            ),
-            Some(5)
-        );
-        // Never a tab the owner stopped the agent in, never a user tab.
-        active.control = Some(ControlState::Stopped);
-        assert_eq!(
-            approval_tab(&[user_tab, active], "https://example.com"),
+            approval_tab(&[agent_tab(6, "https://example.com/", false)]),
             None
         );
     }
@@ -692,7 +793,7 @@ mod tests {
         let error = as_external(call(&ClearSiteData, &ctx, all_types("https://example.com")))
             .await
             .unwrap_err();
-        assert!(error.contains("browser_navigate"), "{error}");
+        assert!(error.contains("No visible tab"), "{error}");
         assert!(jar.asked.lock().unwrap().is_empty());
         assert_eq!(jar.storage("https://example.com"), (true, true));
     }
@@ -708,7 +809,9 @@ mod tests {
         let args = json!({ "origin": "https://example.com", "types": ["cookies"] });
         let reply = call(&ClearSiteData, &ctx, args).await.unwrap();
         assert!(
-            reply.contains("3 cookies (1 could not be removed)."),
+            reply.contains(
+                "3 cookies of example.com on every port.\n1 cookie could not be removed."
+            ),
             "{reply}"
         );
     }
@@ -730,6 +833,8 @@ mod tests {
         for args in [
             json!({ "origin": "https://example.com", "types": [] }),
             json!({ "origin": "https://example.com", "types": ["indexedDB"] }),
+            json!({ "origin": "https://example.com", "types": ["Cookies"] }),
+            json!({ "origin": "https://example.com", "types": ["LOCALSTORAGE"] }),
             json!({ "origin": "*", "types": ["cookies"] }),
             json!({ "types": ["cookies"] }),
         ] {
@@ -740,5 +845,135 @@ mod tests {
         }
         assert_eq!(jar.names().len(), 9);
         assert_eq!(jar.storage("https://example.com"), (true, true));
+    }
+
+    #[tokio::test]
+    async fn a_deny_holds_for_that_origin_and_asks_nothing() {
+        let jar = Jar {
+            tabs: vec![agent_tab(2, "https://example.com/", true)],
+            approvals: Mutex::new(VecDeque::from([Approval::Denied, Approval::Allowed])),
+            ..Jar::site()
+        };
+        let (jar, ctx) = context(jar);
+        let ask = |origin: &str| as_external(call(&ClearSiteData, &ctx, all_types(origin)));
+        assert!(ask("https://example.com").await.is_err());
+        let again = ask("https://example.com").await.unwrap_err();
+        assert!(again.contains("less than 5 minutes ago"), "{again}");
+        assert_eq!(jar.asked.lock().unwrap().len(), 1, "asked again");
+        assert_eq!(jar.storage("https://example.com"), (true, true));
+        // Another origin is still asked, and the next answer allows it.
+        ask("https://api.example.com").await.unwrap();
+        assert_eq!(jar.asked.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn no_answer_does_not_hold_the_origin() {
+        let jar = Jar {
+            tabs: vec![agent_tab(2, "https://example.com/", true)],
+            approvals: Mutex::new(VecDeque::from([Approval::TimedOut, Approval::Allowed])),
+            ..Jar::site()
+        };
+        let (jar, ctx) = context(jar);
+        let ask = || as_external(call(&ClearSiteData, &ctx, all_types("https://example.com")));
+        assert!(ask().await.is_err());
+        ask().await.unwrap();
+        assert_eq!(jar.asked.lock().unwrap().len(), 2);
+    }
+
+    /// The engine does not split cookies by port: clearing one port takes the
+    /// cookies of every port. An http origin does not reach a Secure cookie.
+    #[tokio::test]
+    async fn cookies_follow_the_host_on_every_port_and_secure_follows_the_scheme() {
+        let jar = Jar::default();
+        *jar.cookies.lock().unwrap() = vec![
+            Cookie {
+                secure: false,
+                ..cookie("plain", "example.com", "/")
+            },
+            cookie("secure", "example.com", "/"),
+            Cookie {
+                secure: false,
+                ..cookie("other", "other.test", "/")
+            },
+        ];
+        let jar = Jar {
+            tabs: vec![agent_tab(1, "http://example.com:8080/", true)],
+            approvals: Mutex::new(VecDeque::from([Approval::Allowed, Approval::Allowed])),
+            ..jar
+        };
+        let (jar, ctx) = context(jar);
+        let cookies = |origin: &str| json!({ "origin": origin, "types": ["cookies"] });
+        as_external(call(
+            &ClearSiteData,
+            &ctx,
+            cookies("http://example.com:8080"),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(jar.names(), ["secure", "other"]);
+        as_external(call(
+            &ClearSiteData,
+            &ctx,
+            cookies("https://example.com:8443"),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(jar.names(), ["other"]);
+        assert_eq!(
+            *jar.asked.lock().unwrap(),
+            [
+                "t1:ClearSiteData:1 cookie of example.com (all ports)",
+                "t1:ClearSiteData:1 cookie of example.com (all ports)"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_storage_clear_is_an_error_and_not_already_empty() {
+        let (jar, ctx) = context(Jar {
+            storage_fails: true,
+            ..Jar::site()
+        });
+        let error = call(&ClearSiteData, &ctx, all_types("https://example.com"))
+            .await
+            .unwrap_err();
+        assert!(
+            error.starts_with("The cookies were cleared, but clearing the storage"),
+            "{error}"
+        );
+        assert!(!error.contains("nothing stored"), "{error}");
+        // No tab is open on /app, so only the root cookies went.
+        assert_eq!(jar.names(), ["app", "deep", "mail", "api", "evil", "notex"]);
+    }
+
+    #[test]
+    fn every_pill_line_fits_for_a_common_host() {
+        let host = "accounts.example.co.kr";
+        let origin = "https://accounts.example.co.kr:8443";
+        let jar: Vec<Cookie> = (0..12_345)
+            .map(|i| {
+                cookie(
+                    &format!("c{i}"),
+                    if i % 2 == 0 { host } else { "example.co.kr" },
+                    "/",
+                )
+            })
+            .collect();
+        let all = OriginStorage {
+            local: true,
+            session: true,
+        };
+        let detail = approval_detail(origin, host, Some(&jar), all);
+        assert_eq!(
+            detail,
+            concat!(
+                "12345 cookies of accounts.example.co.kr (all ports)\n",
+                "6172 of them are shared with all of example.co.kr\n",
+                "local and session storage of https://accounts.example.co.kr:8443"
+            )
+        );
+        for line in detail.lines() {
+            assert!(line.chars().count() <= 64, "{line}");
+        }
     }
 }
