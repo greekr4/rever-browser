@@ -800,7 +800,7 @@ mod tests {
             &ctx,
             request(
                 "1",
-                "wss://a.test/ws?ticket=s3cr3t-ticket",
+                "wss://a.test/ws?token=s3cr3t-ticket",
                 "GET",
                 "WebSocket",
             ),
@@ -811,7 +811,7 @@ mod tests {
         let outside = rever_tools_api::caller::as_external(call(&ListWebsockets, &ctx, json!({})))
             .await
             .unwrap();
-        assert!(outside.contains("wss://a.test/ws?ticket=****"), "{outside}");
+        assert!(outside.contains("wss://a.test/ws?token=****"), "{outside}");
     }
 
     #[tokio::test]

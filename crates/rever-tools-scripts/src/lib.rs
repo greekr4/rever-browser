@@ -151,12 +151,13 @@ mod tests {
             Some(rever_tools_api::utils::Content::Text { text }) => text.clone(),
             None => String::new(),
         };
-        let scripts = serde_json::json!([{ "url": "https://cdn.test/app.js?sig=s3cr3t" }]);
-        assert!(text(ok_pretty(&scripts)).contains("sig=s3cr3t"));
+        let scripts =
+            serde_json::json!([{ "url": "https://cdn.test/app.js?X-Amz-Signature=s3cr3t" }]);
+        assert!(text(ok_pretty(&scripts)).contains("X-Amz-Signature=s3cr3t"));
         let outside =
             rever_tools_api::caller::as_external(async { text(ok_pretty(&scripts)) }).await;
         assert!(
-            outside.contains("https://cdn.test/app.js?sig=****"),
+            outside.contains("https://cdn.test/app.js?X-Amz-Signature=****"),
             "{outside}"
         );
     }

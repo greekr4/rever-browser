@@ -210,22 +210,69 @@ pub fn mask_credential_headers(value: &mut Value) {
     }
 }
 
-/// Query parameter names whose values are credentials: the JSON field names
-/// the secret scan already reports, credential header names, and the short
-/// names URLs use for keys, signatures and sessions.
+/// Query parameter names whose values are credentials. Kept narrow on
+/// purpose: an outside agent reads parameter values to document an API, so
+/// a page cursor, a country code or a request signature it studies stays
+/// visible. `code` counts only next to `state`; see [`is_secret_param_with`].
 pub fn is_secret_param(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    is_sensitive_field(&lower)
-        || is_sensitive_header(&lower)
-        || ["signature", "credential", "session", "auth"]
-            .iter()
-            .any(|part| lower.contains(part))
-        || ["key", "sig", "sid", "code", "jwt", "ticket"].contains(&lower.as_str())
+    // Pre-signed cloud URLs: the signature and its companions grant access on
+    // their own. A plain `sig` or `signature` stays visible for studying how a
+    // site signs its requests, as an `x-signature` header does.
+    const EXACT: [&str; 16] = [
+        "pin",
+        "pincode",
+        "otp",
+        "otpcode",
+        "pwd",
+        "key",
+        "sid",
+        "jwt",
+        "auth",
+        "authorization",
+        "x-api-key",
+        "x-amz-signature",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-goog-signature",
+        "x-goog-credential",
+    ];
+    // Page cursors: `pageToken`, `nextPageToken`, `continuationToken`.
+    const CURSOR: [&str; 5] = ["page", "next", "continu", "cursor", "sync"];
+    EXACT.contains(&lower.as_str())
+        || [
+            "password", "passwd", "secret", "apikey", "api_key", "session",
+        ]
+        .iter()
+        .any(|part| lower.contains(part))
+        || (lower.contains("token") && !CURSOR.iter().any(|part| lower.contains(part)))
+}
+
+/// [`is_secret_param`], plus `code` when a `state` parameter sits next to it:
+/// that pair is an OAuth redirect, whose code signs the user in. A country or
+/// product `code` alone stays visible.
+pub fn is_secret_param_with(name: &str, next_to_state: bool) -> bool {
+    is_secret_param(name) || (next_to_state && name.eq_ignore_ascii_case("code"))
+}
+
+/// The decoded parameter names of a query or fragment.
+fn param_names(params: &str) -> impl Iterator<Item = String> + '_ {
+    url::form_urlencoded::parse(params.as_bytes()).map(|(name, _)| name.into_owned())
+}
+
+/// Whether the query or fragment of `url` has a `state` parameter.
+pub fn url_has_state(url: &str) -> bool {
+    let (before, fragment) = url.split_once('#').unwrap_or((url, ""));
+    let query = before.split_once('?').map_or("", |(_, query)| query);
+    param_names(query)
+        .chain(param_names(fragment))
+        .any(|name| name.eq_ignore_ascii_case("state"))
 }
 
 /// `a=1&token=****` with the value of every credential parameter masked. Names,
 /// order and the other values stay as they are.
 fn mask_params(params: &str) -> String {
+    let next_to_state = param_names(params).any(|name| name.eq_ignore_ascii_case("state"));
     params
         .split('&')
         .map(|pair| match pair.split_once('=') {
@@ -234,7 +281,7 @@ fn mask_params(params: &str) -> String {
                     .next()
                     .map(|(name, _)| name.into_owned())
                     .unwrap_or_default();
-                if is_secret_param(&decoded) {
+                if is_secret_param_with(&decoded, next_to_state) {
                     // No head or tail kept: a URL is copied around more than a header.
                     format!("{name}=****")
                 } else {
@@ -313,6 +360,11 @@ fn looks_like_url(text: &str) -> bool {
 /// header maps and in `{name, value}` pairs, and the value of a pair whose
 /// name is a credential parameter (HAR `queryString`, `cookies`, `params`).
 pub fn mask_urls_in(value: &mut Value) {
+    mask_urls_at(value, false);
+}
+
+/// `next_to_state`: a `{name: "state"}` pair sits in the same array.
+fn mask_urls_at(value: &mut Value, next_to_state: bool) {
     match value {
         Value::Object(map) => {
             let pair = map.get("name").and_then(Value::as_str).map(str::to_owned);
@@ -320,7 +372,9 @@ pub fn mask_urls_in(value: &mut Value) {
                 match child {
                     Value::String(text) => {
                         let pair_name = pair.as_deref().filter(|_| key == "value");
-                        if pair_name.is_some_and(is_secret_param) && !text.is_empty() {
+                        let secret =
+                            pair_name.is_some_and(|name| is_secret_param_with(name, next_to_state));
+                        if secret && !text.is_empty() {
                             "****".clone_into(text);
                         } else if is_url_header(key)
                             || pair_name.is_some_and(is_url_header)
@@ -329,11 +383,20 @@ pub fn mask_urls_in(value: &mut Value) {
                             *text = mask_url_secrets(text).into_owned();
                         }
                     }
-                    _ => mask_urls_in(child),
+                    _ => mask_urls_at(child, false),
                 }
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(mask_urls_in),
+        Value::Array(items) => {
+            let has_state = items.iter().any(|item| {
+                item.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("state"))
+            });
+            for item in items {
+                mask_urls_at(item, has_state);
+            }
+        }
         // A bare URL, as in an array of URLs.
         Value::String(text) if looks_like_url(text) => {
             *text = mask_url_secrets(text).into_owned();
@@ -492,7 +555,7 @@ mod tests {
             ),
             (
                 "https://a.test/p?access_token=abc&q=x&API_KEY=1&sig=2&X-Amz-Signature=3",
-                "https://a.test/p?access_token=****&q=x&API_KEY=****&sig=****&X-Amz-Signature=****",
+                "https://a.test/p?access_token=****&q=x&API_KEY=****&sig=2&X-Amz-Signature=****",
             ),
             // An encoded name is read decoded; an empty value has nothing to hide.
             (
@@ -503,9 +566,18 @@ mod tests {
                 "https://a.test/cb#id_token=abc&state=s",
                 "https://a.test/cb#id_token=****&state=s",
             ),
+            // A code alone is a country or product code; next to state it is OAuth.
             (
-                "https://a.test/p?code=x#frag",
-                "https://a.test/p?code=****#frag",
+                "https://a.test/p?code=KR#frag",
+                "https://a.test/p?code=KR#frag",
+            ),
+            (
+                "https://a.test/cb?state=s#code=x",
+                "https://a.test/cb?state=s#code=x",
+            ),
+            (
+                "https://a.test/cb#code=x&state=s",
+                "https://a.test/cb#code=****&state=s",
             ),
             ("/cb?code=abc&state=s", "/cb?code=****&state=s"),
             (
@@ -520,19 +592,120 @@ mod tests {
     }
 
     #[test]
+    fn plain_parameter_names_stay_visible() {
+        for name in [
+            // pin, otp, auth and credential inside a longer word.
+            "shipping",
+            "mapping",
+            "ping",
+            "spin",
+            "opinion",
+            "grouping",
+            "hotplug",
+            "author",
+            "authuser",
+            "authority",
+            "withCredentials",
+            // Page cursors.
+            "pageToken",
+            "nextPageToken",
+            "continuationToken",
+            "syncToken",
+            "cursorToken",
+            "page_token",
+            // Codes and tickets that sign nobody in.
+            "code",
+            "countryCode",
+            "ticket",
+            // Request signatures the agent studies; an x-signature header shows too.
+            "sig",
+            "signature",
+            "Signature",
+            "cookie",
+            "proxy-authorization",
+        ] {
+            assert!(!is_secret_param(name), "{name}");
+        }
+        assert!(!is_secret_param_with("code", false));
+        assert!(!is_secret_param_with("countryCode", true));
+    }
+
+    #[test]
+    fn credential_parameter_names_stay_hidden() {
+        for name in [
+            "pin",
+            "PIN",
+            "pincode",
+            "otp",
+            "otpcode",
+            "pwd",
+            "password",
+            "new_password",
+            "passwd",
+            "client_secret",
+            "apikey",
+            "api_key",
+            "key",
+            "x-api-key",
+            "sid",
+            "session",
+            "sessionid",
+            "jwt",
+            "auth",
+            "authorization",
+            "token",
+            "access_token",
+            "id_token",
+            "refresh_token",
+            "csrf_token",
+            "X-Amz-Signature",
+            "X-Amz-Credential",
+            "X-Amz-Security-Token",
+            "X-Goog-Signature",
+            "X-Goog-Credential",
+        ] {
+            assert!(is_secret_param(name), "{name}");
+        }
+        assert!(is_secret_param_with("code", true));
+        assert!(is_secret_param_with("Code", true));
+    }
+
+    #[test]
+    fn state_next_to_code_is_read_from_query_and_fragment() {
+        assert!(url_has_state("https://a.test/cb?code=x&state=s"));
+        assert!(url_has_state("https://a.test/cb#code=x&State=s"));
+        assert!(!url_has_state("https://a.test/p?code=KR&statement=1"));
+    }
+
+    #[test]
+    fn har_pairs_mask_code_only_when_state_is_in_the_same_array() {
+        let mut oauth = json!([
+            { "name": "code", "value": "c1" },
+            { "name": "state", "value": "s1" },
+        ]);
+        mask_urls_in(&mut oauth);
+        assert_eq!(oauth[0]["value"], "****");
+        assert_eq!(oauth[1]["value"], "s1");
+        let mut country =
+            json!([{ "name": "code", "value": "KR" }, { "name": "page", "value": "2" }]);
+        mask_urls_in(&mut country);
+        assert_eq!(country[0]["value"], "KR");
+    }
+
+    #[test]
     fn masks_urls_at_any_depth_and_leaves_free_text() {
         let mut value = json!({
             "url": "https://a.test/api?token=t1",
             "initiatorUrl": "https://a.test/page?sid=s1",
-            "headers": { "Referer": "https://a.test/r?key=k1", "Location": "/cb?code=c1", "accept": "*/*" },
+            "headers": { "Referer": "https://a.test/r?key=k1", "Location": "/cb?code=c1&state=s", "accept": "*/*" },
             "har": [
                 { "name": "access_token", "value": "t2" },
                 { "name": "page", "value": "2" },
-                { "name": "Location", "value": "https://a.test/cb?code=c2" },
+                { "name": "Location", "value": "https://a.test/cb?code=c2&state=s" },
             ],
             "message": "GET https://a.test/api?token=t3 failed",
             "body": "{\"next\":\"https://a.test/x?token=t4\"}",
-            "frames": ["wss://a.test/ws?ticket=t5"],
+            "frames": ["wss://a.test/ws?token=t5"],
         });
         mask_urls_in(&mut value);
         assert_eq!(
@@ -540,16 +713,16 @@ mod tests {
             json!({
                 "url": "https://a.test/api?token=****",
                 "initiatorUrl": "https://a.test/page?sid=****",
-                "headers": { "Referer": "https://a.test/r?key=****", "Location": "/cb?code=****", "accept": "*/*" },
+                "headers": { "Referer": "https://a.test/r?key=****", "Location": "/cb?code=****&state=s", "accept": "*/*" },
                 "har": [
                     { "name": "access_token", "value": "****" },
                     { "name": "page", "value": "2" },
-                    { "name": "Location", "value": "https://a.test/cb?code=****" },
+                    { "name": "Location", "value": "https://a.test/cb?code=****&state=s" },
                 ],
                 // Text that only mentions a URL is not rewritten.
                 "message": "GET https://a.test/api?token=t3 failed",
                 "body": "{\"next\":\"https://a.test/x?token=t4\"}",
-                "frames": ["wss://a.test/ws?ticket=****"],
+                "frames": ["wss://a.test/ws?token=****"],
             })
         );
     }
