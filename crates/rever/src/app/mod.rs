@@ -28,7 +28,7 @@ use rever_core::traffic::{
     self, ConsoleEntry, Headers, ListFilter, RequestPatch, TrafficStore, WsDirection, WsFrame,
 };
 use rever_tools_api::tool::{
-    DialogAnswer, DialogRecord, PageInfo, TabInfo, ToolContext, ToolRegistry,
+    DialogAnswer, DialogRecord, OriginStorage, PageInfo, TabInfo, ToolContext, ToolRegistry,
 };
 use rever_tools_debug::debugger::DebugState;
 use rever_tools_debug::intercept::InterceptState;
@@ -5137,6 +5137,17 @@ impl Browser {
                                 .set_cookie(url, bridge::to_engine_cookie(&cookie))
                         });
                     let _ = answer.send(stored);
+                }
+                Command::ClearOriginStorage(origin, which, answer) => {
+                    let held = Url::parse(&origin)
+                        .map_err(|error| format!("invalid URL: {error}"))
+                        .map(|url| {
+                            let (local, session) =
+                                self.engine
+                                    .clear_origin_storage(&url, which.local, which.session);
+                            OriginStorage { local, session }
+                        });
+                    let _ = answer.send(held);
                 }
                 Command::DialogHistory(limit, answer) => {
                     let from = self.dialog_log.len().saturating_sub(limit);

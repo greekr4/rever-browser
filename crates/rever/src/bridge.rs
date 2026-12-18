@@ -7,7 +7,9 @@ use std::str::FromStr;
 use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot;
 use rever_tools_api::handoff::{Approval, ApprovalKind, UserOutcome};
-use rever_tools_api::tool::{BoxFuture, Browser, Cookie, DialogRecord, Input, PageInfo, TabInfo};
+use rever_tools_api::tool::{
+    BoxFuture, Browser, Cookie, DialogRecord, Input, OriginStorage, PageInfo, TabInfo,
+};
 use serde_json::Value;
 use servo::{
     Code, InputEvent, JSValue, Key, KeyState, KeyboardEvent, Location, Modifiers, MouseButton,
@@ -76,6 +78,8 @@ pub enum Command {
     Cookies(String, Answer<Vec<Cookie>>),
     /// A cookie to store for a URL; an expired one deletes.
     SetCookie(String, Cookie, Answer<()>),
+    /// Clear the web storage of one origin; answers the kinds that held data.
+    ClearOriginStorage(String, OriginStorage, Answer<OriginStorage>),
     ArmFiles(Vec<String>, Answer<()>),
     /// Evaluate in a frame's document (`None`: the tab's own), whatever its origin.
     EvaluateIn(
@@ -342,6 +346,14 @@ impl Browser for AppBrowser {
             ..Cookie::default()
         };
         self.ask(|answer| Command::SetCookie(url.to_owned(), expired, answer))
+    }
+
+    fn clear_origin_storage<'a>(
+        &'a self,
+        origin: &'a str,
+        which: OriginStorage,
+    ) -> BoxFuture<'a, Result<OriginStorage, String>> {
+        self.ask(|answer| Command::ClearOriginStorage(origin.to_owned(), which, answer))
     }
 
     fn arm_dialog_answer(
