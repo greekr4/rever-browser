@@ -1799,6 +1799,10 @@ pub(crate) struct Browser {
     pub handoff_pill: Entity<rever_ui_menus::handoff_pill::HandoffPill>,
     /// Agents waiting for tabs the user holds, and approvals waiting for the user.
     handoffs: handoff::Handoffs,
+    /// The engine ids of the tabs the user holds, for the network tap's mark.
+    held_tabs: handoff::HeldTabs,
+    /// The tab the pill was last drawn for: a press acts there.
+    pub(crate) pill_tab: Cell<Option<TabId>>,
     /// The profiles, each a window of its own. Only the app's first window lists them.
     // shortcut: its toolbar button is off screen on the owner's request, so the menu
     // cannot be opened; give it a place (the ⋮ menu) before profiles are needed again.
@@ -1902,10 +1906,13 @@ impl Browser {
             debug_endpoint.clone(),
         );
         let traffic_changed = Arc::new(AtomicBool::new(false));
+        let held_tabs = handoff::HeldTabs::default();
         {
             let (store, wake, changed) = (traffic.clone(), wake.clone(), traffic_changed.clone());
             let downloads = downloads.clone();
+            let held = held_tabs.clone();
             net::tap::set_network_tap(move |event| {
+                let (id, tab) = handoff::tap_request(&event);
                 match &event {
                     NetworkTapEvent::WebSocketOpened { .. }
                     | NetworkTapEvent::WebSocketFrame { .. } => {
@@ -1915,6 +1922,7 @@ impl Browser {
                         record(&store, &downloads, event);
                     }
                 }
+                handoff::mark_held(&store, &held, &id, tab);
                 changed.store(true, Ordering::Relaxed);
                 let _ = wake.unbounded_send(());
             });
@@ -3129,6 +3137,8 @@ impl Browser {
             page_toast,
             handoff_pill,
             handoffs: handoff::Handoffs::default(),
+            held_tabs,
+            pill_tab: Cell::new(None),
             profile_menu,
             proxy_button,
             window_label,
@@ -3643,6 +3653,7 @@ impl Browser {
                     let mut tab = Tab::new(id, space, String::new(), "".into());
                     tab.control = control;
                     self.tabs.push(tab);
+                    self.sync_held_tabs();
                     if shown {
                         opened = Some(id);
                     }
@@ -3794,8 +3805,10 @@ impl Browser {
                 eprintln!("[devtools] {:?}", self.engine.devtools());
             }
         }
-        for (_, control) in self.engine.take_controls() {
-            self.answer_control(control, window, cx);
+        // A tab that woke has a new engine id.
+        self.sync_held_tabs();
+        for (tab, control) in self.engine.take_controls() {
+            self.answer_control(tab, control, window, cx);
         }
         for id in closed {
             // The last tab stays: `close_tab` never closes it.
@@ -4697,15 +4710,19 @@ impl Browser {
     /// hang on it; anything else is the user's and gets the system's own window.
     fn answer_control(
         &mut self,
+        tab: TabId,
         control: EmbedderControl,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // shortcut: "the agent is acting" is "a tool ran within the last 3 seconds";
         // track tool calls from start to end if that guess proves wrong.
-        let agent_acting = self
-            .tool_acted
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(3));
+        // A dialog or picker on a tab the user holds is theirs to answer.
+        let held = self.user_holds(tab);
+        let agent_acting = !held
+            && self
+                .tool_acted
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(3));
         match control {
             EmbedderControl::SimpleDialog(dialog) => {
                 let kind = match dialog {
@@ -4733,7 +4750,7 @@ impl Browser {
                     })
                 };
                 let auto = agent_acting && self.dialog_auto_dismiss;
-                let armed = self.dialog_answer.take();
+                let armed = self.dialog_answer.take().filter(|_| !held);
                 if let Some((accept, text)) =
                     agent_dialog_answer(armed, auto, self.tool_external, kind)
                 {
