@@ -1200,8 +1200,7 @@ pub async fn selector_secret(
     browser: &dyn Browser,
     selector: &str,
 ) -> Result<Option<SecretField>, String> {
-    selector::check(selector)?;
-    let target = json!({ "selector": selector });
+    let target = selector::target(selector)?;
     let reply =
         selector::within_time(run_action(browser, &[], target, "secret", Value::Null)).await?;
     SecretField::from_reply(&reply)
@@ -1221,11 +1220,9 @@ pub async fn focus_selector_secret(
     browser: &dyn Browser,
     selector: &str,
 ) -> Result<Option<SecretField>, String> {
-    selector::check(selector)?;
-    let first = script_call(
-        "act",
-        &json!({ "selector": selector, "action": "focusSecret" }),
-    );
+    let mut target = selector::target(selector)?;
+    target["action"] = json!("focusSecret");
+    let first = script_call("act", &target);
     selector::within_time(secret_of_focus(browser, &first)).await
 }
 
@@ -1282,8 +1279,7 @@ pub async fn insert_text_selector(
     selector: &str,
     insert: Insert<'_>,
 ) -> Result<Option<SecretField>, String> {
-    selector::check(selector)?;
-    let target = json!({ "selector": selector });
+    let target = selector::target(selector)?;
     let reply =
         selector::within_time(run_action(browser, &[], target, "insertText", insert.arg())).await?;
     SecretField::from_reply(&reply)
@@ -1301,8 +1297,18 @@ pub async fn insert_text_selector(
 /// candidates by ref, role and name, comes back as is. The selector reaches the
 /// page as a JSON literal inside the call's argument, never as script text.
 pub async fn point_for_selector(browser: &dyn Browser, selector: &str) -> Result<RefPoint, String> {
-    selector::check(selector)?;
-    let target = json!({ "selector": selector });
+    let target = selector::target(selector)?;
+    let reply =
+        selector::within_time(run_action(browser, &[], target, "point", Value::Null)).await?;
+    script_result(reply)
+}
+
+/// [`point_for_selector`] for typing: an element laid over the field inside it (the
+/// placeholder of a custom select) is no error, since the keys go to the field the
+/// caller focuses after the press. Another layer over it (a dialog) still is.
+pub async fn point_to_type_into(browser: &dyn Browser, selector: &str) -> Result<RefPoint, String> {
+    let mut target = selector::target(selector)?;
+    target["cover"] = json!("layer");
     let reply =
         selector::within_time(run_action(browser, &[], target, "point", Value::Null)).await?;
     script_result(reply)
@@ -1311,8 +1317,7 @@ pub async fn point_for_selector(browser: &dyn Browser, selector: &str) -> Result
 /// Give the one element a selector names keyboard focus, resolving the selector
 /// again rather than trusting what the page kept from an earlier call.
 pub async fn focus_selector(browser: &dyn Browser, selector: &str) -> Result<(), String> {
-    selector::check(selector)?;
-    let target = json!({ "selector": selector });
+    let target = selector::target(selector)?;
     selector::within_time(run_action(browser, &[], target, "focus", Value::Null)).await?;
     Ok(())
 }
@@ -3909,6 +3914,50 @@ mod tests {
                 "the page is too big to search (over 20,000 elements). Use a ref from browser_snapshot."
             );
         }
+    }
+
+    #[test]
+    fn page_script_guards_attributes_a_secret_field_carries() {
+        let Some(run) = run_harness() else { return };
+        let guard = &run["attrGuard"];
+        let said =
+            |key: &str| -> Value { serde_json::from_str(guard[key].as_str().unwrap()).unwrap() };
+        let refused = |attribute: &str| {
+            json!({ "error": format!(
+                "Refused: on this page a selector from outside Rever may not test the {attribute} \
+                 attribute, because a password, one-time code or card field carries it. Use text=, \
+                 role= or a ref."
+            ) })
+        };
+        // On the field, on the field's value, around it and in an open shadow root:
+        // refused whatever the selector guesses, matched or not.
+        assert_eq!(said("mirrored"), refused("data-value"));
+        assert_eq!(said("valueOnSecretPage"), refused("value"));
+        assert_eq!(said("aroundTheField"), refused("data-state"));
+        assert_eq!(said("inShadow"), refused("data-value"));
+        // Other elements, and pages with no secret field, keep their attribute selectors.
+        for key in ["otherElement", "noGuard", "noSecretField"] {
+            assert!(said(key)["ok"].is_object(), "{key}");
+        }
+
+        let typing = &run["typing"];
+        let said =
+            |key: &str| -> Value { serde_json::from_str(typing[key].as_str().unwrap()).unwrap() };
+        assert!(said("oddName")["ok"].is_object());
+        // A placeholder over a field stops a click but not typing; a dialog stops both.
+        assert!(said("placeholderForTyping")["ok"].is_object());
+        assert!(
+            said("placeholderForClick")["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("the element is covered by generic")
+        );
+        assert!(
+            said("modalForTyping")["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("the element is covered by dialog \"Promo\"")
+        );
     }
 
     #[test]

@@ -720,4 +720,50 @@ globalThis.document = doc
   globalThis.document = doc
 }
 
+// ---- attributes that mirror a secret, covers while typing, names with ] ------------
+
+{
+  const body = (...kids) => el('body', { rect: [0, 0, 1000, 800] }, ...kids)
+  const page = (...kids) => makeDocument('Guard', 'https://shop.test/guard', win, el('html', { rect: [0, 0, 1000, 800] }, body(...kids)))
+  const plan = el('input', { attrs: { id: 'plan', type: 'radio', value: 'pro' }, rect: [0, 0, 20, 20], props: { type: 'radio', value: 'pro' } })
+  const mirror = el('input', {
+    attrs: { id: 'pw', type: 'password', value: 'hunter2', 'data-value': '123' }, rect: [0, 30, 200, 20],
+    props: { type: 'password', value: 'hunter2' }
+  })
+  const form = el('form', { attrs: { 'data-state': 'typed:1' }, rect: [0, 30, 300, 60] }, mirror)
+  const counter = el('div', { attrs: { id: 'counter', 'data-count': '3' }, rect: [0, 100, 100, 20] }, '3')
+  const point = (selector, guardAttrs, cover) => act(Object.assign({ selector, guardAttrs }, cover ? { cover } : {}), 'point')
+  globalThis.document = page(plan, form, counter)
+  out.attrGuard = {
+    mirrored: point('#pw', ['data-value']),
+    valueOnSecretPage: point('#plan', ['value']),
+    aroundTheField: point('#plan', ['data-state']),
+    otherElement: point('#counter', ['data-count']),
+    noGuard: point('#plan')
+  }
+  // Inside an open shadow root, and a page with no secret field.
+  const shadowPw = el('input', { attrs: { type: 'password', 'data-value': '1' }, rect: [0, 0, 200, 20], props: { type: 'password' } })
+  globalThis.document = page(plan, el('my-login', { rect: [0, 30, 200, 20], shadow: [shadowPw] }))
+  out.attrGuard.inShadow = point('#plan', ['data-value'])
+  globalThis.document = page(plan)
+  out.attrGuard.noSecretField = point('#plan', ['value'])
+
+  // A name with ] in it, and covers while typing.
+  const odd = el('button', { rect: [0, 0, 100, 20] }, 'a]b')
+  const pick = el('input', { attrs: { id: 'pick2' }, rect: [0, 40, 200, 20], props: { type: 'text' } })
+  const placeholder = el('div', { rect: [0, 40, 200, 20], style: { position: 'absolute' } }, 'Select...')
+  const under = el('input', { attrs: { id: 'under2' }, rect: [0, 100, 200, 20], props: { type: 'text' } })
+  const modal = el('div', { attrs: { role: 'dialog', 'aria-label': 'Promo' }, rect: [0, 90, 300, 60], style: { position: 'fixed' } })
+  const typingDoc = page(odd, el('div', { rect: [0, 40, 200, 20] }, placeholder, pick), under, modal)
+  typingDoc.elementFromPoint = (x, y) => (y >= 90 && y < 150 ? modal : y >= 40 && y < 60 ? placeholder : null)
+  globalThis.document = typingDoc
+  out.typing = {
+    oddName: act({ selector: 'role=button[name="a]b"]' }, 'point'),
+    placeholderForTyping: point('#pick2', undefined, 'layer'),
+    placeholderForClick: point('#pick2'),
+    modalForTyping: point('#under2', undefined, 'layer')
+  }
+  globalThis.document = doc
+}
+
 process.stdout.write(JSON.stringify(out))

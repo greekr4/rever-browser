@@ -7,4 +7,6 @@
 pub mod frames;
 pub mod layout;
 mod selector;
+
+pub use selector::check as check_selector;
 pub mod snapshot;

@@ -123,7 +123,7 @@ impl Tool for InspectListeners {
                 "type": "object",
                 "properties": {
                     "ref": { "type": "string", "description": "Element ref from browser_snapshot (e.g. \"r12\")" },
-                    "selector": { "type": "string", "description": "CSS selector (first match, main document)" },
+                    "selector": { "type": "string", "description": "Selector of the one element, as in the *_selector tools (r12, text=, role=, xpath= or css)" },
                     "ancestors": { "type": "boolean", "description": "Also list listeners on ancestors, document and window (default true)" },
                     "types": {
                         "type": "array",
@@ -152,6 +152,13 @@ fn inspect_listeners(args: &Value) -> Result<ToolResult, String> {
     args.opt_int("maxSourceChars", 1, Some(10_000))?;
     if element_ref.is_some() == selector.is_some() {
         return Err("pass exactly one of ref or selector".into());
+    }
+    // The same rules as every selector tool, so an outside caller cannot use this
+    // one to test what the others refuse. When listeners can be read, the element
+    // must come from the page script's resolveSelector: exactly one match, never
+    // the first of several.
+    if let Some(selector) = selector {
+        rever_snapshot::check_selector(selector)?;
     }
     Err(unsupported("DOMDebugger.getEventListeners"))
 }
@@ -187,6 +194,26 @@ mod tests {
         );
         // An empty string counts as not given, as it is falsy in JavaScript.
         assert_eq!(call(json!({ "ref": "", "selector": "" })).await, expected);
+    }
+
+    #[tokio::test]
+    async fn outside_selectors_keep_the_selector_rules() {
+        let refused = rever_tools_api::caller::as_external(call(
+            json!({ "selector": "input[type=password][value^=a]" }),
+        ))
+        .await;
+        assert!(
+            refused.0 && refused.1.starts_with("Refused: a css selector"),
+            "{refused:?}"
+        );
+        let long = call(json!({ "selector": "a".repeat(501) })).await;
+        assert_eq!(
+            long,
+            (
+                true,
+                "the selector is too long (501 characters, at most 500)".to_owned()
+            )
+        );
     }
 
     #[tokio::test]

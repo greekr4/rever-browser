@@ -7170,6 +7170,7 @@ dependencies = [
  "rever-analysis",
  "rever-core",
  "rever-formats",
+ "rever-snapshot",
  "rever-tools-api",
  "serde",
  "serde_json",

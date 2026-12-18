@@ -61,6 +61,8 @@ pub(crate) async fn commit(
     if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
         return Ok(refusal);
     }
+    let human = ctx.state::<crate::human_input::HumanInput>();
+    let _held = human.hold(tab.as_ref().map(|tab| tab.index)).await?;
     let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
     let insert = Insert {
         text,

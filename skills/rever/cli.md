@@ -101,13 +101,22 @@ ref yet: narrow the selector or take a snapshot.
 
 `text=` lands on the nearest button, link or field around the text. Visible
 means the element has a box that is not empty or transparent. It can still be
-scrolled out of view. A click is refused when something else covers the
-element's centre. Selectors do not look inside frames: use a ref from a
-snapshot there. Outside Rever a css selector may test the `value` attribute
-only for an exact value such as `[value="pro"]`, and only once in a selector.
-Xpath may not test it.
-Escapes such as `.md\:flex` work. Costly xpath is refused: keep paths out of
-`[ ]` and use at most 4 `//`.
+scrolled out of view. A native checkbox, radio or file input hidden with
+opacity 0 under a styled label is not visible: reach it through its label or
+`role=checkbox[name="..."]`. A click is refused when something else covers the
+element's centre. Typing is refused only when another layer such as a dialog
+covers the field, not for a placeholder inside it. Selectors do not look inside
+frames: use a ref from a snapshot there.
+
+Outside Rever a css selector may test the `value` attribute only for an exact
+value such as `[value="pro"]`, and only once in a selector. Xpath may not test
+it. On a page with a password, one-time code or card field, a selector may not
+test an attribute that field or an element around it carries, such as
+`data-value`. `id`, `class`, `name`, `type` and the like stay open. Escapes such
+as `.md\:flex` and comments work. Costly xpath is refused: keep paths and axes
+out of `[ ]`, leave out `following::` and `preceding::`, and use at most 4
+descendant steps (`//` or `descendant::`). A name with `]` in it works when
+quoted: `role=button[name="a]b"]`.
 
 ### Typing text
 

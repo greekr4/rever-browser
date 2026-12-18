@@ -7,7 +7,9 @@
 //! modifiers held, and the browser's own drag machinery are reported as
 //! unsupported instead of being sent as something else.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{Browser, Input};
@@ -50,7 +52,20 @@ pub struct HumanInput {
     // "was" rather than warping from the corner each time.
     cursor: Mutex<Point>,
     rng: Mutex<u64>,
+    /// One lock per tab (`None`: the active tab) that a gesture holds from its secret
+    /// check to its last key, so no other call acts in that tab in between.
+    gestures: Mutex<HashMap<Option<usize>, Arc<tokio::sync::Mutex<()>>>>,
 }
+
+/// How long a gesture waits for the one before it in the same tab.
+const GESTURE_WAIT: Duration = Duration::from_secs(5);
+
+/// What a gesture says when the one before it in the tab did not end in time.
+pub(crate) const GESTURE_BUSY: &str =
+    "Another action is still running in this tab. Wait for it to end, then try again.";
+
+/// Held for one gesture; dropping it lets the next one in the tab go.
+pub(crate) type GestureHold = tokio::sync::OwnedMutexGuard<()>;
 
 impl Default for HumanInput {
     fn default() -> Self {
@@ -64,6 +79,7 @@ impl Default for HumanInput {
             cursor: Mutex::new(Point { x: 0.0, y: 0.0 }),
             // xorshift never leaves zero.
             rng: Mutex::new((now_ms() ^ nanos.rotate_left(32) ^ here) | 1),
+            gestures: Mutex::default(),
         };
         let start = Point {
             x: 60.0 + human.random() * 200.0,
@@ -75,6 +91,18 @@ impl Default for HumanInput {
 }
 
 impl HumanInput {
+    /// Wait for `tab`'s gesture lock, at most [`GESTURE_WAIT`]. Not reentrant: a
+    /// gesture takes it once, at its start. Locks of different tabs never wait on
+    /// each other.
+    /// shortcut: the active tab is `None` even when a call names it by index; key
+    /// by the webview id if both kinds of call ever meet on one tab.
+    pub(crate) async fn hold(&self, tab: Option<usize>) -> Result<GestureHold, String> {
+        let gate = lock(&self.gestures).entry(tab).or_default().clone();
+        tokio::time::timeout(GESTURE_WAIT, gate.lock_owned())
+            .await
+            .map_err(|_| GESTURE_BUSY.to_owned())
+    }
+
     /// `Math.random()`: uniform in [0, 1).
     fn random(&self) -> f64 {
         let mut state = lock(&self.rng);
@@ -254,6 +282,7 @@ impl HumanInput {
         if is_external() && clipboard_chord(key, modifiers) {
             return Err(CLIPBOARD_KEY_REFUSAL.to_owned());
         }
+        let _held = self.hold(None).await?;
         // A page that has not been interacted with DROPS key events and reports
         // no error — pressing Escape straight after a navigation silently did
         // nothing. Only a real mouse press or focusing an element grants the
@@ -271,6 +300,9 @@ impl HumanInput {
         let times = repeat.unwrap_or(1.0).max(1.0);
         let mut i = 0.0;
         while i < times {
+            // Under the lock: no other call can move the focus to a secret field
+            // between this check and the key.
+            crate::gestures::refuse_secret_focus(browser.as_ref()).await?;
             let key = press.key.clone();
             let input = match press.modifiers {
                 0 => Input::Key { key },
@@ -290,8 +322,8 @@ impl HumanInput {
     /// character at a time, so behaviour-based bot detectors see authentic
     /// keystroke timing instead of a script-dispatched event burst.
     ///
-    /// The caller focuses the element first; per-char timing uses the same jitter
-    /// profile as `mouse_move`.
+    /// The caller focuses the element first, holding the tab's gesture lock; per-char
+    /// timing uses the same jitter profile as `mouse_move`.
     pub async fn type_text(
         &self,
         browser: &Arc<dyn Browser>,
@@ -345,6 +377,7 @@ impl HumanInput {
         total_delta_y: f64,
         absolute_y: Option<f64>,
     ) -> Result<f64, String> {
+        let _held = self.hold(None).await?;
         // Resolve to a concrete delta. If absolute_y supplied, compute current Y first.
         let mut delta = total_delta_y;
         if let Some(absolute_y) = absolute_y {

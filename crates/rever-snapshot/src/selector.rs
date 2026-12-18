@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use rever_tools_api::caller::is_external;
+use serde_json::{Value, json};
 
 /// Keep in step with MAX_SELECTOR in page_script.js.
 pub const MAX_SELECTOR_CHARS: usize = 500;
@@ -29,18 +30,76 @@ fn js_space(c: char) -> bool {
 }
 
 /// Whether the selector may be sent to the page at all.
-pub(crate) fn check(selector: &str) -> Result<(), String> {
+pub fn check(selector: &str) -> Result<(), String> {
+    guarded_attributes(selector).map(|_| ())
+}
+
+/// The attributes the page must guard for this selector: those it tests for a
+/// value that are not in [`STATIC_ATTRIBUTES`], for an outside caller only.
+fn guarded_attributes(selector: &str) -> Result<Vec<String>, String> {
     let chars = selector.chars().count();
     if chars > MAX_SELECTOR_CHARS {
         return Err(format!(
             "the selector is too long ({chars} characters, at most {MAX_SELECTOR_CHARS})"
         ));
     }
-    if is_external() {
-        refuse_for_outside(selector)?;
+    if !is_external() {
+        return Ok(Vec::new());
     }
-    Ok(())
+    let mut tested = refuse_for_outside(selector)?;
+    tested.retain(|name| !STATIC_ATTRIBUTES.contains(&name.as_str()));
+    tested.sort_unstable();
+    tested.dedup();
+    Ok(tested)
 }
+
+/// The page script's argument for a selector: the selector and the attributes to
+/// guard. The page refuses the selector when a password, one-time code or card
+/// field, or one of its ancestors or descendants, has one of those attributes with
+/// a value. That answer depends only on which attributes are there, never on the
+/// value guessed, so a page that mirrors typed text into an attribute (`value`,
+/// `data-value`, `aria-valuetext`) answers no guesses about it.
+pub(crate) fn target(selector: &str) -> Result<Value, String> {
+    let attributes = guarded_attributes(selector)?;
+    let mut target = json!({ "selector": selector });
+    if !attributes.is_empty() {
+        target["guardAttrs"] = json!(attributes);
+    }
+    Ok(target)
+}
+
+/// Attributes a page sets itself and never from what a person types, so a test of
+/// their value says nothing about a secret field.
+const STATIC_ATTRIBUTES: &[&str] = &[
+    "accept",
+    "action",
+    "alt",
+    "aria-describedby",
+    "aria-label",
+    "aria-labelledby",
+    "autocomplete",
+    "class",
+    "data-testid",
+    "dir",
+    "for",
+    "form",
+    "href",
+    "id",
+    "inputmode",
+    "lang",
+    "maxlength",
+    "method",
+    "minlength",
+    "name",
+    "placeholder",
+    "rel",
+    "role",
+    "src",
+    "tabindex",
+    "target",
+    "title",
+    "type",
+];
 
 const CSS_VALUE_REFUSAL: &str = "Refused: a css selector from outside Rever may test the value attribute only for an exact value, such as [value=\"pro\"]. Or use text=, role= or a ref.";
 const XPATH_VALUE_REFUSAL: &str = "Refused: an xpath from outside Rever may not test the value attribute. Use css such as [value=\"pro\"], text=, role= or a ref.";
@@ -78,16 +137,17 @@ pub(crate) async fn within_time<T>(
 /// comma list or `:is()` cannot pack many guesses into one call. CSS escapes and comments are
 /// undone before the check, so they cannot hide the attribute name.
 /// text=, role= and refs never read attributes and pass untouched.
-fn refuse_for_outside(selector: &str) -> Result<(), String> {
+/// Answers the attributes the selector tests for a value.
+fn refuse_for_outside(selector: &str) -> Result<Vec<String>, String> {
     let trimmed = selector.trim_matches(js_space);
     for safe in ["text=", "role="] {
         if trimmed.starts_with(safe) {
-            return Ok(());
+            return Ok(Vec::new());
         }
     }
     let bare = trimmed.strip_prefix('@').unwrap_or(trimmed);
     if bare.len() > 1 && bare.starts_with('r') && bare[1..].bytes().all(|b| b.is_ascii_digit()) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // The page script reads prefixes case-sensitively, as here: anything that is
     // not text=, role=, a ref or xpath= runs as CSS.
@@ -186,8 +246,10 @@ fn css_syntax(css: &str) -> String {
     out.to_lowercase()
 }
 
-fn check_css(css: &str) -> Result<(), String> {
+/// Answers the attributes the selector tests for a value.
+fn check_css(css: &str) -> Result<Vec<String>, String> {
     let syntax = css_syntax(css);
+    let mut tested = Vec::new();
     let chars: Vec<char> = syntax.chars().collect();
     let space = |c: char| c.is_whitespace();
     let name_char = |c: char| !space(c) && !"[]=~|^$*!\"".contains(c);
@@ -222,6 +284,14 @@ fn check_css(css: &str) -> Result<(), String> {
             name = read(&mut i);
         }
         at = i;
+        let mut after = i;
+        while after < chars.len() && space(chars[after]) {
+            after += 1;
+        }
+        // `[name]` alone tests only that the attribute is there.
+        if chars.get(after).is_some_and(|&c| c != ']') && !name.is_empty() {
+            tested.push(name.clone());
+        }
         if name != "value" {
             continue;
         }
@@ -252,10 +322,11 @@ fn check_css(css: &str) -> Result<(), String> {
     if tight.matches(":has(").count() > 1 {
         return Err(CSS_COST_REFUSAL.to_owned());
     }
-    Ok(())
+    Ok(tested)
 }
 
-fn check_xpath(xpath: &str) -> Result<(), String> {
+/// Answers the attributes the xpath names.
+fn check_xpath(xpath: &str) -> Result<Vec<String>, String> {
     let lower = xpath.to_lowercase();
     // Outside string literals, with the spaces XPath allows between tokens removed.
     let mut code = String::new();
@@ -285,13 +356,19 @@ fn check_xpath(xpath: &str) -> Result<(), String> {
     if code.contains("attribute::") || code.contains("@*") || code.contains("@node(") {
         return Err(XPATH_VALUE_REFUSAL.to_owned());
     }
+    let mut tested = Vec::new();
     for (at, _) in code.match_indices('@') {
         let name: String = code[at + 1..]
             .chars()
             .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
             .collect();
-        if name.rsplit(':').next() == Some("value") {
+        let local = name.rsplit(':').next().unwrap_or_default().to_owned();
+        if local == "value" {
             return Err(XPATH_VALUE_REFUSAL.to_owned());
+        }
+        // shortcut: every attribute an xpath names counts as tested, `[@data-x]` too.
+        if !local.is_empty() {
+            tested.push(local);
         }
     }
     // Axes inside a predicate run once per node it tests; siblings nest to s^n.
@@ -314,7 +391,7 @@ fn check_xpath(xpath: &str) -> Result<(), String> {
     {
         return Err(XPATH_COST_REFUSAL.to_owned());
     }
-    Ok(())
+    Ok(tested)
 }
 
 /// Whether `word` appears inside `[ ]` of the literal-free `code`.
@@ -339,15 +416,49 @@ mod tests {
 
     use super::*;
 
-    fn outside(selector: &str) -> Result<(), String> {
-        let call = as_external(async { check(selector) });
-        // The check is synchronous inside: one poll finishes it.
+    /// Run `f` as an outside caller. The check is synchronous inside: one poll
+    /// finishes it.
+    fn as_outside<T>(f: impl FnOnce() -> T) -> T {
+        let call = as_external(async { f() });
         let waker = std::task::Waker::noop();
         let mut context = std::task::Context::from_waker(waker);
         match std::pin::pin!(call).poll(&mut context) {
             std::task::Poll::Ready(result) => result,
             std::task::Poll::Pending => unreachable!(),
         }
+    }
+
+    fn outside(selector: &str) -> Result<(), String> {
+        as_outside(|| check(selector))
+    }
+
+    #[test]
+    fn outside_targets_name_the_attributes_the_page_must_guard() {
+        let guarded =
+            |selector: &str| as_outside(|| target(selector)).unwrap()["guardAttrs"].clone();
+        assert_eq!(guarded("input[data-value=\"123\"]"), json!(["data-value"]));
+        assert_eq!(guarded("[value=pro]"), json!(["value"]));
+        assert_eq!(
+            guarded("div[aria-valuetext^=a] , [Data-Initial-Value=x]"),
+            json!(["aria-valuetext", "data-initial-value"])
+        );
+        assert_eq!(guarded("xpath=//div[@data-v='1']"), json!(["data-v"]));
+        // Attributes a person never types into, and a bare presence test, need no guard.
+        for selector in [
+            "input[type=email][name=q]",
+            "a[href*=\"login\"]",
+            "[data-value]",
+            "#q",
+            "text=save",
+            "r12",
+        ] {
+            assert_eq!(guarded(selector), Value::Null, "{selector}");
+        }
+        // The app's own agent is not guarded.
+        assert_eq!(
+            target("[data-value=\"1\"]").unwrap(),
+            json!({ "selector": "[data-value=\"1\"]" })
+        );
     }
 
     #[test]

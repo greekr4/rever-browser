@@ -926,6 +926,67 @@ function (command, arg) {
     return top
   }
 
+  // For an outside caller's selector that tests the value of one of `names`: refuse
+  // when a password, one-time code or card field, an element around it or one inside
+  // it, has one of those attributes with a value. The answer depends only on which
+  // attributes are there, never on the value the selector guesses, so a page that
+  // mirrors typed text into an attribute answers no guesses about it.
+  const guardRefusal = (names) => {
+    if (!Array.isArray(names) || names.length === 0) return null
+    const secrets = []
+    let visited = 0
+    // Every element, hidden ones and open shadow roots included.
+    const visit = (el) => {
+      if (++visited > MAX_VISITED) throw TOO_BIG
+      if (secretKind(el)) secrets.push(el)
+      if (el.shadowRoot) kidsOf(el.shadowRoot)
+      kidsOf(el)
+    }
+    const kidsOf = (node) => {
+      const kids = node.childNodes || []
+      for (let i = 0; i < kids.length; i++) if (kids[i].nodeType === 1) visit(kids[i])
+    }
+    const carried = (el) => {
+      for (const name of names) {
+        const v = el.getAttribute ? el.getAttribute(String(name)) : null
+        if (v != null && v !== '') return String(name)
+      }
+      return null
+    }
+    const inside = (el) => {
+      const kids = el.childNodes || []
+      for (let i = 0; i < kids.length; i++) {
+        const kid = kids[i]
+        if (kid.nodeType !== 1) continue
+        if (++visited > MAX_VISITED) throw TOO_BIG
+        const hit = carried(kid) || inside(kid)
+        if (hit) return hit
+      }
+      return null
+    }
+    try {
+      if (document.documentElement) visit(document.documentElement)
+      for (const field of secrets) {
+        let hit = inside(field)
+        for (let p = field, i = 0; !hit && p && i < 64; p = parentOf(p), i++) hit = carried(p)
+        if (hit) {
+          return 'Refused: on this page a selector from outside Rever may not test the ' + cut(hit, 40) +
+            ' attribute, because a password, one-time code or card field carries it. Use text=, role= or a ref.'
+        }
+      }
+    } catch (e) {
+      if (e === TOO_BIG) return 'the page is too big to check this selector (over 20,000 elements). Use a ref from browser_snapshot.'
+      throw e
+    }
+    return null
+  }
+
+  // The one element the selector of `a` names, after the guard above.
+  const pickSelector = (a) => {
+    const refusal = guardRefusal(a.guardAttrs)
+    return refusal ? { error: refusal } : resolveSelector(String(a.selector))
+  }
+
   // The one element a selector names, or an error that says why there is not exactly one.
   function resolveSelector(selector) {
     if (selector.length > MAX_SELECTOR) {
@@ -954,8 +1015,9 @@ function (command, arg) {
         matches = byText(textTest(body))
         if (unquote(body.trim()) !== null) near = () => byText(textTest(unquote(body.trim())))
       } else if (kind === 'role') {
-        // Linear: no two adjacent parts can take the same characters.
-        const m = /^([A-Za-z]+)\s*(?:\[\s*name\s*=([^\]]*)\])?\s*$/.exec(body)
+        // Linear: no two adjacent parts can take the same characters. A quoted name
+        // may hold a ].
+        const m = /^([A-Za-z]+)\s*(?:\[\s*name\s*=(\s*"(?:[^"\\]|\\.)*"\s*|\s*'(?:[^'\\]|\\.)*'\s*|[^\]]*)\])?\s*$/.exec(body)
         if (!m) return { error: 'role selector not understood: ' + said + '. Write role=button or role=button[name="Save"]' }
         const name = m[2] === undefined ? undefined : m[2].trim()
         matches = byRole(m[1], name === undefined ? null : textTest(name))
@@ -1172,7 +1234,7 @@ function (command, arg) {
     if (a.action === 'focusSecret') {
       // With a selector: focus that element first, in this same call.
       if (a.selector != null) {
-        const found = resolveSelector(String(a.selector))
+        const found = pickSelector(a)
         if (found.error) return { error: found.error }
         if (found.el.focus) found.el.focus()
       }
@@ -1183,7 +1245,7 @@ function (command, arg) {
     }
     let el
     if (a.selector != null) {
-      const found = resolveSelector(String(a.selector))
+      const found = pickSelector(a)
       if (found.error) return { error: found.error }
       el = found.el
     } else {
@@ -1202,9 +1264,10 @@ function (command, arg) {
         const off = frameOffset(el)
         if (a.selector != null) {
           // A selector names an element, not a place: a click at a covered centre
-          // would land on the cover.
+          // would land on the cover. Typing focuses the field itself afterwards, so
+          // there only another layer counts (a dialog), not a placeholder in the field.
           const cover = coverOf(el, r)
-          if (cover) {
+          if (cover && (a.cover !== 'layer' || isOtherLayer(cover, el))) {
             const line = candidateLine(cover, refsByElement())
             const what = line.indexOf('no ref ') === 0 ? line.slice(7) : line
             return { error: 'the element is covered by ' + what + ' at its centre. Close that first or pick another element.' }

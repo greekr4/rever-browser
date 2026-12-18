@@ -15,7 +15,7 @@ use std::time::Duration;
 use rever_core::traffic::ListFilter;
 use rever_snapshot::snapshot::{
     RefAction, RefEntry, RefPoint, SecretField, Snapshotter, focus_secret, focus_selector,
-    focus_selector_secret, point_for_selector,
+    focus_selector_secret, point_for_selector, point_to_type_into,
 };
 use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{Browser, ToolContext};
@@ -88,6 +88,7 @@ fn described(entry: &RefEntry) -> String {
 /// Click a ref of a background tab from script. `Browser::input` reaches only
 /// the active tab. Returns what was clicked.
 pub(crate) async fn click_ref_in(ctx: &ToolContext, tab: &Tab, r: &str) -> Result<String, String> {
+    let _held = human(ctx).hold(Some(tab.index)).await?;
     let snapshotter = snapshotter_for(ctx, Some(tab.index));
     let entry = entry_of(&snapshotter, r)?;
     mark(ctx, tab, &snapshotter, r, MarkKind::Click, &entry).await;
@@ -106,6 +107,7 @@ pub(crate) async fn type_ref_in(
     text: &str,
     submit: bool,
 ) -> Result<String, String> {
+    let _held = human(ctx).hold(Some(tab.index)).await?;
     let snapshotter = snapshotter_for(ctx, Some(tab.index));
     let entry = entry_of(&snapshotter, r)?;
     mark(ctx, tab, &snapshotter, r, MarkKind::Type, &entry).await;
@@ -224,6 +226,7 @@ async fn click_at(
 }
 
 pub(crate) async fn click_ref(ctx: &ToolContext, r: &str) -> Result<(), String> {
+    let _held = human(ctx).hold(None).await?;
     let label = named("AI click", &entry(ctx, r)?, 32);
     let point = snapshotter(ctx)
         .point_for_ref(ctx.browser.as_ref(), r)
@@ -237,6 +240,7 @@ pub(crate) async fn click_ref_with(
     r: &str,
     mouse: Mouse<'_>,
 ) -> Result<(), String> {
+    let _held = human(ctx).hold(None).await?;
     let entry = entry(ctx, r)?;
     let kind = if mouse.click_count == Some(2.0) {
         "double-click".to_owned()
@@ -253,6 +257,7 @@ pub(crate) async fn click_ref_with(
 /// Same sequence as a click WITHOUT the press/release — the cursor just arrives
 /// and stays, so :hover styles / mouseover-driven menus stay open.
 pub(crate) async fn hover_ref(ctx: &ToolContext, r: &str) -> Result<(), String> {
+    let _held = human(ctx).hold(None).await?;
     let label = named("AI hover", &entry(ctx, r)?, 32);
     let point = snapshotter(ctx)
         .point_for_ref(ctx.browser.as_ref(), r)
@@ -267,6 +272,7 @@ pub(crate) async fn type_ref(
     text: &str,
     submit: bool,
 ) -> Result<(), String> {
+    let _held = human(ctx).hold(None).await?;
     let label = named("AI type →", &entry(ctx, r)?, 24);
     let snapshotter = snapshotter(ctx);
     let point = snapshotter.point_for_ref(ctx.browser.as_ref(), r).await?;
@@ -282,12 +288,14 @@ pub(crate) async fn type_ref(
 }
 
 pub(crate) async fn hover_selector(ctx: &ToolContext, selector: &str) -> Result<(), String> {
+    let _held = human(ctx).hold(None).await?;
     let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI hover \"{}\"", short(selector, 32));
     approach(ctx, point, SELECTOR_ELEMENT, &label, "hover").await
 }
 
 pub(crate) async fn click_selector(ctx: &ToolContext, selector: &str) -> Result<(), String> {
+    let _held = human(ctx).hold(None).await?;
     let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI click \"{}\"", short(selector, 32));
     click_at(ctx, point, SELECTOR_ELEMENT, &label, Mouse::default()).await
@@ -320,7 +328,8 @@ pub(crate) async fn type_selector(
     text: &str,
     submit: bool,
 ) -> Result<(), String> {
-    let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
+    let _held = human(ctx).hold(None).await?;
+    let point = point_to_type_into(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI type → \"{}\"", short(selector, 24));
     approach(ctx, point, SELECTOR_ELEMENT, &label, "type").await?;
     let human = human(ctx);
@@ -350,6 +359,7 @@ pub(crate) async fn draw_on_ref(
     from: Point,
     to: Point,
 ) -> Result<(), String> {
+    let _held = human(ctx).hold(None).await?;
     let bounds = snapshotter(ctx)
         .point_for_ref(ctx.browser.as_ref(), r)
         .await?;
@@ -421,6 +431,7 @@ pub(crate) async fn drag_ref(
     from_ref: &str,
     to_ref: &str,
 ) -> Result<&'static str, String> {
+    let _held = human(ctx).hold(None).await?;
     let snapshotter = snapshotter(ctx);
     let point = async |r: &str| -> Result<Point, String> {
         let point = snapshotter.point_for_ref(ctx.browser.as_ref(), r).await?;
@@ -867,6 +878,11 @@ mod tests {
         )
     }
 
+    /// The point a typing gesture asks for: a cover inside the field is fine there.
+    fn type_point_call(selector: &str) -> String {
+        point_call(selector).replace(",\"action\"", ",\"cover\":\"layer\",\"action\"")
+    }
+
     /// The focus step: the page script finds the selector again.
     fn focus_call(selector: &str) -> String {
         point_call(selector).replace("\"point\"", "\"focus\"")
@@ -908,7 +924,7 @@ mod tests {
             assert_eq!(
                 browser.calls(),
                 [
-                    point_call(selector),
+                    type_point_call(selector),
                     point_call(selector).replace("\"point\",\"value\":null", "\"focusSecret\""),
                     FOCUS_SECRET.to_owned()
                 ],
@@ -1021,6 +1037,54 @@ mod tests {
                 .iter()
                 .any(|input| matches!(input, Input::Key { .. }))
         );
+    }
+
+    /// Two calls at once in one tab: the second waits for the first to end, so its
+    /// check and keys never fall between the first one's check and keys.
+    #[tokio::test(start_paused = true)]
+    async fn gestures_in_one_tab_take_turns() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        snapshot(&browser, &ctx).await;
+        let (first, second) = tokio::join!(
+            type_ref(&ctx, "r1", "aaaa", false),
+            type_ref(&ctx, "r1", "bbbb", false)
+        );
+        first.unwrap();
+        second.unwrap();
+        let typed: String = browser
+            .inputs()
+            .iter()
+            .filter_map(|input| match input {
+                Input::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typed, "aaaabbbb");
+    }
+
+    /// A call that waits longer than a few seconds gives up and says why. Another
+    /// tab does not wait at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_gesture_waits_a_few_seconds_then_fails() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        snapshot(&browser, &ctx).await;
+        let long = "a".repeat(400);
+        let human = human(&ctx);
+        let (typed, waited, other_tab) = tokio::join!(
+            type_ref(&ctx, "r1", &long, false),
+            async {
+                // Let the typing take the lock first.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                human.hold(None).await.map(|_| ())
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                human.hold(Some(3)).await.map(|_| ())
+            }
+        );
+        typed.unwrap();
+        assert_eq!(waited, Err(crate::human_input::GESTURE_BUSY.to_owned()));
+        assert_eq!(other_tab, Ok(()));
     }
 
     #[tokio::test(start_paused = true)]
