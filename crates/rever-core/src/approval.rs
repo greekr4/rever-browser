@@ -6,6 +6,12 @@
 /// the widest label the pill puts before it, so a longer site is never asked about.
 pub const SITE_LIMIT: usize = 58;
 
+/// The longest origin the clear-site pill names. Its English storage line adds 27
+/// characters to the origin. For up to 9,999 shared cookies the shared line adds 37
+/// to a parent domain at least 9 characters shorter than the origin. So every line
+/// of both languages shows the origin and the host whole.
+pub const ORIGIN_LIMIT: usize = 36;
+
 /// What a tool asks the user to allow, with the facts the user decides on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApprovalDetail {

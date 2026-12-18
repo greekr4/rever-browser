@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use rever_core::approval::ORIGIN_LIMIT;
 use rever_tools_api::caller::is_external;
 use rever_tools_api::handoff::{Approval, ApprovalDetail, ControlState};
 use rever_tools_api::tool::{Cookie, OriginStorage, TabInfo, ToolContext, ToolDef};
@@ -286,6 +287,12 @@ async fn run(ctx: &ToolContext, args: &Args) -> Result<String, String> {
     };
 
     let external = is_external();
+    // The pill would cut a longer origin, and the owner must see the whole name.
+    if external && origin.chars().count() > ORIGIN_LIMIT {
+        return Err(format!(
+            "{origin} is too long to show to the owner whole. Nothing was asked or cleared. Ask the owner to clear it in Rever."
+        ));
+    }
     let holds = ctx.state::<Holds>();
     let site = hold_key(&host);
     // Only outside callers are held: the owner's own clears in the app never are.
@@ -824,6 +831,34 @@ mod tests {
         assert!(error.contains("No visible tab"), "{error}");
         assert!(jar.asked.lock().unwrap().is_empty());
         assert_eq!(jar.storage("https://example.com"), (true, true));
+    }
+
+    #[tokio::test]
+    async fn an_origin_too_long_to_show_whole_is_refused_before_asking() {
+        let jar = Jar {
+            tabs: vec![agent_tab(1, "https://other.test/", true)],
+            approvals: Mutex::new(VecDeque::from([Approval::Denied])),
+            ..Jar::site()
+        };
+        let (jar, ctx) = context(jar);
+        let fits = format!("https://{}.test", "a".repeat(ORIGIN_LIMIT - 13));
+        let long = format!("https://{}.test", "a".repeat(ORIGIN_LIMIT - 12));
+        assert_eq!(fits.len(), ORIGIN_LIMIT);
+        let error = as_external(call(&ClearSiteData, &ctx, all_types(&long)))
+            .await
+            .unwrap_err();
+        assert!(error.contains("too long to show"), "{error}");
+        assert!(jar.asked.lock().unwrap().is_empty());
+        as_external(call(&ClearSiteData, &ctx, all_types(&fits)))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            jar.asked.lock().unwrap().len(),
+            1,
+            "an origin that fits is asked"
+        );
+        // The owner's own clear in the app is never asked, so it has no limit.
+        call(&ClearSiteData, &ctx, all_types(&long)).await.unwrap();
     }
 
     #[tokio::test]

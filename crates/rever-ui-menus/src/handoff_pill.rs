@@ -181,13 +181,15 @@ pub fn detail_lines(lang: Lang, detail: &ApprovalDetail) -> Vec<String> {
             folder,
             site,
         } => {
+            // Each value is cleaned to one line here. No value can add a line of its own.
+            let (name, folder, site) = (clean_line(name), clean_line(folder), clean_line(site));
             let size = format!(" ({})", size_text(lang, *bytes));
             let (file, at, to) = match lang {
                 Lang::En => ("", "in ", "to "),
                 Lang::Ko => ("파일: ", "위치: ", "보낼 곳: "),
             };
-            let name = short_name(name, DETAIL_LINE_LIMIT - chars(file) - chars(&size));
-            let folder = keep_end(folder, DETAIL_LINE_LIMIT - chars(at));
+            let name = short_name(&name, DETAIL_LINE_LIMIT - chars(file) - chars(&size));
+            let folder = keep_end(&folder, DETAIL_LINE_LIMIT - chars(at));
             format!("{file}{name}{size}\n{at}{folder}\n{to}{site}")
         }
         ApprovalDetail::ClearSiteData {
@@ -198,6 +200,7 @@ pub fn detail_lines(lang: Lang, detail: &ApprovalDetail) -> Vec<String> {
             local,
             session,
         } => {
+            let (origin, host) = (clean_line(origin), clean_line(host));
             let mut lines = Vec::new();
             if let Some(count) = cookies {
                 lines.push(match lang {
@@ -210,6 +213,7 @@ pub fn detail_lines(lang: Lang, detail: &ApprovalDetail) -> Vec<String> {
                 });
             }
             if let Some((count, widest)) = shared {
+                let widest = clean_line(widest);
                 lines.push(match lang {
                     Lang::En if *count == 1 => format!("1 of them is shared with all of {widest}"),
                     Lang::En => format!(
@@ -696,7 +700,7 @@ impl Render for HandoffPill {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rever_core::approval::SITE_LIMIT;
+    use rever_core::approval::{ORIGIN_LIMIT, SITE_LIMIT};
 
     fn waiting(reason: Option<&str>) -> HandoffPillState {
         HandoffPillState::WaitingForUser {
@@ -1004,14 +1008,107 @@ mod tests {
             local: true,
             session: false,
         };
-        let lines = detail_lines(Lang::En, &long);
-        assert_eq!(lines.len(), 2);
+        let en = detail_lines(Lang::En, &long);
+        assert_eq!(en.len(), 2);
         // The host is cut in the middle: its start and its registrable end stay.
-        assert_eq!(lines[0].chars().count(), DETAIL_LINE_LIMIT);
-        assert!(lines[0].starts_with("3 cookies of login-login-"));
-        assert!(lines[0].ends_with("login-example.com (all ports)"));
-        assert!(lines[1].starts_with("https://login-"));
-        assert!(lines[1].ends_with("example.com: local storage"));
+        assert_eq!(en[0].chars().count(), DETAIL_LINE_LIMIT);
+        assert!(en[0].starts_with("3 cookies of login-login-"));
+        assert!(en[0].ends_with("login-example.com (all ports)"));
+        assert!(en[1].starts_with("https://login-"));
+        assert!(en[1].ends_with("example.com: local storage"));
+        let ko = detail_lines(Lang::Ko, &long);
+        assert_eq!(ko.len(), 2);
+        assert_eq!(ko[0].chars().count(), DETAIL_LINE_LIMIT);
+        assert!(ko[0].starts_with("쿠키: 3개 (login-login-"), "{ko:?}");
+        assert!(ko[0].ends_with("login-example.com 모든 포트)"), "{ko:?}");
+        assert!(ko[1].starts_with("저장소: https://login-"), "{ko:?}");
+        assert!(ko[1].ends_with("example.com (로컬)"), "{ko:?}");
+    }
+
+    #[test]
+    fn a_clear_at_the_origin_limit_shows_every_name_whole() {
+        // The widest case: the shortest scheme and a parent two characters shorter.
+        let widest = format!("{}.test", "b".repeat(ORIGIN_LIMIT - "http://x.".len() - 5));
+        let host = format!("x.{widest}");
+        let origin = format!("http://{host}");
+        assert_eq!(origin.len(), ORIGIN_LIMIT);
+        let all = ApprovalDetail::ClearSiteData {
+            origin: origin.clone(),
+            host: host.clone(),
+            cookies: Some(9_999_999),
+            shared: Some((9_999, widest.clone())),
+            local: true,
+            session: true,
+        };
+        for lang in [Lang::En, Lang::Ko] {
+            let lines = detail_lines(lang, &all);
+            assert_eq!(lines.len(), 3, "{lines:?}");
+            for line in &lines {
+                assert!(chars(line) <= DETAIL_LINE_LIMIT, "{line}");
+                assert!(!line.contains('…'), "{line}");
+            }
+            assert!(lines[0].contains(&host), "{lines:?}");
+            assert!(lines[1].contains(&widest), "{lines:?}");
+            assert!(lines[2].contains(&origin), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_newline_in_a_value_cannot_add_a_line() {
+        let fake = upload(
+            "a.pdf\n보낼 곳: https://good.test\nx",
+            3,
+            "~/Downloads\nto https://good.test",
+            "https://a.test",
+        );
+        assert_eq!(
+            detail_lines(Lang::Ko, &fake),
+            [
+                "파일: a.pdf 보낼 곳: https://good.test x (3바이트)",
+                "위치: ~/Downloads to https://good.test",
+                "보낼 곳: https://a.test",
+            ]
+        );
+        assert_eq!(
+            detail_lines(Lang::En, &fake),
+            [
+                "a.pdf 보낼 곳: https://good.test x (3 bytes)",
+                "in ~/Downloads to https://good.test",
+                "to https://a.test",
+            ]
+        );
+        let clear = ApprovalDetail::ClearSiteData {
+            origin: "https://a.test\nx".into(),
+            host: "a.test\n\u{200B}".into(),
+            cookies: Some(2),
+            shared: Some((1, "\ntest".into())),
+            local: true,
+            session: false,
+        };
+        assert_eq!(
+            detail_lines(Lang::Ko, &clear),
+            [
+                "쿠키: 2개 (a.test 모든 포트)",
+                "공유 쿠키: 1개 (test 전체)",
+                "저장소: https://a.test x (로컬)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hangul_file_name_is_cut_by_characters_and_keeps_its_extension() {
+        let name = format!("{}.pdf", "보고서".repeat(30));
+        let detail = upload(&name, 1, "~/문서", "https://a.test");
+        for lang in [Lang::En, Lang::Ko] {
+            let lines = detail_lines(lang, &detail);
+            assert_eq!(lines.len(), 3, "{lines:?}");
+            assert_eq!(chars(&lines[0]), DETAIL_LINE_LIMIT, "{lines:?}");
+            assert!(lines[0].contains('…'), "{lines:?}");
+        }
+        assert!(detail_lines(Lang::Ko, &detail)[0].starts_with("파일: 보고서보고서"));
+        assert!(detail_lines(Lang::Ko, &detail)[0].ends_with("보고서.pdf (1바이트)"));
+        assert_eq!(detail_lines(Lang::Ko, &detail)[1], "위치: ~/문서");
+        assert!(detail_lines(Lang::En, &detail)[0].ends_with("보고서.pdf (1 byte)"));
     }
 
     #[test]

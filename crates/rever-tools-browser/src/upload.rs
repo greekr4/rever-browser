@@ -808,9 +808,11 @@ mod tests {
                 lines.iter().all(|line| !line.chars().any(is_hidden)),
                 "{lines:?}"
             );
-            assert!(
-                lines[0].ends_with("on.pdf (1 byte)") || lines[0].ends_with("on.pdf (1바이트)")
-            );
+            let size = match lang {
+                Lang::En => "on.pdf (1 byte)",
+                Lang::Ko => "on.pdf (1바이트)",
+            };
+            assert!(lines[0].ends_with(size), "{lines:?}");
             assert!(lines[1].ends_with("/and on and on"), "{lines:?}");
             assert!(lines[2].ends_with(" https://shop.test"), "{lines:?}");
         }
