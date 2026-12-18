@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rever_scope::scope::scope_off_warning;
 use rever_tool_profile::external_access::{APPROVAL_REQUIRED, external_may_call, refusal_message};
 use rever_tools_api::caller::as_external;
-use rever_tools_api::tool::{Browser, Tool, ToolContext, ToolDef, ToolRegistry};
+use rever_tools_api::tool::{Browser, Tool, ToolContext, ToolDef, ToolRegistry, one_line};
 use rever_tools_api::utils::{Content, ToolResult, err};
 use serde::Serialize;
 use serde_json::Value;
@@ -182,6 +182,40 @@ async fn with_dialog_notes(mut res: ToolResult, since: i64, browser: &dyn Browse
     res
 }
 
+/// Tell an outside agent about windows its actions opened. Each became a tab of the
+/// agent's, so the note gives the id to read it by or to close it with. The app hands
+/// each one out once, so a popup that opened after an earlier call ended is told now.
+// shortcut: calls carry no caller id, so the next outside call gets the note even when
+// another outside agent's action opened the window; add one if two agents share an app.
+async fn with_popup_notes(mut res: ToolResult, browser: &dyn Browser) -> ToolResult {
+    let Ok(popups) = browser.take_popups().await else {
+        return res;
+    };
+    let lines: Vec<String> = popups
+        .iter()
+        .map(|popup| {
+            if popup.closed {
+                return "[popup] a page opened a window, and it was closed at once: agents \
+                    already have the most tabs allowed open. Close a tab with browser_tabs close and repeat \
+                    the action to see it."
+                    .to_owned();
+            }
+            let url = if popup.url.is_empty() {
+                "a page that is still loading".to_owned()
+            } else {
+                one_line(&popup.url)
+            };
+            format!("[popup] tab t{} opened {url}", popup.number)
+        })
+        .collect();
+    if !lines.is_empty() {
+        res.content.push(Content::Text {
+            text: lines.join("\n"),
+        });
+    }
+    res
+}
+
 /// JavaScript's `Number.prototype.toString`: plain digits from 1e-6 up to 1e21,
 /// exponent form outside that.
 fn js_number(x: f64) -> String {
@@ -328,7 +362,9 @@ impl Shared {
                     with_page_notes(res, since, name, self.page.as_ref())
                 };
                 let res = if access == Access::ReadOnly {
-                    with_dialog_notes(res, since, self.context.browser.as_ref()).await
+                    let browser = self.context.browser.as_ref();
+                    let res = with_dialog_notes(res, since, browser).await;
+                    with_popup_notes(res, browser).await
                 } else {
                     res
                 };

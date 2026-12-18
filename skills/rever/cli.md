@@ -151,6 +151,22 @@ this tab". Wait for it to end, then try again. Outside Rever `browser_type`
 takes at most 200 characters and `browser_press_key` at most 50 presses. An
 action stops after 15 seconds. Use `browser_insert_text` for longer text.
 
+## Your tabs
+
+Each row of `browser_tabs --action list` shows an id like `t3` and who opened
+the tab (`agent` or `user`). Pass the id as `--tab t3` to any tool. It stays
+the same when another tab closes. An index does not. Tabs you open are
+`agent` tabs. A popup your action opens is one too, and the result says
+`[popup] tab t5 opened <url>`. A popup the user opens stays a `user` tab.
+Agents may keep 6 tabs open. Reuse one or close one with
+`browser_tabs --action close --tab t3`. Close and keep take ids only, never
+an index. You cannot close the user's tabs. Outside agents cannot open
+`javascript:` addresses.
+
+When your task is done, call `browser_tabs --action finish --keep t3`. Finish
+closes the tabs of every outside agent, not only yours. List in `--keep` the
+tabs the user should see and the tabs another agent still works in.
+
 ## Reverse an API only when asked
 
 ```sh
