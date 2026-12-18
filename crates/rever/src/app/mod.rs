@@ -879,22 +879,22 @@ fn saved_tab(tab: &Tab) -> bool {
     tab.kind == TabKind::Web && tab.space != SCAN_SPACE && tab.control.opened_by != TabOwner::Agent
 }
 
-/// The spaces of the tabs `session_json` saves, one per tab in the same order: the next
-/// start drops all spaces when the counts differ.
+/// The spaces of the tabs `session_json` saves, one per tab in the same order. A space
+/// none of them is in (one with only agent tabs) is left out: the next start drops all
+/// spaces when the counts differ or a space has no tab.
 fn spaces_json(tabs: &[Tab], spaces: &[Space], current: SpaceId) -> String {
-    let place = |space: SpaceId| {
-        spaces
-            .iter()
-            .position(|entry| entry.id == space)
-            .unwrap_or(0)
-    };
+    let saved: Vec<&Tab> = tabs
+        .iter()
+        .filter(|tab| !tab.url.is_empty() && saved_tab(tab))
+        .collect();
+    let kept: Vec<&Space> = spaces
+        .iter()
+        .filter(|space| saved.iter().any(|tab| tab.space == space.id))
+        .collect();
+    let place = |space: SpaceId| kept.iter().position(|entry| entry.id == space).unwrap_or(0);
     space_rules::serialize_spaces(&SavedSpaces {
-        names: spaces.iter().map(|space| space.name.clone()).collect(),
-        of: tabs
-            .iter()
-            .filter(|tab| !tab.url.is_empty() && saved_tab(tab))
-            .map(|tab| place(tab.space))
-            .collect(),
+        names: kept.iter().map(|space| space.name.clone()).collect(),
+        of: saved.iter().map(|tab| place(tab.space)).collect(),
         current: place(current),
     })
 }
@@ -6593,6 +6593,37 @@ mod tests {
         let restored = space_rules::parse_saved_spaces(Some(&saved), pages.len());
         assert_eq!(restored.names, ["space 1", "space 2"]);
         assert_eq!((restored.of, restored.current), (vec![0, 1], 1));
+    }
+
+    #[test]
+    fn a_space_with_only_agent_tabs_is_left_out_of_the_saved_spaces() {
+        let in_space = |id, url: &str, space, agent| {
+            let mut tab = web_tab(id, url);
+            tab.space = SpaceId(space);
+            if agent {
+                tab.control.opened_by = TabOwner::Agent;
+            }
+            tab
+        };
+        let tabs = vec![
+            in_space(1, "https://a.test/", 1, false),
+            in_space(2, "https://agent.test/", 2, true),
+            in_space(3, "https://b.test/", 3, false),
+        ];
+        let spaces = [1, 2, 3].map(|id| Space {
+            id: SpaceId(id),
+            name: format!("space {id}"),
+            shown: None,
+        });
+        let (pages, _) = start_pages(None, Some(&session_json(&tabs, 0)));
+        let saved = spaces_json(&tabs, &spaces, SpaceId(3));
+        let restored = space_rules::parse_saved_spaces(Some(&saved), pages.len());
+        assert_eq!(restored.names, ["space 1", "space 3"]);
+        assert_eq!((restored.of, restored.current), (vec![0, 1], 1));
+        // The space shown at quit was the agent-only one: the first space comes back.
+        let saved = spaces_json(&tabs, &spaces, SpaceId(2));
+        let restored = space_rules::parse_saved_spaces(Some(&saved), pages.len());
+        assert_eq!((restored.names.len(), restored.current), (2, 0));
     }
 
     #[test]

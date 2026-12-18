@@ -131,16 +131,18 @@ fn with_page_notes(
         let Some(answer) = dialog.answer.filter(|answer| answer.at >= since) else {
             continue;
         };
+        // Page text on one line: a message cannot start a line that reads as a note.
         lines.push(format!(
             "[page {}] \"{}\" → auto-answered {}",
             dialog.kind,
-            dialog.message,
+            one_line(&dialog.message),
             if answer.accept { "OK" } else { "Cancel" }
         ));
     }
     for filename in page.downloads_started_since(since) {
         lines.push(format!(
-            "[download started] \"{filename}\" → call wait_for_download for the saved file"
+            "[download started] \"{}\" → call wait_for_download for the saved file",
+            one_line(&filename)
         ));
     }
     if !lines.is_empty() {
@@ -164,12 +166,14 @@ async fn with_dialog_notes(mut res: ToolResult, since: i64, browser: &dyn Browse
             let answer = dialog
                 .answer
                 .filter(|answer| answer.by == "agent" && answer.at >= since)?;
+            // Page text on one line: a message cannot start a line that reads as a note.
+            let message = one_line(&dialog.message);
             Some(if answer.accept {
-                format!("[page {}] \"{}\" answered OK", dialog.kind, dialog.message)
+                format!("[page {}] \"{message}\" answered OK", dialog.kind)
             } else {
                 format!(
-                    "[page {}] \"{}\" was cancelled. Ask the user. If they agree, call browser_handle_dialog with accept true, then repeat the action.",
-                    dialog.kind, dialog.message
+                    "[page {}] \"{message}\" was cancelled. Ask the user. If they agree, call browser_handle_dialog with accept true, then repeat the action.",
+                    dialog.kind
                 )
             })
         })
