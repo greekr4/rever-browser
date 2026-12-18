@@ -117,12 +117,14 @@ it; wait for it the same way.
 
 When the user wants one site signed out or reset, call
 `clear_site_data --origin https://example.com --types cookies --types localStorage`
-(`sessionStorage` too if needed). It clears one exact origin and nothing else.
-Outside Rever the owner is asked on the pill of your tab every time, and
-nothing is cleared unless they press Allow. Cookies cleared are the ones pages of that origin receive: the
-host's own and the parent domain cookies it reads (`.example.com` for
-`www.example.com`). Other sub-domains keep their own cookies but lose a shared
-parent domain cookie too. The reply gives counts only. Open tabs keep their page
+(`sessionStorage` too if needed). Storage is cleared for exactly that origin.
+Cookies are cleared for that host on every port, with the parent domain
+cookies it reads (`.example.com` for `www.example.com`). Other sub-domains keep
+their own cookies but lose a shared parent domain cookie too. Cookies scoped to
+a deeper path may remain. Outside Rever the owner is asked on the pill of the
+tab they are looking at, every time. Nothing is cleared unless they press
+Allow. After a Deny the same origin is refused for 5 minutes without asking.
+The reply gives counts only. Open tabs keep their page
 state, so reload them yourself to see the signed-out state. A sign-in wall alone
 is no reason to clear: hand the tab to the user instead. The whole profile
 cannot be cleared, and `cookie_delete` and the storage clear tools stay closed.
