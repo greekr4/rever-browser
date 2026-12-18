@@ -732,10 +732,7 @@ mod tests {
     fn an_external_agent_may_call_it() {
         use rever_tool_profile::external_access::{READ_TOOLS, external_may_call};
         assert!(READ_TOOLS.contains(&"import_browser_cookies"));
-        assert!(external_may_call(
-            "import_browser_cookies",
-            &json!({ "domains": ["naver.com"] })
-        ));
+        assert!(external_may_call("import_browser_cookies"));
     }
 
     #[tokio::test]
