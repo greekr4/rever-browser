@@ -24,7 +24,9 @@ use tokio::time::Instant;
 
 use crate::action_marks::{ActionMark, ActionMarks, MarkKind};
 use crate::cdp_eval::fire;
-use crate::human_input::{HumanInput, Mouse, Point, TabHold, active_index, outside_typing_limit};
+use crate::human_input::{
+    HumanInput, Mouse, Point, TabHold, TabKey, outside_typing_limit, selected_tab,
+};
 use crate::{Tab, js_str, lock, now_ms, sleep_ms, utf16_len, utf16_prefix};
 
 pub(crate) fn snapshotter(ctx: &ToolContext) -> Arc<Snapshotter> {
@@ -55,26 +57,35 @@ const APP_CALL: Duration = Duration::from_secs(120);
 
 /// Run a call that takes the gesture locks within a time limit. A page that never
 /// answers would keep them, and the input lock is shared by every tab. When the
-/// limit cuts the call, its locks drop and a button it held down is let go.
+/// limit cuts the call, a button it held down is let go while it still holds its
+/// locks, then the locks drop.
 pub(crate) async fn bounded<T>(
     ctx: &ToolContext,
     call: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let limit = if is_external() {
         OUTSIDE_CALL
     } else {
         APP_CALL
     };
-    match tokio::time::timeout(limit, call).await {
+    let human = human(ctx);
+    let mut call = std::pin::pin!(crate::human_input::CALL.scope(id, call));
+    let result = match tokio::time::timeout(limit, &mut call).await {
         Ok(result) => result,
         Err(_) => {
-            human(ctx).let_go(&ctx.browser).await;
+            // `call`, and the locks it holds, drop only after the release went out.
+            human.let_go(&ctx.browser, Some(id)).await;
             Err(format!(
-                "Stopped: the action took longer than {} seconds, so the page may not answer. Take a snapshot, then try again.",
+                "Stopped after {} seconds: the page may not answer. The action may already have happened, so take a snapshot before you try again.",
                 limit.as_secs()
             ))
         }
-    }
+    };
+    // Every exit: a release this call left behind is not for a later call to send.
+    human.forget(Some(id));
+    result
 }
 
 /// Resolve the tab a gesture acts in and take its locks ([`HumanInput::hold_tab`]).
@@ -90,9 +101,9 @@ pub(crate) const TAB_CHANGED: &str =
 /// selected tab must still be the one the gesture resolved at its start.
 pub(crate) async fn still_selected(
     browser: &dyn Browser,
-    tab: Option<usize>,
+    tab: Option<TabKey>,
 ) -> Result<(), String> {
-    if !is_external() || tab.is_none() || active_index(browser).await == tab {
+    if !is_external() || tab.is_none() || selected_tab(browser).await == tab {
         return Ok(());
     }
     Err(TAB_CHANGED.to_owned())
@@ -335,10 +346,8 @@ pub(crate) async fn type_ref(
         .await?;
     // Focus the target element. Required so the key events land in it.
     snapshotter.focus_ref(ctx.browser.as_ref(), r).await?;
-    refuse_secret_focus_in(ctx.browser.as_ref(), held.index).await?;
-    human
-        .type_text(&ctx.browser, text, submit, held.index)
-        .await
+    refuse_secret_focus_in(ctx.browser.as_ref(), held.key).await?;
+    human.type_text(&ctx.browser, text, submit, held.key).await
 }
 
 pub(crate) async fn hover_selector(ctx: &ToolContext, selector: &str) -> Result<(), String> {
@@ -367,7 +376,7 @@ pub(crate) async fn refuse_secret_focus(browser: &dyn Browser) -> Result<(), Str
 /// selected tab is no longer that one.
 pub(crate) async fn refuse_secret_focus_in(
     browser: &dyn Browser,
-    tab: Option<usize>,
+    tab: Option<TabKey>,
 ) -> Result<(), String> {
     if !is_external() {
         return Ok(());
@@ -406,14 +415,12 @@ pub(crate) async fn type_selector(
     // focus and secret check go in one call.
     let browser = ctx.browser.as_ref();
     if is_external() {
-        still_selected(browser, held.index).await?;
+        still_selected(browser, held.key).await?;
         secret_verdict(focus_selector_secret(browser, selector).await)?;
     } else {
         focus_selector(browser, selector).await?;
     }
-    human
-        .type_text(&ctx.browser, text, submit, held.index)
-        .await
+    human.type_text(&ctx.browser, text, submit, held.key).await
 }
 
 /// Press, move and release inside one element — a canvas stroke, a signature
@@ -1150,8 +1157,11 @@ mod tests {
             outside.err(),
             Some(crate::human_input::GESTURE_BUSY.to_owned())
         );
-        assert_eq!(app.map(|held| held.index).ok(), Some(Some(0)));
-        assert_eq!(other_tab.map(|held| held.index).ok(), Some(Some(1)));
+        assert_eq!(app.map(|held| held.key).ok(), Some(Some(TabKey::Number(1))));
+        assert_eq!(
+            other_tab.map(|held| held.key).ok(),
+            Some(Some(TabKey::Number(2)))
+        );
     }
 
     /// An outside agent cannot hold the lock long: long text and many presses are
@@ -1193,7 +1203,7 @@ mod tests {
         };
         let start = tokio::time::Instant::now();
         let app = bounded(&ctx, stuck()).await.unwrap_err();
-        assert!(app.contains("longer than 120 seconds"), "{app}");
+        assert!(app.starts_with("Stopped after 120 seconds"), "{app}");
         assert!(start.elapsed() >= Duration::from_secs(120));
         assert_eq!(
             browser.inputs().last(),
@@ -1201,15 +1211,42 @@ mod tests {
         );
         assert!(hold_tab(&ctx, None).await.is_ok());
         let outside = as_external(bounded(&ctx, stuck())).await.unwrap_err();
-        assert!(outside.contains("longer than 30 seconds"), "{outside}");
+        assert!(outside.starts_with("Stopped after 30 seconds"), "{outside}");
     }
 
+    /// Tabs t1 and t2, one of them selected.
     fn two_tabs(browser: &FakeBrowser, active: usize) {
-        let tab = |on: bool| rever_tools_api::tool::TabInfo {
-            active: on,
-            ..Default::default()
-        };
-        *browser.tabs.lock().unwrap() = vec![tab(active == 0), tab(active == 1)];
+        set_tabs(browser, &[1, 2], active);
+    }
+
+    fn set_tabs(browser: &FakeBrowser, numbers: &[u32], active: usize) {
+        *browser.tabs.lock().unwrap() = numbers
+            .iter()
+            .enumerate()
+            .map(|(index, &number)| rever_tools_api::tool::TabInfo {
+                active: index == active,
+                number,
+                ..Default::default()
+            })
+            .collect();
+    }
+
+    /// A tab's lock follows its stable number, not its place in the list: once the
+    /// tab before it closes, the same tab at a new index still waits on its lock.
+    #[tokio::test(start_paused = true)]
+    async fn a_tab_lock_follows_the_tab_number() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        set_tabs(&browser, &[4, 9, 7], 0);
+        let held = hold_tab(&ctx, Some(2)).await.unwrap();
+        assert_eq!(held.key, Some(TabKey::Number(7)));
+        // t9 closes: t7 moves to index 1 and t4 stays selected.
+        set_tabs(&browser, &[4, 7], 0);
+        assert_eq!(
+            hold_tab(&ctx, Some(1)).await.err(),
+            Some(crate::human_input::GESTURE_BUSY.to_owned())
+        );
+        drop(held);
+        assert!(hold_tab(&ctx, Some(1)).await.is_ok());
     }
 
     /// A call with no tab and a call that names the selected tab by index wait on one
@@ -1219,14 +1256,14 @@ mod tests {
         let (browser, ctx) = context(FakeBrowser::new());
         two_tabs(&browser, 1);
         let first = hold_tab(&ctx, None).await.unwrap();
-        assert_eq!(first.index, Some(1));
+        assert_eq!(first.key, Some(TabKey::Number(2)));
         assert_eq!(
             hold_tab(&ctx, Some(1)).await.err(),
             Some(crate::human_input::GESTURE_BUSY.to_owned())
         );
         assert_eq!(
-            hold_tab(&ctx, Some(0)).await.map(|held| held.index).ok(),
-            Some(Some(0))
+            hold_tab(&ctx, Some(0)).await.map(|held| held.key).ok(),
+            Some(Some(TabKey::Number(1)))
         );
         drop(first);
         assert!(hold_tab(&ctx, Some(1)).await.is_ok());

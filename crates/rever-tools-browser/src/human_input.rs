@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rever_tools_api::caller::is_external;
-use rever_tools_api::tool::{Browser, Input};
+use rever_tools_api::tool::{Browser, Input, TabInfo};
 
 use crate::cdp_eval::fire;
 use crate::{js_round, lock, now_ms, sleep_ms, truthy};
@@ -55,8 +55,9 @@ pub struct HumanInput {
     /// The locks a gesture holds from its secret check to its last key, so no
     /// other call acts in between.
     gestures: Mutex<HashMap<Lane, Arc<tokio::sync::Mutex<()>>>>,
-    /// The release of a button a gesture holds down, sent if the gesture is cut short.
-    release: Mutex<Option<Input>>,
+    /// The release of a button a gesture holds down and the call that pressed it,
+    /// sent if that call is cut short.
+    release: Mutex<Option<(Option<u64>, Input)>>,
 }
 
 /// What a gesture lock guards. `Browser::input` has no tab: keys, presses and the
@@ -66,7 +67,31 @@ pub struct HumanInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Lane {
     Input,
-    Tab(usize),
+    Tab(TabKey),
+}
+
+/// A tab as a gesture keys its lock: its stable number (`t<n>`), which does not move
+/// when another tab closes, or its index when the backend gives no numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TabKey {
+    Number(u32),
+    Index(usize),
+}
+
+impl TabKey {
+    fn at(tabs: &[TabInfo], index: usize) -> Self {
+        match tabs.get(index).map(|tab| tab.number) {
+            Some(number) if number != 0 => Self::Number(number),
+            _ => Self::Index(index),
+        }
+    }
+}
+
+/// The selected tab's key, or `None` when the backend cannot list tabs.
+pub(crate) async fn selected_tab(browser: &dyn Browser) -> Option<TabKey> {
+    let tabs = browser.tabs().await.ok()?;
+    let index = tabs.iter().position(|tab| tab.active)?;
+    Some(TabKey::at(&tabs, index))
 }
 
 /// How long an outside agent's call waits for the gesture before it.
@@ -116,22 +141,26 @@ fn in_time(deadline: Option<tokio::time::Instant>) -> Result<(), String> {
 
 type Held = tokio::sync::OwnedMutexGuard<()>;
 
+tokio::task_local! {
+    /// The bounded call this code runs in ([`crate::gestures::bounded`]), so a cut
+    /// call lets go only of the button it pressed itself.
+    pub(crate) static CALL: u64;
+}
+
+/// The bounded call running here, if any.
+pub(crate) fn this_call() -> Option<u64> {
+    CALL.try_with(|call| *call).ok()
+}
+
 /// A gesture's locks and the tab it acts in, resolved once at its start and kept
 /// for the whole call. Dropping it lets the next gesture go.
 pub(crate) struct TabHold {
-    /// The tab named, or the selected tab when none is. `None` only when the
-    /// backend cannot list tabs.
-    pub index: Option<usize>,
+    /// The tab named, or the selected tab when none is, as its lock is keyed and as
+    /// a key checks it is still selected. `None` only when the backend cannot list
+    /// tabs.
+    pub key: Option<TabKey>,
     _input: Option<Held>,
     _tab: Option<Held>,
-}
-
-/// The index of the tab input goes to, or `None` when the backend cannot list tabs.
-/// Every gesture resolves it once at its start: a call with no tab and a call that
-/// names the selected tab by index then share one lock.
-/// The key moves to the stable tab number (t<n>, PR #280) once both are on main.
-pub(crate) async fn active_index(browser: &dyn Browser) -> Option<usize> {
-    browser.tabs().await.ok()?.iter().position(|tab| tab.active)
 }
 
 impl Default for HumanInput {
@@ -181,22 +210,24 @@ impl HumanInput {
         browser: &dyn Browser,
         tab: Option<usize>,
     ) -> Result<TabHold, String> {
-        let mut selected = active_index(browser).await;
-        let input = if tab.is_none() || tab == selected {
+        let mut tabs = browser.tabs().await.unwrap_or_default();
+        let selected = |tabs: &[TabInfo]| tabs.iter().position(|tab| tab.active);
+        let input = if tab.is_none() || tab == selected(&tabs) {
             let input = self.wait(Lane::Input).await?;
             // The selected tab could change while this call waited.
-            selected = active_index(browser).await;
+            tabs = browser.tabs().await.unwrap_or_default();
             Some(input)
         } else {
             None
         };
-        let index = tab.or(selected);
-        let tab = match index {
-            Some(index) => Some(self.wait(Lane::Tab(index)).await?),
+        let index = tab.or(selected(&tabs));
+        let key = index.map(|index| TabKey::at(&tabs, index));
+        let tab = match key {
+            Some(key) => Some(self.wait(Lane::Tab(key)).await?),
             None => None,
         };
         Ok(TabHold {
-            index,
+            key,
             _input: input,
             _tab: tab,
         })
@@ -209,19 +240,39 @@ impl HumanInput {
         down: Input,
         up: Input,
     ) -> Result<(), String> {
-        *lock(&self.release) = Some(up);
-        browser.input(down).await
+        *lock(&self.release) = Some((this_call(), up.clone()));
+        let pressed = browser.input(down).await;
+        if pressed.is_err() {
+            self.forget(this_call());
+        }
+        pressed
     }
 
     /// Send the release of [`Self::press`].
     async fn release(&self, browser: &Arc<dyn Browser>, up: Input) -> Result<(), String> {
-        *lock(&self.release) = None;
+        self.forget(this_call());
         browser.input(up).await
     }
 
-    /// Let go of a button a gesture cut short still holds down.
-    pub(crate) async fn let_go(&self, browser: &Arc<dyn Browser>) {
-        let up = lock(&self.release).take();
+    /// Drop the release `call` left, without sending it.
+    pub(crate) fn forget(&self, call: Option<u64>) {
+        let mut slot = lock(&self.release);
+        if slot.as_ref().is_some_and(|(by, _)| *by == call) {
+            *slot = None;
+        }
+    }
+
+    /// Let go of a button `call`, cut short, still holds down. The caller still holds
+    /// its locks, so the release cannot land inside the next gesture; a button
+    /// another call holds is not this call's to release.
+    pub(crate) async fn let_go(&self, browser: &Arc<dyn Browser>, call: Option<u64>) {
+        let up = {
+            let mut slot = lock(&self.release);
+            match slot.as_ref() {
+                Some((by, _)) if *by == call => slot.take().map(|(_, up)| up),
+                _ => None,
+            }
+        };
         if let Some(up) = up {
             // shortcut: a page that does not answer the release either keeps the
             // button down; the next press sends a new one.
@@ -367,6 +418,23 @@ impl HumanInput {
         };
         let up = Input::MouseUp { x: to.x, y: to.y };
         self.press(browser, down, up.clone()).await?;
+        if let Err(error) = self.drag_moves(browser, from, to).await {
+            // Best effort: the button must not stay down after a failed move.
+            let _ = self.release(browser, up).await;
+            return Err(error);
+        }
+        self.release(browser, up).await?;
+        *lock(&self.cursor) = to;
+        Ok(())
+    }
+
+    /// The moves of [`Self::drag`] while the button is down.
+    async fn drag_moves(
+        &self,
+        browser: &Arc<dyn Browser>,
+        from: Point,
+        to: Point,
+    ) -> Result<(), String> {
         self.pause(80.0, 160.0).await;
 
         // Intermediate moves with the button held. A single jump to the target is
@@ -381,8 +449,6 @@ impl HumanInput {
         }
 
         self.pause(60.0, 140.0).await;
-        self.release(browser, up).await?;
-        *lock(&self.cursor) = to;
         Ok(())
     }
 
@@ -427,7 +493,7 @@ impl HumanInput {
             ));
         }
         let held = self.hold_tab(browser.as_ref(), None).await?;
-        let tab = held.index;
+        let tab = held.key;
         let deadline = outside_deadline();
         // A page that has not been interacted with DROPS key events and reports
         // no error — pressing Escape straight after a navigation silently did
@@ -476,7 +542,7 @@ impl HumanInput {
         browser: &Arc<dyn Browser>,
         text: &str,
         submit: bool,
-        tab: Option<usize>,
+        tab: Option<TabKey>,
     ) -> Result<(), String> {
         let deadline = outside_deadline();
         for (i, ch) in text.chars().enumerate() {
@@ -750,6 +816,35 @@ mod tests {
 
     use super::*;
     use crate::test_support::{FakeBrowser, context, settle_overlay};
+
+    /// A cut call lets go only of the button it pressed itself, and a press that
+    /// failed leaves no release behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_lets_go_only_of_its_own_button() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        let human = HumanInput::default();
+        let up = Input::MouseUp { x: 1.0, y: 2.0 };
+        let down = Input::MouseDown { x: 1.0, y: 2.0 };
+        CALL.scope(5, human.press(&ctx.browser, down.clone(), up.clone()))
+            .await
+            .unwrap();
+        human.let_go(&ctx.browser, Some(6)).await;
+        assert_eq!(browser.inputs(), std::slice::from_ref(&down));
+        human.let_go(&ctx.browser, Some(5)).await;
+        assert_eq!(browser.inputs(), [down.clone(), up.clone()]);
+        // Sent once only.
+        human.let_go(&ctx.browser, Some(5)).await;
+        assert_eq!(browser.inputs().len(), 2);
+
+        let broken = FakeBrowser {
+            fail_input: true,
+            ..FakeBrowser::new()
+        };
+        let (_, ctx) = context(broken);
+        let pressed = CALL.scope(7, human.press(&ctx.browser, down, up)).await;
+        assert!(pressed.is_err());
+        assert!(lock(&human.release).is_none());
+    }
 
     fn human_at(x: f64, y: f64) -> HumanInput {
         let human = HumanInput::default();
