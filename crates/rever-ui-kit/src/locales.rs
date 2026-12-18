@@ -238,13 +238,13 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("handoff.allow", "Allow", "허용"),
     (
         "handoff.askClearSite",
-        "An agent wants to clear this site's cookies and storage. You will be signed out",
-        "에이전트가 이 사이트의 쿠키와 저장소를 지우려 합니다. 로그아웃됩니다",
+        "Let the agent clear this site's cookies and storage? You will be signed out of it.",
+        "에이전트가 이 사이트의 쿠키와 저장소를 지워도 될까요? 이 사이트에서 로그아웃됩니다.",
     ),
     (
         "handoff.askUpload",
-        "An agent wants to upload a file",
-        "에이전트가 파일을 올리려 합니다",
+        "Let the agent upload this one file to the page?",
+        "에이전트가 이 파일 하나를 페이지에 올려도 될까요?",
     ),
     ("handoff.continue", "Continue", "계속"),
     ("handoff.deny", "Deny", "거절"),
