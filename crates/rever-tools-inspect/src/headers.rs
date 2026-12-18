@@ -111,9 +111,12 @@ impl Tool for HeaderPresetList {
                     .collect()
             });
             // A preset can hold a bearer token or a cookie the user typed in.
+            // A JWT under a custom header name is masked as well.
             if rever_tools_api::caller::is_external() {
-                list.iter_mut()
-                    .for_each(rever_core::secret_scan::mask_credential_headers);
+                for preset in &mut list {
+                    rever_core::secret_scan::mask_credential_headers(preset);
+                    rever_core::secret_scan::mask_urls_in(preset);
+                }
             }
             ok(json_stringify(&Value::Array(list), true))
         })

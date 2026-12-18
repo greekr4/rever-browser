@@ -335,30 +335,58 @@ pub fn url_param_names(url: &str) -> Vec<String> {
     names
 }
 
-/// A JSON Web Token: three base64url parts, the first a JSON header with `alg`.
-fn is_jwt(text: &str) -> bool {
+/// A JSON Web Token, signed (three base64url parts, JWS) or encrypted (five,
+/// JWE), whose first part is a JSON header with `alg`. A leading `Bearer ` is
+/// skipped, as in an `Authorization` value.
+pub fn is_jwt(text: &str) -> bool {
     use base64::Engine as _;
-    let parts: Vec<&str> = text.split('.').collect();
+    let token = match text.get(..7) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("bearer ") => text[7..].trim_start(),
+        _ => text,
+    };
+    // At most six pieces: a body with many dots costs nothing more.
+    let parts: Vec<&str> = token.splitn(6, '.').collect();
     let base64url = |part: &&str| {
         part.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     };
-    let [header, payload, _] = parts[..] else {
-        return false;
+    let filled = match parts[..] {
+        [header, payload, _] => !header.is_empty() && !payload.is_empty(),
+        // The encrypted key is empty for direct encryption; the ciphertext is not.
+        [header, _, _, ciphertext, _] => !header.is_empty() && !ciphertext.is_empty(),
+        _ => false,
     };
-    !header.is_empty()
-        && !payload.is_empty()
+    filled
         && parts.iter().all(base64url)
         && base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(header)
+            .decode(parts[0])
             .ok()
             .and_then(|json| serde_json::from_slice::<Value>(&json).ok())
             .is_some_and(|header| header.get("alg").is_some())
 }
 
-/// Path segments after which a long segment is a one-time token, as in
-/// `/reset/<token>` or `/invite/<token>`.
-const TOKEN_PATH_WORDS: [&str; 6] = ["token", "reset", "verify", "magic", "invite", "unsubscribe"];
+/// Words of a path segment after which a long segment is a one-time token, as
+/// in `/reset/<token>`, `/reset-password/<token>` or `/reset/<uid>/<token>`.
+const TOKEN_PATH_WORDS: [&str; 8] = [
+    "token",
+    "reset",
+    "verify",
+    "magic",
+    "invit",
+    "unsubscribe",
+    "confirm",
+    "activat",
+];
+
+/// A path segment that reads as a one-time token: 20 or more characters with
+/// both letters and digits. A slug has no digits; a chain address (`0x…`) is
+/// public.
+fn looks_like_path_token(segment: &str) -> bool {
+    segment.chars().count() >= 20
+        && segment.chars().any(|c| c.is_ascii_alphabetic())
+        && segment.chars().any(|c| c.is_ascii_digit())
+        && !segment.starts_with("0x")
+}
 
 /// One byte of URL text, or one `%XX` escape when `escaped` is set (inside a
 /// parameter value), with its byte range and the byte it stands for.
@@ -449,14 +477,20 @@ fn mask_url_parts(text: &str, inner: bool) -> Option<String> {
         }
         None => 0,
     };
-    let mut previous = String::new();
+    // How many segments after a token word may still be its token: two, for
+    // `/reset/<uid>/<token>`.
+    let mut after_word: u8 = 0;
     for segment in head[path_start..].split(is(b'/')) {
         let text_of = decoded(segment);
-        let after_word = TOKEN_PATH_WORDS.contains(&previous.to_ascii_lowercase().as_str());
-        if is_jwt(&text_of) || (after_word && text_of.chars().count() >= 20) {
+        let lower = text_of.to_ascii_lowercase();
+        if TOKEN_PATH_WORDS.iter().any(|word| lower.contains(word)) {
+            after_word = 2;
+            continue;
+        }
+        if is_jwt(&text_of) || (after_word > 0 && looks_like_path_token(&text_of)) {
             masks.extend(span(segment).map(|(start, end)| (start, end, "****".to_owned())));
         }
-        previous = text_of;
+        after_word = after_word.saturating_sub(1);
     }
 
     // `name=value` pairs of the query and the fragment.
@@ -537,10 +571,14 @@ fn looks_like_url(text: &str) -> bool {
 /// Masks URL credentials at any depth of a tool result for a caller outside
 /// the app: every string that is a URL, `Referer` and `Location` values in
 /// header maps and in `{name, value}` pairs, and the value of a pair whose
-/// name is a credential parameter (HAR `queryString`, `cookies`, `params`).
+/// name is a credential parameter (HAR `queryString`, `cookies`, `params`),
+/// and every string that is a JWT, whatever its key.
 pub fn mask_urls_in(value: &mut Value) {
     mask_urls_at(value, &[]);
 }
+
+/// Longest pair value starting with `/` that is still read as a relative URL.
+const MAX_RELATIVE_URL: usize = 8_192;
 
 /// `names`: the lowercased names of the `{name, value}` pairs in the same array.
 fn mask_urls_at(value: &mut Value, names: &[String]) {
@@ -551,15 +589,19 @@ fn mask_urls_at(value: &mut Value, names: &[String]) {
                 match child {
                     Value::String(text) => {
                         let pair_name = pair.as_deref().filter(|_| key == "value");
-                        let secret = pair_name
-                            .is_some_and(|name| is_secret_param_among(name, names) || is_jwt(text));
+                        // A JWT under any key, as in a custom header map.
+                        let secret = is_jwt(text)
+                            || pair_name.is_some_and(|name| is_secret_param_among(name, names));
                         if secret && !text.is_empty() {
                             "****".clone_into(text);
                         } else if is_url_header(key)
                             || pair_name.is_some_and(is_url_header)
                             || looks_like_url(text)
                             // A relative URL as a pair value, as in HAR `next=/cb?token=…`.
-                            || (pair_name.is_some() && text.starts_with('/'))
+                            // A long one is data (a base64 JPEG starts with `/9j/`).
+                            || (pair_name.is_some()
+                                && text.starts_with('/')
+                                && text.len() <= MAX_RELATIVE_URL)
                         {
                             *text = mask_url_secrets(text).into_owned();
                         }
@@ -578,6 +620,7 @@ fn mask_urls_at(value: &mut Value, names: &[String]) {
                 mask_urls_at(item, &names);
             }
         }
+        Value::String(text) if is_jwt(text) => "****".clone_into(text),
         // A bare URL, as in an array of URLs.
         Value::String(text) if looks_like_url(text) => {
             *text = mask_url_secrets(text).into_owned();
@@ -1308,7 +1351,7 @@ mod tests {
     fn token_path_segments_are_masked() {
         for (url, masked) in [
             (
-                "https://a.test/reset/AbCdEfGhIjKlMnOpQrStUv?lang=ko",
+                "https://a.test/reset/AbCdEfGh1jKlMnOpQrStUv?lang=ko",
                 "https://a.test/reset/****?lang=ko",
             ),
             (
@@ -1324,6 +1367,27 @@ mod tests {
                 "https://a.test/email/unsubscribe/0123456789abcdefghij0",
                 "https://a.test/email/unsubscribe/****",
             ),
+            // Django: the uid first, the token after it.
+            (
+                "https://a.test/reset/MQ/c4f5ki-0123456789abcdef0123/",
+                "https://a.test/reset/MQ/****/",
+            ),
+            (
+                "https://a.test/reset-password/k3j9x2m8q7w1e5r6t4y0",
+                "https://a.test/reset-password/****",
+            ),
+            (
+                "https://a.test/account/confirm-email/k3j9x2m8q7w1e5r6t4y0",
+                "https://a.test/account/confirm-email/****",
+            ),
+            (
+                "https://a.test/activate/k3j9x2m8q7w1e5r6t4y0",
+                "https://a.test/activate/****",
+            ),
+            (
+                "https://a.test/invitations/k3j9x2m8q7w1e5r6t4y0",
+                "https://a.test/invitations/****",
+            ),
         ] {
             assert_eq!(mask_url_secrets(url), masked, "{url}");
         }
@@ -1333,12 +1397,61 @@ mod tests {
             "https://a.test/token/",
             "https://a.test/verify",
             "https://a.test/static/js/main.0123456789abcdef.chunk.js",
+            // A chain address is public, a slug has no digits.
+            "https://a.test/token/0xdac17f958d2ee523a2206206994597c13d831ec7",
+            "https://a.test/verify/how-to-verify-your-account-email",
+            "https://a.test/magic/the-gathering-card-names",
+            // Three segments past the word is out of reach.
+            "https://a.test/reset/a/b/k3j9x2m8q7w1e5r6t4y0",
         ] {
             assert!(
                 matches!(mask_url_secrets(plain), Cow::Borrowed(_)),
                 "{plain}"
             );
         }
+    }
+
+    #[test]
+    fn jwt_under_any_key_with_a_bearer_prefix_or_encrypted_is_masked() {
+        let jwe = "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..aXY.Y2lwaGVy.dGFn";
+        assert!(is_jwt(jwe));
+        assert!(is_jwt(&format!("Bearer {JWT}")));
+        assert!(is_jwt(&format!("bearer {JWT}")));
+        // Four parts, or a JWE with no ciphertext, is not a token.
+        assert!(!is_jwt(&format!("{JWT}.x")));
+        assert!(!is_jwt(
+            "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..aXY..dGFn"
+        ));
+        let mut value = serde_json::json!({
+            "requestHeaders": {
+                "x-session-jwt": JWT,
+                "authorization-ish": format!("Bearer {JWT}"),
+                "x-enc": jwe,
+                "accept": "*/*",
+            },
+            "list": [JWT],
+        });
+        mask_urls_in(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "requestHeaders": {
+                    "x-session-jwt": "****",
+                    "authorization-ish": "****",
+                    "x-enc": "****",
+                    "accept": "*/*",
+                },
+                "list": ["****"],
+            })
+        );
+    }
+
+    #[test]
+    fn a_long_pair_value_starting_with_a_slash_is_not_read_as_a_url() {
+        let jpeg = format!("/9j/{}?token=x", "A".repeat(MAX_RELATIVE_URL));
+        let mut value = serde_json::json!([{ "name": "img", "value": jpeg }]);
+        mask_urls_in(&mut value);
+        assert_eq!(value[0]["value"], jpeg.as_str());
     }
 
     #[test]

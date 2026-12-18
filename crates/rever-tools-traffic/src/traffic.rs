@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 use rever_analysis::endpoints::{
-    EndpointScope, SiteSplit, format_endpoints, split_by_site, summarize_endpoints,
+    EndpointScope, EndpointSummary, SiteSplit, format_endpoints, split_by_site, summarize_endpoints,
 };
 use rever_core::traffic::{ListFilter, Source, StoredRequest};
 use rever_tools_api::tool::{ToolContext, ToolDef};
@@ -229,7 +229,7 @@ async fn list_endpoints(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult
     });
     if every_site {
         return Ok(ok(format_endpoints(
-            &summarize_endpoints(rows),
+            &shown_endpoints(summarize_endpoints(rows)),
             limit,
             None,
         )));
@@ -240,10 +240,21 @@ async fn list_endpoints(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult
         other_sites: summarize_endpoints(other).len(),
     });
     Ok(ok(format_endpoints(
-        &summarize_endpoints(same),
+        &shown_endpoints(summarize_endpoints(same)),
         limit,
         scope.as_ref(),
     )))
+}
+
+/// Endpoints as the caller may see them: a token in a path (`/reset/<token>`,
+/// a JWT segment) masked for a caller outside the app.
+fn shown_endpoints(mut endpoints: Vec<EndpointSummary>) -> Vec<EndpointSummary> {
+    if rever_tools_api::caller::is_external() {
+        for endpoint in &mut endpoints {
+            endpoint.path = rever_core::secret_scan::mask_url_secrets(&endpoint.path).into_owned();
+        }
+    }
+    endpoints
 }
 
 #[derive(Serialize)]
@@ -1052,10 +1063,17 @@ mod tests {
             "Document",
         );
         patch.request_headers = Some(
-            [("Referer", "https://a.test/r?token=s3cr3t-ref")]
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                .collect(),
+            [
+                ("Referer", "https://a.test/r?token=s3cr3t-ref"),
+                // A JWT under a header name no list knows.
+                (
+                    "x-app-session",
+                    "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+                ),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
         );
         patch.response_headers = Some(
             [("location", "/cb?code=s3cr3t-code&state=s1")]
@@ -1069,10 +1087,30 @@ mod tests {
             &GetRequest,
             &ctx,
             args,
-            &["s3cr3t-pass", "s3cr3t-ref", "s3cr3t-code"],
+            &[
+                "s3cr3t-pass",
+                "s3cr3t-ref",
+                "s3cr3t-code",
+                "eyJzdWIiOiIxIn0",
+            ],
         )
         .await;
         assert!(outside.contains("https://****@a.test/login"), "{outside}");
         assert!(outside.contains("/cb?code=****&state=s1"), "{outside}");
+    }
+
+    #[tokio::test]
+    async fn list_endpoints_masks_path_tokens_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        let url = "https://a.test/api/reset-password/k3j9x2m8q7w1e5r6t4y0";
+        put(&ctx, request("1", url, "POST", "XHR"), 0);
+        let outside = assert_masked_outside(
+            &ListEndpoints,
+            &ctx,
+            json!({ "all": true }),
+            &["k3j9x2m8q7w1e5r6t4y0"],
+        )
+        .await;
+        assert!(outside.contains("/api/reset-password/****"), "{outside}");
     }
 }

@@ -41,6 +41,98 @@ fn step_schema() -> Value {
     })
 }
 
+/// Marks in a step's target that name a one-time code or card field. Single
+/// words (`password`, `pin`, `otp`) go through `is_secret_param` instead.
+const SECRET_FIELD_MARKS: [&str; 6] = [
+    "one-time-code",
+    "cc-number",
+    "cc-csc",
+    "cardnumber",
+    "cvc",
+    "cvv",
+];
+
+/// Whether a step target (a selector, a ref label, a field name) is a secret
+/// field: `input[type=password]`, `#otp`, `[autocomplete=one-time-code]`.
+fn is_secret_target(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    SECRET_FIELD_MARKS.iter().any(|mark| lower.contains(mark))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(rever_core::secret_scan::is_secret_param)
+}
+
+/// A whole `{{var}}` placeholder: no value to hide.
+fn is_placeholder(text: &str) -> bool {
+    text.starts_with("{{") && text.ends_with("}}")
+}
+
+/// Masks, for a caller outside the app, the typed values of a saved macro that
+/// are secrets: the text of a step whose target is a secret field, any input
+/// whose key is a secret name, and `vars` entries with a secret name.
+fn mask_secret_inputs(value: &mut Value) {
+    use rever_core::secret_scan::is_secret_param;
+    const TYPED: [&str; 2] = ["text", "value"];
+    fn mask_named(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map.iter_mut() {
+                    match child {
+                        Value::String(text) if is_secret_param(key) && !is_placeholder(text) => {
+                            "****".clone_into(text)
+                        }
+                        _ => mask_named(child),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(mask_named),
+            _ => {}
+        }
+    }
+    let Some(found) = value.as_object_mut() else {
+        return;
+    };
+    for step in found
+        .get_mut("steps")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let wait_for = step
+            .get("waitFor")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let Some(input) = step.get_mut("input").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let secret_field = is_secret_target(&wait_for)
+            || input
+                .iter()
+                .filter(|(key, _)| !TYPED.contains(&key.as_str()))
+                .filter_map(|(_, value)| value.as_str())
+                .any(is_secret_target);
+        for key in TYPED {
+            if let Some(Value::String(text)) = input.get_mut(key)
+                && secret_field
+                && !is_placeholder(text)
+            {
+                "****".clone_into(text);
+            }
+        }
+        for child in input.values_mut() {
+            mask_named(child);
+        }
+    }
+    // `vars` is JSON text: `{"password": "..."}`.
+    if let Some(Value::String(vars)) = found.get_mut("vars")
+        && let Ok(mut parsed) = serde_json::from_str::<Value>(vars)
+    {
+        mask_named(&mut parsed);
+        *vars = parsed.to_string();
+    }
+}
+
 fn macro_id() -> Value {
     json!({ "type": "string", "description": "Macro id from list_macros" })
 }
@@ -104,7 +196,13 @@ tool!(
         "Read one saved macro in full, including every step and its variables.",
         schema(json!({ "id": macro_id() }), &["id"]),
     ),
-    |ctx, args| { Ok(pretty(&ask(ctx, "macro:get", pick(args, &["id"]))?)) }
+    |ctx, args| {
+        let mut found = ask(ctx, "macro:get", pick(args, &["id"]))?;
+        if rever_tools_api::caller::is_external() {
+            mask_secret_inputs(&mut found);
+        }
+        Ok(pretty(&found))
+    }
 );
 
 tool!(
@@ -807,5 +905,37 @@ mod tests {
         let nested: Value = serde_json::from_str(steps[0]["output"].as_str().unwrap()).unwrap();
         assert_eq!(nested["macro"], "Inner");
         assert_eq!(nested["steps"][0]["output"], "echo:{\"inner\":1}");
+    }
+
+    /// `get_macro` hides a typed password, an OTP and a secret var from an
+    /// outside caller, and keeps a search term and placeholders.
+    #[tokio::test]
+    async fn get_macro_masks_secret_inputs_for_external_callers() {
+        let ctx = with_tools();
+        let steps = json!([
+            { "tool": "echo", "input": { "selector": "input[type=password]", "text": "hunter2-pw" } },
+            { "tool": "echo", "input": { "ref": "r3", "text": "4821-otp" }, "waitFor": "#otp" },
+            { "tool": "echo", "input": { "selector": "#search", "text": "shoes" } },
+            { "tool": "echo", "input": { "selector": "#password", "text": "{{password}}" } },
+            { "tool": "echo", "input": { "fields": { "password": "hunter3-pw", "email": "a@b.test" } } },
+        ]);
+        let made = call_json(
+            &CreateMacro,
+            &ctx,
+            json!({ "name": "Sign in", "steps": steps, "vars": "{\"password\":\"hunter4-pw\",\"q\":\"x\"}" }),
+        )
+        .await;
+        let args = json!({ "id": made["id"] });
+        let inside = call(&GetMacro, &ctx, args.clone()).await.unwrap();
+        let outside = rever_tools_api::caller::as_external(call(&GetMacro, &ctx, args))
+            .await
+            .unwrap();
+        for secret in ["hunter2-pw", "4821-otp", "hunter3-pw", "hunter4-pw"] {
+            assert!(inside.contains(secret), "{secret} {inside}");
+            assert!(!outside.contains(secret), "{secret} {outside}");
+        }
+        for kept in ["shoes", "{{password}}", "a@b.test", "input[type=password]"] {
+            assert!(outside.contains(kept), "{kept} {outside}");
+        }
     }
 }

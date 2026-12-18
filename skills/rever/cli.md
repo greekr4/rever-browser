@@ -122,6 +122,8 @@ come masked and the other three are refused). Do not print them in your answer,
 write them to files or put them in commands. Prefer `export_client` and
 `scan_secrets`, which mask them (keep `export_client` at its default), and
 describe auth by header name. Never read or copy `control-endpoint.json`.
+`****` in a URL, header or path is a mask Rever put there. It is not the real
+value, so do not send it back in a request.
 
 ## Commands
 

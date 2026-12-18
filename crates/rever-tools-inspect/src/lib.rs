@@ -159,6 +159,11 @@ mod tests {
                 url: Some(url.into()),
                 method: Some("GET".into()),
                 resource_type: Some("Document".into()),
+                request_headers: Some(headers(&[
+                    ("cookie", "NID_AUT=s3cr3t-nid; li_at=s3cr3t-li"),
+                    ("x-session", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"),
+                    ("authorization", "Basic s3cr3t-basic"),
+                ])),
                 response_headers: Some(headers(&[("x-frame-options", "DENY")])),
                 response_body: Some("eval(atob('x'))".into()),
                 ..RequestPatch::default()
@@ -179,18 +184,23 @@ mod tests {
             assert!(!failed, "{name}: {inside}");
             assert!(inside.contains("s3cr3t-code"), "{name}: {inside}");
             let (_, outside) = as_external(run(tool, &ctx, args)).await;
-            assert!(!outside.contains("s3cr3t-code"), "{name}: {outside}");
+            assert!(!outside.contains("s3cr3t"), "{name}: {outside}");
             assert!(!outside.contains("eyJzdWIiOiIxIn0"), "{name}: {outside}");
             assert!(outside.contains("state=s"), "{name}: {outside}");
         }
 
-        let save = json!({ "name": "mine", "headers": { "Authorization": "Bearer s3cr3t-bearer", "X-A": "1" } });
+        let save = json!({ "name": "mine", "headers": {
+            "Authorization": "Bearer s3cr3t-bearer",
+            "X-Session": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+            "X-A": "1"
+        } });
         assert!(!run(&crate::headers::HeaderPresetSave, &ctx, save).await.0);
         let (_, inside) = run(&crate::headers::HeaderPresetList, &ctx, json!({})).await;
         assert!(inside.contains("s3cr3t-bearer"), "{inside}");
         let (_, outside) =
             as_external(run(&crate::headers::HeaderPresetList, &ctx, json!({}))).await;
         assert!(!outside.contains("s3cr3t-bearer"), "{outside}");
+        assert!(!outside.contains("eyJzdWIiOiIxIn0"), "{outside}");
         assert!(outside.contains("\"X-A\": \"1\""), "{outside}");
     }
 }
