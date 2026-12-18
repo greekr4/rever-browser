@@ -112,6 +112,7 @@ revb list                          # every tool with one line each
 revb describe <tool>               # description and input schema
 revb call <tool> '{"k":"v"}'       # JSON object, or --key value flags
 revb run steps.json                # JSON array of {"tool","args"} steps; - reads stdin
+revb run --last steps.json         # print only the last result, or the failed step
 revb skill --full                  # this guide plus the live tool catalog
 revb endpoint                      # socket path, app version and pid
 revb install | uninstall           # PATH link and this skill (--dry-run to preview)
@@ -128,3 +129,11 @@ differ, check names with `revb list`.
 Environment: `REVER_NO_LAUNCH=1` or `--no-launch` fails at once instead of
 starting the app, `REVER_APP` picks the app, `REVER_LAUNCH_TIMEOUT` the wait in
 seconds, `REVER_USER_DATA_DIR` a non-default data folder.
+
+Use `revb run --last` when only the end state matters, for example clicks
+followed by one snapshot. A failed step prints only its error on stderr. Once a
+day revb asks GitHub for the latest release and may print
+`[revb:notice] Rever X.Y.Z is available.` on stderr. Finish your task first,
+then tell the user. `revb upgrade` downloads the new dmg, checks that Rever's
+developer signed it and opens it. After the user replaces the app, run
+`revb skill` again. `REVER_NO_UPDATE_CHECK=1` turns the check off.

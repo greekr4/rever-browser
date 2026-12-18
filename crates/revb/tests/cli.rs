@@ -39,6 +39,9 @@ fn run_code(
         .env("REVER_APP", dir.path().join("Missing Rever.app"))
         .env_remove("REVER_NO_LAUNCH")
         .env_remove("REVER_LAUNCH_TIMEOUT")
+        // No test reaches GitHub; the notice tests turn the check back on.
+        .env("REVER_NO_UPDATE_CHECK", "1")
+        .env("REVER_RELEASE_URL", "file:///nonexistent/release.json")
         .envs(env.iter().copied())
         .args(args)
         .stdin(Stdio::piped())
@@ -375,6 +378,8 @@ fn setup_run(
         .env("REVER_USER_DATA_DIR", home.join("data"))
         .env("REVER_APP", home.join("Missing Rever.app"))
         .env_remove("REVER_NO_LAUNCH")
+        .env("REVER_NO_UPDATE_CHECK", "1")
+        .env("REVER_RELEASE_URL", "file:///nonexistent/release.json")
         .args(args)
         .output()
         .unwrap();
@@ -535,4 +540,222 @@ fn the_guide_tells_an_outside_agent_its_limits_and_an_app_agent_it_has_none() {
     let _ = other.kill();
     let _ = other.wait();
     assert!(guide.contains(read_only) && !guide.contains(inside));
+}
+
+#[test]
+fn run_last_prints_only_the_final_result_or_the_failed_step() {
+    let (dir, _server) = fixture();
+    let steps = json!([{"tool":"number"}, {"tool":"echo","args":{"done":true}}]);
+    let out = run(&dir, &["run", "--last", "-"], &steps.to_string(), true).0;
+    assert_eq!(out, "{\n  \"done\": true\n}\n");
+    let file = dir.path().join("steps.json");
+    std::fs::write(&file, steps.to_string()).unwrap();
+    let out = run(&dir, &["run", file.to_str().unwrap(), "--last"], "", true).0;
+    assert_eq!(out, "{\n  \"done\": true\n}\n");
+
+    let failing = json!([{"tool":"number"}, {"tool":"fail"}, {"tool":"echo"}]);
+    let (code, out, err) = run_code(&dir, &["run", "--last"], &failing.to_string(), &[]);
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert_eq!(err, "revb: step 2 (fail): refused\n");
+
+    let refused = json!([{"tool":"number"}, {"tool":"cookie_list"}]);
+    let (code, out, err) = run_code(&dir, &["run", "--last", "-"], &refused.to_string(), &[]);
+    assert_eq!((code, out.as_str()), (3, ""), "{err}");
+    assert!(
+        err.contains("step 2 (cookie_list): cookie_list is not open"),
+        "{err}"
+    );
+}
+
+/// A release JSON as GitHub's `releases/latest` returns it, with a dmg for
+/// both Mac architectures that points at a local file.
+fn release_fixture(dir: &std::path::Path, tag: &str, dmg: Option<&std::path::Path>) -> String {
+    let assets: Vec<Value> = dmg
+        .into_iter()
+        .flat_map(|dmg| {
+            ["arm64", "x86_64"].map(|arch| {
+                json!({
+                    "name": format!("Rever-Browser-{}-macos-{arch}.dmg", &tag[1..]),
+                    "browser_download_url": format!("file://{}", dmg.display()),
+                })
+            })
+        })
+        .chain([json!({"name":"Rever-Browser-macos-arm64.zip","browser_download_url":"file:///nonexistent.zip"})])
+        .collect();
+    let release = json!({
+        "tag_name": tag,
+        "html_url": format!("https://github.com/greekr4/rever-browser/releases/tag/{tag}"),
+        "assets": assets,
+    });
+    let file = dir.join(format!("release-{tag}.json"));
+    std::fs::write(&file, release.to_string()).unwrap();
+    format!("file://{}", file.display())
+}
+
+fn update_check_cache(dir: &TempDir) -> std::path::PathBuf {
+    let cache = if cfg!(target_os = "macos") {
+        "Library/Caches/revb"
+    } else {
+        ".cache/revb"
+    };
+    dir.path().join(cache).join("update-check.json")
+}
+
+#[test]
+fn update_notice_shows_once_a_day_and_never_fails_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let newer = release_fixture(dir.path(), "v99.0.0", None);
+    fn on(url: &str) -> Vec<(&str, &str)> {
+        vec![
+            ("REVER_NO_UPDATE_CHECK", ""),
+            ("REVER_NO_LAUNCH", ""),
+            ("REVER_RELEASE_URL", url),
+        ]
+    }
+    let line = "[revb:notice] Rever 99.0.0 is available. Run revb upgrade after your task.\n";
+    let (out, err) = run_env(&dir, &["--help"], "", true, &on(&newer));
+    assert!(out.contains("revb upgrade"));
+    assert_eq!(err, line);
+    let cache = update_check_cache(&dir);
+    let state: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    assert_eq!(state["latest"], "99.0.0");
+    // Checked today: quiet until a day has passed.
+    assert_eq!(run_env(&dir, &["--help"], "", true, &on(&newer)).1, "");
+    std::fs::write(&cache, r#"{"checked":0}"#).unwrap();
+    assert_eq!(run_env(&dir, &["--help"], "", true, &on(&newer)).1, line);
+
+    // The notice rides along with a failed command and keeps its exit code.
+    std::fs::write(&cache, r#"{"checked":0}"#).unwrap();
+    let (code, _, err) = run_code(&dir, &["call"], "", &on(&newer));
+    assert_eq!(code, 1);
+    assert!(err.contains(line), "{err}");
+
+    // Nothing for the same version or a failed check.
+    let same = release_fixture(dir.path(), &format!("v{}", env!("CARGO_PKG_VERSION")), None);
+    for url in [same.as_str(), "file:///nonexistent/release.json"] {
+        std::fs::remove_file(&cache).unwrap();
+        assert_eq!(run_env(&dir, &["--help"], "", true, &on(url)).1, "");
+        assert!(cache.exists(), "a failed check still waits a day");
+    }
+
+    // Both opt outs skip the check entirely.
+    std::fs::remove_file(&cache).unwrap();
+    for (key, value) in [("REVER_NO_UPDATE_CHECK", "1"), ("REVER_NO_LAUNCH", "1")] {
+        let mut env = on(&newer);
+        env.push((key, value));
+        assert_eq!(run_env(&dir, &["--help"], "", true, &env).1, "");
+        assert!(!cache.exists());
+    }
+}
+
+/// Stand ins for hdiutil, codesign and open that log their calls, so the
+/// upgrade test never mounts or opens a real disk image.
+#[cfg(target_os = "macos")]
+fn fake_tools(dir: &std::path::Path) -> String {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tools = [
+        (
+            "hdiutil",
+            r#"[ "$1" = attach ] || exit 0
+[ -n "$FAKE_BAD_IMAGE" ] && exit 1
+while [ "$1" != -mountpoint ]; do shift; done
+mkdir -p "$2/Rever Browser.app""#,
+        ),
+        (
+            "codesign",
+            r#"[ "$1" = -dv ] && echo "TeamIdentifier=$FAKE_TEAM" >&2
+exit 0"#,
+        ),
+        ("open", "exit 0"),
+    ];
+    for (name, body) in tools {
+        let script = bin.join(name);
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho \"{name} $*\" >> \"$FAKE_LOG\"\n{body}\n"),
+        )
+        .unwrap();
+        std::process::Command::new("chmod")
+            .arg("755")
+            .arg(&script)
+            .status()
+            .unwrap();
+    }
+    format!("{}:/usr/bin:/bin", bin.display())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn upgrade_opens_only_a_dmg_signed_by_the_rever_team() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fake_tools(dir.path());
+    let tmp = dir.path().join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let log = dir.path().join("calls.log");
+    let source = dir.path().join("download.dmg");
+    std::fs::write(&source, "not really a disk image").unwrap();
+    let newer = release_fixture(dir.path(), "v99.0.0", Some(&source));
+    let upgrade = |url: &str, extra: &[(&str, &str)]| {
+        let _ = std::fs::remove_file(&log);
+        let mut env = vec![
+            ("PATH", path.as_str()),
+            ("TMPDIR", tmp.to_str().unwrap()),
+            ("FAKE_LOG", log.to_str().unwrap()),
+            ("FAKE_TEAM", "ZTWQ35RAJP"),
+            ("REVER_RELEASE_URL", url),
+        ];
+        env.extend_from_slice(extra);
+        let (code, out, err) = run_code(&dir, &["upgrade"], "", &env);
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().collect();
+        (code, out, err, calls, left.len())
+    };
+
+    let (code, out, err, calls, left) = upgrade(&newer, &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("signed by team ZTWQ35RAJP") && out.contains("run revb skill again"));
+    assert!(
+        calls.contains("hdiutil attach -nobrowse -readonly"),
+        "{calls}"
+    );
+    assert!(calls.contains("hdiutil detach"), "{calls}");
+    let opened = calls.lines().find_map(|l| l.strip_prefix("open ")).unwrap();
+    assert!(opened.ends_with("Rever-Browser-99.0.0.dmg"), "{calls}");
+    assert_eq!(std::fs::read(opened).unwrap(), b"not really a disk image");
+    assert_eq!(left, 1);
+    std::fs::remove_dir_all(std::path::Path::new(opened).parent().unwrap()).unwrap();
+
+    for extra in [
+        ("FAKE_TEAM", "OTHERTEAM1"),
+        ("FAKE_TEAM", "not set"),
+        ("FAKE_BAD_IMAGE", "1"),
+    ] {
+        let (code, out, err, calls, left) = upgrade(&newer, &[extra]);
+        assert_eq!(code, 1, "{extra:?}: {out}");
+        assert!(
+            err.contains("refused the download") && err.contains("deleted"),
+            "{err}"
+        );
+        assert!(!calls.lines().any(|l| l.starts_with("open ")), "{calls}");
+        assert_eq!(left, 0, "the refused dmg is deleted");
+    }
+
+    let no_dmg = release_fixture(dir.path(), "v99.0.1", None);
+    let (code, out, _, calls, _) = upgrade(&no_dmg, &[]);
+    assert_eq!(code, 0);
+    assert!(out.contains("has no dmg"), "{out}");
+    assert_eq!(
+        calls,
+        "open https://github.com/greekr4/rever-browser/releases/tag/v99.0.1\n"
+    );
+
+    let same = release_fixture(
+        dir.path(),
+        &format!("v{}", env!("CARGO_PKG_VERSION")),
+        Some(&source),
+    );
+    let (code, out, _, calls, left) = upgrade(&same, &[]);
+    assert_eq!((code, calls.as_str(), left), (0, "", 0));
+    assert!(out.contains("is the latest version"), "{out}");
 }
