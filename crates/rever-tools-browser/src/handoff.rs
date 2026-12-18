@@ -20,6 +20,13 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(BrowserWaitForUser);
 }
 
+/// How long a wait lasts. The schema's maximum is not checked before the call.
+fn wait_ms(asked: Option<f64>) -> u64 {
+    asked
+        .map_or(DEFAULT_WAIT_MS, |ms| ms as u64)
+        .min(MAX_WAIT_MS)
+}
+
 /// The number of the tab the required `tab` argument names.
 async fn tab_number(ctx: &ToolContext, args: &Args) -> Result<u32, String> {
     let tab = TabRef::parse(args.0.get("tab"))?.ok_or("tab is required, like t3")?;
@@ -60,7 +67,7 @@ tool!(
     BrowserWaitForUser,
     ToolDef::new(
         "browser_wait_for_user",
-        "Wait until the user gives back a tab you handed off with browser_hand_off, or took over. Returns one word: done (the user pressed Continue), closed (the tab closed), stopped (the user pressed Stop: leave the tab alone and end your turn) or timeout (call it again later). It returns at once with done when the user does not hold the tab. You learn nothing about what the user did.",
+        "Wait until the user gives back a tab you handed off with browser_hand_off, or took over. Returns how the wait ended: done (the user pressed Continue), closed (the tab closed), stopped (the user pressed Stop: end your work on that site and your turn), timeout (call it again later) or not handed off (you never handed this tab off). You learn nothing about what the user did, and the requests the tab sent while the user had it stay hidden from you.",
         schema(
             json!({
                 "tab": tab_ref_schema("The tab you handed off, as an id like t3 or an index"),
@@ -77,9 +84,7 @@ tool!(
     |ctx, args| {
         let outcome = match tab_number(ctx, args).await {
             Ok(number) => {
-                let wait_ms = args
-                    .opt_number("timeoutMs")
-                    .map_or(DEFAULT_WAIT_MS, |ms| ms as u64);
+                let wait_ms = wait_ms(args.opt_number("timeoutMs"));
                 let waited = tokio::time::timeout(
                     Duration::from_millis(wait_ms),
                     ctx.browser.wait_for_user(number),
@@ -103,6 +108,9 @@ tool!(
             }
             UserOutcome::Timeout => {
                 "timeout. The user still has the tab. Call browser_wait_for_user again, or end your turn."
+            }
+            UserOutcome::NotHandedOff => {
+                "not handed off. You never handed this tab to the user. Call browser_hand_off first if the user must do a step."
             }
         }
         .to_owned())
@@ -213,7 +221,9 @@ mod tests {
                     }
                     Some(ControlState::Stopped) => return Ok(UserOutcome::Stopped),
                     Some(state) if state.user_has_it() => {}
-                    _ => return Ok(UserOutcome::Done),
+                    // Given back: the app knows the tab was handed off before.
+                    Some(_) => return Ok(UserOutcome::Done),
+                    None => return Ok(UserOutcome::NotHandedOff),
                 }
                 let (sender, answered) = oneshot::channel();
                 self.waits.lock().unwrap().push((number, sender));
@@ -342,19 +352,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_wait_on_a_tab_never_handed_off_says_so() {
+        let browser = Handoffs::with_agent_tab(3);
+        browser.tabs.lock().unwrap().push(TabInfo {
+            number: 4,
+            ..TabInfo::default()
+        });
+        let text = call(
+            &BrowserWaitForUser,
+            &context(&browser),
+            json!({ "tab": "t4" }),
+        )
+        .await;
+        assert!(text.unwrap().starts_with("not handed off."));
+    }
+
+    #[tokio::test]
     async fn a_drive_call_is_refused_while_handed_off_and_runs_after_continue() {
         let browser = Handoffs::with_agent_tab(3);
         hand_off(&context(&browser)).await.unwrap();
         let click = json!({ "ref": "r1" });
         let tabs = browser.tabs().await.unwrap();
-        let refusal = held_refusal("browser_click", &click, &tabs).expect("refused");
+        let refusal = held_refusal("browser_click", &click, true, &tabs).expect("refused");
         assert!(
             refusal.contains("the user has control of this tab"),
             "{refusal}"
         );
         browser.press_continue(3);
         let tabs = browser.tabs().await.unwrap();
-        assert_eq!(held_refusal("browser_click", &click, &tabs), None);
+        assert_eq!(held_refusal("browser_click", &click, true, &tabs), None);
     }
 
     /// Every tool of this crate, called from outside with arguments aimed at the
@@ -450,5 +476,13 @@ mod tests {
             BrowserHandOff.def().input_schema["required"],
             json!(["tab", "reason"])
         );
+    }
+
+    #[test]
+    fn a_wait_never_outlasts_the_documented_maximum() {
+        assert_eq!(wait_ms(None), DEFAULT_WAIT_MS);
+        assert_eq!(wait_ms(Some(5_000.0)), 5_000);
+        assert_eq!(wait_ms(Some(1e18)), MAX_WAIT_MS);
+        assert_eq!(wait_ms(Some(f64::INFINITY)), MAX_WAIT_MS);
     }
 }

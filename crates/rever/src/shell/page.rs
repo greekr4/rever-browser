@@ -125,6 +125,7 @@ impl Browser {
     fn handoff_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let state = self.handoff_pill_state();
         let shown = state.is_some();
+        self.pill_tab.set(shown.then(|| self.tabs[self.active].id));
         self.handoff_pill
             .update(cx, |pill, cx| pill.set_state(state, cx));
         shown.then(|| self.handoff_pill.clone().into_any_element())

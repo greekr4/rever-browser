@@ -80,6 +80,8 @@ pub enum UserOutcome {
     Stopped,
     /// The wait ran out first.
     Timeout,
+    /// No agent handed this tab to the user, so there is nothing to wait for.
+    NotHandedOff,
 }
 
 impl UserOutcome {
@@ -89,6 +91,7 @@ impl UserOutcome {
             UserOutcome::Closed => "closed",
             UserOutcome::Stopped => "stopped",
             UserOutcome::Timeout => "timeout",
+            UserOutcome::NotHandedOff => "not handed off",
         }
     }
 }
@@ -109,10 +112,24 @@ pub enum Approval {
     TimedOut,
 }
 
-/// The tab a drive call of `tool` acts on, as an index of `tabs`: its `tab`
-/// argument, else the selected tab. `None` when the call names no tab (listing or
-/// opening tabs) or the argument is bad, which the tool itself then reports.
-pub fn drive_target(tool: &str, args: &Value, tabs: &[TabInfo]) -> Option<usize> {
+/// Read tools that show what is in a page: refused on a tab the user holds as the
+/// drive tools are. Listing tabs and waiting for the user stay open.
+pub const PAGE_READS: &[&str] = &[
+    "browser_screenshot",
+    "browser_snapshot",
+    "browser_wait_for",
+    "console_exceptions",
+    "console_get_props",
+    "console_logs",
+    "dom_extract",
+    "get_ws_frames",
+];
+
+/// The tab an outside call of `tool` acts on, as an index of `tabs`: its `tab`
+/// argument when the tool takes one (`takes_tab`), else the selected tab. A `tab`
+/// the tool does not read never counts. `None` when the call names no tab (listing
+/// or opening tabs) or the argument is bad, which the tool itself then reports.
+pub fn drive_target(tool: &str, args: &Value, takes_tab: bool, tabs: &[TabInfo]) -> Option<usize> {
     let named = || match TabRef::parse(args.get("tab")) {
         Ok(Some(tab)) => tab.index_in(tabs).ok(),
         _ => None,
@@ -130,15 +147,15 @@ pub fn drive_target(tool: &str, args: &Value, tabs: &[TabInfo]) -> Option<usize>
             // finish skips a tab the user holds: the app refuses to close it.
             _ => None,
         },
-        _ if args.get("tab").is_some_and(|tab| !tab.is_null()) => named(),
+        _ if takes_tab && args.get("tab").is_some_and(|tab| !tab.is_null()) => named(),
         _ => tabs.iter().position(|tab| tab.active),
     }
 }
 
-/// Why an outside drive call of `tool` must not run now: the tab it acts on is held
-/// by the user.
-pub fn held_refusal(tool: &str, args: &Value, tabs: &[TabInfo]) -> Option<String> {
-    let tab = &tabs[drive_target(tool, args, tabs)?];
+/// Why an outside drive or page read call of `tool` must not run now: the tab it
+/// acts on is held by the user. `takes_tab`: the tool's schema has a `tab` argument.
+pub fn held_refusal(tool: &str, args: &Value, takes_tab: bool, tabs: &[TabInfo]) -> Option<String> {
+    let tab = &tabs[drive_target(tool, args, takes_tab, tabs)?];
     let state = tab.control.as_ref().filter(|state| state.user_has_it())?;
     Some(user_control_refusal(tab.number, state))
 }
@@ -174,23 +191,23 @@ mod tests {
 
     #[test]
     fn a_drive_call_on_a_held_tab_is_refused_with_the_wait_hint() {
-        let refusal = held_refusal("browser_click", &json!({ "ref": "r1" }), &tabs())
+        let refusal = held_refusal("browser_click", &json!({ "ref": "r1" }), true, &tabs())
             .expect("the selected tab is held");
         assert!(refusal.starts_with(USER_HAS_CONTROL), "{refusal}");
         assert!(refusal.contains("browser_wait_for_user"), "{refusal}");
         assert!(refusal.contains("t3"), "{refusal}");
-        let named = held_refusal("browser_navigate", &json!({ "tab": "t3" }), &tabs());
+        let named = held_refusal("browser_navigate", &json!({ "tab": "t3" }), true, &tabs());
         assert!(named.is_some());
     }
 
     #[test]
     fn a_drive_call_on_another_tab_runs() {
         assert_eq!(
-            held_refusal("browser_navigate", &json!({ "tab": "t5" }), &tabs()),
+            held_refusal("browser_navigate", &json!({ "tab": "t5" }), true, &tabs()),
             None
         );
         assert_eq!(
-            held_refusal("browser_click", &json!({ "tab": 0 }), &tabs()),
+            held_refusal("browser_click", &json!({ "tab": 0 }), true, &tabs()),
             None
         );
     }
@@ -198,10 +215,13 @@ mod tests {
     #[test]
     fn waiting_listing_and_opening_are_never_refused() {
         let held = json!({ "tab": "t3" });
-        assert_eq!(held_refusal("browser_wait_for_user", &held, &tabs()), None);
+        assert_eq!(
+            held_refusal("browser_wait_for_user", &held, true, &tabs()),
+            None
+        );
         for action in ["list", "open", "finish"] {
             let args = json!({ "action": action });
-            assert_eq!(held_refusal("browser_tabs", &args, &tabs()), None);
+            assert_eq!(held_refusal("browser_tabs", &args, true, &tabs()), None);
         }
     }
 
@@ -212,16 +232,33 @@ mod tests {
             json!({ "action": "select", "index": 1 }),
         ] {
             assert!(
-                held_refusal("browser_tabs", &args, &tabs()).is_some(),
+                held_refusal("browser_tabs", &args, true, &tabs()).is_some(),
                 "{args}"
             );
         }
     }
 
     #[test]
+    fn a_tab_argument_the_tool_does_not_read_never_moves_the_target() {
+        // set_viewport and browser_handle_dialog act on the shown tab (t3, held).
+        let elsewhere = json!({ "tab": "t5" });
+        for tool in ["set_viewport", "browser_handle_dialog"] {
+            assert!(
+                held_refusal(tool, &elsewhere, false, &tabs()).is_some(),
+                "{tool}"
+            );
+        }
+        // A tool that reads `tab` acts on t5, which the agent holds.
+        assert_eq!(
+            held_refusal("browser_snapshot", &elsewhere, true, &tabs()),
+            None
+        );
+    }
+
+    #[test]
     fn a_stopped_tab_tells_the_agent_to_leave_it() {
         let tabs = [tab(7, true, Some(ControlState::Stopped))];
-        let refusal = held_refusal("browser_type", &json!({}), &tabs).unwrap_or_default();
+        let refusal = held_refusal("browser_type", &json!({}), true, &tabs).unwrap_or_default();
         assert!(refusal.contains("stopped"), "{refusal}");
         assert!(!refusal.contains("browser_wait_for_user"), "{refusal}");
     }

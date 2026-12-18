@@ -32,14 +32,15 @@ impl UploadArm {
 
 /// The files for a picker of tab `number` opened by a document of `origin`. A picker
 /// of another tab or origin gets nothing and the files stay for theirs; an arm past
-/// its time is dropped.
+/// its time is dropped, and so is one that meets a tab the user holds (`held`).
 pub(crate) fn take_for(
     arm: &mut Option<UploadArm>,
     number: u32,
     origin: &str,
+    held: bool,
     now: Instant,
 ) -> Option<Vec<PathBuf>> {
-    if arm.as_ref().is_some_and(|armed| now >= armed.until) {
+    if held || arm.as_ref().is_some_and(|armed| now >= armed.until) {
         *arm = None;
     }
     let fits = arm.as_ref().is_some_and(|armed| {
@@ -67,15 +68,26 @@ mod tests {
     fn only_the_allowed_tab_and_origin_get_the_files() {
         let now = Instant::now();
         let mut arm = armed(Some((3, "https://a.test".into())), now);
-        assert_eq!(take_for(&mut arm, 4, "https://a.test", now), None);
-        assert_eq!(take_for(&mut arm, 3, "https://ads.test", now), None);
-        assert_eq!(take_for(&mut arm, 3, "null", now), None);
+        assert_eq!(take_for(&mut arm, 4, "https://a.test", false, now), None);
+        assert_eq!(take_for(&mut arm, 3, "https://ads.test", false, now), None);
+        assert_eq!(take_for(&mut arm, 3, "null", false, now), None);
         assert_eq!(
-            take_for(&mut arm, 3, "https://a.test", now),
+            take_for(&mut arm, 3, "https://a.test", false, now),
             Some(vec![PathBuf::from("/copy/report.pdf")])
         );
         // Taken once.
-        assert_eq!(take_for(&mut arm, 3, "https://a.test", now), None);
+        assert_eq!(take_for(&mut arm, 3, "https://a.test", false, now), None);
+    }
+
+    #[test]
+    fn a_tab_the_user_holds_or_stopped_never_gets_armed_files() {
+        let now = Instant::now();
+        let mut arm = armed(Some((3, "https://a.test".into())), now);
+        assert_eq!(take_for(&mut arm, 3, "https://a.test", true, now), None);
+        // The files are gone, also for the agent's next try.
+        assert!(arm.is_none());
+        let mut arm = armed(None, now);
+        assert_eq!(take_for(&mut arm, 3, "https://a.test", true, now), None);
     }
 
     #[test]
@@ -83,13 +95,13 @@ mod tests {
         let now = Instant::now();
         let mut arm = armed(None, now);
         assert_eq!(
-            take_for(&mut arm, 9, "https://any.test", now + ARM_TTL),
+            take_for(&mut arm, 9, "https://any.test", false, now + ARM_TTL),
             None
         );
         assert!(arm.is_none());
         assert!(UploadArm::new(Vec::new(), None, now).is_none());
         // The app's own agents: any picker within the time.
         let mut arm = armed(None, now);
-        assert!(take_for(&mut arm, 9, "https://any.test", now).is_some());
+        assert!(take_for(&mut arm, 9, "https://any.test", false, now).is_some());
     }
 }

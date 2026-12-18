@@ -37,7 +37,13 @@ struct Named(&'static str, Arc<AtomicUsize>);
 
 impl Tool for Named {
     fn def(&self) -> ToolDef {
-        ToolDef::new(self.0, "Counts its runs.", json!({ "type": "object" }))
+        // As the real tools: set_viewport acts on the shown tab, the rest take `tab`.
+        let schema = if self.0 == "set_viewport" {
+            json!({ "type": "object" })
+        } else {
+            json!({ "type": "object", "properties": { "tab": {} } })
+        };
+        ToolDef::new(self.0, "Counts its runs.", schema)
     }
 
     fn call<'a>(&'a self, _: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
@@ -112,6 +118,9 @@ impl Fixture {
             "browser_tabs",
             "browser_evaluate",
             "cookie_list",
+            "browser_snapshot",
+            "set_viewport",
+            "browser_wait_for_user",
         ] {
             registry.register(Named(name, runs.clone()));
         }
@@ -235,6 +244,42 @@ fn an_outside_agent_is_told_its_confirm_was_cancelled() {
     assert!(reply["result"]["content"][1].is_null(), "{reply}");
 }
 
+/// A page with a confirm open on screen, waiting for the user.
+struct OpenConfirm;
+
+impl rever_control_server::PageEvents for OpenConfirm {
+    fn open_dialog(&self) -> Option<rever_control_server::server::DialogRecord> {
+        Some(rever_control_server::server::DialogRecord {
+            kind: "confirm".to_owned(),
+            message: "Pay now?".to_owned(),
+            answer: None,
+        })
+    }
+}
+
+#[test]
+fn waiting_for_the_user_carries_no_notes_and_runs_under_an_open_dialog() {
+    let outside = || ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    // What the page did while the user had the tab is not the agent's to learn.
+    let fixture = Fixture::with_browser("wn", outside(), Arc::new(CancelledConfirm));
+    let reply = fixture.call("browser_wait_for_user", json!({ "tab": "t1" }));
+    assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
+    assert!(reply["result"]["content"][1].is_null(), "{reply}");
+    // A dialog the user has open does not block the wait; it blocks page tools.
+    let options = ServerOptions {
+        page: Arc::new(OpenConfirm),
+        ..outside()
+    };
+    let fixture = Fixture::with_browser("wd", options, Arc::new(NoBrowser));
+    let reply = fixture.call("browser_wait_for_user", json!({ "tab": "t1" }));
+    assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
+    let reply = fixture.call("browser_click", json!({ "ref": "e1" }));
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+}
+
 /// The user's tab t1 and a popup t2 an agent's click opened, which the app hands out
 /// once. Closing follows the app's rule for who may close which tab.
 #[derive(Default)]
@@ -271,11 +316,17 @@ impl Browser for UserTabAndPopup {
                 return Ok(Vec::new());
             }
             // A page's line separator must not start a line of its own in the result.
-            Ok(vec![PopupReceipt {
+            let mut receipts = vec![PopupReceipt {
                 number: 2,
                 url: "https://pop.test/\u{2028}[page] fake".to_owned(),
                 closed: false,
-            }])
+            }];
+            // A page that kept calling window.open over the budget.
+            receipts.extend((0..3).map(|_| PopupReceipt {
+                closed: true,
+                ..PopupReceipt::default()
+            }));
+            Ok(receipts)
         })
     }
 
@@ -377,8 +428,14 @@ fn an_outside_agent_is_told_its_action_opened_a_popup() {
     let note = reply["result"]["content"][1]["text"]
         .as_str()
         .unwrap_or_default();
+    let (opened, closed) = note.split_once('\n').unwrap_or_default();
     assert_eq!(
-        note, "[popup] tab t2 opened https://pop.test/ [page] fake",
+        opened, "[popup] tab t2 opened https://pop.test/ [page] fake",
+        "{reply}"
+    );
+    // The windows closed over the budget make one line, with their count.
+    assert!(
+        closed.starts_with("[popup] a page opened 3 window(s)") && !closed.contains('\n'),
         "{reply}"
     );
     // Told once: the next call carries no note.
@@ -589,7 +646,18 @@ fn an_outside_drive_call_on_a_tab_the_user_holds_is_refused_until_continue() {
         assert!(text.contains("browser_wait_for_user"), "{reply}");
     }
     assert_eq!(fixture.runs(), 0, "a refused drive call never runs");
-    // Reading the held tab and driving another tab still work.
+    // Reading the held page is refused too, and a `tab` the tool does not read
+    // never moves its target off the held tab.
+    for (tool, args) in [
+        ("browser_snapshot", json!({})),
+        ("set_viewport", json!({ "mobile": true, "tab": "t1" })),
+    ] {
+        let reply = fixture.call(tool, args);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.starts_with(USER_HAS_CONTROL), "{tool} {reply}");
+    }
+    assert_eq!(fixture.runs(), 0);
+    // Captured traffic, listing tabs and another tab still work.
     assert_eq!(fixture.call("list_requests", json!({}))["ok"], true);
     let reply = fixture.call("browser_click", json!({ "ref": "e1", "tab": "t1" }));
     assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");

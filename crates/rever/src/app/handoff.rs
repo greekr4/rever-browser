@@ -2,10 +2,14 @@
 //! approvals the pill asks for, what the user's presses do, and what the pill and the
 //! favicon ring show. Keyed on the stable tab id, never on a tab's index.
 
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
 use gpui::Context;
+use net::tap::NetworkTapEvent;
+use rever_core::traffic::{RequestPatch, TrafficStore};
 use rever_tools_api::handoff::{
     Approval, ApprovalKind, ControlState, UserOutcome, handed_off, user_control_refusal,
 };
@@ -13,11 +17,61 @@ use rever_ui_menus::handoff_pill::{
     ApprovalRequest, HandoffAction, HandoffPillState, REASON_LIMIT, clean_agent_text,
 };
 
-use super::{Browser, TabKind};
-use crate::bridge::Command;
+use super::space::SCAN_SPACE;
+use super::{Browser, Tab, TabKind};
+use crate::bridge::{Command, Target};
 use crate::engine::TabId;
 
+/// The longest an approval waits for the user, whatever the tool asks.
+pub(crate) const APPROVAL_MAX_WAIT: Duration = Duration::from_secs(120);
+
 type Answer<T> = oneshot::Sender<Result<T, String>>;
+
+/// The engine ids of the tabs the user holds now, shared with the network tap.
+pub(crate) type HeldTabs = Arc<Mutex<HashSet<u64>>>;
+
+/// The request an event of the tap belongs to, and its tab when the event says.
+pub(crate) fn tap_request(event: &NetworkTapEvent) -> (String, Option<u64>) {
+    match event {
+        NetworkTapEvent::Request { id, webview_id, .. }
+        | NetworkTapEvent::WebSocketOpened { id, webview_id, .. } => (id.clone(), *webview_id),
+        NetworkTapEvent::Response { id, .. } | NetworkTapEvent::WebSocketFrame { id, .. } => {
+            (id.clone(), None)
+        }
+    }
+}
+
+/// Mark the stored request `id` when its tab is held now: something the user sent
+/// or got there (a sign in, a code) stays private to them. A page's inline scripts
+/// are marked with it. Call it after the event is stored.
+pub(crate) fn mark_held(store: &Mutex<TrafficStore>, held: &HeldTabs, id: &str, tab: Option<u64>) {
+    let held = held
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if held.is_empty() {
+        return;
+    }
+    let mut store = store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(tab) = tab.or_else(|| store.get(id).and_then(|entry| entry.tab_id)) else {
+        return;
+    };
+    if !held.contains(&tab) {
+        return;
+    }
+    let inline = (1..=super::MAX_INLINE_SCRIPTS).map(|n| format!("{id}.inline-{n}"));
+    for id in std::iter::once(id.to_owned()).chain(inline) {
+        if store.get(&id).is_some_and(|entry| !entry.user_held) {
+            let patch = RequestPatch {
+                request_id: id,
+                user_held: Some(true),
+                ..RequestPatch::default()
+            };
+            store.upsert(patch, 0);
+        }
+    }
+}
 
 /// An approval the pill shows on one tab until the user answers or it times out.
 pub(crate) struct PendingApproval {
@@ -37,6 +91,9 @@ pub(crate) struct Handoffs {
     waits: Vec<(TabId, Answer<UserOutcome>)>,
     approvals: Vec<PendingApproval>,
     tickets: u64,
+    /// Tabs an agent handed to the user since they opened: a wait on any other tab
+    /// answers `not handed off`.
+    handed: Vec<TabId>,
     /// When the user last denied an upload, on which tab and which origin.
     upload_denied: Vec<(TabId, String, Instant)>,
 }
@@ -49,6 +106,8 @@ impl Handoffs {
     /// Answer a wait at once when the user does not hold the tab (or it is gone);
     /// otherwise keep it until the user presses a button or the tab closes.
     fn wait(&mut self, tab: Option<(TabId, Option<&ControlState>)>, answer: Answer<UserOutcome>) {
+        // Waits that timed out on the agent's side are gone.
+        self.waits.retain(|(_, waiting)| !waiting.is_canceled());
         let outcome = match tab {
             None => UserOutcome::Closed,
             Some((_, Some(ControlState::Stopped))) => UserOutcome::Stopped,
@@ -56,7 +115,8 @@ impl Handoffs {
                 self.waits.push((id, answer));
                 return;
             }
-            Some(_) => UserOutcome::Done,
+            Some((id, _)) if self.handed.contains(&id) => UserOutcome::Done,
+            Some(_) => UserOutcome::NotHandedOff,
         };
         let _ = answer.send(Ok(outcome));
     }
@@ -145,24 +205,30 @@ impl Handoffs {
     pub(crate) fn closed(&mut self, tab: TabId) {
         self.finish(tab, UserOutcome::Closed);
         self.answer_approval(tab, Approval::Denied);
+        self.handed.retain(|id| *id != tab);
     }
 }
 
 /// What the user's press on the pill does to a tab's state, and what an agent
 /// waiting on it learns. `None` when the press does nothing in that state.
+/// `asking`: an approval waits on the tab, so Stop works on any tab but a stopped
+/// one (the approval is denied).
 fn after_press(
     state: Option<&ControlState>,
+    asking: bool,
     action: HandoffAction,
 ) -> Option<(ControlState, Option<UserOutcome>)> {
     use ControlState::{Agent, HandedOff, UserTookOver};
+    let stop = Some((ControlState::Stopped, Some(UserOutcome::Stopped)));
+    if asking && action == HandoffAction::Stop && state != Some(&ControlState::Stopped) {
+        return stop;
+    }
     match (state?, action) {
         (HandedOff { .. } | UserTookOver, HandoffAction::Continue) => {
             Some((Agent, Some(UserOutcome::Done)))
         }
         (Agent, HandoffAction::TakeOver) => Some((UserTookOver, None)),
-        (Agent | HandedOff { .. } | UserTookOver, HandoffAction::Stop) => {
-            Some((ControlState::Stopped, Some(UserOutcome::Stopped)))
-        }
+        (Agent | HandedOff { .. } | UserTookOver, HandoffAction::Stop) => stop,
         _ => None,
     }
 }
@@ -203,6 +269,116 @@ pub(crate) fn favicon_ring(state: Option<&ControlState>, asking: bool) -> Option
     }
 }
 
+/// Why an outside caller's `command` must not run: it reads, drives or moves the
+/// view away from a tab the user holds, or opens the site of a tab the user stopped.
+/// `asking` says whether an approval waits on a tab; `index_of` finds a target.
+fn held_command_refusal(
+    tabs: &[Tab],
+    active: usize,
+    asking: impl Fn(TabId) -> bool,
+    index_of: impl Fn(Option<Target>) -> Option<usize>,
+    command: &Command,
+) -> Option<String> {
+    let opens = match command {
+        Command::Navigate(_, url, _) | Command::NavigateTab(_, url, _) => Some(url),
+        Command::OpenTab(url, ..) => Some(url),
+        _ => None,
+    };
+    if let Some(refusal) = opens.and_then(|url| stopped_site_refusal(tabs, url)) {
+        return Some(refusal);
+    }
+    let held = |index: usize| {
+        let tab = tabs.get(index)?;
+        let state = tab
+            .control
+            .state
+            .as_ref()
+            .filter(|state| state.user_has_it())?;
+        Some(user_control_refusal(tab.id.0, state))
+    };
+    let index = match command {
+        Command::Page(target, _)
+        | Command::Navigate(target, ..)
+        | Command::Evaluate(target, ..)
+        | Command::Screenshot(target, _)
+        | Command::EvaluateIn(target, ..)
+        | Command::FrameOf(target, ..) => index_of(*target)?,
+        Command::NavigateTab(id, ..) | Command::EvaluateTab(id, ..) => {
+            tabs.iter().position(|tab| tab.id == *id)?
+        }
+        // These act on the shown tab whatever tab the call named.
+        Command::Back(_)
+        | Command::Forward(_)
+        | Command::Reload(_)
+        | Command::Input(..)
+        | Command::SetViewport(..)
+        | Command::ArmDialog(..) => active,
+        Command::SelectTab(index, _) => {
+            // The user's view and keys stay on the tab they hold or answer on.
+            if *index != active {
+                if let Some(refusal) = held(active) {
+                    return Some(refusal);
+                }
+                if let Some(shown) = tabs.get(active).filter(|shown| asking(shown.id)) {
+                    return Some(format!(
+                        "The user is answering an approval on t{}. Try again after they answer.",
+                        shown.id.0
+                    ));
+                }
+            }
+            *index
+        }
+        _ => return None,
+    };
+    held(index)
+}
+
+/// Why an outside caller may not open `url`: the user stopped the agent on a tab of
+/// that site, which ends the agent's work there while that tab is open.
+fn stopped_site_refusal(tabs: &[Tab], url: &str) -> Option<String> {
+    let parse = |url: &str| {
+        url::Url::parse(url)
+            .or_else(|_| url::Url::parse(&rever_core::address::normalize_address(url)))
+            .ok()
+            .map(|url| url.origin())
+            .filter(url::Origin::is_tuple)
+    };
+    let origin = parse(url)?;
+    let stopped = tabs.iter().find(|tab| {
+        tab.control.state == Some(ControlState::Stopped)
+            && parse(&tab.url).as_ref() == Some(&origin)
+    })?;
+    Some(format!(
+        "The user stopped the agent on {} (t{}). Do not open that site again. Tell the user and end your turn.",
+        origin.ascii_serialization(),
+        stopped.id.0
+    ))
+}
+
+/// Whether an approval may show on `tab`: an agent tab the user did not stop, or
+/// the user's own tab while it is the shown one.
+fn approval_refusal(tab: &Tab, shown: bool) -> Option<String> {
+    use rever_tools_api::tool::TabOwner;
+    let agents = tab.control.opened_by == TabOwner::Agent;
+    let stopped = tab.control.state == Some(ControlState::Stopped);
+    if stopped {
+        return Some(user_control_refusal(tab.id.0, &ControlState::Stopped));
+    }
+    (!agents && !shown).then(|| {
+        format!(
+            "t{} is the user's tab and not the one on screen. Ask for approval in your own tab, or in the tab the user sees.",
+            tab.id.0
+        )
+    })
+}
+
+/// Whether a real click, key or typed text of the user in `tab` takes it over: on
+/// an agent tab always, on the user's own tab only while an agent drives it now.
+fn takes_over(tab: &Tab, agent_drives: impl FnOnce() -> bool) -> bool {
+    tab.control.state == Some(ControlState::Agent)
+        && (tab.control.opened_by == rever_tools_api::tool::TabOwner::Agent || agent_drives())
+}
+
 impl Browser {
     fn tab_numbered(&self, number: u32) -> Option<usize> {
         self.tabs.iter().position(|tab| tab.id.0 == number)
@@ -225,10 +401,12 @@ impl Browser {
         favicon_ring(tab.control.state.as_ref(), asking)
     }
 
-    /// A press on the shown tab's pill. Only the user reaches this: the pill is app
-    /// UI that no page and no tool can press.
+    /// A press on the pill. Only the user reaches this: the pill is app UI that no
+    /// page and no tool can press. It acts on the tab the pill was drawn for, which is
+    /// not the shown one when the shown tab changed since.
     pub(crate) fn press_pill(&mut self, action: HandoffAction, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let drawn = self.pill_tab.get();
+        let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == drawn) else {
             return;
         };
         let id = tab.id;
@@ -241,16 +419,57 @@ impl Browser {
                 self.handoffs.answer_approval(id, approval);
             }
             _ => {
-                let Some((next, outcome)) = after_press(tab.control.state.as_ref(), action) else {
+                let asking = self.handoffs.approval_on(id).is_some();
+                let Some((next, outcome)) = after_press(tab.control.state.as_ref(), asking, action)
+                else {
                     return;
                 };
+                if next == ControlState::Stopped {
+                    self.handoffs.answer_approval(id, Approval::Denied);
+                }
+                if next == ControlState::UserTookOver {
+                    self.dialog_answer = None;
+                }
+                // Files an agent armed never reach a picker once the user holds a tab.
+                if next.user_has_it() {
+                    self.upload_arm = None;
+                }
                 tab.control.state = Some(next);
                 if let Some(outcome) = outcome {
                     self.handoffs.finish(id, outcome);
                 }
+                self.sync_held_tabs();
             }
         }
         cx.notify();
+    }
+
+    /// Tell the network tap which tabs the user holds now.
+    pub(crate) fn sync_held_tabs(&self) {
+        let held = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.control
+                    .state
+                    .as_ref()
+                    .is_some_and(ControlState::user_has_it)
+            })
+            .filter_map(|tab| self.engine.webview_u64(tab.id))
+            .collect();
+        *self
+            .held_tabs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = held;
+    }
+
+    /// Whether the user holds the tab with this id.
+    pub(crate) fn user_holds(&self, id: TabId) -> bool {
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.control.state.as_ref())
+            .is_some_and(ControlState::user_has_it)
     }
 
     /// A real click or key press of the user in the page. Synthetic input of the
@@ -259,8 +478,11 @@ impl Browser {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        if tab.control.state == Some(ControlState::Agent) && self.agent_on(tab) {
+        if takes_over(tab, || self.agent_on(tab)) {
             self.tabs[self.active].control.state = Some(ControlState::UserTookOver);
+            self.dialog_answer = None;
+            self.upload_arm = None;
+            self.sync_held_tabs();
             cx.notify();
         }
     }
@@ -269,20 +491,13 @@ impl Browser {
     /// The control server already refuses drive tools on such a tab; this stops a
     /// command of a call that started before the user took the tab.
     pub(super) fn held_refusal(&self, command: &Command) -> Option<String> {
-        let index = match command {
-            Command::Navigate(target, ..) => self.target_index(*target)?,
-            Command::Back(_) | Command::Forward(_) | Command::Reload(_) | Command::Input(..) => {
-                self.active
-            }
-            _ => return None,
-        };
-        let tab = self.tabs.get(index)?;
-        let state = tab
-            .control
-            .state
-            .as_ref()
-            .filter(|state| state.user_has_it())?;
-        Some(user_control_refusal(tab.id.0, state))
+        held_command_refusal(
+            &self.tabs,
+            self.active,
+            |id| self.handoffs.approval_on(id).is_some(),
+            |target| self.target_index(target),
+            command,
+        )
     }
 
     pub(super) fn hand_off(
@@ -298,8 +513,19 @@ impl Browser {
         if tab.kind != TabKind::Web {
             return Err("This tab is not a page. Only a page tab can be handed off.".to_owned());
         }
+        if tab.space == SCAN_SPACE {
+            return Err("This tab belongs to the scan. It cannot be handed off.".to_owned());
+        }
         let reason = clean_agent_text(reason, REASON_LIMIT).unwrap_or_default();
         tab.control.state = Some(handed_off(number, tab.control.state.as_ref(), reason)?);
+        let id = tab.id;
+        if !self.handoffs.handed.contains(&id) {
+            self.handoffs.handed.push(id);
+        }
+        // An answer armed before the hand-off would answer the user's dialog.
+        self.dialog_answer = None;
+        self.upload_arm = None;
+        self.sync_held_tabs();
         cx.notify();
         Ok(())
     }
@@ -327,6 +553,11 @@ impl Browser {
             let _ = answer.send(Err(format!("no open tab t{number}")));
             return;
         };
+        if let Some(refusal) = approval_refusal(&self.tabs[index], index == self.active) {
+            let _ = answer.send(Err(refusal));
+            return;
+        }
+        let timeout = timeout.min(APPROVAL_MAX_WAIT);
         let id = self.tabs[index].id;
         let origin = url::Url::parse(&self.tabs[index].url)
             .map(|url| url.origin())
@@ -380,7 +611,7 @@ impl Browser {
                 id,
                 String::new(),
                 ApprovalKind::UploadFile,
-                "report.pdf".to_owned(),
+                "report.pdf\nfrom ~/Downloads to shop.test".to_owned(),
                 answer,
             );
         }
@@ -416,12 +647,19 @@ mod tests {
         let tab = TabId(3);
         assert_eq!(wait_now(&mut handoffs, None), Some(UserOutcome::Closed));
         let agent = ControlState::Agent;
+        // A tab never handed off has nothing to wait for.
         assert_eq!(
             wait_now(&mut handoffs, Some((tab, Some(&agent)))),
-            Some(UserOutcome::Done)
+            Some(UserOutcome::NotHandedOff)
         );
         assert_eq!(
             wait_now(&mut handoffs, Some((tab, None))),
+            Some(UserOutcome::NotHandedOff)
+        );
+        // Given back before the agent asked: done.
+        handoffs.handed.push(tab);
+        assert_eq!(
+            wait_now(&mut handoffs, Some((tab, Some(&agent)))),
             Some(UserOutcome::Done)
         );
         let stopped = ControlState::Stopped;
@@ -431,6 +669,200 @@ mod tests {
         );
         assert_eq!(wait_now(&mut handoffs, Some((tab, Some(&held())))), None);
         assert_eq!(handoffs.waits.len(), 1);
+    }
+
+    #[test]
+    fn a_wait_the_agent_gave_up_on_is_dropped_by_the_next_one() {
+        let mut handoffs = Handoffs::default();
+        let state = held();
+        for _ in 0..5 {
+            // The receiver is dropped at once, as a timed out tool call drops it.
+            let (answer, _) = oneshot::channel();
+            handoffs.wait(Some((TabId(3), Some(&state))), answer);
+        }
+        assert_eq!(handoffs.waits.len(), 1);
+    }
+
+    #[test]
+    fn stop_during_an_approval_denies_it_and_stops_the_tab() {
+        let stopped = Some((ControlState::Stopped, Some(UserOutcome::Stopped)));
+        for state in [None, Some(ControlState::Agent), Some(held())] {
+            assert_eq!(
+                after_press(state.as_ref(), true, HandoffAction::Stop),
+                stopped,
+                "{state:?}"
+            );
+        }
+        assert_eq!(
+            after_press(Some(&ControlState::Stopped), true, HandoffAction::Stop),
+            None
+        );
+        // Without an approval a user's own tab has no Stop.
+        assert_eq!(after_press(None, false, HandoffAction::Stop), None);
+    }
+
+    mod refusals {
+        use rever_tools_api::tool::TabOwner;
+
+        use super::super::*;
+        use crate::app::space::SpaceId;
+
+        fn tab(number: u32, url: &str, state: Option<ControlState>) -> Tab {
+            let mut tab = Tab::new(TabId(number), SpaceId(0), url.to_owned(), "".into());
+            tab.control.opened_by = TabOwner::Agent;
+            tab.control.state = state;
+            tab
+        }
+
+        fn held() -> ControlState {
+            ControlState::HandedOff {
+                reason: "Sign in".into(),
+            }
+        }
+
+        /// t1 (the user's, shown) is held; t2 is the agent's.
+        fn tabs(shown: Option<ControlState>) -> Vec<Tab> {
+            vec![
+                tab(1, "https://bank.test/login", shown),
+                tab(2, "https://shop.test/", Some(ControlState::Agent)),
+            ]
+        }
+
+        fn refusal(tabs: &[Tab], asking: bool, command: &Command) -> Option<String> {
+            held_command_refusal(
+                tabs,
+                0,
+                |id| asking && id == TabId(1),
+                |target| match target {
+                    None => Some(0),
+                    Some(Target::Index(index)) => Some(index),
+                    Some(Target::Number(number)) => tabs.iter().position(|tab| tab.id.0 == number),
+                },
+                command,
+            )
+        }
+
+        fn answer<T>() -> oneshot::Sender<Result<T, String>> {
+            oneshot::channel().0
+        }
+
+        #[test]
+        fn reads_and_scripts_on_a_held_tab_are_refused() {
+            let tabs = tabs(Some(held()));
+            for command in [
+                Command::Screenshot(None, answer()),
+                Command::Page(None, answer()),
+                Command::Evaluate(Some(Target::Number(1)), "1".into(), answer()),
+                Command::EvaluateIn(None, None, "1".into(), answer()),
+                Command::EvaluateTab(TabId(1), "1".into(), answer()),
+            ] {
+                let refused = refusal(&tabs, false, &command).unwrap_or_default();
+                assert!(refused.contains("t1"), "{refused}");
+            }
+            // The agent's own tab reads as before.
+            let own = Command::Screenshot(Some(Target::Number(2)), answer());
+            assert_eq!(refusal(&tabs, false, &own), None);
+        }
+
+        #[test]
+        fn viewport_and_dialog_answers_on_a_held_shown_tab_are_refused() {
+            let tabs = tabs(Some(ControlState::UserTookOver));
+            for command in [
+                Command::SetViewport(true, answer()),
+                Command::ArmDialog(true, None, answer()),
+            ] {
+                assert!(refusal(&tabs, false, &command).is_some());
+            }
+            let free = self::tabs(None);
+            assert_eq!(
+                refusal(&free, false, &Command::SetViewport(true, answer())),
+                None
+            );
+        }
+
+        #[test]
+        fn the_user_view_stays_on_a_held_tab_or_an_open_approval() {
+            let select = Command::SelectTab(1, answer());
+            assert!(refusal(&tabs(Some(held())), false, &select).is_some());
+            let asked = refusal(&tabs(None), true, &select).unwrap_or_default();
+            assert!(asked.contains("approval"), "{asked}");
+            assert_eq!(refusal(&tabs(None), false, &select), None);
+        }
+
+        #[test]
+        fn a_stopped_site_is_closed_to_outside_agents_in_every_tab() {
+            let tabs = tabs(Some(ControlState::Stopped));
+            for command in [
+                Command::OpenTab("bank.test/account".into(), false, answer()),
+                Command::Navigate(
+                    Some(Target::Number(2)),
+                    "https://bank.test/x".into(),
+                    answer(),
+                ),
+            ] {
+                let refused = refusal(&tabs, false, &command).unwrap_or_default();
+                assert!(refused.contains("https://bank.test"), "{refused}");
+            }
+            let other = Command::OpenTab("https://news.test/".into(), false, answer());
+            assert_eq!(refusal(&tabs, false, &other), None);
+        }
+
+        #[test]
+        fn approvals_show_on_agent_tabs_and_the_shown_user_tab_only() {
+            let agents = tab(2, "https://a.test/", Some(ControlState::Agent));
+            assert_eq!(approval_refusal(&agents, false), None);
+            let stopped = tab(2, "https://a.test/", Some(ControlState::Stopped));
+            assert!(approval_refusal(&stopped, true).is_some());
+            let mut users = tab(1, "https://a.test/", None);
+            users.control.opened_by = TabOwner::User;
+            assert_eq!(approval_refusal(&users, true), None);
+            assert!(approval_refusal(&users, false).is_some());
+        }
+
+        #[test]
+        fn a_touch_takes_an_agent_tab_at_once_and_a_user_tab_only_while_driven() {
+            let agents = tab(2, "https://a.test/", Some(ControlState::Agent));
+            assert!(takes_over(&agents, || false));
+            let mut users = tab(1, "https://a.test/", Some(ControlState::Agent));
+            users.control.opened_by = TabOwner::User;
+            assert!(!takes_over(&users, || false));
+            assert!(takes_over(&users, || true));
+            let stopped = tab(2, "https://a.test/", Some(ControlState::Stopped));
+            assert!(!takes_over(&stopped, || true));
+        }
+
+        #[test]
+        fn traffic_of_a_held_tab_is_marked_and_stays_marked() {
+            use rever_core::traffic::{RequestPatch, TrafficStore};
+            let store = Mutex::new(TrafficStore::default());
+            let held = HeldTabs::default();
+            let send = |id: &str, tab: u64| {
+                store.lock().unwrap().upsert(
+                    RequestPatch {
+                        request_id: id.into(),
+                        url: Some("https://bank.test/login".into()),
+                        tab_id: Some(tab),
+                        ..RequestPatch::default()
+                    },
+                    1,
+                );
+            };
+            let marked = |id: &str| store.lock().unwrap().get(id).unwrap().user_held;
+            send("before", 7);
+            mark_held(&store, &held, "before", Some(7));
+            held.lock().unwrap().insert(7);
+            send("during", 7);
+            mark_held(&store, &held, "during", Some(7));
+            send("other", 8);
+            mark_held(&store, &held, "other", Some(8));
+            // A response finds its tab in the store.
+            mark_held(&store, &held, "before", None);
+            held.lock().unwrap().clear();
+            mark_held(&store, &held, "during", None);
+            assert!(marked("during"));
+            assert!(marked("before"), "answered while held");
+            assert!(!marked("other"));
+        }
     }
 
     #[test]
@@ -462,20 +894,20 @@ mod tests {
         let took = ControlState::UserTookOver;
         let stopped = ControlState::Stopped;
         assert_eq!(
-            after_press(Some(&held()), HandoffAction::Continue),
+            after_press(Some(&held()), false, HandoffAction::Continue),
             Some((ControlState::Agent, Some(UserOutcome::Done)))
         );
         assert_eq!(
-            after_press(Some(&took), HandoffAction::Continue),
+            after_press(Some(&took), false, HandoffAction::Continue),
             Some((ControlState::Agent, Some(UserOutcome::Done)))
         );
         assert_eq!(
-            after_press(Some(&agent), HandoffAction::TakeOver),
+            after_press(Some(&agent), false, HandoffAction::TakeOver),
             Some((ControlState::UserTookOver, None))
         );
         for state in [&agent, &took, &held()] {
             assert_eq!(
-                after_press(Some(state), HandoffAction::Stop),
+                after_press(Some(state), false, HandoffAction::Stop),
                 Some((ControlState::Stopped, Some(UserOutcome::Stopped)))
             );
         }
@@ -485,8 +917,8 @@ mod tests {
             HandoffAction::TakeOver,
             HandoffAction::Stop,
         ] {
-            assert_eq!(after_press(Some(&stopped), action), None);
-            assert_eq!(after_press(None, action), None);
+            assert_eq!(after_press(Some(&stopped), false, action), None);
+            assert_eq!(after_press(None, false, action), None);
         }
     }
 

@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::args::{Args, limit_prop, prop, schema, tab_prop};
 use crate::js::{js_key_order, utf16_len};
-use crate::{lock, ok_pretty, store};
+use crate::{held, lock, ok_pretty, store};
 
 /// The top level of a JSON document: an array's length or an object's keys.
 /// Members are skipped, not built: JSON.parse accepts values serde_json cannot
@@ -165,7 +165,12 @@ async fn list_requests(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult,
         ..ListFilter::default()
     };
     let store = store(ctx);
-    let rows: Vec<Summary> = store.list(&filter).into_iter().map(to_summary).collect();
+    let shown: Vec<_> = store
+        .list(&filter)
+        .into_iter()
+        .map(held::for_caller)
+        .collect();
+    let rows: Vec<Summary> = shown.iter().map(|entry| to_summary(entry)).collect();
     ok_pretty(&rows)
 }
 
@@ -276,6 +281,8 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let Some(entry) = store.get(request_id) else {
         return Err(format!("unknown requestId: {request_id}"));
     };
+    let shown = held::for_caller(entry);
+    let entry = &*shown;
     let text = if rever_tools_api::caller::is_external() {
         // A caller outside the app gets header names, not session secrets.
         let mut value = serde_json::to_value(entry).map_err(|error| error.to_string())?;
