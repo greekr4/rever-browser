@@ -342,11 +342,24 @@ fn name_words(name: &str) -> Vec<String> {
 }
 
 /// Field names of a one-time code, a PIN or a card, word by word: `otp_code`,
-/// `verificationCode`, `pinNumber`, `cardNumber`, `cvc`. Whole words only, so
-/// `footprint` or `shipping` stay visible.
+/// `verificationCode`, `pinNumber`, `cardNumber`, `cvc`, `userPwd`, `mb_pw`,
+/// `ssn`. Whole words only, so `footprint` or `shipping` stay visible.
 fn is_secret_field_words(name: &str) -> bool {
-    const SECRET: [&str; 10] = [
-        "otp", "totp", "hotp", "mfa", "2fa", "passcode", "pin", "cvv", "cvc", "csc",
+    const SECRET: [&str; 14] = [
+        "otp",
+        "totp",
+        "hotp",
+        "mfa",
+        "2fa",
+        "passcode",
+        "pin",
+        "cvv",
+        "cvc",
+        "csc",
+        "pw",
+        "pwd",
+        "ssn",
+        "cardnumber",
     ];
     const CODE_OF: [&str; 8] = [
         "verification",
@@ -362,7 +375,7 @@ fn is_secret_field_words(name: &str) -> bool {
     let has = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
     has(&SECRET)
         || (has(&["code"]) && has(&CODE_OF))
-        || (has(&["card"]) && has(&["number", "num", "no"]))
+        || (has(&["card", "cc"]) && has(&["number", "num", "no"]))
 }
 
 /// The decoded, lowercased parameter names of a query or fragment.
@@ -659,51 +672,332 @@ static JWT_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
         .expect("the pattern is a constant")
 });
 
+/// Whether a body field holds a secret. A credential header name (`cookie`,
+/// `authorization`, `cookies`) holds one whatever its value. Otherwise the name
+/// rules decide for a string. A number counts only under a name that is a
+/// secret by itself, so `max_tokens: 1024`, `session_count: 3` and `code: 404`
+/// stay visible.
+fn is_secret_body_field(key: &str, names: &[String], value: &Value) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if is_credential_header(key) || lower == "cookies" {
+        return !value.is_null();
+    }
+    let named = || is_secret_param_among(key, names);
+    match value {
+        Value::String(text) => !text.is_empty() && named(),
+        Value::Number(_) => named() && !is_loose_secret_name(&lower),
+        _ => false,
+    }
+}
+
+/// Names that are secrets only as text: `token` and `session` in a longer
+/// name, a bare `key`, and the sibling rules (`code`, `sig`).
+fn is_loose_secret_name(lower: &str) -> bool {
+    lower.contains("token")
+        || lower.contains("session")
+        || matches!(
+            lower,
+            "key" | "code" | "auth_code" | "authcode" | "sig" | "signature"
+        )
+}
+
+/// Every string at any depth masked, keys and numbers kept: the content of a
+/// secret-named object or array (`{"tokens": ["…"]}`, `{"session": {"id": "…"}}`).
+fn mask_strings(value: &mut Value) {
+    match value {
+        Value::String(text) if !text.is_empty() => "****".clone_into(text),
+        Value::Object(map) => map.values_mut().for_each(mask_strings),
+        Value::Array(items) => items.iter_mut().for_each(mask_strings),
+        _ => {}
+    }
+}
+
 /// Masks secret-named fields at any depth of a JSON body (`password`,
 /// `access_token`, `otp_code`, `code` beside `state`), keeping keys and
-/// structure, then JWTs and URL credentials as [`mask_urls_in`] does.
+/// structure, then JWTs and URL credentials as [`mask_urls_in`] does. A
+/// `{"key": "password", "value": "…"}` pair masks its value, not its name.
 pub fn mask_body_fields(value: &mut Value) {
-    fn fields(value: &mut Value) {
+    fn fields(value: &mut Value, parent: &str) {
         match value {
             Value::Object(map) => {
                 let names: Vec<String> = map.keys().map(|key| key.to_ascii_lowercase()).collect();
+                let pair = ["key", "field", "name"]
+                    .into_iter()
+                    .find_map(|key| Some((key, map.get(key)?.as_str()?.to_owned())))
+                    .filter(|_| map.contains_key("value"));
                 for (key, child) in map.iter_mut() {
-                    let scalar = match child {
-                        Value::String(text) => !text.is_empty(),
-                        Value::Number(_) => true,
-                        _ => false,
-                    };
-                    if scalar && is_secret_param_among(key, &names) {
-                        *child = Value::String("****".to_owned());
+                    if let Some((name_key, name)) = &pair {
+                        if key == name_key {
+                            continue;
+                        }
+                        if key == "value" {
+                            if is_secret_param_among(name, &[]) || is_credential_header(name) {
+                                match child {
+                                    Value::Number(_) => *child = "****".into(),
+                                    other => mask_strings(other),
+                                }
+                            } else {
+                                fields(child, key);
+                            }
+                            continue;
+                        }
+                    }
+                    // Stripe and the like: `{"card": {"number": "…"}}`.
+                    let card_number = parent.eq_ignore_ascii_case("card") && key == "number";
+                    let lower = key.to_ascii_lowercase();
+                    if card_number || is_secret_body_field(key, &names, child) {
+                        *child = "****".into();
+                    } else if (child.is_object() || child.is_array())
+                        && (is_credential_header(key)
+                            || (is_secret_param_among(key, &names)
+                                && !is_loose_secret_name(&lower))
+                            || lower.contains("token")
+                            || lower.contains("session"))
+                    {
+                        // Secret-named numbers first (`otpCode` under `mfa`), then every string.
+                        fields(child, key);
+                        mask_strings(child);
                     } else {
-                        fields(child);
+                        fields(child, key);
                     }
                 }
             }
-            Value::Array(items) => items.iter_mut().for_each(fields),
+            Value::Array(items) => items.iter_mut().for_each(|item| fields(item, parent)),
             _ => {}
         }
     }
-    fields(value);
+    fields(value, "");
     mask_urls_in(value);
 }
 
-/// A request or response body or a websocket frame as a caller outside the app
-/// may see it. JSON: [`mask_body_fields`], re-serialized only when something
-/// was masked. Form-encoded: secret-named values, JWTs and URLs inside values.
-/// Anything else (multipart, binary, text): JWTs and URL credentials in the
-/// text, the rest left alone.
-pub fn mask_body_secrets(body: &str) -> Cow<'_, str> {
-    if body.trim_start().starts_with(['{', '['])
-        && let Ok(mut parsed) = serde_json::from_str::<Value>(body)
+/// A JSON text with [`mask_body_fields`] applied: `None` when it is not JSON,
+/// `Some(None)` when nothing was masked, `Some(Some(text))` re-serialized.
+fn masked_json(text: &str) -> Option<Option<String>> {
+    if !text.trim_start().starts_with(['{', '[']) {
+        return None;
+    }
+    let mut parsed = serde_json::from_str::<Value>(text).ok()?;
+    let before = parsed.clone();
+    mask_body_fields(&mut parsed);
+    Some((parsed != before).then(|| parsed.to_string()))
+}
+
+/// A JSON body, also behind a BOM, an XSSI guard (`)]}'`, `for(;;);`), inside a
+/// JSONP call (`cb({...});`) or as JSON lines, masked by [`masked_json`].
+/// `None` when the body is none of these.
+fn mask_json_body(body: &str) -> Option<Cow<'_, str>> {
+    let done = |masked: Option<String>, wrap: &dyn Fn(String) -> String| match masked {
+        Some(masked) => Cow::Owned(wrap(masked)),
+        None => Cow::Borrowed(body),
+    };
+    let text = body.strip_prefix('\u{feff}').unwrap_or(body);
+    let head = &body[..body.len() - text.len()];
+    if let Some(masked) = masked_json(text) {
+        return Some(done(masked, &|json| format!("{head}{json}")));
+    }
+    // Guards that keep a JSON reply from running as a script.
+    let trimmed = text.trim_start();
+    for guard in [")]}'", "for(;;);", "while(1);"] {
+        if let Some(rest) = trimmed.strip_prefix(guard) {
+            let json = rest.strip_prefix(',').unwrap_or(rest).trim_start();
+            let prefix = &body[..body.len() - json.len()];
+            return masked_json(json).map(|masked| done(masked, &|json| format!("{prefix}{json}")));
+        }
+    }
+    // JSONP: `callback({...});`.
+    let call = text.trim_end();
+    if let Some(open) = call.find('(')
+        && let Some(inner) = call.strip_suffix(");").or_else(|| call.strip_suffix(')'))
+        && open < inner.len()
     {
-        let before = parsed.clone();
-        mask_body_fields(&mut parsed);
-        return if parsed == before {
-            Cow::Borrowed(body)
+        let name = call[..open].trim();
+        let callable = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_$.".contains(&b));
+        if callable && let Some(masked) = masked_json(&inner[open + 1..]) {
+            let (prefix, suffix) = (
+                &body[..body.len() - text.len() + open + 1],
+                &call[inner.len()..],
+            );
+            return Some(done(masked, &|json| format!("{prefix}{json}{suffix}")));
+        }
+    }
+    // JSON lines: every line one JSON value.
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let filled = lines.iter().filter(|line| !line.trim().is_empty()).count();
+    if filled >= 2 {
+        let mut out = String::with_capacity(body.len());
+        let mut changed = false;
+        out.push_str(head);
+        for line in &lines {
+            let bare = line.trim_end_matches(['\r', '\n']);
+            if bare.trim().is_empty() {
+                out.push_str(line);
+                continue;
+            }
+            match masked_json(bare)? {
+                Some(masked) => {
+                    changed = true;
+                    out.push_str(&masked);
+                    out.push_str(&line[bare.len()..]);
+                }
+                None => out.push_str(line),
+            }
+        }
+        return Some(if changed {
+            Cow::Owned(out)
         } else {
-            Cow::Owned(parsed.to_string())
+            Cow::Borrowed(body)
+        });
+    }
+    None
+}
+
+/// The values that follow a quoted secret-named key in text that looks like
+/// JSON but does not parse: a frame or body cut short, SSE `data:` lines, state
+/// inlined in HTML. One pass over the bytes, no backtracking.
+fn mask_quoted_secrets(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    // The index after the string that opens with the quote at `start`, or the
+    // end of the text when the string is cut off.
+    let string_end = |start: usize| {
+        let mut i = start + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => return i + 1,
+                _ => i += 1,
+            }
+        }
+        bytes.len()
+    };
+    let skip_space = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    // Stand-ins for the value kinds the field rule tells apart.
+    let (a_string, a_number) = (Value::String("x".to_owned()), Value::from(0));
+    let mut out = String::new();
+    let mut at = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let key_end = string_end(i);
+        let key = text
+            .get(i + 1..key_end.saturating_sub(1))
+            .unwrap_or_default();
+        let colon = skip_space(key_end);
+        if bytes.get(colon) != Some(&b':') {
+            i = key_end;
+            continue;
+        }
+        let start = skip_space(colon + 1);
+        let (end, number) = match bytes.get(start) {
+            Some(b'"') => (string_end(start), false),
+            Some(b) if b.is_ascii_digit() || *b == b'-' => {
+                let mut end = start + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_digit() || b".eE+-".contains(&bytes[end]))
+                {
+                    end += 1;
+                }
+                (end, true)
+            }
+            _ => {
+                i = start;
+                continue;
+            }
         };
+        let (value, empty) = if number {
+            (&a_number, start)
+        } else {
+            (&a_string, start + 2)
+        };
+        if end > empty && is_secret_body_field(key, &[], value) {
+            out.push_str(&text[at..start]);
+            out.push_str("\"****\"");
+            at = end;
+        }
+        i = end;
+    }
+    if at == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[at..]);
+    Cow::Owned(out)
+}
+
+/// A `multipart/form-data` body with the content of every secret-named part
+/// masked; part headers and file parts stay. `None` when the body is not
+/// multipart or nothing was masked.
+fn mask_multipart(body: &str) -> Option<String> {
+    let boundary = body.lines().next()?.trim_end();
+    if boundary.len() < 3 || !boundary.starts_with("--") {
+        return None;
+    }
+    let secret_part = |disposition: &str| {
+        let mut name = None;
+        for piece in disposition.split(';').map(str::trim) {
+            if piece
+                .get(..9)
+                .is_some_and(|head| head.eq_ignore_ascii_case("filename="))
+            {
+                return false;
+            }
+            if piece
+                .get(..5)
+                .is_some_and(|head| head.eq_ignore_ascii_case("name="))
+            {
+                name = Some(piece[5..].trim_matches('"'));
+            }
+        }
+        name.is_some_and(|name| is_secret_param_among(name, &[]) || is_credential_header(name))
+    };
+    let mut out = String::with_capacity(body.len());
+    let (mut in_headers, mut secret, mut masked, mut changed) = (false, false, false, false);
+    for line in body.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        if bare == boundary || bare.strip_prefix(boundary) == Some("--") {
+            (in_headers, secret) = (true, false);
+        } else if in_headers {
+            if bare.is_empty() {
+                (in_headers, masked) = (false, false);
+            } else if bare
+                .get(..20)
+                .is_some_and(|head| head.eq_ignore_ascii_case("content-disposition:"))
+            {
+                secret = secret_part(&bare[20..]);
+            }
+        } else if secret {
+            // The part's value: one `****`, whatever its length in lines.
+            if !masked {
+                out.push_str("****");
+                out.push_str(&line[bare.len()..]);
+                (masked, changed) = (true, true);
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    changed.then_some(out)
+}
+
+/// A request or response body or a websocket frame as a caller outside the app
+/// may see it. JSON (also behind an XSSI guard, in JSONP or as JSON lines):
+/// [`mask_body_fields`], re-serialized only when something was masked.
+/// Form-encoded: secret-named values, JWTs and URLs inside values. Multipart:
+/// the content of secret-named parts. Any other text (a cut-off JSON frame,
+/// HTML, script): values after a quoted secret-named key, JWTs and URL
+/// credentials, the rest left alone.
+pub fn mask_body_secrets(body: &str) -> Cow<'_, str> {
+    if let Some(masked) = mask_json_body(body) {
+        return masked;
     }
     if looks_like_form(body) {
         return match mask_url_parts(&format!("?{body}"), false) {
@@ -711,7 +1005,10 @@ pub fn mask_body_secrets(body: &str) -> Cow<'_, str> {
             None => Cow::Borrowed(body),
         };
     }
-    let urls = URL_IN_TEXT.replace_all(body, |found: &Captures| {
+    let multipart = mask_multipart(body);
+    let text = multipart.as_deref().unwrap_or(body);
+    let quoted = mask_quoted_secrets(text);
+    let urls = URL_IN_TEXT.replace_all(&quoted, |found: &Captures| {
         mask_url_secrets(&found[0]).into_owned()
     });
     let jwts = JWT_IN_TEXT.replace_all(&urls, |found: &Captures| {
@@ -1644,6 +1941,15 @@ mod tests {
             "cvc",
             "mfa_token",
             "oneTimeCode",
+            "pw",
+            "userPw",
+            "mb_pw",
+            "userPwd",
+            "user_pwd",
+            "ssn",
+            "cardnumber",
+            "ccNumber",
+            "cc_number",
         ] {
             assert!(is_secret_param_among(name, &[]), "{name}");
         }
@@ -1656,6 +1962,8 @@ mod tests {
             "promo_code",
             "opinion",
             "withCredentials",
+            "pwa",
+            "cc_email",
         ] {
             assert!(!is_secret_param_among(name, &[]), "{name}");
         }
@@ -1674,7 +1982,7 @@ mod tests {
         let json = r#"{"user":{"email":"a@b.test","password":"hunter2","mfa":{"code":"1","otpCode":482193}},"items":[{"accessToken":"t-1"}],"page":2}"#;
         assert_eq!(
             mask_body_secrets(json),
-            r#"{"user":{"email":"a@b.test","password":"****","mfa":{"code":"1","otpCode":"****"}},"items":[{"accessToken":"****"}],"page":2}"#
+            r#"{"user":{"email":"a@b.test","password":"****","mfa":{"code":"****","otpCode":"****"}},"items":[{"accessToken":"****"}],"page":2}"#
         );
         // A token response.
         assert_eq!(
@@ -1722,6 +2030,105 @@ mod tests {
                 "frames": [{ "opcode": 1, "payloadData": r#"{"type":"auth","password":"****"}"# }],
                 "content": { "text": r#"{"session":"****"}"# },
                 "title": "password=visible-in-a-title",
+            })
+        );
+    }
+
+    #[test]
+    fn json_that_does_not_parse_still_masks_quoted_secret_keys() {
+        // A frame cut at 1KB, SSE lines and state inlined in HTML.
+        let cut = r#"{"type":"auth","password":"hunter2","note":"aaaa"#;
+        assert_eq!(
+            mask_body_secrets(cut),
+            r#"{"type":"auth","password":"****","note":"aaaa"#
+        );
+        let cut_inside = r#"{"user":"kim","password":"hunt"#;
+        assert_eq!(
+            mask_body_secrets(cut_inside),
+            r#"{"user":"kim","password":"****""#
+        );
+        let sse = "data: {\"access_token\": \"at-1\", \"n\": 1}\n\ndata: {\"pin\": 1234}\n";
+        assert_eq!(
+            mask_body_secrets(sse),
+            "data: {\"access_token\": \"****\", \"n\": 1}\n\ndata: {\"pin\": \"****\"}\n"
+        );
+        let html = r#"<script id="__NEXT_DATA__">{"props":{"accessToken":"at-2","max_tokens":5}}</script>"#;
+        assert_eq!(
+            mask_body_secrets(html),
+            r#"<script id="__NEXT_DATA__">{"props":{"accessToken":"****","max_tokens":5}}</script>"#
+        );
+    }
+
+    #[test]
+    fn xssi_jsonp_and_json_lines_are_unwrapped() {
+        assert_eq!(
+            mask_body_secrets(")]}',\n{\"token\":\"t-1\",\"q\":1}"),
+            ")]}',\n{\"token\":\"****\",\"q\":1}"
+        );
+        assert_eq!(
+            mask_body_secrets("for(;;);{\"session\":{\"id\":\"s-1\"}}"),
+            "for(;;);{\"session\":{\"id\":\"****\"}}"
+        );
+        assert_eq!(
+            mask_body_secrets("cb_1({\"password\":\"p-1\",\"ok\":true});"),
+            "cb_1({\"password\":\"****\",\"ok\":true});"
+        );
+        assert_eq!(
+            mask_body_secrets("{\"a\":1}\r\n{\"token\":\"t-1\"}\r\n"),
+            "{\"a\":1}\r\n{\"token\":\"****\"}\r\n"
+        );
+        assert_eq!(
+            mask_body_secrets("\u{feff}{\"password\":\"p\"}"),
+            "\u{feff}{\"password\":\"****\"}"
+        );
+        // Nothing to hide: the same text back.
+        let plain = ")]}'\n{\"q\":1}";
+        assert!(matches!(mask_body_secrets(plain), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn multipart_masks_secret_parts_and_keeps_headers_and_files() {
+        let body = "------b1\r\nContent-Disposition: form-data; name=\"username\"\r\n\r\nkim\r\n------b1\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nhunter2\r\n------b1\r\nContent-Disposition: form-data; name=\"token\"; filename=\"token.txt\"\r\nContent-Type: text/plain\r\n\r\nfile body\r\n------b1--\r\n";
+        assert_eq!(
+            mask_body_secrets(body),
+            "------b1\r\nContent-Disposition: form-data; name=\"username\"\r\n\r\nkim\r\n------b1\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n****\r\n------b1\r\nContent-Disposition: form-data; name=\"token\"; filename=\"token.txt\"\r\nContent-Type: text/plain\r\n\r\nfile body\r\n------b1--\r\n"
+        );
+    }
+
+    #[test]
+    fn secret_containers_pairs_numbers_and_cookies_in_json_bodies() {
+        let mut value = serde_json::json!({
+            "tokens": ["t-1", "t-2"],
+            "token": { "value": "t-3", "expires": 3600 },
+            "card": { "number": "4111111111111111", "brand": "visa" },
+            "fields": [
+                { "key": "password", "value": "p-1" },
+                { "key": "sort_order", "value": "asc" },
+                { "field": "pin", "value": 1234 },
+            ],
+            "headers": { "cookie": "sid=s-1", "Set-Cookie": ["a=1"] },
+            "cookies": [{ "name": "sid", "value": "s-2" }],
+            "usage": { "max_tokens": 1024, "prompt_tokens": 12, "session_count": 3 },
+            "error": { "code": 404, "state": "missing" },
+            "key": "k-1",
+        });
+        mask_body_fields(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "tokens": ["****", "****"],
+                "token": { "value": "****", "expires": 3600 },
+                "card": { "number": "****", "brand": "visa" },
+                "fields": [
+                    { "key": "password", "value": "****" },
+                    { "key": "sort_order", "value": "asc" },
+                    { "field": "pin", "value": "****" },
+                ],
+                "headers": { "cookie": "****", "Set-Cookie": "****" },
+                "cookies": "****",
+                "usage": { "max_tokens": 1024, "prompt_tokens": 12, "session_count": 3 },
+                "error": { "code": 404, "state": "missing" },
+                "key": "****",
             })
         );
     }

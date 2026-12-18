@@ -119,14 +119,23 @@ fn export(ctx: &ToolContext, args: &Value, options: CodegenOptions) -> ToolResul
     let Some(entry) = store.get(request_id) else {
         return err(format!("unknown requestId: {request_id}"));
     };
-    let placeholders = rever_tools_api::caller::is_external()
+    let external = rever_tools_api::caller::is_external();
+    let placeholders = external
         .then(|| entry.request_headers.as_ref().map(placeholder_headers))
         .flatten();
+    // The same body rule as get_request, not codegen's older name list.
+    let body = entry.request_post_data.as_deref().map(|body| {
+        if external {
+            rever_core::secret_scan::mask_body_secrets(body)
+        } else {
+            body.into()
+        }
+    });
     let input = CodegenInput {
         method: &entry.method,
         url: &crate::shown_url(&entry.url),
         request_headers: placeholders.as_ref().or(entry.request_headers.as_ref()),
-        request_post_data: entry.request_post_data.as_deref(),
+        request_post_data: body.as_deref(),
     };
     ok(generate_code(&input, &options))
 }

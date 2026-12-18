@@ -109,9 +109,15 @@ fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
             if let Some(mask) = f.mask {
                 frame.insert("mask".to_owned(), mask.into());
             }
+            // Masked before the cut: a cut-off JSON frame no longer parses.
+            let payload = if rever_tools_api::caller::is_external() {
+                rever_core::secret_scan::mask_body_secrets(&f.payload_data)
+            } else {
+                f.payload_data.as_str().into()
+            };
             frame.insert(
                 "payload".to_owned(),
-                utf16_prefix(&f.payload_data, MAX_PAYLOAD_BYTES).into(),
+                utf16_prefix(&payload, MAX_PAYLOAD_BYTES).into(),
             );
             if truncated {
                 frame.insert("truncated".to_owned(), true.into());
@@ -840,5 +846,24 @@ mod tests {
             .unwrap();
         assert!(!outside.contains("s3cr3t-ws"), "{outside}");
         assert!(outside.contains(r#"\"room\":\"lobby\""#), "{outside}");
+    }
+
+    /// A frame longer than the 1KB cut is masked before it is cut.
+    #[tokio::test]
+    async fn get_ws_frames_masks_a_long_frame_before_cutting_it() {
+        let ctx = socket_ctx();
+        let payload = format!(
+            r#"{{"type":"auth","password":"s3cr3t-long","pad":"{}"}}"#,
+            "x".repeat(2_000)
+        );
+        lock(&ctx.traffic).append_ws_frame("ws1", frame(WsDirection::Sent, &payload, 110));
+        let args = json!({ "requestId": "ws1" });
+        let inside = call(&GetWsFrames, &ctx, args.clone()).await.unwrap();
+        assert!(inside.contains("s3cr3t-long"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&GetWsFrames, &ctx, args))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-long"), "{outside}");
+        assert!(outside.contains("\"truncated\": true"), "{outside}");
     }
 }

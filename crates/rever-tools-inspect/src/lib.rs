@@ -164,6 +164,8 @@ mod tests {
                     ("x-session", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"),
                     ("authorization", "Basic s3cr3t-basic"),
                 ])),
+                // Codegen's own list misses `otp_code`; the body rule does not.
+                request_post_data: Some(r#"{"otp_code":"s3cr3t-otp","n":1}"#.into()),
                 response_headers: Some(headers(&[("x-frame-options", "DENY")])),
                 response_body: Some("eval(atob('x'))".into()),
                 ..RequestPatch::default()
