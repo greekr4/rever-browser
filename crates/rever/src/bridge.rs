@@ -7,6 +7,7 @@ use std::str::FromStr;
 use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot;
 use rever_tools_api::handoff::{Approval, ApprovalKind, UserOutcome};
+use rever_tools_api::caller::AgentId;
 use rever_tools_api::tool::{
     BoxFuture, Browser, Cookie, DialogRecord, Input, OriginStorage, PageInfo, PopupReceipt, TabInfo,
 };
@@ -76,8 +77,9 @@ pub enum Command {
         std::time::Duration,
         Answer<Approval>,
     ),
-    /// The popups of outside agents' actions not reported yet; each is handed out once.
-    TakePopups(Answer<Vec<PopupReceipt>>),
+    /// The popups of this outside agent's actions not reported yet; each is handed out
+    /// once. `None` takes every agent's.
+    TakePopups(Option<AgentId>, Answer<Vec<PopupReceipt>>),
     ArmDialog(bool, Option<String>, Answer<()>),
     DialogHistory(usize, Answer<(bool, Vec<DialogRecord>)>),
     ClearDialogs(Answer<()>),
@@ -109,8 +111,8 @@ pub enum Command {
     /// A notice for the window's corner; nothing waits for it.
     Toast(rever_ui_menus::page_event_toast::PageEvent),
     /// A command a control client's tool call sent: the agent's, not the app's own.
-    /// The flag is set when the caller is outside the app (see `caller::is_external`).
-    ByAgent(Box<Command>, bool),
+    /// The id is set when the caller is outside the app (see `caller::agent`).
+    ByAgent(Box<Command>, Option<AgentId>),
 }
 
 /// Which tab a command acts on, for a public exploration's rule on agents' commands.
@@ -162,7 +164,7 @@ impl Command {
             | Command::Input(_, answer)
             | Command::SelectTab(_, answer)
             | Command::CloseTab(_, answer) => drop(answer.send(Err(error))),
-            Command::TakePopups(answer) => drop(answer.send(Err(error))),
+            Command::TakePopups(_, answer) => drop(answer.send(Err(error))),
             _ => {}
         }
     }
@@ -204,7 +206,7 @@ impl AppBrowser {
         let (answer, answered) = oneshot::channel();
         let command = make(answer);
         let command = if rever_control_server::in_tool_call() {
-            Command::ByAgent(Box::new(command), rever_tools_api::caller::is_external())
+            Command::ByAgent(Box::new(command), rever_tools_api::caller::agent())
         } else {
             command
         };
@@ -349,7 +351,8 @@ impl Browser for AppBrowser {
     }
 
     fn take_popups(&self) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
-        self.ask(Command::TakePopups)
+        let agent = rever_tools_api::caller::agent();
+        self.ask(|answer| Command::TakePopups(agent, answer))
     }
 
     fn cookies<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<Cookie>, String>> {
@@ -726,11 +729,11 @@ mod tests {
     async fn commands_sent_inside_tool_call_carry_agent_mark() {
         let (browser, mut queue) = handle();
         rever_control_server::as_tool_call(async { drop(browser.reload()) }).await;
-        let Ok(Command::ByAgent(inner, external)) = queue.try_recv() else {
+        let Ok(Command::ByAgent(inner, agent)) = queue.try_recv() else {
             panic!("the command carries no agent mark");
         };
         assert!(matches!(*inner, Command::Reload(_)));
-        assert!(!external);
+        assert_eq!(agent, None);
     }
 
     #[tokio::test]
@@ -738,10 +741,26 @@ mod tests {
         let (browser, mut queue) = handle();
         let call = async { drop(browser.reload()) };
         rever_control_server::as_tool_call(rever_tools_api::caller::as_external(call)).await;
-        let Ok(Command::ByAgent(_, external)) = queue.try_recv() else {
+        let Ok(Command::ByAgent(_, agent)) = queue.try_recv() else {
             panic!("the command carries no agent mark");
         };
-        assert!(external);
+        assert_eq!(agent, Some(rever_tools_api::caller::AgentId::legacy()));
+        // A caller that sent an id: its commands and its popup claim carry it.
+        let id = rever_tools_api::caller::AgentId::from_wire(Some("pid:42:7"));
+        let call = async {
+            drop(browser.reload());
+            drop(browser.take_popups());
+        };
+        rever_control_server::as_tool_call(rever_tools_api::caller::as_external_agent(
+            id.clone(),
+            call,
+        ))
+        .await;
+        assert!(matches!(queue.try_recv(), Ok(Command::ByAgent(_, Some(agent))) if agent == id));
+        let Ok(Command::ByAgent(popups, _)) = queue.try_recv() else {
+            panic!("the popup claim carries no agent mark");
+        };
+        assert!(matches!(&*popups, Command::TakePopups(Some(agent), _) if *agent == id));
     }
 
     #[tokio::test]

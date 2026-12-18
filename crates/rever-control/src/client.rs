@@ -25,6 +25,8 @@ pub struct ControlClient {
     writer: UnixStream,
     reader: BufReader<UnixStream>,
     token: String,
+    /// Sent with every call: which outside agent this is (see [`crate::agent`]).
+    agent: Option<String>,
 }
 
 /// Text blocks in wire order, including images encoded as data URLs.
@@ -58,11 +60,22 @@ impl ControlClient {
             writer: stream,
             reader,
             token: token.to_owned(),
+            agent: None,
         })
     }
 
+    /// Name the agent every call of this client comes from.
+    pub fn with_agent(mut self, agent: String) -> Self {
+        self.agent = Some(agent);
+        self
+    }
+
     pub fn request(&mut self, tool: &str, args: Value) -> Result<Value, String> {
-        let line = json!({ "token": self.token, "tool": tool, "args": args }).to_string();
+        let mut line = json!({ "token": self.token, "tool": tool, "args": args });
+        if let Some(agent) = &self.agent {
+            line["agent"] = json!(agent);
+        }
+        let line = line.to_string();
         self.writer
             .write_all(format!("{line}\n").as_bytes())
             .map_err(socket_error)?;
@@ -111,11 +124,33 @@ mod tests {
             reader: BufReader::new(socket.try_clone().unwrap()),
             writer: socket,
             token: String::new(),
+            agent: None,
         };
         assert_eq!(
             client.request("silent", json!({})).unwrap_err(),
             "control socket timed out after 600 s"
         );
+    }
+
+    #[test]
+    fn every_call_names_the_agent_when_one_is_set() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let mut client = ControlClient {
+            reader: BufReader::new(socket.try_clone().unwrap()),
+            writer: socket,
+            token: "t".to_owned(),
+            agent: None,
+        }
+        .with_agent("pid:42:7".to_owned());
+        let _ = client.request("browser_tabs", json!({}));
+        let mut line = String::new();
+        BufReader::new(peer).read_line(&mut line).unwrap();
+        let sent: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(sent["agent"], "pid:42:7");
+        assert_eq!(sent["tool"], "browser_tabs");
     }
 
     #[test]

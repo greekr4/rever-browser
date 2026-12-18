@@ -1,13 +1,61 @@
 //! Who made the running tool call. The control server marks calls from
 //! processes outside the app; a tool that hands out secrets masks them then.
 
+use std::sync::Arc;
+
 tokio::task_local! {
     static EXTERNAL: bool;
+    static AGENT: AgentId;
 }
 
-/// Run `call` as a call from outside the app.
+/// Which outside agent made a call, as revb derived it for its agent session (see
+/// `rever_control::agent`). Not a secret and not an authentication: another local
+/// agent could send the same id. Pages never see it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AgentId(Arc<str>);
+
+impl AgentId {
+    /// The one agent every caller that sends no id shares (an older revb).
+    pub const LEGACY: &str = "legacy";
+
+    pub fn legacy() -> Self {
+        Self(Arc::from(Self::LEGACY))
+    }
+
+    /// The id a caller sent. None, or one that is not a short plain token, is the
+    /// shared legacy agent.
+    pub fn from_wire(raw: Option<&str>) -> Self {
+        raw.filter(|raw| {
+            (1..=96).contains(&raw.len())
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
+        })
+        .map_or_else(Self::legacy, |raw| Self(Arc::from(raw)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Run `call` as a call from outside the app, by the shared legacy agent.
 pub async fn as_external<T>(call: impl Future<Output = T>) -> T {
     EXTERNAL.scope(true, call).await
+}
+
+/// Run `call` as a call from outside the app, by `agent`.
+pub async fn as_external_agent<T>(agent: AgentId, call: impl Future<Output = T>) -> T {
+    EXTERNAL.scope(true, AGENT.scope(agent, call)).await
+}
+
+/// The outside agent the running call came from; `None` for the app's own callers.
+pub fn agent() -> Option<AgentId> {
+    is_external().then(|| {
+        AGENT
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| AgentId::legacy())
+    })
 }
 
 /// Whether the running tool call came from outside the app. The app's own
@@ -25,5 +73,31 @@ mod tests {
         assert!(!is_external());
         assert!(as_external(async { is_external() }).await);
         assert!(!is_external());
+    }
+
+    #[tokio::test]
+    async fn an_outside_call_carries_its_agent_and_an_old_one_is_legacy() {
+        assert_eq!(agent(), None);
+        let id = AgentId::from_wire(Some("pid:42:7"));
+        assert_eq!(id.as_str(), "pid:42:7");
+        let seen = as_external_agent(id.clone(), async { (is_external(), agent()) }).await;
+        assert_eq!(seen, (true, Some(id)));
+        assert_eq!(
+            as_external(async { agent() }).await,
+            Some(AgentId::legacy())
+        );
+        assert_eq!(agent(), None);
+    }
+
+    #[test]
+    fn an_id_that_is_not_a_plain_token_is_the_legacy_agent() {
+        for raw in [None, Some(""), Some("a b"), Some("x\ny"), Some("é")] {
+            assert_eq!(AgentId::from_wire(raw), AgentId::legacy(), "{raw:?}");
+        }
+        assert_eq!(
+            AgentId::from_wire(Some("a".repeat(97).as_str())),
+            AgentId::legacy()
+        );
+        assert_eq!(AgentId::from_wire(Some("env:ci-1")).as_str(), "env:ci-1");
     }
 }

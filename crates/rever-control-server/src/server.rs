@@ -12,7 +12,7 @@ use rever_scope::scope::scope_off_warning;
 use rever_tool_profile::external_access::{
     APPROVAL_REQUIRED, DRIVE_TOOLS, external_may_call, refusal_message,
 };
-use rever_tools_api::caller::as_external;
+use rever_tools_api::caller::{AgentId, as_external_agent};
 use rever_tools_api::handoff::held_refusal;
 use rever_tools_api::tool::{Browser, Tool, ToolContext, ToolDef, ToolRegistry, one_line};
 use rever_tools_api::utils::{Content, ToolResult, err};
@@ -134,16 +134,18 @@ fn with_page_notes(
         let Some(answer) = dialog.answer.filter(|answer| answer.at >= since) else {
             continue;
         };
+        // Page text on one line: a message cannot start a line that reads as a note.
         lines.push(format!(
             "[page {}] \"{}\" → auto-answered {}",
             dialog.kind,
-            dialog.message,
+            one_line(&dialog.message),
             if answer.accept { "OK" } else { "Cancel" }
         ));
     }
     for filename in page.downloads_started_since(since) {
         lines.push(format!(
-            "[download started] \"{filename}\" → call wait_for_download for the saved file"
+            "[download started] \"{}\" → call wait_for_download for the saved file",
+            one_line(&filename)
         ));
     }
     if !lines.is_empty() {
@@ -167,12 +169,14 @@ async fn with_dialog_notes(mut res: ToolResult, since: i64, browser: &dyn Browse
             let answer = dialog
                 .answer
                 .filter(|answer| answer.by == "agent" && answer.at >= since)?;
+            // Page text on one line: a message cannot start a line that reads as a note.
+            let message = one_line(&dialog.message);
             Some(if answer.accept {
-                format!("[page {}] \"{}\" answered OK", dialog.kind, dialog.message)
+                format!("[page {}] \"{message}\" answered OK", dialog.kind)
             } else {
                 format!(
-                    "[page {}] \"{}\" was cancelled. Ask the user. If they agree, call browser_handle_dialog with accept true, then repeat the action.",
-                    dialog.kind, dialog.message
+                    "[page {}] \"{message}\" was cancelled. Ask the user. If they agree, call browser_handle_dialog with accept true, then repeat the action.",
+                    dialog.kind
                 )
             })
         })
@@ -187,9 +191,8 @@ async fn with_dialog_notes(mut res: ToolResult, since: i64, browser: &dyn Browse
 
 /// Tell an outside agent about windows its actions opened. Each became a tab of the
 /// agent's, so the note gives the id to read it by or to close it with. The app hands
-/// each one out once, so a popup that opened after an earlier call ended is told now.
-// shortcut: calls carry no caller id, so the next outside call gets the note even when
-// another outside agent's action opened the window; add one if two agents share an app.
+/// each one out once, to the agent whose action opened it, so a popup that opened
+/// after an earlier call ended is told at that agent's next call.
 async fn with_popup_notes(mut res: ToolResult, browser: &dyn Browser) -> ToolResult {
     let Ok(popups) = browser.take_popups().await else {
         return res;
@@ -332,6 +335,7 @@ impl Shared {
         name: &str,
         args: Value,
         access: Access,
+        agent: AgentId,
     ) -> ToolResult {
         let non_browser = !name.starts_with("browser_");
         if non_browser {
@@ -351,13 +355,14 @@ impl Shared {
         let since = now_ms();
         let context = self.context.clone();
         let page = self.page.clone();
+        let caller = agent.clone();
         // Its own task, so a tool that panics fails one call, not the session.
         let call = self.runtime.spawn(async move {
             let _busy = AgentBusy::enter(page);
             let call = as_tool_call(tool.call(&context, args));
             match access {
                 Access::Full => call.await,
-                Access::ReadOnly => as_external(call).await,
+                Access::ReadOnly => as_external_agent(caller, call).await,
             }
         });
         match call.await {
@@ -372,7 +377,7 @@ impl Shared {
                 let res = if access == Access::ReadOnly {
                     let browser = self.context.browser.as_ref();
                     let res = with_dialog_notes(res, since, browser).await;
-                    with_popup_notes(res, browser).await
+                    as_external_agent(agent, with_popup_notes(res, browser)).await
                 } else {
                     res
                 };
@@ -451,6 +456,7 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
         }
         let runtime = shared.runtime.clone();
         let inner = shared.clone();
+        let agent = AgentId::from_wire(call.agent.as_deref());
         // A socket thread is not a runtime thread, so blocking here is safe.
         let result = runtime.block_on(async move {
             // The user holds the tab this drive call acts on: only their button on
@@ -461,7 +467,9 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
                     return err(refusal);
                 }
             }
-            inner.call_with_activity(tool, &name, args, access).await
+            inner
+                .call_with_activity(tool, &name, args, access, agent)
+                .await
         });
         match serde_json::to_value(result) {
             Ok(value) => rever_control::socket::Reply::result(value),

@@ -884,22 +884,22 @@ fn saved_tab(tab: &Tab) -> bool {
     tab.kind == TabKind::Web && tab.space != SCAN_SPACE && tab.control.opened_by != TabOwner::Agent
 }
 
-/// The spaces of the tabs `session_json` saves, one per tab in the same order: the next
-/// start drops all spaces when the counts differ.
+/// The spaces of the tabs `session_json` saves, one per tab in the same order. A space
+/// none of them is in (one with only agent tabs) is left out: the next start drops all
+/// spaces when the counts differ or a space has no tab.
 fn spaces_json(tabs: &[Tab], spaces: &[Space], current: SpaceId) -> String {
-    let place = |space: SpaceId| {
-        spaces
-            .iter()
-            .position(|entry| entry.id == space)
-            .unwrap_or(0)
-    };
+    let saved: Vec<&Tab> = tabs
+        .iter()
+        .filter(|tab| !tab.url.is_empty() && saved_tab(tab))
+        .collect();
+    let kept: Vec<&Space> = spaces
+        .iter()
+        .filter(|space| saved.iter().any(|tab| tab.space == space.id))
+        .collect();
+    let place = |space: SpaceId| kept.iter().position(|entry| entry.id == space).unwrap_or(0);
     space_rules::serialize_spaces(&SavedSpaces {
-        names: spaces.iter().map(|space| space.name.clone()).collect(),
-        of: tabs
-            .iter()
-            .filter(|tab| !tab.url.is_empty() && saved_tab(tab))
-            .map(|tab| place(tab.space))
-            .collect(),
+        names: kept.iter().map(|space| space.name.clone()).collect(),
+        of: saved.iter().map(|tab| place(tab.space)).collect(),
         current: place(current),
     })
 }
@@ -1747,8 +1747,11 @@ pub(crate) struct Browser {
     pub preedit: crate::shell::preedit::Preedit,
     /// Addresses of closed tabs, newest last, for Cmd+Shift+T.
     closed_tabs: Vec<String>,
-    /// Popups of agents' actions closed at once over the tab budget, not reported yet.
-    agent_popups_closed: usize,
+    /// Popups of agents' actions closed at once over the tab budget, not reported yet:
+    /// the agent each was for.
+    agent_popups_closed: Vec<Option<tab_control::Slot>>,
+    /// The outside agents seen since start; agent tabs name theirs by its slot.
+    agents: tab_control::Agents,
     /// The open tabs as last written for the next start.
     saved_session: String,
     /// The spaces the tabs are grouped in; never empty.
@@ -3225,7 +3228,8 @@ impl Browser {
             composing: None,
             preedit: Default::default(),
             closed_tabs: Vec::new(),
-            agent_popups_closed: 0,
+            agent_popups_closed: Vec::new(),
+            agents: tab_control::Agents::default(),
             chat_scroll: {
                 // The conversation that came back is shown from its newest line.
                 let scroll = gpui::ScrollHandle::new();
@@ -3624,6 +3628,7 @@ impl Browser {
                 EngineEvent::Opened { id, opener } => {
                     // A window an explore worker's click opened closes with the scan.
                     // One the user opens from a tab of theirs is never the scan's.
+                    self.agents.refresh();
                     let opener = self.tabs.iter().find(|tab| tab.id == opener);
                     let (space, shown) = popup_place(opener.map(|tab| tab.space), self.space);
                     if space == SCAN_SPACE {
@@ -3635,13 +3640,17 @@ impl Browser {
                     let control = tab_control::popup_control(
                         opener.map(|tab| &tab.control),
                         space == SCAN_SPACE,
-                        tab_control::agent_tabs(&self.tabs),
+                        &|agent| {
+                            tab_control::open_refusal(Some(agent), &self.tabs, &self.agents)
+                                .is_some()
+                        },
                         now_ms(),
                     );
                     let Some(control) = control else {
                         // Over the budget: the window closes before anyone sees it.
                         self.engine.close(id);
-                        self.agent_popups_closed += 1;
+                        let agent = opener.and_then(|tab| tab.control.agent);
+                        self.agent_popups_closed.push(agent);
                         continue;
                     };
                     let mut tab = Tab::new(id, space, String::new(), "".into());
@@ -4938,15 +4947,23 @@ impl Browser {
         while let Ok(command) = self.tool_commands.try_recv() {
             ran = true;
             let by_agent = matches!(command, Command::ByAgent(..));
-            let external = matches!(command, Command::ByAgent(_, true));
+            let caller = match &command {
+                Command::ByAgent(_, Some(agent)) => Some(self.agents.caller(agent)),
+                _ => None,
+            };
+            let external = caller.is_some();
             // The app's own panels send commands too; only an agent's leave a mark.
             let command = match command {
-                Command::ByAgent(command, external) => {
+                Command::ByAgent(command, _) => {
                     if let Some(error) = self.public_refusal(&command) {
                         command.refuse(error);
                         continue;
                     }
-                    if let Some(error) = self.held_refusal(&command).filter(|_| external) {
+                    if let Some(error) = self
+                        .held_refusal(&command)
+                        .filter(|_| external)
+                        .or_else(|| self.agent_refusal(caller, &command))
+                    {
                         command.refuse(error);
                         continue;
                     }
@@ -4958,6 +4975,7 @@ impl Browser {
                         self.tabs[index].agent_acted = Some(now);
                         if external && acts {
                             self.tabs[index].control.outside_acted = Some(now);
+                            self.tabs[index].control.acted_by = caller;
                         }
                         self.watch_agent_marks(cx);
                     }
@@ -5092,6 +5110,7 @@ impl Browser {
                             opened_by: tab.control.opened_by,
                             popup_at: tab.control.popup_at,
                             control: tab.control.state.clone(),
+                            agent: self.agents.tag(&tab.control),
                         }
                     });
                     let _ = answer.send(Ok(tabs.collect()));
@@ -5113,7 +5132,8 @@ impl Browser {
                     let _ = answer.send(selected);
                 }
                 Command::OpenTab(url, scan_tab, answer) => {
-                    if let Err(refusal) = tab_control::open_check(&self.tabs, external) {
+                    if let Err(refusal) = tab_control::open_check(&self.tabs, &self.agents, caller)
+                    {
                         let _ = answer.send(Err(refusal));
                         continue;
                     }
@@ -5143,7 +5163,7 @@ impl Browser {
                             let space = if scan_tab { SCAN_SPACE } else { self.space };
                             // Not selected: the agent reads it by index while it loads.
                             let mut tab = Tab::new(id, space, address, "".into());
-                            tab.control = tab_control::TabControl::opened(external);
+                            tab.control = tab_control::TabControl::opened(caller);
                             self.tabs.push(tab);
                             // Enrolled before Servo runs again: a window it opens and
                             // its first request already count as the scan's.
@@ -5260,7 +5280,7 @@ impl Browser {
                     })
                 }
                 Command::CloseTab(number, answer) => {
-                    let _ = answer.send(self.close_numbered_tab(number, external, window, cx));
+                    let _ = answer.send(self.close_numbered_tab(number, caller, window, cx));
                     cx.notify();
                 }
                 Command::HandOff(number, reason, answer) => {
@@ -5270,8 +5290,8 @@ impl Browser {
                 Command::AskApproval(number, kind, detail, timeout, answer) => {
                     self.ask_approval(number, kind, detail, timeout, answer, cx);
                 }
-                Command::TakePopups(answer) => {
-                    let _ = answer.send(Ok(self.take_popups()));
+                Command::TakePopups(agent, answer) => {
+                    let _ = answer.send(Ok(self.take_popups(agent.as_ref())));
                 }
                 // Unwrapped above; a mark is never nested.
                 Command::ByAgent(..) => {}
@@ -6683,6 +6703,37 @@ mod tests {
         let restored = space_rules::parse_saved_spaces(Some(&saved), pages.len());
         assert_eq!(restored.names, ["space 1", "space 2"]);
         assert_eq!((restored.of, restored.current), (vec![0, 1], 1));
+    }
+
+    #[test]
+    fn a_space_with_only_agent_tabs_is_left_out_of_the_saved_spaces() {
+        let in_space = |id, url: &str, space, agent| {
+            let mut tab = web_tab(id, url);
+            tab.space = SpaceId(space);
+            if agent {
+                tab.control.opened_by = TabOwner::Agent;
+            }
+            tab
+        };
+        let tabs = vec![
+            in_space(1, "https://a.test/", 1, false),
+            in_space(2, "https://agent.test/", 2, true),
+            in_space(3, "https://b.test/", 3, false),
+        ];
+        let spaces = [1, 2, 3].map(|id| Space {
+            id: SpaceId(id),
+            name: format!("space {id}"),
+            shown: None,
+        });
+        let (pages, _) = start_pages(None, Some(&session_json(&tabs, 0)));
+        let saved = spaces_json(&tabs, &spaces, SpaceId(3));
+        let restored = space_rules::parse_saved_spaces(Some(&saved), pages.len());
+        assert_eq!(restored.names, ["space 1", "space 3"]);
+        assert_eq!((restored.of, restored.current), (vec![0, 1], 1));
+        // The space shown at quit was the agent-only one: the first space comes back.
+        let saved = spaces_json(&tabs, &spaces, SpaceId(2));
+        let restored = space_rules::parse_saved_spaces(Some(&saved), pages.len());
+        assert_eq!((restored.names.len(), restored.current), (2, 0));
     }
 
     #[test]

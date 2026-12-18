@@ -5,7 +5,7 @@
 //! because the file's mode is the only other lock on the door.
 //!
 //! ```text
-//! → {"token":"…","tool":"list_requests","args":{}}
+//! → {"token":"…","tool":"list_requests","args":{},"agent":"pid:4242:1765000000000000"}
 //! ← {"ok":true,"result":{…}}
 //! ← {"ok":false,"error":"…"}
 //! ← {"ok":false,"error":"…","code":"approval_required"}
@@ -35,6 +35,9 @@ pub struct Call {
     pub tool: String,
     #[serde(default = "empty_args")]
     pub args: Value,
+    /// Which outside agent sent it (see [`crate::agent`]); none from an old revb.
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 
 fn empty_args() -> Value {
@@ -48,9 +51,11 @@ impl Call {
             .as_str()
             .ok_or_else(|| "request has no `tool`".to_owned())?;
         let args = request.get("args").cloned().unwrap_or(Value::Null);
+        let agent = request["agent"].as_str().map(str::to_owned);
         Ok(Call {
             tool: tool.to_owned(),
             args,
+            agent,
         })
     }
 }
@@ -332,9 +337,12 @@ mod tests {
 
     fn echo_handler() -> Handler {
         Arc::new(|call: Call, access: Access| {
-            Reply::result(
-                json!({ "tool": call.tool, "args": call.args, "full": access == Access::Full }),
-            )
+            Reply::result(json!({
+                "tool": call.tool,
+                "args": call.args,
+                "full": access == Access::Full,
+                "agent": call.agent,
+            }))
         })
     }
 
@@ -375,6 +383,13 @@ mod tests {
             reply["result"]["full"], false,
             "the endpoint token is read-only"
         );
+        // An old revb sends no agent id.
+        assert!(reply["result"]["agent"].is_null());
+        let reply = send(
+            &path,
+            r#"{"token":"t0ken","tool":"list_requests","agent":"pid:42:7"}"#,
+        );
+        assert_eq!(reply["result"]["agent"], "pid:42:7");
         server.close();
     }
 

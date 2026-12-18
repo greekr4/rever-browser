@@ -172,14 +172,27 @@ the tab (`agent` or `user`). Pass the id as `--tab t3` to any tool. It stays
 the same when another tab closes. An index does not. Tabs you open are
 `agent` tabs. A popup your action opens is one too, and the result says
 `[popup] tab t5 opened <url>`. A popup the user opens stays a `user` tab.
-Agents may keep 6 tabs open. Reuse one or close one with
+You may keep 6 tabs open. Reuse one or close one with
 `browser_tabs --action close --tab t3`. Close and keep take ids only, never
 an index. You cannot close the user's tabs. Outside agents open only `http`
 and `https` addresses and `about:blank`.
 
 When your task is done, call `browser_tabs --action finish --keep t3`. Finish
-closes the tabs of every outside agent, not only yours. List in `--keep` the
-tabs the user should see and the tabs another agent still works in.
+closes only your own tabs. List in `--keep` the tabs the user should see.
+
+### Several agents at once
+
+Other agents (another Claude Code or Codex session) may use the same app
+while you work. Rever tells them apart by the agent process that runs revb,
+so you need no setup. Rows show `agent` for your tabs, `other agent (codex)`
+for another agent's tab, and `agent (gone)` for a tab whose agent has ended.
+Do not drive or close another agent's tab: Rever refuses it, because two
+agents in one tab undo each other's work. Open your own tab instead. You may
+close a gone agent's tab. Each agent may keep 6 tabs open and all agents
+together 18; gone agents' tabs count for neither. If your harness runs each
+command in a fresh process tree, set `REVB_AGENT` to one name for the whole
+session. The id is not a password: it keeps agents from stepping on each
+other, it does not keep a local program out.
 
 ## Hand off to the user
 

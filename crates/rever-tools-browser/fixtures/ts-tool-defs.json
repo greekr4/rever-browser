@@ -278,7 +278,7 @@
   },
   {
     "name": "browser_tabs",
-    "description": "List the open browser tabs, switch to one, open a new background tab, close an agent tab, or finish. Each row shows the tab's index, a stable id like t3, and who opened it (agent or user). Every tool that takes `tab` accepts the index or the id; the id does not move when another tab closes. open loads a URL in a new tab WITHOUT switching to it; read it with list_endpoints({tab}) / list_requests({tab}). A popup your action opens becomes an agent tab, and a result says so once. close takes an id (t3) and closes one agent tab; the user's tabs cannot be closed. finish closes the tabs of every outside agent except the ids in `keep`, and never a user tab: call it when your task is done, and list in `keep` the tabs another agent is still working in. Agents may have 6 tabs open at once; reuse or close one before opening more.",
+    "description": "List the open browser tabs, switch to one, open a new background tab, close one of your tabs, or finish. Each row shows the tab's index, a stable id like t3, and who opened it: agent (you), other agent (another agent working in this browser at the same time; do not drive or close its tabs), agent (gone) (its agent ended; you may close it) or user. Every tool that takes `tab` accepts the index or the id; the id does not move when another tab closes. open loads a URL in a new tab WITHOUT switching to it; read it with list_endpoints({tab}) / list_requests({tab}). A popup your action opens becomes your tab, and a result says so once. close takes an id (t3) and closes one of your tabs or a gone agent's; the user's tabs cannot be closed. finish closes your own tabs except the ids in `keep`, never another agent's or the user's: call it when your task is done. You may have 6 tabs open at once and all agents together 18; reuse or close one before opening more.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -322,7 +322,7 @@
             "type": "string",
             "pattern": "^t[0-9]+$"
           },
-          "description": "For finish: ids of agent tabs to leave open, like [\"t3\"]"
+          "description": "For finish: ids of your tabs to leave open, like [\"t3\"]"
         }
       },
       "required": [
