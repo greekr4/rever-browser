@@ -122,7 +122,9 @@ or typing in it; wait for it the same way.
 
 After the hand-off you see the page again but not what was sent while the user
 had it. Those requests still show where they went and their status and size.
-Their query and headers and bodies read "hidden". Other tabs of the same
+Their query and headers and bodies read "hidden". Any other tool you give such a
+request id refuses it. `browser_tabs` shows a tab the user holds without the
+query of its address. Other tabs of the same
 profile are signed in too, so a sign in reaches them. That is how a browser
 profile works. It is not a way around the user.
 

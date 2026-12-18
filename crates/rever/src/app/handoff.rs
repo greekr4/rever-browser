@@ -128,6 +128,7 @@ impl Handoffs {
         detail: String,
         answer: Answer<Approval>,
     ) -> Option<u64> {
+        self.withdraw_abandoned();
         if self.approval_on(tab).is_some() {
             let _ = answer.send(Err(
                 "Another approval waits for the user on this tab. Try again after it.".to_owned(),
@@ -145,7 +146,22 @@ impl Handoffs {
         Some(self.tickets)
     }
 
+    /// Drop the approvals whose asking tool call went away (it timed out or its
+    /// client left): no answer reaches anyone, so none is given, and the tab may be
+    /// asked again at once. Whether one was dropped.
+    fn withdraw_abandoned(&mut self) -> bool {
+        let before = self.approvals.len();
+        self.approvals.retain(|asked| !asked.answer.is_canceled());
+        self.approvals.len() != before
+    }
+
+    /// Whether the approval with this ticket still waits for the user.
+    fn waiting(&self, ticket: u64) -> bool {
+        self.approvals.iter().any(|asked| asked.ticket == ticket)
+    }
+
     fn answer_approval(&mut self, tab: TabId, approval: Approval) -> bool {
+        self.withdraw_abandoned();
         let Some(at) = self.approvals.iter().position(|asked| asked.tab == tab) else {
             return false;
         };
@@ -170,8 +186,11 @@ impl Handoffs {
         true
     }
 
+    /// The approval the pill shows on `tab`. One whose asker went away is not shown.
     pub(crate) fn approval_on(&self, tab: TabId) -> Option<&PendingApproval> {
-        self.approvals.iter().find(|asked| asked.tab == tab)
+        self.approvals
+            .iter()
+            .find(|asked| asked.tab == tab && !asked.answer.is_canceled())
     }
 
     /// The tab closed: its waits end `closed` and its approval is denied.
@@ -326,6 +345,21 @@ fn stopped_site_refusal(tabs: &[Tab], url: &str) -> Option<String> {
         origin.ascii_serialization(),
         stopped.id.0
     ))
+}
+
+/// A tab's address as a caller may see it. The address of a tab the user holds can
+/// carry a sign-in code, so an outside caller gets it without query and fragment.
+pub(crate) fn shown_url(tab: &Tab, external: bool) -> String {
+    let held = tab
+        .control
+        .state
+        .as_ref()
+        .is_some_and(ControlState::user_has_it);
+    if !(external && held) {
+        return tab.url.clone();
+    }
+    let end = tab.url.find(['?', '#']).unwrap_or(tab.url.len());
+    tab.url[..end].to_owned()
 }
 
 /// Whether an approval may show on `tab`: an agent tab the user did not stop, or
@@ -530,13 +564,29 @@ impl Browser {
             return;
         };
         cx.notify();
+        // Checked twice a second: the pill drops the question as soon as its asker is
+        // gone, and answers TimedOut when the time is up.
+        let deadline = std::time::Instant::now() + timeout;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(timeout).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.handoffs.expire(ticket) {
-                    cx.notify();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let waiting = this.update(cx, |this, cx| {
+                    let ended = if std::time::Instant::now() >= deadline {
+                        this.handoffs.expire(ticket)
+                    } else {
+                        this.handoffs.withdraw_abandoned()
+                    };
+                    if ended {
+                        cx.notify();
+                    }
+                    this.handoffs.waiting(ticket)
+                });
+                if !matches!(waiting, Ok(true)) {
+                    break;
                 }
-            });
+            }
         })
         .detach();
     }
@@ -567,7 +617,9 @@ impl Browser {
             self.watch_agent_marks(cx);
         }
         if scene == "approval" {
-            let (answer, _) = oneshot::channel();
+            let (answer, asker) = oneshot::channel();
+            // No tool asks in a ui-shot: keep the asker so the question stays up.
+            std::mem::forget(asker);
             self.handoffs.ask(
                 id,
                 ApprovalKind::UploadFile,
@@ -641,6 +693,29 @@ mod tests {
             handoffs.wait(Some((TabId(3), Some(&state))), answer);
         }
         assert_eq!(handoffs.waits.len(), 1);
+    }
+
+    #[test]
+    fn an_approval_whose_asker_went_away_is_withdrawn_and_the_tab_can_ask_again() {
+        let mut handoffs = Handoffs::default();
+        let (first, asker) = oneshot::channel();
+        handoffs.ask(TabId(3), ApprovalKind::UploadFile, "a.pdf".into(), first);
+        assert!(handoffs.approval_on(TabId(3)).is_some());
+        // The tool call ends before the user answers.
+        drop(asker);
+        assert!(
+            handoffs.approval_on(TabId(3)).is_none(),
+            "the pill drops it"
+        );
+        let (second, mut answered) = oneshot::channel();
+        let ticket = handoffs.ask(TabId(3), ApprovalKind::UploadFile, "b.pdf".into(), second);
+        assert!(ticket.is_some(), "asked again at once");
+        let shown = handoffs
+            .approval_on(TabId(3))
+            .map(|asked| asked.detail.clone());
+        assert_eq!(shown.as_deref(), Some("b.pdf"));
+        assert!(handoffs.answer_approval(TabId(3), Approval::Allowed));
+        assert_eq!(answered.try_recv(), Ok(Some(Ok(Approval::Allowed))));
     }
 
     #[test]
@@ -765,6 +840,16 @@ mod tests {
             }
             let other = Command::OpenTab("https://news.test/".into(), false, answer());
             assert_eq!(refusal(&tabs, false, &other), None);
+        }
+
+        #[test]
+        fn an_outside_caller_sees_a_held_tab_without_its_query() {
+            let url = "https://bank.test/cb?code=SECRET#state";
+            let held = tab(1, url, Some(held()));
+            assert_eq!(shown_url(&held, true), "https://bank.test/cb");
+            assert_eq!(shown_url(&held, false), url);
+            let agents = tab(2, url, Some(ControlState::Agent));
+            assert_eq!(shown_url(&agents, true), url);
         }
 
         #[test]
@@ -973,5 +1058,126 @@ mod tests {
         );
         assert_eq!(favicon_ring(Some(&ControlState::Stopped), true), None);
         assert_eq!(favicon_ring(None, true), None);
+    }
+
+    /// Every registered tool that takes a request id, called from outside on a
+    /// request captured while the user held its tab: none may show its contents.
+    /// A new tool that reads stored requests fails here until it hides them.
+    #[test]
+    fn no_tool_shows_an_outside_caller_what_a_held_tab_sent() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        use rever_control_server::{ServerOptions, start_with};
+        use rever_core::traffic::{RequestPatch, TrafficStore};
+        use rever_tools_api::tool::{NoBrowser, ToolContext};
+        use serde_json::{Value, json};
+
+        let secrets = ["SECRETQ", "SECRETP", "SECRETB", "SECRETC"];
+        let store = Arc::new(Mutex::new(TrafficStore::default()));
+        store.lock().unwrap().upsert(
+            RequestPatch {
+                request_id: "held-1".into(),
+                url: Some("https://bank.test/app.js?code=SECRETQ".into()),
+                method: Some("POST".into()),
+                resource_type: Some("Script".into()),
+                status: Some(200),
+                mime_type: Some("application/javascript".into()),
+                request_headers: Some(
+                    [("cookie".into(), "sid=SECRETC".into())]
+                        .into_iter()
+                        .collect(),
+                ),
+                request_post_data: Some("password=SECRETP".into()),
+                response_body: Some("var token = 'SECRETB';".into()),
+                response_body_base64: Some(false),
+                tab_id: Some(7),
+                user_held: Some(true),
+                ..RequestPatch::default()
+            },
+            1,
+        );
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let dir = std::env::temp_dir().join(format!("rh-walk-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let registry = Arc::new(super::super::tool_registry());
+        let defs = registry.defs();
+        let context = Arc::new(ToolContext::new(store, Arc::new(NoBrowser), dir.clone()));
+        let outside = ServerOptions {
+            trusted_root: None,
+            ..ServerOptions::default()
+        };
+        let server = start_with(registry, context, outside).unwrap();
+        let call = |tool: &str, args: Value| -> String {
+            let stream = UnixStream::connect(server.url.as_str()).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let line = json!({ "token": server.token, "tool": tool, "args": args });
+            writeln!(writer, "{line}").unwrap();
+            let mut reply = String::new();
+            BufReader::new(stream)
+                .read_line(&mut reply)
+                .unwrap_or_else(|error| panic!("{tool}: {error}"));
+            reply
+        };
+        let mut walked = Vec::new();
+        for def in &defs {
+            let Some(props) = def.input_schema["properties"].as_object() else {
+                continue;
+            };
+            let mut args = serde_json::Map::new();
+            for (name, prop) in props {
+                let about = prop["description"].as_str().unwrap_or_default();
+                let names_request = name.contains("equest")
+                    || about.contains("requestId")
+                    || ((name == "a" || name == "b") && about.contains("request"));
+                if names_request {
+                    let value = if prop["type"] == "array" {
+                        json!(["held-1"])
+                    } else {
+                        json!("held-1")
+                    };
+                    args.insert(name.clone(), value);
+                }
+            }
+            if args.is_empty() {
+                continue;
+            }
+            let reply = call(&def.name, Value::Object(args));
+            for secret in secrets {
+                assert!(
+                    !reply.contains(secret),
+                    "{} shows {secret}: {reply}",
+                    def.name
+                );
+            }
+            walked.push(def.name.clone());
+        }
+        server.close();
+        let _ = std::fs::remove_dir_all(&dir);
+        // The readers the second review named are all among the walked tools.
+        for tool in [
+            "get_request",
+            "grep_script",
+            "extract_context",
+            "protobuf_decode",
+            "export_client",
+            "export_python_client",
+            "get_original_source",
+            "resolve_source",
+            "deob_auto",
+            "deob_detect",
+            "detect_antibot_vm",
+        ] {
+            assert!(
+                walked.iter().any(|name| name == tool),
+                "{tool} not walked: {walked:?}"
+            );
+        }
     }
 }

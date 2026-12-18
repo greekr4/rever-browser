@@ -112,6 +112,35 @@ pub enum Approval {
     TimedOut,
 }
 
+/// Tools that show a request captured while the user held its tab only with its
+/// contents hidden (rever-tools-traffic's `held` module). An outside caller that
+/// names such a request to any other tool is refused, so a tool added later stays
+/// closed until it learns the hiding and joins this list.
+pub const HIDING_TOOLS: &[&str] = &[
+    "get_request",
+    "get_request_initiator",
+    "get_ws_frames",
+    "har_export",
+    "list_requests",
+    "list_websockets",
+    "request_diff",
+    "scan_secrets",
+];
+
+/// What an outside caller gets when it names a hidden request to another tool.
+pub const HELD_REQUEST_REFUSAL: &str = "That request was captured while the user had the tab, so its contents are hidden from you. get_request and list_requests show where it went.";
+
+/// Whether any string in `args`, at any depth, is the id of one of the `held`
+/// requests. Every argument counts, whatever its name, so no name can be missed.
+pub fn names_held_request(args: &Value, held: &[String]) -> bool {
+    match args {
+        Value::String(text) => held.iter().any(|id| id == text),
+        Value::Array(items) => items.iter().any(|item| names_held_request(item, held)),
+        Value::Object(map) => map.values().any(|value| names_held_request(value, held)),
+        _ => false,
+    }
+}
+
 /// Read tools that show what is in a page: refused on a tab the user holds as the
 /// drive tools are. Listing tabs and waiting for the user stay open.
 pub const PAGE_READS: &[&str] = &[
@@ -253,6 +282,22 @@ mod tests {
             held_refusal("browser_snapshot", &elsewhere, true, &tabs()),
             None
         );
+    }
+
+    #[test]
+    fn a_held_request_is_found_under_any_argument_name() {
+        let held = ["7.12".to_owned()];
+        for args in [
+            json!({ "requestId": "7.12" }),
+            json!({ "a": "1.1", "b": "7.12" }),
+            json!({ "scriptRequestId": "7.12" }),
+            json!({ "requestIds": ["1.1", "7.12"] }),
+            json!({ "steps": [{ "args": { "id": "7.12" } }] }),
+        ] {
+            assert!(names_held_request(&args, &held), "{args}");
+        }
+        assert!(!names_held_request(&json!({ "requestId": "7.1" }), &held));
+        assert!(!names_held_request(&json!({ "requestId": "7.12" }), &[]));
     }
 
     #[test]
