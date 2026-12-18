@@ -7,6 +7,7 @@
 //! prints that value, no handle is ever issued, and so there is no handle
 //! table to keep and console_get_props has nothing it could look up.
 
+use rever_core::traffic::{ConsoleEntry, RuntimeException};
 use rever_tools_api::tool::{ToolContext, ToolDef, unsupported};
 use rever_tools_api::utils::{ToolResult, ok};
 use serde_json::json;
@@ -62,13 +63,18 @@ tool!(
 fn console_logs(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let since = args.since()?;
     let limit = args.limit(500)?.unwrap_or(100);
-    let store = store(ctx);
-    let logs = store.console_since(since);
-    ok_pretty(
-        &logs
-            .get(logs.len().saturating_sub(limit)..)
-            .unwrap_or_default(),
-    )
+    // Copied out: ok_pretty masks each `text` for an outside caller, after the
+    // store is unlocked.
+    let logs: Vec<ConsoleEntry> = {
+        let store = store(ctx);
+        let logs = store.console_since(since);
+        logs.get(logs.len().saturating_sub(limit)..)
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| (*entry).clone())
+            .collect()
+    };
+    ok_pretty(&logs)
 }
 
 tool!(
@@ -86,13 +92,18 @@ tool!(
 
 fn console_exceptions(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let limit = args.limit(200)?.unwrap_or(50);
-    let store = store(ctx);
-    let exceptions = store.exceptions();
-    ok_pretty(
-        &exceptions
+    // Copied out, as console_logs does.
+    let exceptions: Vec<RuntimeException> = {
+        let store = store(ctx);
+        let exceptions = store.exceptions();
+        exceptions
             .get(exceptions.len().saturating_sub(limit)..)
-            .unwrap_or_default(),
-    )
+            .unwrap_or_default()
+            .iter()
+            .map(|exception| (*exception).clone())
+            .collect()
+    };
+    ok_pretty(&exceptions)
 }
 
 tool!(
