@@ -356,6 +356,9 @@ mod tests {
             inside.contains("## You run inside Rever")
                 && !inside.contains("## Browse, do not sign in")
         );
+        // Rever refuses the cookie import to its own agents, so only outside ones learn it.
+        assert!(outside.contains("import_browser_cookies"));
+        assert!(!inside.contains("import_browser_cookies"));
         for text in [&outside, &inside] {
             assert!(!text.contains("<!--"), "{text}");
             assert!(text.contains("## Work DOM first") && text.contains("## Commands"));
