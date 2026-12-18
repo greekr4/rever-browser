@@ -108,6 +108,8 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     // Added in this build: an agent hands a sign in or a CAPTCHA to the user in any profile.
     ("browser_hand_off", CORE),
     ("browser_wait_for_user", CORE),
+    // Added in this build: one origin's cookies and storage, never the profile.
+    ("clear_site_data", BROWSE_REVERSE),
     // browse only (33, and browser_insert_text below)
     ("browser_hover", BROWSE),
     ("browser_scroll_element", BROWSE),
@@ -425,7 +427,7 @@ mod tests {
     use super::*;
     use crate::risky_tools::ALWAYS_RISKY_TOOLS;
 
-    const BROWSE_REVERSE_NAMES: [&str; 19] = [
+    const BROWSE_REVERSE_NAMES: [&str; 20] = [
         "list_endpoints",
         "console_eval",
         "cookie_list",
@@ -445,13 +447,14 @@ mod tests {
         "cli_run",
         "cli_writes",
         "cli_export",
+        "clear_site_data",
     ];
 
     /// Tools the TypeScript build advertised that this build hides: each answers
     /// an error or does nothing here, so offering it only burns the agent's
     /// turns. They stay registered for external clients.
     /// Tools this build adds: the TypeScript app never had them.
-    const ADDED_IN_RUST: [&str; 19] = [
+    const ADDED_IN_RUST: [&str; 20] = [
         "cors_probe",
         "csrf_probe",
         "jwt_probe",
@@ -471,6 +474,7 @@ mod tests {
         "wait_for_request",
         "browser_hand_off",
         "browser_wait_for_user",
+        "clear_site_data",
     ];
 
     const HIDDEN_BECAUSE_UNSUPPORTED: [&str; 6] = [
@@ -595,10 +599,10 @@ mod tests {
     }
 
     #[test]
-    fn browse_86_reverse_117_probe_67_within_budget_120() {
+    fn browse_87_reverse_118_probe_67_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
-        assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 86);
-        assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 117);
+        assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 87);
+        assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 118);
         assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 67);
         for profile in TOOL_PROFILES {
             assert_eq!(assert_profile_budget(profile), Ok(()));
@@ -701,7 +705,7 @@ mod tests {
             1
         );
         assert_eq!(names.iter().filter(|n| **n == "grep_scripts").count(), 1);
-        assert_eq!(names.len(), 87);
+        assert_eq!(names.len(), 88);
     }
 
     #[test]

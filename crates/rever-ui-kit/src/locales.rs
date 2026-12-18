@@ -238,8 +238,8 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("handoff.allow", "Allow", "허용"),
     (
         "handoff.askClearSite",
-        "Let the agent clear this site's cookies and storage? You will be signed out of it.",
-        "에이전트가 이 사이트의 쿠키와 저장소를 지워도 될까요? 이 사이트에서 로그아웃됩니다.",
+        "Let the agent clear the cookies and storage of the site below? You will be signed out of it.",
+        "에이전트가 아래 사이트의 쿠키와 저장소를 지워도 될까요? 그 사이트에서 로그아웃됩니다.",
     ),
     (
         "handoff.askUpload",

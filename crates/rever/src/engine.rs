@@ -893,6 +893,32 @@ impl Engine {
             .set_cookie_for_url(url, cookie, None);
     }
 
+    /// Clear the localStorage and sessionStorage of the origin of `url` and of no
+    /// other origin. Answers the kinds that held data, or an error when the storage
+    /// did not answer or could not delete. Only an http or https origin is cleared.
+    pub fn clear_origin_storage(
+        &self,
+        url: &Url,
+        local: bool,
+        session: bool,
+    ) -> Result<(bool, bool), String> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(format!("not a web origin: {}", url.scheme()));
+        }
+        let mut which = servo::StorageType::empty();
+        which.set(servo::StorageType::Local, local);
+        which.set(servo::StorageType::Session, session);
+        let held = self
+            .servo
+            .site_data_manager()
+            .clear_storage_for_origin(url, which)
+            .ok_or("the storage of this origin could not be cleared")?;
+        Ok((
+            held.contains(servo::StorageType::Local),
+            held.contains(servo::StorageType::Session),
+        ))
+    }
+
     /// Identify as a phone, or as the desktop browser again. The user agent is one
     /// setting for the whole engine, so it holds for every tab.
     pub fn set_mobile_user_agent(&self, mobile: bool) {
@@ -1310,6 +1336,8 @@ mod tests {
         animation_behind_a_slow_stylesheet_starts_at_its_first_keyframe(&mut page);
         a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
         a_page_that_opened_a_database_is_freed_after_it_is_left(&mut page);
+        clearing_one_origin_keeps_the_storage_of_another_port(&mut page);
+        clearing_cookies_of_one_host_takes_its_own_and_parent_cookies(&mut page);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1483,6 +1511,122 @@ mod tests {
             }
         }
         read
+    }
+
+    /// A site whose `/set` page writes `k` in both storages and says `set` in
+    /// `window.first`.
+    fn storage_site() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.read(&mut [0; 4096]);
+                let body = "<!doctype html><script>localStorage.setItem('k', 'v');\
+                    sessionStorage.setItem('k', 'v'); window.first = 'set';</script>";
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                        Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        format!("http://{address}")
+    }
+
+    /// clear_site_data clears one origin. Two ports of one host are two origins of
+    /// one site, and Servo's own clear works per site, so it would take both.
+    fn clearing_one_origin_keeps_the_storage_of_another_port(page: &mut Headless) {
+        const READ: &str =
+            "String(localStorage.getItem('k')) + ' ' + String(sessionStorage.getItem('k'))";
+        let size = PhysicalSize::new(400, 300);
+        let mut tabs = Vec::new();
+        for site in [storage_site(), storage_site()] {
+            let url = Url::parse(&format!("{site}/set")).unwrap();
+            page.tab = page.engine.open(url.clone(), size).unwrap();
+            assert_eq!(first_read(page), r#"Ok(String("set"))"#);
+            tabs.push((page.tab, url));
+        }
+        let (cleared, kept) = (&tabs[0], &tabs[1]);
+        assert_eq!(
+            page.engine.clear_origin_storage(&cleared.1, true, true),
+            Ok((true, true))
+        );
+        // Nothing is left to clear the second time. Asked before a read, which
+        // makes Servo note the origin again.
+        assert_eq!(
+            page.engine.clear_origin_storage(&cleared.1, true, true),
+            Ok((false, false))
+        );
+        // Not a web origin: refused, and nothing else is touched.
+        let file = Url::parse("file:///tmp/x.html").unwrap();
+        assert!(page.engine.clear_origin_storage(&file, true, true).is_err());
+        page.tab = cleared.0;
+        assert_eq!(page.evaluate(READ), r#"Ok(String("null null"))"#);
+        page.tab = kept.0;
+        assert_eq!(page.evaluate(READ), r#"Ok(String("v v"))"#);
+        for (tab, _) in tabs {
+            page.engine.close(tab);
+        }
+    }
+
+    /// The cookie names the engine sends to `url`, sorted.
+    fn cookie_names(page: &Headless, url: &str) -> Vec<String> {
+        let mut names: Vec<String> = page
+            .engine
+            .cookies(Url::parse(url).unwrap())
+            .iter()
+            .map(|cookie| cookie.name().to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// clear_site_data's expired cookies delete in the real jar: a `__Host-` and an
+    /// HttpOnly cookie, a parent domain cookie and a cookie set from another port.
+    /// The sibling's and the parent host's own cookies stay.
+    fn clearing_cookies_of_one_host_takes_its_own_and_parent_cookies(page: &mut Headless) {
+        use rever_tools_api::tool::Cookie;
+        let set = |url: &str, name: &str, domain: &str, secure: bool| {
+            let cookie = Cookie {
+                name: name.to_owned(),
+                value: "v".to_owned(),
+                domain: domain.to_owned(),
+                path: "/".to_owned(),
+                http_only: true,
+                secure,
+                ..Cookie::default()
+            };
+            page.engine.set_cookie(
+                Url::parse(url).unwrap(),
+                crate::bridge::to_engine_cookie(&cookie),
+            );
+        };
+        let mail = "https://mail.example.test/";
+        set(mail, "__Host-sid", "", true);
+        set(mail, "__Secure-id", "mail.example.test", true);
+        set(mail, "sid", "example.test", false);
+        set("http://mail.example.test:8080/", "plain", "", false);
+        set("https://api.example.test/", "api", "", false);
+        set("https://example.test/", "root", "", false);
+        assert_eq!(
+            cookie_names(page, mail),
+            ["__Host-sid", "__Secure-id", "plain", "sid"]
+        );
+        for cookie in page.engine.cookies(Url::parse(mail).unwrap()) {
+            let cookie = crate::bridge::from_engine_cookie(&cookie);
+            let (path, expired) = rever_tools_page::site_data::expiry("mail.example.test", &cookie);
+            page.engine.set_cookie(
+                Url::parse(&format!("https://mail.example.test{path}")).unwrap(),
+                crate::bridge::to_engine_cookie(&expired),
+            );
+        }
+        assert!(cookie_names(page, mail).is_empty());
+        assert_eq!(cookie_names(page, "https://api.example.test/"), ["api"]);
+        assert_eq!(cookie_names(page, "https://example.test/"), ["root"]);
     }
 
     /// The bytes Servo holds as session storage, for all tabs together.

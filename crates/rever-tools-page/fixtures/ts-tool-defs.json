@@ -557,5 +557,36 @@
         }
       }
     }
+  },
+  {
+    "name": "clear_site_data",
+    "description": "Clear the cookies, localStorage or sessionStorage of ONE origin, never the whole profile. Use it when the user wants that one site signed out or reset. A sign-in wall alone is no reason: hand the tab to the user with browser_hand_off instead. For an outside agent the owner is asked on the pill every time, and nothing is cleared unless they press Allow. Cookies cleared: every cookie that pages of the origin receive, which is the host's own cookies and the parent domain cookies it reads (.example.com for www.example.com). Cookies are not split by port, so every port of the host loses them; an http origin does not reach Secure cookies. Cookies of sub-domains and sibling hosts stay, but they lose a shared parent domain cookie too. A cookie scoped to a deeper path may stay. Storage is cleared for that exact origin only. After a Deny the same origin is refused for 5 minutes without asking. The reply gives counts, never cookie names, values or storage keys. Open tabs keep their page state: reload them to see the signed-out state.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "origin": {
+          "type": "string",
+          "description": "Exactly one origin: scheme, host and port, like https://example.com. No wildcard, list or path."
+        },
+        "types": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "cookies",
+              "localStorage",
+              "sessionStorage"
+            ]
+          },
+          "minItems": 1,
+          "description": "What to clear: cookies, localStorage, sessionStorage (at least one)"
+        }
+      },
+      "required": [
+        "origin",
+        "types"
+      ]
+    }
   }
 ]

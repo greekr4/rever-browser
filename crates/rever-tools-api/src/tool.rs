@@ -169,6 +169,13 @@ pub struct Cookie {
     pub same_site: Option<String>,
 }
 
+/// The web storage kinds of one origin, for [`Browser::clear_origin_storage`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OriginStorage {
+    pub local: bool,
+    pub session: bool,
+}
+
 /// One synthetic input, in CSS pixels of the page viewport.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
@@ -515,6 +522,17 @@ pub trait Browser: Send + Sync {
         _name: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Err(unsupported("deleting cookies")) })
+    }
+
+    /// Clear the web storage of one origin (`https://a.test`) in every tab, and of no
+    /// other origin, not even one of the same site. `which` names the kinds to clear;
+    /// the answer names the kinds that held data.
+    fn clear_origin_storage<'a>(
+        &'a self,
+        _origin: &'a str,
+        _which: OriginStorage,
+    ) -> BoxFuture<'a, Result<OriginStorage, String>> {
+        Box::pin(async { Err(unsupported("clearing the storage of one origin")) })
     }
 
     /// Every open tab, in tab-strip order.

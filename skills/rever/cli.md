@@ -211,6 +211,22 @@ an embedded frame of another site, or a site whose address is too long to show
 whole. Rever sends a copy of the file, so submit
 the form within 30 minutes.
 
+## Clearing one site
+
+When the user wants one site signed out or reset, call
+`clear_site_data --origin https://example.com --types cookies --types localStorage`
+(`sessionStorage` too if needed). Storage is cleared for exactly that origin.
+Cookies are cleared for that host on every port, with the parent domain
+cookies it reads (`.example.com` for `www.example.com`). Other sub-domains keep
+their own cookies but lose a shared parent domain cookie too. Cookies scoped to
+a deeper path may remain. Outside Rever the owner is asked on the pill of the
+tab they are looking at, every time. Nothing is cleared unless they press
+Allow. After a Deny the same origin is refused for 5 minutes without asking.
+The reply gives counts only. Open tabs keep their page
+state, so reload them yourself to see the signed-out state. A sign-in wall alone
+is no reason to clear: hand the tab to the user instead. The whole profile
+cannot be cleared, and `cookie_delete` and the storage clear tools stay closed.
+
 ## Reverse an API only when asked
 
 ```sh

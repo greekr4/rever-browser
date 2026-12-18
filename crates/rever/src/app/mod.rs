@@ -28,7 +28,8 @@ use rever_core::traffic::{
     self, ConsoleEntry, Headers, ListFilter, RequestPatch, TrafficStore, WsDirection, WsFrame,
 };
 use rever_tools_api::tool::{
-    DialogAnswer, DialogRecord, PageInfo, TabInfo, TabOwner, ToolContext, ToolRegistry,
+    DialogAnswer, DialogRecord, OriginStorage, PageInfo, TabInfo, TabOwner, ToolContext,
+    ToolRegistry,
 };
 use rever_tools_debug::debugger::DebugState;
 use rever_tools_debug::intercept::InterceptState;
@@ -5178,6 +5179,16 @@ impl Browser {
                         });
                     let _ = answer.send(stored);
                 }
+                Command::ClearOriginStorage(origin, which, answer) => {
+                    let held = Url::parse(&origin)
+                        .map_err(|error| format!("invalid URL: {error}"))
+                        .and_then(|url| {
+                            self.engine
+                                .clear_origin_storage(&url, which.local, which.session)
+                        })
+                        .map(|(local, session)| OriginStorage { local, session });
+                    let _ = answer.send(held);
+                }
                 Command::DialogHistory(limit, answer) => {
                     let from = self.dialog_log.len().saturating_sub(limit);
                     let recent = self.dialog_log[from..].to_vec();
@@ -5483,6 +5494,52 @@ mod tests {
         // No agent acting, or auto answers off: the user's.
         assert_eq!(agent_dialog_answer(None, false, true, "confirm"), None);
         assert_eq!(agent_dialog_answer(None, false, false, "confirm"), None);
+    }
+
+    /// clear_site_data's approval detail reads whole on the pill: the cookies of the
+    /// host on every port, how many its parent domain shares, then the storage of
+    /// the exact origin, each within the pill's line limit and none elided.
+    #[test]
+    fn clear_site_data_detail_fits_the_pill_lines() {
+        use rever_tools_api::tool::Cookie;
+        let host = "accounts.example.co.kr";
+        let cookie = |domain: &str| Cookie {
+            domain: domain.to_owned(),
+            ..Cookie::default()
+        };
+        let cookies = [
+            cookie(host),
+            cookie("example.co.kr"),
+            cookie(".example.co.kr"),
+        ];
+        let all = OriginStorage {
+            local: true,
+            session: true,
+        };
+        let detail = rever_tools_page::site_data::approval_detail(
+            "https://accounts.example.co.kr:8443",
+            host,
+            Some(&cookies),
+            all,
+        );
+        assert_eq!(
+            rever_ui_menus::handoff_pill::approval_lines(&detail),
+            [
+                "3 cookies of accounts.example.co.kr (all ports)",
+                "2 of them are shared with all of example.co.kr",
+                "local and session storage of https://accounts.example.co.kr:8443"
+            ]
+        );
+        let storage_only = rever_tools_page::site_data::approval_detail(
+            "http://127.0.0.1:8099",
+            "127.0.0.1",
+            None,
+            all,
+        );
+        assert_eq!(
+            rever_ui_menus::handoff_pill::approval_lines(&storage_only),
+            ["local and session storage of http://127.0.0.1:8099"]
+        );
     }
 
     /// Fails when a tool is added without saying whether an external agent may

@@ -14,6 +14,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # The host glob of an injection snippet is a JavaScript regex in the TypeScript.
 regex = "1"
+# clear_site_data refuses a public suffix (com, co.kr) as an origin.
+psl = "2.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 # wait_for_download polls on the tool runtime.
