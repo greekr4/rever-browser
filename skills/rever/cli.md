@@ -222,7 +222,9 @@ where an address carries a token, a selector may test those attributes only
 for one whole value with `=`. Test the path or use a ref instead. `dom_extract`
 also shows hidden fields, token fields and CSRF meta tags as dots. It does the
 same for attributes named like a token. It also hides what a page copies from
-a password field into the attributes around it.
+a password field into the attributes around it. That covers the whole form the
+field sits in, or its parent, so on a page-wide form most data attributes read
+as dots. Closed shadow roots cannot be reached.
 
 ## Commands
 

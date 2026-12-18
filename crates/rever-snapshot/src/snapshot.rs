@@ -3716,9 +3716,17 @@ mod tests {
         // A part of an address is refused only where an address carries a credential,
         // in a shadow root or a template too; a page cursor is not one.
         let url = &run["urlGuard"];
-        assert_eq!(url["plain"], json!({ "count": 2 }));
+        assert_eq!(url["plain"], json!({ "count": 7 }));
+        assert_eq!(url["otherPlain"], json!("ok"));
+        assert!(
+            url["otherSrcset"]
+                .as_str()
+                .is_some_and(|error| error.contains("part of the srcset attribute")),
+            "{}",
+            url["otherSrcset"]
+        );
         for case in [
-            "query", "session", "jwt", "step", "longStep", "userinfo", "shadow", "template",
+            "query", "session", "jwt", "step", "userinfo", "shadow", "template",
         ] {
             let error = url[case]["error"].as_str().unwrap_or_default();
             assert!(

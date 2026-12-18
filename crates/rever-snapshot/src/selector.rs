@@ -360,17 +360,20 @@ fn check_css(css: &str, url: &mut UrlTests) -> Result<Vec<String>, String> {
         if chars.get(after).is_some_and(|&c| c != ']') && !name.is_empty() {
             tested.push(name.clone());
         }
+        let mut j = after;
+        while chars.get(j).is_some_and(|c| "~|^$*".contains(*c)) {
+            j += 1;
+        }
+        // A part of any attribute (srcset, data-url, poster) may hold an address too.
+        if chars.get(j) == Some(&'=') && j > after {
+            url.attrs.push(name.clone());
+            url.partial = true;
+        }
         if URL_ATTRIBUTES.contains(&name.as_str()) {
             // The operand: the string after the operator, the n-th one of the selector.
-            let mut j = after;
-            while chars.get(j).is_some_and(|c| "~|^$*".contains(*c)) {
-                j += 1;
-            }
             if chars.get(j) == Some(&'=') {
-                url.attrs.push(name.clone());
-                if j > after {
-                    url.partial = true;
-                } else {
+                if j == after {
+                    url.attrs.push(name.clone());
                     url.exact += 1;
                 }
                 j += 1;
@@ -479,10 +482,20 @@ fn check_xpath(xpath: &str, url: &mut UrlTests) -> Result<Vec<String>, String> {
     {
         return Err(URL_SECRET_REFUSAL.to_owned());
     }
-    // shortcut: every xpath that names an address attribute counts as a partial
-    // test; contains() and starts-with() are the usual ones.
+    // shortcut: an address attribute an xpath names counts as a partial test, and
+    // so does any attribute when the xpath reads part of a string.
+    let reads_part = [
+        "contains(",
+        "starts-with(",
+        "ends-with(",
+        "substring",
+        "matches(",
+        "translate(",
+    ]
+    .iter()
+    .any(|function| code.contains(function));
     for name in &tested {
-        if URL_ATTRIBUTES.contains(&name.as_str()) {
+        if reads_part || URL_ATTRIBUTES.contains(&name.as_str()) {
             url.attrs.push(name.clone());
             url.partial = true;
         }
@@ -624,8 +637,12 @@ mod tests {
             "a[HREF^=\"/r\"]",
             "img[src~=\"x\"]",
             "form[action|=\"a\"]",
+            "img[srcset*=\"oken=ab\"]",
+            "a[data-url^=\"/r\"]",
+            "a[title*=\"x\"]",
             "a[href=\"/a\"], a[href=\"/b\"]",
             "xpath=//a[starts-with(@href,'/r')]",
+            "xpath=//img[contains(@data-src,'a')]",
         ] {
             let guard = guard(selector);
             assert!(
@@ -647,7 +664,8 @@ mod tests {
         for selector in [
             "a[href=\"/order/7\"]",
             "a[href]",
-            "a[title*=\"x\"]",
+            "a[title=\"x\"]",
+            "xpath=//button[@id='q']",
             "text=Go",
         ] {
             assert_eq!(guard(selector), Value::Null, "{selector}");
