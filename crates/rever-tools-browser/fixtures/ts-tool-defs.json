@@ -257,10 +257,18 @@
           "description": "Text to paste"
         },
         "tab": {
-          "description": "Tab the ref belongs to (browser_tabs index; default: the selected tab)",
-          "type": "integer",
-          "minimum": -9007199254740991,
-          "maximum": 9007199254740991
+          "description": "Tab the ref belongs to, by its browser_tabs index or id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       },
       "required": [
@@ -740,13 +748,13 @@
   },
   {
     "name": "browser_wait_for",
-    "description": "Wait until the page settles before you read it. Polls until a CSS selector is present and visible, a piece of text appears, the tab URL matches, or the document reaches a load state. Use it after a click that navigates or on JS-rendered pages whose first snapshot shows a spinner, instead of snapshotting again and again. Give at least one condition. When you give several, all of them must hold. After a click that navigates, give `loadState` together with a `url` of the new page: right after the click the old page is still loaded, so `loadState` alone holds at once. A timeout is not an error: read `ready`, and `unmet` names the conditions that did not hold.",
+    "description": "Wait until the page settles before you read it. Polls until a selector names exactly one shown element, a piece of text appears, the tab URL matches, or the document reaches a load state. Use it after a click that navigates or on JS-rendered pages whose first snapshot shows a spinner, instead of snapshotting again and again. Give at least one condition. When you give several, all of them must hold. After a click that navigates, give `loadState` together with a `url` of the new page: right after the click the old page is still loaded, so `loadState` alone holds at once. The wait stays on one tab (`tab`, or the tab selected when it starts) and ends when that tab closes. A new tab a click opened shows in the [popup] note, not here. A timeout is not an error: read `ready`, and `unmet` names the conditions that did not hold.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
       "properties": {
         "selector": {
-          "description": "CSS selector to wait for (must exist and be visible)",
+          "description": "Selector to wait for, in the grammar of the *_selector tools (css, text=, role=, xpath= or a ref). It holds once it names exactly one shown element; several are \"not yet\" and the timeout note lists them",
           "type": "string"
         },
         "text": {
@@ -770,6 +778,20 @@
           "type": "integer",
           "exclusiveMinimum": 0,
           "maximum": 30000
+        },
+        "tab": {
+          "description": "Wait in this tab, by its browser_tabs index or id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       }
     }
@@ -794,10 +816,18 @@
           "description": "Text to put in, new lines included"
         },
         "tab": {
-          "description": "Tab the ref belongs to (browser_tabs index; default: the selected tab)",
-          "type": "integer",
-          "minimum": -9007199254740991,
-          "maximum": 9007199254740991
+          "description": "Tab the ref belongs to, by its browser_tabs index or id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       },
       "required": [

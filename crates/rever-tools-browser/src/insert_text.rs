@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::browser::{scan_tab_refusal, snapshot_after_in};
 use crate::gestures::snapshotter_for;
-use crate::{Args, schema, tab_schema, tab_target};
+use crate::{Args, schema, tab_ref_schema, tab_target};
 
 pub fn register(registry: &mut ToolRegistry) {
     registry.register(BrowserInsertText);
@@ -34,7 +34,7 @@ pub(crate) fn def(name: &str, description: &str, text: &str) -> ToolDef {
                     "type": "string",
                 },
                 "text": { "type": "string", "description": text },
-                "tab": tab_schema("Tab the ref belongs to (browser_tabs index; default: the selected tab)"),
+                "tab": tab_ref_schema("Tab the ref belongs to, by its browser_tabs index or id like t3 (default: the selected tab)"),
             }),
             &["text"],
         ),
@@ -56,7 +56,7 @@ pub(crate) async fn commit(
     if text.len() > MAX_TEXT_BYTES {
         return Err("The text is too long. Keep it under 1,000,000 bytes.".into());
     }
-    let tab = tab_target(ctx, args)?;
+    let tab = tab_target(ctx, args).await?;
     // While a scan explores, text goes into its worker tabs only, as a typed text does.
     if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
         return Ok(refusal);

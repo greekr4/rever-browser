@@ -511,6 +511,25 @@ out.grammarPickedBy = {
   css: pickedBy('css=.only-in-shadow', shadowGo),
   bare: pickedBy('#save', save)
 }
+// A wait: one match, several (not yet unique) and none are answers, not errors.
+out.presence = {
+  one: pick('text="Save"', 'find'),
+  many: pick('button.item', 'find'),
+  none: pick('text=Nope', 'find'),
+  invalid: pick('div >', 'find')
+}
+// An extraction: every match, hidden ones too, with the same grammar and guard.
+const all = (selector, guardAttrs) => {
+  const found = script('selectAll', { selector, guardAttrs })
+  return found.error ? found : { count: found.els.length, firstIsSave: found.els[0] === save }
+}
+out.selectAll = {
+  css: all('button.item'),
+  text: all('text=save'),
+  ref: all('r1'),
+  invalid: all('div >'),
+  guarded: all('input', ['type'])
+}
 // A failed selector leaves the last element alone rather than naming another.
 pick('text=save')
 out.grammarPickedKept = state.picked === save

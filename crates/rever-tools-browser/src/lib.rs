@@ -161,6 +161,29 @@ pub(crate) async fn tab_browser(
         .map_or_else(|| ctx.browser.clone(), |tab| tab.browser))
 }
 
+/// The tab a call that polls stays on: the `tab` arg, or the tab selected when the
+/// call starts, resolved once to its stable number so the call never moves to
+/// another tab and fails once that tab closes. A backend that cannot list tabs or
+/// address them by number gives the handle [`tab_browser`] gives.
+pub(crate) async fn pinned_browser(
+    ctx: &ToolContext,
+    args: &Args,
+) -> Result<Arc<dyn Browser>, String> {
+    let named = TabRef::parse(args.0.get("tab"))?;
+    if let Ok(tabs) = ctx.browser.tabs().await {
+        let index = match named {
+            Some(tab) => Some(tab.index_in(&tabs)?),
+            None => tabs.iter().position(|tab| tab.active),
+        };
+        if let Some(number) = index.map(|index| tabs[index].number).filter(|n| *n != 0)
+            && let Some(browser) = ctx.browser.for_tab_number(number)
+        {
+            return Ok(browser);
+        }
+    }
+    tab_browser(ctx, args).await
+}
+
 /// A panic in another call must not take the tool state down with it.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -781,6 +804,18 @@ pub(crate) mod test_support {
         }
 
         fn for_tab(&self, index: usize) -> Option<Arc<dyn Browser>> {
+            let page = self.tab_pages.get(index)?.clone();
+            Some(page)
+        }
+
+        /// The page of the tab with this number now: `tab_pages` lines up with `tabs`.
+        fn for_tab_number(&self, number: u32) -> Option<Arc<dyn Browser>> {
+            let index = self
+                .tabs
+                .lock()
+                .unwrap()
+                .iter()
+                .position(|tab| tab.number == number)?;
             let page = self.tab_pages.get(index)?.clone();
             Some(page)
         }

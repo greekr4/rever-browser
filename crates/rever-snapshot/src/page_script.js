@@ -981,6 +981,17 @@ function (command, arg) {
     return null
   }
 
+  // Every element the selector of `a` names, hidden ones too, after the guard above:
+  // for a list extraction, where many matches are the point. Not JSON: the caller's
+  // own script reads the elements.
+  function selectAll(a) {
+    const refusal = guardRefusal(a.guardAttrs)
+    if (refusal) return { error: refusal }
+    const found = selectorMatches(String(a.selector))
+    if (found.error) return { error: found.error }
+    return { els: found.el ? [found.el] : found.matches }
+  }
+
   // The one element the selector of `a` names, after the guard above.
   const pickSelector = (a) => {
     const refusal = guardRefusal(a.guardAttrs)
@@ -988,7 +999,9 @@ function (command, arg) {
   }
 
   // The one element a selector names, or an error that says why there is not exactly one.
-  function resolveSelector(selector) {
+  // Every element a selector names, hidden ones too ({ matches, near }), the one
+  // element a ref names ({ el }), or an error that says why the selector cannot run.
+  function selectorMatches(selector) {
     if (selector.length > MAX_SELECTOR) {
       return { error: 'the selector is too long (' + selector.length + ' characters, at most ' + MAX_SELECTOR + ')' }
     }
@@ -1036,23 +1049,34 @@ function (command, arg) {
         : ''
       return { error: why + ': ' + said + has }
     }
-    const unique = Array.from(new Set(matches))
+    return { matches: Array.from(new Set(matches)), near }
+  }
+
+  // The one element a selector names, or an error that says why there is not exactly
+  // one. `pending`: none or several shown match now, which a wait reads as "not yet".
+  function resolveSelector(selector) {
+    const found = selectorMatches(selector)
+    if (found.error || found.el) return found
+    const said = cut(selector, 80)
+    const unique = found.matches
     const shown = unique.filter(shownEl)
     if (shown.length === 1) return { el: shown[0] }
     if (shown.length > 1) {
       return {
         error: shown.length + ' elements match selector: ' + said + '. It must match exactly one. Pick a ref below or narrow the selector.\n' +
-          describeCandidates(shown)
+          describeCandidates(shown),
+        pending: true
       }
     }
     const hidden = unique.length ? ' (' + unique.length + ' hidden)' : ''
     let others = []
     try {
-      others = Array.from(new Set(near())).filter(shownEl)
+      others = Array.from(new Set(found.near())).filter(shownEl)
     } catch (e) { /* too big for a second pass: no close matches */ }
     return {
       error: 'no element matches selector: ' + said + hidden +
-        (others.length ? '\nClose matches:\n' + describeCandidates(others) : '')
+        (others.length ? '\nClose matches:\n' + describeCandidates(others) : ''),
+      pending: true
     }
   }
 
@@ -1285,7 +1309,7 @@ function (command, arg) {
     let el
     if (a.selector != null) {
       const found = pickSelector(a)
-      if (found.error) return { error: found.error }
+      if (found.error) return found.pending ? { error: found.error, pending: true } : { error: found.error }
       el = found.el
     } else {
       el = state.refs.get(a.ref)
@@ -1384,6 +1408,9 @@ function (command, arg) {
       }
       case 'insertText':
         return insertText(el, a.value || {}, a.selector != null)
+      // A wait: the selector names exactly one shown element now.
+      case 'find':
+        return { ok: true }
       case 'secret':
         return { ok: secretKind(el) }
       case 'scrollState':
@@ -1394,6 +1421,7 @@ function (command, arg) {
 
   // An element, not JSON: what the engine follows into a frame of another origin.
   if (command === 'focusLeaf') return focusLeaf()
+  if (command === 'selectAll') return selectAll(arg)
   const out = command === 'capture' ? capture(arg) : command === 'setRefs' ? setRefs(arg) : act(arg)
   return JSON.stringify(out)
 }

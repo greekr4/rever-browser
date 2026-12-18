@@ -1116,6 +1116,8 @@ struct ActionReply {
     ok: Option<Value>,
     error: Option<String>,
     options: Vec<String>,
+    /// The selector matched no shown element or several: not an error for a wait.
+    pending: bool,
 }
 
 /// The most of a page's error text that reaches the caller. The page script keeps
@@ -1312,6 +1314,40 @@ pub async fn point_to_type_into(browser: &dyn Browser, selector: &str) -> Result
     let reply =
         selector::within_time(run_action(browser, &[], target, "point", Value::Null)).await?;
     script_result(reply)
+}
+
+/// What a wait sees of a selector at one moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Presence {
+    /// Exactly one shown element.
+    One,
+    /// No shown element yet, or several: the page's answer, which lists candidates.
+    NotYet(String),
+}
+
+/// Whether a selector names exactly one shown element now, with the grammar,
+/// limits and attribute guard of [`point_for_selector`]. An error is a selector
+/// that cannot work as given: refused, not understood or too costly.
+pub async fn selector_presence(browser: &dyn Browser, selector: &str) -> Result<Presence, String> {
+    let mut target = selector::target(selector)?;
+    target["action"] = json!("find");
+    let call = script_call("act", &target);
+    let reply: ActionReply =
+        selector::within_time(async { script_result(browser.evaluate(&call).await?) }).await?;
+    match reply.error {
+        Some(error) if reply.pending => Ok(Presence::NotYet(cut_error(error))),
+        Some(error) => Err(cut_error(error)),
+        None => Ok(Presence::One),
+    }
+}
+
+/// A page expression for every element a selector names, hidden ones too, as
+/// `{ els: [...] }` or `{ error }`: for a list extraction, where many matches are
+/// the point. The grammar, limits and attribute guard are [`point_for_selector`]'s;
+/// the one-match rule is not. Run it within [`crate::within_selector_time`].
+pub fn select_all_expression(selector: &str) -> Result<String, String> {
+    let target = selector::target(selector)?;
+    Ok(script_call("selectAll", &target))
 }
 
 /// Give the one element a selector names keyboard focus, resolving the selector
@@ -3643,6 +3679,43 @@ mod tests {
     }
 
     #[test]
+    fn page_script_answers_a_wait_and_an_extraction_with_one_grammar() {
+        let Some(run) = run_harness() else { return };
+        let presence = |key: &str| -> Value {
+            serde_json::from_str(run["presence"][key].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(presence("one"), json!({ "ok": true }));
+        // None or several is "not yet" for a wait, with the candidates; bad css is an error.
+        assert_eq!(presence("many")["pending"], json!(true));
+        assert!(
+            presence("many")["error"]
+                .as_str()
+                .unwrap()
+                .contains("no ref button")
+        );
+        assert_eq!(presence("none")["pending"], json!(true));
+        assert_eq!(
+            presence("invalid"),
+            json!({ "error": "the selector is not valid css: div >" })
+        );
+        // An extraction takes every match, through the same grammar and guard.
+        let all = &run["selectAll"];
+        assert_eq!(all["css"]["count"], json!(6));
+        assert_eq!(all["text"], json!({ "count": 3, "firstIsSave": true }));
+        assert_eq!(all["ref"], json!({ "count": 1, "firstIsSave": true }));
+        assert_eq!(
+            all["invalid"]["error"],
+            json!("the selector is not valid css: div >")
+        );
+        assert!(
+            all["guarded"]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Refused: on this page")
+        );
+    }
+
+    #[test]
     fn page_script_refinds_element_by_ref_and_acts_on_it() {
         let Some(run) = run_harness() else { return };
         let reply =
@@ -3699,7 +3772,7 @@ mod tests {
         );
         assert_eq!(
             reply("selectorMissing"),
-            json!({ "error": "no element matches selector: #missing" })
+            json!({ "error": "no element matches selector: #missing", "pending": true })
         );
         assert_eq!(
             reply("selectorInvalid"),

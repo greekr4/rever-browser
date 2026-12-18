@@ -125,11 +125,15 @@ const STATIC_ATTRIBUTES: &[&str] = &[
     "type",
 ];
 
-const CSS_VALUE_REFUSAL: &str = "Refused: a css selector from outside Rever may test the value attribute only for an exact value, such as [value=\"pro\"]. Or use text=, role= or a ref.";
-const XPATH_VALUE_REFUSAL: &str = "Refused: an xpath from outside Rever may not test the value attribute. Use css such as [value=\"pro\"], text=, role= or a ref.";
+const CSS_VALUE_REFUSAL: &str = "Refused: a css selector from outside Rever may test the value or content attribute only for an exact value, such as [value=\"pro\"]. Or use text=, role= or a ref.";
+const XPATH_VALUE_REFUSAL: &str = "Refused: an xpath from outside Rever may not test the value or content attribute. Use css such as [value=\"pro\"], text=, role= or a ref.";
 const XPATH_COST_REFUSAL: &str = "Refused: this xpath costs too much to run for an agent outside Rever. Keep paths and axes out of [ ], leave out following:: and preceding::, and use at most 4 descendant steps (// or descendant::). Or use text=, role= or a ref.";
-const CSS_ONE_VALUE_REFUSAL: &str = "Refused: a css selector from outside Rever may test the value attribute once at most. Pick one value per call. Or use text=, role= or a ref.";
+const CSS_ONE_VALUE_REFUSAL: &str = "Refused: a css selector from outside Rever may test the value or content attribute once at most. Pick one value per call. Or use text=, role= or a ref.";
 const CSS_COST_REFUSAL: &str = "Refused: a css selector from outside Rever may use :has() once at most. Or use text=, role= or a ref.";
+
+/// Attributes that hold a value the page does not show: what was typed into a
+/// field or a hidden token (`value`), and a CSRF meta tag (`content`).
+const HIDDEN_VALUE_ATTRIBUTES: [&str; 2] = ["value", "content"];
 
 /// How long a selector may take in the page. A page stuck in a costly selector
 /// stays stuck, but the call comes back.
@@ -138,7 +142,7 @@ pub const SELECTOR_TIMEOUT: Duration = Duration::from_secs(10);
 /// Run a selector call within [`SELECTOR_TIMEOUT`].
 /// shortcut: without a Tokio runtime (the plain executor of this crate's tests)
 /// the call runs unbounded; every tool call runs inside one.
-pub(crate) async fn within_time<T>(
+pub async fn within_time<T>(
     call: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
     if tokio::runtime::Handle::try_current().is_err() {
@@ -316,7 +320,8 @@ fn check_css(css: &str) -> Result<Vec<String>, String> {
         if chars.get(after).is_some_and(|&c| c != ']') && !name.is_empty() {
             tested.push(name.clone());
         }
-        if name != "value" {
+        // `value` holds what was typed or a hidden token, `content` a CSRF meta tag.
+        if !HIDDEN_VALUE_ATTRIBUTES.contains(&name.as_str()) {
             continue;
         }
         // A comma list or :is() would fit dozens of guesses in one call.
@@ -387,7 +392,7 @@ fn check_xpath(xpath: &str) -> Result<Vec<String>, String> {
             .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
             .collect();
         let local = name.rsplit(':').next().unwrap_or_default().to_owned();
-        if local == "value" {
+        if HIDDEN_VALUE_ATTRIBUTES.contains(&local.as_str()) {
             return Err(XPATH_VALUE_REFUSAL.to_owned());
         }
         // shortcut: every attribute an xpath names counts as tested, `[@data-x]` too.
@@ -550,6 +555,9 @@ mod tests {
             // A backslash before CR LF in a string keeps the string open.
             "x-none[title=\"\\\r\n\"],input[type=password][value^=a]",
             "x-none[title='\\\r\n'],input[type=password][value^=a]",
+            // A CSRF meta tag, as a wait or an extraction would read it.
+            "meta[name=csrf-token][content^=a]",
+            "meta[CONTENT*=a]",
         ] {
             assert_eq!(
                 outside(selector),
@@ -567,6 +575,7 @@ mod tests {
             "xpath=//input/attribute::value",
             "xpath=//input[@html:value='a']",
             "xpath=//*[contains('abc', substring(@value,1,1))]",
+            "xpath=//meta[starts-with(@content,'a')]",
         ] {
             assert_eq!(
                 outside(selector),
