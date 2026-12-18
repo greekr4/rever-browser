@@ -213,66 +213,126 @@ pub fn mask_credential_headers(value: &mut Value) {
 /// Query parameter names whose values are credentials. Kept narrow on
 /// purpose: an outside agent reads parameter values to document an API, so
 /// a page cursor, a country code or a request signature it studies stays
-/// visible. `code` counts only next to `state`; see [`is_secret_param_with`].
+/// visible. Names that are secret only next to others (`code` beside
+/// `state`, `sig` in a pre-signed URL) are in [`is_secret_param_among`].
 pub fn is_secret_param(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     // Pre-signed cloud URLs: the signature and its companions grant access on
     // their own. A plain `sig` or `signature` stays visible for studying how a
     // site signs its requests, as an `x-signature` header does.
-    const EXACT: [&str; 16] = [
+    const EXACT: [&str; 23] = [
         "pin",
         "pincode",
         "otp",
         "otpcode",
         "pwd",
+        "pass",
+        "passphrase",
         "key",
         "sid",
         "jwt",
         "auth",
         "authorization",
-        "x-api-key",
+        "bearer",
+        "assertion",
+        "client_assertion",
+        "samlresponse",
+        "oobcode",
         "x-amz-signature",
         "x-amz-credential",
         "x-amz-security-token",
         "x-goog-signature",
         "x-goog-credential",
+        "x-api-key",
     ];
-    // Page cursors: `pageToken`, `nextPageToken`, `continuationToken`.
-    const CURSOR: [&str; 5] = ["page", "next", "continu", "cursor", "sync"];
+    const ANYWHERE: [&str; 13] = [
+        "password",
+        "passwd",
+        "secret",
+        "apikey",
+        "api_key",
+        "api-key",
+        "subscription-key",
+        "auth_key",
+        "authkey",
+        "session",
+        "sessid",
+        "private_key",
+        "privatekey",
+    ];
     EXACT.contains(&lower.as_str())
-        || [
-            "password", "passwd", "secret", "apikey", "api_key", "session",
-        ]
-        .iter()
-        .any(|part| lower.contains(part))
-        || (lower.contains("token") && !CURSOR.iter().any(|part| lower.contains(part)))
+        || ANYWHERE.iter().any(|part| lower.contains(part))
+        || (lower.contains("token") && !is_page_cursor(&lower))
 }
 
-/// [`is_secret_param`], plus `code` when a `state` parameter sits next to it:
-/// that pair is an OAuth redirect, whose code signs the user in. A country or
-/// product `code` alone stays visible.
-pub fn is_secret_param_with(name: &str, next_to_state: bool) -> bool {
-    is_secret_param(name) || (next_to_state && name.eq_ignore_ascii_case("code"))
+/// A page cursor such as `pageToken`, `nextPageToken` or `continuation_token`:
+/// nothing is left once separators, cursor words and `token` are taken out.
+/// `page_access_token` keeps `access`, so it is a real token.
+fn is_page_cursor(lower: &str) -> bool {
+    const WORDS: [&str; 8] = [
+        "continuation",
+        "paging",
+        "cursor",
+        "token",
+        "page",
+        "next",
+        "prev",
+        "sync",
+    ];
+    let mut rest: String = lower
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | '.'))
+        .collect();
+    let mut paging = false;
+    for word in WORDS {
+        // A bare `token` names a credential, so a cursor needs one paging word too.
+        paging |= word != "token" && rest.contains(word);
+        rest = rest.replace(word, "");
+    }
+    paging && rest.is_empty()
 }
 
-/// The decoded parameter names of a query or fragment.
-fn param_names(params: &str) -> impl Iterator<Item = String> + '_ {
-    url::form_urlencoded::parse(params.as_bytes()).map(|(name, _)| name.into_owned())
+/// [`is_secret_param`], plus the names that are secret only next to others in
+/// the same query (`names`, lowercased): `code`, `auth_code` and `authcode`
+/// beside `state` are an OAuth redirect, and `sig` or `signature` beside the
+/// companions of a pre-signed URL (S3 v2, CloudFront, Azure SAS) grant access
+/// to an object. A country `code` or a signature under study stays visible.
+pub fn is_secret_param_among(name: &str, names: &[String]) -> bool {
+    if is_secret_param(name) {
+        return true;
+    }
+    let has = |wanted: &str| names.iter().any(|name| name == wanted);
+    match name.to_ascii_lowercase().as_str() {
+        "code" | "auth_code" | "authcode" => has("state"),
+        "sig" | "signature" => {
+            (has("awsaccesskeyid") && has("expires"))
+                || (has("key-pair-id") && (has("expires") || has("policy")))
+                || (has("sv") && (has("se") || has("sp")))
+        }
+        _ => false,
+    }
 }
 
-/// Whether the query or fragment of `url` has a `state` parameter.
-pub fn url_has_state(url: &str) -> bool {
+/// The decoded, lowercased parameter names of a query or fragment.
+fn param_names(params: &str) -> Vec<String> {
+    url::form_urlencoded::parse(params.as_bytes())
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect()
+}
+
+/// The decoded, lowercased parameter names of the query and fragment of `url`.
+pub fn url_param_names(url: &str) -> Vec<String> {
     let (before, fragment) = url.split_once('#').unwrap_or((url, ""));
     let query = before.split_once('?').map_or("", |(_, query)| query);
-    param_names(query)
-        .chain(param_names(fragment))
-        .any(|name| name.eq_ignore_ascii_case("state"))
+    let mut names = param_names(query);
+    names.extend(param_names(fragment));
+    names
 }
 
 /// `a=1&token=****` with the value of every credential parameter masked. Names,
 /// order and the other values stay as they are.
 fn mask_params(params: &str) -> String {
-    let next_to_state = param_names(params).any(|name| name.eq_ignore_ascii_case("state"));
+    let names = param_names(params);
     params
         .split('&')
         .map(|pair| match pair.split_once('=') {
@@ -281,7 +341,7 @@ fn mask_params(params: &str) -> String {
                     .next()
                     .map(|(name, _)| name.into_owned())
                     .unwrap_or_default();
-                if is_secret_param_with(&decoded, next_to_state) {
+                if is_secret_param_among(&decoded, &names) {
                     // No head or tail kept: a URL is copied around more than a header.
                     format!("{name}=****")
                 } else {
@@ -360,11 +420,11 @@ fn looks_like_url(text: &str) -> bool {
 /// header maps and in `{name, value}` pairs, and the value of a pair whose
 /// name is a credential parameter (HAR `queryString`, `cookies`, `params`).
 pub fn mask_urls_in(value: &mut Value) {
-    mask_urls_at(value, false);
+    mask_urls_at(value, &[]);
 }
 
-/// `next_to_state`: a `{name: "state"}` pair sits in the same array.
-fn mask_urls_at(value: &mut Value, next_to_state: bool) {
+/// `names`: the lowercased names of the `{name, value}` pairs in the same array.
+fn mask_urls_at(value: &mut Value, names: &[String]) {
     match value {
         Value::Object(map) => {
             let pair = map.get("name").and_then(Value::as_str).map(str::to_owned);
@@ -373,7 +433,7 @@ fn mask_urls_at(value: &mut Value, next_to_state: bool) {
                     Value::String(text) => {
                         let pair_name = pair.as_deref().filter(|_| key == "value");
                         let secret =
-                            pair_name.is_some_and(|name| is_secret_param_with(name, next_to_state));
+                            pair_name.is_some_and(|name| is_secret_param_among(name, names));
                         if secret && !text.is_empty() {
                             "****".clone_into(text);
                         } else if is_url_header(key)
@@ -383,18 +443,18 @@ fn mask_urls_at(value: &mut Value, next_to_state: bool) {
                             *text = mask_url_secrets(text).into_owned();
                         }
                     }
-                    _ => mask_urls_at(child, false),
+                    _ => mask_urls_at(child, &[]),
                 }
             }
         }
         Value::Array(items) => {
-            let has_state = items.iter().any(|item| {
-                item.get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| name.eq_ignore_ascii_case("state"))
-            });
+            let names: Vec<String> = items
+                .iter()
+                .filter_map(|item| item.get("name").and_then(Value::as_str))
+                .map(str::to_ascii_lowercase)
+                .collect();
             for item in items {
-                mask_urls_at(item, has_state);
+                mask_urls_at(item, &names);
             }
         }
         // A bare URL, as in an array of URLs.
@@ -591,6 +651,10 @@ mod tests {
         }
     }
 
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_ascii_lowercase()).collect()
+    }
+
     #[test]
     fn plain_parameter_names_stay_visible() {
         for name in [
@@ -606,16 +670,22 @@ mod tests {
             "authuser",
             "authority",
             "withCredentials",
+            "passenger",
+            "keyword",
             // Page cursors.
             "pageToken",
             "nextPageToken",
+            "prevPageToken",
             "continuationToken",
+            "continuation_token",
             "syncToken",
             "cursorToken",
             "page_token",
+            "paging.token",
             // Codes and tickets that sign nobody in.
             "code",
             "countryCode",
+            "auth_code",
             "ticket",
             // Request signatures the agent studies; an x-signature header shows too.
             "sig",
@@ -625,9 +695,11 @@ mod tests {
             "proxy-authorization",
         ] {
             assert!(!is_secret_param(name), "{name}");
+            assert!(
+                !is_secret_param_among(name, &names(&["q", "page"])),
+                "{name}"
+            );
         }
-        assert!(!is_secret_param_with("code", false));
-        assert!(!is_secret_param_with("countryCode", true));
     }
 
     #[test]
@@ -639,25 +711,48 @@ mod tests {
             "otp",
             "otpcode",
             "pwd",
+            "pass",
+            "passphrase",
             "password",
             "new_password",
             "passwd",
             "client_secret",
             "apikey",
             "api_key",
+            "api-key",
+            "subscription-key",
+            "Ocp-Apim-Subscription-Key",
+            "auth_key",
+            "authkey",
             "key",
             "x-api-key",
             "sid",
             "session",
             "sessionid",
+            "JSESSIONID",
+            "PHPSESSID",
             "jwt",
             "auth",
             "authorization",
+            "bearer",
+            "assertion",
+            "client_assertion",
+            "SAMLResponse",
+            "oobCode",
+            "private_key",
+            "privateKey",
             "token",
             "access_token",
             "id_token",
             "refresh_token",
+            "reset_token",
+            "confirmation_token",
             "csrf_token",
+            // A cursor word next to a real token is not a cursor.
+            "page_access_token",
+            "next_access_token",
+            "sync_access_token",
+            "next-auth.csrf-token",
             "X-Amz-Signature",
             "X-Amz-Credential",
             "X-Amz-Security-Token",
@@ -666,15 +761,87 @@ mod tests {
         ] {
             assert!(is_secret_param(name), "{name}");
         }
-        assert!(is_secret_param_with("code", true));
-        assert!(is_secret_param_with("Code", true));
     }
 
     #[test]
-    fn state_next_to_code_is_read_from_query_and_fragment() {
-        assert!(url_has_state("https://a.test/cb?code=x&state=s"));
-        assert!(url_has_state("https://a.test/cb#code=x&State=s"));
-        assert!(!url_has_state("https://a.test/p?code=KR&statement=1"));
+    fn oauth_codes_are_hidden_only_next_to_state() {
+        for name in ["code", "Code", "auth_code", "authcode"] {
+            assert!(
+                is_secret_param_among(name, &names(&["code", "state"])),
+                "{name}"
+            );
+            assert!(
+                !is_secret_param_among(name, &names(&["code", "statement"])),
+                "{name}"
+            );
+        }
+        assert!(!is_secret_param_among("countryCode", &names(&["state"])));
+    }
+
+    #[test]
+    fn signatures_are_hidden_only_in_pre_signed_urls() {
+        for companions in [
+            ["AWSAccessKeyId", "Expires"],
+            ["Key-Pair-Id", "Expires"],
+            ["Key-Pair-Id", "Policy"],
+            ["sv", "se"],
+            ["sv", "sp"],
+        ] {
+            for name in ["sig", "Signature"] {
+                assert!(
+                    is_secret_param_among(name, &names(&companions)),
+                    "{name} {companions:?}"
+                );
+            }
+        }
+        // One companion alone, or a request-signing query, keeps them visible.
+        for companions in [&["Expires"][..], &["sv"], &["timestamp", "nonce"]] {
+            assert!(
+                !is_secret_param_among("sig", &names(companions)),
+                "{companions:?}"
+            );
+            assert!(
+                !is_secret_param_among("signature", &names(companions)),
+                "{companions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_signed_and_oauth_urls_are_masked_by_their_siblings() {
+        for (url, masked) in [
+            (
+                "https://b.s3.amazonaws.com/f?AWSAccessKeyId=AK&Expires=1&Signature=s1",
+                "https://b.s3.amazonaws.com/f?AWSAccessKeyId=AK&Expires=1&Signature=****",
+            ),
+            (
+                "https://d.cloudfront.net/f?Policy=p&Signature=s1&Key-Pair-Id=K",
+                "https://d.cloudfront.net/f?Policy=p&Signature=****&Key-Pair-Id=K",
+            ),
+            (
+                "https://a.blob.core.windows.net/c/f?sv=2022&se=2026&sp=r&sig=s1",
+                "https://a.blob.core.windows.net/c/f?sv=2022&se=2026&sp=r&sig=****",
+            ),
+            (
+                "https://api.test/v1?ts=1&nonce=n&sig=s1",
+                "https://api.test/v1?ts=1&nonce=n&sig=s1",
+            ),
+            (
+                "https://a.test/cb?auth_code=c1&state=s",
+                "https://a.test/cb?auth_code=****&state=s",
+            ),
+            // The state name is read decoded.
+            (
+                "https://a.test/cb?c%6Fde=c1&st%61te=s",
+                "https://a.test/cb?c%6Fde=****&st%61te=s",
+            ),
+        ] {
+            assert_eq!(mask_url_secrets(url), masked, "{url}");
+        }
+        assert_eq!(
+            url_param_names("https://a.test/cb?C%6Fde=1#State=s"),
+            ["code", "state"]
+        );
     }
 
     #[test]
