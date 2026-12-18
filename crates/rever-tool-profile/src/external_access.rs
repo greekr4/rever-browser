@@ -71,6 +71,8 @@ pub const READ_TOOLS: &[&str] = &[
     // The page as it is.
     "browser_screenshot",
     "browser_snapshot",
+    // Its url and loadState checks are fixed app scripts and the caller's
+    // value only enters them as a JSON literal.
     "browser_wait_for",
     "dom_extract",
     "dialog_history",
