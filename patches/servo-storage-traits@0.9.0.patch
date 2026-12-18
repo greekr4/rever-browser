@@ -1,21 +1,20 @@
 diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/lib.rs b/lib.rs
 --- a/lib.rs	2026-12-13 05:34:20
 +++ b/lib.rs	2026-12-13 05:34:20
-@@ -97,6 +97,26 @@
+@@ -97,6 +97,25 @@
              ));
          let _ = receiver.recv();
      }
 +
 +    /// rever patch: clear one origin's storage of this type, in every webview.
-+    /// Answers whether the origin held any.
++    /// Answers whether the origin held any, or `None` when the storage thread did
++    /// not answer or could not delete the data.
 +    pub fn clear_webstorage_for_origin(
 +        &self,
 +        storage_type: WebStorageType,
 +        origin: ImmutableOrigin,
-+    ) -> bool {
-+        let Some((sender, receiver)) = generic_channel::channel() else {
-+            return false;
-+        };
++    ) -> Option<bool> {
++        let (sender, receiver) = generic_channel::channel()?;
 +        let _ = self
 +            .web_storage_thread
 +            .send(WebStorageThreadMsg::ClearDataForOrigin(
@@ -23,7 +22,7 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/lib.rs b/lib.rs
 +                storage_type,
 +                origin,
 +            ));
-+        receiver.recv().unwrap_or(false)
++        receiver.recv().ok().flatten()
 +    }
  }
  
@@ -40,14 +39,15 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/webstorage_thread
  
      /// gets the list of origin descriptors for given storage type
      ///
-@@ -105,6 +107,10 @@
+@@ -105,6 +107,11 @@
  
      /// clears storage data for given storage type and sites, affecting all matching origins
      ClearDataForSites(GenericSender<()>, WebStorageType, Vec<String>),
 +
 +    /// rever patch: clears storage data for given storage type and one origin, in
-+    /// every webview; answers whether the origin held any
-+    ClearDataForOrigin(GenericSender<bool>, WebStorageType, ImmutableOrigin),
++    /// every webview; answers whether the origin held any, or None when its data
++    /// could not be deleted
++    ClearDataForOrigin(GenericSender<Option<bool>>, WebStorageType, ImmutableOrigin),
  
      /// send a reply when done cleaning up thread resources and then shut it down
      Exit(GenericSender<()>),

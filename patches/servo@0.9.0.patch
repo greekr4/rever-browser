@@ -47,7 +47,7 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/site_data_manager
      /// Clear site data for the given sites.
      ///
      /// The clearing is restricted to the provided `storage_types` bitflags.
-@@ -226,6 +254,28 @@
+@@ -226,6 +254,33 @@
              self.private_storage_threads
                  .clear_webstorage_for_sites(WebStorageType::Session, sites);
          }
@@ -55,8 +55,13 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/site_data_manager
 +
 +    /// rever patch: clear the localStorage and sessionStorage of one origin, not
 +    /// its whole site, in public and private browsing. Cookies are not touched:
-+    /// the embedder expires those one by one. Answers the types that held data.
-+    pub fn clear_storage_for_origin(&self, origin: &Url, storage_types: StorageType) -> StorageType {
++    /// the embedder expires those one by one. Answers the types that held data,
++    /// or `None` when a storage thread did not answer or could not delete.
++    pub fn clear_storage_for_origin(
++        &self,
++        origin: &Url,
++        storage_types: StorageType,
++    ) -> Option<StorageType> {
 +        let origin = ServoUrl::from_url(origin.clone()).origin();
 +        let mut held = StorageType::empty();
 +        for (flag, storage_type) in [
@@ -67,12 +72,12 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/site_data_manager
 +                continue;
 +            }
 +            for threads in [&self.public_storage_threads, &self.private_storage_threads] {
-+                if threads.clear_webstorage_for_origin(storage_type, origin.clone()) {
++                if threads.clear_webstorage_for_origin(storage_type, origin.clone())? {
 +                    held |= flag;
 +                }
 +            }
 +        }
-+        held
++        Some(held)
      }
  
      /// Clears all cookies from both the public and private cookie jars.
