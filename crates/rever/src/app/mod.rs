@@ -1601,6 +1601,8 @@ pub(crate) struct Browser {
     self_check: Option<String>,
     /// The agent's answer for the next page dialog: accept, and a prompt's text.
     dialog_answer: Option<(bool, Option<String>)>,
+    /// The outside agent that armed `dialog_answer`; `None` for the app's own callers.
+    dialog_armed_by: Option<tab_control::Slot>,
     /// The native dialogs the pages opened, oldest first, for dialog_history.
     dialog_log: Vec<DialogRecord>,
     /// Off: dialogs wait for the user even while the agent acts.
@@ -3137,6 +3139,7 @@ impl Browser {
             last_rgba: None,
             self_check,
             dialog_answer: None,
+            dialog_armed_by: None,
             dialog_log: Vec::new(),
             dialog_auto_dismiss: true,
             upload_paths: Vec::new(),
@@ -3772,8 +3775,8 @@ impl Browser {
                 eprintln!("[devtools] {:?}", self.engine.devtools());
             }
         }
-        for (_, control) in self.engine.take_controls() {
-            self.answer_control(control, window, cx);
+        for (tab, control) in self.engine.take_controls() {
+            self.answer_control(tab, control, window, cx);
         }
         for id in closed {
             // The last tab stays: `close_tab` never closes it.
@@ -4673,6 +4676,7 @@ impl Browser {
     /// hang on it; anything else is the user's and gets the system's own window.
     fn answer_control(
         &mut self,
+        tab: TabId,
         control: EmbedderControl,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4699,6 +4703,7 @@ impl Browser {
                     message: dialog.message().to_owned(),
                     url: self.tabs[self.active].url.clone(),
                     answer: None,
+                    tab: tab.0,
                 });
                 let opened = self.dialog_log.len() - 1;
                 let answered = |by: &str, accept| {
@@ -4709,7 +4714,10 @@ impl Browser {
                     })
                 };
                 let auto = agent_acting && self.dialog_auto_dismiss;
-                let armed = self.dialog_answer.take();
+                // An answer an outside agent armed is for its own tabs and the user's.
+                let owner = self.tabs.iter().find(|t| t.id == tab).map(|t| &t.control);
+                let armed_here = tab_control::dialog_for(owner, self.dialog_armed_by);
+                let armed = self.dialog_answer.take_if(|_| armed_here);
                 if let Some((accept, text)) =
                     agent_dialog_answer(armed, auto, self.tool_external, kind)
                 {
@@ -4907,24 +4915,25 @@ impl Browser {
             ran = true;
             let by_agent = matches!(command, Command::ByAgent(..));
             let caller = match &command {
-                Command::ByAgent(_, Some(agent)) => Some(self.agents.caller(agent)),
+                Command::ByAgent(_, Some(agent), _) => Some(self.agent_slot(agent)),
                 _ => None,
             };
             let external = caller.is_some();
             // The app's own panels send commands too; only an agent's leave a mark.
             let command = match command {
-                Command::ByAgent(command, _) => {
+                Command::ByAgent(command, _, acting) => {
                     if let Some(error) = self.public_refusal(&command) {
                         command.refuse(error);
                         continue;
                     }
-                    if let Some(error) = self.agent_refusal(caller, &command) {
+                    if let Some(error) = self.agent_refusal(caller, &command, acting) {
                         command.refuse(error);
                         continue;
                     }
                     self.tool_acted = Some(Instant::now());
                     self.tool_external = external;
                     let (driven, acts) = tab_control::command_reach(&command);
+                    let acts = acts || acting;
                     if let Some(index) = driven.and_then(|target| self.target_index(target)) {
                         let now = Instant::now();
                         self.tabs[index].agent_acted = Some(now);
@@ -5064,7 +5073,7 @@ impl Browser {
                             number: tab.id.0,
                             opened_by: tab.control.opened_by,
                             popup_at: tab.control.popup_at,
-                            agent: self.agents.tag(&tab.control),
+                            agent: self.agents.tag(&tab.control, caller),
                         }
                     });
                     let _ = answer.send(Ok(tabs.collect()));
@@ -5153,10 +5162,20 @@ impl Browser {
                         });
                     let _ = answer.send(stored);
                 }
-                Command::DialogHistory(limit, answer) => {
-                    let from = self.dialog_log.len().saturating_sub(limit);
-                    let recent = self.dialog_log[from..].to_vec();
-                    let _ = answer.send(Ok((self.dialog_auto_dismiss, recent)));
+                Command::DialogHistory(limit, agent, answer) => {
+                    // An outside agent hears of its own tabs' dialogs and the user's.
+                    let slot = agent.map(|agent| self.agent_slot(&agent));
+                    let shown: Vec<_> = self
+                        .dialog_log
+                        .iter()
+                        .filter(|record| {
+                            let tab = self.tabs.iter().find(|tab| tab.id.0 == record.tab);
+                            tab_control::dialog_for(tab.map(|tab| &tab.control), slot)
+                        })
+                        .cloned()
+                        .collect();
+                    let from = shown.len().saturating_sub(limit);
+                    let _ = answer.send(Ok((self.dialog_auto_dismiss, shown[from..].to_vec())));
                 }
                 Command::ClearDialogs(answer) => {
                     self.dialog_log.clear();
@@ -5168,6 +5187,7 @@ impl Browser {
                 }
                 Command::ArmDialog(accept, text, answer) => {
                     self.dialog_answer = Some((accept, text));
+                    self.dialog_armed_by = caller;
                     let _ = answer.send(Ok(()));
                 }
                 Command::ArmFiles(paths, answer) => {

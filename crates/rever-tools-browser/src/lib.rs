@@ -138,6 +138,27 @@ pub(crate) async fn tab_target(ctx: &ToolContext, args: &Args) -> Result<Option<
     Ok(Some(Tab { index, browser }))
 }
 
+/// [`tab_target`] for a tool that clicks, types or selects there. An outside agent may
+/// read another agent's tab but not drive it. The app refuses each page command of
+/// such a call too; this answers before the tool marks anything in that tab.
+pub(crate) async fn drive_target(ctx: &ToolContext, args: &Args) -> Result<Option<Tab>, String> {
+    let tab = tab_target(ctx, args).await?;
+    if let Some(tab) = &tab
+        && rever_tools_api::caller::is_external()
+    {
+        let tabs = ctx.browser.tabs().await?;
+        if let Some(info) = tabs.get(tab.index)
+            && let Some(label) = info.other_agent()
+        {
+            return Err(rever_tools_api::tool::other_agent_tab_refusal(
+                info.number,
+                label,
+            ));
+        }
+    }
+    Ok(tab)
+}
+
 /// The browser handle a tool should drive: the tab the `tab` arg names, or the
 /// active tab when absent. For the snapshotter-free tools (evaluate, screenshot).
 pub(crate) async fn tab_browser(

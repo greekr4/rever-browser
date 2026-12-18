@@ -9,8 +9,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_scope::scope::scope_off_warning;
-use rever_tool_profile::external_access::{APPROVAL_REQUIRED, external_may_call, refusal_message};
-use rever_tools_api::caller::{AgentId, as_external_agent};
+use rever_tool_profile::external_access::{
+    APPROVAL_REQUIRED, READ_TOOLS, external_may_call, refusal_message,
+};
+use rever_tools_api::caller::{AgentId, as_action, as_external_agent};
 use rever_tools_api::tool::{Browser, Tool, ToolContext, ToolDef, ToolRegistry, one_line};
 use rever_tools_api::utils::{Content, ToolResult, err};
 use serde::Serialize;
@@ -352,13 +354,17 @@ impl Shared {
         let context = self.context.clone();
         let page = self.page.clone();
         let caller = agent.clone();
+        // A drive tool acts on the page even where it only runs a script, so the app
+        // refuses it in another agent's tab; reading that tab stays open.
+        let reads = READ_TOOLS.contains(&name);
         // Its own task, so a tool that panics fails one call, not the session.
         let call = self.runtime.spawn(async move {
             let _busy = AgentBusy::enter(page);
             let call = as_tool_call(tool.call(&context, args));
             match access {
                 Access::Full => call.await,
-                Access::ReadOnly => as_external_agent(caller, call).await,
+                Access::ReadOnly if reads => as_external_agent(caller, call).await,
+                Access::ReadOnly => as_external_agent(caller, as_action(call)).await,
             }
         });
         match call.await {
@@ -372,8 +378,11 @@ impl Shared {
                 };
                 let res = if access == Access::ReadOnly {
                     let browser = self.context.browser.as_ref();
-                    let res = with_dialog_notes(res, since, browser).await;
-                    as_external_agent(agent, with_popup_notes(res, browser)).await
+                    as_external_agent(agent, async {
+                        let res = with_dialog_notes(res, since, browser).await;
+                        with_popup_notes(res, browser).await
+                    })
+                    .await
                 } else {
                     res
                 };

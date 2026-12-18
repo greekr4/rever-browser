@@ -6,6 +6,7 @@ use std::sync::Arc;
 tokio::task_local! {
     static EXTERNAL: bool;
     static AGENT: AgentId;
+    static ACTING: ();
 }
 
 /// Which outside agent made a call, as revb derived it for its agent session (see
@@ -58,6 +59,17 @@ pub fn agent() -> Option<AgentId> {
     })
 }
 
+/// Run `call` as one that acts on the page (a click, typing, a script): every page
+/// command it sends counts as driving its tab, also a script that only finds an element.
+pub async fn as_action<T>(call: impl Future<Output = T>) -> T {
+    ACTING.scope((), call).await
+}
+
+/// Whether the running call acts on the page ([`as_action`]).
+pub fn acting() -> bool {
+    ACTING.try_with(|_| ()).is_ok()
+}
+
 /// Whether the running tool call came from outside the app. The app's own
 /// agents and in-process callers (macros, workflows) read false.
 pub fn is_external() -> bool {
@@ -87,6 +99,13 @@ mod tests {
             Some(AgentId::legacy())
         );
         assert_eq!(agent(), None);
+    }
+
+    #[tokio::test]
+    async fn only_a_call_marked_as_an_action_acts() {
+        assert!(!acting());
+        assert!(as_action(async { acting() }).await);
+        assert!(!as_external(async { acting() }).await);
     }
 
     #[test]

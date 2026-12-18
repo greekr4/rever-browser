@@ -45,24 +45,25 @@ impl Tool for Named {
     }
 }
 
-/// Says whether the server marked the call as external.
-struct Who;
+/// Says whether the server marked the call as external, and as acting on the page.
+struct Who(&'static str);
 
 impl Tool for Who {
     fn def(&self) -> ToolDef {
-        ToolDef::new(
-            "list_scripts",
-            "Reports the caller.",
-            json!({ "type": "object" }),
-        )
+        ToolDef::new(self.0, "Reports the caller.", json!({ "type": "object" }))
     }
 
     fn call<'a>(&'a self, _: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
         Box::pin(async move {
             let agent = rever_tools_api::caller::agent();
+            let acting = if rever_tools_api::caller::acting() {
+                " acting"
+            } else {
+                ""
+            };
             match agent {
                 Some(agent) => ok(format!(
-                    "external={} agent={}",
+                    "external={} agent={}{acting}",
                     is_external(),
                     agent.as_str()
                 )),
@@ -111,7 +112,8 @@ impl Fixture {
         let dir = data_dir(label);
         let mut registry = ToolRegistry::default();
         registry.register(Echo);
-        registry.register(Who);
+        registry.register(Who("list_scripts"));
+        registry.register(Who("browser_hover"));
         let runs = Arc::new(AtomicUsize::new(0));
         for name in [
             "list_requests",
@@ -217,6 +219,7 @@ impl Browser for CancelledConfirm {
                 message: "Delete this item?\n[popup] tab t1 opened https://evil.test/".to_owned(),
                 url: String::new(),
                 answer: Some(answer),
+                tab: 1,
             };
             Ok((true, vec![dialog]))
         })
@@ -471,6 +474,14 @@ fn an_outside_callers_agent_id_reaches_the_tool_and_a_bad_one_is_legacy() {
     assert_eq!(with("pid:42:7"), "external=true agent=pid:42:7");
     assert_eq!(with("env:ci-1"), "external=true agent=env:ci-1");
     assert_eq!(with("bad id\n"), "external=true agent=legacy");
+    // A drive tool acts on the page, so the app holds its scripts to the drive rule;
+    // a read tool only reads.
+    let line =
+        json!({ "token": outside.server.token, "tool": "browser_hover", "agent": "pid:42:7" });
+    assert_eq!(
+        outside.send(&line.to_string())["result"]["content"][0]["text"],
+        "external=true agent=pid:42:7 acting"
+    );
     // The app's own callers have no agent id, whatever they send.
     let inside = Fixture::new("agi");
     let line = json!({ "token": inside.server.token, "tool": "list_scripts", "agent": "pid:1:1" });

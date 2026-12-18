@@ -237,49 +237,57 @@ pub struct TabInfo {
     pub agent: Option<TabAgent>,
 }
 
-/// The outside agent that owns an agent tab.
+/// The outside agent that owns an agent tab, as the app saw it for the caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabAgent {
-    pub id: crate::caller::AgentId,
     /// Short and chosen by the app, like `claude 2`.
     pub label: String,
-    /// Its process ended: any agent may close the tab, and it counts for no budget.
+    /// Its process ended: any agent may close the tab.
     pub gone: bool,
+    /// It is the calling agent. The app decides, so the tools and the app agree.
+    pub mine: bool,
 }
 
 impl TabInfo {
-    /// The agent that owns this tab. An agent tab with no tag is the shared legacy
-    /// agent's.
-    pub fn owner_agent(&self) -> Option<crate::caller::AgentId> {
-        if self.opened_by != TabOwner::Agent {
-            return None;
-        }
-        Some(
-            self.agent
-                .as_ref()
-                .map_or_else(crate::caller::AgentId::legacy, |agent| agent.id.clone()),
-        )
+    /// The calling outside agent's own tab.
+    pub fn mine(&self) -> bool {
+        self.opened_by == TabOwner::Agent && self.agent.as_ref().is_some_and(|tag| tag.mine)
     }
 
-    /// Who owns the tab, as `browser_tabs` tells `caller` (`None`: the app's own
-    /// agents): `user`, `agent` for the caller's own tab, `other agent (codex)` for
-    /// another agent's, and `agent (gone)` once its agent process ended.
-    pub fn owner_text(&self, caller: Option<&crate::caller::AgentId>) -> String {
-        let Some(owner) = self.owner_agent() else {
+    /// The label of another agent that still works in this tab. The caller may read
+    /// the tab but not drive it.
+    pub fn other_agent(&self) -> Option<&str> {
+        let tag = self
+            .agent
+            .as_ref()
+            .filter(|_| self.opened_by == TabOwner::Agent)?;
+        (!tag.mine && !tag.gone).then_some(tag.label.as_str())
+    }
+
+    /// Who owns the tab, as `browser_tabs` tells an `outside` caller: `user`, `agent`
+    /// for the caller's own tab, `other agent (codex)` for another agent's, and
+    /// `agent (gone)` once its agent process ended. The app's own agents see `agent`.
+    pub fn owner_text(&self, outside: bool) -> String {
+        if self.opened_by != TabOwner::Agent {
             return TabOwner::User.as_str().to_owned();
-        };
-        let tag = self.agent.as_ref();
-        if tag.is_some_and(|tag| tag.gone) {
-            return "agent (gone)".to_owned();
         }
-        match caller {
-            Some(caller) if *caller != owner => {
-                let label = tag.map_or("shared", |tag| tag.label.as_str());
-                format!("other agent ({})", one_line(label))
-            }
+        match &self.agent {
+            Some(tag) if tag.gone => "agent (gone)".to_owned(),
+            Some(tag) if outside && !tag.mine => format!("other agent ({})", one_line(&tag.label)),
             _ => TabOwner::Agent.as_str().to_owned(),
         }
     }
+}
+
+/// Why an outside agent may not drive tab `t<number>`: another agent (`label`) still
+/// works in it, and two agents in one tab undo each other's work.
+pub fn other_agent_tab_refusal(number: u32, label: &str) -> String {
+    format!(
+        "Tab t{number} belongs to another agent ({}) that is still working in it. \
+         Two agents in one tab undo each other's work. You may read it, but drive \
+         only your own tabs: open one with browser_tabs open.",
+        one_line(label)
+    )
 }
 
 /// Who opened a tab. An outside agent may close only the tabs it opened.
@@ -472,6 +480,10 @@ pub struct DialogRecord {
     /// Who closed it and how; none while it is still open.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<DialogAnswer>,
+    /// The number of the tab it opened in (`t<number>`), so the app tells each outside
+    /// agent of its own tabs' dialogs only; 0 when unknown.
+    #[serde(skip)]
+    pub tab: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -931,34 +943,31 @@ mod tests {
 
     #[test]
     fn a_tab_row_names_its_owner_as_the_caller_sees_it() {
-        use crate::caller::AgentId;
-        let claude = AgentId::from_wire(Some("pid:1:1"));
-        let codex = AgentId::from_wire(Some("pid:2:2"));
-        let tab = |owner, agent: Option<(&AgentId, &str, bool)>| TabInfo {
+        let tab = |owner, agent: Option<(&str, bool, bool)>| TabInfo {
             opened_by: owner,
-            agent: agent.map(|(id, label, gone)| TabAgent {
-                id: id.clone(),
+            agent: agent.map(|(label, gone, mine)| TabAgent {
                 label: label.to_owned(),
                 gone,
+                mine,
             }),
             ..TabInfo::default()
         };
-        let mine = tab(TabOwner::Agent, Some((&claude, "claude", false)));
-        let theirs = tab(TabOwner::Agent, Some((&codex, "codex", false)));
-        let gone = tab(TabOwner::Agent, Some((&codex, "codex", true)));
+        let mine = tab(TabOwner::Agent, Some(("claude", false, true)));
+        let theirs = tab(TabOwner::Agent, Some(("codex", false, false)));
+        let gone = tab(TabOwner::Agent, Some(("codex", true, false)));
         let user = tab(TabOwner::User, None);
-        assert_eq!(mine.owner_text(Some(&claude)), "agent");
-        assert_eq!(theirs.owner_text(Some(&claude)), "other agent (codex)");
-        assert_eq!(theirs.owner_text(Some(&codex)), "agent");
-        assert_eq!(gone.owner_text(Some(&claude)), "agent (gone)");
-        assert_eq!(user.owner_text(Some(&claude)), "user");
+        assert_eq!(mine.owner_text(true), "agent");
+        assert_eq!(theirs.owner_text(true), "other agent (codex)");
+        assert_eq!(gone.owner_text(true), "agent (gone)");
+        assert_eq!(user.owner_text(true), "user");
         // The app's own agents see every agent tab as an agent tab.
-        assert_eq!(theirs.owner_text(None), "agent");
-        // A tab with no tag is the shared legacy agent's.
-        let untagged = tab(TabOwner::Agent, None);
-        assert_eq!(untagged.owner_agent(), Some(AgentId::legacy()));
-        assert_eq!(untagged.owner_text(Some(&AgentId::legacy())), "agent");
-        assert_eq!(untagged.owner_text(Some(&claude)), "other agent (shared)");
+        assert_eq!(theirs.owner_text(false), "agent");
+        // Only a live other agent's tab is closed to driving.
+        assert_eq!(theirs.other_agent(), Some("codex"));
+        for open in [&mine, &gone, &user] {
+            assert_eq!(open.other_agent(), None);
+        }
+        assert!(mine.mine() && !theirs.mine() && !user.mine());
     }
 
     #[test]
