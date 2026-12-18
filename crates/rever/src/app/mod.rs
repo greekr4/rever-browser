@@ -4811,10 +4811,11 @@ impl Browser {
                 .detach();
             }
             EmbedderControl::FilePicker(mut picker) => {
+                // A picker on a tab the user holds (or stopped) is theirs alone.
                 let origin = picker.origin();
                 let now = Instant::now();
-                if let Some(paths) = upload_arm::take_for(&mut self.upload_arm, tab.0, &origin, now)
-                {
+                let armed = upload_arm::take_for(&mut self.upload_arm, tab.0, &origin, held, now);
+                if let Some(paths) = armed {
                     picker.select(&paths);
                     return picker.submit();
                 }

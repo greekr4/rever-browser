@@ -91,11 +91,11 @@ pub(crate) struct Handoffs {
     waits: Vec<(TabId, Answer<UserOutcome>)>,
     approvals: Vec<PendingApproval>,
     tickets: u64,
-    /// When the user last denied an upload, on which tab and which origin.
-    upload_denied: Vec<(TabId, String, Instant)>,
     /// Tabs an agent handed to the user since they opened: a wait on any other tab
     /// answers `not handed off`.
     handed: Vec<TabId>,
+    /// When the user last denied an upload, on which tab and which origin.
+    upload_denied: Vec<(TabId, String, Instant)>,
 }
 
 /// After a Deny, uploads on that tab or to that origin are refused this long without
@@ -430,6 +430,10 @@ impl Browser {
                 if next == ControlState::UserTookOver {
                     self.dialog_answer = None;
                 }
+                // Files an agent armed never reach a picker once the user holds a tab.
+                if next.user_has_it() {
+                    self.upload_arm = None;
+                }
                 tab.control.state = Some(next);
                 if let Some(outcome) = outcome {
                     self.handoffs.finish(id, outcome);
@@ -477,6 +481,7 @@ impl Browser {
         if takes_over(tab, || self.agent_on(tab)) {
             self.tabs[self.active].control.state = Some(ControlState::UserTookOver);
             self.dialog_answer = None;
+            self.upload_arm = None;
             self.sync_held_tabs();
             cx.notify();
         }
@@ -519,6 +524,7 @@ impl Browser {
         }
         // An answer armed before the hand-off would answer the user's dialog.
         self.dialog_answer = None;
+        self.upload_arm = None;
         self.sync_held_tabs();
         cx.notify();
         Ok(())
