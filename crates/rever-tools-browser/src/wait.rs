@@ -70,9 +70,10 @@ fn load_state_check(state: &str) -> &'static str {
 /// Whether a selector tests an attribute that can hold a secret the page does
 /// not show: `value` (a hidden CSRF field) or `content` (a CSRF meta tag).
 /// Waiting on `[value^="ab"]` would read such a value one guess at a time. A
-/// backslash escape could spell the name another way, so it counts too.
+/// backslash escape could spell the name another way and a comment
+/// (`[/**/value^=a]`) could hide it from this scan, so both count too.
 fn tests_hidden_attribute(selector: &str) -> bool {
-    if selector.contains('\\') {
+    if selector.contains('\\') || selector.contains("/*") {
         return true;
     }
     let ident = |text: &str| -> String {
@@ -144,7 +145,7 @@ tool!(
             checks.push(match *key {
                 "selector" => {
                     if rever_tools_api::caller::is_external() && tests_hidden_attribute(value) {
-                        return Err("outside Rever a `selector` may not test the `value` or `content` attribute or use a backslash escape, since that reads a hidden value. Wait for the element without it".to_owned());
+                        return Err("outside Rever a `selector` may not test the `value` or `content` attribute or use a backslash escape or a comment, since that reads a hidden value. Wait for the element without it".to_owned());
                     }
                     // present AND visible (has layout boxes)
                     format!(
@@ -524,6 +525,11 @@ mod tests {
             "meta[name=csrf-token][content^=a]",
             "input[v\\61lue^=a]",
             "[value|=en]",
+            "input[/**/value^=ab]",
+            "input[value/**/^=ab]",
+            "[ VALUE ^= \"ab\"]",
+            "[\n\tValue]",
+            "META[ Content ~= a ]",
         ] {
             assert!(tests_hidden_attribute(selector), "{selector}");
         }
@@ -532,6 +538,7 @@ mod tests {
             "input[name=q]",
             "[data-value=1]",
             "a[href*=value]",
+            "a[href=\"/order/1\"]",
         ] {
             assert!(!tests_hidden_attribute(selector), "{selector}");
         }
