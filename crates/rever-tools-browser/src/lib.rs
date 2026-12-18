@@ -98,7 +98,9 @@ pub(crate) fn tab_ref_schema(description: &str) -> Value {
     json!({
         "description": description,
         "anyOf": [
-            { "type": "integer", "minimum": 0, "maximum": MAX_SAFE_INTEGER },
+            // The safe range like a bare zod `.int()`, so a number keeps the zod text
+            // the TypeScript tools answered; a negative index fails in TabRef::parse.
+            { "type": "integer", "minimum": -MAX_SAFE_INTEGER, "maximum": MAX_SAFE_INTEGER },
             { "type": "string", "pattern": "^t?[0-9]+$" },
         ],
     })
@@ -122,19 +124,20 @@ pub(crate) struct Tab {
 }
 
 /// The tab the `tab` arg names (through `for_tab`). `None` when the arg is absent.
-/// A `t<number>` is looked up in the tab list, so it finds its tab after an earlier
-/// tab closed.
+/// A `t<number>` drives that tab through `for_tab_number`, so it never falls onto
+/// another tab when the list shrinks; its index now keys the snapshot refs.
 pub(crate) async fn tab_target(ctx: &ToolContext, args: &Args) -> Result<Option<Tab>, String> {
-    let index = match TabRef::parse(args.0.get("tab"))? {
+    let (index, number) = match TabRef::parse(args.0.get("tab"))? {
         None => return Ok(None),
-        Some(TabRef::Index(index)) => index,
-        // shortcut: the tab could still move between this lookup and the call; make
-        // `for_tab` take the number if agents close tabs while another call runs.
-        Some(number) => number.index_in(&ctx.browser.tabs().await?)?,
+        Some(TabRef::Index(index)) => (index, None),
+        Some(TabRef::Number(number)) => {
+            let tabs = ctx.browser.tabs().await?;
+            (TabRef::Number(number).index_in(&tabs)?, Some(number))
+        }
     };
-    let browser = ctx
-        .browser
-        .for_tab(index)
+    let browser = number
+        .and_then(|number| ctx.browser.for_tab_number(number))
+        .or_else(|| ctx.browser.for_tab(index))
         .ok_or_else(|| unsupported("driving a tab by index"))?;
     Ok(Some(Tab { index, browser }))
 }
@@ -430,6 +433,17 @@ fn check(schema: &Value, value: Option<&Value>, path: &mut Vec<Value>, issues: &
         }
         ("array", value) => issues.push(invalid_type("array", value, path)),
         ("object", value) => check_object(schema, value, path, issues),
+        // A tab ref: a number is checked by the integer branch, text by TabRef::parse.
+        ("", Some(number @ Value::Number(_))) => {
+            let branches = schema.get("anyOf").and_then(Value::as_array);
+            let integer = branches
+                .into_iter()
+                .flatten()
+                .find(|branch| branch["type"] == "integer");
+            if let Some(integer) = integer {
+                check(integer, Some(number), path, issues);
+            }
+        }
         _ => {}
     }
 }
@@ -922,7 +936,7 @@ mod tests {
         // through the TypeScript SDK's own parse and error formatting.
         let cases: Vec<Value> =
             serde_json::from_str(include_str!("../fixtures/ts-validation.json")).unwrap();
-        assert!(cases.len() >= 20);
+        assert!(cases.len() > 20);
         let registry = registry();
         let (browser, ctx) = context(FakeBrowser::new());
         for case in &cases {

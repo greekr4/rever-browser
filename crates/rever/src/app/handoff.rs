@@ -259,7 +259,7 @@ impl Browser {
     /// command of a call that started before the user took the tab.
     pub(super) fn held_refusal(&self, command: &Command) -> Option<String> {
         let index = match command {
-            Command::Navigate(target, ..) => target.unwrap_or(self.active),
+            Command::Navigate(target, ..) => self.target_index(*target)?,
             Command::Back(_) | Command::Forward(_) | Command::Reload(_) | Command::Input(..) => {
                 self.active
             }
