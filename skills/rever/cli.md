@@ -217,10 +217,12 @@ describe auth by header name. Never read or copy `control-endpoint.json`.
 Outside Rever, addresses in snapshots, markdown, `dom_extract` results and tab
 rows show `****` in place of a token. A link whose address shows `****` cannot
 be opened by its URL. Click the link instead. A wait `--url` and a selector on `href`,
-`src` or `action` may not name a token value such as `token=ab`. Test the path
-instead. `dom_extract` also shows hidden fields, token fields and CSRF meta tags
-as dots. It does the same for what a password field copies into its own
-attributes.
+`src` or `action` may not name a token value such as `token=ab`. On a page
+where an address carries a token, a selector may test those attributes only
+for one whole value with `=`. Test the path or use a ref instead. `dom_extract`
+also shows hidden fields, token fields and CSRF meta tags as dots. It does the
+same for attributes named like a token. It also hides what a page copies from
+a password field into the attributes around it.
 
 ## Commands
 

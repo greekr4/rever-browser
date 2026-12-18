@@ -981,11 +981,100 @@ function (command, arg) {
     return null
   }
 
+  // For an outside caller's selector that tests a part of an address attribute in
+  // `g.attrs`, or more than one whole one: refuse when an element of the page (open
+  // shadow roots and template contents included) has one of those attributes with
+  // a credential in its address. Snapshots show such a value as ****, and a partial
+  // test would read it back. A page without one answers as before. The parameter
+  // name lists come from rever-core (is_secret_param), so both sides judge alike.
+  const JWT = /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/
+  const TOKEN_STEP = /^(token|tokens|reset|verify|verification|confirm|magic|invite|activate|auth|login|session|key)$/i
+  const urlGuardRefusal = (g) => {
+    if (!g || !Array.isArray(g.attrs) || g.attrs.length === 0) return null
+    const exact = new Set(g.exactNames || [])
+    const parts = g.parts || []
+    const words = g.cursorWords || []
+    const cursor = (lower) => {
+      let rest = lower.replace(/[_.-]/g, '')
+      let paging = false
+      for (const word of words) {
+        paging = paging || (word !== 'token' && rest.includes(word))
+        rest = rest.split(word).join('')
+      }
+      return paging && rest === ''
+    }
+    const secretName = (lower, names) => {
+      if (exact.has(lower) || parts.some((part) => lower.includes(part))) return true
+      if (lower.includes('token') && !cursor(lower)) return true
+      return (lower === 'code' || lower === 'auth_code' || lower === 'authcode') && names.includes('state')
+    }
+    const params = (text) => text.split('&').map((pair) => {
+      const at = pair.indexOf('=')
+      let name = at < 0 ? pair : pair.slice(0, at)
+      try { name = decodeURIComponent(name.replace(/\+/g, ' ')) } catch (e) {}
+      return [name.toLowerCase(), at < 0 ? '' : pair.slice(at + 1)]
+    })
+    // A long random path step, or a step after one that names a token or a reset.
+    const tokenStep = (step, before) => {
+      if (!/^[A-Za-z0-9_-]+$/.test(step)) return false
+      if (step.length >= 32 && /\d/.test(step) && /[A-Za-z]/.test(step)) return true
+      return step.length >= 16 && TOKEN_STEP.test(before || '')
+    }
+    const carries = (value) => {
+      const text = String(value)
+      if (JWT.test(text)) return true
+      // Every address of a srcset list too.
+      for (const piece of text.split(/[\s,]+/)) {
+        if (!piece) continue
+        const hash = piece.indexOf('#')
+        const before = hash < 0 ? piece : piece.slice(0, hash)
+        const query = before.indexOf('?')
+        const path = query < 0 ? before : before.slice(0, query)
+        for (const part of [query < 0 ? '' : before.slice(query + 1), hash < 0 ? '' : piece.slice(hash + 1)]) {
+          if (!part) continue
+          const pairs = params(part)
+          const names = pairs.map((pair) => pair[0])
+          if (pairs.some(([name, v]) => v !== '' && secretName(name, names))) return true
+        }
+        if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(path)) return true
+        const steps = path.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, '').split('/')
+        for (let i = 0; i < steps.length; i++) if (tokenStep(steps[i], steps[i - 1])) return true
+      }
+      return false
+    }
+    let visited = 0
+    let hit = null
+    const visit = (el) => {
+      if (hit) return
+      if (++visited > MAX_VISITED) throw TOO_BIG
+      for (const name of g.attrs) {
+        const v = el.getAttribute ? el.getAttribute(String(name)) : null
+        if (v != null && carries(v)) { hit = String(name); return }
+      }
+      if (el.shadowRoot) kidsOf(el.shadowRoot)
+      if (el.content && el.content.nodeType === 11) kidsOf(el.content)
+      kidsOf(el)
+    }
+    const kidsOf = (node) => {
+      const kids = node.childNodes || []
+      for (let i = 0; i < kids.length && !hit; i++) if (kids[i].nodeType === 1) visit(kids[i])
+    }
+    try {
+      if (document.documentElement) visit(document.documentElement)
+    } catch (e) {
+      if (e === TOO_BIG) return 'the page is too big to check this selector (over 20,000 elements). Use a ref from browser_snapshot.'
+      throw e
+    }
+    if (!hit) return null
+    return 'Refused: on this page a selector from outside Rever may not test part of the ' + cut(hit, 40) +
+      ' attribute, because an address there carries a credential. Test one whole value with =, or use text=, role= or a ref.'
+  }
+
   // Every element the selector of `a` names, hidden ones too, after the guard above:
   // for a list extraction, where many matches are the point. Not JSON: the caller's
   // own script reads the elements.
   function selectAll(a) {
-    const refusal = guardRefusal(a.guardAttrs)
+    const refusal = guardRefusal(a.guardAttrs) || urlGuardRefusal(a.urlGuard)
     if (refusal) return { error: refusal }
     const found = selectorMatches(String(a.selector))
     if (found.error) return { error: found.error }
@@ -994,7 +1083,7 @@ function (command, arg) {
 
   // The one element the selector of `a` names, after the guard above.
   const pickSelector = (a) => {
-    const refusal = guardRefusal(a.guardAttrs)
+    const refusal = guardRefusal(a.guardAttrs) || urlGuardRefusal(a.urlGuard)
     return refusal ? { error: refusal } : resolveSelector(String(a.selector))
   }
 

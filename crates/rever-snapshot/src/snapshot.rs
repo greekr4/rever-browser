@@ -3713,6 +3713,20 @@ mod tests {
                 .unwrap()
                 .starts_with("Refused: on this page")
         );
+        // A part of an address is refused only where an address carries a credential,
+        // in a shadow root or a template too; a page cursor is not one.
+        let url = &run["urlGuard"];
+        assert_eq!(url["plain"], json!({ "count": 2 }));
+        for case in [
+            "query", "session", "jwt", "step", "longStep", "userinfo", "shadow", "template",
+        ] {
+            let error = url[case]["error"].as_str().unwrap_or_default();
+            assert!(
+                error.starts_with("Refused: on this page a selector from outside Rever may not test part of the href attribute"),
+                "{case}: {}",
+                url[case]
+            );
+        }
     }
 
     #[test]

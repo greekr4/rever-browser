@@ -217,80 +217,86 @@ pub fn mask_credential_headers(value: &mut Value) {
 /// `state`, `sig` in a pre-signed URL) are in [`is_secret_param_among`].
 pub fn is_secret_param(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    // Pre-signed cloud URLs: the signature and its companions grant access on
-    // their own. A plain `sig` or `signature` stays visible for studying how a
-    // site signs its requests, as an `x-signature` header does.
-    const EXACT: [&str; 23] = [
-        "pin",
-        "pincode",
-        "otp",
-        "otpcode",
-        "pwd",
-        "pass",
-        "passphrase",
-        "key",
-        "sid",
-        "jwt",
-        "auth",
-        "authorization",
-        "bearer",
-        "assertion",
-        "client_assertion",
-        "samlresponse",
-        "oobcode",
-        "x-amz-signature",
-        "x-amz-credential",
-        "x-amz-security-token",
-        "x-goog-signature",
-        "x-goog-credential",
-        "x-api-key",
-    ];
-    const ANYWHERE: [&str; 13] = [
-        "password",
-        "passwd",
-        "secret",
-        "apikey",
-        "api_key",
-        "api-key",
-        "subscription-key",
-        "auth_key",
-        "authkey",
-        "session",
-        "sessid",
-        "private_key",
-        "privatekey",
-    ];
-    EXACT.contains(&lower.as_str())
-        || ANYWHERE.iter().any(|part| lower.contains(part))
+    SECRET_PARAM_EXACT.contains(&lower.as_str())
+        || SECRET_PARAM_PARTS.iter().any(|part| lower.contains(part))
         || (lower.contains("token") && !is_page_cursor(&lower))
 }
+
+/// Parameter names that are credentials as they are. Pre-signed cloud URLs: the
+/// signature and its companions grant access on their own. A plain `sig` or
+/// `signature` stays visible for studying how a site signs its requests, as an
+/// `x-signature` header does. The page script gets this list for its guard.
+pub const SECRET_PARAM_EXACT: [&str; 23] = [
+    "pin",
+    "pincode",
+    "otp",
+    "otpcode",
+    "pwd",
+    "pass",
+    "passphrase",
+    "key",
+    "sid",
+    "jwt",
+    "auth",
+    "authorization",
+    "bearer",
+    "assertion",
+    "client_assertion",
+    "samlresponse",
+    "oobcode",
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-amz-security-token",
+    "x-goog-signature",
+    "x-goog-credential",
+    "x-api-key",
+];
+
+/// Parts that make any parameter name a credential.
+pub const SECRET_PARAM_PARTS: [&str; 13] = [
+    "password",
+    "passwd",
+    "secret",
+    "apikey",
+    "api_key",
+    "api-key",
+    "subscription-key",
+    "auth_key",
+    "authkey",
+    "session",
+    "sessid",
+    "private_key",
+    "privatekey",
+];
 
 /// A page cursor such as `pageToken`, `nextPageToken` or `continuation_token`:
 /// nothing is left once separators, cursor words and `token` are taken out.
 /// `page_access_token` keeps `access`, so it is a real token.
 fn is_page_cursor(lower: &str) -> bool {
-    const WORDS: [&str; 8] = [
-        "continuation",
-        "paging",
-        "cursor",
-        "token",
-        "page",
-        "next",
-        "prev",
-        "sync",
-    ];
     let mut rest: String = lower
         .chars()
         .filter(|c| !matches!(c, '_' | '-' | '.'))
         .collect();
     let mut paging = false;
-    for word in WORDS {
+    for word in PAGE_CURSOR_WORDS {
         // A bare `token` names a credential, so a cursor needs one paging word too.
         paging |= word != "token" && rest.contains(word);
         rest = rest.replace(word, "");
     }
     paging && rest.is_empty()
 }
+
+/// The words a page cursor name is made of, in the order they are taken out.
+pub const PAGE_CURSOR_WORDS: [&str; 8] = [
+    "continuation",
+    "paging",
+    "cursor",
+    "token",
+    "page",
+    "next",
+    "prev",
+    "sync",
+];
 
 /// [`is_secret_param`], plus the names that are secret only next to others in
 /// the same query (`names`, lowercased): `code`, `auth_code` and `authcode`

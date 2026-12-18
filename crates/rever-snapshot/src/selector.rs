@@ -7,7 +7,9 @@
 
 use std::time::Duration;
 
-use rever_core::secret_scan::names_secret_value;
+use rever_core::secret_scan::{
+    PAGE_CURSOR_WORDS, SECRET_PARAM_EXACT, SECRET_PARAM_PARTS, names_secret_value,
+};
 use rever_tools_api::caller::is_external;
 use serde_json::{Value, json};
 
@@ -32,12 +34,12 @@ fn js_space(c: char) -> bool {
 
 /// Whether the selector may be sent to the page at all.
 pub fn check(selector: &str) -> Result<(), String> {
-    guarded_attributes(selector).map(|_| ())
+    guarded_attributes(selector, &mut UrlTests::default()).map(|_| ())
 }
 
 /// The attributes the page must guard for this selector: those it tests for a
 /// value that are not in [`STATIC_ATTRIBUTES`], for an outside caller only.
-fn guarded_attributes(selector: &str) -> Result<Vec<String>, String> {
+fn guarded_attributes(selector: &str, url: &mut UrlTests) -> Result<Vec<String>, String> {
     let chars = selector.chars().count();
     if chars > MAX_SELECTOR_CHARS {
         return Err(format!(
@@ -47,7 +49,7 @@ fn guarded_attributes(selector: &str) -> Result<Vec<String>, String> {
     if !is_external() {
         return Ok(Vec::new());
     }
-    let mut tested = refuse_for_outside(selector)?;
+    let mut tested = refuse_for_outside(selector, url)?;
     tested.retain(|name| !STATIC_ATTRIBUTES.contains(&name.as_str()));
     tested.sort_unstable();
     tested.dedup();
@@ -60,12 +62,35 @@ fn guarded_attributes(selector: &str) -> Result<Vec<String>, String> {
 /// That answer depends only on which attribute names are there, never on a value, so a page that mirrors typed text into an attribute (`value`,
 /// `data-value`, `aria-valuetext`) answers no guesses about it.
 pub(crate) fn target(selector: &str) -> Result<Value, String> {
-    let attributes = guarded_attributes(selector)?;
+    let mut url = UrlTests::default();
+    let attributes = guarded_attributes(selector, &mut url)?;
     let mut target = json!({ "selector": selector });
     if !attributes.is_empty() {
         target["guardAttrs"] = json!(attributes);
     }
+    // A part of an address, or more than one whole one, would read a credential
+    // the masks hide; the page refuses it when an address there carries one.
+    if url.partial || url.exact > 1 {
+        url.attrs.sort_unstable();
+        url.attrs.dedup();
+        target["urlGuard"] = json!({
+            "attrs": url.attrs,
+            "exactNames": SECRET_PARAM_EXACT,
+            "parts": SECRET_PARAM_PARTS,
+            "cursorWords": PAGE_CURSOR_WORDS,
+        });
+    }
     Ok(target)
+}
+
+/// How an outside caller's selector tests the address attributes of
+/// [`URL_ATTRIBUTES`]: which ones, whether any test reads a part of a value
+/// (`^=`, `*=`, `$=`, `~=`, `|=`, every xpath test) and how many test a whole one.
+#[derive(Default)]
+struct UrlTests {
+    attrs: Vec<String>,
+    partial: bool,
+    exact: usize,
 }
 
 /// Attributes a page sets itself and never from what a person types (names, test
@@ -173,7 +198,7 @@ pub async fn within_time<T>(
 /// undone before the check, so they cannot hide the attribute name.
 /// text=, role= and refs never read attributes and pass untouched.
 /// Answers the attributes the selector tests for a value.
-fn refuse_for_outside(selector: &str) -> Result<Vec<String>, String> {
+fn refuse_for_outside(selector: &str, url: &mut UrlTests) -> Result<Vec<String>, String> {
     let trimmed = selector.trim_matches(js_space);
     for safe in ["text=", "role="] {
         if trimmed.starts_with(safe) {
@@ -187,8 +212,8 @@ fn refuse_for_outside(selector: &str) -> Result<Vec<String>, String> {
     // The page script reads prefixes case-sensitively, as here: anything that is
     // not text=, role=, a ref or xpath= runs as CSS.
     match trimmed.strip_prefix("xpath=") {
-        Some(xpath) => check_xpath(xpath),
-        None => check_css(trimmed.strip_prefix("css=").unwrap_or(trimmed)),
+        Some(xpath) => check_xpath(xpath, url),
+        None => check_css(trimmed.strip_prefix("css=").unwrap_or(trimmed), url),
     }
 }
 
@@ -290,7 +315,7 @@ fn css_syntax_and_strings(css: &str) -> (String, Vec<String>) {
 }
 
 /// Answers the attributes the selector tests for a value.
-fn check_css(css: &str) -> Result<Vec<String>, String> {
+fn check_css(css: &str, url: &mut UrlTests) -> Result<Vec<String>, String> {
     let (syntax, strings) = css_syntax_and_strings(css);
     let mut tested = Vec::new();
     let chars: Vec<char> = syntax.chars().collect();
@@ -342,6 +367,12 @@ fn check_css(css: &str) -> Result<Vec<String>, String> {
                 j += 1;
             }
             if chars.get(j) == Some(&'=') {
+                url.attrs.push(name.clone());
+                if j > after {
+                    url.partial = true;
+                } else {
+                    url.exact += 1;
+                }
                 j += 1;
                 skip(&mut j);
                 if chars.get(j) == Some(&'"') {
@@ -390,7 +421,7 @@ fn check_css(css: &str) -> Result<Vec<String>, String> {
 }
 
 /// Answers the attributes the xpath names.
-fn check_xpath(xpath: &str) -> Result<Vec<String>, String> {
+fn check_xpath(xpath: &str, url: &mut UrlTests) -> Result<Vec<String>, String> {
     let lower = xpath.to_lowercase();
     // Outside string literals, with the spaces XPath allows between tokens removed.
     let mut code = String::new();
@@ -447,6 +478,14 @@ fn check_xpath(xpath: &str) -> Result<Vec<String>, String> {
         && literals.iter().any(|text| names_secret_value(text))
     {
         return Err(URL_SECRET_REFUSAL.to_owned());
+    }
+    // shortcut: every xpath that names an address attribute counts as a partial
+    // test; contains() and starts-with() are the usual ones.
+    for name in &tested {
+        if URL_ATTRIBUTES.contains(&name.as_str()) {
+            url.attrs.push(name.clone());
+            url.partial = true;
+        }
     }
     // Axes inside a predicate run once per node it tests; siblings nest to s^n.
     let nested_axis = [
@@ -571,6 +610,48 @@ mod tests {
         );
         // Counted in characters, not bytes.
         assert!(check(&"한".repeat(MAX_SELECTOR_CHARS)).is_ok());
+    }
+
+    /// A partial test of an address, or more than one whole one, asks the page to
+    /// guard it; one whole value, the app's own agents and other attributes do not.
+    #[test]
+    fn partial_address_tests_ask_the_page_to_guard_them() {
+        let guard = |selector: &str| as_outside(|| target(selector)).unwrap()["urlGuard"].clone();
+        for selector in [
+            "a[href*=\"oken=ab\"]",
+            "a[href*=\"=ab\"]",
+            "a[href$=\"yz\"]",
+            "a[HREF^=\"/r\"]",
+            "img[src~=\"x\"]",
+            "form[action|=\"a\"]",
+            "a[href=\"/a\"], a[href=\"/b\"]",
+            "xpath=//a[starts-with(@href,'/r')]",
+        ] {
+            let guard = guard(selector);
+            assert!(
+                guard["attrs"].as_array().is_some_and(|a| !a.is_empty()),
+                "{selector}"
+            );
+            assert!(
+                guard["exactNames"]
+                    .as_array()
+                    .is_some_and(|names| names.contains(&json!("sid"))),
+                "{selector}"
+            );
+            assert_eq!(
+                target(selector).unwrap().get("urlGuard"),
+                None,
+                "{selector}"
+            );
+        }
+        for selector in [
+            "a[href=\"/order/7\"]",
+            "a[href]",
+            "a[title*=\"x\"]",
+            "text=Go",
+        ] {
+            assert_eq!(guard(selector), Value::Null, "{selector}");
+        }
     }
 
     #[test]

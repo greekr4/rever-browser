@@ -530,6 +530,38 @@ out.selectAll = {
   invalid: all('div >'),
   guarded: all('input', ['type'])
 }
+// An address guard: a part of href refused only where an address carries a credential.
+const urlGuard = { attrs: ['href'], exactNames: ['key', 'sid'], parts: ['session'], cursorWords: ['page', 'next', 'token'] }
+const guardedAll = (selector) => {
+  const found = script('selectAll', { selector, urlGuard })
+  return found.error ? found : { count: found.els.length }
+}
+const urlDoc = (...kids) => makeDocument('Urls', 'https://shop.test/urls', win,
+  el('html', { rect: [0, 0, 1000, 800] }, el('body', { rect: [0, 0, 1000, 800] }, ...kids)))
+const link = (href) => el('a', { attrs: { href }, rect: [0, 0, 100, 20] }, 'Go')
+const fragment = (...kids) => {
+  const frag = { nodeType: 11, childNodes: [] }
+  for (const kid of kids) { kid.parentNode = frag; frag.childNodes.push(kid) }
+  return frag
+}
+out.urlGuard = {}
+globalThis.document = urlDoc(link('/order/7'), link('/list?nextPageToken=abc&page=2'))
+out.urlGuard.plain = guardedAll('a')
+for (const [name, kids] of [
+  ['query', [link('/reset?token=abcdef')]],
+  ['session', [link('/x?my_session=1')]],
+  ['jwt', [link('/cb#eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij')]],
+  ['step', [link('/reset/Qm9yZGVyU2VjcmV0MTIz')]],
+  ['longStep', [link('https://shop.test/d/a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8')]],
+  ['userinfo', [link('https://u:p@shop.test/')]],
+  ['shadow', [el('my-panel', { rect: [0, 0, 100, 20], shadow: [link('/r?key=1')] })]],
+  ['template', [el('template', { props: { content: fragment(link('/r?sid=9')) } })]],
+]) {
+  globalThis.document = urlDoc(link('/order/7'), ...kids)
+  out.urlGuard[name] = guardedAll('a')
+}
+globalThis.document = grammarDoc
+
 // A failed selector leaves the last element alone rather than naming another.
 pick('text=save')
 out.grammarPickedKept = state.picked === save

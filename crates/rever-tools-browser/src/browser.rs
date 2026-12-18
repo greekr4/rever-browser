@@ -1528,63 +1528,97 @@ fn extract_expression(
   const CAP = {PER_NODE_CHARS};
   const clip = (s) => s.length > CAP ? s.slice(0, CAP) + '…' : s;
   const secretKind = {SECRET_KIND_JS};
-  // What an outside caller may not read, one rule for every output. A secret field,
-  // or an element around one, shows only attributes a page sets itself (the list the
-  // selector guard trusts). A hidden input and an input or meta tag named like a
-  // token hide their value. A CSP nonce hides too.
+  // What an outside caller may not read, one rule for every output. Near a secret
+  // field (the field, what holds it, and everything in its wrapper: the nearest
+  // form, fieldset or label, else its parent) only attributes a page sets itself
+  // show (the list the selector guard trusts). Attributes named like a token, the
+  // value of a hidden input or of an input named like a token, and the content of a
+  // meta tag named like one show as dots everywhere. Open shadow roots and template
+  // contents count. Dots are a fixed count, so they do not tell a length.
   const STATIC = {never_mirrored};
   const TOKEN = /csrf|xsrf|token|nonce|authenticity/i;
+  const DOTS = '••••••••';
   const tokenNamed = (el) => TOKEN.test(['name', 'id', 'property', 'http-equiv'].map((a) => el.getAttribute(a) || '').join(' '));
-  const holdsSecret = (el) => !!secretKind(el) || Array.from(el.querySelectorAll('input, textarea')).some((f) => !!secretKind(f));
   const hides = (el, name, near) => {{
     if (!{mask}) return false;
     const n = String(name).toLowerCase();
     const tag = el.tagName.toUpperCase();
-    if (n === 'nonce') return true;
+    if (TOKEN.test(n)) return true;
     if (near && !STATIC.includes(n)) return true;
     if (n === 'value' && (tag === 'INPUT' || tag === 'TEXTAREA')) {{
       return String(el.getAttribute('type') || '').toLowerCase() === 'hidden' || tokenNamed(el);
     }}
     return n === 'content' && tag === 'META' && tokenNamed(el);
   }};
-  const dots = (v) => '•'.repeat(String(v).length);
-  // The same rule over a copy: every attribute of every element in it, and the text of a hidden textarea.
-  const clean = (root) => {{
-    const near = new Set();
-    for (const f of root.querySelectorAll('input, textarea')) {{
-      if (!secretKind(f)) continue;
-      for (let n = f; n && n !== root; n = n.parentNode) near.add(n);
+  // Every element under `root`, into open shadow roots and template contents.
+  const owner = new Map();
+  const each = (root, fn) => {{
+    for (const el of Array.from(root.children || [])) {{
+      fn(el);
+      if (el.shadowRoot) {{ owner.set(el.shadowRoot, el); each(el.shadowRoot, fn); }}
+      if (el.content && el.content.nodeType === 11) {{ owner.set(el.content, el); each(el.content, fn); }}
+      each(el, fn);
     }}
-    for (const node of root.querySelectorAll('*')) {{
-      for (const a of Array.from(node.attributes)) {{
-        if (hides(node, a.name, near.has(node))) node.setAttribute(a.name, dots(a.value));
+  }};
+  const up = (n) => owner.get(n.parentNode) || (n.parentNode && n.parentNode.nodeType === 1 ? n.parentNode : null);
+  const WRAP = ['FORM', 'FIELDSET', 'LABEL'];
+  const near = new Set();
+  if ({mask}) {{
+    const fields = [];
+    each(document, (el) => {{ if (secretKind(el)) fields.push(el); }});
+    for (const field of fields) {{
+      let wrap = null;
+      for (let p = field; p; p = up(p)) {{
+        near.add(p);
+        if (!wrap && p !== field && WRAP.includes(p.tagName.toUpperCase())) wrap = p;
       }}
-      if (node.tagName.toUpperCase() === 'TEXTAREA' && hides(node, 'value', near.has(node))) node.textContent = dots(node.textContent);
+      wrap = wrap || up(field);
+      if (wrap) each(wrap, (el) => near.add(el));
     }}
-    return root;
+  }}
+  // A copy of `live` with the rule applied, element by element; the copy has the
+  // same shape, template contents included.
+  const clean = (live) => {{
+    const copy = live.cloneNode(true);
+    const pair = (l, c) => {{
+      const ls = Array.from(l.children || []);
+      const cs = Array.from(c.children || []);
+      ls.forEach((le, i) => {{
+        const ce = cs[i];
+        if (!ce) return;
+        for (const a of Array.from(ce.attributes)) {{
+          if (hides(le, a.name, near.has(le))) ce.setAttribute(a.name, DOTS);
+        }}
+        if (le.tagName.toUpperCase() === 'TEXTAREA' && hides(le, 'value', near.has(le))) ce.textContent = DOTS;
+        if (le.content && ce.content) pair(le.content, ce.content);
+        pair(le, ce);
+      }});
+    }};
+    pair(live, copy);
+    if (live.content && copy.content) pair(live.content, copy.content);
+    return copy;
   }};
-  const htmlOf = (el, near) => {{
+  const htmlOf = (el) => {{
     // A textarea's markup is its text.
-    if (el.tagName.toUpperCase() === 'TEXTAREA' && hides(el, 'value', near)) return dots(el.textContent);
-    return ({mask} ? clean(el.cloneNode(true)) : el).innerHTML || '';
+    if (el.tagName.toUpperCase() === 'TEXTAREA' && hides(el, 'value', near.has(el))) return DOTS;
+    return ({mask} ? clean(el) : el).innerHTML || '';
   }};
-  const textOf = (el, near) => {{
-    if (el.tagName.toUpperCase() === 'TEXTAREA' && hides(el, 'value', near)) return dots(el.value);
+  const textOf = (el) => {{
+    if (el.tagName.toUpperCase() === 'TEXTAREA' && hides(el, 'value', near.has(el))) return DOTS;
     const seen = el.innerText;
     if (seen || !{mask}) return seen || el.textContent || '';
-    return clean(el.cloneNode(true)).textContent || '';
+    return clean(el).textContent || '';
   }};
   const nodes = found.els;
   const matched = nodes.length;
   const items = nodes.slice(0, limit).map((el, index) => {{
     const out = {{ index }};
-    const near = {mask} && holdsSecret(el);
-    const shown = (name, v) => hides(el, name, near) ? dots(v) : v;
-    if (fields.includes('text')) out.text = clip(textOf(el, near).trim());
+    const shown = (name, v) => hides(el, name, near.has(el)) ? DOTS : v;
+    if (fields.includes('text')) out.text = clip(textOf(el).trim());
     if (fields.includes('href')) {{ const h = el.getAttribute('href'); if (h != null) out.href = el.href || h; }}
     if (fields.includes('src')) {{ const s = el.getAttribute('src'); if (s != null) out.src = el.src || s; }}
     if (fields.includes('value') && 'value' in el) out.value = shown('value', el.value);
-    if (fields.includes('html')) out.html = clip(htmlOf(el, near));
+    if (fields.includes('html')) out.html = clip(htmlOf(el));
     if (attrs.length) {{
       const a = {{}};
       for (const name of attrs) {{ const v = el.getAttribute(name); if (v != null) a[name] = shown(name, v); }}
@@ -3918,6 +3952,11 @@ mod tests {
     /// attributes a page may mirror a secret into. `None` without node or bun.
     fn extract_from_stub_page(mask: bool) -> Option<Value> {
         let attrs = [
+            "data-mirror",
+            "data-csrf",
+            "data-token",
+            "data-echo",
+            "data-id",
             "pattern",
             "title",
             "data-value",
@@ -3967,7 +4006,15 @@ mod tests {
     /// Every secret of the stand-in page: typed into a password field and mirrored
     /// into its attributes and its wrapper, hidden and token inputs, a CSRF meta tag,
     /// credentials in addresses (relative, srcset, meta refresh) and a CSP nonce.
-    const STUB_SECRETS: [&str; 11] = [
+    const STUB_SECRETS: [&str; 19] = [
+        "siblingvalue12",
+        "cousinvalue13",
+        "tokenvalue14",
+        "tokenvalue15",
+        "shadowvalue16",
+        "templatevalue17",
+        "templatevalue18",
+        "templatevalue19",
         "hunter2",
         "hiddenvalue1",
         "tokenvalue2",
@@ -3992,6 +4039,11 @@ mod tests {
         for secret in STUB_SECRETS.iter().chain(&["urlvalue10"]) {
             assert!(!outside.contains(secret), "{secret} in {outside}");
         }
+        // Dots are a fixed count: no run of them tells a length.
+        let runs = outside.split(|c| c != '•').filter(|run| !run.is_empty());
+        for run in runs {
+            assert_eq!(run.chars().count(), 8, "{run} in {outside}");
+        }
         // What is not secret stays readable.
         for open in [
             "A shop",
@@ -4003,6 +4055,8 @@ mod tests {
             "0; url=/next?access_token=****",
             "Reset",
             "\"pw\"",
+            "\"data-id\":\"42\"",
+            "Card",
         ] {
             assert!(outside.contains(open), "{open} not in {outside}");
         }
