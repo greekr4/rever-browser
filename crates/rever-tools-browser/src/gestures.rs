@@ -13,8 +13,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rever_core::traffic::ListFilter;
-use rever_snapshot::snapshot::{RefAction, RefEntry, RefPoint, Snapshotter, point_for_selector};
-use rever_tools_api::tool::ToolContext;
+use rever_snapshot::snapshot::{
+    RefAction, RefEntry, RefPoint, Snapshotter, focus_secret, point_for_selector,
+};
+use rever_tools_api::caller::is_external;
+use rever_tools_api::tool::{Browser, ToolContext};
 use serde_json::Value;
 use tokio::time::Instant;
 
@@ -269,6 +272,7 @@ pub(crate) async fn type_ref(
         .await?;
     // Focus the target element. Required so the key events land in it.
     snapshotter.focus_ref(ctx.browser.as_ref(), r).await?;
+    refuse_secret_focus(ctx.browser.as_ref()).await?;
     human.type_text(&ctx.browser, text, submit).await
 }
 
@@ -283,6 +287,23 @@ pub(crate) async fn click_selector(ctx: &ToolContext, selector: &str) -> Result<
     let label = format!("AI click \"{}\"", short(selector, 32));
     let element = selector_element(selector);
     click_at(ctx, point, &element, &label, Mouse::default()).await
+}
+
+/// Refuse an outside agent's keys when the element that would receive them is a
+/// password, one-time code or card field. Checked on the focused element, after
+/// focusing, since a click on a wrapper or a label lands in the field inside it.
+/// A check that fails refuses too.
+pub(crate) async fn refuse_secret_focus(browser: &dyn Browser) -> Result<(), String> {
+    if !is_external() {
+        return Ok(());
+    }
+    match focus_secret(browser).await {
+        Ok(None) => Ok(()),
+        Ok(Some(field)) => Err(field.refusal().to_owned()),
+        Err(error) => Err(format!(
+            "Refused: Rever could not check the field that has focus ({error})."
+        )),
+    }
 }
 
 pub(crate) async fn type_selector(
@@ -301,6 +322,7 @@ pub(crate) async fn type_selector(
         .await?;
     let focus = format!("(() => {{ const el = {element}; if (el && el.focus) el.focus() }})()");
     ctx.browser.evaluate(&focus).await?;
+    refuse_secret_focus(ctx.browser.as_ref()).await?;
     human.type_text(&ctx.browser, text, submit).await
 }
 

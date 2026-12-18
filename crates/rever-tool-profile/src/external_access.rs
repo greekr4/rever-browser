@@ -2,17 +2,18 @@
 //!
 //! The app's own agent workers hold a per-run key and may call every tool.
 //! Anyone else reached the socket with the token from `control-endpoint.json`
-//! and gets the read tools below. Every registered tool must sit in exactly one
-//! of the two lists; a tool in neither counts as a write.
+//! and gets the read and drive tools below. Every registered tool must sit in
+//! exactly one of the four lists; a tool in none counts as a write.
 
-use serde_json::Value;
-
-/// The stable code of a refused write.
+/// The stable code of a refused call.
 pub const APPROVAL_REQUIRED: &str = "approval_required";
 
-/// The text a refused write returns.
-pub const APPROVAL_REQUIRED_MESSAGE: &str =
-    "This action needs approval in Rever. External agents are read-only for now.";
+/// The text a refused call returns.
+pub fn refusal_message(tool: &str) -> String {
+    format!(
+        "{tool} is not open to outside agents. Do it in Rever yourself, or ask the agent inside Rever."
+    )
+}
 
 /// Tools that only read what Rever already holds: captured traffic, the page as
 /// it is, stored findings and saved definitions. None of them sends a request,
@@ -96,6 +97,31 @@ pub const READ_TOOLS: &[&str] = &[
     "import_browser_cookies", // Writes Rever's jar but no cookie leaves Rever (owner decision).
 ];
 
+/// Tools that drive the page the way a person would: go to a page, click, type,
+/// scroll, switch tabs. Typing into a password field is refused for external
+/// callers inside browser_type, browser_type_selector and browser_press_key.
+pub const DRIVE_TOOLS: &[&str] = &[
+    "browser_click",
+    "browser_click_modified",
+    "browser_click_selector",
+    "browser_drag",
+    "browser_draw",
+    "browser_handle_dialog",
+    "browser_history",
+    "browser_hover",
+    "browser_hover_selector",
+    "browser_navigate",
+    "browser_press_key",
+    "browser_scroll",
+    "browser_scroll_element",
+    "browser_select_option",
+    "browser_tabs",
+    "browser_type",
+    "browser_type_selector",
+    "set_viewport",
+    "vision_judge",
+];
+
 /// Tools that read the user's session secrets (cookies, tokens in storage).
 /// External callers are refused them as they are refused writes.
 pub const APPROVAL_TOOLS: &[&str] = &[
@@ -108,8 +134,8 @@ pub const APPROVAL_TOOLS: &[&str] = &[
     "deobfuscate_script",
 ];
 
-/// Tools that act: they click, type, navigate, send or replay requests, run
-/// script, change cookies, storage, rules or stored state, or call a model.
+/// Tools that act beyond driving the page: they send or replay requests, run
+/// script, change cookies, storage, rules or stored state.
 pub const WRITE_TOOLS: &[&str] = &[
     // Traffic and console.
     "console_clear",
@@ -127,28 +153,11 @@ pub const WRITE_TOOLS: &[&str] = &[
     "crypto_trace_start",
     "crypto_trace_stop",
     "exec_trace",
-    // Browser. `browser_tabs` is a read for `action: "list"` only.
-    "browser_click",
-    "browser_click_modified",
-    "browser_click_selector",
-    "browser_drag",
-    "browser_draw",
+    // Browser. browser_paste overwrites the system clipboard, browser_file_upload
+    // sends local files and ui_crawl clicks every control it finds.
     "browser_evaluate",
     "browser_file_upload",
-    "browser_handle_dialog",
-    "browser_history",
-    "browser_hover",
-    "browser_hover_selector",
-    "browser_navigate",
     "browser_paste",
-    "browser_press_key",
-    "browser_scroll",
-    "browser_scroll_element",
-    "browser_select_option",
-    "browser_tabs",
-    "browser_type",
-    "browser_type_selector",
-    "set_viewport",
     "ui_crawl",
     // Page state.
     "cookie_delete",
@@ -173,7 +182,6 @@ pub const WRITE_TOOLS: &[&str] = &[
     "session_storage_delete",
     "session_storage_set",
     "sw_unregister",
-    "vision_judge",
     // Debugger and intercept.
     "bp_add",
     "bp_eval_in_frame",
@@ -245,23 +253,22 @@ pub const WRITE_TOOLS: &[&str] = &[
     "tool_profile_set",
 ];
 
-/// Whether `name` sits in one of the two lists.
+/// Whether `name` sits in one of the four lists.
 pub fn is_classified(name: &str) -> bool {
-    READ_TOOLS.contains(&name) || APPROVAL_TOOLS.contains(&name) || WRITE_TOOLS.contains(&name)
+    READ_TOOLS.contains(&name)
+        || DRIVE_TOOLS.contains(&name)
+        || APPROVAL_TOOLS.contains(&name)
+        || WRITE_TOOLS.contains(&name)
 }
 
-/// Whether an external caller may run `name` with `args`. Unknown tools are writes.
-pub fn external_may_call(name: &str, args: &Value) -> bool {
-    match name {
-        "browser_tabs" => args.get("action").and_then(Value::as_str) == Some("list"),
-        _ => READ_TOOLS.contains(&name),
-    }
+/// Whether an external caller may run `name`. Unknown tools are writes.
+pub fn external_may_call(name: &str) -> bool {
+    READ_TOOLS.contains(&name) || DRIVE_TOOLS.contains(&name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn read_tools_are_allowed() {
@@ -271,49 +278,65 @@ mod tests {
             "browser_snapshot",
             "dom_extract",
         ] {
-            assert!(external_may_call(name, &json!({})), "{name}");
+            assert!(external_may_call(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn drive_tools_are_allowed() {
+        for name in [
+            "browser_navigate",
+            "browser_click",
+            "browser_click_selector",
+            "browser_type",
+            "browser_type_selector",
+            "browser_press_key",
+            "browser_scroll",
+            "browser_hover",
+            "browser_tabs",
+            "set_viewport",
+            "vision_judge",
+        ] {
+            assert!(DRIVE_TOOLS.contains(&name), "{name}");
+            assert!(external_may_call(name), "{name}");
         }
     }
 
     #[test]
     fn write_tools_are_refused() {
         for name in [
-            "browser_click",
-            "browser_navigate",
             "browser_evaluate",
             "console_eval",
+            "bp_eval_in_frame",
             "replay_request",
+            "repeater_send",
+            "intruder_run",
+            "burst_send",
+            "sqli_probe",
+            "intercept_add",
+            "override_add",
+            "inject_add",
+            "header_preset_apply",
+            "bp_add",
+            "run_macro",
+            "ws_send",
             "cookie_set",
+            "cookie_delete",
+            "local_storage_set",
+            "session_storage_delete",
             "finding_add",
             "run_steps",
             "tool_profile_set",
         ] {
-            assert!(!external_may_call(name, &json!({})), "{name}");
+            assert!(WRITE_TOOLS.contains(&name), "{name}");
+            assert!(!external_may_call(name), "{name}");
         }
     }
 
     #[test]
     fn unknown_tools_count_as_writes() {
         assert!(!is_classified("brand_new_tool"));
-        assert!(!external_may_call("brand_new_tool", &json!({})));
-    }
-
-    #[test]
-    fn browser_tabs_is_a_read_for_list_only() {
-        assert!(external_may_call(
-            "browser_tabs",
-            &json!({ "action": "list" })
-        ));
-        for args in [
-            json!({ "action": "select", "index": 0 }),
-            json!({ "action": "open", "url": "https://example.com" }),
-            json!({ "action": "LIST" }),
-            json!({ "action": ["list"] }),
-            json!({}),
-            json!(null),
-        ] {
-            assert!(!external_may_call("browser_tabs", &args), "{args}");
-        }
+        assert!(!external_may_call("brand_new_tool"));
     }
 
     #[test]
@@ -327,16 +350,24 @@ mod tests {
             "deobfuscate_script",
         ] {
             assert!(APPROVAL_TOOLS.contains(&name), "{name}");
-            assert!(!READ_TOOLS.contains(&name), "{name}");
             assert!(is_classified(name));
-            assert!(!external_may_call(name, &json!({})), "{name}");
+            assert!(!external_may_call(name), "{name}");
         }
     }
 
     #[test]
-    fn no_tool_is_in_both_lists_or_listed_twice() {
+    fn refusal_names_the_tool_and_where_to_do_it() {
+        let text = refusal_message("cookie_list");
+        assert!(text.starts_with("cookie_list "), "{text}");
+        assert!(text.contains("in Rever yourself") && text.contains("agent inside Rever"));
+        assert!(!text.contains("read-only"), "{text}");
+    }
+
+    #[test]
+    fn no_tool_is_in_two_lists_or_listed_twice() {
         let mut all: Vec<&str> = READ_TOOLS
             .iter()
+            .chain(DRIVE_TOOLS)
             .chain(APPROVAL_TOOLS)
             .chain(WRITE_TOOLS)
             .copied()

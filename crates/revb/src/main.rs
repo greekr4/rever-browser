@@ -30,7 +30,8 @@ const USAGE: &str = "revb: drive Rever Browser
                                  write the rever skill for Claude Code and Codex
   revb uninstall [--dry-run]     remove only what revb install wrote
 
-Agents outside Rever get read tools only. A refused write exits with status 3.
+Agents outside Rever may read and drive pages, not run script or send requests.
+A refused call exits with status 3.
 
 If the app is not running, revb starts it in the background and waits for its
 first tab (30 s). Only one of several parallel calls starts it.
@@ -323,7 +324,7 @@ fn setup(cmd: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// 3 for a write an external caller may not make yet, else 1.
+/// 3 for a call an external caller may not make, else 1.
 fn exit_code(message: &str) -> i32 {
     if message.ends_with(&format!("(error code: {APPROVAL_REQUIRED})")) {
         3
@@ -346,9 +347,15 @@ mod tests {
     #[test]
     fn guide_keeps_one_audience() {
         let outside = guide(false);
-        assert!(outside.contains("## Read only") && !outside.contains("## You run inside Rever"));
+        assert!(
+            outside.contains("## Browse, do not sign in")
+                && !outside.contains("## You run inside Rever")
+        );
         let inside = guide(true);
-        assert!(inside.contains("## You run inside Rever") && !inside.contains("## Read only"));
+        assert!(
+            inside.contains("## You run inside Rever")
+                && !inside.contains("## Browse, do not sign in")
+        );
         // Rever refuses the cookie import to its own agents, so only outside ones learn it.
         assert!(outside.contains("import_browser_cookies"));
         assert!(!inside.contains("import_browser_cookies"));

@@ -60,7 +60,7 @@ impl Call {
 pub enum Access {
     /// The app's own process tree: every tool.
     Full,
-    /// Any other process with the endpoint file's token: read tools only.
+    /// Any other process with the endpoint file's token: read and drive tools only.
     ReadOnly,
 }
 

@@ -89,6 +89,45 @@ function (command, arg) {
 
   const inputType = (el) => String(el.type || 'text').toLowerCase()
 
+  // A field an outside agent may neither type into nor read: 'password', 'otp',
+  // 'card', or '' for any other element. Keep in step with SECRET_KIND_JS in
+  // rever-tools-browser/src/browser.rs.
+  const secretKind = (el) => {
+    if (!el || el.nodeType !== 1) return ''
+    const type = el.tagName.toUpperCase() === 'INPUT' ? inputType(el) : ''
+    const auto = String(el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/)
+    if (type === 'password' || auto.includes('current-password') || auto.includes('new-password')) return 'password'
+    if (auto.includes('one-time-code')) return 'otp'
+    if (auto.some((token) => token.startsWith('cc-'))) return 'card'
+    return ''
+  }
+  // Set by each capture: whether secret field values are hidden beyond passwords.
+  let maskSecrets = false
+
+  // The element that receives keys: the focused element, followed into open shadow
+  // roots and same-origin frames. A frame of another origin is returned as is.
+  // shortcut: a closed shadow root hides its focus; its host is returned.
+  const focusLeaf = () => {
+    let el = document.activeElement
+    for (let i = 0; el && i < 64; i++) {
+      if (el.shadowRoot && el.shadowRoot.activeElement) {
+        el = el.shadowRoot.activeElement
+        continue
+      }
+      const tag = el.tagName.toUpperCase()
+      if (tag === 'IFRAME' || tag === 'FRAME') {
+        let doc = null
+        try { doc = el.contentDocument } catch (e) { /* another origin */ }
+        if (doc && doc.activeElement) {
+          el = doc.activeElement
+          continue
+        }
+      }
+      break
+    }
+    return el
+  }
+
   const roleOf = (el, tag) => {
     // The first role the author listed that exists; an unknown one falls back to the tag.
     const explicit = attr(el, 'role').toLowerCase().split(/\s+/).find((r) => ARIA_ROLES.has(r))
@@ -226,7 +265,8 @@ function (command, arg) {
       if (type === 'file') return el.files && el.files.length ? el.files[0].name : 'No file chosen'
       const value = String(el.value == null ? '' : el.value)
       // What the user sees, so a typed password never reaches the agent's context.
-      return type === 'password' ? '•'.repeat(value.length) : value
+      // An outside agent does not see one-time codes and card fields either.
+      return type === 'password' || (maskSecrets && secretKind(el)) ? '•'.repeat(value.length) : value
     }
     if (tag === 'TEXTAREA') return String(el.value == null ? '' : el.value)
     if (tag === 'SELECT') {
@@ -362,6 +402,7 @@ function (command, arg) {
   const PRESERVES_SPACE = /^(pre|pre-wrap|break-spaces)$/
 
   function capture(opts) {
+    maskSecrets = !!opts.maskSecrets
     const strings = []
     const stringIndex = new Map()
     const intern = (s) => {
@@ -709,6 +750,14 @@ function (command, arg) {
         }
       }
     }
+    // The kind of secret field that has keyboard focus, or 'frame' when focus is in
+    // a frame of another origin, which the caller checks from inside that frame.
+    if (a.action === 'focusSecret') {
+      const leaf = focusLeaf()
+      if (!leaf) return { ok: '' }
+      const tag = leaf.tagName.toUpperCase()
+      return { ok: tag === 'IFRAME' || tag === 'FRAME' ? 'frame' : secretKind(leaf) }
+    }
     let el
     if (a.selector != null) {
       try {
@@ -797,12 +846,16 @@ function (command, arg) {
         el.dispatchEvent(new view.Event('change', { bubbles: true }))
         return { ok: picked }
       }
+      case 'secret':
+        return { ok: secretKind(el) }
       case 'scrollState':
         return { ok: { canScroll: el.scrollHeight > el.clientHeight, scrollTop: el.scrollTop } }
     }
     return { error: 'unknown action: ' + a.action }
   }
 
+  // An element, not JSON: what the engine follows into a frame of another origin.
+  if (command === 'focusLeaf') return focusLeaf()
   const out = command === 'capture' ? capture(arg) : command === 'setRefs' ? setRefs(arg) : act(arg)
   return JSON.stringify(out)
 }

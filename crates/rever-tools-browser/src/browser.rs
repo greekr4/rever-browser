@@ -13,7 +13,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rever_analysis::triggered_requests::{ActionWindows, MAX_TRIGGERED, format_triggered_requests};
 use rever_scope::scope::scope_block_for_url;
-use rever_snapshot::snapshot::{RefEntry, SnapshotOptions, SnapshotResult, SnapshotStats};
+use rever_snapshot::snapshot::{
+    RefEntry, SnapshotOptions, SnapshotResult, SnapshotStats, selector_secret,
+};
+use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{BoxFuture, TabInfo, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{Content, ResultStore, ToolResult, err, ok_image};
 use serde_json::{Value, json};
@@ -23,8 +26,9 @@ use crate::explore_ledger::{ActionClaim, Outcome, endpoint_key, refusal};
 use crate::explore_share::{ExploreShare, Held};
 use crate::gestures::{
     Settle, click_ref, click_ref_in, click_ref_with, click_selector, drag_ref, draw_on_ref,
-    hover_ref, hover_selector, navigate_history, page_url, snapshotter, snapshotter_for, type_ref,
-    type_ref_in, type_selector, upload_to_ref, wait_for_settle, wait_for_settle_in,
+    hover_ref, hover_selector, navigate_history, page_url, refuse_secret_focus, snapshotter,
+    snapshotter_for, type_ref, type_ref_in, type_selector, upload_to_ref, wait_for_settle,
+    wait_for_settle_in,
 };
 use crate::human_input::{HumanInput, Mouse, Point, named_keys};
 use crate::markdown;
@@ -33,6 +37,18 @@ use crate::{
     Tab, js_number, js_round, js_space, js_str, lock, no_tab, now_ms, pretty, schema, tab_schema,
     tab_target, utf16_len, utf16_prefix,
 };
+
+/// `secretKind` of rever-snapshot's page script, for page code that runs outside
+/// it: 'password', 'otp', 'card' or ''. Keep the two in step.
+const SECRET_KIND_JS: &str = "(el) => {
+    if (!el || el.nodeType !== 1) return '';
+    const type = el.tagName.toUpperCase() === 'INPUT' ? String(el.type || 'text').toLowerCase() : '';
+    const auto = String(el.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
+    if (type === 'password' || auto.includes('current-password') || auto.includes('new-password')) return 'password';
+    if (auto.includes('one-time-code')) return 'otp';
+    if (auto.some((token) => token.startsWith('cc-'))) return 'card';
+    return '';
+  }";
 
 pub fn register(registry: &mut ToolRegistry) {
     registry.register(BrowserNavigate);
@@ -617,6 +633,15 @@ tool!(
         if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
             return Ok(refusal);
         }
+        if is_external() {
+            let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
+            let snapshotter = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.index));
+            // The named element here; the active tab path checks the focused one
+            // again right before the keys go out.
+            if let Some(field) = snapshotter.ref_secret(browser.as_ref(), r).await? {
+                return Err(field.refusal().into());
+            }
+        }
         let Some(tab) = tab else {
             type_ref(ctx, r, args.str("text"), submit).await?;
             return Ok(snapshot_after(ctx, &format!("typed into {r}{suffix}")).await);
@@ -990,6 +1015,9 @@ tool!(
         if let Some(r) = args.opt_str("ref").filter(|r| !r.is_empty()) {
             snapshotter(ctx).focus_ref(ctx.browser.as_ref(), r).await?;
         }
+        // Keys one at a time, Space or a paste chord would get round the
+        // browser_type refusal, so no key reaches a secret field.
+        refuse_secret_focus(ctx.browser.as_ref()).await?;
         ctx.state::<HumanInput>()
             .press_key(&ctx.browser, key, &modifiers, repeat)
             .await?;
@@ -1118,6 +1146,11 @@ tool!(
     |ctx, args| {
         let selector = args.str("selector");
         let submit = args.opt_bool("submit").unwrap_or(false);
+        if is_external()
+            && let Some(field) = selector_secret(ctx.browser.as_ref(), selector).await?
+        {
+            return Err(field.refusal().into());
+        }
         type_selector(ctx, selector, args.str("text"), submit).await?;
         let suffix = if submit { " + submit" } else { "" };
         Ok(snapshot_after(ctx, &format!("typed into selector {selector}{suffix}")).await)
@@ -1249,6 +1282,8 @@ tool!(
         const PER_NODE_CHARS: usize = 500;
         // Build an in-page expression with all params embedded as JSON literals so
         // the selector/attribute names can't break out of the string.
+        // An outside agent never reads what was typed into a secret field.
+        let mask = is_external();
         let expr = format!(
             "(() => {{
   const selector = {};
@@ -1257,6 +1292,8 @@ tool!(
   const limit = {};
   const CAP = {PER_NODE_CHARS};
   const clip = (s) => s.length > CAP ? s.slice(0, CAP) + '…' : s;
+  const secretKind = {SECRET_KIND_JS};
+  const shown = (el, v) => {mask} && secretKind(el) ? '•'.repeat(String(v).length) : v;
   const nodes = Array.from(document.querySelectorAll(selector));
   const matched = nodes.length;
   const items = nodes.slice(0, limit).map((el, index) => {{
@@ -1264,11 +1301,11 @@ tool!(
     if (fields.includes('text')) out.text = clip((el.innerText || el.textContent || '').trim());
     if (fields.includes('href')) {{ const h = el.getAttribute('href'); if (h != null) out.href = el.href || h; }}
     if (fields.includes('src')) {{ const s = el.getAttribute('src'); if (s != null) out.src = el.src || s; }}
-    if (fields.includes('value') && 'value' in el) out.value = el.value;
+    if (fields.includes('value') && 'value' in el) out.value = shown(el, el.value);
     if (fields.includes('html')) out.html = clip(el.innerHTML || '');
     if (attrs.length) {{
       const a = {{}};
-      for (const name of attrs) {{ const v = el.getAttribute(name); if (v != null) a[name] = v; }}
+      for (const name of attrs) {{ const v = el.getAttribute(name); if (v != null) a[name] = name === 'value' ? shown(el, v) : v; }}
       if (Object.keys(a).length) out.attrs = a;
     }}
     return out;
@@ -1637,7 +1674,7 @@ mod tests {
 
         let (point, capture, set_refs) = (
             "script:(\"act\", {\"ref\":\"r1\",\"action\":\"point\",\"value\":null})",
-            "script:(\"capture\", {\"maxShadowDepth\":5,\"maxScannedElements\":10000,\"maxFrameDepth\":5,\"maxFrames\":24})",
+            "script:(\"capture\", {\"maskSecrets\":false,\"maxShadowDepth\":5,\"maxScannedElements\":10000,\"maxFrameDepth\":5,\"maxFrames\":24})",
             "script:(\"setRefs\", {\"r1\":10})",
         );
         let focus = "script:(\"act\", {\"ref\":\"r1\",\"action\":\"focus\",\"value\":null})";
@@ -1773,7 +1810,7 @@ mod tests {
             one.calls(),
             [
                 "script:(\"act\", {\"ref\":\"r1\",\"action\":\"click\",\"value\":null})",
-                "script:(\"capture\", {\"maxShadowDepth\":5,\"maxScannedElements\":10000,\"maxFrameDepth\":5,\"maxFrames\":24})",
+                "script:(\"capture\", {\"maskSecrets\":false,\"maxShadowDepth\":5,\"maxScannedElements\":10000,\"maxFrameDepth\":5,\"maxFrames\":24})",
                 "script:(\"setRefs\", {\"r1\":10})",
             ]
         );
@@ -2760,6 +2797,126 @@ mod tests {
         );
     }
 
+    /// An outside agent may type into a text field but not into a password, one-time
+    /// code or card field. The field that counts is the one that has focus when the
+    /// keys go out, inside frames and shadow roots too. The app's own agents are unchanged.
+    #[tokio::test(start_paused = true)]
+    async fn external_keys_never_reach_a_secret_field() {
+        use rever_snapshot::snapshot::SecretField;
+        use rever_tools_api::caller::as_external;
+        let asked = |browser: &FakeBrowser, action: &str| {
+            let action = format!("\"action\":\"{action}\"");
+            browser.calls().iter().any(|c| c.contains(&action))
+        };
+        let queue = |browser: &FakeBrowser, answers: Vec<Value>| {
+            browser.actions.lock().unwrap().extend(answers);
+        };
+        let typed = |browser: &FakeBrowser| {
+            browser.inputs().iter().any(|input| {
+                matches!(
+                    input,
+                    Input::Text { .. } | Input::Key { .. } | Input::KeyChord { .. }
+                )
+            })
+        };
+        let point = json!({ "ok": { "x": 100, "y": 50, "left": 80, "top": 40, "width": 40, "height": 20 } });
+        let password = Err(SecretField::Password.refusal().to_owned());
+
+        // A text field: both checks run and the text goes in.
+        let (browser, ctx) = context(FakeBrowser::new());
+        snapshot(&browser, &ctx).await;
+        let args = json!({ "ref": "r1", "text": "red shoes" });
+        let text = as_external(call(&BrowserType, &ctx, args)).await.unwrap();
+        assert_eq!(parts(&text).0, "typed into r1");
+        assert!(asked(&browser, "secret") && asked(&browser, "focusSecret"));
+        assert!(typed(&browser));
+
+        // The named element is a password field: refused before the pointer moves.
+        let (browser, ctx) = context(FakeBrowser::new());
+        snapshot(&browser, &ctx).await;
+        queue(&browser, vec![json!({ "ok": "password" })]);
+        let args = json!({ "ref": "r1", "text": "hunter22" });
+        let refused = as_external(call(&BrowserType, &ctx, args.clone())).await;
+        assert_eq!(refused, password);
+        assert!(browser.inputs().is_empty());
+
+        // A wrapper around a password field: the wrapper passes, the focused field does not.
+        let (browser, ctx) = context(FakeBrowser::new());
+        queue(
+            &browser,
+            vec![
+                json!({ "ok": "" }),
+                point.clone(),
+                json!({ "ok": "password" }),
+            ],
+        );
+        let wrapper = json!({ "selector": "div.password-row", "text": "hunter22" });
+        let refused = as_external(call(&BrowserTypeSelector, &ctx, wrapper)).await;
+        assert_eq!(refused, password);
+        assert!(!typed(&browser), "{:?}", browser.inputs());
+
+        // The same through a ref: named element, its point, the focus, then the check.
+        let (browser, ctx) = context(FakeBrowser::new());
+        snapshot(&browser, &ctx).await;
+        queue(
+            &browser,
+            vec![
+                json!({ "ok": "" }),
+                point,
+                json!({ "ok": true }),
+                json!({ "ok": "password" }),
+            ],
+        );
+        let refused = as_external(call(&BrowserType, &ctx, args.clone())).await;
+        assert_eq!(refused, password);
+        assert!(!typed(&browser), "{:?}", browser.inputs());
+
+        // Keys: a one-time code field inside a frame of another origin, a card field
+        // for Space and a paste chord, and a check that fails.
+        let (browser, ctx) = context(FakeBrowser::new());
+        queue(
+            &browser,
+            vec![json!({ "ok": "frame" }), json!({ "ok": "otp" })],
+        );
+        let refused = as_external(call(&BrowserPressKey, &ctx, json!({ "key": "1" }))).await;
+        assert_eq!(refused, Err(SecretField::OneTimeCode.refusal().to_owned()));
+        assert!(browser.calls().contains(&"frame:1".to_owned()));
+        for key in [
+            json!({ "key": "Space" }),
+            json!({ "key": "v", "modifiers": ["Meta"] }),
+        ] {
+            queue(&browser, vec![json!({ "ok": "card" })]);
+            let refused = as_external(call(&BrowserPressKey, &ctx, key)).await;
+            assert_eq!(refused, Err(SecretField::Card.refusal().to_owned()));
+        }
+        queue(&browser, vec![json!({ "error": "boom" })]);
+        let refused = as_external(call(&BrowserPressKey, &ctx, json!({ "key": "a" }))).await;
+        assert!(refused.is_err_and(|e| e.starts_with("Refused: Rever could not check")));
+        assert!(!typed(&browser), "{:?}", browser.inputs());
+
+        // A background tab sets the named element's value: that element is checked.
+        let (_, [one, _], ctx) = background_tabs();
+        call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+            .await
+            .unwrap();
+        queue(&one, vec![json!({ "ok": "password" })]);
+        let args = json!({ "ref": "r1", "text": "hunter22", "tab": 1 });
+        let refused = as_external(call(&BrowserType, &ctx, args)).await;
+        assert_eq!(refused, password);
+        assert!(!one.calls().iter().any(|c| c.contains("setValue")));
+
+        // The app's own agent never asks.
+        let (browser, ctx) = context(FakeBrowser::new());
+        snapshot(&browser, &ctx).await;
+        let args = json!({ "ref": "r1", "text": "hunter22" });
+        let text = call(&BrowserType, &ctx, args).await.unwrap();
+        assert_eq!(parts(&text).0, "typed into r1");
+        call(&BrowserPressKey, &ctx, json!({ "key": "a" }))
+            .await
+            .ok();
+        assert!(!asked(&browser, "secret") && !asked(&browser, "focusSecret"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn container_scroll_writes_rounded_landing_position() {
         let browser = FakeBrowser::new().with_actions([
@@ -3220,6 +3377,30 @@ mod tests {
             browser.overlay(),
             ["window.__reverAi && window.__reverAi.extractHighlight(\"a[title=\\\"x\\\"]\",1)"]
         );
+    }
+
+    /// An outside agent reads password, one-time code and card values as dots.
+    #[tokio::test(start_paused = true)]
+    async fn dom_extract_masks_secret_values_for_an_outside_agent_only() {
+        use rever_tools_api::caller::as_external;
+        let reply = || Ok(json!({ "matched": 0, "count": 0, "truncated": false, "items": [] }));
+        let args = json!({ "selector": "input", "fields": ["value"], "attrs": ["value"] });
+        let (browser, ctx) = context(FakeBrowser::answering([reply(), reply()]));
+        as_external(call(&DomExtract, &ctx, args.clone()))
+            .await
+            .unwrap();
+        call(&DomExtract, &ctx, args).await.unwrap();
+        let calls = browser.calls();
+        assert!(
+            calls[0].contains("const shown = (el, v) => true && secretKind(el)"),
+            "{}",
+            calls[0]
+        );
+        assert!(calls[1].contains("const shown = (el, v) => false && secretKind(el)"));
+        for expr in &calls {
+            assert!(expr.contains("out.value = shown(el, el.value)"));
+            assert!(expr.contains("one-time-code") && expr.contains("startsWith('cc-')"));
+        }
     }
 
     #[tokio::test(start_paused = true)]

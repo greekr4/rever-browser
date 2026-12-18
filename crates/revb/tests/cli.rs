@@ -77,12 +77,12 @@ fn fixture_trusting(trusted_root: Option<u32>) -> (TempDir, socket::ControlServe
     let server = socket::serve(&path, SECRET, trusted_root, Arc::new(|call, access| {
         let args = call.args;
         let text = match call.tool.as_str() {
-            // Stands in for the server's rule: a write needs the agent key.
-            "browser_click" if access == Access::ReadOnly => return Reply::refused(
+            // Stands in for the server's rule: a gated tool needs the agent key.
+            "cookie_list" if access == Access::ReadOnly => return Reply::refused(
                 "approval_required",
-                "This action needs approval in Rever. External agents are read-only for now.",
+                rever_tool_profile::external_access::refusal_message("cookie_list"),
             ),
-            "browser_click" => "clicked".into(),
+            "cookie_list" => "cookies".into(),
             "__catalog" => return Reply::result(json!({"version": env!("CARGO_PKG_VERSION"), "tools":[
                 {"name":"echo", "description":"Echo arguments. More.", "inputSchema":{"properties":{"tab":{"type":"integer"}}}}
             ]})),
@@ -307,24 +307,24 @@ fn malformed_endpoint_and_version_diagnostics_do_not_echo_secrets() {
 }
 
 #[test]
-fn a_refused_write_exits_with_status_3() {
+fn a_refused_call_exits_with_status_3() {
     let (dir, _server) = fixture();
     let (code, out, err) = run_code(
         &dir,
-        &["call", "browser_click", r#"{"ref":"e1"}"#],
+        &["call", "cookie_list", "{}"],
         "",
         &[("REVER_NO_LAUNCH", "1")],
     );
     assert_eq!(code, 3, "{out} {err}");
-    assert!(err.contains("This action needs approval in Rever. External agents are read-only for now. (error code: approval_required)"), "{err}");
+    assert!(err.contains("cookie_list is not open to outside agents. Do it in Rever yourself, or ask the agent inside Rever. (error code: approval_required)"), "{err}");
 }
 
 #[test]
-fn a_refused_write_inside_a_step_file_stops_the_run_with_status_3() {
+fn a_refused_call_inside_a_step_file_stops_the_run_with_status_3() {
     let (dir, _server) = fixture();
     let steps = json!([
         {"tool":"number"},
-        {"tool":"browser_click","args":{"ref":"e1"}},
+        {"tool":"cookie_list"},
         {"tool":"echo"}
     ]);
     let (code, out, err) = run_code(
@@ -336,7 +336,7 @@ fn a_refused_write_inside_a_step_file_stops_the_run_with_status_3() {
     assert_eq!(code, 3, "{out} {err}");
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), json!([3]));
     assert!(
-        err.contains("step 2 (browser_click): This action needs approval"),
+        err.contains("step 2 (cookie_list): cookie_list is not open to outside agents"),
         "{err}"
     );
 }
@@ -345,13 +345,13 @@ fn a_refused_write_inside_a_step_file_stops_the_run_with_status_3() {
 fn a_revb_the_app_started_runs_writes() {
     let (dir, _server) = fixture_trusting(Some(std::process::id()));
     let env = [("REVER_NO_LAUNCH", "1")];
-    let (code, out, err) = run_code(&dir, &["call", "browser_click"], "", &env);
-    assert_eq!((code, out.as_str()), (0, "clicked\n"), "{err}");
-    let steps = json!([{"tool":"browser_click"}]).to_string();
+    let (code, out, err) = run_code(&dir, &["call", "cookie_list"], "", &env);
+    assert_eq!((code, out.as_str()), (0, "cookies\n"), "{err}");
+    let steps = json!([{"tool":"cookie_list"}]).to_string();
     let (code, out, _) = run_code(&dir, &["run", "-"], &steps, &env);
     assert_eq!(
         (code, serde_json::from_str::<Value>(&out).unwrap()),
-        (0, json!(["clicked"]))
+        (0, json!(["cookies"]))
     );
 }
 
@@ -512,8 +512,8 @@ fn install_refuses_a_revb_outside_an_app_bundle() {
 }
 
 #[test]
-fn the_guide_tells_an_outside_agent_it_is_read_only_and_an_app_agent_it_is_not() {
-    let read_only = "## Read only";
+fn the_guide_tells_an_outside_agent_its_limits_and_an_app_agent_it_has_none() {
+    let read_only = "## Browse, do not sign in";
     let inside = "## You run inside Rever";
     // No endpoint: outside.
     let dir = tempfile::tempdir().unwrap();
