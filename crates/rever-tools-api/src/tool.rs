@@ -555,7 +555,8 @@ pub trait Browser: Send + Sync {
     }
 
     /// Show an approval on the pill of this tab and wait for the user's answer, at
-    /// most `timeout`. `detail` is agent text: one short line, cleaned before it shows.
+    /// most `timeout`. `detail` is agent text: up to three short lines, each cleaned
+    /// before it shows.
     fn request_user_approval(
         &self,
         _number: u32,
