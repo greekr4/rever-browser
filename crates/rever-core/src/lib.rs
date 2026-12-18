@@ -2,6 +2,7 @@
 //! so it builds and tests in seconds.
 
 pub mod address;
+pub mod approval;
 pub mod har_import;
 pub mod input;
 pub mod paths;

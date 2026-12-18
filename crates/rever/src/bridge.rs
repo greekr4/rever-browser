@@ -7,7 +7,7 @@ use std::str::FromStr;
 use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot;
 use rever_tools_api::caller::AgentId;
-use rever_tools_api::handoff::{Approval, ApprovalKind, UserOutcome};
+use rever_tools_api::handoff::{Approval, ApprovalDetail, UserOutcome};
 use rever_tools_api::tool::{
     BoxFuture, Browser, Cookie, DialogRecord, Input, OriginStorage, PageInfo, PopupReceipt, TabInfo,
 };
@@ -70,13 +70,7 @@ pub enum Command {
     /// Answered when the user gives the tab with this number back, stops or closes it.
     WaitForUser(u32, Answer<UserOutcome>),
     /// An approval on the pill of the tab with this number, for at most the duration.
-    AskApproval(
-        u32,
-        ApprovalKind,
-        String,
-        std::time::Duration,
-        Answer<Approval>,
-    ),
+    AskApproval(u32, ApprovalDetail, std::time::Duration, Answer<Approval>),
     /// The popups of this outside agent's actions not reported yet; each is handed out
     /// once. `None` takes every agent's.
     TakePopups(Option<AgentId>, Answer<Vec<PopupReceipt>>),
@@ -183,7 +177,7 @@ impl Command {
             | Command::SetDialogAutoDismiss(_, answer)
             | Command::SetCookie(_, _, answer) => drop(answer.send(Err(error))),
             Command::WaitForUser(_, answer) => drop(answer.send(Err(error))),
-            Command::AskApproval(_, _, _, _, answer) => drop(answer.send(Err(error))),
+            Command::AskApproval(_, _, _, answer) => drop(answer.send(Err(error))),
             Command::ClearOriginStorage(_, _, answer) => drop(answer.send(Err(error))),
             Command::TakePopups(_, answer) => drop(answer.send(Err(error))),
             Command::DialogHistory(_, _, answer) => drop(answer.send(Err(error))),
@@ -374,11 +368,10 @@ impl Browser for AppBrowser {
     fn request_user_approval(
         &self,
         number: u32,
-        kind: ApprovalKind,
-        detail: String,
+        detail: ApprovalDetail,
         timeout: std::time::Duration,
     ) -> BoxFuture<'_, Result<Approval, String>> {
-        self.ask(|answer| Command::AskApproval(number, kind, detail, timeout, answer))
+        self.ask(|answer| Command::AskApproval(number, detail, timeout, answer))
     }
 
     fn take_popups(&self) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
@@ -736,8 +729,12 @@ mod tests {
         assert_eq!(
             refused(|a| Command::AskApproval(
                 3,
-                ApprovalKind::UploadFile,
-                "f".into(),
+                ApprovalDetail::UploadFile {
+                    name: "f".into(),
+                    bytes: 1,
+                    folder: "~".into(),
+                    site: "https://a.test".into(),
+                },
                 std::time::Duration::from_secs(1),
                 a
             )),

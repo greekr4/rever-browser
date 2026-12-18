@@ -33,6 +33,7 @@ url = "2"
 libc = "0.2"
 
 [dev-dependencies]
-# The pill's own line cleaning, to prove an upload detail shows whole.
+# The pill's wording, to prove an upload detail shows whole in both languages.
+rever-ui-kit = { path = "../rever-ui-kit" }
 rever-ui-menus = { path = "../rever-ui-menus" }
 tokio = { version = "1", features = ["macros", "rt", "time", "test-util", "sync"] }

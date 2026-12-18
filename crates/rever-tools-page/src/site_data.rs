@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rever_tools_api::caller::is_external;
-use rever_tools_api::handoff::{Approval, ApprovalKind, ControlState};
+use rever_tools_api::handoff::{Approval, ApprovalDetail, ControlState};
 use rever_tools_api::tool::{Cookie, OriginStorage, TabInfo, ToolContext, ToolDef};
 use serde_json::json;
 use url::Url;
@@ -151,53 +151,33 @@ fn count(count: usize, one: &str, many: &str) -> String {
     }
 }
 
-/// "local storage", "session storage" or both, as one phrase.
-fn storage_text(which: OriginStorage) -> &'static str {
-    match (which.local, which.session) {
-        (true, true) => "local and session storage",
-        (true, false) => "local storage",
-        (false, true) => "session storage",
-        (false, false) => "",
-    }
-}
-
-/// The facts under the pill's fixed question, one per line: the cookies of the
-/// host on every port, how many of them its parent domain shares, and the storage
-/// of the exact origin. Both names come from a parsed origin, so no line holds a
-/// newline or a control character; for a host of up to about 30 characters every
-/// line stays within the pill's 64.
+/// The facts under the pill's fixed question: the cookies of the host on every
+/// port, how many of them its parent domain shares, and the storage of the exact
+/// origin. Both names come from a parsed origin, so no line holds a newline or a
+/// control character. The pill words them.
 pub fn approval_detail(
     origin: &str,
     host: &str,
     cookies: Option<&[Cookie]>,
     storage: OriginStorage,
-) -> String {
-    let mut lines = Vec::new();
-    if let Some(cookies) = cookies {
-        lines.push(format!(
-            "{} of {host} (all ports)",
-            count(cookies.len(), "cookie", "cookies")
-        ));
+) -> ApprovalDetail {
+    let shared = cookies.and_then(|cookies| {
         let shared: Vec<&str> = cookies
             .iter()
             .filter_map(|cookie| parent_domain(host, cookie))
             .collect();
         // The widest parent names everything that shares them.
-        if let Some(widest) = shared.iter().min_by_key(|domain| domain.len()) {
-            lines.push(format!(
-                "{} shared with all of {widest}",
-                match shared.len() {
-                    1 => "1 of them is".to_owned(),
-                    many => format!("{many} of them are"),
-                }
-            ));
-        }
+        let widest = shared.iter().min_by_key(|domain| domain.len())?;
+        Some((shared.len(), (*widest).to_owned()))
+    });
+    ApprovalDetail::ClearSiteData {
+        origin: origin.to_owned(),
+        host: host.to_owned(),
+        cookies: cookies.map(<[Cookie]>::len),
+        shared,
+        local: storage.local,
+        session: storage.session,
     }
-    if storage.local || storage.session {
-        // The origin leads, so a long one cut in the middle on the pill keeps its scheme.
-        lines.push(format!("{origin}: {}", storage_text(storage)));
-    }
-    lines.join("\n")
 }
 
 /// Every cookie the origin's pages receive: at the root and at each open tab of
@@ -330,12 +310,7 @@ async fn run(ctx: &ToolContext, args: &Args) -> Result<String, String> {
         let detail = approval_detail(&origin, &host, cookies.then_some(&found), storage);
         let answer = ctx
             .browser
-            .request_user_approval(
-                number,
-                ApprovalKind::ClearSiteData,
-                detail,
-                APPROVAL_TIMEOUT,
-            )
+            .request_user_approval(number, detail, APPROVAL_TIMEOUT)
             .await?;
         match answer {
             Approval::Allowed => {}
@@ -443,7 +418,7 @@ mod tests {
         approvals: Mutex<VecDeque<Approval>>,
         /// Set: the app refuses to show the question, as on a Client or Scan tab.
         approval_refusal: Option<String>,
-        asked: Mutex<Vec<String>>,
+        asked: Mutex<Vec<(u32, ApprovalDetail)>>,
     }
 
     fn cookie(name: &str, domain: &str, path: &str) -> Cookie {
@@ -579,21 +554,35 @@ mod tests {
         fn request_user_approval(
             &self,
             number: u32,
-            kind: ApprovalKind,
-            detail: String,
+            detail: ApprovalDetail,
             _timeout: Duration,
         ) -> BoxFuture<'_, Result<Approval, String>> {
             Box::pin(async move {
                 if let Some(refusal) = &self.approval_refusal {
                     return Err(refusal.clone());
                 }
-                self.asked
-                    .lock()
-                    .unwrap()
-                    .push(format!("t{number}:{kind:?}:{detail}"));
+                self.asked.lock().unwrap().push((number, detail));
                 let next = self.approvals.lock().unwrap().pop_front();
                 Ok(next.unwrap_or(Approval::TimedOut))
             })
+        }
+    }
+
+    /// The facts a clear of cookies (and of both storages when `storage`) asks about.
+    fn asked(
+        origin: &str,
+        host: &str,
+        cookies: usize,
+        shared: Option<(usize, &str)>,
+        storage: bool,
+    ) -> ApprovalDetail {
+        ApprovalDetail::ClearSiteData {
+            origin: origin.into(),
+            host: host.into(),
+            cookies: Some(cookies),
+            shared: shared.map(|(count, widest)| (count, widest.into())),
+            local: storage,
+            session: storage,
         }
     }
 
@@ -705,9 +694,9 @@ mod tests {
         }
         assert_eq!(
             *jar.asked.lock().unwrap(),
-            [concat!(
-                "t3:ClearSiteData:4 cookies of example.com (all ports)\n",
-                "https://example.com: local and session storage"
+            [(
+                3,
+                asked("https://example.com", "example.com", 4, None, true)
             )]
         );
         assert!(
@@ -732,9 +721,15 @@ mod tests {
         // The owner is told the parent domain cookies reach every sibling.
         assert_eq!(
             *jar.asked.lock().unwrap(),
-            [concat!(
-                "t1:ClearSiteData:3 cookies of mail.example.com (all ports)\n",
-                "2 of them are shared with all of example.com"
+            [(
+                1,
+                asked(
+                    "https://mail.example.com",
+                    "mail.example.com",
+                    3,
+                    Some((2, "example.com")),
+                    false
+                )
             )]
         );
         // The parent domain cookies go with it. The host-only cookie of example.com
@@ -784,7 +779,7 @@ mod tests {
         let reply = as_external(call(&ClearSiteData, &ctx, all_types("https://example.com")))
             .await
             .unwrap();
-        let asked = jar.asked.lock().unwrap().join("\n");
+        let asked = format!("{:?}", jar.asked.lock().unwrap());
         for secret in ["sid", "pref", "csrf", "secret-", "app"] {
             assert!(!reply.contains(secret), "{secret} in {reply}");
             assert!(!asked.contains(secret), "{secret} in {asked}");
@@ -1017,8 +1012,14 @@ mod tests {
         assert_eq!(
             *jar.asked.lock().unwrap(),
             [
-                "t1:ClearSiteData:1 cookie of example.com (all ports)",
-                "t1:ClearSiteData:1 cookie of example.com (all ports)"
+                (
+                    1,
+                    asked("http://example.com:8080", "example.com", 1, None, false)
+                ),
+                (
+                    1,
+                    asked("https://example.com:8443", "example.com", 1, None, false)
+                )
             ]
         );
     }
@@ -1042,14 +1043,18 @@ mod tests {
     }
 
     #[test]
-    fn every_pill_line_fits_for_a_common_host() {
+    fn the_detail_counts_every_cookie_and_the_widest_shared_parent() {
         let host = "accounts.example.co.kr";
         let origin = "https://accounts.example.co.kr:8443";
         let jar: Vec<Cookie> = (0..12_345)
             .map(|i| {
                 cookie(
                     &format!("c{i}"),
-                    if i % 2 == 0 { host } else { "example.co.kr" },
+                    match i % 3 {
+                        0 => host,
+                        1 => "example.co.kr",
+                        _ => ".example.co.kr",
+                    },
                     "/",
                 )
             })
@@ -1058,17 +1063,31 @@ mod tests {
             local: true,
             session: true,
         };
-        let detail = approval_detail(origin, host, Some(&jar), all);
         assert_eq!(
-            detail,
-            concat!(
-                "12345 cookies of accounts.example.co.kr (all ports)\n",
-                "6172 of them are shared with all of example.co.kr\n",
-                "https://accounts.example.co.kr:8443: local and session storage"
-            )
+            approval_detail(origin, host, Some(&jar), all),
+            ApprovalDetail::ClearSiteData {
+                origin: origin.into(),
+                host: host.into(),
+                cookies: Some(12_345),
+                shared: Some((8_230, "example.co.kr".into())),
+                local: true,
+                session: true,
+            }
         );
-        for line in detail.lines() {
-            assert!(line.chars().count() <= 64, "{line}");
-        }
+        let storage_only = OriginStorage {
+            local: false,
+            session: true,
+        };
+        assert_eq!(
+            approval_detail(origin, host, None, storage_only),
+            ApprovalDetail::ClearSiteData {
+                origin: origin.into(),
+                host: host.into(),
+                cookies: None,
+                shared: None,
+                local: false,
+                session: true,
+            }
+        );
     }
 }

@@ -17,6 +17,7 @@ use gpui::{
     Animation, AnimationExt, App, BoxShadow, Context, FontWeight, Hsla, Rgba, Window, div,
     linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba,
 };
+use rever_core::approval::ApprovalDetail;
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::Theme;
 
@@ -50,21 +51,9 @@ pub enum HandoffPillState {
     AgentDriving,
     /// The user clicked or typed in the agent's tab, so the agent is paused.
     UserTookOver,
-    /// The agent asks to do something only the user may allow, each time.
-    Approval {
-        request: ApprovalRequest,
-        /// Short lines split on `\n` (the site, the file, the folder). Up to
-        /// [`DETAIL_LINES`] are shown, see [`approval_lines`].
-        detail: Option<String>,
-    },
-}
-
-/// What an agent asks the user to allow. The pill words each one with a fixed string,
-/// never with agent text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ApprovalRequest {
-    UploadFile,
-    ClearSiteData,
+    /// The agent asks to do something only the user may allow, each time. The pill
+    /// words the question and its facts in the app's language, see [`detail_lines`].
+    Approval(ApprovalDetail),
 }
 
 /// What a press on the pill asks the host to do.
@@ -135,8 +124,8 @@ pub fn clean_agent_text(raw: &str, max_chars: usize) -> Option<String> {
 /// The lines an approval shows for `detail`: split on `\n`, each cleaned on its own,
 /// empty lines dropped, the first [`DETAIL_LINES`] kept, and each cut to
 /// [`DETAIL_LINE_LIMIT`] by eliding the middle so a file extension or the end of a
-/// host stays visible. Tools that build a detail can test it against this.
-pub fn approval_lines(detail: &str) -> Vec<String> {
+/// host stays visible.
+fn approval_lines(detail: &str) -> Vec<String> {
     detail
         .split('\n')
         .map(clean_line)
@@ -181,6 +170,138 @@ fn is_invisible_format(c: char) -> bool {
     )
 }
 
+/// The lines under an approval's question: each fact after a label, in `lang`, and
+/// each line short enough to show whole except a long host, cut in the middle by
+/// [`approval_lines`]. The upload's name and folder are cut here to fit their line.
+pub fn detail_lines(lang: Lang, detail: &ApprovalDetail) -> Vec<String> {
+    let text = match detail {
+        ApprovalDetail::UploadFile {
+            name,
+            bytes,
+            folder,
+            site,
+        } => {
+            let size = format!(" ({})", size_text(lang, *bytes));
+            let (file, at, to) = match lang {
+                Lang::En => ("", "in ", "to "),
+                Lang::Ko => ("파일: ", "위치: ", "보낼 곳: "),
+            };
+            let name = short_name(name, DETAIL_LINE_LIMIT - chars(file) - chars(&size));
+            let folder = keep_end(folder, DETAIL_LINE_LIMIT - chars(at));
+            format!("{file}{name}{size}\n{at}{folder}\n{to}{site}")
+        }
+        ApprovalDetail::ClearSiteData {
+            origin,
+            host,
+            cookies,
+            shared,
+            local,
+            session,
+        } => {
+            let mut lines = Vec::new();
+            if let Some(count) = cookies {
+                lines.push(match lang {
+                    Lang::En => format!(
+                        "{} {} of {host} (all ports)",
+                        thousands(*count),
+                        if *count == 1 { "cookie" } else { "cookies" }
+                    ),
+                    Lang::Ko => format!("쿠키: {}개 ({host} 모든 포트)", thousands(*count)),
+                });
+            }
+            if let Some((count, widest)) = shared {
+                lines.push(match lang {
+                    Lang::En if *count == 1 => format!("1 of them is shared with all of {widest}"),
+                    Lang::En => format!(
+                        "{} of them are shared with all of {widest}",
+                        thousands(*count)
+                    ),
+                    Lang::Ko => format!("공유 쿠키: {}개 ({widest} 전체)", thousands(*count)),
+                });
+            }
+            let which = match (lang, local, session) {
+                (_, false, false) => None,
+                (Lang::En, true, true) => Some("local and session storage"),
+                (Lang::En, true, false) => Some("local storage"),
+                (Lang::En, false, true) => Some("session storage"),
+                (Lang::Ko, true, true) => Some("로컬과 세션"),
+                (Lang::Ko, true, false) => Some("로컬"),
+                (Lang::Ko, false, true) => Some("세션"),
+            };
+            // The origin leads, so a long one cut in the middle keeps its scheme.
+            if let Some(which) = which {
+                lines.push(match lang {
+                    Lang::En => format!("{origin}: {which}"),
+                    Lang::Ko => format!("저장소: {origin} ({which})"),
+                });
+            }
+            lines.join("\n")
+        }
+    };
+    approval_lines(&text)
+}
+
+/// `1.2 MB`: a size read at a glance.
+fn size_text(lang: Lang, bytes: u64) -> String {
+    const UNITS: [&str; 3] = ["KB", "MB", "GB"];
+    if bytes < 1024 {
+        return match lang {
+            Lang::En if bytes == 1 => "1 byte".to_owned(),
+            Lang::En => format!("{bytes} bytes"),
+            Lang::Ko => format!("{bytes}바이트"),
+        };
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+/// `12345` as `12,345`.
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let groups: Vec<&str> = digits
+        .as_bytes()
+        .rchunks(3)
+        .rev()
+        .map(|group| std::str::from_utf8(group).unwrap_or_default())
+        .collect();
+    groups.join(",")
+}
+
+fn chars(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// `text` cut to `max` characters from the front, keeping its end.
+fn keep_end(text: &str, max: usize) -> String {
+    let count = chars(text);
+    if count <= max {
+        return text.to_owned();
+    }
+    let tail: String = text.chars().skip(count - (max - 1)).collect();
+    format!("…{tail}")
+}
+
+/// A file name cut in the middle to `max` characters, its extension kept.
+fn short_name(name: &str, max: usize) -> String {
+    if chars(name) <= max {
+        return name.to_owned();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && chars(ext) <= 12 => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let room = max - 1 - chars(&ext);
+    let tail_len = room / 3;
+    let head: String = stem.chars().take(room - tail_len).collect();
+    let tail: String = stem.chars().skip(chars(stem) - tail_len).collect();
+    format!("{}…{}{ext}", head.trim_end(), tail.trim_start())
+}
+
 pub fn pill_content(lang: Lang, state: &HandoffPillState) -> PillContent {
     let stop = (lang.t("handoff.stop"), HandoffAction::Stop);
     let own = |key| PillContent {
@@ -215,14 +336,14 @@ pub fn pill_content(lang: Lang, state: &HandoffPillState) -> PillContent {
             primary: (lang.t("handoff.giveBack"), HandoffAction::Continue),
             ..own("handoff.paused")
         },
-        HandoffPillState::Approval { request, detail } => PillContent {
-            detail: approval_lines(detail.as_deref().unwrap_or_default()),
+        HandoffPillState::Approval(detail) => PillContent {
+            detail: detail_lines(lang, detail),
             dot: Dot::Ask,
             primary: (lang.t("handoff.allow"), HandoffAction::Allow),
             secondary: vec![(lang.t("handoff.deny"), HandoffAction::Deny), stop],
-            ..own(match request {
-                ApprovalRequest::UploadFile => "handoff.askUpload",
-                ApprovalRequest::ClearSiteData => "handoff.askClearSite",
+            ..own(match detail {
+                ApprovalDetail::UploadFile { .. } => "handoff.askUpload",
+                ApprovalDetail::ClearSiteData { .. } => "handoff.askClearSite",
             })
         },
     }
@@ -575,6 +696,7 @@ impl Render for HandoffPill {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rever_core::approval::SITE_LIMIT;
 
     fn waiting(reason: Option<&str>) -> HandoffPillState {
         HandoffPillState::WaitingForUser {
@@ -582,10 +704,27 @@ mod tests {
         }
     }
 
-    fn approval(request: ApprovalRequest, detail: Option<&str>) -> HandoffPillState {
-        HandoffPillState::Approval {
-            request,
-            detail: detail.map(Into::into),
+    fn upload(name: &str, bytes: u64, folder: &str, site: &str) -> ApprovalDetail {
+        ApprovalDetail::UploadFile {
+            name: name.into(),
+            bytes,
+            folder: folder.into(),
+            site: site.into(),
+        }
+    }
+
+    fn clear(
+        cookies: Option<usize>,
+        shared: Option<(usize, &str)>,
+        storage: (bool, bool),
+    ) -> ApprovalDetail {
+        ApprovalDetail::ClearSiteData {
+            origin: "https://a.test:8443".into(),
+            host: "a.test".into(),
+            cookies,
+            shared: shared.map(|(count, widest)| (count, widest.into())),
+            local: storage.0,
+            session: storage.1,
         }
     }
 
@@ -687,13 +826,22 @@ mod tests {
 
     #[test]
     fn upload_approval_asks_allow_or_deny_in_both_languages() {
-        let upload = approval(ApprovalRequest::UploadFile, Some("report.pdf"));
+        let upload = HandoffPillState::Approval(upload(
+            "report.pdf",
+            1_233_920,
+            "~/Downloads",
+            "https://a.test",
+        ));
         assert_eq!(
             pill_content(Lang::En, &upload),
             PillContent {
                 label: None,
                 text: "Let the agent upload this one file to the page?".into(),
-                detail: vec!["report.pdf".to_owned()],
+                detail: vec![
+                    "report.pdf (1.2 MB)".to_owned(),
+                    "in ~/Downloads".to_owned(),
+                    "to https://a.test".to_owned(),
+                ],
                 dot: Dot::Ask,
                 primary: ("Allow", HandoffAction::Allow),
                 secondary: vec![("Deny", HandoffAction::Deny), ("Stop", HandoffAction::Stop)],
@@ -704,7 +852,11 @@ mod tests {
             PillContent {
                 label: None,
                 text: "에이전트가 이 파일 하나를 페이지에 올려도 될까요?".into(),
-                detail: vec!["report.pdf".to_owned()],
+                detail: vec![
+                    "파일: report.pdf (1.2 MB)".to_owned(),
+                    "위치: ~/Downloads".to_owned(),
+                    "보낼 곳: https://a.test".to_owned(),
+                ],
                 dot: Dot::Ask,
                 primary: ("허용", HandoffAction::Allow),
                 secondary: vec![("거절", HandoffAction::Deny), ("중지", HandoffAction::Stop)],
@@ -713,20 +865,31 @@ mod tests {
     }
 
     #[test]
+    fn upload_sizes_read_at_a_glance_in_both_languages() {
+        assert_eq!(size_text(Lang::En, 1), "1 byte");
+        assert_eq!(size_text(Lang::En, 12), "12 bytes");
+        assert_eq!(size_text(Lang::Ko, 1), "1바이트");
+        assert_eq!(size_text(Lang::Ko, 1023), "1023바이트");
+        assert_eq!(size_text(Lang::En, 1536), "1.5 KB");
+        assert_eq!(size_text(Lang::Ko, 200 * 1024 * 1024), "200.0 MB");
+    }
+
+    #[test]
     fn clear_site_approval_warns_about_sign_out_in_both_languages() {
-        let clear = approval(ApprovalRequest::ClearSiteData, Some("nid.naver.com"));
+        let clear = HandoffPillState::Approval(clear(Some(3), None, (false, false)));
         let en = pill_content(Lang::En, &clear);
         assert_eq!(
             en.text,
             "Let the agent clear the cookies and storage of the site below? You will be signed out of it."
         );
-        assert_eq!(en.detail, vec!["nid.naver.com"]);
+        assert_eq!(en.detail, vec!["3 cookies of a.test (all ports)"]);
         assert_eq!(en.primary, ("Allow", HandoffAction::Allow));
         let ko = pill_content(Lang::Ko, &clear);
         assert_eq!(
             ko.text,
             "에이전트가 아래 사이트의 쿠키와 저장소를 지워도 될까요? 그 사이트에서 로그아웃됩니다."
         );
+        assert_eq!(ko.detail, vec!["쿠키: 3개 (a.test 모든 포트)"]);
         // Stop stays next to Allow and Deny, as the quiet last button.
         assert_eq!(
             ko.secondary,
@@ -735,20 +898,120 @@ mod tests {
     }
 
     #[test]
-    fn long_host_does_not_hide_the_file_line() {
-        let host = format!("To {}example.com", "login-".repeat(30));
-        let detail = format!("{host}\nreport.pdf (12 KB)\nin ~/Downloads");
-        let lines = approval_lines(&detail);
-        assert_eq!(lines.len(), 3);
+    fn clear_site_detail_names_every_fact_in_both_languages() {
+        let all = clear(Some(12_345), Some((6_172, "test")), (true, true));
+        assert_eq!(
+            detail_lines(Lang::En, &all),
+            [
+                "12,345 cookies of a.test (all ports)",
+                "6,172 of them are shared with all of test",
+                "https://a.test:8443: local and session storage",
+            ]
+        );
+        assert_eq!(
+            detail_lines(Lang::Ko, &all),
+            [
+                "쿠키: 12,345개 (a.test 모든 포트)",
+                "공유 쿠키: 6,172개 (test 전체)",
+                "저장소: https://a.test:8443 (로컬과 세션)",
+            ]
+        );
+        let one = clear(Some(1), Some((1, "test")), (true, false));
+        assert_eq!(
+            detail_lines(Lang::En, &one),
+            [
+                "1 cookie of a.test (all ports)",
+                "1 of them is shared with all of test",
+                "https://a.test:8443: local storage",
+            ]
+        );
+        assert_eq!(
+            detail_lines(Lang::Ko, &one),
+            [
+                "쿠키: 1개 (a.test 모든 포트)",
+                "공유 쿠키: 1개 (test 전체)",
+                "저장소: https://a.test:8443 (로컬)",
+            ]
+        );
+        let storage_only = clear(None, None, (false, true));
+        assert_eq!(
+            detail_lines(Lang::En, &storage_only),
+            ["https://a.test:8443: session storage"]
+        );
+        assert_eq!(
+            detail_lines(Lang::Ko, &storage_only),
+            ["저장소: https://a.test:8443 (세션)"]
+        );
+        let none = clear(Some(0), None, (false, false));
+        assert_eq!(
+            detail_lines(Lang::En, &none),
+            ["0 cookies of a.test (all ports)"]
+        );
+        assert_eq!(
+            detail_lines(Lang::Ko, &none),
+            ["쿠키: 0개 (a.test 모든 포트)"]
+        );
+    }
+
+    #[test]
+    fn a_long_upload_shows_its_extension_its_folder_end_and_the_whole_site() {
+        let site = format!(
+            "https://{}.test",
+            "b".repeat(SITE_LIMIT - "https://.test".len())
+        );
+        let long = upload(
+            &format!(
+                "a very very long name that keeps going on and on{}.pdf",
+                "x".repeat(40)
+            ),
+            1,
+            "~/Downloads/a very deep folder name that goes on and on/and on and on",
+            &site,
+        );
+        for lang in [Lang::En, Lang::Ko] {
+            let lines = detail_lines(lang, &long);
+            assert_eq!(lines.len(), 3, "{lines:?}");
+            for line in &lines {
+                assert!(chars(line) <= DETAIL_LINE_LIMIT, "{line}");
+            }
+            let size = if lang == Lang::En {
+                "(1 byte)"
+            } else {
+                "(1바이트)"
+            };
+            assert!(lines[0].contains('…'), "{lines:?}");
+            assert!(lines[0].ends_with(&format!("xx.pdf {size}")), "{lines:?}");
+            assert!(
+                lines[1].ends_with("/and on and on") && lines[1].contains('…'),
+                "{lines:?}"
+            );
+            // The site is never cut.
+            assert!(lines[2].ends_with(&site), "{lines:?}");
+        }
+        assert!(detail_lines(Lang::Ko, &long)[0].starts_with("파일: a very very"));
+        assert!(detail_lines(Lang::En, &long)[1].starts_with("in …"));
+        assert!(detail_lines(Lang::Ko, &long)[1].starts_with("위치: …"));
+    }
+
+    #[test]
+    fn long_host_does_not_hide_the_other_lines() {
+        let host = format!("{}example.com", "login-".repeat(30));
+        let long = ApprovalDetail::ClearSiteData {
+            origin: format!("https://{host}"),
+            host,
+            cookies: Some(3),
+            shared: None,
+            local: true,
+            session: false,
+        };
+        let lines = detail_lines(Lang::En, &long);
+        assert_eq!(lines.len(), 2);
         // The host is cut in the middle: its start and its registrable end stay.
         assert_eq!(lines[0].chars().count(), DETAIL_LINE_LIMIT);
-        assert!(lines[0].starts_with("To login-login-"));
-        assert!(lines[0].ends_with("login-login-example.com"));
-        assert!(lines[0].contains('…'));
-        assert_eq!(lines[1], "report.pdf (12 KB)");
-        assert_eq!(lines[2], "in ~/Downloads");
-        let upload = approval(ApprovalRequest::UploadFile, Some(&detail));
-        assert_eq!(pill_content(Lang::En, &upload).detail, lines);
+        assert!(lines[0].starts_with("3 cookies of login-login-"));
+        assert!(lines[0].ends_with("login-example.com (all ports)"));
+        assert!(lines[1].starts_with("https://login-"));
+        assert!(lines[1].ends_with("example.com: local storage"));
     }
 
     #[test]
@@ -775,9 +1038,7 @@ mod tests {
             vec!["one", "two", "three"]
         );
         assert!(approval_lines("").is_empty());
-        let blank = approval(ApprovalRequest::ClearSiteData, Some("\u{200B}\n"));
-        assert!(pill_content(Lang::En, &blank).detail.is_empty());
-        let none = approval(ApprovalRequest::ClearSiteData, None);
+        let none = HandoffPillState::Approval(clear(None, None, (false, false)));
         assert!(pill_content(Lang::En, &none).detail.is_empty());
     }
 
@@ -972,14 +1233,7 @@ mod view_tests {
     #[gpui::test]
     fn approval_pill_allows_and_denies(cx: &mut TestAppContext) {
         let (pill, pressed, cx) = pill(cx);
-        show(
-            HandoffPillState::Approval {
-                request: ApprovalRequest::UploadFile,
-                detail: Some("report.pdf".into()),
-            },
-            &pill,
-            cx,
-        );
+        show(upload("report.pdf"), &pill, cx);
         assert!(cx.debug_bounds("handoff-detail-0").is_some());
         settle(cx);
         click("handoff-primary", cx);
@@ -995,11 +1249,13 @@ mod view_tests {
         );
     }
 
-    fn upload(detail: &str) -> HandoffPillState {
-        HandoffPillState::Approval {
-            request: ApprovalRequest::UploadFile,
-            detail: Some(detail.into()),
-        }
+    fn upload(name: &str) -> HandoffPillState {
+        HandoffPillState::Approval(ApprovalDetail::UploadFile {
+            name: name.into(),
+            bytes: 3,
+            folder: "~/Downloads".into(),
+            site: "https://a.test".into(),
+        })
     }
 
     #[gpui::test]
