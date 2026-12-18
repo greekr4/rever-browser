@@ -977,7 +977,15 @@ pub fn mask_body_fields(value: &mut Value) {
                     }
                 }
             }
-            Value::Array(items) => items.iter_mut().for_each(|item| fields(item, parent)),
+            Value::Array(items) => {
+                for item in items {
+                    if matches!(item, Value::String(text) if base64_holds_secret(text)) {
+                        *item = "****".into();
+                    } else {
+                        fields(item, parent);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1205,7 +1213,8 @@ fn mask_multipart(body: &str) -> Option<String> {
 
 /// A secret-named field in XML or GraphQL text, by the rule of JSON body fields.
 /// A bare `key` names an entry there (a plist `<key>`, a lookup `key:` argument),
-/// so it stays visible. `number` says the value reads as a number.
+/// so it stays visible. `number` says the value is a GraphQL number literal;
+/// XML values are always text.
 fn is_secret_text_field(name: &str, number: bool) -> bool {
     let value = if number {
         Value::from(0)
@@ -1215,13 +1224,18 @@ fn is_secret_text_field(name: &str, number: bool) -> bool {
     !name.eq_ignore_ascii_case("key") && is_secret_body_field(name, &[], &value)
 }
 
-/// An element that holds only text or one CDATA section: `<wsse:Password>…</wsse:Password>`.
-/// The closing name is compared in code (no backreferences in `regex`).
+/// An element that holds only text: `<wsse:Password>…</wsse:Password>`. The closing
+/// name is compared in code (no backreferences in `regex`). No part of it can run
+/// past the next `<`, so `replace_all` stays linear on any body.
 static XML_LEAF: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"<([A-Za-z_][-\w.:]*)(\s[^<>]*)?>(<!\[CDATA\[[\s\S]*?\]\]>|[^<]*)</([A-Za-z_][-\w.:]*)\s*>",
-    )
-    .expect("the pattern is a constant")
+    Regex::new(r"<([A-Za-z_][-\w.:]*)(\s[^<>]*)?>([^<]*)</([A-Za-z_][-\w.:]*)\s*>")
+        .expect("the pattern is a constant")
+});
+/// The opening of an element whose content starts a CDATA section. The section's
+/// end is found in code: an unclosed `<![CDATA[` in a pattern would make every
+/// later match scan to the end of the body.
+static XML_CDATA_OPEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"<([A-Za-z_][-\w.:]*)(\s[^<>]*)?><!\[CDATA\[").expect("the pattern is a constant")
 });
 /// An opening or empty element tag with its attributes.
 static XML_TAG: LazyLock<Regex> =
@@ -1236,7 +1250,6 @@ fn looks_like_xml(text: &str) -> bool {
     }
     let head = text.get(..14).unwrap_or(text).to_ascii_lowercase();
     text.starts_with('<')
-        && text.ends_with('>')
         && text[1..].starts_with(|c: char| c.is_ascii_alphabetic())
         && !head.starts_with("<html")
 }
@@ -1258,12 +1271,11 @@ fn mask_xml_secrets(text: &str) -> Cow<'_, str> {
         let self_closed = found
             .get(2)
             .is_some_and(|attrs| attrs.as_str().ends_with('/'));
-        let inner = content.as_str().trim();
-        let number = inner.parse::<f64>().is_ok();
+        // Every XML value is text: `<token>482913</token>` is masked as `"482913"` is.
         if open != close
             || self_closed
-            || inner.is_empty()
-            || !is_secret_text_field(local_name(open), number)
+            || content.as_str().trim().is_empty()
+            || !is_secret_text_field(local_name(open), false)
         {
             return whole.as_str().to_owned();
         }
@@ -1273,7 +1285,8 @@ fn mask_xml_secrets(text: &str) -> Cow<'_, str> {
         );
         format!("{}****{}", &whole.as_str()[..start], &whole.as_str()[end..])
     });
-    let tags = XML_TAG.replace_all(&leaves, |tag: &Captures| {
+    let sections = mask_xml_cdata_leaves(&leaves);
+    let tags = XML_TAG.replace_all(&sections, |tag: &Captures| {
         let tag = &tag[0];
         let attrs: Vec<(&str, regex::Match)> = TAG_ATTR
             .captures_iter(tag)
@@ -1282,7 +1295,12 @@ fn mask_xml_secrets(text: &str) -> Cow<'_, str> {
                     .get(2)
                     .or_else(|| attr.get(3))
                     .or_else(|| attr.get(4))?;
-                Some((local_name(attr.get(1)?.as_str()), value))
+                let name = attr.get(1)?.as_str();
+                // `xmlns:auth="…"` declares a namespace; its value is an address.
+                let declaration = name
+                    .get(..5)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("xmlns"));
+                (!declaration).then(|| (local_name(name), value))
             })
             .collect();
         let names_secret = |(name, value): &(&str, regex::Match)| {
@@ -1297,12 +1315,11 @@ fn mask_xml_secrets(text: &str) -> Cow<'_, str> {
         let mut out = String::with_capacity(tag.len());
         let mut at = 0;
         for (name, value) in &attrs {
-            let number = value.as_str().parse::<f64>().is_ok();
             let secret = if pair {
                 name.eq_ignore_ascii_case("value")
             } else {
                 !matches!(name.to_ascii_lowercase().as_str(), "name" | "field" | "id")
-                    && is_secret_text_field(name, number)
+                    && is_secret_text_field(name, false)
             };
             if secret && !value.is_empty() {
                 out.push_str(&tag[at..value.start()]);
@@ -1313,10 +1330,67 @@ fn mask_xml_secrets(text: &str) -> Cow<'_, str> {
         out.push_str(&tag[at..]);
         out
     });
-    if matches!((&leaves, &tags), (Cow::Borrowed(_), Cow::Borrowed(_))) {
+    if matches!(
+        (&leaves, &sections, &tags),
+        (Cow::Borrowed(_), Cow::Borrowed(_), Cow::Borrowed(_))
+    ) {
         return Cow::Borrowed(text);
     }
     Cow::Owned(tags.into_owned())
+}
+
+/// The CDATA section of a secret-named element that holds only that section:
+/// `<SessionToken><![CDATA[…]]></SessionToken>`. One pass: the position of the
+/// next `]]>` is reused by every opener before it, and when none is left the
+/// rest of the body is not searched again.
+fn mask_xml_cdata_leaves(text: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut at = 0;
+    // (searched from, first `]]>` at or after it)
+    let mut close: Option<(usize, Option<usize>)> = None;
+    for found in XML_CDATA_OPEN.captures_iter(text) {
+        let whole = found.get_match();
+        if whole.start() < at {
+            continue;
+        }
+        let content = whole.end();
+        let end = match close {
+            Some((from, next)) if from <= content && next.is_none_or(|next| next >= content) => {
+                next
+            }
+            _ => {
+                let next = text[content..].find("]]>").map(|next| next + content);
+                close = Some((content, next));
+                next
+            }
+        };
+        let Some(end) = end else {
+            break;
+        };
+        let name = &found[1];
+        let closes = text[end + 3..]
+            .strip_prefix("</")
+            .and_then(|rest| rest.strip_prefix(name))
+            .is_some_and(|rest| rest.trim_start().starts_with('>'));
+        let self_closed = found
+            .get(2)
+            .is_some_and(|attrs| attrs.as_str().ends_with('/'));
+        if !closes
+            || self_closed
+            || text[content..end].trim().is_empty()
+            || !is_secret_text_field(local_name(name), false)
+        {
+            continue;
+        }
+        out.push_str(&text[at..content - "<![CDATA[".len()]);
+        out.push_str("****");
+        at = end + 3;
+    }
+    if at == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[at..]);
+    Cow::Owned(out)
 }
 
 /// An argument or input field written in a GraphQL document with a literal value:
@@ -1360,14 +1434,18 @@ fn mask_graphql_args(text: &str) -> Cow<'_, str> {
 fn base64_text(value: &str) -> Option<String> {
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-    let compact: String = value.split_ascii_whitespace().collect();
-    if compact.len() < 16
-        || !compact
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"+/-_=".contains(&b))
-    {
+    // The alphabet first, so most text is turned away without a copy.
+    let mut length = 0;
+    for b in value.bytes().filter(|b| !b.is_ascii_whitespace()) {
+        if !(b.is_ascii_alphanumeric() || b"+/-_=".contains(&b)) {
+            return None;
+        }
+        length += 1;
+    }
+    if length < 16 {
         return None;
     }
+    let compact: String = value.split_ascii_whitespace().collect();
     let decode = |text: &str| {
         [STANDARD, URL_SAFE, STANDARD_NO_PAD, URL_SAFE_NO_PAD]
             .iter()
@@ -2724,12 +2802,42 @@ mod tests {
             mask_body_secrets(attrs),
             r#"<config><auth user="kim" api_key="****" retries="3"/><entry key="password" value="****"/><entry key="theme" value="dark"/></config>"#
         );
-        // A count under a loose name is a number, as in JSON.
-        let counts = "<stats><session_count>3</session_count><pin>1234</pin></stats>";
+        // Every XML value is text, so digits under a secret name go as the
+        // JSON string `"482913"` does.
+        let digits = r#"<otp><token>482913</token><pin>1234</pin><retries>3</retries><auth code="9" session="42"/></otp>"#;
         assert_eq!(
-            mask_body_secrets(counts),
-            "<stats><session_count>3</session_count><pin>****</pin></stats>"
+            mask_body_secrets(digits),
+            r#"<otp><token>****</token><pin>****</pin><retries>3</retries><auth code="9" session="****"/></otp>"#
         );
+        // A SOAP body without a declaration, cut off before its end.
+        let cut = "<soap:Envelope><soap:Body><Login><user>kim</user><password>hunter2</password><remember>tr";
+        let masked = mask_body_secrets(cut);
+        assert!(!masked.contains("hunter2"), "{masked}");
+        assert!(masked.contains("<user>kim</user>"), "{masked}");
+    }
+
+    #[test]
+    fn namespace_declarations_and_html_fragments_stay_readable() {
+        let soap = r#"<soap:Envelope xmlns:soap="http://schemas.test/soap" xmlns:auth="http://schemas.test/auth" xmlns:session="urn:session"><soap:Body><auth:Ping/></soap:Body></soap:Envelope>"#;
+        assert!(matches!(mask_body_secrets(soap), Cow::Borrowed(_)));
+        let form = r#"<form><input name="password" value=""><li key="a">x</li></form>"#;
+        assert!(matches!(mask_body_secrets(form), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_hostile_xml_body_is_masked_in_linear_time() {
+        // Every `<![CDATA[` stays open. With the section inside the leaf pattern each
+        // of the 100,000 leaves after one scanned to the end of the 2 MB body.
+        let mut body = String::from("<r>");
+        body.push_str(&"<a><![CDATA[<b>x</b>".repeat(100_000));
+        body.push_str("<password>hunter2</password></r>");
+        assert!(body.len() > 2_000_000);
+        let started = std::time::Instant::now();
+        let masked = mask_body_secrets(&body);
+        let took = started.elapsed();
+        assert!(!masked.contains("hunter2"));
+        assert_eq!(masked.len(), body.len() - "hunter2".len() + "****".len());
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
     #[test]
@@ -2801,6 +2909,14 @@ mod tests {
             b64(r#"{"sessionId":"s-1"}"#)
         );
         assert_eq!(mask_body_secrets(&value), r#"{"state":"****","page":2}"#);
+        let plain = b64(r#"{"theme":"dark","lang":"ko"}"#);
+        let listed = format!(
+            r#"{{"items":["{}","{plain}"]}}"#,
+            b64(r#"{"password":"hunter2"}"#)
+        );
+        let masked = mask_body_secrets(&listed);
+        assert!(masked.starts_with(r#"{"items":["****",""#), "{masked}");
+        assert!(masked.contains(&plain), "{masked}");
     }
 
     #[test]
