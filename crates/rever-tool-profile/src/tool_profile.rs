@@ -66,8 +66,8 @@ const HIDDEN: BucketSpec = BucketSpec::Of(&[ToolBucket::Hidden]);
 
 /// Registry in declaration order: `advertised_names` lists tools in this order.
 pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
-    // core (27) — existing 22 + tool_profile_set + dialog answer/history + downloads
-    // + run_steps
+    // core (28) — existing 22 + tool_profile_set + dialog answer/history + downloads
+    // + run_steps + wait_for_request
     ("tool_profile_set", CORE),
     ("run_steps", CORE),
     ("browser_navigate", CORE),
@@ -104,6 +104,7 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("dialog_history", CORE),
     ("list_downloads", CORE),
     ("wait_for_download", CORE),
+    ("wait_for_request", CORE),
     // browse only (33, and browser_insert_text below)
     ("browser_hover", BROWSE),
     ("browser_scroll_element", BROWSE),
@@ -464,6 +465,7 @@ mod tests {
         "ssrf_probe",
         "run_steps",
         "browser_insert_text",
+        "wait_for_request",
     ];
 
     const HIDDEN_BECAUSE_UNSUPPORTED: [&str; 6] = [
@@ -588,11 +590,11 @@ mod tests {
     }
 
     #[test]
-    fn browse_83_reverse_114_probe_64_within_budget_120() {
+    fn browse_84_reverse_115_probe_65_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
-        assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 83);
-        assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 114);
-        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 64);
+        assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 84);
+        assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 115);
+        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 65);
         for profile in TOOL_PROFILES {
             assert_eq!(assert_profile_budget(profile), Ok(()));
         }

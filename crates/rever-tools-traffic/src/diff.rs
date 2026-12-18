@@ -41,11 +41,17 @@ fn request_diff(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let mut changes = diff_requests(req_a, req_b);
     // A caller outside the app sees that a credential header changed, not its values.
     if rever_tools_api::caller::is_external() {
+        let next_to_state = [&req_a.url, &req_b.url]
+            .iter()
+            .any(|url| rever_core::secret_scan::url_has_state(url));
         for change in &mut changes {
             let credential = change
                 .key
                 .strip_prefix("headers.")
-                .is_some_and(rever_core::secret_scan::is_credential_header);
+                .is_some_and(rever_core::secret_scan::is_credential_header)
+                || change.key.strip_prefix("query.").is_some_and(|name| {
+                    rever_core::secret_scan::is_secret_param_with(name, next_to_state)
+                });
             if credential {
                 for value in [&mut change.from, &mut change.to].into_iter().flatten() {
                     if let Some(text) = value.as_str() {
@@ -288,6 +294,91 @@ mod tests {
             call(&FindApiBase, &ctx, json!({ "limit": 501 }))
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn masks_url_and_query_credential_changes_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        put(
+            &ctx,
+            request(
+                "1",
+                "https://a.test/api?page=1&token=s3cr3t-one",
+                "GET",
+                "XHR",
+            ),
+            100,
+        );
+        put(
+            &ctx,
+            request(
+                "2",
+                "https://a.test/api?page=2&token=s3cr3t-two",
+                "GET",
+                "XHR",
+            ),
+            100,
+        );
+        let args = json!({ "a": "1", "b": "2" });
+        let inside = call(&RequestDiff, &ctx, args.clone()).await.unwrap();
+        assert!(
+            inside.contains("s3cr3t-one") && inside.contains("s3cr3t-two"),
+            "{inside}"
+        );
+        let outside = rever_tools_api::caller::as_external(call(&RequestDiff, &ctx, args))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t"), "{outside}");
+        assert!(
+            outside.contains("query.token") && outside.contains("query.page"),
+            "{outside}"
+        );
+    }
+
+    #[tokio::test]
+    async fn masks_a_changed_code_only_next_to_state_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        put(
+            &ctx,
+            request(
+                "1",
+                "https://a.test/cb?code=s3cr3t-c1&state=s",
+                "GET",
+                "Document",
+            ),
+            100,
+        );
+        put(
+            &ctx,
+            request(
+                "2",
+                "https://a.test/cb?code=s3cr3t-c2&state=s",
+                "GET",
+                "Document",
+            ),
+            100,
+        );
+        put(
+            &ctx,
+            request("3", "https://a.test/p?code=KR", "GET", "XHR"),
+            100,
+        );
+        put(
+            &ctx,
+            request("4", "https://a.test/p?code=JP", "GET", "XHR"),
+            100,
+        );
+        let diff = |a: &str, b: &str| {
+            let args = json!({ "a": a, "b": b });
+            rever_tools_api::caller::as_external(call(&RequestDiff, &ctx, args))
+        };
+        let oauth = diff("1", "2").await.unwrap();
+        assert!(!oauth.contains("s3cr3t"), "{oauth}");
+        let country = diff("3", "4").await.unwrap();
+        assert!(
+            country.contains("KR") && country.contains("JP"),
+            "{country}"
         );
     }
 }

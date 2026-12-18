@@ -652,7 +652,7 @@
   },
   {
     "name": "browser_wait_for",
-    "description": "Wait until the page settles before you read it — poll until a CSS selector is present (and visible) and/or a piece of text appears in the DOM. Use this on SPA / JS-rendered pages where the first snapshot shows a spinner or empty list because content arrives via a later XHR, instead of snapshotting repeatedly. Give at least one of selector / text; when both are given, both must hold.",
+    "description": "Wait until the page settles before you read it. Polls until a CSS selector is present and visible, a piece of text appears, the tab URL matches, or the document reaches a load state. Use it after a click that navigates or on JS-rendered pages whose first snapshot shows a spinner, instead of snapshotting again and again. Give at least one condition. When you give several, all of them must hold. After a click that navigates, give `loadState` together with a `url` of the new page: right after the click the old page is still loaded, so `loadState` alone holds at once. A timeout is not an error: read `ready`, and `unmet` names the conditions that did not hold.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -664,6 +664,18 @@
         "text": {
           "description": "Substring to wait for anywhere in the page text",
           "type": "string"
+        },
+        "url": {
+          "description": "Text the tab URL must contain, encoded or decoded. With a `*` it is a glob over the whole URL, for example `https://shop.test/order/*`",
+          "type": "string"
+        },
+        "loadState": {
+          "description": "Document load state to reach",
+          "type": "string",
+          "enum": [
+            "domcontentloaded",
+            "load"
+          ]
         },
         "timeoutMs": {
           "description": "Give up after this many ms (default 8000)",
