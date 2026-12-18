@@ -109,6 +109,18 @@ drive tools on it are refused with "the user has control of this tab". Reading
 it still works. The user can also take a tab from you by clicking or typing in
 it; wait for it the same way.
 
+## Uploading a file
+
+`browser_file_upload --ref r7 --paths /Users/me/Downloads/report.pdf` fills a
+file input (the ref may be its button). Pass absolute paths only. From outside
+Rever the user is asked each time on the pill of that tab, with the file name,
+folder, size and site. Tell the user to look at Rever. If they do not press
+Allow within 2 minutes, the call fails with "the user did not allow this
+upload". Do not retry it unasked. Up to 10 files and 200 MB per call, from the
+home folder or an external disk. Hidden files and folders, `~/Library`, system
+folders, other users' folders and Rever's own data are refused before the user
+is asked.
+
 ## Reverse an API only when asked
 
 ```sh

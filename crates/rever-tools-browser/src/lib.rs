@@ -49,6 +49,7 @@ pub mod handoff;
 pub mod human_input;
 pub mod markdown;
 pub mod ui_crawl;
+pub mod upload;
 pub mod wait;
 
 /// Registers the tools in catalog order.
@@ -569,6 +570,10 @@ pub(crate) mod test_support {
         /// The user's answers to `request_user_approval`, in order; `TimedOut` once
         /// they run out. Each request is recorded as `approve:t<number>:<kind>:<detail>`.
         pub approvals: Mutex<VecDeque<Approval>>,
+        /// Runs once while the user reads the next approval: the page or a file
+        /// changing before the answer.
+        #[allow(clippy::type_complexity)]
+        pub on_approval: Mutex<Option<Box<dyn FnOnce(&FakeBrowser) + Send>>>,
     }
 
     /// A page with one button, which a snapshot hands the ref `r1`.
@@ -775,6 +780,10 @@ pub(crate) mod test_support {
         ) -> BoxFuture<'_, Result<Approval, String>> {
             Box::pin(async move {
                 self.record(format!("approve:t{number}:{kind:?}:{detail}"));
+                let hook = self.on_approval.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook(self);
+                }
                 let next = self.approvals.lock().unwrap().pop_front();
                 Ok(next.unwrap_or(Approval::TimedOut))
             })

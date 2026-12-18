@@ -50,7 +50,7 @@ fn human(ctx: &ToolContext) -> Arc<HumanInput> {
 /// elements of the current snapshot in `window.__reverSnapshot.refs`; the few
 /// things it has no action for (the overlay flash, the drag fallbacks) read them
 /// from there.
-fn ref_element(r: &str) -> String {
+pub(crate) fn ref_element(r: &str) -> String {
     format!(
         "(window.__reverSnapshot && window.__reverSnapshot.refs.get({}))",
         js_str(r)
@@ -61,7 +61,7 @@ fn selector_element(selector: &str) -> String {
     format!("document.querySelector({})", js_str(selector))
 }
 
-fn entry(ctx: &ToolContext, r: &str) -> Result<RefEntry, String> {
+pub(crate) fn entry(ctx: &ToolContext, r: &str) -> Result<RefEntry, String> {
     entry_of(&snapshotter(ctx), r)
 }
 
