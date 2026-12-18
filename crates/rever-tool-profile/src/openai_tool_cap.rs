@@ -170,20 +170,21 @@ mod tests {
     }
 
     #[test]
-    fn reverse_plus_33_browse_only_146_cuts_list_endpoints_and_registered_tail() {
+    fn reverse_plus_34_browse_only_146_cuts_list_endpoints_and_registered_tail() {
         let order = registration_order();
         assert_eq!(order.len(), 177);
         let browse_only: Vec<&str> = advertised_names(ToolProfile::Browse, [])
             .into_iter()
             .filter(|name| !is_advertised(name, ToolProfile::Reverse))
             .collect();
-        assert_eq!(browse_only.len(), 33);
+        assert_eq!(browse_only.len(), 34);
         let allowed: HashSet<&str> = advertised_names(ToolProfile::Reverse, [])
             .into_iter()
             .chain(browse_only)
             .collect();
-        // One more than the 146 below: run_steps, which the frozen TypeScript order lacks.
-        assert_eq!(allowed.len(), 147);
+        // Two more than the 146 below: run_steps and browser_insert_text, which the
+        // frozen TypeScript order lacks.
+        assert_eq!(allowed.len(), 148);
         let filtered: Vec<String> = order
             .into_iter()
             .filter(|name| allowed.contains(name.as_str()))

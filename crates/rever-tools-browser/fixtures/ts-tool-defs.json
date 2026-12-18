@@ -199,22 +199,31 @@
   },
   {
     "name": "browser_paste",
-    "description": "Put text on the clipboard and paste it into the element identified by ref. A page that reads clipboardData on a paste event sees nothing when the text is typed instead — the two are different events. Overwrites the real clipboard. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
+    "description": "Paste text into the field or editor identified by ref or selector. The page gets a paste event whose clipboardData holds the text, then beforeinput and input if it does not take the paste itself. Use it for pages that act on paste. The system clipboard is never read or written. Returns a fresh snapshot. DO NOT call browser_snapshot afterwards.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
       "properties": {
         "ref": {
-          "type": "string",
-          "description": "Ref of the field to paste into, e.g. \"r22\""
+          "description": "Ref of the field or editor from browser_snapshot, e.g. \"r22\". Give ref or selector",
+          "type": "string"
+        },
+        "selector": {
+          "description": "Selector of the field or editor instead of a ref: #id, css=, text=, role= or xpath=",
+          "type": "string"
         },
         "text": {
           "type": "string",
-          "description": "Text to place on the clipboard and paste"
+          "description": "Text to paste"
+        },
+        "tab": {
+          "description": "Tab the ref belongs to (browser_tabs index; default: the selected tab)",
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
         }
       },
       "required": [
-        "ref",
         "text"
       ]
     }
@@ -663,6 +672,37 @@
           "maximum": 30000
         }
       }
+    }
+  },
+  {
+    "name": "browser_insert_text",
+    "description": "Put the whole text into the field or editor identified by ref or selector in one step, the way an IME commit does. No key events and no clipboard. Use it for Korean and other composed text, for long text, and for rich editors (contenteditable) that break on key by key typing. The page gets beforeinput and input events. Use browser_type when the page must see each key. Returns a fresh snapshot. DO NOT call browser_snapshot afterwards.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "description": "Ref of the field or editor from browser_snapshot, e.g. \"r22\". Give ref or selector",
+          "type": "string"
+        },
+        "selector": {
+          "description": "Selector of the field or editor instead of a ref: #id, css=, text=, role= or xpath=",
+          "type": "string"
+        },
+        "text": {
+          "type": "string",
+          "description": "Text to put in, new lines included"
+        },
+        "tab": {
+          "description": "Tab the ref belongs to (browser_tabs index; default: the selected tab)",
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "text"
+      ]
     }
   }
 ]

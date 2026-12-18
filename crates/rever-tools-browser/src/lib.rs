@@ -46,6 +46,7 @@ pub mod explore_ledger;
 pub mod explore_share;
 pub mod gestures;
 pub mod human_input;
+pub mod insert_text;
 pub mod markdown;
 pub mod ui_crawl;
 pub mod wait;
@@ -55,6 +56,7 @@ pub fn register(registry: &mut ToolRegistry) {
     browser::register(registry);
     ui_crawl::register(registry);
     wait::register(registry);
+    insert_text::register(registry);
 }
 
 pub(crate) fn done(result: Result<String, String>) -> ToolResult {
@@ -808,12 +810,16 @@ mod tests {
     }
 
     #[test]
-    fn registers_26_tools_in_server_registration_order() {
+    fn registers_27_tools_in_server_registration_order() {
         let names: Vec<String> = registry().defs().into_iter().map(|def| def.name).collect();
         assert_eq!(names.first().map(String::as_str), Some("browser_navigate"));
         assert_eq!(names.get(24).map(String::as_str), Some("ui_crawl"));
-        assert_eq!(names.last().map(String::as_str), Some("browser_wait_for"));
-        assert_eq!(names.len(), 26);
+        assert_eq!(names.get(25).map(String::as_str), Some("browser_wait_for"));
+        assert_eq!(
+            names.last().map(String::as_str),
+            Some("browser_insert_text")
+        );
+        assert_eq!(names.len(), 27);
     }
 
     #[tokio::test]

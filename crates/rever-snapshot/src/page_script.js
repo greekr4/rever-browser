@@ -990,6 +990,115 @@ function (command, arg) {
     }
   }
 
+  // Put text into an editor at its caret, or at its end when the caret is elsewhere.
+  const insertIntoEditor = (host, text) => {
+    const doc = host.ownerDocument
+    const sel = doc.getSelection ? doc.getSelection() : null
+    let range = sel && sel.rangeCount ? sel.getRangeAt(0) : null
+    if (!range || !host.contains(range.commonAncestorContainer)) {
+      range = doc.createRange()
+      range.selectNodeContents(host)
+      range.collapse(false)
+    }
+    range.deleteContents()
+    const frag = doc.createDocumentFragment()
+    text.split(/\r\n|\r|\n/).forEach((line, i) => {
+      if (i) frag.appendChild(doc.createElement('br'))
+      if (line) frag.appendChild(doc.createTextNode(line))
+    })
+    const last = frag.lastChild
+    range.insertNode(frag)
+    if (last && sel) {
+      range.setStartAfter(last)
+      range.collapse(true)
+      sel.removeAllRanges()
+      sel.addRange(range)
+    }
+  }
+
+  // Commit text into the editable `el` names in one step, as an IME commit or a paste
+  // does: no key events, and the system clipboard is never read or written. With
+  // `guard` (an outside caller) a secret field is refused, judged again on the element
+  // that has the focus right before the commit. Answers '' when the text went in, or
+  // the kind of secret field that refused it. Never answers a field's value.
+  function insertText(el, a) {
+    const text = String(a.text == null ? '' : a.text)
+    const inside = (node) => {
+      for (let p = node; p; p = p.parentNode || p.host) if (p === el) return true
+      return false
+    }
+    if (a.guard && secretKind(el)) return { ok: secretKind(el) }
+    if (!inside(focusLeaf()) && el.focus) el.focus()
+    const leaf = focusLeaf()
+    if (!leaf) return { error: 'the element did not take the focus' }
+    const tag = leaf.tagName.toUpperCase()
+    if (tag === 'IFRAME' || tag === 'FRAME') {
+      return { error: 'the focus is in a frame of another origin. Use a ref from a snapshot of that frame.' }
+    }
+    // The page may move the focus while it is given: the commit goes to the focus.
+    if (a.guard && secretKind(leaf)) return { ok: secretKind(leaf) }
+    if (!inside(leaf)) return { error: 'the focus moved to another element. Call browser_snapshot and try again.' }
+    const field = tag === 'TEXTAREA' || (tag === 'INPUT' && TEXT_INPUTS.has(inputType(leaf)))
+    if (!field && !leaf.isContentEditable) {
+      return { error: 'the element is a <' + tag.toLowerCase() + '>, not a text field or editor' }
+    }
+    if (field && (leaf.readOnly || leaf.disabled)) return { error: 'the field is read only' }
+    const view = viewOf(leaf)
+    // True when a handler of the page called preventDefault: the page took the text.
+    const fire = (Kind, type, init) => {
+      let ev = null
+      try { if (typeof Kind === 'function') ev = new Kind(type, init) } catch (e) { ev = null }
+      if (!ev) {
+        ev = new view.Event(type, init)
+        for (const key of Object.keys(init)) {
+          if (!(key in ev)) Object.defineProperty(ev, key, { value: init[key] })
+        }
+      }
+      leaf.dispatchEvent(ev)
+      return ev.defaultPrevented === true
+    }
+    let data = null
+    if (a.paste) {
+      try {
+        data = new view.DataTransfer()
+        data.setData('text/plain', text)
+      } catch (e) { data = null }
+      if (!data) {
+        data = {
+          types: ['text/plain'], files: [], items: [],
+          getData: (type) => /^text(\/plain)?$/i.test(String(type)) ? text : ''
+        }
+      }
+      const paste = { bubbles: true, cancelable: true, composed: true, clipboardData: data }
+      if (fire(view.ClipboardEvent, 'paste', paste)) return { ok: '' }
+    }
+    const kind = a.paste ? 'insertFromPaste' : 'insertText'
+    const init = { bubbles: true, cancelable: true, composed: true, inputType: kind, data: text, dataTransfer: data }
+    if (fire(view.InputEvent, 'beforeinput', init)) return { ok: '' }
+    if (field) {
+      let start = null
+      let end = null
+      try {
+        start = leaf.selectionStart
+        end = leaf.selectionEnd
+      } catch (e) { /* a type with no caret, such as number */ }
+      if (typeof start === 'number' && typeof end === 'number' && typeof leaf.setRangeText === 'function') {
+        leaf.setRangeText(text, start, end, 'end')
+      } else {
+        // Through the prototype's setter, as setValue does, so React sees it.
+        const proto = view[tag === 'INPUT' ? 'HTMLInputElement' : 'HTMLTextAreaElement']
+        const desc = proto && Object.getOwnPropertyDescriptor(proto.prototype, 'value')
+        const next = String(leaf.value == null ? '' : leaf.value) + text
+        if (desc && desc.set) desc.set.call(leaf, next)
+        else leaf.value = next
+      }
+    } else {
+      insertIntoEditor(leaf, text)
+    }
+    fire(view.InputEvent, 'input', { bubbles: true, composed: true, inputType: kind, data: text, dataTransfer: data })
+    return { ok: '' }
+  }
+
   function act(a) {
     // Where the document of an other-origin frame starts in this document's viewport:
     // what a point measured inside that frame has to be moved by.
@@ -1123,6 +1232,8 @@ function (command, arg) {
         el.dispatchEvent(new view.Event('change', { bubbles: true }))
         return { ok: picked }
       }
+      case 'insertText':
+        return insertText(el, a.value || {})
       case 'secret':
         return { ok: secretKind(el) }
       case 'scrollState':

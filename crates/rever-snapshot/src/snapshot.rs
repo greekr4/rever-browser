@@ -1257,6 +1257,38 @@ async fn secret_of_focus(
     Err("the focus is in frames nested too deep to check".to_owned())
 }
 
+/// What to commit with [`insert_text_selector`] or [`Snapshotter::insert_text_ref`].
+#[derive(Clone, Copy, Debug)]
+pub struct Insert<'a> {
+    pub text: &'a str,
+    /// Send a paste event that carries the text first, as a paste from the clipboard
+    /// would. The system clipboard is never read or written.
+    pub paste: bool,
+    /// Refuse a secret field (an outside caller).
+    pub guard: bool,
+}
+
+impl Insert<'_> {
+    fn arg(&self) -> Value {
+        json!({ "text": self.text, "paste": self.paste, "guard": self.guard })
+    }
+}
+
+/// Commit text into the one editable a selector names in one step, as an IME commit
+/// does: no key events. `Some` is the secret field that refused it, judged on the
+/// element that has the focus right before the commit.
+pub async fn insert_text_selector(
+    browser: &dyn Browser,
+    selector: &str,
+    insert: Insert<'_>,
+) -> Result<Option<SecretField>, String> {
+    selector::check(selector)?;
+    let target = json!({ "selector": selector });
+    let reply =
+        selector::within_time(run_action(browser, &[], target, "insertText", insert.arg())).await?;
+    SecretField::from_reply(&reply)
+}
+
 /// Page-space centre of the one element a selector names, after scrolling it
 /// into view. This lets selector-based tools reuse the exact same input path as
 /// ref-based ones WITHOUT needing a prior browser_snapshot: the fix for pages
@@ -1586,6 +1618,18 @@ impl Snapshotter {
         r: &str,
     ) -> Result<Option<SecretField>, String> {
         SecretField::from_reply(&self.act_on_ref(browser, r, RefAction::Secret).await?)
+    }
+
+    /// [`insert_text_selector`] for a ref.
+    pub async fn insert_text_ref(
+        &self,
+        browser: &dyn Browser,
+        r: &str,
+        insert: Insert<'_>,
+    ) -> Result<Option<SecretField>, String> {
+        let (chain, target) = self.target(r)?;
+        let reply = run_action(browser, &chain, target, "insertText", insert.arg()).await?;
+        SecretField::from_reply(&reply)
     }
 
     /// Give a ref keyboard focus without clicking it.
@@ -3067,6 +3111,37 @@ mod tests {
         assert!(call.contains(&serde_json::to_string(hostile).unwrap()));
     }
 
+    #[test]
+    fn insert_text_sends_the_text_as_a_json_literal_and_reads_the_refusal() {
+        let text = "안녕 👋\n\"); alert(1); (\"";
+        let browser =
+            FakeBrowser::default().with_actions([json!({ "ok": "" }), json!({ "ok": "password" })]);
+        let insert = Insert {
+            text,
+            paste: true,
+            guard: true,
+        };
+        assert_eq!(
+            block_on(insert_text_selector(&browser, "#q", insert)),
+            Ok(None)
+        );
+        assert_eq!(
+            block_on(insert_text_selector(&browser, "#pw", insert)),
+            Ok(Some(SecretField::Password))
+        );
+        let call = &browser.calls()[0];
+        let argument = call
+            .strip_prefix("(\"act\", ")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap();
+        let parsed: Value = serde_json::from_str(argument).unwrap();
+        assert_eq!(parsed["action"], "insertText");
+        assert_eq!(
+            parsed["value"],
+            json!({ "text": text, "paste": true, "guard": true })
+        );
+    }
+
     // --- pure helpers ---
 
     #[test]
@@ -3834,5 +3909,60 @@ mod tests {
                 "the page is too big to search (over 20,000 elements). Use a ref from browser_snapshot."
             );
         }
+    }
+
+    #[test]
+    fn page_script_commits_text_in_one_step_and_refuses_secret_fields() {
+        let Some(run) = run_harness() else { return };
+        let insert = &run["insert"];
+        let said =
+            |key: &str| -> Value { serde_json::from_str(insert[key].as_str().unwrap()).unwrap() };
+        let done = json!({ "ok": "" });
+        // Korean and an emoji go in whole: one beforeinput and one input, no keys.
+        assert_eq!(said("korean"), done);
+        assert_eq!(insert["koreanValue"], "안녕하세요 👋");
+        assert_eq!(insert["koreanEvents"], json!(["beforeinput", "input"]));
+        // New lines stay new lines, at the caret.
+        assert_eq!(said("lines"), done);
+        assert_eq!(insert["linesValue"], "Hi one\ntwo\nthree");
+        assert_eq!(said("editor"), done);
+        assert_eq!(insert["editorText"], "Start 한글next");
+        assert_eq!(insert["editorBreaks"], 1);
+        // A rich editor that takes beforeinput itself gets the whole text once.
+        assert_eq!(said("rich"), done);
+        assert_eq!(insert["richTook"], "insertText:줄 하나");
+        assert_eq!(insert["richKids"], 0);
+        // Secret fields are refused by ref, by selector, and when the page moves the
+        // focus to one; the answer is the kind, never the value.
+        for (key, kind) in [
+            ("passwordByRef", "password"),
+            ("passwordBySelector", "password"),
+            ("passwordByRole", "password"),
+            ("otp", "otp"),
+            ("card", "card"),
+            ("movedToPassword", "password"),
+        ] {
+            assert_eq!(said(key), json!({ "ok": kind }), "{key}");
+        }
+        assert_eq!(insert["passwordAfterRefusals"], "hunter2");
+        assert_eq!(insert["moverValue"], "");
+        // The app's own agent may fill a password field.
+        assert_eq!(said("passwordForTheApp"), done);
+        assert_eq!(insert["passwordValueForTheApp"], "hunter2!");
+        // A paste event carries the text; a page that takes it keeps the field as is.
+        assert_eq!(said("pasteTaken"), done);
+        assert_eq!(insert["pasteGot"], "붙여넣기 ✂️");
+        assert_eq!(insert["pasteValue"], "");
+        assert_eq!(said("pasteDefault"), done);
+        assert_eq!(insert["pasteDefaultValue"], "abc");
+        assert_eq!(
+            insert["pasteDefaultEvents"],
+            json!(["paste", "beforeinput", "input"])
+        );
+        assert_eq!(
+            said("notEditable")["error"],
+            "the element is a <button>, not a text field or editor"
+        );
+        assert_eq!(insert["clipboardTouched"], false);
     }
 }

@@ -738,33 +738,12 @@ tool!(
 
 tool!(
     BrowserPaste,
-    ToolDef::new(
+    crate::insert_text::def(
         "browser_paste",
-        "Put text on the clipboard and paste it into the element identified by ref. A page that reads clipboardData on a paste event sees nothing when the text is typed instead — the two are different events. Overwrites the real clipboard. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
-        schema(
-            json!({
-                "ref": req("string", "Ref of the field to paste into, e.g. \"r22\""),
-                "text": req("string", "Text to place on the clipboard and paste"),
-            }),
-            &["ref", "text"]
-        )
+        "Paste text into the field or editor identified by ref or selector. The page gets a paste event whose clipboardData holds the text, then beforeinput and input if it does not take the paste itself. Use it for pages that act on paste. The system clipboard is never read or written. Returns a fresh snapshot. DO NOT call browser_snapshot afterwards.",
+        "Text to paste",
     ),
-    |ctx, args| {
-        let (r, text) = (args.str("ref"), args.str("text"));
-        ctx.browser.write_clipboard(text).await?;
-        snapshotter(ctx).focus_ref(ctx.browser.as_ref(), r).await?;
-        // The paste itself is a key with the platform's accelerator held.
-        let accelerator = if cfg!(target_os = "macos") {
-            "Meta"
-        } else {
-            "Control"
-        };
-        ctx.state::<HumanInput>()
-            .press_key(&ctx.browser, "v", &[accelerator], None)
-            .await?;
-        let pasted = format!("pasted {} char(s) into {r}", utf16_len(text));
-        Ok(snapshot_after(ctx, &pasted).await)
-    }
+    |ctx, args| { crate::insert_text::commit(ctx, args, true, "pasted").await }
 );
 
 tool!(
@@ -2986,12 +2965,7 @@ mod tests {
         snapshot(&browser, &ctx).await;
         for (tool, args, what) in [
             (
-                &BrowserPaste as &dyn rever_tools_api::tool::Tool,
-                json!({ "ref": "r1", "text": "x" }),
-                "writing the clipboard",
-            ),
-            (
-                &BrowserHandleDialog,
+                &BrowserHandleDialog as &dyn rever_tools_api::tool::Tool,
                 json!({ "accept": false, "promptText": "x" }),
                 "answering native dialogs",
             ),

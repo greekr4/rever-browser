@@ -1,0 +1,215 @@
+//! browser_insert_text, and the commit browser_paste shares with it: the whole text
+//! goes into a field or editor in one step, the way an IME commit does. No key
+//! events, and the system clipboard is never read or written.
+
+use rever_snapshot::snapshot::{Insert, insert_text_selector};
+use rever_tools_api::caller::is_external;
+use rever_tools_api::tool::{ToolContext, ToolDef, ToolRegistry};
+use serde_json::json;
+
+use crate::browser::snapshot_after_in;
+use crate::explore_share::ExploreShare;
+use crate::gestures::snapshotter_for;
+use crate::{Args, schema, tab_schema, tab_target};
+
+pub fn register(registry: &mut ToolRegistry) {
+    registry.register(BrowserInsertText);
+}
+
+const SCAN_TABS_ONLY: &str =
+    "Skipped: a scan is running. Text goes only into the scan's own tabs now.";
+
+/// The arguments browser_insert_text and browser_paste share.
+pub(crate) fn def(name: &str, description: &str, text: &str) -> ToolDef {
+    ToolDef::new(
+        name,
+        description,
+        schema(
+            json!({
+                "ref": {
+                    "description": "Ref of the field or editor from browser_snapshot, e.g. \"r22\". Give ref or selector",
+                    "type": "string",
+                },
+                "selector": {
+                    "description": "Selector of the field or editor instead of a ref: #id, css=, text=, role= or xpath=",
+                    "type": "string",
+                },
+                "text": { "type": "string", "description": text },
+                "tab": tab_schema("Tab the ref belongs to (browser_tabs index; default: the selected tab)"),
+            }),
+            &["text"],
+        ),
+    )
+}
+
+/// Commit `args.text` into the ref or selector `args` names, then take a snapshot.
+/// `verb` starts the line the snapshot is headed with.
+pub(crate) async fn commit(
+    ctx: &ToolContext,
+    args: &Args,
+    paste: bool,
+    verb: &str,
+) -> Result<String, String> {
+    let text = args.str("text");
+    let tab = tab_target(ctx, args)?;
+    // While a scan explores, text goes into its worker tabs only, as a typed text does.
+    let share = ctx.state::<ExploreShare>();
+    if share.active() && !tab.as_ref().is_some_and(|tab| share.is_worker(tab.index)) {
+        return Ok(SCAN_TABS_ONLY.to_owned());
+    }
+    let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
+    let insert = Insert {
+        text,
+        paste,
+        guard: is_external(),
+    };
+    let (refused, into) = match (args.opt_str("ref"), args.opt_str("selector")) {
+        (Some(r), None) => {
+            let snapshotter = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.index));
+            let refused = snapshotter
+                .insert_text_ref(browser.as_ref(), r, insert)
+                .await?;
+            (refused, r.to_owned())
+        }
+        (None, Some(selector)) => {
+            let refused = insert_text_selector(browser.as_ref(), selector, insert).await?;
+            (refused, format!("selector {selector}"))
+        }
+        (Some(_), Some(_)) => return Err("Give ref or selector, not both.".into()),
+        (None, None) => return Err("Give ref or selector.".into()),
+    };
+    if let Some(field) = refused {
+        return Err(field.refusal().into());
+    }
+    let done = format!("{verb} {} char(s) into {into}", text.chars().count());
+    Ok(snapshot_after_in(ctx, tab.as_ref(), &done).await)
+}
+
+tool!(
+    BrowserInsertText,
+    def(
+        "browser_insert_text",
+        "Put the whole text into the field or editor identified by ref or selector in one step, the way an IME commit does. No key events and no clipboard. Use it for Korean and other composed text, for long text, and for rich editors (contenteditable) that break on key by key typing. The page gets beforeinput and input events. Use browser_type when the page must see each key. Returns a fresh snapshot. DO NOT call browser_snapshot afterwards.",
+        "Text to put in, new lines included",
+    ),
+    |ctx, args| { commit(ctx, args, false, "inserted").await }
+);
+
+#[cfg(test)]
+mod tests {
+    use rever_tools_api::caller::as_external;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::browser::{BrowserPaste, BrowserSnapshot};
+    use crate::test_support::{FakeBrowser, call, context};
+
+    async fn ready(
+        actions: impl IntoIterator<Item = Value>,
+    ) -> (std::sync::Arc<FakeBrowser>, ToolContext) {
+        let (browser, ctx) = context(FakeBrowser::new());
+        call(&BrowserSnapshot, &ctx, json!({})).await.unwrap();
+        browser.calls.lock().unwrap().clear();
+        *browser.actions.lock().unwrap() = actions.into_iter().collect();
+        (browser, ctx)
+    }
+
+    /// The `act` calls that reached the page, each as its JSON argument.
+    fn acts(browser: &FakeBrowser) -> Vec<Value> {
+        browser
+            .calls()
+            .iter()
+            .filter_map(|call| call.strip_prefix("script:(\"act\", "))
+            .map(|rest| serde_json::from_str(rest.strip_suffix(')').unwrap()).unwrap())
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn korean_and_an_emoji_go_in_with_one_page_call_and_no_keys() {
+        let (browser, ctx) = ready([json!({ "ok": "" })]).await;
+        let text = "안녕하세요 👋\n둘째 줄";
+        let args = json!({ "ref": "r1", "text": text });
+        let out = call(&BrowserInsertText, &ctx, args).await.unwrap();
+        assert!(out.starts_with("inserted 12 char(s) into r1"), "{out}");
+        let acts = acts(&browser);
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0]["action"], "insertText");
+        assert_eq!(
+            acts[0]["value"],
+            json!({ "text": text, "paste": false, "guard": false })
+        );
+        assert!(browser.inputs().is_empty(), "{:?}", browser.inputs());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outside_callers_are_refused_a_secret_field_by_ref_and_by_selector() {
+        for (target, kind, refusal) in [
+            (json!({ "ref": "r1" }), "password", "password field"),
+            (json!({ "selector": "#pw" }), "password", "password field"),
+            (json!({ "selector": "#code" }), "otp", "one-time code field"),
+            (json!({ "ref": "r1" }), "card", "payment card field"),
+        ] {
+            let (browser, ctx) = ready([json!({ "ok": kind })]).await;
+            let mut args = target.clone();
+            args["text"] = json!("hunter2");
+            let out = as_external(call(&BrowserInsertText, &ctx, args.clone())).await;
+            let error = out.unwrap_err();
+            assert!(error.contains(refusal), "{target} {error}");
+            // The page was told to guard, and nothing but the refusal came back.
+            assert_eq!(acts(&browser)[0]["value"]["guard"], true);
+            assert!(!error.contains("hunter2"));
+            assert!(browser.inputs().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outside_selectors_keep_the_selector_rules() {
+        let (browser, ctx) = ready([]).await;
+        let args = json!({ "selector": "input[value^=a]", "text": "x" });
+        let out = as_external(call(&BrowserInsertText, &ctx, args)).await;
+        assert!(out.unwrap_err().starts_with("Refused: a css selector"));
+        assert!(acts(&browser).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ref_and_selector_are_one_or_the_other() {
+        let (browser, ctx) = ready([]).await;
+        let both = json!({ "ref": "r1", "selector": "#q", "text": "x" });
+        assert_eq!(
+            call(&BrowserInsertText, &ctx, both).await,
+            Err("Give ref or selector, not both.".to_owned())
+        );
+        let neither = json!({ "text": "x" });
+        assert_eq!(
+            call(&BrowserInsertText, &ctx, neither).await,
+            Err("Give ref or selector.".to_owned())
+        );
+        assert!(acts(&browser).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paste_never_touches_the_clipboard() {
+        // The fake has no clipboard: writing it would fail the call.
+        let (browser, ctx) = ready([json!({ "ok": "" })]).await;
+        let args = json!({ "selector": "#q", "text": "붙여넣기 ✂️" });
+        let out = as_external(call(&BrowserPaste, &ctx, args)).await.unwrap();
+        assert!(
+            out.starts_with("pasted 7 char(s) into selector #q"),
+            "{out}"
+        );
+        assert_eq!(
+            acts(&browser)[0]["value"],
+            json!({ "text": "붙여넣기 ✂️", "paste": true, "guard": true })
+        );
+        assert!(!out.to_lowercase().contains("clipboard"));
+        assert!(browser.inputs().is_empty(), "{:?}", browser.inputs());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paste_refuses_a_secret_field_for_outside_callers() {
+        let (_, ctx) = ready([json!({ "ok": "password" })]).await;
+        let args = json!({ "ref": "r1", "text": "x" });
+        let out = as_external(call(&BrowserPaste, &ctx, args)).await;
+        assert!(out.unwrap_err().contains("password field"));
+    }
+}

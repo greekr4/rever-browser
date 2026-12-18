@@ -86,7 +86,16 @@ class El {
   }
   focus() { this.ownerDocument.activeElement = this }
   scrollIntoView() { this.scrolled = true }
-  dispatchEvent(event) { this.events.push(event.type) }
+  dispatchEvent(event) {
+    this.events.push(event.type)
+    const handler = this.on && this.on[event.type]
+    if (handler) handler(event)
+  }
+  setRangeText(text, start, end) {
+    const value = String(this.value || '')
+    this.value = value.slice(0, start) + text + value.slice(end)
+    this.selectionStart = this.selectionEnd = start + text.length
+  }
 }
 
 const el = (tag, spec, ...kids) => new El(tag, spec, kids)
@@ -137,6 +146,26 @@ function makeDocument(title, url, view, root) {
       return doc.getElementById(selector.slice(1))
     },
     querySelectorAll(selector) { return queryAll(doc, selector) },
+    // Enough of a Range to put nodes at the end of an editor.
+    createRange() {
+      return {
+        host: null,
+        selectNodeContents(node) { this.host = node },
+        collapse() {},
+        deleteContents() {},
+        insertNode(frag) { for (const kid of frag.childNodes) this.host.append(kid) },
+        setStartAfter() {}
+      }
+    },
+    createDocumentFragment() {
+      return {
+        childNodes: [],
+        appendChild(node) { this.childNodes.push(node); return node },
+        get lastChild() { return this.childNodes[this.childNodes.length - 1] }
+      }
+    },
+    createElement(tag) { return new El(tag, {}, []) },
+    createTextNode(data) { return new TextNode(data) },
     // XPath of the form //tag only.
     evaluate(expr) {
       const m = /^\/\/([a-z][a-z0-9-]*)$/i.exec(expr)
@@ -168,7 +197,12 @@ function computedStyle(node) {
 }
 
 class Event {
-  constructor(type) { this.type = type }
+  constructor(type, init) {
+    this.type = type
+    this.cancelable = !!(init && init.cancelable)
+    this.defaultPrevented = false
+  }
+  preventDefault() { if (this.cancelable) this.defaultPrevented = true }
 }
 
 function makeView(extra) {
@@ -559,5 +593,79 @@ out.guard.hugeText = pick('text=needle')
 out.guard.hugeRole = pick('role=button')
 globalThis.document = grammarDoc
 globalThis.document = doc
+
+// ---- insert text in one step --------------------------------------------------
+
+{
+  // Any touch of the clipboard is recorded.
+  let clipboardTouched = false
+  const touch = () => { clipboardTouched = true }
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { clipboard: { readText: touch, writeText: touch, read: touch, write: touch } },
+    configurable: true
+  })
+  const caret = (value) => ({ value, selectionStart: value.length, selectionEnd: value.length })
+  const field = el('input', { attrs: { 'aria-label': 'Name' }, rect: [0, 0, 200, 20], props: Object.assign({ type: 'text' }, caret('')) })
+  const area = el('textarea', { attrs: { 'aria-label': 'Note' }, rect: [0, 30, 200, 60], props: caret('Hi ') })
+  const editor = el('div', { attrs: { contenteditable: 'true' }, rect: [0, 100, 200, 60], props: { isContentEditable: true } }, 'Start ')
+  const rich = el('div', { attrs: { contenteditable: 'true' }, rect: [0, 170, 200, 60], props: { isContentEditable: true } })
+  rich.on = { beforeinput: (e) => { rich.took = e.inputType + ':' + e.data; e.preventDefault() } }
+  const pw = el('input', {
+    attrs: { id: 'pw', type: 'password', 'aria-label': 'Password' }, rect: [0, 240, 200, 20],
+    props: Object.assign({ type: 'password' }, caret('hunter2'))
+  })
+  const otpBox = el('input', { attrs: { autocomplete: 'one-time-code' }, rect: [0, 270, 200, 20], props: Object.assign({ type: 'text' }, caret('')) })
+  const cardBox = el('input', { attrs: { autocomplete: 'cc-number' }, rect: [0, 300, 200, 20], props: Object.assign({ type: 'text' }, caret('')) })
+  // A page that moves the focus to its password field when this one is focused.
+  const mover = el('input', { attrs: { 'aria-label': 'User' }, rect: [0, 330, 200, 20], props: Object.assign({ type: 'text' }, caret('')) })
+  mover.focus = () => { insertDoc.activeElement = pw }
+  const pasteBox = el('input', { attrs: { 'aria-label': 'Paste here' }, rect: [0, 360, 200, 20], props: Object.assign({ type: 'text' }, caret('')) })
+  pasteBox.on = { paste: (e) => { pasteBox.got = e.clipboardData.getData('text/plain'); e.preventDefault() } }
+  const plainPaste = el('input', { attrs: { 'aria-label': 'Plain' }, rect: [0, 390, 200, 20], props: Object.assign({ type: 'text' }, caret('a')) })
+  const button = el('button', { rect: [0, 420, 100, 20] }, 'Go')
+  const insertDoc = makeDocument('Insert', 'https://shop.test/insert', win,
+    el('html', { rect: [0, 0, 1000, 800] }, el('body', { rect: [0, 0, 1000, 800] },
+      field, area, editor, rich, pw, otpBox, cardBox, mover, pasteBox, plainPaste, button)))
+  globalThis.document = insertDoc
+  script('capture', limits)
+  script('setRefs', {
+    r40: id(field), r41: id(area), r42: id(editor), r43: id(rich), r44: id(pw), r45: id(otpBox),
+    r46: id(cardBox), r47: id(mover), r48: id(pasteBox), r49: id(plainPaste), r50: id(button)
+  })
+  const put = (target, text, more) => act(target, 'insertText', Object.assign({ text }, more))
+  const guard = { guard: true }
+  out.insert = {
+    korean: put({ ref: 'r40' }, '안녕하세요 👋', guard),
+    koreanValue: field.value,
+    koreanEvents: field.events,
+    lines: put({ ref: 'r41' }, 'one\ntwo\nthree', guard),
+    linesValue: area.value,
+    editor: put({ ref: 'r42' }, '한글\nnext', guard),
+    editorText: editor.textContent,
+    editorBreaks: editor.children.filter((n) => n.tagName === 'BR').length,
+    rich: put({ selector: 'r43' }, '줄 하나', guard),
+    richTook: rich.took,
+    richKids: rich.childNodes.length,
+    passwordByRef: put({ ref: 'r44' }, 'x', guard),
+    passwordBySelector: put({ selector: '#pw' }, 'x', guard),
+    passwordByRole: put({ selector: 'role=textbox[name="Password"]' }, 'x', guard),
+    otp: put({ ref: 'r45' }, '1', guard),
+    card: put({ ref: 'r46' }, '4', guard),
+    movedToPassword: put({ ref: 'r47' }, 'x', guard),
+    passwordAfterRefusals: pw.value,
+    moverValue: mover.value,
+    passwordForTheApp: put({ ref: 'r44' }, '!', {}),
+    passwordValueForTheApp: pw.value,
+    pasteTaken: put({ ref: 'r48' }, '붙여넣기 ✂️', { paste: true, guard: true }),
+    pasteGot: pasteBox.got,
+    pasteValue: pasteBox.value,
+    pasteDefault: put({ ref: 'r49' }, 'bc', { paste: true, guard: true }),
+    pasteDefaultValue: plainPaste.value,
+    pasteDefaultEvents: plainPaste.events,
+    notEditable: put({ ref: 'r50' }, 'x', guard)
+  }
+  out.insert.clipboardTouched = clipboardTouched
+  globalThis.document = doc
+}
 
 process.stdout.write(JSON.stringify(out))

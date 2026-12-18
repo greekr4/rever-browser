@@ -99,7 +99,8 @@ pub const READ_TOOLS: &[&str] = &[
 
 /// Tools that drive the page the way a person would: go to a page, click, type,
 /// scroll, switch tabs. Typing into a password field is refused for external
-/// callers inside browser_type, browser_type_selector and browser_press_key.
+/// callers inside browser_type, browser_type_selector and browser_press_key, and
+/// inside browser_insert_text and browser_paste.
 pub const DRIVE_TOOLS: &[&str] = &[
     "browser_click",
     "browser_click_modified",
@@ -110,7 +111,9 @@ pub const DRIVE_TOOLS: &[&str] = &[
     "browser_history",
     "browser_hover",
     "browser_hover_selector",
+    "browser_insert_text",
     "browser_navigate",
+    "browser_paste",
     "browser_press_key",
     "browser_scroll",
     "browser_scroll_element",
@@ -153,11 +156,10 @@ pub const WRITE_TOOLS: &[&str] = &[
     "crypto_trace_start",
     "crypto_trace_stop",
     "exec_trace",
-    // Browser. browser_paste overwrites the system clipboard, browser_file_upload
-    // sends local files and ui_crawl clicks every control it finds.
+    // Browser. browser_file_upload sends local files and ui_crawl clicks every
+    // control it finds.
     "browser_evaluate",
     "browser_file_upload",
-    "browser_paste",
     "ui_crawl",
     // Page state.
     "cookie_delete",
@@ -298,6 +300,20 @@ mod tests {
             "vision_judge",
         ] {
             assert!(DRIVE_TOOLS.contains(&name), "{name}");
+            assert!(external_may_call(name), "{name}");
+        }
+    }
+
+    /// Both commit text the way a person's IME or paste would: no script of the
+    /// caller's choosing, and the system clipboard is never read or written (the
+    /// paste event carries the text). A password, one-time code or card field is
+    /// refused inside the tools, judged on the element that has the focus right
+    /// before the commit (rever-snapshot's page script, `insertText`).
+    #[test]
+    fn insert_text_and_paste_drive_the_page() {
+        for name in ["browser_insert_text", "browser_paste"] {
+            assert!(DRIVE_TOOLS.contains(&name), "{name}");
+            assert!(!WRITE_TOOLS.contains(&name), "{name}");
             assert!(external_may_call(name), "{name}");
         }
     }

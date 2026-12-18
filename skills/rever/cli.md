@@ -109,6 +109,17 @@ Xpath may not test it.
 Escapes such as `.md\:flex` work. Costly xpath is refused: keep paths out of
 `[ ]` and use at most 4 `//`.
 
+### Typing text
+
+`browser_type` presses one key at a time. Use it when the page must see each
+key, such as a search box that suggests as you type. `browser_insert_text` puts
+the whole text in at once, the way a Korean input method does. Use it for Korean,
+for long text and for rich editors that break on key by key typing. New lines
+stay new lines. `browser_paste` sends the page a paste event that carries the
+text. Use it when the page acts on paste. Neither of the last two uses the
+clipboard. Both take `--ref` or `--selector`. All three refuse password,
+one-time code and card fields.
+
 ## Reverse an API only when asked
 
 ```sh
