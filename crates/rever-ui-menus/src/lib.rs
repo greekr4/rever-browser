@@ -7,5 +7,6 @@ pub mod app_menu;
 pub mod bot_check_button;
 pub mod chip_select;
 pub mod copy_toast;
+pub mod handoff_pill;
 pub mod page_event_toast;
 pub mod ui;
