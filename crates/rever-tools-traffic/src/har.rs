@@ -230,7 +230,8 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     if rever_tools_api::caller::is_external() {
         for entry in &mut har_entries {
             rever_core::secret_scan::mask_credential_headers(entry);
-            // request.url, queryString pairs, Referer and Location values.
+            // request.url, queryString pairs, Referer and Location values, and
+            // `postData.text` and `content.text` by the body rule of get_request.
             rever_core::secret_scan::mask_urls_in(entry);
         }
     }
@@ -1235,6 +1236,50 @@ mod tests {
         assert!(
             pairs.contains(&json!({ "name": "page", "value": "2" })),
             "{pairs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn masks_login_and_token_bodies_for_external_callers_only() {
+        let ctx = ToolContext::for_tests();
+        let mut login = request("1", "https://a.test/login", "POST", "XHR");
+        login.request_headers = Some(
+            [("content-type", "application/x-www-form-urlencoded")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        );
+        login.request_post_data = Some("user=kim&password=s3cr3t-pass\n".to_owned());
+        login.mime_type = Some("application/json".to_owned());
+        login.response_body = Some(r#"{"access_token":"s3cr3t-token","user":"kim"}"#.to_owned());
+        put(&ctx, login, 0);
+        let mut page = request("2", "https://a.test/tokens.html", "GET", "Document");
+        page.mime_type = Some("text/html".to_owned());
+        page.response_body = Some(
+            "<meta name='csrf-token' content='s3cr3t-csrf'><a href='/welcome?token=s3cr3t-link&amp;page=1'>Go</a>"
+                .to_owned(),
+        );
+        put(&ctx, page, 1);
+        let inside = call(&HarExport, &ctx, json!({})).await.unwrap();
+        for secret in ["s3cr3t-pass", "s3cr3t-token", "s3cr3t-csrf", "s3cr3t-link"] {
+            assert!(inside.contains(secret), "{inside}");
+        }
+        let outside = rever_tools_api::caller::as_external(call(&HarExport, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t"), "{outside}");
+        let har: Value = serde_json::from_str(&outside).unwrap();
+        let login = entries(&har)
+            .iter()
+            .find(|entry| entry["request"]["url"] == "https://a.test/login")
+            .unwrap();
+        assert_eq!(
+            login["request"]["postData"]["text"],
+            "user=kim&password=****\n"
+        );
+        assert_eq!(
+            login["response"]["content"]["text"],
+            r#"{"access_token":"****","user":"kim"}"#
         );
     }
 
