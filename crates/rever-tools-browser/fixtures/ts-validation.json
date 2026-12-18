@@ -97,6 +97,30 @@
     "text": "Input validation error: Invalid arguments for tool browser_wait_for: [\n  {\n    \"expected\": \"int\",\n    \"format\": \"safeint\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"timeoutMs\"\n    ],\n    \"message\": \"Invalid input: expected int, received number\"\n  }\n]"
   },
   {
+    "name": "browser_navigate",
+    "args": {
+      "url": "x",
+      "tab": 1.5
+    },
+    "text": "Input validation error: Invalid arguments for tool browser_navigate: [\n  {\n    \"expected\": \"int\",\n    \"format\": \"safeint\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"tab\"\n    ],\n    \"message\": \"Invalid input: expected int, received number\"\n  }\n]"
+  },
+  {
+    "name": "browser_navigate",
+    "args": {
+      "url": "x",
+      "tab": 1e+300
+    },
+    "text": "Input validation error: Invalid arguments for tool browser_navigate: [\n  {\n    \"code\": \"too_big\",\n    \"maximum\": 9007199254740991,\n    \"note\": \"Integers must be within the safe integer range.\",\n    \"origin\": \"int\",\n    \"inclusive\": true,\n    \"path\": [\n      \"tab\"\n    ],\n    \"message\": \"Too big: expected int to be <=9007199254740991\"\n  }\n]"
+  },
+  {
+    "name": "browser_navigate",
+    "args": {
+      "url": "x",
+      "tab": -1e+300
+    },
+    "text": "Input validation error: Invalid arguments for tool browser_navigate: [\n  {\n    \"code\": \"too_small\",\n    \"minimum\": -9007199254740991,\n    \"note\": \"Integers must be within the safe integer range.\",\n    \"origin\": \"int\",\n    \"inclusive\": true,\n    \"path\": [\n      \"tab\"\n    ],\n    \"message\": \"Too small: expected int to be >=-9007199254740991\"\n  }\n]"
+  },
+  {
     "name": "browser_press_key",
     "args": {
       "key": "a",
@@ -106,6 +130,13 @@
       "repeat": "2"
     },
     "text": "Input validation error: Invalid arguments for tool browser_press_key: [\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"Alt\",\n      \"Control\",\n      \"Meta\",\n      \"Shift\"\n    ],\n    \"path\": [\n      \"modifiers\",\n      0\n    ],\n    \"message\": \"Invalid option: expected one of \\\"Alt\\\"|\\\"Control\\\"|\\\"Meta\\\"|\\\"Shift\\\"\"\n  },\n  {\n    \"expected\": \"number\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"repeat\"\n    ],\n    \"message\": \"Invalid input: expected number, received string\"\n  }\n]"
+  },
+  {
+    "name": "browser_tabs",
+    "args": {
+      "action": "shut"
+    },
+    "text": "Input validation error: Invalid arguments for tool browser_tabs: [\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"list\",\n      \"select\",\n      \"open\",\n      \"close\",\n      \"finish\"\n    ],\n    \"path\": [\n      \"action\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"list\\\"|\\\"select\\\"|\\\"open\\\"|\\\"close\\\"|\\\"finish\\\"\"\n  }\n]"
   },
   {
     "name": "browser_tabs",
@@ -131,13 +162,6 @@
       "paths": "a"
     },
     "text": "Input validation error: Invalid arguments for tool browser_file_upload: [\n  {\n    \"expected\": \"array\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"paths\"\n    ],\n    \"message\": \"Invalid input: expected array, received string\"\n  }\n]"
-  },
-  {
-    "name": "browser_tabs",
-    "args": {
-      "action": "shut"
-    },
-    "text": "Input validation error: Invalid arguments for tool browser_tabs: [\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"list\",\n      \"select\",\n      \"open\",\n      \"close\",\n      \"finish\"\n    ],\n    \"path\": [\n      \"action\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"list\\\"|\\\"select\\\"|\\\"open\\\"|\\\"close\\\"|\\\"finish\\\"\"\n  }\n]"
   },
   {
     "name": "ui_crawl",
