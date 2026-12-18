@@ -28,6 +28,13 @@ const PULSE_MS: u64 = 1600;
 const BREATHE_MS: u64 = 2400;
 /// The pill's distance from the bottom of the page area.
 const BOTTOM: f32 = 18.0;
+/// An approval shows at most this many detail lines.
+pub const DETAIL_LINES: usize = 3;
+/// Each approval detail line is cut to this many characters, ellipsis included.
+pub const DETAIL_LINE_LIMIT: usize = 64;
+/// Allow ignores presses this long after an approval appears, so a click meant for
+/// the page cannot land on it.
+pub const ALLOW_DELAY_MS: u64 = 500;
 
 /// What the pill shows for one tab. `reason` and `detail` come from the agent and
 /// are untrusted: [`pill_content`] cleans them before they reach the screen.
@@ -42,7 +49,8 @@ pub enum HandoffPillState {
     /// The agent asks to do something only the user may allow, each time.
     Approval {
         request: ApprovalRequest,
-        /// One short line: the file name or the host.
+        /// Short lines split on `\n` (the site, the file, the folder). Up to
+        /// [`DETAIL_LINES`] are shown, see [`approval_lines`].
         detail: Option<String>,
     },
 }
@@ -83,25 +91,30 @@ pub enum Dot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PillContent {
     pub text: String,
-    /// A quieter line after the text (the cleaned approval detail).
-    pub detail: Option<String>,
+    /// Quieter lines under the text (the cleaned approval detail).
+    pub detail: Vec<String>,
     pub dot: Dot,
     pub primary: (&'static str, HandoffAction),
     /// The quiet text button (Stop or Deny), when the state has one.
     pub secondary: Option<(&'static str, HandoffAction)>,
 }
 
-/// Agent text as one plain line: control characters, newlines and invisible format
-/// characters (bidi overrides and isolates, zero width marks) are dropped, runs of
-/// space become one space, and the result is cut to `max_chars` characters plus `…`.
-/// `None` when nothing is left.
-pub fn clean_agent_text(raw: &str, max_chars: usize) -> Option<String> {
+/// Agent text as one plain line: control characters, newlines and invisible
+/// characters (bidi overrides and isolates, zero width marks, Hangul fillers, the
+/// braille blank) are dropped and runs of space become one space.
+fn clean_line(raw: &str) -> String {
     let spaced: String = raw
         .chars()
         .filter(|c| !is_invisible_format(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let line = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Agent text as one plain line (see [`clean_line`]) cut to `max_chars` characters
+/// plus `…`. `None` when nothing is left.
+pub fn clean_agent_text(raw: &str, max_chars: usize) -> Option<String> {
+    let line = clean_line(raw);
     if line.is_empty() {
         return None;
     }
@@ -112,18 +125,49 @@ pub fn clean_agent_text(raw: &str, max_chars: usize) -> Option<String> {
     Some(format!("{}…", cut.trim_end()))
 }
 
-/// Format characters that reorder or hide text, so agent text could read as
-/// something else.
+/// The lines an approval shows for `detail`: split on `\n`, each cleaned on its own,
+/// empty lines dropped, the first [`DETAIL_LINES`] kept, and each cut to
+/// [`DETAIL_LINE_LIMIT`] by eliding the middle so a file extension or the end of a
+/// host stays visible. Tools that build a detail can test it against this.
+pub fn approval_lines(detail: &str) -> Vec<String> {
+    detail
+        .split('\n')
+        .map(clean_line)
+        .filter(|line| !line.is_empty())
+        .take(DETAIL_LINES)
+        .map(|line| elide_middle(&line, DETAIL_LINE_LIMIT))
+        .collect()
+}
+
+/// `line` with its middle replaced by `…` so it is at most `max` characters.
+fn elide_middle(line: &str, max: usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= max {
+        return line.to_owned();
+    }
+    let tail = (max - 1) / 2;
+    let head: String = chars[..max - 1 - tail].iter().collect();
+    let end: String = chars[chars.len() - tail..].iter().collect();
+    format!("{}…{}", head.trim_end(), end.trim_start())
+}
+
+/// Characters that reorder text or draw nothing, so agent text could read as
+/// something else or hide a part of it.
 fn is_invisible_format(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
             | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
             | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2069}'
+            | '\u{2800}'
+            | '\u{3164}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
     )
 }
 
@@ -136,21 +180,21 @@ pub fn pill_content(lang: Lang, state: &HandoffPillState) -> PillContent {
     match state {
         HandoffPillState::WaitingForUser { reason } => PillContent {
             text: clean(reason).unwrap_or_else(|| lang.t("handoff.waiting").to_owned()),
-            detail: None,
+            detail: Vec::new(),
             dot: Dot::Live,
             primary: (lang.t("handoff.continue"), HandoffAction::Continue),
             secondary: stop,
         },
         HandoffPillState::AgentDriving => PillContent {
             text: lang.t("handoff.driving").to_owned(),
-            detail: None,
+            detail: Vec::new(),
             dot: Dot::Live,
             primary: (lang.t("handoff.takeOver"), HandoffAction::TakeOver),
             secondary: None,
         },
         HandoffPillState::UserTookOver => PillContent {
             text: lang.t("handoff.paused").to_owned(),
-            detail: None,
+            detail: Vec::new(),
             dot: Dot::Idle,
             primary: (lang.t("handoff.giveBack"), HandoffAction::Continue),
             secondary: stop,
@@ -162,7 +206,7 @@ pub fn pill_content(lang: Lang, state: &HandoffPillState) -> PillContent {
                     ApprovalRequest::ClearSiteData => "handoff.askClearSite",
                 })
                 .to_owned(),
-            detail: clean(detail),
+            detail: approval_lines(detail.as_deref().unwrap_or_default()),
             dot: Dot::Ask,
             primary: (lang.t("handoff.allow"), HandoffAction::Allow),
             secondary: Some((lang.t("handoff.deny"), HandoffAction::Deny)),
@@ -176,6 +220,10 @@ pub struct HandoffPill {
     state: Option<HandoffPillState>,
     on_action: OnAction,
     look: LookFn,
+    /// False for [`ALLOW_DELAY_MS`] after an approval appears.
+    allow_armed: bool,
+    /// Bumped on every state change, so an older delay cannot arm a newer approval.
+    arm_seq: u64,
 }
 
 impl HandoffPill {
@@ -187,15 +235,36 @@ impl HandoffPill {
             state: None,
             on_action: Rc::new(on_action),
             look,
+            allow_armed: true,
+            arm_seq: 0,
         }
     }
 
     /// `None` hides the pill (no agent works in the active tab).
     pub fn set_state(&mut self, state: Option<HandoffPillState>, cx: &mut Context<Self>) {
-        if self.state != state {
-            self.state = state;
-            cx.notify();
+        if self.state == state {
+            return;
         }
+        let asks = matches!(state, Some(HandoffPillState::Approval { .. }));
+        self.state = state;
+        self.arm_seq += 1;
+        self.allow_armed = !asks;
+        if asks {
+            let seq = self.arm_seq;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(ALLOW_DELAY_MS))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.arm_seq == seq {
+                        this.allow_armed = true;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
     }
 
     pub fn state(&self) -> Option<&HandoffPillState> {
@@ -289,6 +358,8 @@ impl Render for HandoffPill {
         let theme = Tokens::resolve(look.theme_mode, window).theme;
         let glass = glass(theme.bg == Theme::dark().bg);
         let content = pill_content(look.lang, state);
+        let armed = self.allow_armed;
+        let tall = !content.detail.is_empty();
         let on_action = self.on_action.clone();
         let press = move |action: HandoffAction| {
             let on_action = on_action.clone();
@@ -336,8 +407,10 @@ impl Render for HandoffPill {
             .pl(px(15.0))
             .pr(px(6.0))
             .py(px(6.0))
-            .rounded_full()
-            .whitespace_nowrap()
+            .max_w_full()
+            // A pill with detail lines is taller: full rounding would make it a lozenge.
+            .when(tall, |pill| pill.rounded(px(16.0)))
+            .when(!tall, |pill| pill.rounded_full())
             .bg(linear_gradient(
                 180.0,
                 linear_color_stop(glass.fill_top, 0.0),
@@ -354,23 +427,31 @@ impl Render for HandoffPill {
             .text_color(glass.ink)
             .child(dot)
             .child(
+                // Shrinks and wraps on a narrow page; the buttons keep their size.
                 div()
-                    .debug_selector(|| "handoff-text".to_owned())
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(content.text),
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .debug_selector(|| "handoff-text".to_owned())
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(content.text),
+                    )
+                    .children(content.detail.into_iter().enumerate().map(|(i, line)| {
+                        div()
+                            .debug_selector(move || format!("handoff-detail-{i}"))
+                            .text_color(glass.quiet_ink)
+                            .child(line)
+                    })),
             )
-            .when_some(content.detail, |pill, detail| {
-                pill.child(
-                    div()
-                        .debug_selector(|| "handoff-detail".to_owned())
-                        .text_color(glass.quiet_ink)
-                        .child(detail),
-                )
-            })
             .child(
                 div()
                     .id("handoff-primary")
                     .debug_selector(|| "handoff-primary".to_owned())
+                    .flex_none()
+                    .whitespace_nowrap()
                     .px(px(15.0))
                     .py(px(6.0))
                     .rounded_full()
@@ -382,8 +463,11 @@ impl Render for HandoffPill {
                         linear_color_stop(glass.primary_bottom, 1.0),
                     ))
                     .shadow(vec![inset(1.0, 0.0, 0.0, rgba(0xffffff2e))])
-                    .cursor_pointer()
-                    .on_click(press(content.primary.1))
+                    // Allow stays dimmed and deaf until the delay is over.
+                    .when(!armed, |button| button.opacity(0.45))
+                    .when(armed, |button| {
+                        button.cursor_pointer().on_click(press(content.primary.1))
+                    })
                     .child(content.primary.0),
             )
             .when_some(content.secondary, |pill, (label, action)| {
@@ -391,6 +475,8 @@ impl Render for HandoffPill {
                     div()
                         .id("handoff-secondary")
                         .debug_selector(|| "handoff-secondary".to_owned())
+                        .flex_none()
+                        .whitespace_nowrap()
                         .pl(px(4.0))
                         .pr(px(10.0))
                         .py(px(6.0))
@@ -409,6 +495,7 @@ impl Render for HandoffPill {
             .flex_col()
             .justify_end()
             .items_center()
+            .px(px(12.0))
             .pb(px(BOTTOM))
             .when(*state == HandoffPillState::AgentDriving, |overlay| {
                 // `.glow`: a thin green edge that breathes while the agent drives.
@@ -462,7 +549,7 @@ mod tests {
             pill_content(Lang::En, &waiting(None)),
             PillContent {
                 text: "Finish signing in, then press Continue".into(),
-                detail: None,
+                detail: Vec::new(),
                 dot: Dot::Live,
                 primary: ("Continue", HandoffAction::Continue),
                 secondary: Some(("Stop", HandoffAction::Stop)),
@@ -472,7 +559,7 @@ mod tests {
             pill_content(Lang::Ko, &waiting(None)),
             PillContent {
                 text: "로그인을 마치고 계속을 누르세요".into(),
-                detail: None,
+                detail: Vec::new(),
                 dot: Dot::Live,
                 primary: ("계속", HandoffAction::Continue),
                 secondary: Some(("중지", HandoffAction::Stop)),
@@ -502,7 +589,7 @@ mod tests {
             pill_content(Lang::En, &driving),
             PillContent {
                 text: "Agent in control".into(),
-                detail: None,
+                detail: Vec::new(),
                 dot: Dot::Live,
                 primary: ("Take over", HandoffAction::TakeOver),
                 secondary: None,
@@ -512,7 +599,7 @@ mod tests {
             pill_content(Lang::Ko, &driving),
             PillContent {
                 text: "에이전트가 조작 중".into(),
-                detail: None,
+                detail: Vec::new(),
                 dot: Dot::Live,
                 primary: ("내가 할게요", HandoffAction::TakeOver),
                 secondary: None,
@@ -527,7 +614,7 @@ mod tests {
             pill_content(Lang::En, &took),
             PillContent {
                 text: "Agent paused".into(),
-                detail: None,
+                detail: Vec::new(),
                 dot: Dot::Idle,
                 primary: ("Give back", HandoffAction::Continue),
                 secondary: Some(("Stop", HandoffAction::Stop)),
@@ -537,7 +624,7 @@ mod tests {
             pill_content(Lang::Ko, &took),
             PillContent {
                 text: "에이전트 멈춤".into(),
-                detail: None,
+                detail: Vec::new(),
                 dot: Dot::Idle,
                 primary: ("돌려주기", HandoffAction::Continue),
                 secondary: Some(("중지", HandoffAction::Stop)),
@@ -551,8 +638,8 @@ mod tests {
         assert_eq!(
             pill_content(Lang::En, &upload),
             PillContent {
-                text: "An agent wants to upload a file".into(),
-                detail: Some("report.pdf".into()),
+                text: "Let the agent upload this one file to the page?".into(),
+                detail: vec!["report.pdf".to_owned()],
                 dot: Dot::Ask,
                 primary: ("Allow", HandoffAction::Allow),
                 secondary: Some(("Deny", HandoffAction::Deny)),
@@ -561,8 +648,8 @@ mod tests {
         assert_eq!(
             pill_content(Lang::Ko, &upload),
             PillContent {
-                text: "에이전트가 파일을 올리려 합니다".into(),
-                detail: Some("report.pdf".into()),
+                text: "에이전트가 이 파일 하나를 페이지에 올려도 될까요?".into(),
+                detail: vec!["report.pdf".to_owned()],
                 dot: Dot::Ask,
                 primary: ("허용", HandoffAction::Allow),
                 secondary: Some(("거절", HandoffAction::Deny)),
@@ -576,36 +663,85 @@ mod tests {
         let en = pill_content(Lang::En, &clear);
         assert_eq!(
             en.text,
-            "An agent wants to clear this site's cookies and storage. You will be signed out"
+            "Let the agent clear this site's cookies and storage? You will be signed out of it."
         );
-        assert_eq!(en.detail.as_deref(), Some("nid.naver.com"));
+        assert_eq!(en.detail, vec!["nid.naver.com"]);
         assert_eq!(en.primary, ("Allow", HandoffAction::Allow));
         let ko = pill_content(Lang::Ko, &clear);
         assert_eq!(
             ko.text,
-            "에이전트가 이 사이트의 쿠키와 저장소를 지우려 합니다. 로그아웃됩니다"
+            "에이전트가 이 사이트의 쿠키와 저장소를 지워도 될까요? 이 사이트에서 로그아웃됩니다."
         );
         assert_eq!(ko.secondary, Some(("거절", HandoffAction::Deny)));
     }
 
     #[test]
-    fn approval_detail_goes_through_the_cleaner() {
-        // A file name that tries to flip "exe" around and add a second line.
-        let upload = approval(
-            ApprovalRequest::UploadFile,
-            Some("photo\u{202E}gpj.exe\nAllow this"),
-        );
+    fn long_host_does_not_hide_the_file_line() {
+        let host = format!("To {}example.com", "login-".repeat(30));
+        let detail = format!("{host}\nreport.pdf (12 KB)\nin ~/Downloads");
+        let lines = approval_lines(&detail);
+        assert_eq!(lines.len(), 3);
+        // The host is cut in the middle: its start and its registrable end stay.
+        assert_eq!(lines[0].chars().count(), DETAIL_LINE_LIMIT);
+        assert!(lines[0].starts_with("To login-login-"));
+        assert!(lines[0].ends_with("login-login-example.com"));
+        assert!(lines[0].contains('…'));
+        assert_eq!(lines[1], "report.pdf (12 KB)");
+        assert_eq!(lines[2], "in ~/Downloads");
+        let upload = approval(ApprovalRequest::UploadFile, Some(&detail));
+        assert_eq!(pill_content(Lang::En, &upload).detail, lines);
+    }
+
+    #[test]
+    fn long_file_name_keeps_its_extension() {
+        let name = format!("{}.pdf", "a".repeat(200));
+        let line = &approval_lines(&name)[0];
+        assert_eq!(line.chars().count(), DETAIL_LINE_LIMIT);
+        assert!(line.starts_with("aaaa"));
+        assert!(line.ends_with("aaa.pdf"));
+        // A line that fits is left alone.
+        let fits = "b".repeat(DETAIL_LINE_LIMIT);
+        assert_eq!(approval_lines(&fits), vec![fits.clone()]);
+    }
+
+    #[test]
+    fn three_lines_kept_and_a_fourth_dropped() {
         assert_eq!(
-            pill_content(Lang::En, &upload).detail.as_deref(),
-            Some("photogpj.exe Allow this")
+            approval_lines("one\ntwo\nthree\nfour"),
+            vec!["one", "two", "three"]
         );
-        let long = approval(ApprovalRequest::UploadFile, Some(&"a".repeat(200)));
+        // Blank lines do not count, so they cannot push a real line out.
         assert_eq!(
-            pill_content(Lang::En, &long).detail,
-            Some(format!("{}…", "a".repeat(REASON_LIMIT)))
+            approval_lines("\n \none\n\u{3164}\n\ntwo\n\u{200B}\nthree\nfour"),
+            vec!["one", "two", "three"]
         );
+        assert!(approval_lines("").is_empty());
         let blank = approval(ApprovalRequest::ClearSiteData, Some("\u{200B}\n"));
-        assert_eq!(pill_content(Lang::En, &blank).detail, None);
+        assert!(pill_content(Lang::En, &blank).detail.is_empty());
+        let none = approval(ApprovalRequest::ClearSiteData, None);
+        assert!(pill_content(Lang::En, &none).detail.is_empty());
+    }
+
+    #[test]
+    fn each_line_drops_every_hidden_character_class() {
+        let cases = [
+            // Control characters and a carriage return become a space.
+            ("a\u{7}b\rc\td\u{85}e", "a b c d e"),
+            // Bidi overrides, embeddings, isolates and marks.
+            ("photo\u{202E}gpj.exe\u{202C}", "photogpj.exe"),
+            ("\u{2066}x\u{2069}\u{200E}y\u{200F}\u{061C}z", "xyz"),
+            // Zero width space, joiners, word joiner, BOM, soft hyphen.
+            (
+                "a\u{200B}b\u{200C}c\u{200D}d\u{2060}e\u{FEFF}f\u{00AD}g",
+                "abcdefg",
+            ),
+            // Hangul fillers and the braille blank, which draw as nothing.
+            ("a\u{3164}b\u{115F}c\u{1160}d\u{FFA0}e\u{2800}f", "abcdef"),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(approval_lines(raw), vec![want], "{raw:?}");
+            assert_eq!(clean_agent_text(raw, 80).as_deref(), Some(want), "{raw:?}");
+        }
     }
 
     #[test]
@@ -683,7 +819,10 @@ mod view_tests {
 
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 
+    use rever_ui_kit::theme::ThemeMode;
+
     use super::*;
+    use crate::ui::Look;
     use crate::ui::testing::{center, look, stage};
 
     /// The pill view; the list holds every action in the order it was pressed.
@@ -770,12 +909,89 @@ mod view_tests {
             &pill,
             cx,
         );
-        assert!(cx.debug_bounds("handoff-detail").is_some());
+        assert!(cx.debug_bounds("handoff-detail-0").is_some());
+        cx.executor()
+            .advance_clock(Duration::from_millis(ALLOW_DELAY_MS));
+        cx.run_until_parked();
         click("handoff-primary", cx);
         click("handoff-secondary", cx);
         assert_eq!(
             *pressed.borrow(),
             vec![HandoffAction::Allow, HandoffAction::Deny]
         );
+    }
+
+    fn upload(detail: &str) -> HandoffPillState {
+        HandoffPillState::Approval {
+            request: ApprovalRequest::UploadFile,
+            detail: Some(detail.into()),
+        }
+    }
+
+    #[gpui::test]
+    fn allow_ignores_presses_for_half_a_second(cx: &mut TestAppContext) {
+        let (pill, pressed, cx) = pill(cx);
+        show(upload("report.pdf"), &pill, cx);
+        click("handoff-primary", cx);
+        cx.executor()
+            .advance_clock(Duration::from_millis(ALLOW_DELAY_MS - 1));
+        cx.run_until_parked();
+        click("handoff-primary", cx);
+        assert!(pressed.borrow().is_empty());
+        // Deny works at once.
+        click("handoff-secondary", cx);
+        assert_eq!(*pressed.borrow(), vec![HandoffAction::Deny]);
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        click("handoff-primary", cx);
+        assert_eq!(
+            *pressed.borrow(),
+            vec![HandoffAction::Deny, HandoffAction::Allow]
+        );
+    }
+
+    #[gpui::test]
+    fn a_new_approval_starts_its_own_delay(cx: &mut TestAppContext) {
+        let (pill, pressed, cx) = pill(cx);
+        show(upload("one.pdf"), &pill, cx);
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        // The first delay must not arm the second approval early.
+        show(upload("two.pdf"), &pill, cx);
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        click("handoff-primary", cx);
+        assert!(pressed.borrow().is_empty());
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        click("handoff-primary", cx);
+        assert_eq!(*pressed.borrow(), vec![HandoffAction::Allow]);
+    }
+
+    #[gpui::test]
+    fn continue_needs_no_delay(cx: &mut TestAppContext) {
+        let (pill, pressed, cx) = pill(cx);
+        show(HandoffPillState::WaitingForUser { reason: None }, &pill, cx);
+        click("handoff-primary", cx);
+        assert_eq!(*pressed.borrow(), vec![HandoffAction::Continue]);
+    }
+
+    #[gpui::test]
+    fn tall_approval_draws_three_lines_in_both_themes(cx: &mut TestAppContext) {
+        for theme_mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let look: LookFn = Rc::new(move |_| Look {
+                theme_mode,
+                lang: Lang::Ko,
+            });
+            let (pill, _, cx) = stage(cx, move |_| HandoffPill::new(|_, _, _| {}, look));
+            show(upload("site\nfile\nfolder\nextra"), &pill, cx);
+            let text = cx.debug_bounds("handoff-text").unwrap();
+            let first = cx.debug_bounds("handoff-detail-0").unwrap();
+            let last = cx.debug_bounds("handoff-detail-2").unwrap();
+            assert!(first.top() >= text.bottom());
+            assert!(last.top() > first.bottom());
+        }
+        assert_ne!(glass(true).fill_top, glass(false).fill_top);
+        assert_ne!(glass(true).ink, glass(false).ink);
     }
 }
