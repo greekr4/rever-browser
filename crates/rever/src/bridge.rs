@@ -6,8 +6,8 @@ use std::str::FromStr;
 
 use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot;
-use rever_tools_api::handoff::{Approval, ApprovalKind, UserOutcome};
 use rever_tools_api::caller::AgentId;
+use rever_tools_api::handoff::{Approval, ApprovalKind, UserOutcome};
 use rever_tools_api::tool::{
     BoxFuture, Browser, Cookie, DialogRecord, Input, OriginStorage, PageInfo, PopupReceipt, TabInfo,
 };

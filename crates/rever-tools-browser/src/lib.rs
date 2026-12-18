@@ -976,7 +976,11 @@ mod tests {
         // insert_text and the hand-off tools come after the TypeScript order.
         assert_eq!(
             &names[26..],
-            ["browser_insert_text", "browser_hand_off", "browser_wait_for_user"]
+            [
+                "browser_insert_text",
+                "browser_hand_off",
+                "browser_wait_for_user"
+            ]
         );
     }
 
