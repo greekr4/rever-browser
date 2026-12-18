@@ -100,6 +100,15 @@ fn fixture_trusting(trusted_root: Option<u32>) -> (TempDir, socket::ControlServe
                 {"type":"text","text":"saved"},
                 {"type":"text","text":format!("note {SECRET}")}
             ]})),
+            "popup_click" => return Reply::result(json!({"content":[
+                {"type":"text","text":"clicked r4"},
+                {"type":"text","text":"[popup] tab t5 opened https://pop.test/"},
+                {"type":"text","text":"[dialog] alert: hi"}
+            ]})),
+            "popup_json" => return Reply::result(json!({"content":[
+                {"type":"text","text":"{\"ok\":true}"},
+                {"type":"text","text":"[popup] tab t5 opened https://pop.test/"}
+            ]})),
             "long" => "[1,\n\n[truncated: showing 3 of 5 chars. Call tool_result_more with resultId=\"res_1\", offset=3 for the rest.]".into(),
             "expired" => "abc\n\n[truncated: showing 3 of 5 chars. Call tool_result_more with resultId=\"gone\", offset=3 for the rest.]".into(),
             "tool_result_more" if args == json!({"resultId":"res_1","offset":3,"limit":60000}) => "2]\n\n[end of result: 5 chars total]".into(),
@@ -225,7 +234,7 @@ fn handles_pages_images_and_errors() {
             .contains("refused")
     );
     let (out, err) = run(&dir, &["call", "image"], "", true);
-    assert_eq!(out, "saved\n");
+    assert_eq!(out, "saved\n\nnote [redacted]\n");
     let path = err
         .lines()
         .next()
@@ -234,7 +243,30 @@ fn handles_pages_images_and_errors() {
         .unwrap()
         .1;
     assert_eq!(std::fs::read(path).unwrap(), b"abc");
-    assert!(err.contains("note"));
+    assert!(!err.contains("note"), "{err}");
+}
+
+#[test]
+fn a_popup_note_reaches_stdout_after_the_result() {
+    let (dir, _server) = fixture();
+    let (out, err) = run(&dir, &["call", "popup_click"], "", true);
+    assert_eq!(
+        out,
+        "clicked r4\n\n[popup] tab t5 opened https://pop.test/\n[dialog] alert: hi\n"
+    );
+    assert!(!err.contains("[popup]"), "{err}");
+    // A JSON result keeps parsing: the notes go inside it.
+    let (out, _) = run(&dir, &["call", "popup_json"], "", true);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!({"ok": true, "notes": ["[popup] tab t5 opened https://pop.test/"]})
+    );
+    let steps = json!([{"tool":"popup_json"}]).to_string();
+    let (out, _) = run(&dir, &["run", "-"], &steps, true);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!([{"ok": true, "notes": ["[popup] tab t5 opened https://pop.test/"]}])
+    );
 }
 
 #[test]

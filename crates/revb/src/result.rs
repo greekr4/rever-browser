@@ -74,6 +74,7 @@ pub fn call(
 ) -> Result<Value, String> {
     let result = request(client, name, args)?;
     let mut first = None;
+    let mut notes = Vec::new();
     for block in text_blocks(&result) {
         let note = if let Some((mime, data)) = parse_image_data_url(block.trim()) {
             match STANDARD.decode(data) {
@@ -87,7 +88,8 @@ pub fn call(
             first = Some(block);
             continue;
         } else {
-            block.to_owned()
+            notes.push(block.to_owned());
+            continue;
         };
         eprintln!(
             "{}",
@@ -102,12 +104,59 @@ pub fn call(
         )?;
         Ok(text_blocks(&page).collect::<Vec<_>>().join("\n"))
     })?;
-    Ok(serde_json::from_str(&full).unwrap_or(Value::String(full)))
+    let value = serde_json::from_str(&full).unwrap_or(Value::String(full));
+    Ok(with_notes(value, notes))
+}
+
+/// The blocks after the first (a `[popup]` or dialog note) are part of the result, so
+/// an agent that reads only stdout sees them: after the text, in the order the tool
+/// gave them, or under `notes` in a JSON result so it still parses. They went to stderr
+/// before (the Node revb kept stdout parseable that way), where agents missed them.
+fn with_notes(value: Value, notes: Vec<String>) -> Value {
+    if notes.is_empty() {
+        return value;
+    }
+    match value {
+        Value::String(text) if text.is_empty() => Value::String(notes.join("\n")),
+        Value::String(text) => Value::String(format!("{text}\n\n{}", notes.join("\n"))),
+        Value::Object(mut object) if !object.contains_key("notes") => {
+            object.insert("notes".to_owned(), json!(notes));
+            Value::Object(object)
+        }
+        other => json!({ "result": other, "notes": notes }),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_follow_text_and_go_inside_json() {
+        let notes = || {
+            vec![
+                "[popup] tab t5 opened https://a.test/".to_owned(),
+                "[dialog] x".to_owned(),
+            ]
+        };
+        assert_eq!(
+            with_notes(json!("clicked"), notes()),
+            json!("clicked\n\n[popup] tab t5 opened https://a.test/\n[dialog] x")
+        );
+        assert_eq!(
+            with_notes(json!({"ok": true}), notes()),
+            json!({"ok": true, "notes": notes()})
+        );
+        assert_eq!(
+            with_notes(json!([1]), notes()),
+            json!({"result": [1], "notes": notes()})
+        );
+        assert_eq!(
+            with_notes(json!({"notes": 1}), notes()),
+            json!({"result": {"notes": 1}, "notes": notes()})
+        );
+        assert_eq!(with_notes(json!(3), Vec::new()), json!(3));
+    }
     #[test]
     fn joins_pages_and_leaves_a_resume_offset_at_the_limit() {
         let first = "abc\n\n[truncated: showing 3 of 10 chars. Call tool_result_more with resultId=\"res_4\", offset=3 for the rest.]";
