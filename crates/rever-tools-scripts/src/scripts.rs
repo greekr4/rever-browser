@@ -136,6 +136,7 @@ fn list(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
         host: args.opt_str("host")?.map(str::to_owned),
         limit: Some(args.opt_int("limit", 1, Some(200))?.unwrap_or(30)),
         min_size: args.opt_int("minSize", 0, None)?.map(|size| size as u64),
+        skip_held: rever_tools_api::caller::is_external(),
     };
     let store = traffic(ctx);
     let rows: Vec<ScriptRow<'_>> = list_scripts(&store, &filter)
@@ -249,6 +250,7 @@ async fn grep_all(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String>
         host: args.opt_str("host")?.map(str::to_owned),
         limit: Some(args.opt_int("maxScripts", 1, Some(100))?.unwrap_or(30)),
         min_size: None,
+        skip_held: rever_tools_api::caller::is_external(),
     };
     let opts = GrepOptions {
         max: args
@@ -436,6 +438,7 @@ fn bundle_assets(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> 
             host,
             limit: Some(200),
             min_size: None,
+            skip_held: rever_tools_api::caller::is_external(),
         },
     );
     // A ref that matches any URL the store already holds (by suffix) is not
@@ -1033,5 +1036,59 @@ mod tests {
         } else {
             assert!(!text.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn script_tools_hide_a_script_captured_while_the_user_held_the_tab_from_outside_callers_only()
+     {
+        use rever_tools_api::caller::as_external;
+
+        let ctx = context(vec![
+            RequestPatch {
+                user_held: Some(true),
+                ..script(
+                    "held",
+                    "http://bank.test/login.js?otp=123456",
+                    r#"var HELD_MARK = 1; import("/assets/held-lazy.js")"#,
+                )
+            },
+            script("free", "http://bank.test/app.js", "var FREE_MARK = 2;"),
+        ]);
+        async fn run(name: &str, ctx: &ToolContext, args: Value) -> (bool, String) {
+            match name {
+                "list_scripts" => call(ListScripts, ctx, args).await,
+                "grep_scripts" => call(GrepScripts, ctx, args).await,
+                "bundle_assets" => call(BundleAssets, ctx, args).await,
+                _ => call(crate::deob::DeobDetect, ctx, args).await,
+            }
+        }
+        let tools = [
+            ("list_scripts", json!({})),
+            ("grep_scripts", json!({ "pattern": "HELD_MARK|FREE_MARK" })),
+            ("bundle_assets", json!({})),
+            ("deob_detect", json!({ "requestId": "held" })),
+        ];
+        for (name, args) in tools {
+            let (_, outside) = as_external(run(name, &ctx, args.clone())).await;
+            assert!(!outside.contains("123456"), "{name} {outside}");
+            assert!(!outside.contains("HELD_MARK"), "{name} {outside}");
+            assert!(!outside.contains("held-lazy"), "{name} {outside}");
+            let (is_error, inside) = run(name, &ctx, args).await;
+            assert!(!is_error, "{name} {inside}");
+            assert!(
+                inside.contains("login.js") || inside.contains("held-lazy"),
+                "{name} {inside}"
+            );
+        }
+        let (refused, text) = as_external(call(
+            crate::deob::DeobDetect,
+            &ctx,
+            json!({ "requestId": "held" }),
+        ))
+        .await;
+        assert!(refused, "{text}");
+        assert_eq!(text, rever_tools_api::handoff::HELD_REQUEST_REFUSAL);
+        let (_, free) = as_external(call(ListScripts, &ctx, json!({}))).await;
+        assert!(free.contains("app.js"), "{free}");
     }
 }

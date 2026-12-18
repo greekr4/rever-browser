@@ -10,6 +10,7 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use crate::args::{Args, prop, schema, tab_prop};
+use crate::held;
 use crate::traffic::{resolve_tab, to_summary};
 use crate::{ok_pretty, store};
 
@@ -143,7 +144,7 @@ async fn wait_for_request(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResu
                 return ok_pretty(&json!({
                     "matched": true,
                     "waitedMs": waited_ms(),
-                    "request": to_summary(entry),
+                    "request": to_summary(&held::for_caller(entry)),
                 }));
             }
             let left = timeout.saturating_sub(start.elapsed());

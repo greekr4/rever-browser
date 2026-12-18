@@ -178,7 +178,13 @@ async fn snapshot_after_reporting(
             let traffic = lock(&ctx.traffic);
             let windows = ctx.state::<Mutex<ActionWindows>>();
             let mut windows = lock(&windows);
-            let triggered = windows.collect_triggered_requests(&traffic, since, tab_id, now_ms());
+            let mut triggered =
+                windows.collect_triggered_requests(&traffic, since, tab_id, now_ms());
+            // Another tab's requests come in when no tab is named: a caller outside
+            // the app does not see those of a tab the user holds.
+            if is_external() {
+                triggered.shown.retain(|request| !request.user_held);
+            }
             let called = triggered
                 .shown
                 .iter()
@@ -2012,6 +2018,41 @@ mod tests {
         );
         assert!(rest.ends_with(") ---\n#42 POST 201 https://a.test/api/save?x=1"));
         assert_eq!(presses(&browser).len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn triggered_requests_leave_out_a_held_tab_for_outside_callers_only() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        snapshot(&browser, &ctx).await;
+        let xhr = |id: &str, url: &str, held: bool| RequestPatch {
+            request_id: id.to_owned(),
+            url: Some(url.to_owned()),
+            method: Some("POST".to_owned()),
+            resource_type: Some("XHR".to_owned()),
+            started_at: Some(now_ms()),
+            completed_at: Some(now_ms()),
+            status: Some(200),
+            user_held: held.then_some(true),
+            ..RequestPatch::default()
+        };
+        lock(&ctx.traffic).upsert(
+            xhr("41", "https://bank.test/otp?n=HELDMARK", true),
+            now_ms(),
+        );
+        lock(&ctx.traffic).upsert(xhr("42", "https://a.test/api/save", false), now_ms());
+
+        let click = || call(&BrowserClick, &ctx, json!({ "ref": "r1" }));
+        let outside = rever_tools_api::caller::as_external(click()).await.unwrap();
+        assert!(!outside.contains("HELDMARK"), "{outside}");
+        assert!(
+            outside.contains("#42 POST 200 https://a.test/api/save"),
+            "{outside}"
+        );
+        let inside = click().await.unwrap();
+        assert!(
+            inside.contains("#41 POST 200 https://bank.test/otp?n=HELDMARK"),
+            "{inside}"
+        );
     }
 
     /// The active tab path is what the chat agent and a person's view rely on:

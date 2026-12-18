@@ -129,6 +129,7 @@ pub fn is_wasm(r: &StoredRequest) -> bool {
 }
 
 /// Captured WASM modules (application/wasm body or .wasm URL), largest first.
+/// A caller outside the app does not get those captured while the user held the tab.
 pub fn list_wasm<'a>(store: &'a TrafficStore, host: Option<&str>) -> Vec<&'a StoredRequest> {
     let mut rows: Vec<&StoredRequest> = store
         .list(&ListFilter {
@@ -137,7 +138,7 @@ pub fn list_wasm<'a>(store: &'a TrafficStore, host: Option<&str>) -> Vec<&'a Sto
             ..ListFilter::default()
         })
         .into_iter()
-        .filter(|r| is_wasm(r))
+        .filter(|r| is_wasm(r) && !(r.user_held && rever_tools_api::caller::is_external()))
         .collect();
     // Stable, like Array.prototype.sort: equal sizes stay newest first.
     rows.sort_by_key(|r| Reverse(body_byte_length(r)));
@@ -740,6 +741,7 @@ pub fn xref_exports(store: &TrafficStore, request_id: &str) -> Result<Vec<Export
         store,
         &ScriptFilter {
             limit: Some(200),
+            skip_held: rever_tools_api::caller::is_external(),
             ..ScriptFilter::default()
         },
     );

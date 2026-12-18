@@ -38,7 +38,12 @@ impl RobotsNotes {
             limit: Some(usize::MAX),
             ..Default::default()
         };
+        // A caller outside the app does not read what was captured while the user held the tab.
+        let external = rever_tools_api::caller::is_external();
         for entry in traffic.list(&filter) {
+            if external && entry.user_held {
+                continue;
+            }
             let Some(body) = entry
                 .response_body
                 .as_deref()
@@ -228,6 +233,29 @@ mod tests {
             .upsert(binary, 10);
         let notes = RobotsNotes::from_traffic(&ctx);
         assert!(notes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_outside_caller_does_not_read_a_robots_file_captured_while_the_user_held_the_tab() {
+        let ctx = ToolContext::for_tests();
+        let patch = RequestPatch {
+            request_id: "r1".to_owned(),
+            url: Some("http://shop.test/robots.txt".to_owned()),
+            method: Some("GET".to_owned()),
+            status: Some(200),
+            response_body: Some("User-agent: *\nDisallow: /admin\n".to_owned()),
+            started_at: Some(10),
+            user_held: Some(true),
+            ..Default::default()
+        };
+        ctx.traffic
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upsert(patch, 10);
+        let outside =
+            rever_tools_api::caller::as_external(async { RobotsNotes::from_traffic(&ctx) }).await;
+        assert!(outside.is_empty());
+        assert!(RobotsNotes::from_traffic(&ctx).disallows("http://shop.test/admin/panel"));
     }
 
     #[test]

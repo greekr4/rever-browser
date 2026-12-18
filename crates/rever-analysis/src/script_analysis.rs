@@ -29,6 +29,9 @@ pub struct ScriptFilter {
     pub host: Option<String>,
     pub limit: Option<usize>,
     pub min_size: Option<u64>,
+    /// Leave out what was captured while the user held the tab: set for a caller
+    /// outside the app, which must not read it.
+    pub skip_held: bool,
 }
 
 pub fn list_scripts<'a>(store: &'a TrafficStore, filter: &ScriptFilter) -> Vec<&'a StoredRequest> {
@@ -42,6 +45,7 @@ pub fn list_scripts<'a>(store: &'a TrafficStore, filter: &ScriptFilter) -> Vec<&
     let min_size = filter.min_size.unwrap_or(0);
     let mut sized: Vec<(usize, &StoredRequest)> = rows
         .into_iter()
+        .filter(|r| !(filter.skip_held && r.user_held))
         .filter_map(|r| {
             let body = r.response_body.as_deref().filter(|b| !b.is_empty())?;
             let len = utf16_len(body);
