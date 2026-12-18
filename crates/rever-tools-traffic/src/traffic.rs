@@ -384,6 +384,8 @@ fn get_request_initiator(ctx: &ToolContext, args: &Args) -> Result<ToolResult, S
     let Some(entry) = store.get(request_id) else {
         return Err(format!("unknown requestId: {request_id}"));
     };
+    let shown = held::for_caller(entry);
+    let entry = &*shown;
     let stack: Vec<Frame> = entry
         .initiator_stack
         .iter()

@@ -5127,7 +5127,7 @@ impl Browser {
                             };
                         }
                         TabInfo {
-                            url: tab.url.clone(),
+                            url: handoff::shown_url(tab, external),
                             title: tab.title.to_string(),
                             active: index == self.active,
                             id: self.engine.webview_u64(tab.id).unwrap_or(0),

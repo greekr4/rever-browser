@@ -13,7 +13,9 @@ use rever_tool_profile::external_access::{
     APPROVAL_REQUIRED, DRIVE_TOOLS, READ_TOOLS, external_may_call, refusal_message,
 };
 use rever_tools_api::caller::{AgentId, as_action, as_external_agent};
-use rever_tools_api::handoff::{PAGE_READS, held_refusal};
+use rever_tools_api::handoff::{
+    HELD_REQUEST_REFUSAL, HIDING_TOOLS, PAGE_READS, held_refusal, names_held_request,
+};
 use rever_tools_api::tool::{Browser, Tool, ToolContext, ToolDef, ToolRegistry, one_line};
 use rever_tools_api::utils::{Content, ToolResult, err};
 use serde::Serialize;
@@ -468,6 +470,23 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
         let agent = AgentId::from_wire(call.agent.as_deref());
         // A socket thread is not a runtime thread, so blocking here is safe.
         let result = runtime.block_on(async move {
+            // A request captured while the user held its tab: only the tools that
+            // hide its contents may take it. Closed by default for any other tool.
+            if access == Access::ReadOnly && !HIDING_TOOLS.contains(&name.as_str()) {
+                let held: Vec<String> = inner
+                    .context
+                    .traffic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .live_snapshot()
+                    .into_iter()
+                    .filter(|entry| entry.user_held)
+                    .map(|entry| entry.request_id.clone())
+                    .collect();
+                if names_held_request(&args, &held) {
+                    return err(HELD_REQUEST_REFUSAL.to_owned());
+                }
+            }
             // The user holds the tab this call drives or reads: only their button on
             // the pill gives it back. Listing tabs and waiting stay open.
             let gated = DRIVE_TOOLS.contains(&name.as_str()) || PAGE_READS.contains(&name.as_str());
