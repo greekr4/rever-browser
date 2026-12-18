@@ -4,13 +4,13 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest};
-use rever_tools_api::tool::{ToolContext, ToolDef};
+use rever_tools_api::tool::{TabOwner, ToolContext, ToolDef};
 use rever_tools_api::utils::ToolResult;
 use serde_json::json;
 use tokio::time::Instant;
 
-use crate::args::{Args, prop, schema};
-use crate::traffic::to_summary;
+use crate::args::{Args, prop, schema, tab_prop};
+use crate::traffic::{resolve_tab, to_summary};
 use crate::{ok_pretty, store};
 
 const POLL: Duration = Duration::from_millis(250);
@@ -21,13 +21,14 @@ tool!(
     WaitForRequest,
     ToolDef::new(
         "wait_for_request",
-        "Wait until a captured request matching the filter arrives, then return its list_requests row. Use it after a click or a navigation instead of polling list_requests. Every filter you give must match. Without `since` only requests that start after this call count, so pass the epoch ms from before your click to catch a request the click already sent. The row has no status while the response is still on its way; read it with get_request. To wait for the next one, pass a since greater than the startedAt you got, or the same request comes back. A timeout is not an error: read `matched`. Default timeout 8000 ms, at most 30000.",
+        "Wait until a captured request matching the filter arrives, then return its list_requests row. Only requests of `tab` count, or without it your own tabs: the tab selected when the call starts, and for an agent outside Rever its agent tabs too (a popup its click opened included). Use it after a click or a navigation instead of polling list_requests. Every filter you give must match. Without `since` only requests that start after this call count, so pass the epoch ms from before your click to catch a request the click already sent. The row has no status while the response is still on its way; read it with get_request. To wait for the next one, pass a since greater than the startedAt you got, or the same request comes back. A timeout is not an error: read `matched`. Default timeout 8000 ms, at most 30000.",
         schema(
             json!({
                 "host": prop("string", "Substring of the host (e.g. \"api.example.com\")"),
                 "path": prop("string", "Substring of the URL path (e.g. \"/api/orders\")"),
                 "method": prop("string", "HTTP method, any case (GET, POST...)"),
                 "since": prop("number", "Only requests started at or after this epoch ms (default: when this call starts)"),
+                "tab": tab_prop("Only this tab, by its browser_tabs index or id like t3 (default: your own tabs)"),
                 "timeoutMs": {
                     "description": "Give up after this many ms (default 8000)",
                     "type": "integer",
@@ -58,8 +59,10 @@ struct Wanted<'a> {
 }
 
 impl Wanted<'_> {
-    fn matches(&self, entry: &StoredRequest) -> bool {
-        self.host.is_none_or(|host| entry.host.contains(host))
+    /// `tabs`: the engine ids of the tabs whose requests count; `None` counts all.
+    fn matches(&self, entry: &StoredRequest, tabs: Option<&[u64]>) -> bool {
+        tabs.is_none_or(|tabs| entry.tab_id.is_some_and(|id| tabs.contains(&id)))
+            && self.host.is_none_or(|host| entry.host.contains(host))
             && self
                 .method
                 .is_none_or(|method| entry.method.eq_ignore_ascii_case(method))
@@ -71,6 +74,28 @@ impl Wanted<'_> {
     }
 }
 
+/// The engine ids of the tabs whose requests count: the tab named, or the caller's
+/// own tabs (the tab selected when the call started, and for an outside caller its
+/// agent tabs). Never the user's other tabs, nor scan worker tabs, which the tab
+/// list does not hold. `None` counts every tab: the backend cannot list tabs.
+async fn own_tabs(
+    ctx: &ToolContext,
+    named: Option<u64>,
+    selected: Option<u64>,
+) -> Option<Vec<u64>> {
+    if let Some(id) = named {
+        return Some(vec![id]);
+    }
+    let tabs = ctx.browser.tabs().await.ok()?;
+    let outside = rever_tools_api::caller::is_external();
+    let ids: Vec<u64> = tabs
+        .iter()
+        .filter(|tab| Some(tab.id) == selected || (outside && tab.opened_by == TabOwner::Agent))
+        .map(|tab| tab.id)
+        .collect();
+    Some(ids)
+}
+
 async fn wait_for_request(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult, String> {
     let given = |key| Ok::<_, String>(args.str(key)?.filter(|value| !value.is_empty()));
     let wanted = Wanted {
@@ -79,6 +104,18 @@ async fn wait_for_request(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResu
         method: given("method")?,
     };
     let since = args.since()?.unwrap_or_else(now_ms);
+    let named = resolve_tab(ctx, args).await?;
+    // The tab selected now, kept for the whole wait: selecting another tab later
+    // does not let that tab's requests in.
+    let selected = match named {
+        Some(_) => None,
+        None => ctx
+            .browser
+            .tabs()
+            .await
+            .ok()
+            .and_then(|tabs| tabs.iter().find(|tab| tab.active).map(|tab| tab.id)),
+    };
     let timeout_ms = args
         .int("timeoutMs", 1, MAX_TIMEOUT_MS)?
         .unwrap_or(DEFAULT_TIMEOUT_MS);
@@ -87,6 +124,8 @@ async fn wait_for_request(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResu
     let waited_ms = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     loop {
         // The guard is dropped before the sleep: it cannot be held across an await.
+        // Agent tabs are read on every poll: a popup a click opened counts too.
+        let tabs = own_tabs(ctx, named, selected).await;
         let left = {
             let store = store(ctx);
             let arrived = store.list(&ListFilter {
@@ -96,7 +135,11 @@ async fn wait_for_request(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResu
                 ..ListFilter::default()
             });
             // Newest first, so the first to arrive is the last match.
-            if let Some(entry) = arrived.iter().rev().find(|entry| wanted.matches(entry)) {
+            if let Some(entry) = arrived
+                .iter()
+                .rev()
+                .find(|entry| wanted.matches(entry, tabs.as_deref()))
+            {
                 return ok_pretty(&json!({
                     "matched": true,
                     "waitedMs": waited_ms(),
@@ -281,6 +324,58 @@ mod tests {
         assert_eq!(
             outside["request"]["url"],
             json!("https://api.test/api/me?page=2&access_token=****&key=****#id_token=****")
+        );
+    }
+
+    /// Without `tab` a wait counts the caller's own tabs: the selected tab, and for
+    /// an outside caller its agent tabs too. Never the user's other tabs, nor a
+    /// request no tab sent. `tab` names one tab.
+    #[tokio::test(start_paused = true)]
+    async fn waits_count_the_callers_own_tabs_or_the_tab_named() {
+        use rever_tools_api::caller::as_external;
+        use rever_tools_api::tool::{TabInfo, TabOwner};
+
+        let tab = |number: u32, id: u64, active: bool, opened_by: TabOwner| TabInfo {
+            number,
+            id,
+            active,
+            opened_by,
+            ..TabInfo::default()
+        };
+        let ctx = crate::test_support::ctx_with(Arc::new(crate::test_support::FakeBrowser {
+            tabs: vec![
+                tab(1, 10, true, TabOwner::User),
+                tab(2, 20, false, TabOwner::User),
+                tab(3, 30, false, TabOwner::Agent),
+            ],
+            ..Default::default()
+        }));
+        let sent = |id: &str, tab: Option<u64>, at: u64| {
+            let mut patch = request(id, "https://api.test/api/cart", "GET", "Fetch");
+            patch.tab_id = tab;
+            put(&ctx, patch, at);
+        };
+        sent("none", None, 10_000);
+        sent("user", Some(20), 10_001);
+        sent("agent", Some(30), 10_002);
+        sent("selected", Some(10), 10_003);
+        let found = |value: Value| value["request"]["requestId"].clone();
+        let args = json!({ "path": "/api/cart", "since": 0 });
+        let app = call_json(&WaitForRequest, &ctx, args.clone()).await;
+        assert_eq!(found(app), json!("selected"));
+        let outside = as_external(call_json(&WaitForRequest, &ctx, args)).await;
+        assert_eq!(found(outside), json!("agent"));
+        let named = json!({ "path": "/api/cart", "since": 0, "tab": "t2" });
+        assert_eq!(
+            found(call_json(&WaitForRequest, &ctx, named).await),
+            json!("user")
+        );
+        let gone = json!({ "path": "/api/cart", "tab": "t9" });
+        assert!(
+            call(&WaitForRequest, &ctx, gone)
+                .await
+                .unwrap_err()
+                .contains("no open tab t9")
         );
     }
 }

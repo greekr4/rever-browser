@@ -121,7 +121,7 @@ pub(crate) fn to_summary(e: &StoredRequest) -> Summary<'_> {
 
 // The agent addresses tabs by the index or the `t<number>` it sees in browser_tabs;
 // resolve that to the tab's engine id (the `tab_id` stamped on captured requests).
-async fn resolve_tab(ctx: &ToolContext, args: &Args<'_>) -> Result<Option<u64>, String> {
+pub(crate) async fn resolve_tab(ctx: &ToolContext, args: &Args<'_>) -> Result<Option<u64>, String> {
     let Some(tab) = TabRef::parse(args.get("tab"))? else {
         return Ok(None);
     };
