@@ -195,6 +195,22 @@ drive tools on it are refused with "the user has control of this tab". Reading
 it still works. The user can also take a tab from you by clicking or typing in
 it; wait for it the same way.
 
+## Uploading a file
+
+`browser_file_upload --ref r7 --paths /Users/me/Downloads/report.pdf` fills a
+file input (the ref may be its button). Pass one absolute path per call. From
+outside Rever the user is asked each time on the pill of that tab. The pill
+shows the file name, size and folder, and the site that gets it. Tell the user
+to look at Rever. If they do not press Allow within 2 minutes, the call fails
+with "the user did not allow this upload". Do not ask again unasked: after a
+Deny that tab and that site refuse uploads for 30 seconds. The file must be in the home
+folder or on an external disk and at most 200 MB. Hidden files, `~/Library`,
+system folders, other users' folders, Rever's data and key, password or
+cookie files are refused before the user is asked. So is a file input inside
+an embedded frame of another site, or a site whose address is too long to show
+whole. Rever sends a copy of the file, so submit
+the form within 30 minutes.
+
 ## Reverse an API only when asked
 
 ```sh

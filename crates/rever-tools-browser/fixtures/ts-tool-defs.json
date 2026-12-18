@@ -353,7 +353,7 @@
   },
   {
     "name": "browser_file_upload",
-    "description": "Attach files to a file input identified by ref. A file input cannot be typed into — the browser owns its value — and clicking it opens a native picker no tool can answer, so this is the only way to fill one. The ref may point at the input or at its rendered button. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
+    "description": "Attach files to a file input identified by ref. A file input cannot be typed into — the browser owns its value — and clicking it opens a native picker no tool can answer, so this is the only way to fill one. The ref may point at the input or at its rendered button. From outside Rever pass one absolute path per call, of a regular file in the home folder or on an external disk (200 MB at most); the user must press Allow on the tab each time; hidden, system, app and secret files and inputs in an embedded frame of another site are refused. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",

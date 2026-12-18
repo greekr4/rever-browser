@@ -60,6 +60,7 @@ pub mod human_input;
 pub mod insert_text;
 pub mod markdown;
 pub mod ui_crawl;
+pub mod upload;
 pub mod wait;
 
 /// Registers the tools in catalog order.
@@ -618,6 +619,13 @@ pub(crate) mod test_support {
         /// The user's answers to `request_user_approval`, in order; `TimedOut` once
         /// they run out. Each request is recorded as `approve:t<number>:<kind>:<detail>`.
         pub approvals: Mutex<VecDeque<Approval>>,
+        /// Runs once while the user reads the next approval: the page or a file
+        /// changing before the answer.
+        #[allow(clippy::type_complexity)]
+        pub on_approval: Mutex<Option<Box<dyn FnOnce(&FakeBrowser) + Send>>>,
+        /// Takes armed files, recorded as `arm:t<number>:<origin>:<paths>` (`-` for no
+        /// target); without it arming files is unsupported, as in an engine without pickers.
+        pub accepts_files: bool,
     }
 
     /// A page with one button, which a snapshot hands the ref `r1`.
@@ -827,6 +835,25 @@ pub(crate) mod test_support {
             Some(page)
         }
 
+        fn arm_file_paths(
+            &self,
+            paths: Vec<String>,
+            target: Option<(u32, String)>,
+        ) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async move {
+                if !self.accepts_files {
+                    return Err(rever_tools_api::tool::unsupported(
+                        "attaching files to a file input",
+                    ));
+                }
+                let (tab, origin) = target.map_or(("-".to_owned(), "-".to_owned()), |(n, o)| {
+                    (format!("t{n}"), o)
+                });
+                self.record(format!("arm:{tab}:{origin}:{}", paths.join(",")));
+                Ok(())
+            })
+        }
+
         fn request_user_approval(
             &self,
             number: u32,
@@ -836,6 +863,10 @@ pub(crate) mod test_support {
         ) -> BoxFuture<'_, Result<Approval, String>> {
             Box::pin(async move {
                 self.record(format!("approve:t{number}:{kind:?}:{detail}"));
+                let hook = self.on_approval.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook(self);
+                }
                 let next = self.approvals.lock().unwrap().pop_front();
                 Ok(next.unwrap_or(Approval::TimedOut))
             })

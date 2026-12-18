@@ -3,7 +3,7 @@
 //! The app's own agent workers hold a per-run key and may call every tool.
 //! Anyone else reached the socket with the token from `control-endpoint.json`
 //! and gets the read and drive tools below. Every registered tool must sit in
-//! exactly one of the four lists; a tool in none counts as a write.
+//! exactly one of the lists; a tool in none counts as a write.
 
 /// The stable code of a refused call.
 pub const APPROVAL_REQUIRED: &str = "approval_required";
@@ -163,10 +163,8 @@ pub const WRITE_TOOLS: &[&str] = &[
     "crypto_trace_start",
     "crypto_trace_stop",
     "exec_trace",
-    // Browser. browser_file_upload sends local files and ui_crawl clicks every
-    // control it finds.
+    // Browser. ui_crawl clicks every control it finds.
     "browser_evaluate",
-    "browser_file_upload",
     "ui_crawl",
     // Page state.
     "cookie_delete",
@@ -262,17 +260,23 @@ pub const WRITE_TOOLS: &[&str] = &[
     "tool_profile_set",
 ];
 
-/// Whether `name` sits in one of the four lists.
+/// Tools an external caller reaches only through the user's Allow on the pill of
+/// that tab, asked inside the tool on every call. browser_file_upload sends a local
+/// file to the page, so it never runs on the caller's word alone.
+pub const USER_ALLOWS_TOOLS: &[&str] = &["browser_file_upload"];
+
+/// Whether `name` sits in one of the lists.
 pub fn is_classified(name: &str) -> bool {
     READ_TOOLS.contains(&name)
         || DRIVE_TOOLS.contains(&name)
         || APPROVAL_TOOLS.contains(&name)
         || WRITE_TOOLS.contains(&name)
+        || USER_ALLOWS_TOOLS.contains(&name)
 }
 
 /// Whether an external caller may run `name`. Unknown tools are writes.
 pub fn external_may_call(name: &str) -> bool {
-    READ_TOOLS.contains(&name) || DRIVE_TOOLS.contains(&name)
+    READ_TOOLS.contains(&name) || DRIVE_TOOLS.contains(&name) || USER_ALLOWS_TOOLS.contains(&name)
 }
 
 #[cfg(test)]
@@ -391,6 +395,16 @@ mod tests {
         }
     }
 
+    /// An outside caller reaches browser_file_upload only through the user's Allow:
+    /// the tool asks on the pill each time and attaches nothing on Deny or no answer.
+    /// It is not a drive tool, since a file leaves the user's disk.
+    #[test]
+    fn file_upload_waits_for_the_users_allow() {
+        assert!(USER_ALLOWS_TOOLS.contains(&"browser_file_upload"));
+        assert!(!DRIVE_TOOLS.contains(&"browser_file_upload"));
+        assert!(external_may_call("browser_file_upload"));
+    }
+
     #[test]
     fn refusal_names_the_tool_and_where_to_do_it() {
         let text = refusal_message("cookie_list");
@@ -406,6 +420,7 @@ mod tests {
             .chain(DRIVE_TOOLS)
             .chain(APPROVAL_TOOLS)
             .chain(WRITE_TOOLS)
+            .chain(USER_ALLOWS_TOOLS)
             .copied()
             .collect();
         let count = all.len();

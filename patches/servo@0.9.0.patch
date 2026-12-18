@@ -102,3 +102,18 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/webview.rs b/webv
      }
  
      pub(crate) fn new_for_create_request(
+diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/webview_delegate.rs b/webview_delegate.rs
+--- a/webview_delegate.rs	2026-12-18 13:01:14
++++ b/webview_delegate.rs	2026-12-18 13:01:24
+@@ -605,6 +605,11 @@
+         self.file_picker_request.select_directory
+     }
+ 
++    /// The origin of the document whose file input opened this picker, serialized.
++    pub fn origin(&self) -> String {
++        self.file_picker_request.origin.ascii_serialization().into_owned()
++    }
++
+     /// Get the currently selected files in this [`FilePicker`]. This is initially the files that
+     /// were previously selected before the picker is opened.
+     pub fn current_paths(&self) -> &[PathBuf] {

@@ -28,5 +28,11 @@ tokio = { version = "1", features = ["rt", "sync", "time"] }
 # WHATWG URL parsing, standing in for JavaScript's `new URL()`.
 url = "2"
 
+[target.'cfg(unix)'.dependencies]
+# O_NOFOLLOW and O_NONBLOCK for the file an outside upload copies.
+libc = "0.2"
+
 [dev-dependencies]
+# The pill's own line cleaning, to prove an upload detail shows whole.
+rever-ui-menus = { path = "../rever-ui-menus" }
 tokio = { version = "1", features = ["macros", "rt", "time", "test-util", "sync"] }

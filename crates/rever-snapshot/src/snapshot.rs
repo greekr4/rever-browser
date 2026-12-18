@@ -1413,6 +1413,11 @@ impl Snapshotter {
         self.state().refs.get(r).cloned()
     }
 
+    /// Whether a ref lives in a frame of another origin than the page.
+    pub fn in_other_origin_frame(&self, r: &str) -> bool {
+        self.state().frame_refs.contains_key(r)
+    }
+
     /// Reverse lookup: which ref from the CURRENT snapshot points at this node, if any.
     pub fn ref_for_backend_node_id(&self, backend_node_id: u64) -> Option<String> {
         let state = self.state();
@@ -2485,6 +2490,8 @@ mod tests {
         assert_eq!(result.stats.frames, 1);
         assert_eq!(result.stats.frames_unreachable, 0);
         assert_eq!(snapshotter.ref_entry("f1r1").unwrap().name, "Pay now");
+        assert!(snapshotter.in_other_origin_frame("f1r1"));
+        assert!(!snapshotter.in_other_origin_frame("r1"));
         // 프레임 안의 문서도 자기 ref를 기억한다.
         let calls = browser.frame_calls.lock().unwrap().clone();
         assert_eq!(calls[0].0, [PAY_FRAME]);
