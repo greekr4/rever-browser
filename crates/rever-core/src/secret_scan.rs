@@ -672,21 +672,25 @@ fn mask_form(form: &str) -> Option<String> {
 /// A script key with a quoted string value: `password: 'p'`, `'token': "t"`.
 static SCRIPT_PAIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(\b[A-Za-z_][A-Za-z0-9_]*|'[^'\n]*')\s*:\s*('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")"#,
+        r#"((?-u:\b)[A-Za-z_][A-Za-z0-9_]*|'[^'\n]*')\s*:\s*('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")"#,
     )
     .expect("the pattern is a constant")
 });
 /// An `input` or `meta` tag, and one attribute of a tag.
 static FIELD_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)<(?:input|meta)\b[^>]*>").expect("the pattern is a constant")
+    Regex::new(r"(?i)<(?:input|meta)(?-u:\b)[^>]*>").expect("the pattern is a constant")
 });
 static TAG_ATTR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
         .expect("the pattern is a constant")
 });
-/// A quoted attribute value that is a relative URL: `href='/reset?token=…'`.
+/// A quoted attribute value that is a URL, relative or with a scheme:
+/// `href='/reset?token=…'`, `href="https://idp.test/cb?state=s&amp;code=…"`.
 static ATTR_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"=\s*(?:"(/[^"]*)"|'(/[^']*)')"#).expect("the pattern is a constant")
+    Regex::new(
+        r#"=\s*(?:"((?:[A-Za-z][A-Za-z0-9+.-]*:)?/[^"]*)"|'((?:[A-Za-z][A-Za-z0-9+.-]*:)?/[^']*)')"#,
+    )
+    .expect("the pattern is a constant")
 });
 
 /// Values of secret-named keys in script text (`{password: 'p'}`), and the
@@ -697,9 +701,15 @@ fn mask_script_secrets(text: &str) -> Cow<'_, str> {
         let key = found[1].trim_matches('\'');
         let quoted = &found[2];
         let (quote, inner) = (&quoted[..1], &quoted[1..quoted.len() - 1]);
-        let value = if !inner.is_empty() && is_secret_body_field(key, &[], &a_string) {
+        // A bare `key` is a React key or a keymap entry, and a value with a
+        // space is wording (an i18n table), not a secret.
+        let value = if !inner.is_empty()
+            && key != "key"
+            && !inner.contains(' ')
+            && is_secret_body_field(key, &[], &a_string)
+        {
             "****".to_owned()
-        } else if looks_like_form(inner) {
+        } else if inner.len() <= MAX_RELATIVE_URL && looks_like_form(inner) {
             mask_form(inner).unwrap_or_else(|| inner.to_owned())
         } else {
             inner.to_owned()
@@ -744,7 +754,11 @@ fn mask_markup_secrets(text: &str) -> Cow<'_, str> {
         out
     });
     let paths = ATTR_PATH.replace_all(&fields, |found: &Captures| {
-        let Some(path) = found.get(1).or_else(|| found.get(2)) else {
+        let Some(path) = found
+            .get(1)
+            .or_else(|| found.get(2))
+            .filter(|path| path.len() <= MAX_RELATIVE_URL)
+        else {
             return found[0].to_owned();
         };
         // `&amp;` is the HTML spelling of the pair separator.
@@ -2211,6 +2225,33 @@ mod tests {
         );
         let plain = "<a href='/items?page=2&amp;sort=new'>Next</a><script>go({note: 'n'})</script>";
         assert!(matches!(mask_body_secrets(plain), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn script_keys_and_wording_stay_visible_and_secrets_do_not() {
+        let bundle = concat!(
+            "cols=[{title:'Name',dataIndex:'name',key:'name'}];keys={key:\"Enter\"};",
+            "h(Row,{key:\"item-1\"});t={forgotPassword:'Forgot your password?',",
+            "sessionExpired:'Your session expired.'};",
+        );
+        assert!(matches!(mask_body_secrets(bundle), Cow::Borrowed(_)));
+        assert_eq!(
+            mask_body_secrets("const cfg = {apiKey:'sk_live_abc123',password:'hunter2'};"),
+            "const cfg = {apiKey:'****',password:'****'};"
+        );
+    }
+
+    #[test]
+    fn absolute_urls_in_attributes_are_read_with_html_separators() {
+        assert_eq!(
+            mask_body_secrets("<a href=\"https://idp.test/cb?state=s&amp;code=abc\">Back</a>"),
+            "<a href=\"https://idp.test/cb?state=s&amp;code=****\">Back</a>"
+        );
+        let long = format!(
+            "<a href='/cb?state=s&amp;code=abc&amp;x={}'>",
+            "y".repeat(9_000)
+        );
+        assert!(matches!(mask_body_secrets(&long), Cow::Borrowed(_)));
     }
 
     #[test]
