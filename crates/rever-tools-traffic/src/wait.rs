@@ -3,7 +3,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rever_core::traffic::{ListFilter, StoredRequest};
+use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest};
 use rever_tools_api::tool::{ToolContext, ToolDef};
 use rever_tools_api::utils::ToolResult;
 use serde_json::json;
@@ -16,14 +16,12 @@ use crate::{ok_pretty, store};
 const POLL: Duration = Duration::from_millis(250);
 const DEFAULT_TIMEOUT_MS: i64 = 8000;
 const MAX_TIMEOUT_MS: i64 = 30000;
-/// The live ring buffer holds 500 entries, so this scans all of it.
-const WHOLE_RING: usize = 500;
 
 tool!(
     WaitForRequest,
     ToolDef::new(
         "wait_for_request",
-        "Wait until a captured request matching the filter arrives, then return its list_requests row. Use it after a click or a navigation instead of polling list_requests. Every filter you give must match. Without `since` only requests that start after this call count, so pass the epoch ms from before your click to catch a request the click already sent. The row has no status while the response is still on its way; read it with get_request.",
+        "Wait until a captured request matching the filter arrives, then return its list_requests row. Use it after a click or a navigation instead of polling list_requests. Every filter you give must match. Without `since` only requests that start after this call count, so pass the epoch ms from before your click to catch a request the click already sent. The row has no status while the response is still on its way; read it with get_request. To wait for the next one, pass a since greater than the startedAt you got, or the same request comes back. A timeout is not an error: read `matched`. Default timeout 8000 ms, at most 30000.",
         schema(
             json!({
                 "host": prop("string", "Substring of the host (e.g. \"api.example.com\")"),
@@ -65,8 +63,10 @@ impl Wanted<'_> {
             && self
                 .method
                 .is_none_or(|method| entry.method.eq_ignore_ascii_case(method))
+            // The cheap text test first: parsing runs under the traffic lock.
             && self.path.is_none_or(|path| {
-                url::Url::parse(&entry.url).is_ok_and(|url| url.path().contains(path))
+                entry.url.contains(path)
+                    && url::Url::parse(&entry.url).is_ok_and(|url| url.path().contains(path))
             })
     }
 }
@@ -87,11 +87,12 @@ async fn wait_for_request(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResu
     let waited_ms = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     loop {
         // The guard is dropped before the sleep: it cannot be held across an await.
-        {
+        let left = {
             let store = store(ctx);
             let arrived = store.list(&ListFilter {
                 since: Some(since),
-                limit: Some(WHOLE_RING),
+                // The whole live ring.
+                limit: Some(MAX_ENTRIES),
                 ..ListFilter::default()
             });
             // Newest first, so the first to arrive is the last match.
@@ -102,7 +103,8 @@ async fn wait_for_request(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResu
                     "request": to_summary(entry),
                 }));
             }
-            if start.elapsed() >= timeout {
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
                 return ok_pretty(&json!({
                     "matched": false,
                     "timedOut": true,
@@ -111,8 +113,10 @@ async fn wait_for_request(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResu
                     "note": "No captured request matched within timeoutMs. `arrived` counts every request captured since `since`. Check the filter with list_requests.",
                 }));
             }
-        }
-        tokio::time::sleep(POLL).await;
+            left
+        };
+        // The last look lands on the deadline instead of up to 250 ms after it.
+        tokio::time::sleep(left.min(POLL)).await;
     }
 }
 
@@ -212,7 +216,8 @@ mod tests {
         let timed_out: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(timed_out["matched"], json!(false));
         assert_eq!(timed_out["timedOut"], json!(true));
-        assert_eq!(timed_out["waitedMs"], json!(750));
+        // The last look is at the deadline, not rounded up to 750.
+        assert_eq!(timed_out["waitedMs"], json!(600));
         assert_eq!(timed_out["arrived"], json!(3));
     }
 
@@ -257,5 +262,25 @@ mod tests {
         let ctx = ToolContext::for_tests();
         let refused = call(&WaitForRequest, &ctx, json!({ "timeoutMs": 60_000 })).await;
         assert!(refused.unwrap_err().contains("timeoutMs"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outside_caller_sees_credential_query_values_masked() {
+        let ctx = ToolContext::for_tests();
+        let url = "https://api.test/api/me?page=2&access_token=abcdefghijklmnop&key=k1#id_token=zyxwvutsrqponmlk";
+        put(&ctx, request("1", url, "GET", "Fetch"), OLD);
+        let args = json!({ "path": "/me", "since": 0 });
+        let inside = call_json(&WaitForRequest, &ctx, args.clone()).await;
+        assert_eq!(inside["request"]["url"], json!(url));
+        let outside: Value = serde_json::from_str(
+            &rever_tools_api::caller::as_external(call(&WaitForRequest, &ctx, args))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            outside["request"]["url"],
+            json!("https://api.test/api/me?page=2&access_token=****&key=****#id_token=****")
+        );
     }
 }

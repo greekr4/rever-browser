@@ -1,6 +1,7 @@
 //! `list_requests`, `list_endpoints`,
 //! `get_request` and `get_request_initiator`.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Mutex;
 
@@ -82,7 +83,7 @@ fn top_level_json_keys(entry: &StoredRequest) -> Option<Vec<String>> {
 pub(crate) struct Summary<'a> {
     request_id: &'a str,
     method: &'a str,
-    url: &'a str,
+    url: Cow<'a, str>,
     host: &'a str,
     resource_type: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -94,11 +95,88 @@ pub(crate) struct Summary<'a> {
     started_at: u64,
 }
 
+/// Query parameter names whose values are credentials: the JSON field names
+/// the secret scan already reports, credential header names, and the short
+/// names URLs use for keys, signatures and sessions.
+fn is_secret_param(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    rever_core::secret_scan::is_sensitive_field(&lower)
+        || rever_core::secret_scan::is_sensitive_header(&lower)
+        || ["signature", "credential", "session", "auth"]
+            .iter()
+            .any(|part| lower.contains(part))
+        || ["key", "sig", "sid", "code", "jwt", "ticket"].contains(&lower.as_str())
+}
+
+/// `a=1&token=****` with the value of every credential parameter masked. Names,
+/// order and the other values stay as they are.
+fn mask_params(params: &str) -> String {
+    params
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((name, value)) if !value.is_empty() => {
+                let decoded = url::form_urlencoded::parse(name.as_bytes())
+                    .next()
+                    .map(|(name, _)| name.into_owned())
+                    .unwrap_or_default();
+                if is_secret_param(&decoded) {
+                    // No head or tail kept: a URL is copied around more than a header.
+                    format!("{name}=****")
+                } else {
+                    pair.to_owned()
+                }
+            }
+            _ => pair.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// The URL with credential values in its query and fragment masked, as in
+/// `?access_token=…` or `#id_token=…`.
+pub(crate) fn mask_url_secrets(url: &str) -> Cow<'_, str> {
+    let (before, fragment) = match url.split_once('#') {
+        Some((before, fragment)) => (before, Some(fragment)),
+        None => (url, None),
+    };
+    let (base, query) = match before.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (before, None),
+    };
+    if query.is_none() && fragment.is_none() {
+        return Cow::Borrowed(url);
+    }
+    let mut masked = base.to_owned();
+    if let Some(query) = query {
+        masked.push('?');
+        masked.push_str(&mask_params(query));
+    }
+    if let Some(fragment) = fragment {
+        masked.push('#');
+        masked.push_str(&mask_params(fragment));
+    }
+    if masked == url {
+        Cow::Borrowed(url)
+    } else {
+        Cow::Owned(masked)
+    }
+}
+
+/// The URL as a caller may see it: whole inside the app, with credential
+/// parameter values masked for a caller outside it.
+fn url_for_caller(url: &str) -> Cow<'_, str> {
+    if rever_tools_api::caller::is_external() {
+        mask_url_secrets(url)
+    } else {
+        Cow::Borrowed(url)
+    }
+}
+
 pub(crate) fn to_summary(e: &StoredRequest) -> Summary<'_> {
     Summary {
         request_id: &e.request_id,
         method: &e.method,
-        url: &e.url,
+        url: url_for_caller(&e.url),
         host: &e.host,
         resource_type: &e.resource_type,
         status: e.status,
@@ -240,7 +318,7 @@ async fn list_endpoints(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult
 struct LargeEntrySummary<'a> {
     request_id: &'a str,
     method: &'a str,
-    url: &'a str,
+    url: Cow<'a, str>,
     host: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<u16>,
@@ -284,6 +362,9 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         // A caller outside the app gets header names, not session secrets.
         let mut value = serde_json::to_value(entry).map_err(|error| error.to_string())?;
         rever_core::secret_scan::mask_credential_headers(&mut value);
+        if let Some(Value::String(url)) = value.get_mut("url") {
+            *url = mask_url_secrets(url).into_owned();
+        }
         serde_json::to_string_pretty(&value)
     } else {
         serde_json::to_string_pretty(entry)
@@ -292,7 +373,7 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let summarize = || LargeEntrySummary {
         request_id: &entry.request_id,
         method: &entry.method,
-        url: &entry.url,
+        url: url_for_caller(&entry.url),
         host: &entry.host,
         status: entry.status,
         mime_type: entry.mime_type.as_deref(),
@@ -524,6 +605,68 @@ mod tests {
         assert_eq!(keys("\"str\""), None);
         assert_eq!(keys("true"), None);
         assert_eq!(keys("1e999"), None);
+    }
+
+    #[test]
+    fn url_secrets_are_masked_by_parameter_name() {
+        for (url, masked) in [
+            ("https://a.test/p", "https://a.test/p"),
+            (
+                "https://a.test/p?q=shoes&page=2",
+                "https://a.test/p?q=shoes&page=2",
+            ),
+            (
+                "https://a.test/p?access_token=abc&q=x&API_KEY=1&sig=2&X-Amz-Signature=3",
+                "https://a.test/p?access_token=****&q=x&API_KEY=****&sig=****&X-Amz-Signature=****",
+            ),
+            // An encoded name is read decoded; an empty value has nothing to hide.
+            (
+                "https://a.test/p?acc%65ss_token=abc&token=&flag",
+                "https://a.test/p?acc%65ss_token=****&token=&flag",
+            ),
+            (
+                "https://a.test/cb#id_token=abc&state=s",
+                "https://a.test/cb#id_token=****&state=s",
+            ),
+            (
+                "https://a.test/p?code=x#frag",
+                "https://a.test/p?code=****#frag",
+            ),
+        ] {
+            assert_eq!(mask_url_secrets(url), masked, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_requests_masks_credential_query_values_for_external_callers_only() {
+        let ctx = ToolContext::for_tests();
+        let url = "https://a.test/api?q=1&access_token=s3cr3t-token-value";
+        put(&ctx, request("1", url, "GET", "XHR"), 0);
+        let inside = call(&ListRequests, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("s3cr3t-token-value"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&ListRequests, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-token-value"), "{outside}");
+        assert!(
+            outside.contains("https://a.test/api?q=1&access_token=****"),
+            "{outside}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_request_masks_credential_query_values_for_external_callers_only() {
+        let ctx = ToolContext::for_tests();
+        let url = "https://a.test/api?apikey=s3cr3t-key-value";
+        put(&ctx, request("1", url, "GET", "XHR"), 0);
+        let args = json!({ "requestId": "1" });
+        let inside = call(&GetRequest, &ctx, args.clone()).await.unwrap();
+        assert!(inside.contains("s3cr3t-key-value"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&GetRequest, &ctx, args))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-key-value"), "{outside}");
+        assert!(outside.contains("apikey=****"), "{outside}");
     }
 
     #[tokio::test]
