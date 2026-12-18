@@ -90,7 +90,7 @@ pub(crate) async fn commit(
     Ok(snapshot_after_in(ctx, tab.as_ref(), &done).await)
 }
 
-tool!(
+gesture_tool!(
     BrowserInsertText,
     def(
         "browser_insert_text",

@@ -761,10 +761,23 @@ globalThis.document = doc
   const underHeader = el('input', { attrs: { id: 'under3' }, rect: [0, 170, 200, 20], props: { type: 'text' } })
   const banner = el('div', { rect: [0, 220, 600, 30], style: { position: 'absolute' } }, 'Sale')
   const underBanner = el('input', { attrs: { id: 'under4' }, rect: [0, 225, 200, 20], props: { type: 'text' } })
+  // Flat markup (body > form > input) under a small piece of a sticky header, a label
+  // of another control laid over a field, and a floating label of the field itself.
+  const crumb = el('span', { rect: [0, 262, 100, 16] }, 'Home')
+  const flatHeader = el('div', { rect: [0, 260, 1000, 20], style: { position: 'sticky' } }, crumb)
+  const flat = el('input', { attrs: { id: 'flat' }, rect: [0, 260, 200, 20], props: { type: 'text' } })
+  const otherLabel = el('label', { attrs: { for: 'agree' }, rect: [0, 302, 100, 16] }, 'I agree')
+  const labelled = el('input', { attrs: { id: 'labelled' }, rect: [0, 300, 200, 20], props: { type: 'text' } })
+  const ownLabel = el('label', { attrs: { for: 'floating' }, rect: [0, 342, 100, 16] }, 'Email')
+  const floating = el('input', { attrs: { id: 'floating' }, rect: [0, 340, 200, 20], props: { type: 'text' } })
   const typingDoc = page(odd, el('div', { rect: [0, 40, 200, 20] }, placeholder, pick), under, modal,
-    header, el('form', { rect: [0, 170, 300, 20] }, underHeader), el('div', { rect: [0, 220, 600, 30] }, banner, underBanner))
+    header, el('form', { rect: [0, 170, 300, 20] }, underHeader), el('div', { rect: [0, 220, 600, 30] }, banner, underBanner),
+    flatHeader, el('form', { rect: [0, 260, 200, 20] }, flat),
+    el('div', { rect: [0, 300, 200, 20] }, otherLabel, labelled),
+    el('div', { rect: [0, 340, 200, 20] }, ownLabel, floating))
   typingDoc.elementFromPoint = (x, y) => (y >= 90 && y < 150 ? modal : y >= 40 && y < 60 ? placeholder
-    : y >= 160 && y < 200 ? header : y >= 220 && y < 250 ? banner : null)
+    : y >= 160 && y < 200 ? header : y >= 220 && y < 250 ? banner : y >= 260 && y < 280 ? crumb
+      : y >= 300 && y < 320 ? otherLabel : y >= 340 && y < 360 ? ownLabel : null)
   globalThis.document = typingDoc
   out.typing = {
     oddName: act({ selector: 'role=button[name="a]b"]' }, 'point'),
@@ -772,7 +785,10 @@ globalThis.document = doc
     placeholderForClick: point('#pick2'),
     modalForTyping: point('#under2', undefined, 'layer'),
     headerForTyping: point('#under3', undefined, 'layer'),
-    bannerForTyping: point('#under4', undefined, 'layer')
+    bannerForTyping: point('#under4', undefined, 'layer'),
+    flatHeaderForTyping: point('#flat', undefined, 'layer'),
+    otherLabelForTyping: point('#labelled', undefined, 'layer'),
+    ownLabelForTyping: point('#floating', undefined, 'layer')
   }
   globalThis.document = doc
 }
